@@ -38,7 +38,7 @@ opendal = { workspace = true }
 reqsign-core = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-url = "2"
+url = "2.5.9"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 async-trait = { workspace = true }
