@@ -43,6 +43,7 @@ use datafusion::logical_expr::{ExprSchemable, JoinType, LogicalPlan, Operator};
 use datafusion::prelude::Expr;
 use serde::Serialize;
 
+use siglake_core::TIMESTAMP_NS_COLUMN;
 use siglake_storage::iceberg::{IcebergContext, ScanCost, TimeBounds};
 
 /// Bytes-per-second-per-core that we assume zstd-compressed Parquet
@@ -933,6 +934,7 @@ fn filter_touches_time_column(expr: &Expr) -> bool {
                 "ended_at",
                 "bucket_start",
                 "added_at",
+                TIMESTAMP_NS_COLUMN,
             ];
             if TIME_COLS.iter().any(|t| col.name.eq_ignore_ascii_case(t)) {
                 found = true;
