@@ -130,8 +130,11 @@ async fn warning_when_no_time_predicate() {
     require_loopback!();
     let srv = spawn(5).await;
     let resp = reqwest::Client::new()
-        .post(format!("{}/api/v1/sql/explain", srv.base))
-        .json(&serde_json::json!({ "query": "SELECT * FROM events" }))
+        .post(format!("{}/api/v1/sql", srv.base))
+        .json(&serde_json::json!({
+            "query": "SELECT timestamp_ns FROM events",
+            "dry_run": true,
+        }))
         .send()
         .await
         .unwrap();
@@ -143,6 +146,30 @@ async fn warning_when_no_time_predicate() {
             .iter()
             .any(|w| w.as_str().unwrap().contains("timestamp")),
         "expected time-predicate warning, got {warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn no_time_warning_when_timestamp_ns_predicate_present() {
+    require_loopback!();
+    let srv = spawn(5).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{}/api/v1/sql", srv.base))
+        .json(&serde_json::json!({
+            "query": "SELECT * FROM events WHERE timestamp_ns >= 1794223800000000000 AND timestamp_ns < 1794227400000000000",
+            "dry_run": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let warnings = body["warnings"].as_array().unwrap();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("timestamp")),
+        "did not expect time-predicate warning, got {warnings:?}"
     );
 }
 

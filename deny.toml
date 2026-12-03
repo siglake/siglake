@@ -29,6 +29,16 @@ confidence-threshold = 0.8
 # If no replacement exists, add { crate = "name@version", reason = "..." } to ignore below.
 yanked = "deny"
 ignore = [
+    # Maintenance-only, no patched versions as of 2026-11-25. chrono and
+    # chrono-tz are required by Arrow/DataFusion; chrono is also required by
+    # Parquet/object_store/SQLx. humantime is required by object_store, in
+    # addition to our load generator. Local API substitutions cannot remove
+    # these transitive dependencies. Review by 2026-12-25 or the next dependency
+    # family upgrade; owner/follow-up and scope: docs/DEPENDENCY_ADVISORIES.md.
+    # These IDs do not suppress any later vulnerability advisory on the crates.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
+    "RUSTSEC-2026-0542",
     # paste 1.0.15: unmaintained, no patched release. Reached through DataFusion
     # 53.1.0 and parquet 58.4.0, utoipa-axum 0.2.0 and tikv-jemalloc-ctl 0.7.0.
     "RUSTSEC-2024-0436",

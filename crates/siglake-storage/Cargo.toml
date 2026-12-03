@@ -79,7 +79,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-url = "2"
+url = "2.5.9"
 utoipa = { workspace = true }
 uuid = { workspace = true }
 
