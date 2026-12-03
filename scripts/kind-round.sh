@@ -16,7 +16,7 @@ PROM_NAMESPACE=monitoring
 KEDA_NAMESPACE=keda
 PROM_RELEASE=kube-prometheus-stack
 PROM_CHART_VERSION=77.11.1
-KEDA_CHART_VERSION=2.17.2
+KEDA_CHART_VERSION=2.19.0
 # Each forward binds an OS-selected IPv4 port; probes must use that exact listener.
 PROM_LOCAL_PORT=
 PROM_URL=
