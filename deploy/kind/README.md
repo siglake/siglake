@@ -80,9 +80,22 @@ passing guard is repository preparation, not acceptance of the arm.
 charts, upgrades Siglake with its ServiceMonitors, PrometheusRules and
 ScaledObjects enabled, and installs the query tier with KEDA headroom
 (`minReplicaCount: 2`, `maxReplicaCount: 4`) and short anti-flap windows so a
-scale event fits inside the round. It then runs every configured Siglake
-benchmark SQL shape, checks that a transparent `GROUP BY` merges the shards
-without losing rows, and prints:
+scale event fits inside the round. The round's cluster is Kubernetes 1.34.11,
+pinned as
+`kindest/node:v1.34.11@sha256:44e222ee2132dab25ff87301682f89eb82c7880ea3a1bf543bfe9708fd08d67d`,
+with KEDA chart 2.19.0 and kube-prometheus-stack 77.11.1. Kubernetes 1.34 is
+inside [KEDA 2.19's tested 1.32–1.34
+window](https://keda.sh/docs/2.19/operate/cluster/#kubernetes-compatibility). The
+node image and digest come from the [kind v0.33.0 release
+notes](https://github.com/kubernetes-sigs/kind/releases/tag/v0.33.0). The
+Prometheus chart [requires Kubernetes
+1.25+](https://github.com/prometheus-community/helm-charts/blob/kube-prometheus-stack-77.11.1/charts/kube-prometheus-stack/Chart.yaml),
+and the Siglake chart requires 1.27+, so both admit this node version.
+`scripts/check-kind-round-pins.sh` keeps the effective node image, chart pins,
+bootstrap path, and this record in sync without creating a cluster.
+
+The round then runs every configured Siglake benchmark SQL shape, checks that
+a transparent `GROUP BY` merges the shards without losing rows, and prints:
 
 - every pre-registered ingester and compactor alerted counter at zero from a
   pre-load pod scrape;
