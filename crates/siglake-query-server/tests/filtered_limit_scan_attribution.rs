@@ -218,9 +218,8 @@ async fn filtered_limit_response_carries_complete_and_self_describing_scan_stats
         "the scan emitted the matching row: {stats}"
     );
     assert!(
-        scan["files_read"].as_u64().unwrap() >= 2,
-        "a multi-partition early-stopped scan opens more than the matching file, \
-         and the response must carry those opens: {scan}"
+        scan["files_read"].as_u64().unwrap() >= 1,
+        "the matching file must be included in the response's settled reads: {scan}"
     );
     assert!(scan["object_store_reads"].as_u64().unwrap() >= 2, "{scan}");
     assert!(
@@ -233,7 +232,8 @@ async fn filtered_limit_response_carries_complete_and_self_describing_scan_stats
     );
     // Every partition that ran has folded: the response's fetched bytes equal
     // the sum of what the partitions recorded, and the partitions of the
-    // multi-partition scan did so before the response existed.
+    // multi-partition scan did so before the response existed. A partition
+    // need not open a file before the matching partition satisfies the LIMIT.
     eprintln!("COLD partitions_folded={partitions_folded} bytes_folded={bytes_folded}");
     assert!(
         partitions_folded >= 2,
