@@ -663,7 +663,16 @@ tables still declare the legacy `DESC` order, and the query tier is
 direction-aware rather than assuming; convergence is a metadata-only flip that
 reclustering completes (`docs/DESIGN_time_ordered_storage.md`).
 
+The [full-text SQL reference](FULL_TEXT_SEARCH.md) records the matching and
+legacy analyzer contract. `search_analyze(text, analyzer)` inspects a constant
+sample through the canonical tokenizer and reports token-prefix truncation.
+Its 16 KiB input bound precedes token allocation; it does not alter indexed
+bytes or claim storage coverage. The [0.5.0 plan](PLAN_full_text_search_0.5.0.md)
+separates this diagnostic from complete versioned analysis and WAL/index
+qualification.
+
 **Search acceleration, self-describing in the files:**
+
 - a **file-level trigram bloom** + **per-row-group token blooms** over `raw`
   for arbitrary `LIKE '%substr%'` pruning;
 - **inverted indexes** per configured text column: small blobs and sibling

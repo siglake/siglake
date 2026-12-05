@@ -130,6 +130,14 @@ in [`ARCHITECTURE.md`](ARCHITECTURE.md).
   committed-only behavior; freshness resumes after the drain commits the rows.
   The budget covers admitted Arrow payload, not allocator metadata or total
   process RSS.
+- **Legacy text search covers a 64-token prefix.** `default` and `stem`
+  tokenize only the first 64 eligible ASCII tokens of each document and query.
+  `search_analyze(text, analyzer)` exposes that truncation for constant samples
+  up to 16 KiB; it neither expands search coverage nor guarantees WAL freshness.
+  It returns a JSON string and refuses bulk column inputs. Existing text UDF
+  filters remain outside the bounded WAL-filter whitelist and can serve only
+  committed data. See the [search reference](FULL_TEXT_SEARCH.md) and
+  [0.5.0 implementation plan](PLAN_full_text_search_0.5.0.md).
 - **A pod at the 4Gi floor caches no text indexes by default.** Both caches now
   derive from the pod's memory limit and are subtracted from the query pool, so
   they are inside the budget rather than beside it — and what they get is what

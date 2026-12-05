@@ -13,6 +13,10 @@ Tools such as Claude and Codex can discover schemas, estimate query costs, and
 work with structured results to investigate incidents and answer operational
 questions.
 
+[Full-text SQL search](docs/FULL_TEXT_SEARCH.md) supports token, phrase and
+prefix predicates alongside structured filters. The reference describes the
+current analyzers, token limits and fresh-data visibility boundaries.
+
 **An open stream for your detection pipelines.** Siglake's write-ahead log (WAL)
 is also a supported integration point. External services can consume sealed
 Arrow batches through the [Rust consumer interface](docs/CONSUMING_SEGMENTS.md),

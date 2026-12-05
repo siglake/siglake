@@ -31,6 +31,7 @@ pub const RAW_TRIGRAM_ROWGROUP_BLOOM_KV_KEY: &str = "siglake.raw_trigram_rowgrou
 
 pub mod group_counts;
 pub mod grouped_numeric;
+pub mod text_analysis;
 
 pub use group_counts::{ColumnCounts, GroupCounts, GROUP_COUNTS_KV_KEY};
 pub use grouped_numeric::{
@@ -130,9 +131,12 @@ fn default_tokenize(raw: &str) -> Vec<String> {
 /// Callers comparing these slices with the owned output of [`tokenize`] must
 /// use ASCII-insensitive comparison.
 pub fn default_token_slices(raw: &str) -> impl Iterator<Item = &str> {
+    uncapped_default_token_slices(raw).take(MAX_TOKENS_PER_ROW)
+}
+
+fn uncapped_default_token_slices(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|piece| piece.len() >= MIN_TOKEN_LEN)
-        .take(MAX_TOKENS_PER_ROW)
 }
 
 fn lite_stem(token: &str) -> Option<String> {

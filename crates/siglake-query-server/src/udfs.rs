@@ -39,6 +39,8 @@ use datafusion::scalar::ScalarValue;
 use regex::Regex;
 use siglake_bloom::{default_token_slices, Tokenizer};
 
+mod search_analyze;
+
 pub const KV_EXTRACT_FN: &str = "kv_extract";
 pub const ATTR_GET_FN: &str = "attr_get";
 pub const MATCH_TERMS_FN: &str = "match_terms";
@@ -50,6 +52,7 @@ pub const MATCH_ALIAS_FN: &str = "match";
 /// Register the query-layer UDFs on a `SessionContext`. Idempotent:
 /// re-registering replaces the prior definition.
 pub fn register_udfs(ctx: &SessionContext) {
+    ctx.register_udf(ScalarUDF::from(search_analyze::SearchAnalyzeUdf::new()));
     ctx.register_udf(ScalarUDF::from(KvExtractUdf::new()));
     ctx.register_udf(ScalarUDF::from(AttrGetUdf::new()));
     ctx.register_udf(ScalarUDF::from(MatchUdf::new(

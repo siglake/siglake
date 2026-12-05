@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Full-text search diagnostics (0.5.0 development):**
+  `search_analyze(text, analyzer)` returns the legacy analyzer's tokens and
+  explicit truncation status for a bounded constant sample. The
+  [search reference](docs/FULL_TEXT_SEARCH.md) documents token, phrase, prefix
+  and freshness semantics. Existing analyzers and indexed bytes are unchanged.
+
 - **OTLP log attributes:** a non-string `sourcetype` or `index` record
   attribute is kept in `attributes` instead of being dropped.
 

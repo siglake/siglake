@@ -1,0 +1,109 @@
+# Full-text search
+
+Siglake searches analyzed tokens through SQL. Combine text predicates with
+ordinary timestamp, service and attribute filters. These predicates are distinct
+from substring `LIKE` and regular-expression matching.
+
+```sql
+SELECT timestamp, raw
+FROM events
+WHERE match_terms(raw, 'connection refused')
+ORDER BY timestamp DESC
+LIMIT 20;
+```
+
+| Function | Meaning |
+| --- | --- |
+| `match_terms(text, query)` / `match(text, query)` | Every analyzed query token occurs in the analyzed text. |
+| `match_any(text, query)` | At least one analyzed query token occurs. |
+| `match_phrase(text, query)` | Query tokens occur next to one another, in order, in the analyzed text. |
+| `match_prefix(text, query)` | A text token starts with at least one analyzed query token. |
+| `search(query)` | Rewrite to `match_terms` over configured default search fields, ORed together. All query tokens must occur in one field. |
+
+`search()` requires supported single-table WHERE shapes and configured
+`default_search_fields`; it does not provide a Lucene query-string grammar.
+CTEs, joins and subqueries are outside that rewrite's supported domain.
+`match_prefix` is token-prefix matching, not phrase-prefix or wildcard syntax.
+There is no phrase slop parameter or relevance score. Use explicit ordering
+when order matters.
+
+## Inspect an analyzer (0.5.0 development)
+
+`search_analyze(text, analyzer)` returns a UTF-8 JSON string describing the
+existing analyzer's output. Both arguments must be non-null constant strings;
+the function is for inspecting a query or sample, not bulk column processing.
+
+```sql
+SELECT search_analyze('ERROR terror err-or a ab abc', 'default');
+```
+
+```json
+{
+  "analyzer": "default",
+  "tokens": ["error", "terror", "err", "abc"],
+  "truncated": false,
+  "token_limit": 64
+}
+```
+
+The text limit is 16,384 UTF-8 bytes, checked before token allocation. The
+analyzer name is limited to 32 bytes; `default`, `raw` and `stem` are accepted
+case-insensitively with surrounding whitespace ignored. Unknown names, NULLs,
+row-dependent inputs and oversized values are errors. Diagnostics do not echo input
+text in their own error messages. Input limits apply to this inspection
+function; they do not change ingestion or existing matching limits.
+
+`truncated` means additional eligible tokens were excluded by the first-64
+prefix. It does **not** describe dropped short words, punctuation or non-ASCII
+characters, nor prove index coverage, freshness or completeness of search
+results. With `raw`, `token_limit` is JSON null and `truncated` is false.
+The return value is a JSON string inside a SQL result, not a new HTTP endpoint.
+
+Choose the analyzer from the target field's mapping. `search_analyze` uses the
+explicit argument and does not inspect a table or infer a field's analyzer.
+Normal match predicates use the field's tokenizer metadata, defaulting to
+`default` when no recognized tokenizer metadata is available.
+
+## Current analyzer contract
+
+| Analyzer | Behavior |
+| --- | --- |
+| `default` | Split at non-ASCII-alphanumeric characters, keep pieces of at least three bytes, lowercase ASCII, and retain the first 64 eligible tokens in order, including repeats. |
+| `raw` | Keep the entire input as one token and lowercase ASCII. Punctuation, spaces and non-ASCII characters remain. This is not case-sensitive byte equality. |
+| `stem` | Select the same first-64 prefix as `default`, then apply the existing guarded English suffix rules. This is limited suffix processing, not a multilingual analyzer. |
+
+Examples pin details that matter when interpreting a query:
+
+- `error` does not token-match `terror`; `match_prefix` has separate semantics.
+- `a`, `ab`, Chinese-only text and emoji yield no `default` tokens.
+- `CAFÉ café café` yields `caf`, `caf`, `cafe` under `default`: there is no
+  Unicode normalization or Unicode word segmentation.
+- `running boxes gas was` yields `runn`, `box`, `gas`, `was` under `stem`.
+- Phrase adjacency is measured after tokenization: short discarded words do
+  not preserve a gap. It does not necessarily mean contiguous original text.
+- The cap applies to documents **and queries**. A target occurring only after
+  the first 64 eligible document tokens does not match today. An overlong query
+  also uses its first 64 tokens. Inspection makes that truncation observable;
+  it does not remove it or introduce new search semantics.
+- An empty analyzed query is refused by match functions. The legacy `raw`
+  analyzer is an exception: even empty input produces one empty token. NULL
+  document cells evaluate false; query NULLs are not valid search inputs.
+
+## Indexing and fresh data
+
+Existing indexes prune candidate rows; residual predicates determine exact
+matches. A phrase candidate set is not positional proof. Missing or unusable
+acceleration must preserve the matching contract through the ordinary path.
+This branch does not add positions, change a sidecar format, enable an index
+policy, or establish a performance improvement.
+
+Freshly acknowledged ingestion is not a search-visibility promise. The WAL
+union admits only expressions whose allocation is bounded; current text-match
+UDF filters are outside that admission whitelist and retain the committed-only
+fallback. Their rows become searchable after drain commits them. Other WAL
+ownership, capacity and corruption refusals can also select committed data.
+See [limitations](LIMITATIONS.md) for those boundaries. Analyzer inspection
+does not query storage and cannot certify that a particular row is searchable.
+
+The [0.5.0 implementation plan](PLAN_full_text_search_0.5.0.md) tracks the
+versioned complete analyzer, bounded WAL matching and storage qualification.

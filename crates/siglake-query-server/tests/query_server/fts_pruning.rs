@@ -57,6 +57,81 @@ async fn request_json(app: &Router, path: &str, body: Value) -> (StatusCode, Val
 }
 
 #[tokio::test]
+async fn search_analyze_is_available_through_authenticated_sql_routes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ice = Arc::new(
+        IcebergContext::open(&tmp.path().join("warehouse"))
+            .await
+            .unwrap(),
+    );
+    let app = router(AppState::new(
+        ice,
+        AuthConfig::from_tokens(["analysis-test-token"]),
+    ));
+    for path in ["/api/v1/sql", "/api/v1/sql/local"] {
+        let query = "SELECT search_analyze('ERROR timeout a', 'default') AS analysis";
+        let (status, _) = request_json(&app, path, serde_json::json!({"query":query})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let oversized = format!(
+            "SELECT search_analyze('{}', 'raw')",
+            "x".repeat(16 * 1024 + 1)
+        );
+        for (sql, valid) in [
+            (query, true),
+            (
+                "SELECT search_analyze('sample', 'unknown') AS analysis",
+                false,
+            ),
+            ("SELECT search_analyze(NULL, 'default')", false),
+            (oversized.as_str(), false),
+            ("SELECT search_analyze(value, 'default') FROM (VALUES ('one'), ('two')) AS t(value)", false),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header(axum::http::header::CONTENT_TYPE, "application/json")
+                        .header(
+                            axum::http::header::AUTHORIZATION,
+                            "Bearer analysis-test-token",
+                        )
+                        .body(Body::from(serde_json::json!({"query":sql}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            if valid {
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{path}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let analysis: Value =
+                    serde_json::from_str(body["rows"][0]["analysis"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    analysis,
+                    serde_json::json!({
+                        "analyzer":"default", "tokens":["error","timeout"], "truncated":false, "token_limit":64,
+                    })
+                );
+            } else {
+                assert!(
+                    status.is_client_error(),
+                    "{path}: {status}, {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn fts_udfs_return_correct_rows_and_emit_pruning_metrics() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
