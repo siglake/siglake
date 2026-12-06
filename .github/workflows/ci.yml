@@ -478,7 +478,9 @@ jobs:
       # install (92 MB, against this job's ~10 GB margin) and the variable
       # below, which turns that skip into a failure here.
       - name: Install promtool
-        run: sudo apt-get install -y --no-install-recommends prometheus
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends prometheus
       - run: cargo test --workspace --no-fail-fast
         env:
           SIGLAKE_OPERATOR_REQUIRE_PROMTOOL: "1"
