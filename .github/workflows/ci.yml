@@ -543,7 +543,9 @@ jobs:
       # runner. Ubuntu packages promtool with the prometheus server rather
       # than as a separate package.
       - name: Install promtool
-        run: sudo apt-get install -y --no-install-recommends prometheus
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends prometheus
       - name: Lint charts
         run: |
           helm lint deploy/helm/siglake
