@@ -70,7 +70,8 @@ check_pins() {
     "$EXPECTED_NODE" \
     "KEDA 2.19's tested 1.32–1.34" \
     'requires Kubernetes 1.25+' \
-    'Siglake chart requires 1.27+'; do
+    'Siglake chart requires 1.27+' \
+    "KEDA 2.17.2 or $EXPECTED_KEDA chart"; do
     [[ $doc_body == *"$fact"* ]] ||
       fail "$doc does not record '$fact' for the effective round pins" || return
   done
@@ -125,5 +126,6 @@ mutate node-tag-drift cluster 's/v1\.34\.11/v1.35.8/' 'must pin image'
 mutate node-digest-drift cluster 's/44e222ee/04e222ee/' 'must pin image'
 mutate chart-floor-drift chart 's/>=1\.27\.0-0/>=1.35.0-0/' 'Kubernetes requirement changed'
 mutate docs-drift doc 's/KEDA chart 2\.19\.0/KEDA chart 2.20.0/' 'KEDA chart 2.19.0'
+mutate restart-doc-drift doc 's/2\.17\.2 or 2\.19\.0 chart/2.17.2 chart/' 'KEDA 2.17.2 or 2.19.0 chart'
 
 echo "ok (kind round: Kubernetes 1.34.11 + KEDA $EXPECTED_KEDA, Prometheus $EXPECTED_PROM; digest pinned; $fixtures fixtures)"

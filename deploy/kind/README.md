@@ -338,17 +338,22 @@ wide`, per-pod restart counts and `reason=BackOff` events between
 `PODS_BEFORE_TEARDOWN_BEGIN` / `BACKOFF_EVENTS_END` marker lines, followed by
 the last 60 lines from the previous instance of each restarted regular or init
 container between `PREVIOUS_LOGS_BEGIN` / `PREVIOUS_LOGS_END`. On a fresh
-install with the KEDA 2.17.2 chart, the cert-rotator writes the certificates
-Secret and exits `keda-operator` once within seconds of pod start. That restart
-needs no action when its previous tail ends with `Secrets have been updated;
-exiting so pod can be restarted (This behaviour can be changed with the option
-RestartOnSecretRefresh)`. Within seconds of that rotation,
-`keda-admission-webhooks` and `keda-operator-metrics-apiserver` may also restart
-once each because they read the Secret volume before the new keys are
-projected. Their previous tails end in `open /certs/tls.crt: no such file or
-directory` and `open /certs/ca.crt: no such file or directory`, respectively;
-these restarts also need no action. Any later restart, a restart count above
-one, or any other previous tail still needs action.
+install with the KEDA 2.17.2 or 2.19.0 chart, the cert-rotator writes the
+certificates Secret and exits `keda-operator` once within seconds of pod start.
+That restart needs no action when its previous tail ends with `Secrets have been
+updated; exiting so pod can be restarted (This behaviour can be changed with
+the option RestartOnSecretRefresh)`. Kind round 281 (2026-12-06) retained this
+tail under KEDA 2.19.0. On a fresh install with KEDA 2.17.2, within seconds of
+that rotation, `keda-admission-webhooks` and
+`keda-operator-metrics-apiserver` may also restart once each because they read
+the Secret volume before the new keys are projected. Their previous tails end
+in `open /certs/tls.crt: no such file or directory` and `open
+/certs/ca.crt: no such file or directory`, respectively; these restarts also
+need no action. Under KEDA 2.19.0 these two restarts have not been observed
+(round 281 retained none), so a `keda-admission-webhooks` or
+`keda-operator-metrics-apiserver` restart under 2.19.0 still needs action until
+a round retains its tail. Any later restart, a restart count above one, or any
+other previous tail still needs action.
 On a failed exit the script also prints the node list and every node's complete
 taint list, the release namespace's Jobs and events, `describe` and the last 200
 log lines of every migrate-schema or failed Job, and `describe` plus logs of
