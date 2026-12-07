@@ -94,8 +94,13 @@ Examples pin details that matter when interpreting a query:
 Existing indexes prune candidate rows; residual predicates determine exact
 matches. A phrase candidate set is not positional proof. Missing or unusable
 acceleration must preserve the matching contract through the ordinary path.
-This branch does not add positions, change a sidecar format, enable an index
-policy, or establish a performance improvement.
+Mapped text fields use their declared tokenizer and field-specific postings
+for eligible match predicates. The 0.5.0 planner fix removes an accidental
+binding to the legacy `raw` field; an HTTP regression checks actual scan-row
+reduction as well as correct answers, including mixed-field AND/OR predicates.
+Mapped-field `LIKE` keeps the scan path: whole-string substring matching can
+see text beyond the legacy index's 64-token prefix. Indexing policy and sidecar
+formats are unchanged; end-to-end latency still requires benchmark qualification.
 
 Freshly acknowledged ingestion is not a search-visibility promise. The WAL
 union admits only expressions whose allocation is bounded; current text-match

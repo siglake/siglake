@@ -27,6 +27,20 @@ The first slice also tests authenticated local/transparent SQL HTTP routing
 in process. It does not qualify distributed delivery, indexed-versus-scan
 equivalence, fresh text matching, a new analyzer, or search latency.
 
+## Mapped-field pruning repair (7 December, #8453)
+
+Hippodrome preparation found that planner extraction started with the reader's
+legacy `raw` binding, preventing mapped fields such as `Body` from using their
+postings. Extraction now starts unbound and retains one consistent field per
+hint; the reader's legacy default stays compatible. The regression reproduces
+correct answers with a full scan before the fix and verifies scan reduction
+after it, plus phrase residuals, stemming, legacy fields and mixed-field AND/OR.
+Mapped `LIKE` remains on the scan path, including matches after token 64.
+
+This repair is separate from the frozen Hippodrome baseline. Its full-corpus
+latency and storage qualification remain pending; the analyzer, WAL and
+migration work below is still required.
+
 ## Next: visibility and complete versioned analysis
 
 1. Define bounded allocation admission for text-match filters over sealed WAL

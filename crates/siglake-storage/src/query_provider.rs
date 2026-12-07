@@ -7999,8 +7999,8 @@ fn extract_promoted_prune(
 }
 
 /// Extract a conservative raw prune spec from pushed-down filters. Existing
-/// `%...%` LIKE extraction stays on default-tokenized text columns only:
-/// substring probes against stemmed term dictionaries can false-negate.
+/// `%...%` LIKE extraction retains its legacy default-tokenized `raw` scope:
+/// substring probes against stemmed or incomplete dictionaries can false-negate.
 /// WI-2 FTS UDFs widen from the legacy `raw` column to any mapped text column
 /// whose tokenizer is known at scan-planning time. The scan still re-evaluates
 /// the original predicate/UDF, so this is acceleration only.
@@ -8008,7 +8008,12 @@ fn extract_raw_prune_spec(
     filters: &[Expr],
     text_tokenizers: &HashMap<String, Tokenizer>,
 ) -> DFResult<Option<RawPruneSpec>> {
-    let mut spec = RawPruneSpec::default();
+    // The reader default binds legacy callers to `raw`. Extraction must start
+    // unbound so the first usable mapped-text predicate selects its own field.
+    let mut spec = RawPruneSpec {
+        column: String::new(),
+        ..RawPruneSpec::default()
+    };
     for filter in filters {
         if extract_match_udf_prune(filter, &mut spec, text_tokenizers)? {
             continue;
@@ -8026,7 +8031,11 @@ fn extract_raw_prune_spec(
         let Some(column) = col_name(expr) else {
             continue;
         };
-        if *negated || *case_insensitive || escape_char.is_some() {
+        // Do not widen the legacy LIKE channel along with the FTS UDFs.
+        // Unlike match_terms, LIKE searches the whole value; existing postings
+        // only cover the first 64 eligible tokens. Mapped LIKE needs a complete,
+        // versioned coverage contract before it can safely select index rows.
+        if column != "raw" || *negated || *case_insensitive || escape_char.is_some() {
             continue;
         }
         let Some(&tokenizer) = tokenizer_for_column(text_tokenizers, column) else {

@@ -138,6 +138,11 @@ in [`ARCHITECTURE.md`](ARCHITECTURE.md).
   filters remain outside the bounded WAL-filter whitelist and can serve only
   committed data. See the [search reference](FULL_TEXT_SEARCH.md) and
   [0.5.0 implementation plan](PLAN_full_text_search_0.5.0.md).
+- **Mapped-field substring searches scan.** The 0.5.0 mapped-field pruning fix
+  accelerates eligible text-match UDFs under their declared analyzer contract.
+  It retains the scan path for `LIKE` on mapped fields: whole-string `LIKE`
+  can match beyond the legacy postings' 64-token prefix. Complete versioned
+  coverage is required before those postings can safely prune substring rows.
 - **A pod at the 4Gi floor caches no text indexes by default.** Both caches now
   derive from the pod's memory limit and are subtracted from the query pool, so
   they are inside the budget rather than beside it — and what they get is what

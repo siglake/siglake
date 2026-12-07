@@ -311,3 +311,131 @@ async fn scan_detail_attributes_bloom_file_pruning() {
         "only the matching file's row group is read: {body}"
     );
 }
+
+/// Correct counts alone missed the mapped-field regression: the residual UDF
+/// answered correctly after reading every row. Check actual scan reduction,
+/// with different postings per field so cross-field hints cannot hide errors.
+#[tokio::test]
+async fn mapped_text_prunes_rows_without_crossing_fields_or_tokenizers() {
+    use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray};
+    use siglake_core::index_config::IndexConfig;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ice = Arc::new(
+        IcebergContext::open(&tmp.path().join("warehouse"))
+            .await
+            .unwrap()
+            .with_inverted_index(true),
+    );
+    let config: IndexConfig = serde_json::from_value(serde_json::json!({
+        "index_id": "mapped_fts",
+        "doc_mapping": {
+            "mode": "strict",
+            "field_mappings": [
+                {"name": "timestamp", "type": "datetime", "required": true},
+                {"name": "raw", "type": "text", "tokenizer": "default"},
+                {"name": "Body", "type": "text", "tokenizer": "default"},
+                {"name": "Title", "type": "text", "tokenizer": "stem"}
+            ],
+            "timestamp_field": "timestamp",
+            "default_search_fields": ["Body"]
+        }
+    }))
+    .unwrap();
+    let ident = ice.create_index(&config).await.unwrap();
+    let base = Utc
+        .with_ymd_and_hms(2026, 6, 1, 0, 0, 0)
+        .unwrap()
+        .timestamp_micros();
+    let raw: Vec<&str> = (0..128)
+        .map(|i| {
+            if [18, 73].contains(&i) {
+                "needle"
+            } else {
+                "healthy"
+            }
+        })
+        .collect();
+    let body: Vec<String> = (0..128)
+        .map(|i| match i {
+            7 | 73 => "needle signal".to_owned(),
+            96 => "signal needle".to_owned(),
+            // LIKE sees this suffix; the legacy token-limited match UDF does not.
+            110 => format!("{} needle signal", "healthy ".repeat(64)),
+            _ => "healthy heartbeat".to_owned(),
+        })
+        .collect();
+    let title: Vec<&str> = (0..128)
+        .map(|i| {
+            if [50, 73].contains(&i) {
+                "walking"
+            } else {
+                "healthy"
+            }
+        })
+        .collect();
+    let arrays: Vec<ArrayRef> = vec![
+        Arc::new(
+            TimestampMicrosecondArray::from((0..128).map(|i| base + i).collect::<Vec<_>>())
+                .with_timezone(siglake_core::TIMESTAMP_TZ),
+        ),
+        Arc::new(StringArray::from(raw)),
+        Arc::new(StringArray::from(body)),
+        Arc::new(StringArray::from(title)),
+        Arc::new(StringArray::new_null(128)),
+    ];
+    ice.append_to_table(
+        &ident,
+        RecordBatch::try_new(config.to_arrow_schema(), arrays).unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+    let app = router(AppState::new(ice, AuthConfig::open()));
+    for (predicate, expected, must_prune) in [
+        ("match_terms(\"Body\", 'needle')", 3, true),
+        ("match_any(\"Body\", 'needle absent')", 3, true),
+        ("match_phrase(\"Body\", 'needle signal')", 2, true),
+        ("match_prefix(\"Body\", 'need')", 3, false),
+        ("\"Body\" LIKE '%needle%'", 4, false),
+        ("match_terms(raw, 'needle')", 2, true),
+        ("match_terms(\"Title\", 'walked')", 2, true),
+        ("\"Title\" LIKE '%walking%'", 2, false),
+        (
+            "match_terms(\"Body\", 'needle') AND match_terms(raw, 'needle')",
+            1,
+            true,
+        ),
+        (
+            "match_terms(\"Body\", 'needle') OR match_terms(raw, 'needle')",
+            4,
+            false,
+        ),
+    ] {
+        let (status, response) = request_json(
+            &app,
+            "/api/v1/sql/local",
+            serde_json::json!({
+                "query": format!("SELECT count(*) AS n FROM mapped_fts WHERE {predicate}"),
+                "exact": true,
+                "default_order": false
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{predicate}: {response}");
+        assert_eq!(
+            response["rows"][0]["n"].as_i64(),
+            Some(expected),
+            "{predicate}: {response}"
+        );
+        if must_prune {
+            let scanned = response["stats"]["rows_scanned"]
+                .as_u64()
+                .expect("scan row counter");
+            assert!(
+                scanned < 128,
+                "mapped/legacy index must reduce actual scan rows for {predicate}: {response}"
+            );
+        }
+    }
+}
