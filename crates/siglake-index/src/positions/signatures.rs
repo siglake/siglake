@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const BLOB_TYPE: &str = "siglake.rank-signatures.v1";
 pub const PROPERTY: &str = "siglake.rank-signatures.crc32";
-const WORDS: usize = 512;
+const WORDS_PER_RANKING: usize = 512;
+const WORDS: usize = WORDS_PER_RANKING * 2;
 const PATTERNS: usize = 8192;
 const EXAMPLES: usize = 128;
 const GAP_DEPTH: u32 = 4;
@@ -60,16 +61,36 @@ impl Builder {
         if self.words.is_empty() && !terms.is_empty() {
             // Alphabetic terms share stable sequences even in text containing
             // identifiers, quantities and timestamps with high cardinality.
-            let mut ranked: Vec<_> = terms
+            // Frequent across physical rows and frequent across distinct messages
+            // are different signals when a few messages repeat many times.
+            let mut ranked = Vec::new();
+            for (word, occurrences) in terms {
+                if word.len() > 80 || !word.chars().all(char::is_alphabetic) {
+                    continue;
+                }
+                let mut physical = 0u32;
+                let mut distinct = 0u32;
+                let mut previous = None;
+                for &(row, _) in &occurrences.points {
+                    if previous != Some(row) {
+                        physical += classes.map_or(1, |c| c.weights[row as usize]);
+                        distinct += 1;
+                        previous = Some(row);
+                    }
+                }
+                ranked.push((word.as_str(), physical, distinct));
+            }
+            ranked.sort_unstable_by_key(|&(word, physical, _)| (std::cmp::Reverse(physical), word));
+            let mut selected: Vec<_> = ranked
                 .iter()
-                .filter(|(w, _)| w.len() <= 80 && w.chars().all(char::is_alphabetic))
+                .take(WORDS_PER_RANKING)
+                .map(|entry| entry.0)
                 .collect();
-            ranked.sort_unstable_by(|(a, x), (b, y)| y.documents.cmp(&x.documents).then(a.cmp(b)));
-            self.words = ranked
-                .into_iter()
-                .take(WORDS)
-                .map(|(s, _)| s.clone())
-                .collect();
+            ranked.sort_unstable_by_key(|&(word, _, distinct)| (std::cmp::Reverse(distinct), word));
+            selected.extend(ranked.iter().take(WORDS_PER_RANKING).map(|entry| entry.0));
+            selected.sort_unstable();
+            selected.dedup();
+            self.words = selected.into_iter().map(str::to_owned).collect();
         }
         if indexed as usize > 2_000_000 {
             return None;
