@@ -13012,6 +13012,12 @@ async fn write_segmented_puffin_sidecar(
             {
                 properties.insert(siglake_index::frequent::PROPERTY.to_owned(), encoded);
             }
+            if let Some(encoded) = index.presence.as_ref().and_then(|s| s.encode(field_id)) {
+                properties.insert(
+                    siglake_index::positions::presence::PROPERTY.to_owned(),
+                    encoded,
+                );
+            }
             if let Some(encoded) = index
                 .phrases
                 .as_ref()

@@ -1100,7 +1100,14 @@ impl ArrowReader {
         }) {
             return Ok(Some(n));
         }
-        use siglake_index::positions::phrases;
+        use siglake_index::positions::{phrases, presence};
+        if presence::enabled()
+            && let Some((property, field, rows)) =
+                Self::position_property(task, column, presence::PROPERTY)
+            && let Some(n) = presence::match_count(property, field, rows, predicate)
+        {
+            return Ok(Some(n));
+        }
         if phrases::enabled()
             && let Some((property, field, rows)) =
                 Self::position_property(task, column, phrases::PROPERTY)

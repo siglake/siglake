@@ -10,6 +10,7 @@ use std::collections::HashMap;
 mod classes;
 pub mod phrases;
 mod prefixes;
+pub mod presence;
 mod wildcards;
 pub use classes::{GroupClasses, PositionSource};
 
@@ -58,6 +59,7 @@ pub struct PositionBlob {
     pub bytes: Vec<u8>,
     pub frequencies: Option<crate::frequent::FrequencyBuilder>,
     pub phrases: Option<phrases::Summary>,
+    pub presence: Option<presence::Summary>,
 }
 
 #[derive(Default)]
@@ -90,6 +92,7 @@ pub struct PositionWriter {
     lengths: Vec<u32>,
     class_builder: Option<classes::ClassBuilder>,
     attachments: Vec<u8>,
+    presence: Option<presence::Summary>,
     compact: bool,
     phrase_builder: Option<phrases::Builder>,
     valid: bool,
@@ -108,6 +111,7 @@ impl PositionWriter {
             lengths: Vec::new(),
             class_builder: classes::enabled().then(classes::ClassBuilder::default),
             attachments: Vec::new(),
+            presence: presence::enabled().then(presence::Summary::default),
             compact: std::env::var("SIGLAKE_POSITIONAL_COMPACT_ENCODING").is_ok_and(|v| v == "1"),
             phrase_builder: phrases::enabled().then(phrases::Builder::default),
             valid: true,
@@ -225,6 +229,18 @@ impl PositionWriter {
                 },
             );
         }
+        if let Some(p) = self.presence.as_mut() {
+            if p.add(
+                &self.terms,
+                rows,
+                indexed_rows,
+                classes.as_ref().map(|c| c.weights.as_slice()),
+            )
+            .is_none()
+            {
+                self.presence = None;
+            }
+        }
         if let Some(p) = self.phrase_builder.as_mut() {
             if p.add(&self.terms, &self.lengths, classes.as_ref(), rows)
                 .is_none()
@@ -286,6 +302,7 @@ impl PositionWriter {
             },
             frequencies: self.frequencies,
             phrases: self.phrase_builder.and_then(|p| p.finish()),
+            presence: self.presence,
         })
     }
 }

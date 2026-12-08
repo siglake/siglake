@@ -1,0 +1,306 @@
+//! Exact word-set counts for recurring source rows. A file's first populated
+//! group chooses the alphabetic vocabulary. Every group contributes to the
+//! joint distribution, including rows containing none of the selected words.
+use super::{Occurrences, Predicate};
+use base64::Engine;
+use std::collections::HashMap;
+
+pub const PROPERTY: &str = "siglake.word-presence.v1";
+const LANES: usize = 12;
+const MAX_WORDS: usize = LANES * 64;
+const MAX_COMBINATIONS: usize = 8192;
+const MAX_RAW: usize = 1024 * 1024;
+const MAX_COMPRESSED: usize = 64 * 1024;
+type Bits = [u64; LANES];
+
+pub fn enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SIGLAKE_POSITIONAL_WORD_PRESENCE").is_ok_and(|v| v == "1"))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Summary {
+    words: Vec<String>,
+    counts: HashMap<Bits, u64>,
+    rows: u64,
+}
+
+impl Summary {
+    pub(super) fn add(
+        &mut self,
+        terms: &HashMap<String, Occurrences>,
+        rows: u32,
+        classes: u32,
+        weights: Option<&[u32]>,
+    ) -> Option<()> {
+        if self.words.is_empty() {
+            let mut candidates: Vec<_> = terms
+                .iter()
+                .filter(|(word, _)| {
+                    word.len() <= 64
+                        && word.chars().take(3).count() == 3
+                        && word.chars().all(char::is_alphabetic)
+                })
+                .collect();
+            let rank = |a: &(&String, &Occurrences), b: &(&String, &Occurrences)| {
+                b.1.documents.cmp(&a.1.documents).then_with(|| a.0.cmp(b.0))
+            };
+            if candidates.len() > MAX_WORDS {
+                candidates.select_nth_unstable_by(MAX_WORDS, rank);
+                candidates.truncate(MAX_WORDS);
+            }
+            self.words = candidates.into_iter().map(|(k, _)| k.to_owned()).collect();
+            self.words.sort_unstable();
+        }
+        let active: Vec<_> = self
+            .words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| Some((i / 64, 1u64 << (i % 64), &terms.get(w)?.points)))
+            .collect();
+        // Fixed windows keep temporary masks under 2 MiB on high-cardinality groups.
+        for start in (0..classes).step_by(16384) {
+            let end = classes.min(start.saturating_add(16384));
+            let mut masks = vec![[0; LANES]; (end - start) as usize];
+            for &(lane, bit, points) in &active {
+                let first = points.partition_point(|&(row, _)| row < start);
+                for &(row, _) in &points[first..] {
+                    if row >= end {
+                        break;
+                    }
+                    masks[(row - start) as usize][lane] |= bit;
+                }
+            }
+            for (i, mask) in masks.into_iter().enumerate() {
+                let n = weights.map_or(1, |w| u64::from(w[start as usize + i]));
+                *self.counts.entry(mask).or_default() += n;
+                if self.counts.len() > MAX_COMBINATIONS {
+                    return None;
+                }
+            }
+        }
+        self.rows = self.rows.checked_add(u64::from(rows))?;
+        Some(())
+    }
+
+    pub fn encode(&self, field: i32) -> Option<String> {
+        if field <= 0 || self.rows == 0 || self.words.is_empty() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&field.to_le_bytes());
+        bytes.extend_from_slice(&self.rows.to_le_bytes());
+        bytes.extend_from_slice(&(self.words.len() as u16).to_le_bytes());
+        for w in &self.words {
+            bytes.push(w.len() as u8);
+            bytes.extend_from_slice(w.as_bytes());
+        }
+        let mut counts: Vec<_> = self.counts.iter().collect();
+        counts.sort_unstable_by_key(|(m, _)| *m);
+        bytes.extend_from_slice(&(counts.len() as u16).to_le_bytes());
+        let lanes = self.words.len().div_ceil(64);
+        for (mask, count) in counts {
+            for word in &mask[..lanes] {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes.extend_from_slice(&count.to_le_bytes());
+        }
+        if bytes.len() > MAX_RAW {
+            return None;
+        }
+        let compressed = zstd::bulk::compress(&bytes, 3).ok()?;
+        if compressed.len() > MAX_COMPRESSED {
+            return None;
+        }
+        Some(format!(
+            "{:08x}.{}",
+            crc32fast::hash(&bytes),
+            base64::engine::general_purpose::STANDARD.encode(compressed)
+        ))
+    }
+}
+
+enum Selection {
+    All(Vec<(usize, u64)>),
+    Any(Vec<(usize, u64)>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    AndNot(Box<Self>, Box<Self>),
+}
+impl Selection {
+    fn new(p: &Predicate, words: &[&str]) -> Option<Self> {
+        match p {
+            Predicate::All(v) | Predicate::Any(v) if !v.is_empty() => {
+                let mut mask = [0u64; LANES];
+                for term in v {
+                    let i = words.binary_search(&term.as_str()).ok()?;
+                    mask[i / 64] |= 1u64 << (i % 64);
+                }
+                let lanes = mask
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, x)| *x != 0)
+                    .collect();
+                Some(if matches!(p, Predicate::All(_)) {
+                    Self::All(lanes)
+                } else {
+                    Self::Any(lanes)
+                })
+            }
+            Predicate::And(a, b) => Some(Self::And(
+                Box::new(Self::new(a, words)?),
+                Box::new(Self::new(b, words)?),
+            )),
+            Predicate::Or(a, b) => Some(Self::Or(
+                Box::new(Self::new(a, words)?),
+                Box::new(Self::new(b, words)?),
+            )),
+            Predicate::AndNot(a, b) => Some(Self::AndNot(
+                Box::new(Self::new(a, words)?),
+                Box::new(Self::new(b, words)?),
+            )),
+            _ => None,
+        }
+    }
+    fn matches(&self, mask: &Bits) -> bool {
+        match self {
+            Self::All(v) => v.iter().all(|&(i, bits)| mask[i] & bits == bits),
+            Self::Any(v) => v.iter().any(|&(i, bits)| mask[i] & bits != 0),
+            Self::And(a, b) => a.matches(mask) && b.matches(mask),
+            Self::Or(a, b) => a.matches(mask) || b.matches(mask),
+            Self::AndNot(a, b) => a.matches(mask) && !b.matches(mask),
+        }
+    }
+}
+
+pub fn match_count(property: &str, field: i32, rows: u64, predicate: &Predicate) -> Option<u64> {
+    if property.len() > MAX_COMPRESSED * 2
+        || !matches!(
+            predicate,
+            Predicate::All(_)
+                | Predicate::Any(_)
+                | Predicate::And(..)
+                | Predicate::Or(..)
+                | Predicate::AndNot(..)
+        )
+    {
+        return None;
+    }
+    let (crc, b64) = property.split_once('.')?;
+    let compressed = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let raw = zstd::bulk::decompress(&compressed, MAX_RAW).ok()?;
+    if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
+        return None;
+    }
+    let mut c = crate::Cursor::new(&raw);
+    if i32::from_le_bytes(c.take(4)?.try_into().ok()?) != field
+        || u64::from_le_bytes(c.take(8)?.try_into().ok()?) != rows
+    {
+        return None;
+    }
+    let n = usize::from(u16::from_le_bytes(c.take(2)?.try_into().ok()?));
+    if n == 0 || n > MAX_WORDS {
+        return None;
+    }
+    let mut words = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = usize::from(c.u8()?);
+        let word = std::str::from_utf8(c.take(len)?).ok()?;
+        if len == 0 || len > 64 || words.last().is_some_and(|last| last >= &word) {
+            return None;
+        }
+        words.push(word);
+    }
+    let selection = Selection::new(predicate, &words)?;
+    let masks = usize::from(u16::from_le_bytes(c.take(2)?.try_into().ok()?));
+    let lanes = n.div_ceil(64);
+    if masks > MAX_COMBINATIONS || c.remaining() != masks * (lanes + 1) * 8 {
+        return None;
+    }
+    let mut covered = 0u64;
+    let mut matched = 0u64;
+    for _ in 0..masks {
+        let mut mask = [0; LANES];
+        for word in &mut mask[..lanes] {
+            *word = u64::from_le_bytes(c.take(8)?.try_into().ok()?);
+        }
+        let count = u64::from_le_bytes(c.take(8)?.try_into().ok()?);
+        covered = covered.checked_add(count)?;
+        if selection.matches(&mask) {
+            matched = matched.checked_add(count)?;
+        }
+    }
+    (covered == rows).then_some(matched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_words_cover_each_weighted_row_once_across_groups() {
+        let mut terms = HashMap::<String, Occurrences>::new();
+        let names: Vec<_> = (0..175)
+            .map(|n| {
+                format!(
+                    "word{}{}",
+                    (b'a' + (n / 26) as u8) as char,
+                    (b'a' + (n % 26) as u8) as char
+                )
+            })
+            .collect();
+        for (i, w) in names.iter().enumerate() {
+            let postings = terms.entry(w.clone()).or_default();
+            postings.push((i % 2) as u32, 0);
+            postings.push((i % 2) as u32, 1);
+        }
+        let mut summary = Summary::default();
+        summary.add(&terms, 10, 3, Some(&[4, 3, 3])).unwrap();
+        let mut next = HashMap::<String, Occurrences>::new();
+        for (i, w) in ["later", names[0].as_str(), names[174].as_str()]
+            .into_iter()
+            .enumerate()
+        {
+            next.entry(w.into()).or_default().push(0, i as u32);
+        }
+        summary.add(&next, 2, 2, None).unwrap();
+        let encoded = summary.encode(7).unwrap();
+        let query = Predicate::All(vec![names[0].clone(), names[174].clone()]);
+        assert_eq!(match_count(&encoded, 7, 12, &query), Some(5));
+        let negative = Predicate::AndNot(
+            Box::new(query.clone()),
+            Box::new(Predicate::Any(vec![names[1].clone()])),
+        );
+        assert_eq!(match_count(&encoded, 7, 12, &negative), Some(5));
+        let both = Predicate::Any(vec![names[1].clone(), names[174].clone()]);
+        assert_eq!(match_count(&encoded, 7, 12, &both), Some(8));
+        assert_eq!(
+            match_count(&encoded, 7, 12, &Predicate::All(vec!["later".into()])),
+            None
+        );
+        assert_eq!(match_count(&encoded, 8, 12, &query), None);
+        assert_eq!(match_count(&encoded, 7, 11, &query), None);
+        let bad = format!("00000000.{}", encoded.split_once('.').unwrap().1);
+        assert_eq!(match_count(&bad, 7, 12, &query), None);
+    }
+
+    #[test]
+    fn vocabulary_after_empty_group_preserves_earlier_coverage() {
+        let mut summary = Summary::default();
+        summary.add(&HashMap::new(), 7, 1, Some(&[7])).unwrap();
+        let mut term = Occurrences::default();
+        term.push(0, 0);
+        summary
+            .add(&HashMap::from([("word".to_owned(), term)]), 1, 1, None)
+            .unwrap();
+        assert_eq!(
+            match_count(
+                &summary.encode(1).unwrap(),
+                1,
+                8,
+                &Predicate::All(vec!["word".into()])
+            ),
+            Some(1)
+        );
+    }
+}
