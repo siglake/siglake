@@ -6446,6 +6446,7 @@ dependencies = [
  "aho-corasick",
  "base64 0.22.1",
  "crc32fast",
+ "hashbrown 0.16.1",
  "serde",
  "serde_json",
  "siglake-bloom",

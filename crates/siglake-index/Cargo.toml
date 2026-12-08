@@ -12,6 +12,7 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 siglake-bloom = { workspace = true }
 crc32fast = { workspace = true }
+hashbrown = { version = "0.16", default-features = false }
 zstd = { workspace = true }
 tempfile = "3"
 

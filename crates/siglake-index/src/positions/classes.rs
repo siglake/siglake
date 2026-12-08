@@ -2,8 +2,9 @@
 //! queries use multiplicities. Ranking expands only the requested terms.
 use super::{Group, TermPostings};
 use crate::segmented::RangeSource;
+use hashbrown::HashTable;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 
 pub(super) fn enabled() -> bool {
     static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -13,25 +14,51 @@ pub(super) fn enabled() -> bool {
 const MAX_INTERN_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const MAX_GROUP_ROWS: u32 = 4 * 1024 * 1024;
 
+struct InternedText {
+    hash: u64,
+    start: u32,
+    end: u32,
+    id: u32,
+}
+
 #[derive(Default)]
 pub(super) struct ClassBuilder {
-    intern: HashMap<String, u32>,
+    intern: HashTable<InternedText>,
+    hasher: RandomState,
+    bytes: Vec<u8>,
     intern_bytes: usize,
     pub(super) map: Vec<u32>,
     pub weights: Vec<u32>,
 }
 impl ClassBuilder {
     pub fn add(&mut self, text: &str) -> bool {
-        if let Some(&id) = self.intern.get(text) {
-            self.map.push(id);
-            self.weights[id as usize] += 1;
+        let hash = self.hasher.hash_one(text);
+        self.add_hashed(text, hash)
+    }
+
+    fn add_hashed(&mut self, text: &str, hash: u64) -> bool {
+        if let Some(entry) = self.intern.find(hash, |entry| {
+            &self.bytes[entry.start as usize..entry.end as usize] == text.as_bytes()
+        }) {
+            self.map.push(entry.id);
+            self.weights[entry.id as usize] += 1;
             return false;
         }
         let id = self.weights.len() as u32;
         let cost = text.len().saturating_add(48);
         if self.intern_bytes.saturating_add(cost) <= MAX_INTERN_BYTES {
             self.intern_bytes += cost;
-            self.intern.insert(text.to_string(), id);
+            // The admission budget bounds both offsets. Each distinct text
+            // contributes one slice to the group's shared byte allocation.
+            let start = self.bytes.len() as u32;
+            self.bytes.extend_from_slice(text.as_bytes());
+            let entry = InternedText {
+                hash,
+                start,
+                end: self.bytes.len() as u32,
+                id,
+            };
+            self.intern.insert_unique(hash, entry, |e| e.hash);
         }
         self.weights.push(1);
         self.map.push(id);
@@ -246,4 +273,31 @@ pub(super) fn expand(
         *lengths = Some(map.iter().map(|&c| original[c as usize]).collect());
     }
     Some(())
+}
+
+#[cfg(test)]
+mod interning_tests {
+    use super::*;
+
+    #[test]
+    fn class_interning_compares_bytes_for_hash_collisions() {
+        let mut builder = ClassBuilder::default();
+        for (text, fresh) in [
+            ("a", true),
+            ("é", true),
+            ("", true),
+            ("a", false),
+            ("", false),
+            ("é", false),
+        ] {
+            assert_eq!(builder.add_hashed(text, 7), fresh);
+        }
+        assert_eq!(builder.map, [0, 1, 2, 0, 2, 1]);
+        assert_eq!(builder.weights, [2, 2, 2]);
+        builder.intern_bytes = MAX_INTERN_BYTES;
+        assert!(builder.add_hashed("new", 7));
+        assert!(builder.add_hashed("new", 7));
+        assert!(!builder.add_hashed("a", 7));
+        assert_eq!(builder.weights, [3, 2, 2, 1, 1]);
+    }
 }
