@@ -915,6 +915,41 @@ impl ArrowReader {
         Ok(None)
     }
 
+    /// Open one immutable file's positional index for a complete query.
+    /// Even a cold query can reuse the directory it just verified as it moves
+    /// between groups. Only the directory survives each bounded posting read.
+    pub async fn position_reader(
+        io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        bypass: bool,
+    ) -> Result<Option<PositionIndexReader>> {
+        let Some(binding) = Self::position_binding(io, task, column, bypass).await? else {
+            return Ok(None);
+        };
+        let mut directory = None;
+        let (outcome, _) = segmented_read_with_directory(
+            io,
+            &binding.path,
+            &binding.blob,
+            SegmentedDomain::PositionLayout(binding.records, &binding.layout),
+            None,
+            &RawPruneSpec::default(),
+            bypass,
+            Some(&mut directory),
+        )
+        .await?;
+        Ok(match (outcome, directory) {
+            (SegmentedOutcome::Count(_), Some(directory)) => Some(PositionIndexReader {
+                io: io.clone(),
+                binding,
+                directory,
+                bypass,
+            }),
+            _ => None,
+        })
+    }
+
     /// Verify the source, field, row domain and range directory before exposing
     /// per-group word counts to a snapshot-level ranking plan.
     pub async fn position_layout(
@@ -1261,6 +1296,92 @@ struct PositionBinding {
     records: u64,
 }
 
+/// Verified file binding and dictionary directory held for this query only.
+pub struct PositionIndexReader {
+    io: FileIO,
+    binding: PositionBinding,
+    directory: Arc<siglake_index::segmented::SegmentedDirectory>,
+    bypass: bool,
+}
+impl PositionIndexReader {
+    /// Physical Parquet groups in ascending file order.
+    pub fn groups(&self) -> &[siglake_index::positions::Group] {
+        &self.binding.layout
+    }
+
+    /// Occurrence ordinals and optional lengths for a single group.
+    pub async fn posting_block(
+        &self,
+        group: usize,
+        lookups: &[siglake_index::positions::WordLookup],
+        lengths: bool,
+        max_terms: usize,
+        max_occurrences: usize,
+    ) -> Result<Option<siglake_index::positions::PostingBlock>> {
+        let spec = RawPruneSpec {
+            all_terms: lookups.iter().map(|w| w.term.clone()).collect(),
+            ..Default::default()
+        };
+        let domain = SegmentedDomain::PostingBlock {
+            records: self.binding.records,
+            layout: self.groups(),
+            group,
+            lookups,
+            with_lengths: lengths,
+            max_terms,
+            max_occurrences,
+        };
+        Ok(match self.read(domain, &spec).await? {
+            SegmentedOutcome::PostingBlock(block) => Some(block),
+            _ => None,
+        })
+    }
+
+    /// Source-row membership for a strict word predicate in one group.
+    pub async fn matching_rows(
+        &self,
+        group: usize,
+        predicate: &siglake_index::positions::Predicate,
+        max_group_rows: usize,
+    ) -> Result<Option<siglake_index::positions::PhysicalRowSet>> {
+        let spec = RawPruneSpec {
+            all_terms: predicate.all_terms(),
+            ..Default::default()
+        };
+        let domain = SegmentedDomain::PhysicalRows {
+            records: self.binding.records,
+            layout: self.groups(),
+            group,
+            predicate,
+            max_group_rows,
+        };
+        Ok(match self.read(domain, &spec).await? {
+            SegmentedOutcome::PhysicalRows(rows) => Some(rows),
+            _ => None,
+        })
+    }
+
+    async fn read(
+        &self,
+        domain: SegmentedDomain<'_>,
+        spec: &RawPruneSpec,
+    ) -> Result<SegmentedOutcome> {
+        let mut directory = Some(Arc::clone(&self.directory));
+        let (outcome, _) = segmented_read_with_directory(
+            &self.io,
+            &self.binding.path,
+            &self.binding.blob,
+            domain,
+            None,
+            spec,
+            self.bypass,
+            Some(&mut directory),
+        )
+        .await?;
+        Ok(outcome)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SegmentedDomain<'a> {
     PositionLayout(u64, &'a [siglake_index::positions::Group]),
@@ -1340,6 +1461,29 @@ async fn segmented_read(
     spec: &RawPruneSpec,
     cache_bypass: bool,
 ) -> Result<(SegmentedOutcome, SegmentedReadCost)> {
+    segmented_read_with_directory(
+        file_io,
+        statistics_path,
+        blob_metadata,
+        domain,
+        groups,
+        spec,
+        cache_bypass,
+        None,
+    )
+    .await
+}
+
+async fn segmented_read_with_directory(
+    file_io: &FileIO,
+    statistics_path: &str,
+    blob_metadata: &crate::puffin::BlobMetadata,
+    domain: SegmentedDomain<'_>,
+    groups: Option<&[usize]>,
+    spec: &RawPruneSpec,
+    cache_bypass: bool,
+    mut local: Option<&mut Option<Arc<siglake_index::segmented::SegmentedDirectory>>>,
+) -> Result<(SegmentedOutcome, SegmentedReadCost)> {
     let puffin = PuffinReader::new(file_io.new_input(statistics_path)?);
     let range_reader = match puffin.blob_range_reader(blob_metadata).await {
         Ok(reader) => reader,
@@ -1352,9 +1496,14 @@ async fn segmented_read(
     };
     let source = siglake_index::segmented::StagedSource::new(range_reader.len());
     let offset = blob_metadata.offset();
-    let held = (!cache_bypass)
-        .then(|| segmented_directory_cache_get(statistics_path, offset))
-        .flatten();
+    let held = local
+        .as_deref()
+        .and_then(|d| d.as_ref().cloned())
+        .or_else(|| {
+            (!cache_bypass)
+                .then(|| segmented_directory_cache_get(statistics_path, offset))
+                .flatten()
+        });
     // Termination does not rest on this: a stage fills every range it asked
     // for, an unreadable one included, so the held set only grows and a blob
     // has finitely many ranges. It bounds a future reader that asked for
@@ -1384,6 +1533,10 @@ async fn segmented_read(
         }
         let misses = source.take_misses();
         if misses.is_empty() {
+            if let Some(slot) = local.take() {
+                *slot = directory;
+            }
+
             // A directory this lookup parsed is kept whatever the outcome: the
             // parse is what the next lookup on this blob should not repeat, and
             // a decline over one file's row groups says nothing about the next
@@ -1772,6 +1925,7 @@ fn segmented_directory_cache_put(
         directory,
         max_bytes,
     );
+    use siglake_index::segmented::SEGMENTED_BLOB_TYPE;
 }
 
 fn record_segmented_directory_drop(reason: &'static str) {
@@ -1925,7 +2079,6 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use futures::StreamExt;
-    use siglake_index::segmented::SEGMENTED_BLOB_TYPE;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use parquet::file::metadata::{

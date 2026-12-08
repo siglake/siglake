@@ -1,15 +1,16 @@
 //! Rank an immutable snapshot before reading the selected Parquet projections.
 use super::SiglakeStaticTableProvider;
+use crate::{filter_file_rows, FieldFilter};
 use anyhow::{ensure, Context, Result};
 use arrow::array::{Float64Array, UInt32Array};
 use arrow::compute::{concat_batches, take};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use futures::{stream, StreamExt, TryStreamExt};
-use iceberg::arrow::{ArrowReader, ArrowReaderBuilder};
+use iceberg::arrow::{ArrowReader, ArrowReaderBuilder, PositionIndexReader};
 use iceberg::io::FileIO;
 use iceberg::scan::FileScanTask;
-use siglake_index::positions::{Group, WordLookup};
+use siglake_index::positions::WordLookup;
 use siglake_index::ranking::{collect_block, Corpus, Hit, RankQuery, TopK};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -24,17 +25,19 @@ async fn file_statistics(
     column: &str,
     words: &[String],
     bypass: bool,
-) -> Result<Option<(Vec<Group>, Corpus)>> {
-    let Some(layout) = ArrowReader::position_layout(io, task, column, bypass).await? else {
+) -> Result<Option<(PositionIndexReader, Corpus, BTreeMap<String, u32>)>> {
+    let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {
         return Ok(None);
     };
     let summaries = ArrowReader::position_word_statistics(task, column, words)
         .unwrap_or_else(|| vec![None; words.len()]);
     let mut known = BTreeMap::new();
     let mut missing = Vec::new();
+    let mut maxima = BTreeMap::new();
     for (word, st) in words.iter().zip(summaries) {
         if let Some(st) = st {
             known.insert(word.clone(), st.document_frequency);
+            maxima.insert(word.clone(), st.max_tf);
         } else {
             missing.push(WordLookup {
                 term: word.clone(),
@@ -43,7 +46,7 @@ async fn file_statistics(
         }
     }
     let mut corpus = Corpus::default();
-    for (i, group) in layout.iter().enumerate() {
+    for (i, group) in reader.groups().iter().enumerate() {
         if missing.is_empty() {
             let Some(tokens) = group.tokens else {
                 return Ok(None);
@@ -57,18 +60,9 @@ async fn file_statistics(
                 .checked_add(tokens)
                 .context("word count overflow")?;
         } else {
-            let Some(block) = ArrowReader::position_posting_block(
-                io,
-                task,
-                column,
-                i,
-                &missing,
-                false,
-                MAX_EXPANSION,
-                MAX_OCCURRENCES,
-                bypass,
-            )
-            .await?
+            let Some(block) = reader
+                .posting_block(i, &missing, false, MAX_EXPANSION, MAX_OCCURRENCES)
+                .await?
             else {
                 return Ok(None);
             };
@@ -83,39 +77,79 @@ async fn file_statistics(
         return Ok(None);
     }
     corpus.document_frequency.extend(known);
-    Ok(Some((layout, corpus)))
+    Ok(Some((reader, corpus, maxima)))
 }
 
 async fn score_file(
     io: &FileIO,
-    job: (usize, &FileScanTask, &[Group]),
-    column: &str,
+    job: (usize, &FileScanTask, &PositionIndexReader),
     query: &RankQuery,
     lookups: &[WordLookup],
     corpus: &Corpus,
     k: usize,
     lengths: bool,
     bypass: bool,
+    filters: &[FieldFilter],
+    ceiling: f64,
+    cutoff: Option<Hit>,
 ) -> Result<Option<Vec<Hit>>> {
-    let (file, task, layout) = job;
+    let (file, task, reader) = job;
     let mut top = TopK::new(k);
-    for i in 0..layout.len() {
-        let Some(block) = ArrowReader::position_posting_block(
-            io,
-            task,
-            column,
-            i,
-            lookups,
-            lengths,
-            MAX_EXPANSION,
-            MAX_OCCURRENCES,
-            bypass,
-        )
-        .await?
+    let mut first_row = 0u64;
+    for (i, group) in reader.groups().iter().enumerate() {
+        let best = Hit {
+            score: ceiling,
+            file,
+            row: first_row,
+        };
+        if cutoff.is_some_and(|h| best <= h) || top.cutoff().is_some_and(|h| best <= h) {
+            break;
+        }
+        first_row = first_row
+            .checked_add(u64::from(group.rows))
+            .context("invalid group boundary")?;
+
+        let Some(block) = reader
+            .posting_block(i, lookups, lengths, MAX_EXPANSION, MAX_OCCURRENCES)
+            .await?
         else {
             return Ok(None);
         };
-        if collect_block(query, corpus, &block, file, lengths, None, &mut top).is_none() {
+        let mask = if filters.is_empty() {
+            None
+        } else {
+            let Some(rows) = query.candidate_ordinals(&block) else {
+                return Ok(None);
+            };
+            let Some(eligible) = filter_file_rows(io, task, &rows, filters, bypass).await? else {
+                return Ok(None);
+            };
+            if eligible.is_empty() {
+                continue;
+            }
+            let mut mask = vec![false; block.rows as usize];
+            for ordinal in eligible {
+                let local = ordinal
+                    .checked_sub(block.first_row)
+                    .and_then(|r| usize::try_from(r).ok())
+                    .context("invalid document filter ordinal")?;
+                *mask
+                    .get_mut(local)
+                    .context("document filter ordinal outside posting group")? = true;
+            }
+            Some(mask)
+        };
+        if collect_block(
+            query,
+            corpus,
+            &block,
+            file,
+            lengths,
+            mask.as_deref(),
+            &mut top,
+        )
+        .is_none()
+        {
             return Ok(None);
         }
     }
@@ -134,6 +168,7 @@ impl SiglakeStaticTableProvider {
         k: usize,
         lengths: bool,
         bypass: bool,
+        filters: &[FieldFilter],
     ) -> Result<Option<RecordBatch>> {
         if k > 2048 || fields.iter().any(|s| s == "score") {
             return Ok(None);
@@ -175,12 +210,14 @@ impl SiglakeStaticTableProvider {
             .try_collect::<Vec<_>>()
             .await?;
         let mut layouts = Vec::with_capacity(results.len());
+        let mut maxima = Vec::with_capacity(results.len());
         let mut corpus = Corpus::default();
         for result in results {
-            let Some((layout, st)) = result else {
+            let Some((layout, st, maximum)) = result else {
                 return Ok(None);
             };
             layouts.push(layout);
+            maxima.push(maximum);
             corpus.documents = corpus
                 .documents
                 .checked_add(st.documents)
@@ -197,28 +234,59 @@ impl SiglakeStaticTableProvider {
             }
         }
         let mut top = TopK::new(k);
-        let mut scoring = Vec::with_capacity(tasks.len());
-        for (i, task) in tasks.iter().enumerate() {
-            scoring.push(score_file(
-                &io,
-                (i, task, &layouts[i]),
-                column,
-                query,
-                &lookups,
-                &corpus,
-                k,
-                lengths,
-                bypass,
-            ));
+        let mut priority = Vec::with_capacity(tasks.len());
+        for (i, layout) in layouts.iter().enumerate() {
+            let longest = layout.groups().iter().map(|g| g.stride).max().unwrap_or(0);
+            let bound = query
+                .score_ceiling(&corpus, lengths, &|word| {
+                    maxima[i].get(word).copied().unwrap_or(longest)
+                })
+                .unwrap_or(f64::INFINITY);
+            priority.push(Hit {
+                score: bound,
+                file: i,
+                row: 0,
+            });
         }
-        let mut partial = stream::iter(scoring).buffer_unordered(PARALLEL_FILES);
-        while let Some(result) = partial.try_next().await? {
-            let Some(hits) = result else {
-                return Ok(None);
-            };
-            for h in hits {
-                top.offer(h);
+        priority.sort_unstable_by(|a, b| b.cmp(a));
+        // Obtain a real cutoff from the most promising file, then fan out
+        // only to files whose upper bound can still enter the global top-k.
+        let mut next = 0;
+        while next < priority.len() {
+            let width = if next == 0 { 1 } else { PARALLEL_FILES };
+            let end = (next + width).min(priority.len());
+            let cutoff = top.cutoff();
+            let mut scoring = Vec::with_capacity(width);
+            for bound in &priority[next..end] {
+                if cutoff.is_some_and(|hit| *bound <= hit) {
+                    break;
+                }
+                let i = bound.file;
+                scoring.push(score_file(
+                    &io,
+                    (i, &tasks[i], &layouts[i]),
+                    query,
+                    &lookups,
+                    &corpus,
+                    k,
+                    lengths,
+                    bypass,
+                    filters,
+                    bound.score,
+                    cutoff,
+                ));
             }
+            if scoring.is_empty() {
+                break;
+            }
+            let mut partial = stream::iter(scoring).buffer_unordered(PARALLEL_FILES);
+            while let Some(result) = partial.try_next().await? {
+                let Some(hits) = result else { return Ok(None) };
+                for hit in hits {
+                    top.offer(hit);
+                }
+            }
+            next = end;
         }
         let hits = top.into_sorted();
         if hits.is_empty() {

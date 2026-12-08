@@ -55,6 +55,7 @@ mod predicate_visitor;
 mod projection;
 mod pruning;
 pub use pruning::{
+    PositionIndexReader,
     PARSED_INDEX_CACHE_DROP_REASONS, PARSED_INDEX_CACHE_OUTCOMES,
     SEGMENTED_DIRECTORY_CACHE_DROP_REASONS, SEGMENTED_DIRECTORY_CACHE_OUTCOMES,
     TEXT_INDEX_STARTUP_STAGES, TEXT_INDEX_STORAGE_FORMS, ParsedIndexCacheFootprint,

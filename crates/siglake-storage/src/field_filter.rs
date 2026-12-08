@@ -11,7 +11,8 @@ use iceberg::io::FileIO;
 use iceberg::scan::{FileScanTask, ScanFieldBounds};
 use std::ops::Bound;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FieldFilter {
     Utf8Equals {
         column: String,
@@ -25,7 +26,7 @@ pub enum FieldFilter {
     },
 }
 impl FieldFilter {
-    fn column(&self) -> &str {
+    pub fn column(&self) -> &str {
         match self {
             Self::Utf8Equals { column, .. } | Self::TimestampRange { column, .. } => column,
         }

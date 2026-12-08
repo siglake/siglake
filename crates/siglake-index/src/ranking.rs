@@ -53,6 +53,100 @@ impl RankQuery {
         })
     }
 
+    /// A purely negative or optional expression may match a row with no
+    /// requested word. Such a row must participate in document filtering.
+    fn matches_without_words(&self) -> bool {
+        match self {
+            Self::Boolean {
+                required,
+                optional,
+                excluded,
+                minimum_optional,
+            } => {
+                required.iter().all(Self::matches_without_words)
+                    && !excluded.iter().any(Self::matches_without_words)
+                    && optional
+                        .iter()
+                        .filter(|q| q.matches_without_words())
+                        .count()
+                        >= *minimum_optional
+            }
+            _ => false,
+        }
+    }
+
+    /// Sorted file ordinals containing every possible match. Exact scoring
+    /// is still applied after evaluating other fields on these candidates.
+    pub fn candidate_ordinals(&self, block: &PostingBlock) -> Option<Vec<u64>> {
+        let end = block.first_row.checked_add(u64::from(block.rows))?;
+        if self.matches_without_words() {
+            return Some((block.first_row..end).collect());
+        }
+        let mut seen = vec![false; block.rows as usize];
+        for postings in checked_terms(block)?.values() {
+            for ordinal in *postings {
+                seen[(*ordinal / block.stride) as usize] = true;
+            }
+        }
+        Some(
+            seen.into_iter()
+                .zip(block.first_row..end)
+                .filter_map(|(hit, row)| hit.then_some(row))
+                .collect(),
+        )
+    }
+
+    /// Upper bound for any row in a file, using the same score expression
+    /// and a proven maximum frequency for each word. A phrase cannot occur
+    /// more often than its least frequent constituent.
+    pub fn score_ceiling(
+        &self,
+        corpus: &Corpus,
+        lengths: bool,
+        maximum: &impl Fn(&str) -> u32,
+    ) -> Option<f64> {
+        match self {
+            Self::Word(term) => {
+                Self::ceiling_terms(std::slice::from_ref(term), corpus, lengths, maximum)
+            }
+            Self::Phrase(terms) => Self::ceiling_terms(terms, corpus, lengths, maximum),
+            Self::Prefix(_) => Some(1.0),
+            Self::Boolean {
+                required, optional, ..
+            } => {
+                let mut sum = 0.0;
+                for clause in required.iter().chain(optional) {
+                    sum += clause.score_ceiling(corpus, lengths, maximum)?;
+                }
+                Some(sum)
+            }
+        }
+    }
+
+    fn ceiling_terms(
+        terms: &[String],
+        corpus: &Corpus,
+        lengths: bool,
+        maximum: &impl Fn(&str) -> u32,
+    ) -> Option<f64> {
+        let mut weight = 0.0;
+        let mut tf = u32::MAX;
+        for term in terms {
+            weight += corpus.weight(term)?;
+            tf = tf.min(maximum(term));
+        }
+        if tf == 0 {
+            return Some(0.0);
+        }
+        // At very high TF adjacent scores can round to the same float;
+        // use the asymptote rounded upward as a conservative bound.
+        if tf > 65_535 {
+            return Some((weight * 2.2).next_up());
+        }
+        let average = corpus.tokens as f64 / corpus.documents as f64;
+        bm25(tf.into(), if lengths { 0 } else { 1 }, average, weight)
+    }
+
     pub fn phrase(text: &str) -> Option<Self> {
         let mut terms: Vec<_> = words(text).map(|w| fold(w).into_owned()).collect();
         match terms.len() {
@@ -226,6 +320,11 @@ impl TopK {
         } else if self.heap.peek().is_some_and(|last| hit > last.0) {
             *self.heap.peek_mut().unwrap() = Reverse(hit);
         }
+    }
+    pub fn cutoff(&self) -> Option<Hit> {
+        (self.heap.len() == self.limit)
+            .then(|| self.heap.peek().map(|hit| hit.0))
+            .flatten()
     }
     pub fn into_sorted(self) -> Vec<Hit> {
         self.heap
@@ -460,6 +559,51 @@ mod tests {
             ],
         }
     }
+    #[test]
+    fn candidate_masks_and_file_ceilings_preserve_exclusions_and_ties() {
+        let block = block();
+        let word = RankQuery::Word("a".into());
+        let mut corpus = Corpus::default();
+        corpus.observe(&block, &word.lookups()).unwrap();
+        let inverted = RankQuery::Boolean {
+            required: vec![],
+            optional: vec![],
+            excluded: vec![word.clone()],
+            minimum_optional: 0,
+        };
+        assert_eq!(
+            inverted.candidate_ordinals(&block).unwrap(),
+            vec![100, 101, 102, 103]
+        );
+        let phrase = RankQuery::Phrase(vec!["a".into(), "a".into()]);
+        for q in [word, phrase, inverted] {
+            let bound = q.score_ceiling(&corpus, false, &|_| 3).unwrap();
+            let mut top = TopK::new(2);
+            collect_block(&q, &corpus, &block, 1, false, None, &mut top).unwrap();
+            assert!(top.into_sorted().iter().all(|h| h.score <= bound));
+        }
+        let mut tied = TopK::new(1);
+        tied.offer(Hit {
+            score: 1.0,
+            file: 2,
+            row: 10,
+        });
+        assert!(
+            Hit {
+                score: 1.0,
+                file: 2,
+                row: 11
+            } < tied.cutoff().unwrap()
+        );
+        assert!(
+            Hit {
+                score: 1.0,
+                file: 1,
+                row: 999
+            } > tied.cutoff().unwrap()
+        );
+    }
+
     #[test]
     fn uses_global_distinct_df_and_overlapping_phrase_tf() {
         let b = block();
