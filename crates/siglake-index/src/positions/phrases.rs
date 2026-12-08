@@ -108,6 +108,8 @@ impl GroupDictionary {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Summary {
     #[serde(skip)]
+    times: Option<std::sync::Arc<super::phrase_time::Summary>>,
+    #[serde(skip)]
     groups: Option<std::sync::Arc<Vec<(u32, Vec<u32>)>>>,
     field: i32,
     rows: u64,
@@ -137,6 +139,12 @@ impl Summary {
             base64::engine::general_purpose::STANDARD.encode(compressed)
         ))
     }
+    pub fn encode_times(&self, field: i32) -> Option<String> {
+        self.times
+            .as_ref()?
+            .encode(field, self.rows, &self.sequences)
+    }
+
     /// Additional per-row-group counts, bound to the exact candidate dictionary.
     pub fn encode_groups(&self, field: i32) -> Option<String> {
         let groups = self.groups.as_deref()?;
@@ -284,6 +292,7 @@ impl Builder {
         lengths: &[u32],
         classes: Option<&ClassBuilder>,
         rows: u32,
+        time: Option<super::phrase_time::Projection>,
     ) -> Option<()> {
         let mut starts = Vec::with_capacity(lengths.len() + 1);
         starts.push(0usize);
@@ -314,11 +323,24 @@ impl Builder {
         }) {
             self.summary.groups = None;
         }
-        let previous = self
-            .summary
-            .groups
-            .as_ref()
-            .map(|_| self.summary.counts.clone());
+        let mut temporal = if self.summary.rows == 0 || self.summary.times.is_some() {
+            time.and_then(|t| {
+                super::phrase_time::Group::new(
+                    t,
+                    classes.map(|c| (c.map.as_slice(), c.weights.len())),
+                    rows,
+                    self.summary.counts.len(),
+                )
+            })
+        } else {
+            None
+        };
+        if temporal.is_none() {
+            self.summary.times = None;
+        }
+        let previous = (self.summary.groups.is_some()
+            || temporal.as_ref().is_some_and(|t| t.uniform()))
+        .then(|| self.summary.counts.clone());
         let ac = self.ac.as_ref()?;
         let anchors: HashMap<_, _> = self
             .summary
@@ -329,6 +351,8 @@ impl Builder {
             .collect();
         let mut seen = vec![usize::MAX; self.summary.sequences.len()];
         let mut doc = String::new();
+        // Homogeneous groups use the accumulated whole-group frequencies once.
+        let mut split = temporal.as_mut().filter(|group| !group.uniform());
         for (r, b) in starts.windows(2).enumerate() {
             doc.clear();
             doc.push(' ');
@@ -348,12 +372,27 @@ impl Builder {
                 }
                 seen[i] = r;
                 self.summary.counts[i] += weight;
+                if let Some(group) = split.as_deref_mut() {
+                    group.mark(r, i);
+                }
                 if let Some(bins) = &mut self.summary.masks[i] {
                     *bins.entry(mask).or_default() += weight;
                     if bins.len() > 64 {
                         self.summary.masks[i] = None;
                     }
                 }
+            }
+        }
+        if let Some(group) = temporal {
+            let state = self
+                .summary
+                .times
+                .get_or_insert_with(|| std::sync::Arc::new(Default::default()));
+            if std::sync::Arc::make_mut(state)
+                .merge(group, previous.as_deref(), &self.summary.counts)
+                .is_none()
+            {
+                self.summary.times = None;
             }
         }
         if let (Some(groups), Some(previous)) = (&mut self.summary.groups, previous) {
@@ -373,6 +412,35 @@ impl Builder {
     pub fn finish(self) -> Option<Summary> {
         self.ac.map(|_| self.summary)
     }
+}
+
+pub fn time_counts(
+    property: &str,
+    times: &str,
+    word: i32,
+    rows: u64,
+    predicate: &Predicate,
+    time: i32,
+    width: i64,
+    origin: i64,
+) -> Option<BTreeMap<i64, u64>> {
+    let Predicate::Phrase(terms) = predicate else {
+        return None;
+    };
+    let s = Summary::decode(property, word, rows)?;
+    let key = terms.join(" ");
+    let term = s.sequences.iter().position(|p| *p == key)?;
+    super::phrase_time::counts(
+        times,
+        word,
+        rows,
+        &s.sequences,
+        term,
+        s.counts[term],
+        time,
+        width,
+        origin,
+    )
 }
 
 /// Validate the full physical group domain before accepting a selected phrase's counts.

@@ -186,6 +186,34 @@ impl Builder {
             0
         }
     }
+    pub(crate) fn time_runs(&self, rows: u32) -> Option<crate::positions::phrase_time::Projection> {
+        let (field, width) = self.time?;
+        if self.pending_time != 0 || self.physical.len() != rows as usize {
+            return None;
+        }
+        let dimension = self.dimensions.last()?;
+        let shift = (self.dimensions.len() - 1) * 8;
+        let mut ends = Vec::<(i64, usize)>::new();
+        let mut last = 0;
+        for (i, &values) in self.physical.iter().enumerate() {
+            let code = ((values >> shift) & 255) as usize;
+            if code == 0 {
+                return None;
+            }
+            if code != last {
+                if ends.len() >= 32 {
+                    return None;
+                }
+                let bucket = dimension.values.get(code - 1)?.parse().ok()?;
+                if let Some(previous) = ends.last_mut() {
+                    previous.1 = i;
+                }
+                ends.push((bucket, rows as usize));
+                last = code;
+            }
+        }
+        Some(crate::positions::phrase_time::Projection { field, width, ends })
+    }
     pub(super) fn add_masks(
         &mut self,
         rows: u32,
@@ -747,6 +775,31 @@ mod tests {
             .append(1, Vec::<std::iter::Empty<Option<&str>>>::new())
             .unwrap();
         assert!(incomplete.add_masks(1, &[0], None, None).is_none());
+    }
+
+    #[test]
+    fn physical_time_runs_require_complete_non_null_bounded_values() {
+        let make = |timestamps: &[Option<i64>]| {
+            let mut facet = Builder::new(&[19]).unwrap();
+            facet.time_dimension(19, 60).unwrap();
+            let rows = timestamps.len();
+            facet
+                .append(rows, Vec::<std::iter::Empty<Option<&str>>>::new())
+                .unwrap();
+            assert!(facet.time_runs(rows as u32).is_none());
+            facet
+                .append_time(rows, 1, timestamps.iter().copied())
+                .unwrap();
+            facet
+        };
+        let facet = make(&[Some(-1), Some(-30), Some(4), Some(1), Some(-24)]);
+        let runs = facet.time_runs(5).unwrap();
+        assert_eq!((runs.field, runs.width), (19, 60));
+        assert_eq!(runs.ends, [(-60, 2), (0, 4), (-60, 5)]);
+        assert!(facet.time_runs(4).is_none());
+        assert!(make(&[Some(0), None]).time_runs(2).is_none());
+        let scattered: Vec<_> = (0..33).map(|i| Some(60 * (i % 2))).collect();
+        assert!(make(&scattered).time_runs(33).is_none());
     }
 
     #[test]

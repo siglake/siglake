@@ -13158,6 +13158,16 @@ async fn write_segmented_puffin_sidecar(
                     siglake_index::positions::phrases::PROPERTY.to_owned(),
                     encoded,
                 );
+                if let Some(times) = index
+                    .phrases
+                    .as_ref()
+                    .and_then(|s| s.encode_times(field_id))
+                {
+                    properties.insert(
+                        siglake_index::positions::phrase_time::PROPERTY.to_owned(),
+                        times,
+                    );
+                }
                 if let Some(groups) = index
                     .phrases
                     .as_ref()

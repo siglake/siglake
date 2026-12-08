@@ -858,8 +858,28 @@ impl ArrowReader {
         width: i64,
         origin: i64,
     ) -> Option<std::collections::BTreeMap<i64, u64>> {
-        let (properties, field, rows) =
-            Self::bound_position_properties(task, column, siglake_index::frequent::facets::PROPERTY)?;
+        if matches!(predicate, siglake_index::positions::Predicate::Phrase(_)) {
+            let (properties, word, rows) = Self::bound_position_properties(
+                task,
+                column,
+                siglake_index::positions::phrase_time::PROPERTY,
+            )?;
+            return siglake_index::positions::phrases::time_counts(
+                properties.get(siglake_index::positions::phrases::PROPERTY)?,
+                properties.get(siglake_index::positions::phrase_time::PROPERTY)?,
+                word,
+                rows,
+                predicate,
+                time_id,
+                width,
+                origin,
+            );
+        }
+        let (properties, field, rows) = Self::bound_position_properties(
+            task,
+            column,
+            siglake_index::frequent::facets::PROPERTY,
+        )?;
         siglake_index::frequent::facets::time_counts(
             properties.get(siglake_index::frequent::facets::PROPERTY)?,
             properties.get(siglake_index::frequent::PROPERTY)?,

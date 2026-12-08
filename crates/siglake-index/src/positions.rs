@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use siglake_bloom::full_text::{fold, words};
 use std::collections::HashMap;
 mod classes;
+pub mod phrase_time;
 pub mod phrases;
 mod prefixes;
 pub mod presence;
@@ -256,6 +257,14 @@ impl PositionWriter {
             self.terms.clear();
             return;
         }
+        let time = if self.phrase_builder.is_some() && phrase_time::enabled() {
+            self.frequencies
+                .as_ref()
+                .and_then(|f| f.facets.as_ref())
+                .and_then(|f| f.time_runs(rows))
+        } else {
+            None
+        };
         if let Some(frequencies) = self.frequencies.as_mut() {
             if let Some(classes) = &classes {
                 for points in self.terms.values_mut() {
@@ -318,7 +327,7 @@ impl PositionWriter {
             }
         }
         if let Some(p) = self.phrase_builder.as_mut() {
-            if p.add(&self.terms, &self.lengths, classes.as_ref(), rows)
+            if p.add(&self.terms, &self.lengths, classes.as_ref(), rows, time)
                 .is_none()
             {
                 self.phrase_builder = None;
