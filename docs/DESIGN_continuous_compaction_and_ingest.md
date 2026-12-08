@@ -597,6 +597,33 @@ CPU-offload experiment, not a default-concurrency increase. The registered
 follow-up uses the final owned-guard prototype, ARM release qualification and
 interleaved two-worker controls on the same host and sealed seed.
 
+The full-load capture at 968.86 million committed rows records 15,861.52
+seconds of expiry against 27,524.16 completed loop seconds (57.6%). Since the
+earlier 539.86-million-row capture, the increments are 11,279.62 and 16,418.93
+seconds respectively (68.7%). These are nested wall timers, not CPU shares.
+They show why the smaller replay's CPU improvement cannot be extrapolated to
+the whole load; faster draining also changes the frequency of maintenance.
+
+The next metadata experiment should keep the retention policy fixed:
+
+- Reuse S3 operators within one immutable storage configuration and credential
+  identity. The existing signer caches credentials, but constructing a new
+  operator for each storage operation creates a new signer. Qualify expiration,
+  refresh failures, aliases, endpoint isolation and serialization before raising
+  metadata request concurrency.
+- Cache bounded, immutable manifest contents or their alive-file sets, keyed by
+  table/storage identity and immutable object identity. Do not cache a table's
+  mutable union of reachable files across commits. Recompute that union from
+  the refreshed retained-snapshot set on every transaction retry.
+- Deduplicate requests and bound concurrent manifest-list/manifest reads. A
+  partial traversal or read failure must never become proof that an index is
+  obsolete. A fast path may stop once all candidate statistics are proved live;
+  retirement still requires examining every relevant retained reference.
+- Test retained old snapshots, mixed live/retired statistics, unknown blob
+  formats, missing properties, concurrent commits and failed reads. Measure
+  metadata requests, provider loads, wall time, memory and retry counts against
+  the identical frozen history. Then qualify total load-to-settlement time.
+
 ### Proposed adaptive policy
 
 Start with an opt-in mode and an explicit maximum. Preserve fixed-concurrency
