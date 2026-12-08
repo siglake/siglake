@@ -547,16 +547,24 @@ pub fn classify(plan: &LogicalPlan) -> DistPlan {
 /// (at least one scan, every scan the same name). `None` for joins across
 /// different relations or no-table queries.
 fn scanned_table(plan: &LogicalPlan) -> Option<String> {
-    fn collect<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a str>) {
+    fn collect<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a str>) -> Option<()> {
         if let LogicalPlan::TableScan(ts) = plan {
+            // Ranking uses document frequencies from the complete snapshot.
+            // Independent per-shard scores cannot be merged by ordinary scan fan-out.
+            if datafusion::datasource::source_as_provider(&ts.source)
+                .is_ok_and(|p| p.as_any().is::<crate::ranked::RankedTable>())
+            {
+                return None;
+            }
             out.push(ts.table_name.table());
         }
         for input in plan.inputs() {
-            collect(input, out);
+            collect(input, out)?;
         }
+        Some(())
     }
     let mut tables = Vec::new();
-    collect(plan, &mut tables);
+    collect(plan, &mut tables)?;
     let first = *tables.first()?;
     tables
         .iter()

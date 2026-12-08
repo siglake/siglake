@@ -24,6 +24,7 @@ pub mod error;
 pub mod format;
 mod health;
 pub mod hot_cache;
+pub mod ranked;
 mod indexes_routes;
 pub mod jaeger_limits;
 mod jaeger_routes;

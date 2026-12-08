@@ -37,6 +37,7 @@ pub use query_provider::{
     ScanSettle, ScanShard, SiglakeIcebergTableScan, SiglakeStaticTableProvider,
     CANONICAL_EVENT_TIME_FIELD, FILE_ATTRIBUTION_CAP, UNATTRIBUTED_QUERY_EXECUTION_ID,
 };
+pub use siglake_index::ranking;
 pub use siglake_index::positions::Predicate as PositionPredicate;
 
 /// Arrow field-metadata key carrying the configured text tokenizer name for a

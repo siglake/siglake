@@ -26,6 +26,7 @@ use siglake_bloom::{normalize_query_term, Tokenizer};
 
 pub mod frequent;
 pub mod positions;
+pub mod ranking;
 pub mod segmented;
 pub mod spill;
 

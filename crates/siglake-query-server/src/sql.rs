@@ -10271,9 +10271,9 @@ async fn register_tables_for_query_with_bindings(
     bindings: &HashMap<String, siglake_storage::iceberg::QualifiedAttrRewrite>,
 ) -> Result<usize, ApiError> {
     let Some(tables) = referenced_tables(query) else {
-        return register_all_tables(ice, ctx).await;
+        return register_all_for_sql(ice, ctx, query).await;
     };
-    register_selected_tables(ice, ctx, &tables, bindings)
+    register_selected_tables(ice, ctx, &tables, bindings, query)
         .await
         .map_err(registration_error_to_api)
 }
@@ -10284,7 +10284,7 @@ async fn register_tables_for_rewritten_query(
     query: &RewrittenQuery,
 ) -> Result<usize, ApiError> {
     if let Some(tables) = query.table_references.as_deref() {
-        return register_selected_tables(ice, ctx, tables, &query.attr_rewrite_bindings)
+        return register_selected_tables(ice, ctx, tables, &query.attr_rewrite_bindings, &query.sql)
             .await
             .map_err(registration_error_to_api);
     }
@@ -10299,11 +10299,11 @@ async fn register_tables_for_query_batch(
     bindings: &HashMap<String, siglake_storage::iceberg::QualifiedAttrRewrite>,
 ) -> anyhow::Result<usize> {
     let Some(tables) = referenced_tables(query) else {
-        return register_all_tables(ice, ctx)
+        return register_all_for_sql(ice, ctx, query)
             .await
             .map_err(|e| anyhow::anyhow!(e.msg));
     };
-    register_selected_tables(ice, ctx, &tables, bindings).await
+    register_selected_tables(ice, ctx, &tables, bindings, query).await
 }
 
 async fn register_tables_for_rewritten_query_batch(
@@ -10312,9 +10312,24 @@ async fn register_tables_for_rewritten_query_batch(
     query: &RewrittenQuery,
 ) -> anyhow::Result<usize> {
     if let Some(tables) = query.table_references.as_deref() {
-        return register_selected_tables(ice, ctx, tables, &query.attr_rewrite_bindings).await;
+        return register_selected_tables(ice, ctx, tables, &query.attr_rewrite_bindings, &query.sql).await;
     }
     register_tables_for_query_batch(ice, ctx, &query.sql, &query.attr_rewrite_bindings).await
+}
+
+async fn register_all_for_sql(
+    ice: &siglake_storage::iceberg::IcebergContext,
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<usize, ApiError> {
+    let count = register_all_tables(ice, ctx).await?;
+    if crate::ranked::is_requested(sql) {
+        let catalog = ctx.state().config_options().catalog.clone();
+        if let Some(schema) = ctx.catalog(&catalog.default_catalog).and_then(|c| c.schema(&catalog.default_schema)) {
+            crate::ranked::register(ctx, &schema.table_names()).await.map_err(ApiError::internal)?;
+        }
+    }
+    Ok(count)
 }
 
 async fn register_selected_tables(
@@ -10322,6 +10337,7 @@ async fn register_selected_tables(
     ctx: &SessionContext,
     tables: &[String],
     bindings: &HashMap<String, siglake_storage::iceberg::QualifiedAttrRewrite>,
+    sql: &str,
 ) -> anyhow::Result<usize> {
     for table in tables {
         if let Some(binding) = bindings.get(table) {
@@ -10340,6 +10356,9 @@ async fn register_selected_tables(
                 }
             }
         }
+    }
+    if crate::ranked::is_requested(sql) {
+        crate::ranked::register(ctx, tables).await?;
     }
     crate::udfs::register_udfs(ctx);
     metrics::histogram!("siglake_query_registered_tables").record(tables.len() as f64);
@@ -11722,6 +11741,13 @@ fn collect_tables_from_table_factor(
     out: &mut std::collections::BTreeSet<String>,
 ) {
     match factor {
+        TableFactor::Table { name, args: Some(args), .. } if name.to_string().eq_ignore_ascii_case("rank_text") => {
+            if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlAstExpr::Value(value)))) = args.args.first() {
+                if let SqlValue::SingleQuotedString(table) = &value.value {
+                    out.insert(table.clone());
+                }
+            }
+        }
         TableFactor::Table { name, .. } => {
             if let Some(last) = object_name_tail(&name.to_string()) {
                 out.insert(last.to_string());
@@ -17827,6 +17853,12 @@ mod tests {
             fast.rows, expected.rows,
             "user-index group-count vs DataFusion"
         );
+    }
+
+    #[test]
+    fn ranked_search_registers_the_literal_source_table() {
+        assert_eq!(referenced_tables(r#"SELECT * FROM rank_text('logs','message','{"word":"a"}',10,false)"#),
+            Some(vec!["logs".into()]));
     }
 
     #[test]

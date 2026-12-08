@@ -1,0 +1,294 @@
+//! Rank an immutable snapshot before reading the selected Parquet projections.
+use super::SiglakeStaticTableProvider;
+use anyhow::{ensure, Context, Result};
+use arrow::array::{Float64Array, UInt32Array};
+use arrow::compute::{concat_batches, take};
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use futures::{stream, StreamExt, TryStreamExt};
+use iceberg::arrow::{ArrowReader, ArrowReaderBuilder};
+use iceberg::io::FileIO;
+use iceberg::scan::FileScanTask;
+use siglake_index::positions::{Group, WordLookup};
+use siglake_index::ranking::{collect_block, Corpus, Hit, RankQuery, TopK};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const PARALLEL_FILES: usize = 8;
+const MAX_EXPANSION: usize = 512;
+const MAX_OCCURRENCES: usize = 2_000_000;
+
+async fn file_statistics(
+    io: &FileIO,
+    task: &FileScanTask,
+    column: &str,
+    words: &[String],
+    bypass: bool,
+) -> Result<Option<(Vec<Group>, Corpus)>> {
+    let Some(layout) = ArrowReader::position_layout(io, task, column, bypass).await? else {
+        return Ok(None);
+    };
+    let summaries = ArrowReader::position_word_statistics(task, column, words)
+        .unwrap_or_else(|| vec![None; words.len()]);
+    let mut known = BTreeMap::new();
+    let mut missing = Vec::new();
+    for (word, st) in words.iter().zip(summaries) {
+        if let Some(st) = st {
+            known.insert(word.clone(), st.document_frequency);
+        } else {
+            missing.push(WordLookup {
+                term: word.clone(),
+                prefix: false,
+            });
+        }
+    }
+    let mut corpus = Corpus::default();
+    for (i, group) in layout.iter().enumerate() {
+        if missing.is_empty() {
+            let Some(tokens) = group.tokens else {
+                return Ok(None);
+            };
+            corpus.documents = corpus
+                .documents
+                .checked_add(u64::from(group.rows))
+                .context("row count overflow")?;
+            corpus.tokens = corpus
+                .tokens
+                .checked_add(tokens)
+                .context("word count overflow")?;
+        } else {
+            let Some(block) = ArrowReader::position_posting_block(
+                io,
+                task,
+                column,
+                i,
+                &missing,
+                false,
+                MAX_EXPANSION,
+                MAX_OCCURRENCES,
+                bypass,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            if corpus.observe(&block, &missing).is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    if Some(corpus.documents) != task.record_count
+        || known.values().any(|df| *df > corpus.documents)
+    {
+        return Ok(None);
+    }
+    corpus.document_frequency.extend(known);
+    Ok(Some((layout, corpus)))
+}
+
+async fn score_file(
+    io: &FileIO,
+    job: (usize, &FileScanTask, &[Group]),
+    column: &str,
+    query: &RankQuery,
+    lookups: &[WordLookup],
+    corpus: &Corpus,
+    k: usize,
+    lengths: bool,
+    bypass: bool,
+) -> Result<Option<Vec<Hit>>> {
+    let (file, task, layout) = job;
+    let mut top = TopK::new(k);
+    for i in 0..layout.len() {
+        let Some(block) = ArrowReader::position_posting_block(
+            io,
+            task,
+            column,
+            i,
+            lookups,
+            lengths,
+            MAX_EXPANSION,
+            MAX_OCCURRENCES,
+            bypass,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if collect_block(query, corpus, &block, file, lengths, None, &mut top).is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(top.into_sorted()))
+}
+
+impl SiglakeStaticTableProvider {
+    /// Return the requested columns and `score`, in descending score order.
+    /// Missing coverage, an unsupported projection, deletes or an oversized
+    /// posting group defer to the full SQL evaluation on the same generation.
+    pub async fn indexed_top_k(
+        &self,
+        column: &str,
+        query: &RankQuery,
+        fields: &[String],
+        k: usize,
+        lengths: bool,
+        bypass: bool,
+    ) -> Result<Option<RecordBatch>> {
+        if k > 2048 || fields.iter().any(|s| s == "score") {
+            return Ok(None);
+        }
+        let Ok(mut output) = fields
+            .iter()
+            .map(|f| self.schema.field_with_name(f).cloned())
+            .collect::<std::result::Result<Vec<_>, _>>()
+        else {
+            return Ok(None);
+        };
+        output.push(Field::new("score", DataType::Float64, false));
+        let schema = Arc::new(Schema::new(output));
+        let Some((io, mut tasks)) = self.position_tasks(column).await? else {
+            return Ok(None);
+        };
+        if tasks.is_empty() || k == 0 {
+            return Ok(Some(RecordBatch::new_empty(schema)));
+        }
+        tasks.sort_unstable_by(|a, b| a.data_file_path.cmp(&b.data_file_path));
+        if tasks
+            .windows(2)
+            .any(|p| p[0].data_file_path == p[1].data_file_path)
+        {
+            return Ok(None);
+        }
+        let lookups = query.lookups();
+        let words: Vec<_> = lookups
+            .iter()
+            .filter(|w| !w.prefix)
+            .map(|w| w.term.clone())
+            .collect();
+        let mut reads = Vec::with_capacity(tasks.len());
+        for task in &tasks {
+            reads.push(file_statistics(&io, task, column, &words, bypass));
+        }
+        let results = stream::iter(reads)
+            .buffered(PARALLEL_FILES)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let mut layouts = Vec::with_capacity(results.len());
+        let mut corpus = Corpus::default();
+        for result in results {
+            let Some((layout, st)) = result else {
+                return Ok(None);
+            };
+            layouts.push(layout);
+            corpus.documents = corpus
+                .documents
+                .checked_add(st.documents)
+                .context("row count overflow")?;
+            corpus.tokens = corpus
+                .tokens
+                .checked_add(st.tokens)
+                .context("word count overflow")?;
+            for (word, n) in st.document_frequency {
+                let total = corpus.document_frequency.entry(word).or_default();
+                *total = total
+                    .checked_add(n)
+                    .context("document frequency overflow")?;
+            }
+        }
+        let mut top = TopK::new(k);
+        let mut scoring = Vec::with_capacity(tasks.len());
+        for (i, task) in tasks.iter().enumerate() {
+            scoring.push(score_file(
+                &io,
+                (i, task, &layouts[i]),
+                column,
+                query,
+                &lookups,
+                &corpus,
+                k,
+                lengths,
+                bypass,
+            ));
+        }
+        let mut partial = stream::iter(scoring).buffer_unordered(PARALLEL_FILES);
+        while let Some(result) = partial.try_next().await? {
+            let Some(hits) = result else {
+                return Ok(None);
+            };
+            for h in hits {
+                top.offer(h);
+            }
+        }
+        let hits = top.into_sorted();
+        if hits.is_empty() {
+            return Ok(Some(RecordBatch::new_empty(schema)));
+        }
+        if fields.is_empty() {
+            return Ok(Some(RecordBatch::try_new(
+                schema,
+                vec![Arc::new(Float64Array::from_iter_values(
+                    hits.iter().map(|h| h.score),
+                ))],
+            )?));
+        }
+        let mut files: BTreeMap<usize, Vec<(u64, usize)>> = BTreeMap::new();
+        for (rank, h) in hits.iter().enumerate() {
+            files.entry(h.file).or_default().push((h.row, rank));
+        }
+        let projected = Arc::new(Schema::new(schema.fields()[..fields.len()].to_vec()));
+        let mut chunks = Vec::new();
+        let mut reorder = vec![0u32; hits.len()];
+        let mut next = 0u32;
+        for (file, mut rows) in files {
+            let mut task = tasks[file].clone();
+            let Some(ids) = fields
+                .iter()
+                .map(|f| task.schema.field_id_by_name(f))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            task.project_field_ids = ids;
+            rows.sort_unstable();
+            let ordinals = rows.iter().map(|x| x.0).collect();
+            let reader = ArrowReaderBuilder::new(io.clone(), iceberg::Runtime::current())
+                .with_cache_bypass(bypass)
+                .build();
+            let batches = reader
+                .read_file_rows(task, ordinals)?
+                .stream()
+                .try_collect::<Vec<_>>()
+                .await?;
+            ensure!(
+                batches.iter().map(|b| b.num_rows()).sum::<usize>() == rows.len(),
+                "selected Parquet row count mismatch"
+            );
+            for batch in batches {
+                let Some(columns) = fields
+                    .iter()
+                    .map(|f| batch.column_by_name(f).cloned())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Ok(None);
+                };
+                chunks.push(RecordBatch::try_new(projected.clone(), columns)?);
+            }
+            for (_, rank) in rows {
+                reorder[rank] = next;
+                next += 1;
+            }
+        }
+        let loaded = concat_batches(&projected, &chunks)?;
+        let order = UInt32Array::from(reorder);
+        let mut columns = loaded
+            .columns()
+            .iter()
+            .map(|a| take(a.as_ref(), &order, None))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        columns.push(Arc::new(Float64Array::from_iter_values(
+            hits.iter().map(|h| h.score),
+        )));
+        Ok(Some(RecordBatch::try_new(schema, columns)?))
+    }
+}
