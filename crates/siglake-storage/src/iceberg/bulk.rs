@@ -1,5 +1,6 @@
 //! Atomic, source-identified publication of mapped Arrow IPC units.
 
+pub mod parquet_packet;
 mod parquet_projection;
 mod parquet_source;
 mod stream;
@@ -48,7 +49,7 @@ pub struct BulkUnit {
     pub ipc: Vec<u8>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BulkAck {
     pub table_uuid: Uuid,
     pub units: usize,

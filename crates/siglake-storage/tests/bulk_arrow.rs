@@ -729,6 +729,48 @@ async fn original_parquet_groups_preserve_nanos_and_bind_retries_to_original_byt
             (nanos / 1000, format!(r#"{{"Timestamp":{}}}"#, nanos + 1))
         ]
     );
+    // A transfer of just the second group must share the original physical receipt.
+    use futures::TryStreamExt;
+    use siglake_storage::iceberg::bulk::parquet_packet::{self, ParquetImport};
+    let packet = parquet_packet::upload(
+        &path,
+        1,
+        Some(1),
+        ParquetImport {
+            table_uuid: uuid,
+            source: "src".to_owned(),
+            target_file_mib: 1,
+            files_per_commit: 1,
+            exclude_source_fields: vec![],
+        },
+    )?;
+    let encoded = packet
+        .body
+        .try_fold(Vec::new(), |mut bytes, chunk| async move {
+            bytes.extend_from_slice(&chunk);
+            Ok(bytes)
+        })
+        .await?;
+    assert_eq!(
+        (packet.groups, packet.rows, packet.length),
+        (1, 1, encoded.len() as u64)
+    );
+    let (_, mut delivered) = parquet_packet::receive(encoded.as_slice(), root.path()).await?;
+    let ack = ice
+        .append_parquet_source_group("records", uuid, "src", &mut delivered, 1 << 20, 1)
+        .await?
+        .unwrap();
+    assert_eq!((ack.units, ack.rows, ack.appended_rows), (1, 1, 0));
+    assert!(
+        parquet_packet::receive(&encoded[..encoded.len() - 1], root.path())
+            .await
+            .is_err()
+    );
+    let mut extra = encoded;
+    extra.push(0);
+    assert!(parquet_packet::receive(extra.as_slice(), root.path())
+        .await
+        .is_err());
     write_source("other")?;
     let mut mutated = ParquetSource::open(&path, 0, Some(1))?;
     let err = ice

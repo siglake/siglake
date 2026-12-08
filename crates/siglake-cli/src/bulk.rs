@@ -49,6 +49,12 @@ pub struct Args {
     /// Exclude a named input-only column before applying the declared mapping. Repeatable.
     #[arg(long, requires = "parquet_source")]
     exclude_source_field: Vec<String>,
+    /// Send original compressed source groups to an authenticated publication endpoint.
+    #[arg(long, requires = "parquet_source")]
+    endpoint: Option<url::Url>,
+    /// Bearer token for the publication endpoint.
+    #[arg(long, env = "SIGLAKE_TOKEN", hide_env_values = true)]
+    token: Option<String>,
     /// First physical input group, starting at zero.
     #[arg(long, requires = "parquet_source")]
     first_row_group: Option<usize>,
@@ -151,7 +157,101 @@ impl<R: BufRead> Iterator for FramedUnits<R> {
     }
 }
 
+async fn publish_remote(args: Args) -> Result<()> {
+    use siglake_storage::iceberg::bulk::{
+        parquet_packet::{self, ParquetImport},
+        BulkAck,
+    };
+    let mut url = args.endpoint.context("missing publication endpoint")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid HTTP endpoint"
+    );
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("expected HTTP endpoint"))?
+        .pop_if_empty()
+        .extend(["api", "v1", "indexes", &args.index, "bulk", "parquet"]);
+    let table_uuid = args.table_uuid.context("missing table UUID")?;
+    let publication = ParquetImport {
+        table_uuid,
+        source: args.source.context("missing source")?,
+        target_file_mib: args.target_file_mib.context("missing file target")?,
+        files_per_commit: args.files_per_commit.unwrap_or(1) as usize,
+        exclude_source_fields: args.exclude_source_field,
+    };
+    let path = args.parquet_source.context("missing Parquet source")?;
+    let groups =
+        parquet_packet::requests(&path, args.first_row_group.unwrap_or(0), args.row_groups)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    for range in groups {
+        let packet =
+            parquet_packet::upload(&path, range.start, Some(range.len()), publication.clone())?;
+        let mut request = client
+            .post(url.clone())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.siglake.parquet-range",
+            )
+            .header(reqwest::header::CONTENT_LENGTH, packet.length)
+            .body(reqwest::Body::wrap_stream(packet.body));
+        if let Some(token) = &args.token {
+            request = request.bearer_auth(token);
+        }
+        let mut response = request.send().await?;
+        let status = response.status();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= 1 << 20,
+                "oversized durable response"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        if !status.is_success() {
+            anyhow::bail!(
+                "HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .take(2048)
+                    .collect::<String>()
+            );
+        }
+        let acks: Vec<BulkAck> = serde_json::from_slice(&bytes)?;
+        let total = acks
+            .iter()
+            .try_fold((0usize, 0u64), |(groups, rows), ack| {
+                ensure!(
+                    ack.table_uuid == table_uuid && ack.appended_rows <= ack.rows,
+                    "durable response has different table identity or append count"
+                );
+                Ok::<_, anyhow::Error>((
+                    groups
+                        .checked_add(ack.units)
+                        .context("invalid group total")?,
+                    rows.checked_add(ack.rows).context("invalid row total")?,
+                ))
+            })?;
+        ensure!(
+            total == (packet.groups, packet.rows),
+            "durable response differs from submitted input"
+        );
+        for ack in acks {
+            println!("{}", serde_json::to_string(&ack)?);
+        }
+    }
+    Ok(())
+}
+
 pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
+    if args.endpoint.is_some() {
+        return publish_remote(args).await;
+    }
     let ice = super::open_iceberg(
         data_dir,
         &args.warehouse,

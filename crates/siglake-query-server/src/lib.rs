@@ -15,6 +15,7 @@
 pub mod admission;
 pub mod audit;
 pub mod auth;
+mod bulk_routes;
 pub mod coordinator;
 pub mod cost;
 mod debug_routes;
@@ -574,6 +575,7 @@ fn public_routes() -> OpenApiRouter<AppState> {
 fn api_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::default()
         .routes(routes!(indexes_routes::create, indexes_routes::list))
+        .routes(routes!(bulk_routes::parquet))
         .routes(routes!(
             indexes_routes::get,
             indexes_routes::update,

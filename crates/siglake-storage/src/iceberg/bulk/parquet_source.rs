@@ -1,6 +1,7 @@
 //! Read and identify a bounded original Parquet row group before durable publication.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -42,11 +43,23 @@ impl ParquetSource {
             .and_then(|v| v.to_str())
             .context("expected UTF-8 source filename")?
             .to_owned();
+        Self::from_file(File::open(path)?, filename, first, count)
+    }
+
+    /// Open a captured immutable source using its logical filename for receipt identity.
+    pub fn from_file(
+        mut file: File,
+        filename: String,
+        first: usize,
+        count: Option<usize>,
+    ) -> Result<Self> {
         ensure!(
-            !filename.is_empty() && filename.len() <= 970,
+            !filename.is_empty()
+                && filename.len() <= 970
+                && Path::new(&filename).file_name().and_then(|v| v.to_str()) == Some(&filename),
             "invalid source filename"
         );
-        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(0))?;
         let length = file.metadata()?.len();
         ensure!(length >= 12, "truncated Parquet source");
         let mut header = [0; 4];
@@ -112,15 +125,76 @@ impl ParquetSource {
         Ok(self)
     }
 
+    pub(super) fn work_ranges(
+        &self,
+        max_groups: usize,
+        max_bytes: u64,
+    ) -> Result<Vec<Range<usize>>> {
+        let trailer = self.length - self.data_end;
+        let mut ranges = Vec::new();
+        let mut first = self.next;
+        let mut bytes = trailer;
+        for ordinal in self.next..self.end {
+            let span = self.group_range(ordinal)?;
+            let size = span.end - span.start;
+            ensure!(
+                trailer + size <= max_bytes,
+                "source group exceeds request limit"
+            );
+            if ordinal - first >= max_groups || bytes + size > max_bytes {
+                ranges.push(first..ordinal);
+                first = ordinal;
+                bytes = trailer;
+            }
+            bytes += size;
+        }
+        if self.end > first {
+            ranges.push(first..self.end);
+        }
+        Ok(ranges)
+    }
+
+    pub(super) fn group_count(&self) -> usize {
+        self.end - self.next
+    }
+    pub(super) fn selected_rows(&self) -> Result<u64> {
+        (self.next..self.end).try_fold(0u64, |sum, i| {
+            sum.checked_add(u64::try_from(
+                self.metadata.metadata().row_group(i).num_rows(),
+            )?)
+            .context("invalid input row total")
+        })
+    }
+    pub(super) fn filename(&self) -> &str {
+        &self.filename
+    }
+    pub(super) fn into_file(self) -> File {
+        self.file
+    }
+
     pub(super) fn finished(&self) -> bool {
         self.next == self.end
     }
 
-    pub(super) fn read_next(&mut self) -> Result<Option<FrozenGroup>> {
-        if self.next == self.end {
-            return Ok(None);
+    /// Original trailer and selected compressed column chunks, in physical byte order.
+    /// The ranges include only the groups selected when this source was opened.
+    pub fn transfer_ranges(&self) -> Result<(Range<u64>, Vec<Range<u64>>)> {
+        let mut parts: Vec<_> = (self.next..self.end)
+            .map(|i| self.group_range(i))
+            .collect::<Result<_>>()?;
+        parts.sort_unstable_by_key(|r| r.start);
+        let mut merged: Vec<Range<u64>> = Vec::new();
+        for part in parts {
+            if let Some(last) = merged.last_mut().filter(|last| last.end >= part.start) {
+                last.end = last.end.max(part.end);
+            } else {
+                merged.push(part);
+            }
         }
-        let ordinal = self.next;
+        Ok((self.data_end..self.length, merged))
+    }
+
+    fn group_range(&self, ordinal: usize) -> Result<Range<u64>> {
         let group = self.metadata.metadata().row_group(ordinal);
         let mut lo = self.data_end;
         let mut hi = 0;
@@ -151,6 +225,18 @@ impl ParquetSource {
             size <= MAX_SOURCE_GROUP_BYTES,
             "source row group spans more than {MAX_SOURCE_GROUP_BYTES} compressed bytes"
         );
+        Ok(lo..hi)
+    }
+
+    pub(super) fn read_next(&mut self) -> Result<Option<FrozenGroup>> {
+        if self.next == self.end {
+            return Ok(None);
+        }
+        let ordinal = self.next;
+        let group = self.metadata.metadata().row_group(ordinal);
+        let span = self.group_range(ordinal)?;
+        let lo = span.start;
+        let size = span.end - span.start;
         self.file.seek(SeekFrom::Start(lo))?;
         let mut bytes = vec![0; size as usize];
         self.file.read_exact(&mut bytes)?;

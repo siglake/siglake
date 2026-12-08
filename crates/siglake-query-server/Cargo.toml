@@ -36,6 +36,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] 
 clap = { workspace = true }
 datafusion = { workspace = true }
 futures = { workspace = true }
+tokio-util = { version="0.7", features=["io"] }
 # #967 dynamic query-peer discovery: SRV lookups against the cluster resolver.
 # Default features are the tokio provider + /etc/resolv.conf parsing; its own
 # answer cache is switched off in `discovery.rs` so CoreDNS stays the TTL

@@ -6604,6 +6604,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tikv-jemallocator",
  "tokio",
+ "tokio-util",
  "tower",
  "tower-http",
  "tracing",
