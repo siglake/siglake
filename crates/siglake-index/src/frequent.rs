@@ -99,10 +99,11 @@ impl FrequencyBuilder {
         if n > 1_048_576 {
             self.masks = None;
         }
-        let mut row_masks = self
-            .masks
-            .as_ref()
-            .map(|_| vec![0u64; weights.map_or(n as usize, <[u32]>::len)]);
+        // The scalar and joint histograms have independent cardinality budgets.
+        // A joint histogram can still cover every row after the scalar one fills.
+        let needs_masks = n <= 1_048_576 && (self.masks.is_some() || self.facets.is_some());
+        let mut row_masks =
+            needs_masks.then(|| vec![0u64; weights.map_or(n as usize, <[u32]>::len)]);
         for (i, term) in self.terms.iter().enumerate() {
             let mark = row_masks
                 .as_deref_mut()

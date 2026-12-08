@@ -345,7 +345,7 @@ fn evaluate(
         .iter()
         .map(|(field, vals)| Some((locate(field)?, vals)))
         .collect::<Option<Vec<_>>>()?;
-    let compiled = compile(&frequent, predicate)?;
+    let compiled = compile(&frequent, predicate, &summary.counts)?;
     let mut total = 0u64;
     let mut out = BTreeMap::<Vec<Option<String>>, u64>::new();
     for (mask, packed, n) in summary.counts {
@@ -387,6 +387,7 @@ fn evaluate(
 fn compile(
     summary: &FrequencySummary<&serde_json::value::RawValue>,
     predicate: &Predicate,
+    counts: &[(u64, u32, u64)],
 ) -> Option<MaskPredicate> {
     if let Predicate::Prefix(terms) = predicate {
         let [prefix] = terms.as_slice() else {
@@ -400,14 +401,13 @@ fn compile(
             .enumerate()
             .filter(|(_, s)| s.starts_with(prefix))
             .fold(0, |m, (i, _)| m | (1u64 << i));
-        let masks = summary.masks.as_ref()?;
-        if masks.iter().try_fold(0u64, |n, (_, v)| n.checked_add(*v))? != summary.rows
-            || masks
-                .iter()
-                .filter(|(m, _)| m & bitmask != 0)
-                .try_fold(0u64, |n, (_, v)| n.checked_add(*v))?
-                != expected
-        {
+        // The stored word-prefix cardinality includes every matching word. Exact
+        // equality proves that the retained subset covers its complete row union.
+        let covered = counts
+            .iter()
+            .filter(|(mask, _, _)| mask & bitmask != 0)
+            .try_fold(0u64, |n, (_, _, rows)| n.checked_add(*rows))?;
+        if covered != expected {
             return None;
         }
         return Some(MaskPredicate::Any(bitmask));
@@ -419,6 +419,63 @@ fn compile(
 mod tests {
     use super::*;
     use crate::frequent::FrequencyBuilder;
+
+    #[test]
+    fn bounded_facets_survive_scalar_mask_overflow_and_validate_prefixes() {
+        let mut f = FrequencyBuilder::default();
+        f.facets = Builder::new(&[4]);
+        let words: Vec<_> = (0..10).map(|i| format!("word{i}")).collect();
+        for rows in [1024u32, 8] {
+            f.facets
+                .as_mut()
+                .unwrap()
+                .append(
+                    rows as usize,
+                    [std::iter::repeat_n(Some("v"), rows as usize)],
+                )
+                .unwrap();
+            f.add(
+                rows,
+                words.iter().map(|w| (w.as_str(), 512)),
+                false,
+                |term, mark| {
+                    let bit = 1 << term.strip_prefix("word")?.parse::<usize>().ok()?;
+                    let (masks, mask) = mark?;
+                    let mut count = 0;
+                    for (row, slot) in masks.iter_mut().enumerate() {
+                        if row & bit != 0 {
+                            *slot |= mask;
+                            count += 1;
+                        }
+                    }
+                    Some((count, 1))
+                },
+            );
+            assert!(f.masks.is_none());
+        }
+        f.prefix_counts = Some(BTreeMap::from([
+            ("word".to_owned(), 1030),
+            ("wor".to_owned(), 1031),
+        ]));
+        let data = f.facet_property(8).unwrap();
+        let words = f.finish(8).unwrap();
+        let query = |p| group_counts(&data, &words, 8, 1032, &p, &[4], &[]);
+        assert_eq!(
+            query(Predicate::All(vec!["word0".into()]))
+                .unwrap()
+                .values()
+                .sum::<u64>(),
+            516
+        );
+        assert_eq!(
+            query(Predicate::Prefix(vec!["word".into()]))
+                .unwrap()
+                .values()
+                .sum::<u64>(),
+            1030
+        );
+        assert!(query(Predicate::Prefix(vec!["wor".into()])).is_none());
+    }
 
     #[test]
     fn grouped_masks_keep_null_empty_and_changed_classes_distinct() {
