@@ -344,6 +344,13 @@ async fn registered_puffin_sidecars_are_reachable_and_unregistered_ones_are_coll
 async fn expiry_retires_only_fully_obsolete_owned_statistics_entries() {
     let (_tmp, ice, ident, retired_sidecars, live_sidecar) = rewritten_sidecars().await;
 
+    // Old snapshots still reference both replaced files. Warm the manifest
+    // cache before expiry so the second sweep must distinguish cached paths
+    // from manifests that are actually retained on the new base.
+    let before = ice.retire_obsolete_statistics(&ident, false).await.unwrap();
+    assert_eq!(before.kept_live, 3);
+    assert_eq!(before.eligible, 0);
+
     assert!(ice.expire_snapshots(&ident, 1).await.unwrap() > 0);
     let table = ice.catalog().load_table(&ident).await.unwrap();
     let retained: Vec<&str> = table
@@ -555,8 +562,7 @@ async fn statistics_retirement_walk_qualification() {
     make_statistics_unowned(&unowned).await;
     let (report, attempts, elapsed) = measure_retirement(unowned, true).await;
     assert_eq!(report.skipped_unowned, 1);
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].requests, attempts[0].paths.len());
+    assert!(attempts.is_empty());
     print_measurement("all-unowned", report, &attempts, elapsed);
 
     let (_tmp, live) = one_sidecar_fixture("all-live").await;
@@ -578,8 +584,8 @@ async fn statistics_retirement_walk_qualification() {
 
 /// The shipped expiry setting retains 100 snapshots. Build 102 before the
 /// transaction, then land one more append in its first CAS window: both
-/// retirement attempts must read each distinct Avro object once even though
-/// retained manifest lists share most manifest references.
+/// attempts must recheck the retained snapshot set. The retry can reuse
+/// manifest contents already observed on the previous attempt.
 #[tokio::test]
 async fn retain_last_100_retry_counts_each_retirement_attempt() {
     let (tmp, indexed) = one_sidecar_fixture("retain-last-100").await;
@@ -639,6 +645,7 @@ async fn retain_last_100_retry_counts_each_retirement_attempt() {
             "shared manifests are fetched once per retirement attempt"
         );
     }
+    assert!(attempts[1].requests < attempts[0].requests);
     eprintln!(
         "statistics-retirement case=retain-last-100-forced-retry attempts={:?} elapsed_us={}",
         attempts
@@ -648,8 +655,8 @@ async fn retain_last_100_retry_counts_each_retirement_attempt() {
         elapsed.as_micros()
     );
 
-    // Orphan GC runs this existing reachability walk after retirement. Keep
-    // its shared-manifest rereads out of the retirement attribution above.
+    // Orphan GC must still enumerate every retained snapshot, and a shared
+    // manifest only needs one read during that enumeration.
     let reach_state = Arc::new(CountedFileIoState::default());
     let reachability = with_counted_catalog(appender, Arc::clone(&reach_state));
     let reach_started = Instant::now();
@@ -657,10 +664,7 @@ async fn retain_last_100_retry_counts_each_retirement_attempt() {
     let reach_elapsed = reach_started.elapsed();
     let reach_loads = reach_state.non_empty_loads();
     assert_eq!(reach_loads.len(), 1);
-    assert!(
-        reach_loads[0].requests > reach_loads[0].paths.len(),
-        "the reachability baseline rereads manifests shared by retained snapshots"
-    );
+    assert_eq!(reach_loads[0].requests, reach_loads[0].paths.len());
     eprintln!(
         "statistics-retirement case=retain-last-100-reachability requests={} bytes={} distinct_paths={} elapsed_us={}",
         reach_loads[0].requests,
@@ -668,4 +672,36 @@ async fn retain_last_100_retry_counts_each_retirement_attempt() {
         reach_loads[0].paths.len(),
         reach_elapsed.as_micros()
     );
+}
+
+/// Measure retirement on 262 one-file appends with 107 retained snapshots.
+#[tokio::test]
+#[ignore = "workload-sized metadata measurement"]
+async fn retire_statistics_262_manifests_107_retained_snapshots() {
+    let (_tmp, ice) = one_sidecar_fixture("statistics-history-cost").await;
+    for offset in 1..262 {
+        ice.append_events(&[event_at(offset, "append manifest history")])
+            .await
+            .unwrap();
+    }
+    expire_metadata_only(&ice, 107).await;
+    assert_eq!(
+        ice.snapshot_count_for(ice.events_table_ident())
+            .await
+            .unwrap(),
+        107
+    );
+    for phase in ["cold", "repeat"] {
+        let (report, attempts, elapsed) = measure_retirement(ice.clone(), false).await;
+        assert_eq!(report.kept_live, 262);
+        assert_eq!(attempts[0].requests, if phase == "cold" { 263 } else { 1 });
+        print_measurement(phase, report, &attempts, elapsed);
+    }
+    ice.append_events(&[event_at(262, "new append")])
+        .await
+        .unwrap();
+    let (report, attempts, elapsed) = measure_retirement(ice, false).await;
+    assert_eq!(report.kept_live, 263);
+    assert_eq!(attempts[0].requests, 2);
+    print_measurement("incremental", report, &attempts, elapsed);
 }

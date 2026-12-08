@@ -34,9 +34,9 @@ use iceberg::puffin::{
 };
 use iceberg::scan::FileScanTask;
 use iceberg::spec::{
-    BlobMetadata as StatisticsBlobMetadata, DataFile, DataFileFormat, FormatVersion, NullOrder,
-    Operation, PartitionSpec, PrimitiveType, Snapshot, SortDirection, SortField, SortOrder,
-    StatisticsFile, Summary, Transform, Type,
+    BlobMetadata as StatisticsBlobMetadata, DataFile, DataFileFormat, FormatVersion, ManifestFile,
+    NullOrder, Operation, PartitionSpec, PrimitiveType, Snapshot, SortDirection, SortField,
+    SortOrder, StatisticsFile, Summary, Transform, Type,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{
@@ -13312,6 +13312,8 @@ pub struct IcebergContext {
     /// id (no stale read) and the table's entries are dropped in
     /// `invalidate_cached_table`. Shared via `Arc`. See [`DataFileListCache`].
     data_file_list_cache: Arc<std::sync::Mutex<DataFileListCache>>,
+    /// Proven live entries in immutable manifests, shared across expiry/GC sweeps.
+    retained_manifest_paths: Arc<RetainedManifestPaths>,
     /// Tables (by full identifier) whose snapshot summary `total-data-files`
     /// once disagreed with a completed manifest walk. The gauge sampler
     /// publishes `siglake_table_live_data_files` from the summary before the
@@ -14036,7 +14038,7 @@ impl DataFileListCache {
         Self {
             // Whole snapshot file lists; 64 generations of a 1TB layout is
             // ~900 MB unbounded.
-            entries: LruMap::with_limits(cap, cache_budget(0.20), "data_file_list"),
+            entries: LruMap::with_limits(cap, cache_budget(0.19), "data_file_list"),
         }
     }
 }
@@ -14308,14 +14310,16 @@ impl StatisticsRetirementObservation {
 }
 
 struct RetireObsoleteStatisticsAction {
+    manifests: Arc<RetainedManifestPaths>,
     observation: Arc<StatisticsRetirementObservation>,
 }
 
 impl RetireObsoleteStatisticsAction {
-    fn new() -> (Self, Arc<StatisticsRetirementObservation>) {
+    fn new(manifests: Arc<RetainedManifestPaths>) -> (Self, Arc<StatisticsRetirementObservation>) {
         let observation = Arc::new(StatisticsRetirementObservation::default());
         (
             Self {
+                manifests,
                 observation: Arc::clone(&observation),
             },
             observation,
@@ -14331,7 +14335,7 @@ impl TransactionAction for RetireObsoleteStatisticsAction {
                 .store(StatisticsRetirementReport::default());
             return Ok(ActionCommit::new(vec![], vec![]));
         }
-        let live_data_files = retained_live_data_file_paths(table).await?;
+        let live_data_files = retained_statistics_witnesses(table, &self.manifests).await?;
         let (report, snapshot_ids, _) =
             statistics_retirement_plan(table.metadata(), &live_data_files);
         self.observation.store(report);
@@ -14423,27 +14427,118 @@ fn statistics_retirement_plan(
     (report, snapshot_ids, statistics_paths)
 }
 
-async fn retained_live_data_file_paths(table: &Table) -> iceberg::Result<HashSet<String>> {
+type ManifestPathCache = LruMap<(Uuid, String), Arc<Vec<String>>>;
+
+/// A manifest can occur in many retained snapshots. Its live paths are
+/// immutable, while its membership in the retained snapshot set is checked
+/// anew on every attempt. The owning table UUID isolates table incarnations.
+#[derive(Debug)]
+struct RetainedManifestPaths {
+    entries: std::sync::Mutex<ManifestPathCache>,
+}
+
+impl RetainedManifestPaths {
+    fn new() -> Self {
+        Self {
+            entries: std::sync::Mutex::new(LruMap::with_limits(
+                16_384,
+                cache_budget(0.01),
+                "retained_manifest_paths",
+            )),
+        }
+    }
+
+    async fn live_paths(
+        &self,
+        table: &Table,
+        descriptor: &ManifestFile,
+    ) -> iceberg::Result<Arc<Vec<String>>> {
+        let key = (table.metadata().uuid(), descriptor.manifest_path.clone());
+        if let Some(paths) = self
+            .entries
+            .lock()
+            .expect("retained manifest cache poisoned")
+            .get(&key)
+        {
+            return Ok(paths);
+        }
+        let manifest = descriptor.load_manifest(table.file_io()).await?;
+        let paths = Arc::new(
+            manifest
+                .entries()
+                .iter()
+                .filter(|entry| entry.is_alive())
+                .map(|entry| entry.file_path().to_owned())
+                .collect(),
+        );
+        self.entries
+            .lock()
+            .expect("retained manifest cache poisoned")
+            .put(key, Arc::clone(&paths));
+        Ok(paths)
+    }
+}
+
+/// A single live file keeps its entire statistics entry. Check the newest
+/// snapshot first so append-only tables usually finish after its manifest
+/// list. Absence is established only after exhausting every retained snapshot.
+async fn retained_statistics_witnesses(
+    table: &Table,
+    cache: &RetainedManifestPaths,
+) -> iceberg::Result<HashSet<String>> {
     let metadata = table.metadata_ref();
-    let mut live = HashSet::new();
-    let mut visited_manifests = HashSet::new();
-    for snapshot in metadata.snapshots() {
-        let manifest_list = snapshot
-            .load_manifest_list(table.file_io(), &metadata)
-            .await?;
-        for manifest_file in manifest_list.entries() {
-            if !visited_manifests.insert(manifest_file.manifest_path.clone()) {
-                continue;
-            }
-            let manifest = manifest_file.load_manifest(table.file_io()).await?;
-            for entry in manifest.entries() {
-                if entry.is_alive() {
-                    live.insert(entry.data_file().file_path().to_string());
-                }
+    let mut witnesses = HashSet::new();
+    let mut unresolved = HashSet::new();
+    let mut owners: HashMap<&str, Vec<i64>> = HashMap::new();
+    for statistics in metadata.statistics_iter() {
+        if statistics_disposition(statistics, &witnesses) == StatisticsDisposition::Retire {
+            unresolved.insert(statistics.snapshot_id);
+            for blob in &statistics.blob_metadata {
+                let path = blob
+                    .properties
+                    .get("data_file")
+                    .expect("eligible statistics carry a file path");
+                owners
+                    .entry(path.as_str())
+                    .or_default()
+                    .push(statistics.snapshot_id);
             }
         }
     }
-    Ok(live)
+
+    let current = metadata.current_snapshot_id();
+    let snapshots = metadata.current_snapshot().into_iter().chain(
+        metadata
+            .snapshots()
+            .filter(|s| Some(s.snapshot_id()) != current),
+    );
+    let mut visited_manifests = HashSet::new();
+    for snapshot in snapshots {
+        if unresolved.is_empty() {
+            break;
+        }
+        let list = table.manifest_list_reader(snapshot).load().await?;
+        for descriptor in list.entries() {
+            if !(descriptor.has_added_files() || descriptor.has_existing_files())
+                || !visited_manifests.insert(descriptor.manifest_path.clone())
+            {
+                continue;
+            }
+            let paths = cache.live_paths(table, descriptor).await?;
+            for path in paths.iter() {
+                if let Some(ids) = owners.remove(path.as_str()) {
+                    witnesses.insert(path.clone());
+                    for id in ids {
+                        unresolved.remove(&id);
+                    }
+                }
+            }
+            if unresolved.is_empty() {
+                return Ok(witnesses);
+            }
+        }
+    }
+    Ok(witnesses)
 }
 
 fn record_statistics_retirement(report: StatisticsRetirementReport) {
@@ -14614,6 +14709,7 @@ impl IcebergContext {
             side_agg_pending: self.side_agg_pending.clone(),
             side_agg_flushing: self.side_agg_flushing.clone(),
             data_file_list_cache: self.data_file_list_cache.clone(),
+            retained_manifest_paths: self.retained_manifest_paths.clone(),
             gauge_summary_untrusted: self.gauge_summary_untrusted.clone(),
             promoted: self.promoted.clone(),
             inverted_index: self.inverted_index,
@@ -14711,6 +14807,7 @@ impl IcebergContext {
             data_file_list_cache: Arc::new(std::sync::Mutex::new(DataFileListCache::new(
                 data_file_list_cache_cap(),
             ))),
+            retained_manifest_paths: Arc::new(RetainedManifestPaths::new()),
             gauge_summary_untrusted: Arc::new(std::sync::Mutex::new(HashSet::new())),
             promoted: Vec::new(),
             inverted_index: None,
@@ -19230,7 +19327,8 @@ impl IcebergContext {
         // table, and is re-evaluated against a refreshed base on every CAS
         // retry. A statistics entry becomes removable only when no retained
         // snapshot has an alive reference to any data file it names.
-        let (retire_action, retirement_observation) = RetireObsoleteStatisticsAction::new();
+        let (retire_action, retirement_observation) =
+            RetireObsoleteStatisticsAction::new(self.retained_manifest_paths.clone());
         let tx = retire_action
             .apply(tx)
             .context("RetireObsoleteStatisticsAction::apply")?;
@@ -20309,14 +20407,16 @@ impl IcebergContext {
             .await
             .with_context(|| format!("load_table {table_ident}"))?;
         if !apply {
-            let live_data_files = retained_live_data_file_paths(&table)
-                .await
-                .context("retained live data files for statistics retirement")?;
+            let live_data_files =
+                retained_statistics_witnesses(&table, &self.retained_manifest_paths)
+                    .await
+                    .context("retained live data files for statistics retirement")?;
             let (report, _, paths) = statistics_retirement_plan(table.metadata(), &live_data_files);
             return Ok((report, paths));
         }
 
-        let (action, observation) = RetireObsoleteStatisticsAction::new();
+        let (action, observation) =
+            RetireObsoleteStatisticsAction::new(self.retained_manifest_paths.clone());
         let tx = action
             .apply(Transaction::new(&table))
             .context("RetireObsoleteStatisticsAction::apply")?;
@@ -20350,7 +20450,7 @@ impl IcebergContext {
             .await
             .with_context(|| format!("load_table {table_ident}"))?;
         let metadata_ref = table.metadata_ref();
-        let file_io = table.file_io();
+        let mut visited_manifests = HashSet::new();
         let mut reachable: HashSet<String> = HashSet::new();
         // Statistics files are live metadata too. The current snapshot-expiry
         // action retains their table-metadata entries after the data snapshot
@@ -20360,20 +20460,20 @@ impl IcebergContext {
         }
         for snapshot in metadata_ref.snapshots() {
             reachable.insert(snapshot.manifest_list().to_string());
-            let manifest_list = snapshot
-                .load_manifest_list(file_io, &metadata_ref)
+            let manifest_list = table
+                .manifest_list_reader(snapshot)
+                .load()
                 .await
                 .context("reachable_files: load_manifest_list")?;
             for mf in manifest_list.entries() {
                 reachable.insert(mf.manifest_path.clone());
-                let manifest = mf
-                    .load_manifest(file_io)
-                    .await
-                    .context("reachable_files: load_manifest")?;
-                for entry in manifest.entries() {
-                    if entry.is_alive() {
-                        reachable.insert(entry.data_file().file_path().to_string());
-                    }
+                if visited_manifests.insert(mf.manifest_path.clone()) {
+                    let paths = self
+                        .retained_manifest_paths
+                        .live_paths(&table, mf)
+                        .await
+                        .context("reachable_files: load_manifest")?;
+                    reachable.extend(paths.iter().cloned());
                 }
             }
         }
