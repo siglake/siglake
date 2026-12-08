@@ -455,7 +455,9 @@ impl TableMetadata {
     ) -> Result<TableMetadata> {
         let metadata_location = metadata_location.as_ref();
         let input_file = file_io.new_input(metadata_location)?;
-        let metadata_content = input_file.read().await?;
+        let metadata_content = input_file
+            .read_observed(crate::io::read_observability::ObjectStoreReadPhase::TableMetadata)
+            .await?;
 
         // Check if the file is compressed by looking for the gzip "magic number".
         let metadata = if metadata_content.len() > 2

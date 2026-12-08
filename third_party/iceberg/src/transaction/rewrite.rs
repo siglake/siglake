@@ -480,8 +480,7 @@ mod tests {
         let (files, index) = RewriteManifestIndex::plan(&table).await.unwrap();
         assert_eq!(files.len(), 64);
 
-        // Prepare both rewrites against identical metadata. Measure the actual
-        // manifest reads (also emitted on a warm byte-cache hit).
+        // Measure how many manifests the rewrite asks to inspect, including cached objects.
         for indexed in [false, true] {
             let mut action = Transaction::new(&table)
                 .rewrite_files()
@@ -502,7 +501,7 @@ mod tests {
                 .into_vec()
                 .into_iter()
                 .find_map(|(key, _, _, value)| {
-                    if key.key().name() == "siglake_object_store_reads_total"
+                    if key.key().name() == "siglake_iceberg_metadata_read_requests_total"
                         && key
                             .key()
                             .labels()

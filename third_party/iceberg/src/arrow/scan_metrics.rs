@@ -68,7 +68,7 @@ impl ScanCounters {
             ObjectStoreReadPhase::Footer => &self.bytes_footer,
             ObjectStoreReadPhase::Index => &self.bytes_index,
             ObjectStoreReadPhase::Data => &self.bytes_data,
-            ObjectStoreReadPhase::Manifest | ObjectStoreReadPhase::Other => &self.bytes_other,
+            ObjectStoreReadPhase::Manifest | ObjectStoreReadPhase::TableMetadata | ObjectStoreReadPhase::Other => &self.bytes_other,
         };
         counter.fetch_add(bytes, Ordering::Relaxed);
     }

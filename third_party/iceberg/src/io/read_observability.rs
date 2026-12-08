@@ -38,6 +38,8 @@ pub(crate) fn reset_object_store_bytes_read() -> u64 {
 /// What an object-store read was for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectStoreReadPhase {
+    /// Immutable Iceberg table metadata read through a catalog.
+    TableMetadata,
     /// Iceberg manifest and manifest-list reads.
     Manifest,
     /// Parquet and Puffin footer metadata.
@@ -53,6 +55,7 @@ pub enum ObjectStoreReadPhase {
 impl ObjectStoreReadPhase {
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::TableMetadata => "table_metadata",
             Self::Manifest => "manifest",
             Self::Footer => "footer",
             Self::Index => "index",
@@ -107,7 +110,7 @@ pub(crate) fn record_object_store_reads(phase: ObjectStoreReadPhase, reads: usiz
     });
     // Planning-time manifest reads have their own phase metrics. The cumulative
     // byte counter is the reader total used by scan tests and excludes them.
-    if phase != ObjectStoreReadPhase::Manifest {
+    if !matches!(phase, ObjectStoreReadPhase::TableMetadata | ObjectStoreReadPhase::Manifest) {
         OBJECT_STORE_BYTES_READ.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         metrics::counter!("siglake_iceberg_object_store_bytes_read_total").increment(bytes);
     }

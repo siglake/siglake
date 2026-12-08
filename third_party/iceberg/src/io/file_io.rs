@@ -27,7 +27,7 @@ use super::storage::{
     LocalFsStorageFactory, MemoryStorageFactory, Storage, StorageConfig, StorageFactory,
 };
 use crate::Result;
-use crate::io::read_observability::ReadDebouncer;
+use crate::io::read_observability::{ObjectStoreReadPhase, ReadDebouncer, record_object_store_reads};
 
 fn object_cache_max_atomic() -> &'static AtomicU64 {
     static MAX: OnceLock<AtomicU64> = OnceLock::new();
@@ -478,16 +478,29 @@ impl InputFile {
     ///
     /// For continuous reading, use [`Self::reader`] instead.
     pub async fn read(&self) -> crate::Result<Bytes> {
+        Ok(self.read_with_outcome().await?.bytes)
+    }
+
+    pub(crate) async fn read_observed(&self, phase: ObjectStoreReadPhase) -> crate::Result<Bytes> {
+        metrics::counter!("siglake_iceberg_metadata_read_requests_total", "phase" => phase.label()).increment(1);
+        let outcome = self.read_with_outcome().await?;
+        if outcome.fetched {
+            record_object_store_reads(phase, 1, outcome.bytes.len() as u64);
+        }
+        Ok(outcome.bytes)
+    }
+
+    async fn read_with_outcome(&self) -> crate::Result<ReadOutcome> {
         let max_bytes = object_cache_max_bytes();
         if max_bytes > 0 && object_cache_cacheable(&self.path) {
             let key = format!("{}@whole", self.path);
             if let Some(hit) = object_cache_get(&key) {
-                return Ok(object_cache_hit(hit).await);
+                return Ok(ReadOutcome { bytes: object_cache_hit(hit).await, fetched: false });
             }
             let storage = Arc::clone(&self.storage);
             let path = self.path.clone();
             let cache_key = key.clone();
-            return range_read_debouncer()
+            let population = range_read_debouncer()
                 .run(key, "immutable_whole", move || async move {
                     if let Some(hit) = object_cache_get(&cache_key) {
                         return Ok(CachedPopulation {
@@ -502,10 +515,13 @@ impl InputFile {
                         attribution: Arc::new(AtomicBool::new(true)),
                     })
                 })
-                .await
-                .map(|population| population.bytes);
+                .await?;
+            return Ok(ReadOutcome {
+                fetched: population.attribution.swap(false, Ordering::AcqRel),
+                bytes: population.bytes,
+            });
         }
-        self.storage.read(&self.path).await
+        Ok(ReadOutcome { bytes: self.storage.read(&self.path).await?, fetched: true })
     }
 
     /// Creates [`FileRead`] for continuous reading.
@@ -678,6 +694,25 @@ mod tests {
             "warm-cache loops must spend tokio cooperative budget"
         );
         assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn whole_object_observation_charges_the_fetch_once() {
+        use crate::io::read_observability::{ObjectStoreReadPhase, observe_reads};
+        super::set_object_cache_max_bytes(64 * 1024 * 1024);
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("one-metadata.json");
+        let path = path.to_str().unwrap();
+        let io = create_local_file_io();
+        write_object(&io, path, b"physical bytes").await;
+        let input = io.new_input(path).unwrap();
+        let read = || input.read_observed(ObjectStoreReadPhase::TableMetadata);
+        let ((left, right), cold) = observe_reads(async { tokio::join!(read(), read()) }).await;
+        assert_eq!(left.unwrap(), right.unwrap());
+        assert_eq!((cold.reads, cold.other), (1, 14));
+        let (hit, warm) = observe_reads(read()).await;
+        assert_eq!(hit.unwrap().as_ref(), b"physical bytes");
+        assert_eq!((warm.reads, warm.other), (0, 0));
     }
 
     #[test]

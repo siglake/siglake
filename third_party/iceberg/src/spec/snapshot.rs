@@ -25,6 +25,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
 
+use crate::io::read_observability::ObjectStoreReadPhase;
 use crate::error::{Result, timestamp_ms_to_utc};
 use crate::io::FileIO;
 use crate::spec::{ManifestList, SchemaId, SchemaRef, TableMetadata};
@@ -151,12 +152,7 @@ impl Snapshot {
         file_io: &FileIO,
         table_metadata: &TableMetadata,
     ) -> Result<ManifestList> {
-        let content = file_io.new_input(&self.manifest_list)?.read().await?;
-        crate::io::read_observability::record_object_store_reads(
-            crate::io::read_observability::ObjectStoreReadPhase::Manifest,
-            1,
-            content.len() as u64,
-        );
+        let content = file_io.new_input(&self.manifest_list)?.read_observed(ObjectStoreReadPhase::Manifest).await?;
         ManifestList::parse_with_version(&content, table_metadata.format_version())
     }
 

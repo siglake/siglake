@@ -27,7 +27,7 @@ use crate::io::FileIO;
 use crate::io::object_cache::ObjectCache;
 use crate::runtime::Runtime;
 use crate::scan::{FileStatistics, TableScanBuilder, statistics_blobs_by_file};
-use crate::spec::{ManifestListReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef};
+use crate::spec::{Manifest, ManifestFile, ManifestList, ManifestListReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef};
 use crate::{Error, ErrorKind, Result, TableIdent};
 
 /// Builder to create table scan.
@@ -309,6 +309,16 @@ impl Table {
     /// Returns the current schema as a shared reference.
     pub fn current_schema_ref(&self) -> SchemaRef {
         self.metadata.current_schema().clone()
+    }
+
+    /// Read a snapshot's manifest list using the same table-bound reader as scan planning.
+    pub async fn load_manifest_list(&self, snapshot: &SnapshotRef) -> Result<Arc<ManifestList>> {
+        self.object_cache.get_manifest_list(snapshot, &self.metadata).await
+    }
+
+    /// Read an immutable manifest using this table's scan-planning reader.
+    pub async fn load_manifest(&self, file: &ManifestFile) -> Result<Arc<Manifest>> {
+        self.object_cache.get_manifest(file).await
     }
 
     /// Creates a [`ManifestListReader`] for the given snapshot.

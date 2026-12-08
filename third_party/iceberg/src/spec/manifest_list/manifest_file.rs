@@ -20,6 +20,7 @@ use std::str::FromStr;
 use serde_derive::{Deserialize, Serialize};
 
 use super::ByteBuf;
+use crate::io::read_observability::ObjectStoreReadPhase;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::Result;
 use crate::io::FileIO;
@@ -183,15 +184,10 @@ impl ManifestFile {
         let avro = match &self.key_metadata {
             Some(key_metadata_bytes) => {
                 let key_metadata = StandardKeyMetadata::decode(key_metadata_bytes)?;
-                EncryptedInputFile::new(input, key_metadata).read().await?
+                EncryptedInputFile::new(input, key_metadata).read_manifest().await?
             }
-            None => input.read().await?,
+            None => input.read_observed(ObjectStoreReadPhase::Manifest).await?,
         };
-        crate::io::read_observability::record_object_store_reads(
-            crate::io::read_observability::ObjectStoreReadPhase::Manifest,
-            1,
-            avro.len() as u64,
-        );
 
         let (metadata, mut entries) = Manifest::try_from_avro_bytes(&avro)?;
 

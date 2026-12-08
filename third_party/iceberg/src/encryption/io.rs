@@ -25,6 +25,7 @@ use super::crypto::{AesGcmCipher, SecureKey};
 use super::key_metadata::StandardKeyMetadata;
 use super::stream::{AesGcmFileRead, AesGcmFileWrite};
 use crate::Result;
+use crate::io::read_observability::{ObjectStoreReadPhase, record_object_store_reads};
 use crate::io::{FileMetadata, FileRead, FileWrite, InputFile, OutputFile};
 
 /// An AGS1 stream-encrypted input file wrapping a plain [`InputFile`].
@@ -72,13 +73,27 @@ impl EncryptedInputFile {
         reader.read(0..meta.size).await
     }
 
+    /// Read a complete encrypted manifest, accounting for its physical ciphertext range.
+    pub(crate) async fn read_manifest(&self) -> Result<Bytes> {
+        metrics::counter!("siglake_iceberg_metadata_read_requests_total", "phase" => "manifest").increment(1);
+        let raw_size = self.inner.metadata().await?.size;
+        let plaintext_size = AesGcmFileRead::calculate_plaintext_length(raw_size)?;
+        let inner = ManifestRanges(self.inner.reader().await?);
+        self.decrypting_reader(Box::new(inner), raw_size)?
+            .read(0..plaintext_size)
+            .await
+    }
+
     /// Creates a reader that transparently decrypts on each read.
     pub async fn reader(&self) -> Result<Box<dyn FileRead>> {
         let raw_meta = self.inner.metadata().await?;
-        let raw_reader = self.inner.reader().await?;
+        self.decrypting_reader(self.inner.reader().await?, raw_meta.size)
+    }
+
+    fn decrypting_reader(&self, raw_reader: Box<dyn FileRead>, raw_size: u64) -> Result<Box<dyn FileRead>> {
         let cipher = build_cipher(&self.key_metadata)?;
         let aad_prefix: Box<[u8]> = self.key_metadata.aad_prefix().unwrap_or_default().into();
-        let decrypting = AesGcmFileRead::new(raw_reader, cipher, aad_prefix, raw_meta.size)?;
+        let decrypting = AesGcmFileRead::new(raw_reader, cipher, aad_prefix, raw_size)?;
         Ok(Box::new(decrypting))
     }
 
@@ -90,6 +105,19 @@ impl EncryptedInputFile {
     /// Consumes self and returns the underlying plain input file.
     pub fn into_inner(self) -> InputFile {
         self.inner
+    }
+}
+
+struct ManifestRanges(Box<dyn FileRead>);
+
+#[async_trait::async_trait]
+impl FileRead for ManifestRanges {
+    async fn read(&self, range: std::ops::Range<u64>) -> Result<Bytes> {
+        let outcome = self.0.read_with_outcome(range).await?;
+        if outcome.fetched {
+            record_object_store_reads(ObjectStoreReadPhase::Manifest, 1, outcome.bytes.len() as u64);
+        }
+        Ok(outcome.bytes)
     }
 }
 

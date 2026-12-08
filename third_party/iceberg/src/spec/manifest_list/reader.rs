@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use super::ManifestList;
+use crate::io::read_observability::ObjectStoreReadPhase;
 use crate::encryption::{EncryptedInputFile, EncryptionManager};
 use crate::error::Result;
 use crate::io::FileIO;
@@ -60,20 +61,15 @@ impl ManifestListReader {
                 })?;
                 let key_metadata = em.decrypt_manifest_list_key_metadata(key_id).await?;
                 let input = self.file_io.new_input(self.snapshot.manifest_list())?;
-                EncryptedInputFile::new(input, key_metadata).read().await?
+                EncryptedInputFile::new(input, key_metadata).read_manifest().await?
             }
             None => {
                 self.file_io
                     .new_input(self.snapshot.manifest_list())?
-                    .read()
-                .await?
+                    .read_observed(ObjectStoreReadPhase::Manifest)
+                    .await?
             }
         };
-        crate::io::read_observability::record_object_store_reads(
-            crate::io::read_observability::ObjectStoreReadPhase::Manifest,
-            1,
-            manifest_list_content.len() as u64,
-        );
         ManifestList::parse_with_version(
             &manifest_list_content,
             self.table_metadata.format_version(),

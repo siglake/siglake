@@ -4648,8 +4648,8 @@ async fn live_data_files_within(
     let Some(snapshot) = table.metadata().current_snapshot() else {
         return Ok(Some(Vec::new()));
     };
-    let manifest_list = snapshot
-        .load_manifest_list(table.file_io(), &table.metadata_ref())
+    let manifest_list = table
+        .load_manifest_list(snapshot)
         .await
         .context("load_manifest_list")?;
     let mut files = Vec::new();
@@ -4658,8 +4658,8 @@ async fn live_data_files_within(
             return Ok(None);
         }
         tokio::task::yield_now().await;
-        let manifest = mf
-            .load_manifest(table.file_io())
+        let manifest = table
+            .load_manifest(mf)
             .await
             .context("load_manifest")?;
         for entry in manifest.entries() {
@@ -20434,7 +20434,9 @@ impl IcebergContext {
             return Ok(files);
         }
         metrics::counter!("siglake_file_list_cache_misses_total").increment(1);
-        let files = Arc::new(self.live_data_files(table_ident).await?);
+        // This key identifies the table we already resolved. A concurrent commit can
+        // advance the catalog before this walk starts.
+        let files = Arc::new(live_data_files_of(&cached.table).await?);
         let mut cache = self.data_file_list_cache.lock().unwrap();
         let mut entry = cache.entries.get(&key).unwrap_or_default();
         entry.data_files = Some(files.clone());
@@ -31042,6 +31044,25 @@ mod scan_cost_tests {
             .unwrap();
         let second = ice.scan_cost("events", "timestamp", None).await.unwrap();
         assert_eq!(second.rows, 2, "cache served a stale snapshot: {second:?}");
+    }
+
+    #[tokio::test]
+    async fn file_list_miss_reads_the_snapshot_used_for_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let warehouse = tmp.path().join("warehouse");
+        let writer = IcebergContext::open(&warehouse).await.unwrap();
+        let timestamp = chrono::Utc::now().timestamp();
+        writer.append_events(&[ev_at(timestamp, "first")]).await.unwrap();
+        let reader = IcebergContext::open(&warehouse)
+            .await.unwrap()
+            .with_table_cache_ttl(Duration::from_secs(300));
+        let id = reader.events_table_ident();
+        let first = reader.cached_table_entry(id).await.unwrap();
+        writer.append_events(&[ev_at(timestamp + 1, "second")]).await.unwrap();
+        assert_ne!(writer.catalog().load_table(id).await.unwrap().metadata().current_snapshot_id(), first.snapshot_id);
+        let files = reader.live_data_files_cached(id).await.unwrap();
+        assert_eq!(files.iter().map(DataFile::record_count).sum::<u64>(), 1);
+        assert_eq!(reader.cached_table_entry(id).await.unwrap().snapshot_id, first.snapshot_id);
     }
 
     /// Phase 5 — the per-snapshot file-list cache must never change a
