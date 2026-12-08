@@ -20,7 +20,7 @@
 //! path and the query-time RowSelection are later slices.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use siglake_bloom::{normalize_query_term, Tokenizer};
 
@@ -96,7 +96,7 @@ pub struct InvertedIndex {
 /// Accumulates rows into an [`InvertedIndex`]. Feed each row's `raw` text in
 /// physical row order; the ordinal is the call count.
 pub struct IndexBuilder {
-    postings: BTreeMap<String, Vec<u32>>,
+    postings: HashMap<String, Vec<u32>>,
     n_rows: u32,
     tokenizer: Tokenizer,
 }
@@ -104,7 +104,7 @@ pub struct IndexBuilder {
 impl Default for IndexBuilder {
     fn default() -> Self {
         Self {
-            postings: BTreeMap::new(),
+            postings: HashMap::new(),
             n_rows: 0,
             tokenizer: Tokenizer::Default,
         }
@@ -133,13 +133,37 @@ impl IndexBuilder {
     /// at least one encoded byte, even when its ordinal delta is zero.
     pub fn push_row_count_postings(&mut self, raw: &str) -> usize {
         let ordinal = self.n_rows;
-        // Distinct tokens only — a term appears once per row in the postings.
-        let mut seen: Vec<String> = self.tokenizer.tokenize(raw);
-        seen.sort();
-        seen.dedup();
-        let count = seen.len();
-        for token in seen {
-            self.postings.entry(token).or_default().push(ordinal);
+        let mut count = 0;
+        let postings = &mut self.postings;
+        if self.tokenizer == Tokenizer::Default {
+            let mut lowercase = String::new();
+            for token in siglake_bloom::default_token_slices(raw) {
+                let term = if token.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lowercase.clear();
+                    lowercase.push_str(token);
+                    lowercase.make_ascii_lowercase();
+                    lowercase.as_str()
+                } else {
+                    token
+                };
+                if let Some(rows) = postings.get_mut(term) {
+                    if rows.last() != Some(&ordinal) {
+                        rows.push(ordinal);
+                        count += 1;
+                    }
+                } else {
+                    postings.insert(term.to_owned(), vec![ordinal]);
+                    count += 1;
+                }
+            }
+        } else {
+            for token in self.tokenizer.tokenize(raw) {
+                let rows = postings.entry(token).or_default();
+                if rows.last() != Some(&ordinal) {
+                    rows.push(ordinal);
+                    count += 1;
+                }
+            }
         }
         self.n_rows += 1;
         count
@@ -149,7 +173,7 @@ impl IndexBuilder {
     /// per-row-distinct, so no extra sort/dedup is needed.
     pub fn build(self) -> InvertedIndex {
         InvertedIndex {
-            postings: self.postings,
+            postings: self.postings.into_iter().collect(),
             n_rows: self.n_rows,
         }
     }
@@ -566,6 +590,33 @@ mod tests {
             "user login ok",
             "database error: timeout",
         ])
+    }
+
+    #[test]
+    fn builder_serializes_canonical_tokens_and_deduplicates_each_row() {
+        let capped = (0..100)
+            .map(|n| format!("term{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rows = ["GET get GeT 500—éfoo POST", "foo FOO fOo", "⚙", "", &capped];
+        for tokenizer in [Tokenizer::Default, Tokenizer::Stem, Tokenizer::Raw] {
+            let mut expected = BTreeMap::<String, Vec<u32>>::new();
+            let mut builder = IndexBuilder::with_tokenizer(tokenizer);
+            for (n, text) in rows.iter().enumerate() {
+                let mut normalized = tokenizer.tokenize(text);
+                normalized.sort();
+                normalized.dedup();
+                assert_eq!(builder.push_row_count_postings(text), normalized.len());
+                for term in normalized {
+                    expected.entry(term).or_default().push(n as u32);
+                }
+            }
+            let reference = InvertedIndex {
+                postings: expected,
+                n_rows: rows.len() as u32,
+            };
+            assert_eq!(builder.build().to_bytes(), reference.to_bytes());
+        }
     }
 
     #[test]
