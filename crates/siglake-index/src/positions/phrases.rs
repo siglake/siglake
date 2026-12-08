@@ -1,5 +1,7 @@
 //! File-bound exact frequencies for recurring word sequences. Sampling chooses
 //! the sequences to track. Counts cover every physical source row.
+mod lookup;
+
 use super::{classes::ClassBuilder, Occurrences, Predicate};
 use aho_corasick::AhoCorasick;
 use base64::Engine;
@@ -175,15 +177,7 @@ impl Summary {
     }
 
     fn decode(property: &str, field: i32, rows: u64) -> Option<Self> {
-        if property.len() > MAX_COMPRESSED_BYTES * 2 {
-            return None;
-        }
-        let (crc, b64) = property.split_once('.')?;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
-        let raw = zstd::bulk::decompress(&bytes, MAX_RAW_BYTES).ok()?;
-        if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
-            return None;
-        }
+        let raw = checked_payload(property)?;
         let s: Self = serde_json::from_slice(&raw).ok()?;
         (s.field == field
             && s.rows == rows
@@ -194,6 +188,19 @@ impl Summary {
             .then_some(s)
     }
 }
+fn checked_payload(property: &str) -> Option<Vec<u8>> {
+    if property.len() > MAX_COMPRESSED_BYTES * 2 {
+        return None;
+    }
+    let (crc, b64) = property.split_once('.')?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let raw = zstd::bulk::decompress(&bytes, MAX_RAW_BYTES).ok()?;
+    if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
+        return None;
+    }
+    Some(raw)
+}
+
 #[derive(Default)]
 pub(super) struct Builder {
     summary: Summary,
@@ -450,10 +457,9 @@ pub fn match_count(
         },
         _ => return None,
     };
-    let s = Summary::decode(property, field, rows)?;
-    let key = phrase.join(" ");
-    let i = s.sequences.iter().position(|v| *v == key)?;
-    let total = s.counts[i];
+    let raw = checked_payload(property)?;
+    let s = lookup::Counts::decode(&raw, field, rows)?;
+    let (i, total) = s.phrase(phrase)?;
     if total > rows {
         return None;
     }
@@ -461,18 +467,18 @@ pub fn match_count(
         return Some(total);
     };
     let mask = other.terms().iter().try_fold(0u64, |m, w| {
-        Some(m | 1u64.checked_shl(s.anchors.iter().position(|anchor| anchor == w)? as u32)?)
+        Some(m | 1u64.checked_shl(s.anchor(w)? as u32)?)
     })?;
-    let bins = s.masks[i].as_ref()?;
+    let bins = s.bins(i)?;
     let (mut population, mut matched) = (0u64, 0u64);
     for (bits, weight) in bins {
-        population = population.checked_add(*weight)?;
+        population = population.checked_add(weight)?;
         if if matches!(other, Predicate::All(_)) {
             bits & mask == mask
         } else {
             bits & mask != 0
         } {
-            matched = matched.checked_add(*weight)?;
+            matched = matched.checked_add(weight)?;
         }
     }
     if population != total {
