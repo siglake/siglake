@@ -78,6 +78,18 @@ async fn file_statistics(
             }
         }
     }
+    if summaries.iter().any(Option::is_none) {
+        if let Some(bounds) = ArrowReader::sparse_word_bounds(task, column, words) {
+            for (stat, bound) in summaries.iter_mut().zip(bounds) {
+                if let (None, Some(bound)) = (&*stat, bound) {
+                    *stat = Some(siglake_index::frequent::WordStatistics {
+                        document_frequency: bound.documents,
+                        max_tf: bound.max_tf,
+                    });
+                }
+            }
+        }
+    }
     let mut known = BTreeMap::new();
     let mut missing = Vec::new();
     let mut maxima = BTreeMap::new();
@@ -201,8 +213,27 @@ async fn score_file(
                 },
                 _ => None,
             };
-            if let Some(hits) = direct {
-                metrics::counter!("siglake_rank_files_total", "method" => "signature").increment(1);
+            let direct = direct.map(|hits| ("signature", hits)).or_else(|| {
+                if !matches!(coverage, Some(FileCoverage::All))
+                    || !matches!(query, RankQuery::Boolean { required, optional, excluded, .. }
+                        if required.is_empty() && excluded.is_empty() && optional.len() <= 16
+                            && optional.iter().all(|clause| matches!(clause, RankQuery::Word(_))))
+                {
+                    return None;
+                }
+                let words: Vec<_> = lookups.iter().map(|lookup| lookup.term.clone()).collect();
+                let bounds = ArrowReader::sparse_word_bounds(task, column, &words)?;
+                let bounds: BTreeMap<_, _> = words.iter().map(String::as_str)
+                    .zip(&bounds).filter_map(|(word, bound)| Some((word, bound.as_ref()?))).collect();
+                let hits = summary.bounded_word_union(
+                    query, corpus, file, k,
+                    |word| bounds.get(word).map(|bound| bound.max_tf),
+                    |anchor, word| bounds.get(anchor).is_none_or(|bound| bound.may_cooccur(word)),
+                )?;
+                Some(("signature_bounded", hits))
+            });
+            if let Some((method, hits)) = direct {
+                metrics::counter!("siglake_rank_files_total", "method" => method).increment(1);
                 if let Some(covered) = covered {
                     let mut ordinals: Vec<_> = hits.iter().map(|h| h.row).collect();
                     ordinals.sort_unstable();

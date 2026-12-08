@@ -3,6 +3,7 @@
 pub mod bounds;
 mod codec;
 mod equality;
+mod partial;
 pub mod pairs;
 
 use super::{classes::ClassBuilder, Occurrences, PostingBlock, TermPostings, WordLookup};
