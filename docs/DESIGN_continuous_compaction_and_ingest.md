@@ -773,3 +773,13 @@ answers must remain correct across WAL/committed transitions and after
 compaction. No OOM, stranded claim or false proof retirement is acceptable.
 Promote a default only after the representative full workload and sustained
 mixed-load qualification, not from the fastest short pilot.
+
+### Parallel preparation for filesystem drain
+
+Setting `SIGLAKE_DRAIN_PARALLEL_PREPARE=1` moves carrier mapping and Arrow
+concatenation to blocking workers for batches with a decoded-memory permit.
+The worker holds that permit through cancellation and until its output passes
+to the writer. The default runs preparation inline. The 100-million-row
+two-worker trial raised committed throughput by 34.9% and raised sampled peak
+memory from 3.11 GiB to 6.32 GiB. Final compaction and primary object-storage
+durability are measured separately in the release benchmark.

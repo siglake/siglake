@@ -6166,6 +6166,200 @@ async fn filesystem_terminal_consumed_proof_entries(
         .collect())
 }
 
+fn drain_parallel_prepare_from(configured: Option<&str>) -> bool {
+    matches!(configured.map(str::trim), Some("1"))
+}
+
+// Input and completed output must be dropped before their admission owner.
+// A started blocking child can outlive the async drain that launched it.
+struct OwnedDrainWork<T> {
+    value: T,
+    guard: AppendWorkGuard,
+}
+
+fn spawn_drain_cpu_work<T, U, F>(
+    value: T,
+    guard: AppendWorkGuard,
+    prepare: F,
+) -> tokio::task::JoinHandle<OwnedDrainWork<U>>
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    F: FnOnce(T) -> U + Send + 'static,
+{
+    let input = OwnedDrainWork { value, guard };
+    tokio::task::spawn_blocking(move || {
+        let OwnedDrainWork { value, guard } = input;
+        let value = prepare(value);
+        OwnedDrainWork { value, guard }
+    })
+}
+
+#[cfg(test)]
+mod drain_cpu_work_tests {
+    use super::{spawn_drain_cpu_work, AppendWorkGuard};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::Duration;
+    use tokio::sync::{Notify, Semaphore};
+
+    #[test]
+    fn parallel_preparation_requires_opt_in() {
+        assert!(super::drain_parallel_prepare_from(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("invalid")] {
+            assert!(!super::drain_parallel_prepare_from(value));
+        }
+    }
+
+    struct Payload {
+        admission: Arc<Semaphore>,
+        dropped_under_lease: Arc<AtomicBool>,
+    }
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            self.dropped_under_lease
+                .store(self.admission.available_permits() == 0, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_preparation_keeps_running_input_owned() {
+        let admission = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(admission.clone().acquire_owned().await.unwrap());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Notify::new());
+        let child_entered = entered.clone();
+        let (release, wait) = mpsc::channel();
+        let payload = Payload {
+            admission: admission.clone(),
+            dropped_under_lease: dropped.clone(),
+        };
+        let parent = tokio::spawn(async move {
+            let child = spawn_drain_cpu_work(payload, AppendWorkGuard::new(permit), move |input| {
+                child_entered.notify_one();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                input
+            });
+            drop(child.await.unwrap());
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        parent.abort();
+        assert!(parent.await.unwrap_err().is_cancelled());
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(admission.clone().try_acquire_owned().is_err());
+        release.send(()).unwrap();
+        let _next = tokio::time::timeout(Duration::from_secs(5), admission.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "input outlived its admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_preparation_keeps_completed_output_owned() {
+        let admission = Arc::new(Semaphore::new(1));
+        let permit = Arc::new(admission.clone().acquire_owned().await.unwrap());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(Notify::new());
+        let parent_finished = finished.clone();
+        let payload = Payload {
+            admission: admission.clone(),
+            dropped_under_lease: dropped.clone(),
+        };
+        let parent = tokio::spawn(async move {
+            let child = spawn_drain_cpu_work(payload, AppendWorkGuard::new(permit), |x| x);
+            while !child.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            parent_finished.notify_one();
+            std::future::pending::<()>().await;
+            drop(child);
+        });
+        tokio::time::timeout(Duration::from_secs(5), finished.notified())
+            .await
+            .unwrap();
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(admission.clone().try_acquire_owned().is_err());
+        parent.abort();
+        assert!(parent.await.unwrap_err().is_cancelled());
+        let _next = tokio::time::timeout(Duration::from_secs(5), admission.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "output outlived its admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_cpu_jobs_progress_on_separate_threads() {
+        let first_entered = Arc::new(Notify::new());
+        let second_entered = Arc::new(Notify::new());
+        let (release_first, wait_first) = mpsc::channel();
+        let (release_second, wait_second) = mpsc::channel();
+        let n = first_entered.clone();
+        let first = spawn_drain_cpu_work((), AppendWorkGuard::new(Arc::new(())), move |_| {
+            n.notify_one();
+            wait_first.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::current().id()
+        });
+        let n = second_entered.clone();
+        let second = spawn_drain_cpu_work((), AppendWorkGuard::new(Arc::new(())), move |_| {
+            n.notify_one();
+            wait_second.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::current().id()
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            first_entered.notified().await;
+            second_entered.notified().await;
+        })
+        .await
+        .unwrap();
+        release_first.send(()).unwrap();
+        release_second.send(()).unwrap();
+        assert_ne!(first.await.unwrap().value, second.await.unwrap().value);
+    }
+}
+
+fn prepare_drain_batches(
+    batches: Vec<RecordBatch>,
+    config: Option<&IndexConfig>,
+) -> Result<(RecordBatch, u64)> {
+    let map_start = std::time::Instant::now();
+    let (batches, strict_residual_rows) = match config {
+        None => (batches, 0u64),
+        Some(config) => {
+            let mut mapped = Vec::with_capacity(batches.len());
+            let mut strict_rows = 0u64;
+            for batch in batches {
+                let mapped_batch =
+                    map_carrier_batch_with_stats(&batch, config).with_context(|| {
+                        format!("map carrier batch into index `{}`", config.index_id)
+                    })?;
+                strict_rows += mapped_batch.strict_residual_rows as u64;
+                mapped.push(mapped_batch.batch);
+            }
+            (mapped, strict_rows)
+        }
+    };
+    metrics::histogram!("siglake_compactor_carrier_map_duration_seconds")
+        .record(map_start.elapsed().as_secs_f64());
+    let concat_start = std::time::Instant::now();
+    let combined = concat_owned_wal_batches(batches).context("concat_batches")?;
+    metrics::histogram!("siglake_compactor_concat_duration_seconds")
+        .record(concat_start.elapsed().as_secs_f64());
+    Ok((combined, strict_residual_rows))
+}
+
 /// Map (for index targets), concatenate, and commit a set of WAL batches to
 /// the target table. Shared by the FS drain (which read the batches from
 /// local segments) and the catalog-claim drain (which fetched them from the
@@ -6189,33 +6383,34 @@ async fn commit_batches(
             strict_residual_rows: 0,
         });
     }
-    // Carrier mapping, per batch, before anything else. Untimed until now, and
-    // it runs for EVERY user index -- which is every table the benchmarks and the
-    // product actually use; only the built-in `events` table skips it. It was the
-    // 21.4% the cycle accounting could not close on 2026-08-14.
-    let map_start = std::time::Instant::now();
-    let (batches, strict_residual_rows) = match target {
-        CommitTarget::Events => (batches, 0u64),
-        CommitTarget::Index { config, .. } => {
-            let mut mapped = Vec::with_capacity(batches.len());
-            let mut strict_rows = 0u64;
-            for batch in batches {
-                let mapped_batch =
-                    map_carrier_batch_with_stats(&batch, config).with_context(|| {
-                        format!("map carrier batch into index `{}`", config.index_id)
-                    })?;
-                strict_rows += mapped_batch.strict_residual_rows as u64;
-                mapped.push(mapped_batch.batch);
-            }
-            (mapped, strict_rows)
-        }
+    // FuturesUnordered only overlaps suspension points. Offload mapping and
+    // concatenation so admitted sibling batches can prepare on separate cores.
+    // Filesystem drain concurrency and decoded admission bound the number of
+    // jobs; ownership travels through the child AND its unjoined output. The
+    // catalog-claim caller supplies no ownership guard, so retain its existing
+    // inline preparation until its separate admission path can own children.
+    let config = match target {
+        CommitTarget::Events => None,
+        CommitTarget::Index { config, .. } => Some(config.as_ref()),
     };
-    metrics::histogram!("siglake_compactor_carrier_map_duration_seconds")
-        .record(map_start.elapsed().as_secs_f64());
-    let concat_start = std::time::Instant::now();
-    let combined = concat_owned_wal_batches(batches).context("concat_batches")?;
-    metrics::histogram!("siglake_compactor_concat_duration_seconds")
-        .record(concat_start.elapsed().as_secs_f64());
+    let parallel = drain_parallel_prepare_from(
+        std::env::var("SIGLAKE_DRAIN_PARALLEL_PREPARE")
+            .ok()
+            .as_deref(),
+    );
+    let ((combined, strict_residual_rows), work_guard) = match (parallel, work_guard) {
+        (true, Some(guard)) => {
+            let config = config.cloned();
+            let prepared = spawn_drain_cpu_work(batches, guard, move |batches| {
+                prepare_drain_batches(batches, config.as_ref())
+            })
+            .await
+            .context("joining drain carrier mapping and concatenation")?;
+            let OwnedDrainWork { value, guard } = prepared;
+            (value?, Some(guard))
+        }
+        (_, guard) => (prepare_drain_batches(batches, config)?, guard),
+    };
     let row_count = combined.num_rows() as u64;
     let ice_start = std::time::Instant::now();
     match target {
