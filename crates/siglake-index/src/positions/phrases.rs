@@ -1,9 +1,9 @@
 //! File-bound exact frequencies for recurring word sequences. Sampling chooses
 //! the sequences to track. Counts cover every physical source row.
 mod lookup;
+mod matcher;
 
 use super::{classes::ClassBuilder, Occurrences, Predicate};
-use aho_corasick::AhoCorasick;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -212,7 +212,7 @@ fn checked_payload(property: &str) -> Option<Vec<u8>> {
 #[derive(Default)]
 pub(super) struct Builder {
     summary: Summary,
-    ac: Option<AhoCorasick>,
+    matcher: Option<matcher::Matcher>,
 }
 impl Builder {
     fn seed(
@@ -282,8 +282,10 @@ impl Builder {
         if self.summary.sequences.is_empty() {
             return None;
         }
-        self.ac =
-            Some(AhoCorasick::new(self.summary.sequences.iter().map(|s| format!(" {s} "))).ok()?);
+        self.matcher = Some(matcher::Matcher::new(
+            &self.summary.sequences,
+            &self.summary.anchors,
+        )?);
         Some(())
     }
     pub(super) fn add(
@@ -304,13 +306,13 @@ impl Builder {
         if size > MAX_WORDS_IN_GROUP {
             return None;
         }
-        let mut docs = vec![""; size];
-        for (word, data) in terms {
-            for &(r, p) in &data.points {
-                docs[starts[r as usize] + p as usize] = word;
+        if self.matcher.is_none() {
+            let mut docs = vec![""; size];
+            for (word, data) in terms {
+                for &(r, p) in &data.points {
+                    docs[starts[r as usize] + p as usize] = word;
+                }
             }
-        }
-        if self.ac.is_none() {
             self.seed(&docs, &starts, classes, rows)?;
             self.summary.groups = groups_enabled().then(|| std::sync::Arc::new(Vec::new()));
         }
@@ -341,32 +343,13 @@ impl Builder {
         let previous = (self.summary.groups.is_some()
             || temporal.as_ref().is_some_and(|t| t.uniform()))
         .then(|| self.summary.counts.clone());
-        let ac = self.ac.as_ref()?;
-        let anchors: HashMap<_, _> = self
-            .summary
-            .anchors
-            .iter()
-            .enumerate()
-            .map(|(i, w)| (w.as_str(), 1u64 << i))
-            .collect();
+        let matcher = self.matcher.as_ref()?;
+        let (symbols, masks) = matcher.encode_group(terms, &starts);
         let mut seen = vec![usize::MAX; self.summary.sequences.len()];
-        let mut doc = String::new();
-        // Homogeneous groups use the accumulated whole-group frequencies once.
         let mut split = temporal.as_mut().filter(|group| !group.uniform());
         for (r, b) in starts.windows(2).enumerate() {
-            doc.clear();
-            doc.push(' ');
-            let mut mask = 0;
-            for &w in &docs[b[0]..b[1]] {
-                doc.push_str(w);
-                doc.push(' ');
-                if let Some(bit) = anchors.get(w) {
-                    mask |= bit;
-                }
-            }
             let weight = classes.map_or(1, |c| u64::from(c.weights[r]));
-            for m in ac.find_overlapping_iter(doc.as_bytes()) {
-                let i = m.pattern().as_usize();
+            for i in matcher.matches(&symbols[b[0]..b[1]]) {
                 if seen[i] == r {
                     continue;
                 }
@@ -376,7 +359,7 @@ impl Builder {
                     group.mark(r, i);
                 }
                 if let Some(bins) = &mut self.summary.masks[i] {
-                    *bins.entry(mask).or_default() += weight;
+                    *bins.entry(masks[r]).or_default() += weight;
                     if bins.len() > 64 {
                         self.summary.masks[i] = None;
                     }
@@ -410,7 +393,7 @@ impl Builder {
         Some(())
     }
     pub fn finish(self) -> Option<Summary> {
-        self.ac.map(|_| self.summary)
+        self.matcher.map(|_| self.summary)
     }
 }
 
