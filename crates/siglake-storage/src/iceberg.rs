@@ -5695,6 +5695,20 @@ fn siglake_writer_properties(
         // no-op, so this is safe to apply uniformly across tables.
         .set_column_dictionary_enabled(ColumnPath::from("timestamp"), false)
         .set_column_encoding(ColumnPath::from("timestamp"), Encoding::DELTA_BINARY_PACKED);
+    // Long, varied strings can compress more tightly as plain values. Apply
+    // this choice only to named top-level strings in the current schema.
+    if let Ok(fields) = std::env::var("SIGLAKE_PARQUET_PLAIN_STRING_FIELDS") {
+        for name in fields.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if schema.field_with_name(name).is_ok_and(|f| {
+                matches!(f.data_type(), arrow_schema::DataType::Utf8 | arrow_schema::DataType::LargeUtf8)
+            }) {
+                let path = ColumnPath::new(vec![name.to_owned()]);
+                builder = builder
+                    .set_column_dictionary_enabled(path.clone(), false)
+                    .set_column_encoding(path, Encoding::PLAIN);
+            }
+        }
+    }
     if mapped_sort_time_encoding() {
         if let Some(path) = sorted_time_path(schema, &sorting_columns) {
             builder = builder
