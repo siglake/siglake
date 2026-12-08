@@ -223,7 +223,7 @@ async fn overlapping_groups_publish_each_unit_once() -> Result<()> {
 }
 
 #[tokio::test]
-async fn small_receipt_page_spills_without_losing_earlier_units() -> Result<()> {
+async fn small_receipt_page_compresses_without_losing_earlier_units() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let ice = IcebergContext::open(temp.path()).await?;
     let ident = ice.create_index(&config()).await?;
@@ -235,11 +235,37 @@ async fn small_receipt_page_spills_without_losing_earlier_units() -> Result<()> 
         .await?;
     let shard = "siglake.bulk.receipts.v1.00";
     let table = ice.catalog().load_table(&ident).await?;
-    assert!(table.metadata().properties()[shard].starts_with("inline:"));
+    // Restore the original external JSON representation, then add more units
+    // through the public API. Older tables must keep recognizing every receipt.
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use sha2::{Digest, Sha256};
+    let json = table.metadata().properties()[shard]
+        .strip_prefix("inline:")
+        .unwrap();
+    let pointer = format!(
+        "{}.{:x}",
+        uuid::Uuid::new_v4(),
+        Sha256::digest(json.as_bytes())
+    );
+    let path = format!(
+        "{}/bulk-receipts/v1/{uuid}/{pointer}.json",
+        table.metadata().location().trim_end_matches('/')
+    );
+    table
+        .file_io()
+        .new_output(path)?
+        .write(json.to_owned().into_bytes().into())
+        .await?;
+    let tx = Transaction::new(&table);
+    tx.update_table_properties()
+        .set(shard.to_owned(), pointer)
+        .apply(tx)?
+        .commit(ice.catalog().as_ref())
+        .await?;
     ice.append_bulk_units("records", uuid, "source", inputs(&names[2..]))
         .await?;
     let table = ice.catalog().load_table(&ident).await?;
-    assert!(!table.metadata().properties()[shard].starts_with("inline:"));
+    assert!(table.metadata().properties()[shard].starts_with("z1:"));
     drop(ice);
     let restarted = IcebergContext::open(temp.path()).await?;
     let ack = restarted
@@ -378,5 +404,138 @@ async fn concurrent_stream_and_unit_commit_acknowledge_shared_rows_once() -> Res
     assert_eq!(r?.rows, 2);
     let observer = IcebergContext::open(dir.path()).await?;
     assert_eq!(stored(&observer).await?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_receipt_shards_share_one_immutable_pack_and_detect_changed_bytes() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir()?;
+    let ice = IcebergContext::open(dir.path()).await?;
+    let ident = ice.create_index(&config()).await?;
+    let (uuid, _) = ice.describe_bulk_target("records").await?;
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let source = "pack";
+    for i in 0.. {
+        let name = format!("item-{i}");
+        let mut hash = Sha256::new();
+        hash.update((source.len() as u64).to_be_bytes());
+        hash.update(source.as_bytes());
+        hash.update(name.as_bytes());
+        let shard = hash.finalize()[0];
+        if shard == 0 && a.len() < 48 {
+            a.push(name);
+        } else if shard == 1 && b.len() < 48 {
+            b.push(name);
+        }
+        if a.len() == 48 && b.len() == 48 {
+            break;
+        }
+    }
+    let names: Vec<_> = a.iter().chain(b.iter()).collect();
+    let inputs = || names.iter().map(|n| unit(n, n, "{}")).collect::<Vec<_>>();
+    assert_eq!(
+        ice.append_bulk_units("records", uuid, source, inputs())
+            .await?
+            .appended_rows,
+        96
+    );
+    let table = ice.catalog().load_table(&ident).await?;
+    let roots = ["00", "01"].map(|k| {
+        table.metadata().properties()[&format!("siglake.bulk.receipts.v1.{k}")]
+            .split(':')
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(roots[0][0], "p1");
+    assert_eq!(roots[0][1], roots[1][1]);
+    assert_ne!(roots[0][2], roots[1][2]);
+    let pack = table
+        .metadata()
+        .location()
+        .trim_end_matches('/')
+        .to_string()
+        + "/bulk-receipts/v2/"
+        + &uuid.to_string()
+        + "/"
+        + roots[0][1]
+        + ".pack";
+    drop(ice);
+    let replay = IcebergContext::open(dir.path()).await?;
+    let before = replay.snapshot_count_for(&ident).await?;
+    assert_eq!(
+        replay
+            .append_bulk_units("records", uuid, source, inputs())
+            .await?
+            .appended_rows,
+        0
+    );
+    assert!(replay
+        .append_bulk_units("records", uuid, source, vec![unit(&a[0], "changed", "{}")])
+        .await
+        .is_err());
+    let file = table.file_io().new_input(&pack)?;
+    let mut corrupted = file.read().await?.to_vec();
+    corrupted[0] ^= 1;
+    table
+        .file_io()
+        .new_output(&pack)?
+        .write(corrupted.into())
+        .await?;
+    assert!(replay
+        .append_bulk_units("records", uuid, source, vec![unit(&a[0], &a[0], "{}")])
+        .await
+        .is_err());
+    assert_eq!(
+        replay
+            .append_bulk_units("records", uuid, source, vec![unit(&b[0], &b[0], "{}")])
+            .await?
+            .appended_rows,
+        0
+    );
+    assert_eq!(before, replay.snapshot_count_for(&ident).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multi_file_source_group_publishes_one_snapshot_and_replays_in_smaller_groups() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let inputs = tempfile::tempdir()?;
+    let ice = IcebergContext::open(dir.path()).await?.with_tuning(
+        siglake_storage::iceberg::IcebergTuning {
+            segmented_index_at_flush: Some(true),
+            index_at_flush: Some(true),
+            ..Default::default()
+        },
+    );
+    let ident = ice.create_index(&config()).await?;
+    let (uuid, _) = ice.describe_bulk_target("records").await?;
+    let paths = (0..4)
+        .map(|i| {
+            let name = format!("unit-{i}");
+            let p = inputs.path().join(&name);
+            std::fs::write(
+                &p,
+                unit_at(&name, &name, "{}", 1758585600180955 + i * 86_400_000_000i64).ipc,
+            )
+            .unwrap();
+            p
+        })
+        .collect::<Vec<_>>();
+    let before = ice.snapshot_count_for(&ident).await?;
+    let (ack, consumed) = ice
+        .append_bulk_file_group("records", uuid, "units", &paths, 1, 4)
+        .await?;
+    assert_eq!((ack.rows, ack.appended_rows, consumed), (4, 4, 4));
+    assert_eq!(ice.snapshot_count_for(&ident).await?, before + 1);
+    assert_eq!(ice.live_data_files(&ident).await?.len(), 4);
+    for p in &paths {
+        let (ack, _) = ice
+            .append_bulk_files("records", uuid, "units", std::slice::from_ref(p), 1)
+            .await?;
+        assert_eq!(ack.appended_rows, 0);
+    }
+    assert_eq!(ice.snapshot_count_for(&ident).await?, before + 1);
     Ok(())
 }

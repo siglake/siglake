@@ -12,6 +12,7 @@ use arrow::ipc::reader::{read_footer_length, FileDecoder};
 use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use futures::future::try_join_all;
 use iceberg::table::Table;
 use iceberg::transaction::{ActionCommit, TransactionAction};
@@ -33,6 +34,11 @@ const MAX_RECEIPT_PAGE_BYTES: usize = 4 * 1024 * 1024;
 // 256 shards keep the total embedded payload in a table version below 128 KiB.
 const INLINE_RECEIPT_BYTES: usize = 512;
 const INLINE_RECEIPT_PREFIX: &str = "inline:";
+const COMPRESSED_INLINE_PREFIX: &str = "z1:";
+const PACKED_RECEIPT_PREFIX: &str = "p1:";
+// Even when all 256 roots fill, they add at most 512 KiB to table metadata.
+const INLINE_ENCODED_LIMIT: usize = 2048;
+const INLINE_DECODED_LIMIT: usize = 16 * 1024;
 
 pub struct BulkUnit {
     pub name: String,
@@ -84,6 +90,57 @@ fn object_path(table: &Table, pointer: &str) -> String {
     )
 }
 
+fn pack_path(table: &Table, id: Uuid) -> String {
+    format!(
+        "{}/bulk-receipts/v2/{}/{id}.pack",
+        table.metadata().location().trim_end_matches('/'),
+        table.metadata().uuid()
+    )
+}
+
+fn compact_inline(json: &[u8]) -> Result<Option<String>> {
+    if json.len() > INLINE_DECODED_LIMIT {
+        return Ok(None);
+    }
+    let compressed = zstd::bulk::compress(json, 1)?;
+    let encoded = STANDARD_NO_PAD.encode(compressed);
+    Ok((encoded.len() <= INLINE_ENCODED_LIMIT)
+        .then(|| format!("{COMPRESSED_INLINE_PREFIX}{encoded}")))
+}
+
+async fn packed_page(table: &Table, pointer: &str) -> Result<Page> {
+    let fields: Vec<_> = pointer.split(':').collect();
+    let [id, offset, length, digest] = fields[..] else {
+        anyhow::bail!("invalid packed bulk receipt pointer")
+    };
+    let id = Uuid::parse_str(id)?;
+    let offset = offset.parse::<u64>()?;
+    let length = length.parse::<u64>()?;
+    let end = offset
+        .checked_add(length)
+        .context("bulk receipt pack offset overflow")?;
+    ensure!(
+        length > 0
+            && length <= MAX_RECEIPT_PAGE_BYTES as u64
+            && end <= 256 * MAX_RECEIPT_PAGE_BYTES as u64
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid packed bulk receipt bounds"
+    );
+    let range = table
+        .file_io()
+        .new_input(pack_path(table, id))?
+        .reader()
+        .await?
+        .read(offset..end)
+        .await?;
+    ensure!(
+        range.len() as u64 == length && sha(&range) == digest,
+        "packed bulk receipt integrity check failed"
+    );
+    Ok(serde_json::from_slice(&range)?)
+}
+
 async fn read_page(table: &Table, shard: &str) -> Result<Page> {
     let Some(pointer) = table.metadata().properties().get(&property(shard)) else {
         return Ok(Page::new());
@@ -94,6 +151,17 @@ async fn read_page(table: &Table, shard: &str) -> Result<Page> {
             "oversize inline bulk receipt page"
         );
         return Ok(serde_json::from_str(json)?);
+    }
+    if let Some(encoded) = pointer.strip_prefix(COMPRESSED_INLINE_PREFIX) {
+        ensure!(
+            encoded.len() <= INLINE_ENCODED_LIMIT,
+            "oversize compressed bulk receipt page"
+        );
+        let json = zstd::bulk::decompress(&STANDARD_NO_PAD.decode(encoded)?, INLINE_DECODED_LIMIT)?;
+        return Ok(serde_json::from_slice(&json)?);
+    }
+    if let Some(packed) = pointer.strip_prefix(PACKED_RECEIPT_PREFIX) {
+        return packed_page(table, packed).await;
     }
     let (id, digest) = pointer
         .split_once('.')
@@ -165,27 +233,49 @@ impl PublishReceipts {
             );
             page.insert(key.clone(), receipt.clone());
         }
-        let writes = shards.into_iter().map(|(shard, page)| async move {
+        let mut updates = HashMap::new();
+        let pack_id = Uuid::new_v4();
+        let mut pack: Option<Box<dyn iceberg::io::FileWrite>> = None;
+        let mut offset = 0usize;
+        for (shard, page) in shards {
             let json = serde_json::to_string(&page)?;
-            if json.len() <= INLINE_RECEIPT_BYTES {
-                return Ok((property(&shard), format!("{INLINE_RECEIPT_PREFIX}{json}")));
-            }
-            let bytes = json.into_bytes();
-            ensure!(
-                bytes.len() <= MAX_RECEIPT_PAGE_BYTES,
-                "bulk receipt shard exceeds its size limit"
-            );
-            // Unique object names also keep two writers on local storage from
-            // opening an already published page for truncation.
-            let pointer = format!("{}.{}", Uuid::new_v4(), sha(&bytes));
-            table
-                .file_io()
-                .new_output(object_path(table, &pointer))?
-                .write(bytes.into())
-                .await?;
-            Ok::<_, anyhow::Error>((property(&shard), pointer))
-        });
-        Ok(try_join_all(writes).await?.into_iter().collect())
+            let pointer = if json.len() <= INLINE_RECEIPT_BYTES {
+                format!("{INLINE_RECEIPT_PREFIX}{json}")
+            } else if let Some(pointer) = compact_inline(json.as_bytes())? {
+                pointer
+            } else {
+                let bytes = json.into_bytes();
+                ensure!(
+                    bytes.len() <= MAX_RECEIPT_PAGE_BYTES,
+                    "bulk receipt shard exceeds its size limit"
+                );
+                if pack.is_none() {
+                    pack = Some(
+                        table
+                            .file_io()
+                            .new_output(pack_path(table, pack_id))?
+                            .writer()
+                            .await?,
+                    );
+                }
+                let pointer = format!(
+                    "{PACKED_RECEIPT_PREFIX}{pack_id}:{offset}:{}:{}",
+                    bytes.len(),
+                    sha(&bytes)
+                );
+                offset += bytes.len();
+                pack.as_mut()
+                    .expect("opened receipt pack")
+                    .write(bytes.into())
+                    .await?;
+                pointer
+            };
+            updates.insert(property(&shard), pointer);
+        }
+        if let Some(mut pack) = pack {
+            pack.close().await?;
+        }
+        Ok(updates)
     }
 }
 

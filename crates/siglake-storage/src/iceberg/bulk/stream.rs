@@ -17,6 +17,7 @@ use std::path::PathBuf;
 // Fetch only the shards the next input window might consume.
 const RECEIPT_LOOKAHEAD: usize = 16;
 // Cap the input represented by a single publication on very compressible data.
+const MAX_FINISHED_INDEX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_STAGED_INPUT: u64 = 16 * 1024 * 1024 * 1024;
 type Writer =
     DataFileWriter<ParquetWriterBuilder, DefaultLocationGenerator, DefaultFileNameGenerator>;
@@ -43,6 +44,8 @@ struct StreamWriter<'a> {
     run: Option<OpenRun>,
     files: Vec<DataFile>,
     closed_bytes: usize,
+    index_blobs: Vec<SegmentedIndexBlob>,
+    finished_index_bytes: usize,
     aggregates: PendingSideAggDeltas,
     exact: FileGroupCounts,
     sketches: GroupCountSketches,
@@ -110,6 +113,8 @@ impl<'a> StreamWriter<'a> {
             run: None,
             files: Vec::new(),
             closed_bytes: 0,
+            index_blobs: Vec::new(),
+            finished_index_bytes: 0,
             aggregates: Default::default(),
             exact: FileGroupCounts {
                 columns: Default::default(),
@@ -203,6 +208,9 @@ impl<'a> StreamWriter<'a> {
                 .map(|f| f.file_size_in_bytes() as usize)
                 .sum::<usize>();
             self.files.extend(files);
+            let blobs = self.sink.take();
+            self.finished_index_bytes += blobs.iter().map(|b| b.bytes.len()).sum::<usize>();
+            self.index_blobs.extend(blobs);
         }
         Ok(())
     }
@@ -312,7 +320,7 @@ impl<'a> StreamWriter<'a> {
         }
         let output = WriteBatchOutput {
             data_files: self.files,
-            segmented_blobs: self.sink.take(),
+            segmented_blobs: self.index_blobs,
             puffin_blobs: Vec::new(),
         };
         let deltas = (
@@ -374,6 +382,26 @@ impl IcebergContext {
         paths: &[PathBuf],
         target: usize,
     ) -> Result<(BulkAck, usize)> {
+        self.append_bulk_file_group(index, uuid, source, paths, target, 1)
+            .await
+    }
+
+    /// Assemble several finished files, indexes and receipt updates in one
+    /// snapshot. Units are indivisible. All output stays unacknowledged until
+    /// the shared transaction commits, including earlier sealed files.
+    pub async fn append_bulk_file_group(
+        &self,
+        index: &str,
+        uuid: uuid::Uuid,
+        source: &str,
+        paths: &[PathBuf],
+        target: usize,
+        files_per_commit: usize,
+    ) -> Result<(BulkAck, usize)> {
+        ensure!(
+            (1..=8).contains(&files_per_commit),
+            "expected 1 to 8 files per bulk transaction"
+        );
         validate_index_id(index)?;
         ensure!(
             !source.is_empty() && source.len() <= 1024,
@@ -511,7 +539,16 @@ impl IcebergContext {
                         ack.appended_rows += rows;
                         receipts.insert(input.key.clone(), Receipt { digest, rows });
                     }
-                    if writer.bytes_written() >= target || bytes >= MAX_STAGED_INPUT {
+                    let written = writer.bytes_written();
+                    if files_per_commit > 1 && written.saturating_sub(writer.closed_bytes) >= target
+                    {
+                        writer.close_run().await?;
+                    }
+                    if (files_per_commit == 1 && written >= target)
+                        || (files_per_commit > 1 && writer.files.len() >= files_per_commit)
+                        || writer.finished_index_bytes >= MAX_FINISHED_INDEX_BYTES
+                        || bytes >= MAX_STAGED_INPUT
+                    {
                         break 'read_units;
                     }
                 }

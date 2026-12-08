@@ -28,6 +28,9 @@ pub struct Args {
     /// Publish at a unit boundary once the encoder reaches the target.
     #[arg(long, conflicts_with = "commit_mib", value_parser=clap::value_parser!(u64).range(1..=512))]
     target_file_mib: Option<u64>,
+    /// Target this many streamed data files per snapshot, rounding to whole source units.
+    #[arg(long, requires="target_file_mib", value_parser=clap::value_parser!(u64).range(1..=8))]
+    files_per_commit: Option<u64>,
     #[arg(long, default_value = "warehouse")]
     warehouse: String,
     #[arg(long, env = "SIGLAKE_WAREHOUSE_URL")]
@@ -67,12 +70,13 @@ pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
         let mut paths = args.inputs.as_slice();
         while !paths.is_empty() {
             let (ack, consumed) = ice
-                .append_bulk_files(
+                .append_bulk_file_group(
                     &args.index,
                     uuid,
                     &source,
                     paths,
                     target as usize * 1024 * 1024,
+                    args.files_per_commit.unwrap_or(1) as usize,
                 )
                 .await?;
             println!("{}", serde_json::to_string(&ack)?);
