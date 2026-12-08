@@ -16,6 +16,9 @@ use siglake_index::ranking::{collect_rank_block, competitive_rows, Corpus, Hit, 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+mod phrase;
+use phrase::verify_projected_phrase;
+
 const PARALLEL_FILES: usize = 8;
 const MAX_EXPANSION: usize = 512;
 const MAX_OCCURRENCES: usize = 2_000_000;
@@ -25,7 +28,10 @@ type BoundSignatures = (
     siglake_index::positions::signatures::Signatures,
     Option<BoundProjection>,
 );
-type ProjectionRows = (BoundProjection, BTreeMap<u64, u32>);
+enum ProjectionRows {
+    Stored(BoundProjection, BTreeMap<u64, u32>),
+    Verified(RecordBatch, BTreeMap<u64, u32>),
+}
 
 struct FileStatistics {
     reader: Option<PositionIndexReader>,
@@ -183,6 +189,7 @@ async fn score_file(
     ceiling: f64,
     cutoff: Option<Hit>,
     projection: &std::sync::OnceLock<ProjectionRows>,
+    fields: &Arc<Schema>,
 ) -> Result<Option<Vec<Hit>>> {
     let (file, task, existing, preloaded) = job;
     let coverage = coverage(task, filters);
@@ -238,13 +245,28 @@ async fn score_file(
                     let mut ordinals: Vec<_> = hits.iter().map(|h| h.row).collect();
                     ordinals.sort_unstable();
                     if let Some(addresses) = summary.projection_addresses(&ordinals) {
-                        let _ = projection.set((
+                        let _ = projection.set(ProjectionRows::Stored(
                             covered.clone(),
                             ordinals.into_iter().zip(addresses).collect(),
                         ));
                     }
                 }
                 return Ok(Some(hits));
+            }
+            if filters.is_empty() && matches!(query, RankQuery::Phrase(_))
+                && std::env::var("SIGLAKE_RANK_PHRASE_PROBE").as_deref() == Ok("1")
+            {
+                if let Some(covered) = covered {
+                    if let Some((hits, verified)) = verify_projected_phrase(
+                        summary, covered, column, query, corpus, file, k, cutoff, fields,
+                    ).await {
+                        metrics::counter!("siglake_rank_files_total", "method" => "phrase_projection").increment(1);
+                        if let Some(verified) = verified {
+                            let _ = projection.set(verified);
+                        }
+                        return Ok(Some(hits));
+                    }
+                }
             }
             if let Some((hits, unseen)) = (!filters.is_empty())
                 .then(|| summary.filter_probe(query, lookups, corpus, file))
@@ -371,7 +393,17 @@ async fn read_winning_rows(
     projection: Option<&ProjectionRows>,
 ) -> Result<(Vec<RecordBatch>, Vec<(u64, usize)>)> {
     rows.sort_unstable();
-    if let Some((covered, indexed)) = projection {
+    if let Some(ProjectionRows::Verified(batch, indexed)) = projection {
+        let positions = rows.iter().map(|(ordinal, _)| indexed.get(ordinal).copied())
+            .collect::<Option<Vec<_>>>().context("verified winner missing from its source batch")?;
+        let positions = UInt32Array::from(positions);
+        let arrays = batch.columns().iter().map(|column| take(column.as_ref(), &positions, None))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let batch = RecordBatch::try_new(fields.clone(), arrays)?;
+        metrics::counter!("siglake_rank_winner_rows_total", "source" => "projection").increment(batch.num_rows() as u64);
+        return Ok((vec![batch], rows));
+    }
+    if let Some(ProjectionRows::Stored(covered, indexed)) = projection {
         if let Some(addresses) = rows
             .iter()
             .map(|(row, _)| indexed.get(row).map(|&index| (*row, index)))
@@ -529,6 +561,7 @@ impl SiglakeStaticTableProvider {
             .map(|_| std::sync::OnceLock::new())
             .collect();
         let mut next = 0;
+        let projected = Arc::new(Schema::new(schema.fields()[..fields.len()].to_vec()));
         let mut scored_files = 0;
         while next < priority.len() {
             let width = if next == 0 { 1 } else { PARALLEL_FILES };
@@ -554,6 +587,7 @@ impl SiglakeStaticTableProvider {
                     bound.score,
                     cutoff,
                     &projections[i],
+                    &projected,
                 ));
             }
             if scoring.is_empty() {
@@ -587,7 +621,6 @@ impl SiglakeStaticTableProvider {
         for (rank, h) in hits.iter().enumerate() {
             files.entry(h.file).or_default().push((h.row, rank));
         }
-        let projected = Arc::new(Schema::new(schema.fields()[..fields.len()].to_vec()));
         let mut chunks = Vec::new();
         let mut reorder = vec![0u32; hits.len()];
         let mut next = 0u32;

@@ -4,6 +4,7 @@ pub mod bounds;
 mod codec;
 mod equality;
 mod partial;
+mod phrase_probe;
 pub mod pairs;
 
 use super::{classes::ClassBuilder, Occurrences, PostingBlock, TermPostings, WordLookup};
