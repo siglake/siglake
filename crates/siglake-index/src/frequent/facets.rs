@@ -26,6 +26,21 @@ pub struct Builder {
     pending_time: usize,
     physical: Vec<u32>,
     counts: HashMap<(u64, u32), u64>,
+    upper: Option<HashMap<(u64, u64, u32), u64>>,
+    upper_terms: usize,
+}
+
+fn retained_mask(bits: usize) -> u64 {
+    u64::MAX.checked_shr((64 - bits) as u32).unwrap_or(0)
+}
+
+fn project_upper(counts: &mut HashMap<(u64, u64, u32), u64>, bits: usize) {
+    let mask = retained_mask(bits);
+    let mut reduced = HashMap::with_capacity(counts.len());
+    for ((low, high, code), n) in counts.drain() {
+        *reduced.entry((low, high & mask, code)).or_default() += n;
+    }
+    *counts = reduced;
 }
 
 impl Builder {
@@ -50,6 +65,10 @@ impl Builder {
             pending_time: 0,
             physical: vec![],
             counts: HashMap::new(),
+            upper_terms: 64,
+            upper: std::env::var("SIGLAKE_WIDE_FACET_MASKS")
+                .is_ok_and(|v| v == "1")
+                .then(HashMap::new),
         })
     }
 
@@ -58,6 +77,7 @@ impl Builder {
         if width <= 0
             || self.dimensions.last()?.field != field
             || !self.counts.is_empty()
+            || self.upper.as_ref().is_some_and(|m| !m.is_empty())
             || !self.physical.is_empty()
         {
             return None;
@@ -159,58 +179,146 @@ impl Builder {
         self.pending_time = 0;
         Some(())
     }
+    pub(super) fn extra_words(&self) -> usize {
+        if self.upper.is_some() {
+            self.upper_terms
+        } else {
+            0
+        }
+    }
     pub(super) fn add_masks(
         &mut self,
         rows: u32,
         masks: &[u64],
+        upper_masks: Option<&[u64]>,
         classes: Option<&[u32]>,
     ) -> Option<()> {
         if self.pending_time != 0
             || self.physical.len() != rows as usize
             || classes.is_some_and(|c| c.len() != self.physical.len())
             || (classes.is_none() && masks.len() != self.physical.len())
+            || upper_masks.is_some_and(|m| m.len() != masks.len())
         {
             return None;
         }
-        for (i, packed) in self.physical.drain(..).enumerate() {
+        let mut physical = self.physical.drain(..).enumerate();
+        if let Some(upper) = self.upper.as_mut() {
+            if let Some(hi) = upper_masks {
+                let mut retain = retained_mask(self.upper_terms);
+                for (i, packed) in physical.by_ref() {
+                    let idx = classes.map_or(i, |c| c[i] as usize);
+                    *upper
+                        .entry((*masks.get(idx)?, hi[idx] & retain, packed))
+                        .or_default() += 1;
+                    while upper.len() > MAX_ENTRIES && self.upper_terms > 0 {
+                        self.upper_terms /= 2;
+                        retain = retained_mask(self.upper_terms);
+                        project_upper(upper, self.upper_terms);
+                    }
+                    if self.upper_terms == 0 {
+                        break;
+                    }
+                }
+                if self.upper_terms > 0 {
+                    return Some(());
+                }
+            }
+            // Retain the original projection if the extended cross product fills.
+            for ((lo, _, packed), n) in self.upper.take()? {
+                *self.counts.entry((lo, packed)).or_default() += n;
+            }
+        }
+        for (i, packed) in physical {
             let idx = classes.map_or(i, |c| c[i] as usize);
-            let mask = *masks.get(idx)?;
-            *self.counts.entry((mask, packed)).or_default() += 1;
+            *self.counts.entry((*masks.get(idx)?, packed)).or_default() += 1;
             if self.counts.len() > MAX_ENTRIES {
                 return None;
             }
         }
-        Some(())
+        (self.counts.len() <= MAX_ENTRIES).then_some(())
     }
+
     pub(super) fn encode(&self, field: i32, total: u64, terms: &[String]) -> Option<String> {
-        if !self.physical.is_empty()
-            || self
-                .counts
-                .values()
-                .try_fold(0u64, |sum, &v| sum.checked_add(v))?
-                != total
-        {
+        if !self.physical.is_empty() {
             return None;
         }
-        let mut counts: Vec<_> = self
-            .counts
-            .iter()
-            .map(|(&(m, code), &n)| (m, code, n))
-            .collect();
-        counts.sort_unstable();
-        let summary = Summary {
+        let mut summary = Summary {
             field,
             time: self.time,
             rows: total,
             terms: terms.iter().take(64).cloned().collect(),
+            extra_terms: Vec::new(),
+            upper_masks: Vec::new(),
             dimensions: self
                 .dimensions
                 .iter()
                 .map(|d| (d.field, d.values.clone()))
                 .collect(),
-            counts,
+            counts: Vec::new(),
         };
-        let raw = serde_json::to_vec(&summary).ok()?;
+        if let Some(upper) = &self.upper {
+            let mut sparse = upper.clone();
+            let mut bits = self.upper_terms;
+            loop {
+                let mut entries: Vec<_> = sparse.iter().collect();
+                entries.sort_unstable_by_key(|(k, _)| **k);
+                summary.counts.clear();
+                summary.upper_masks.clear();
+                summary.extra_terms = terms.iter().skip(64).take(bits).cloned().collect();
+                for (&(lo, hi, code), &n) in entries {
+                    summary.counts.push((lo, code, n));
+                    if bits > 0 {
+                        summary.upper_masks.push(hi);
+                    }
+                }
+                if let Some(encoded) = summary.encode() {
+                    return Some(encoded);
+                }
+                if bits == 0 {
+                    return None;
+                }
+                bits /= 2;
+                project_upper(&mut sparse, bits);
+            }
+        } else {
+            summary
+                .counts
+                .extend(self.counts.iter().map(|(&(m, code), &n)| (m, code, n)));
+            summary.counts.sort_unstable();
+        }
+        summary.encode()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Summary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time: Option<(i32, i64)>,
+    field: i32,
+    rows: u64,
+    terms: Vec<String>,
+    // Older readers can continue to aggregate the low word masks in every cell.
+    // Extended masks use the same cell order and are bound to this term suffix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_terms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upper_masks: Vec<u64>,
+    dimensions: Vec<(i32, Vec<String>)>,
+    counts: Vec<(u64, u32, u64)>,
+}
+
+impl Summary {
+    fn encode(&self) -> Option<String> {
+        if self.counts.len() > MAX_ENTRIES
+            || self
+                .counts
+                .iter()
+                .try_fold(0u64, |v, (_, _, n)| v.checked_add(*n))?
+                != self.rows
+        {
+            return None;
+        }
+        let raw = serde_json::to_vec(self).ok()?;
         if raw.len() > MAX_BYTES {
             return None;
         }
@@ -222,16 +330,8 @@ impl Builder {
         ))
     }
 }
-
-#[derive(Serialize, Deserialize)]
-struct Summary {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    time: Option<(i32, i64)>,
-    field: i32,
-    rows: u64,
-    terms: Vec<String>,
-    dimensions: Vec<(i32, Vec<String>)>,
-    counts: Vec<(u64, u32, u64)>,
+fn combine_mask(lo: u64, upper: &[u64], i: usize) -> u128 {
+    u128::from(lo) | (u128::from(upper.get(i).copied().unwrap_or(0)) << 64)
 }
 
 /// Resolve the actual group key values, coalescing duplicate tuples when only some
@@ -328,6 +428,15 @@ fn evaluate(
         || summary.dimensions.is_empty()
         || summary.counts.len() > MAX_ENTRIES
         || !summary.terms.iter().eq(frequent.terms.iter().take(64))
+        || summary.extra_terms.len() > 64
+        || summary.extra_terms.is_empty() != summary.upper_masks.is_empty()
+        || (!summary.extra_terms.is_empty()
+            && (summary.upper_masks.len() != summary.counts.len()
+                || !summary.extra_terms.iter().eq(frequent
+                    .terms
+                    .iter()
+                    .skip(64)
+                    .take(summary.extra_terms.len()))))
     {
         return None;
     }
@@ -345,10 +454,11 @@ fn evaluate(
         .iter()
         .map(|(field, vals)| Some((locate(field)?, vals)))
         .collect::<Option<Vec<_>>>()?;
-    let compiled = compile(&frequent, predicate, &summary.counts)?;
+    let compiled = compile(&frequent, predicate, &summary)?;
     let mut total = 0u64;
     let mut out = BTreeMap::<Vec<Option<String>>, u64>::new();
-    for (mask, packed, n) in summary.counts {
+    for (i, (low, packed, n)) in summary.counts.into_iter().enumerate() {
+        let mask = combine_mask(low, &summary.upper_masks, i);
         if n == 0
             || summary.dimensions.len() < MAX_FIELDS
                 && packed >> (summary.dimensions.len() * 8) != 0
@@ -371,7 +481,7 @@ fn evaluate(
         }
         total = total.checked_add(n)?;
         let value = |i: usize| codes[i].checked_sub(1).map(|j| &summary.dimensions[i].1[j]);
-        if compiled.matches(mask)
+        if compiled.matches_words(mask)
             && checks
                 .iter()
                 .all(|(i, values)| value(*i).is_some_and(|s| values.contains(s)))
@@ -387,38 +497,104 @@ fn evaluate(
 fn compile(
     summary: &FrequencySummary<&serde_json::value::RawValue>,
     predicate: &Predicate,
-    counts: &[(u64, u32, u64)],
+    facets: &Summary,
 ) -> Option<MaskPredicate> {
+    let words = &summary.terms[..facets.terms.len() + facets.extra_terms.len()];
     if let Predicate::Prefix(terms) = predicate {
         let [prefix] = terms.as_slice() else {
             return None;
         };
         let expected = super::lexical::lookup(summary.prefixes?, prefix)?;
-        let bitmask = summary
-            .terms
+        let bitmask = words
             .iter()
-            .take(64)
             .enumerate()
             .filter(|(_, s)| s.starts_with(prefix))
-            .fold(0, |m, (i, _)| m | (1u64 << i));
+            .fold(0, |m, (i, _)| m | (1u128 << i));
         // The stored word-prefix cardinality includes every matching word. Exact
         // equality proves that the retained subset covers its complete row union.
-        let covered = counts
+        let covered = facets
+            .counts
             .iter()
-            .filter(|(mask, _, _)| mask & bitmask != 0)
-            .try_fold(0u64, |n, (_, _, rows)| n.checked_add(*rows))?;
+            .enumerate()
+            .filter(|(i, (lo, _, _))| combine_mask(*lo, &facets.upper_masks, *i) & bitmask != 0)
+            .try_fold(0u64, |n, (_, (_, _, rows))| n.checked_add(*rows))?;
         if covered != expected {
             return None;
         }
         return Some(MaskPredicate::Any(bitmask));
     }
-    MaskPredicate::prepare(&summary.terms, predicate)
+    MaskPredicate::prepare_words(words, predicate)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::frequent::FrequencyBuilder;
+
+    #[test]
+    fn joint_masks_intersect_both_word_ranges_and_keep_legacy_answers() {
+        let mut builder = FrequencyBuilder::default();
+        let mut facet = Builder::new(&[11]).unwrap();
+        facet.upper = Some(HashMap::new());
+        facet
+            .append(4, [[Some("v"), Some("v"), Some("v"), None].into_iter()])
+            .unwrap();
+        builder.facets = Some(facet);
+        let vocabulary: Vec<_> = (0..128).map(|i| format!("word{i:03}")).collect();
+        builder.add(
+            4,
+            vocabulary.iter().map(|v| (v.as_str(), 1)),
+            false,
+            |term, mark| {
+                let i = term.strip_prefix("word")?.parse::<usize>().ok()?;
+                let rows: &[usize] = match i {
+                    0 => &[1, 2],
+                    66 => &[0, 2, 3],
+                    _ => &[],
+                };
+                if let Some((masks, bit)) = mark {
+                    for &r in rows {
+                        masks[r] |= bit;
+                    }
+                }
+                Some((rows.len() as u32, 1))
+            },
+        );
+        let data = builder.facet_property(4).unwrap();
+        let words = builder.finish(4).unwrap();
+        let q = |p: &str| {
+            group_counts(
+                &data,
+                &words,
+                4,
+                4,
+                &Predicate::All(p.split_whitespace().map(str::to_owned).collect()),
+                &[11],
+                &[],
+            )
+        };
+        assert_eq!(
+            q("word000 word066"),
+            Some(BTreeMap::from([(vec![Some("v".into())], 1)]))
+        );
+        assert_eq!(q("word066").unwrap().values().sum::<u64>(), 3);
+        assert_eq!(q("word000").unwrap().values().sum::<u64>(), 2);
+        let mut reduced = Builder::new(&[11]).unwrap();
+        reduced.upper = Some(HashMap::new());
+        let n = MAX_ENTRIES + 1;
+        reduced
+            .append(n, [std::iter::repeat_n(Some("v"), n)])
+            .unwrap();
+        let hi: Vec<_> = (0..n as u64).collect();
+        reduced
+            .add_masks(n as u32, &vec![1; n], Some(&hi), None)
+            .unwrap();
+        assert!(reduced.upper_terms < 64);
+        assert_eq!(
+            reduced.upper.as_ref().unwrap().values().sum::<u64>(),
+            n as u64
+        );
+    }
 
     #[test]
     fn bounded_facets_survive_scalar_mask_overflow_and_validate_prefixes() {
@@ -570,7 +746,7 @@ mod tests {
         incomplete
             .append(1, Vec::<std::iter::Empty<Option<&str>>>::new())
             .unwrap();
-        assert!(incomplete.add_masks(1, &[0], None).is_none());
+        assert!(incomplete.add_masks(1, &[0], None, None).is_none());
     }
 
     #[test]

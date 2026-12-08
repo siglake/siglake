@@ -104,11 +104,21 @@ impl FrequencyBuilder {
         let needs_masks = n <= 1_048_576 && (self.masks.is_some() || self.facets.is_some());
         let mut row_masks =
             needs_masks.then(|| vec![0u64; weights.map_or(n as usize, <[u32]>::len)]);
+        let extra = self
+            .facets
+            .as_ref()
+            .map_or(0, facets::Builder::extra_words)
+            .min(self.terms.len().saturating_sub(MASK_TERMS));
+        let mut upper_masks = (needs_masks && extra > 0)
+            .then(|| vec![0u64; weights.map_or(n as usize, <[u32]>::len)]);
         for (i, term) in self.terms.iter().enumerate() {
-            let mark = row_masks
-                .as_deref_mut()
-                .filter(|_| i < MASK_TERMS)
-                .map(|m| (m, 1u64 << i));
+            let mark = match i {
+                0..64 => row_masks.as_deref_mut().map(|m| (m, 1u64 << i)),
+                _ if i < MASK_TERMS + extra => upper_masks
+                    .as_deref_mut()
+                    .map(|m| (m, 1u64 << (i - MASK_TERMS))),
+                _ => None,
+            };
             if let Some((df, tf)) = inspect(term, mark) {
                 self.counts[i] += u64::from(df);
                 if let Some(maxima) = self.max_tf.as_mut() {
@@ -119,7 +129,7 @@ impl FrequencyBuilder {
         if let Some(facets) = self.facets.as_mut() {
             if row_masks
                 .as_deref()
-                .and_then(|masks| facets.add_masks(n, masks, classes))
+                .and_then(|masks| facets.add_masks(n, masks, upper_masks.as_deref(), classes))
                 .is_none()
             {
                 self.facets = None;
@@ -319,14 +329,17 @@ pub fn match_count(
 }
 
 enum MaskPredicate {
-    All(u64),
-    Any(u64),
+    All(u128),
+    Any(u128),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
     AndNot(Box<Self>, Box<Self>),
 }
 impl MaskPredicate {
     fn prepare(words: &[String], p: &crate::positions::Predicate) -> Option<Self> {
+        Self::prepare_words(&words[..words.len().min(64)], p)
+    }
+    fn prepare_words(words: &[String], p: &crate::positions::Predicate) -> Option<Self> {
         use crate::positions::Predicate as P;
         match p {
             P::All(terms) | P::Any(terms) => {
@@ -336,7 +349,7 @@ impl MaskPredicate {
                 let mut mask = 0;
                 for term in terms {
                     let i = words.iter().position(|word| word == term)?;
-                    mask |= 1u64.checked_shl(i as u32)?;
+                    mask |= 1u128.checked_shl(i as u32)?;
                 }
                 Some(if matches!(p, P::All(_)) {
                     Self::All(mask)
@@ -345,27 +358,30 @@ impl MaskPredicate {
                 })
             }
             P::And(a, b) => Some(Self::And(
-                Box::new(Self::prepare(words, a)?),
-                Box::new(Self::prepare(words, b)?),
+                Box::new(Self::prepare_words(words, a)?),
+                Box::new(Self::prepare_words(words, b)?),
             )),
             P::AndNot(a, b) => Some(Self::AndNot(
-                Box::new(Self::prepare(words, a)?),
-                Box::new(Self::prepare(words, b)?),
+                Box::new(Self::prepare_words(words, a)?),
+                Box::new(Self::prepare_words(words, b)?),
             )),
             P::Or(a, b) => Some(Self::Or(
-                Box::new(Self::prepare(words, a)?),
-                Box::new(Self::prepare(words, b)?),
+                Box::new(Self::prepare_words(words, a)?),
+                Box::new(Self::prepare_words(words, b)?),
             )),
             _ => None,
         }
     }
     fn matches(&self, mask: u64) -> bool {
+        self.matches_words(u128::from(mask))
+    }
+    fn matches_words(&self, mask: u128) -> bool {
         match self {
             Self::All(v) => mask & v == *v,
             Self::Any(v) => mask & v != 0,
-            Self::And(a, b) => a.matches(mask) && b.matches(mask),
-            Self::Or(a, b) => a.matches(mask) || b.matches(mask),
-            Self::AndNot(a, b) => a.matches(mask) && !b.matches(mask),
+            Self::And(a, b) => a.matches_words(mask) && b.matches_words(mask),
+            Self::Or(a, b) => a.matches_words(mask) || b.matches_words(mask),
+            Self::AndNot(a, b) => a.matches_words(mask) && !b.matches_words(mask),
         }
     }
 }
