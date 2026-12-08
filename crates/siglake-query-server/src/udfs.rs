@@ -366,6 +366,7 @@ impl Hash for AsciiLower<'_> {
 
 enum DefaultTermMatch<'a> {
     One(&'a str),
+    Few(&'a [String]),
     Many {
         masks: HashMap<AsciiLower<'a>, u64>,
         required: u64,
@@ -379,6 +380,9 @@ impl<'a> DefaultTermMatch<'a> {
             .expect("match query tokenization is validated before preparation");
         if query_tokens.iter().all(|term| term == first) {
             return Self::One(first);
+        }
+        if query_tokens.len() <= 4 {
+            return Self::Few(query_tokens);
         }
 
         let mut masks = HashMap::with_capacity(query_tokens.len());
@@ -399,6 +403,8 @@ impl<'a> DefaultTermMatch<'a> {
             Self::One(term) => {
                 default_token_slices(raw).any(|cell| cell.eq_ignore_ascii_case(term))
             }
+            Self::Few(terms) => default_token_slices(raw)
+                .any(|cell| terms.iter().any(|term| cell.eq_ignore_ascii_case(term))),
             Self::Many { masks, .. } => {
                 default_token_slices(raw).any(|cell| masks.contains_key(&AsciiLower(cell)))
             }
@@ -410,6 +416,9 @@ impl<'a> DefaultTermMatch<'a> {
             Self::One(term) => {
                 default_token_slices(raw).any(|cell| cell.eq_ignore_ascii_case(term))
             }
+            Self::Few(terms) => terms
+                .iter()
+                .all(|term| default_token_slices(raw).any(|cell| cell.eq_ignore_ascii_case(term))),
             Self::Many { masks, required } => {
                 let mut found = 0_u64;
                 for cell in default_token_slices(raw) {
@@ -450,6 +459,14 @@ impl<'a> PreparedMatch<'a> {
         match (&self.default_terms, self.mode) {
             (Some(terms), MatchMode::AllTerms) => terms.all(raw),
             (Some(terms), MatchMode::AnyTerm) => terms.any(raw),
+            (_, MatchMode::Prefix) if self.tokenizer == Tokenizer::Default => {
+                default_token_slices(raw).any(|cell| {
+                    self.query_tokens.iter().any(|prefix| {
+                        cell.get(..prefix.len())
+                            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                    })
+                })
+            }
             _ => match_raw_fallback(self.mode, self.tokenizer, raw, self.query_tokens),
         }
     }
@@ -2446,6 +2463,9 @@ mod tests {
             (Tokenizer::Default, "queen queen"),
             (Tokenizer::Default, "queen checkout"),
             (Tokenizer::Default, "token63 token69"),
+            (Tokenizer::Default, "QUE CHE queen checkout"),
+            (Tokenizer::Default, "absent queen checkout queen"),
+            (Tokenizer::Default, "queen checkout completed missing final"),
             (Tokenizer::Raw, "queen checkout"),
             (Tokenizer::Stem, "timeout connect"),
         ];
