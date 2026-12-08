@@ -2662,7 +2662,10 @@ impl SiglakeStaticTableProvider {
         iceberg::scan::catalog_families::attach(
             &self.table,
             &mut tasks,
-            &[siglake_index::frequent::facets::PROPERTY],
+            &[
+                siglake_index::frequent::facets::PROPERTY,
+                siglake_index::frequent::PROPERTY,
+            ],
             bypass,
         )
         .await;
