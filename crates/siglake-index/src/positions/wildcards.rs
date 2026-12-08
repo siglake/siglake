@@ -12,13 +12,14 @@ fn candidates(terms: &HashMap<String, Occurrences>) -> BTreeMap<String, u64> {
     let rank = |a: &(&String, &Occurrences), b: &(&String, &Occurrences)| {
         b.1.documents.cmp(&a.1.documents).then_with(|| a.0.cmp(b.0))
     };
-    if ranked.len() > 192 {
-        ranked.select_nth_unstable_by(192, rank);
-        ranked.truncate(192);
+    if ranked.len() > 256 {
+        ranked.select_nth_unstable_by(256, rank);
+        ranked.truncate(256);
     }
     ranked.sort_unstable_by(rank);
-    let (mut suff, mut inner, mut one) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    for (word, _) in ranked {
+    let (mut suff, mut one) = (BTreeSet::new(), BTreeSet::new());
+    let mut inner: HashMap<&str, u64> = HashMap::new();
+    for (word, occurrences) in ranked {
         let bounds: Vec<_> = word
             .char_indices()
             .map(|(i, _)| i)
@@ -30,12 +31,16 @@ fn candidates(terms: &HashMap<String, Occurrences>) -> BTreeMap<String, u64> {
                 suff.insert(format!("*{}", &word[bounds[n - len]..]));
             }
         }
+        // Rank substrings across all candidate words. A fragment shared by
+        // many inflections can be frequent even when none of them leads alone.
+        let mut fragments = BTreeSet::new();
         for len in 3..=4.min(n) {
             for i in 0..=n - len {
-                if inner.len() < 512 {
-                    inner.insert(format!("*{}*", &word[bounds[i]..bounds[i + len]]));
-                }
+                fragments.insert(&word[bounds[i]..bounds[i + len]]);
             }
+        }
+        for fragment in fragments {
+            *inner.entry(fragment).or_default() += u64::from(occurrences.documents);
         }
         if (3..=10).contains(&n) {
             for i in 0..n {
@@ -45,8 +50,14 @@ fn candidates(terms: &HashMap<String, Occurrences>) -> BTreeMap<String, u64> {
             }
         }
     }
+    let mut fragments: Vec<_> = inner.into_iter().collect();
+    let rank = |a: &(&str, u64), b: &(&str, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
+    if fragments.len() > 768 {
+        fragments.select_nth_unstable_by(768, rank);
+        fragments.truncate(768);
+    }
     suff.into_iter()
-        .chain(inner)
+        .chain(fragments.into_iter().map(|(word, _)| format!("*{word}*")))
         .chain(one)
         .map(|p| (p, 0u64))
         .collect()

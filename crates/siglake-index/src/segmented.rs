@@ -731,12 +731,30 @@ pub struct StagedSource {
     state: Arc<std::sync::Mutex<StagedState>>,
 }
 
+/// Contiguous requested byte ranges that can be fetched together.
+pub struct StagedFetch {
+    offset: u64,
+    bytes: usize,
+    parts: Vec<usize>,
+}
+impl StagedFetch {
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn len(&self) -> usize {
+        self.bytes
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bytes == 0
+    }
+}
+
 #[derive(Default)]
 struct StagedState {
     /// `None` is a range the caller could not read — held, so it is asked for
     /// once and then answers `None` for the rest of the lookup.
     held: std::collections::HashMap<(u64, usize), Option<Arc<[u8]>>>,
-    misses: Vec<(u64, usize)>,
+    misses: std::collections::BTreeSet<(u64, usize)>,
     requests: u64,
     fetched_reads: u64,
     fetched_bytes: u64,
@@ -758,6 +776,51 @@ impl StagedSource {
     /// what makes a round a round: the caller fetches exactly these.
     pub fn take_misses(&self) -> Vec<(u64, usize)> {
         std::mem::take(&mut self.state().misses)
+            .into_iter()
+            .collect()
+    }
+
+    /// Batch adjacent misses up to the caller's byte cap without reading gaps.
+    /// Every original range remains independently verified by its decoder.
+    pub fn take_fetches(&self, max_bytes: usize) -> Vec<StagedFetch> {
+        let misses = self.take_misses();
+        let mut fetches: Vec<StagedFetch> = Vec::new();
+        for (offset, len) in misses {
+            if let Some(last) = fetches.last_mut() {
+                if last.offset.checked_add(last.bytes as u64) == Some(offset)
+                    && last.bytes.checked_add(len).is_some_and(|s| s <= max_bytes)
+                {
+                    last.bytes += len;
+                    last.parts.push(len);
+                    continue;
+                }
+            }
+            fetches.push(StagedFetch {
+                offset,
+                bytes: len,
+                parts: vec![len],
+            });
+        }
+        fetches
+    }
+
+    /// Charge one physical fetch and restore its exact logical ranges.
+    pub fn fill_fetch(&self, fetch: StagedFetch, bytes: Option<&[u8]>) {
+        let bytes = bytes.filter(|b| b.len() == fetch.bytes);
+        let mut state = self.state();
+        if bytes.is_some() {
+            state.fetched_reads += 1;
+            state.fetched_bytes += fetch.bytes as u64;
+            state.held_bytes += fetch.bytes;
+        }
+        let mut cursor = 0;
+        for len in fetch.parts {
+            let key = (fetch.offset + cursor as u64, len);
+            state
+                .held
+                .insert(key, bytes.map(|b| Arc::from(&b[cursor..cursor + len])));
+            cursor += len;
+        }
     }
 
     /// Hand back a range the caller fetched. `bytes.len()` must be `len` — a
@@ -833,9 +896,7 @@ impl RangeSource for StagedSource {
             Some(Some(bytes)) => Some(bytes.to_vec()),
             Some(None) => None,
             None => {
-                if !state.misses.contains(&(offset, len)) {
-                    state.misses.push((offset, len));
-                }
+                state.misses.insert((offset, len));
                 None
             }
         }
@@ -3484,6 +3545,34 @@ mod tests {
     /// #5006's fallback opens a second reader on the same blob when a held
     /// directory turns out not to be its. Both opens share one source, so the
     /// second pays for no range the first already fetched.
+    #[test]
+    fn adjacent_misses_share_bounded_physical_fetches_and_fail_closed() {
+        let s = StagedSource::new(64);
+        for (o, n) in [(9, 5), (1, 3), (7, 2), (4, 3), (20, 2), (4, 3)] {
+            assert!(s.read(o, n).is_none());
+        }
+        let jobs = s.take_fetches(8);
+        assert_eq!(
+            jobs.iter()
+                .map(|j| (j.offset(), j.len()))
+                .collect::<Vec<_>>(),
+            [(1, 8), (9, 5), (20, 2)]
+        );
+        for j in jobs {
+            match j.offset() {
+                1 => s.fill_fetch(j, Some(b"abcdefgh")),
+                9 => s.fill_fetch(j, Some(b"bad")),
+                _ => s.fill_fetch(j, None),
+            }
+        }
+        assert_eq!((s.fetched_reads(), s.fetched_bytes()), (1, 8));
+        assert_eq!(s.read(4, 3).as_deref(), Some(&b"def"[..]));
+        assert_eq!(s.read(7, 2).as_deref(), Some(&b"gh"[..]));
+        assert!(s.read(9, 5).is_none());
+        assert!(s.read(20, 2).is_none());
+        assert!(s.take_misses().is_empty());
+    }
+
     #[test]
     fn a_second_open_on_one_staged_source_refetches_nothing() {
         let rows = corpus(1_000);

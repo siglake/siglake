@@ -1583,8 +1583,13 @@ async fn segmented_read_with_directory(
             parsed_here = Some(Arc::clone(&parsed));
             directory = Some(parsed);
         }
-        let misses = source.take_misses();
-        if misses.is_empty() {
+        let max_fetch_bytes = match domain {
+            SegmentedDomain::Positions(..) | SegmentedDomain::PhysicalRows { .. }
+            | SegmentedDomain::PostingBlock { .. } => 1 << 20,
+            _ => 0,
+        };
+        let fetches = source.take_fetches(max_fetch_bytes);
+        if fetches.is_empty() {
             if let Some(slot) = local.take() {
                 *slot = directory;
             }
@@ -1610,23 +1615,13 @@ async fn segmented_read_with_directory(
         // `Unanswerable`, never a wrong answer — and which keeps the next run
         // from asking for it again.
         let reader = &range_reader;
-        futures::stream::iter(misses.into_iter().map(|(offset, len)| async move {
-            (
-                offset,
-                len,
-                reader
-                    .read_at(offset, len as u64)
-                    .await
-                    .ok()
-                    .map(|bytes| bytes.to_vec()),
-            )
+        futures::stream::iter(fetches.into_iter().map(|fetch| async move {
+            let bytes = reader.read_at(fetch.offset(), fetch.len() as u64).await.ok();
+            (fetch, bytes)
         }))
         .buffer_unordered(concurrency)
-        .for_each(|(offset, len, bytes)| {
-            match bytes {
-                Some(bytes) => source.fill(offset, len, bytes),
-                None => source.fill_unreadable(offset, len),
-            }
+        .for_each(|(fetch, bytes)| {
+            source.fill_fetch(fetch, bytes.as_deref());
             std::future::ready(())
         })
         .await;
