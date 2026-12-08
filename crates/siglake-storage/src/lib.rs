@@ -32,7 +32,7 @@ pub use query_provider::{
     initialize_decoded_file_cache_metrics, reset_decoded_file_cache_population_peaks,
     settle_scan_partitions, with_query_execution_id, CancelOnDrop, ClippedAdmissionWave,
     ClippedGroupOrder, ClippedScanLimit, DecodedFileCacheFootprint,
-    DecodedFileCachePopulationStats, FileAttributionSnapshot, FileTextPredicate,
+    DecodedFileCachePopulationStats, FileAttributionSnapshot, FilePreview, FileTextPredicate,
     OrderedMergeGlobalBudget, OrderedResidualHint, OrderedScanLimit, OrderedScanTuning,
     OrderedSourceFilter, PreferredScanOrder, QueryCancel, QueryExecutionId, ScanPartitionTracker,
     ScanSettle, ScanShard, SiglakeIcebergTableScan, SiglakeStaticTableProvider,

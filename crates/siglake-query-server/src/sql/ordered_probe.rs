@@ -9,6 +9,12 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::ExecutionPlan;
 
 pub(super) enum Attempt {
+    Pages(
+        Arc<dyn ExecutionPlan>,
+        Vec<RecordBatch>,
+        crate::midflight::PlanRuntimeStats,
+        std::time::Duration,
+    ),
     Complete(
         Arc<dyn ExecutionPlan>,
         Vec<RecordBatch>,
@@ -25,7 +31,7 @@ struct Browse {
 
 // Admit only deterministic, row-local predicates. Re-evaluation after a short prefix
 // must be the same operation against the same registered provider.
-fn row_predicate(expr: &Expr) -> bool {
+pub(super) fn row_predicate(expr: &Expr) -> bool {
     let rejected = expr.exists(|node| {
         let allowed = match node {
             Expr::Column(_)

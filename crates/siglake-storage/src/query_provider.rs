@@ -52,9 +52,11 @@ use iceberg::table::Table;
 use iceberg::Result;
 use siglake_bloom::Tokenizer;
 
+mod preview;
 mod ranked;
 mod ranked_prefix;
 use crate::index_manager::{loaded_table_index_config, text_field_tokenizers};
+pub use preview::FilePreview;
 
 const DEFAULT_SCAN_DECODED_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const DEFAULT_SCAN_DECOMPRESSION_FACTOR: u64 = 5;

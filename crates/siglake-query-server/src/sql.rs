@@ -9,6 +9,7 @@
 
 mod ordered_probe;
 mod text_facets;
+mod unordered_probe;
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -12142,7 +12143,15 @@ async fn render_records(
     // Before `create_physical_plan`, which consumes the DataFrame: execution
     // runs with the session's own config (#2251), on the shared bounded pool.
     let task_ctx = crate::midflight::task_ctx_for(&df);
-    let (plan, ready, short_probe, probe_collect) = match ordered_probe::run(&df, resolved).await? {
+    let attempt = match Box::pin(unordered_probe::run(&df, resolved)).await? {
+        Some(attempt) => Some(attempt),
+        None => ordered_probe::run(&df, resolved).await?,
+    };
+    let page_probe = matches!(&attempt, Some(ordered_probe::Attempt::Pages(..)));
+    let (plan, ready, short_probe, probe_collect) = match attempt {
+        Some(ordered_probe::Attempt::Pages(plan, rows, read, elapsed)) => {
+            (plan, Some(rows), Some(read), elapsed)
+        }
         Some(ordered_probe::Attempt::Complete(plan, rows, elapsed)) => {
             (plan, Some(rows), None, elapsed)
         }
@@ -12181,7 +12190,9 @@ async fn render_records(
     // large candidate sets keep pool routing. Worst-case mis-estimate is
     // bounded by both caps + the mid-flight breaker.
     let inline_exec = cost.as_ref().map(inline_exec_eligible).unwrap_or(false);
-    let served_by = if ready.is_some() {
+    let served_by = if page_probe {
+        "file_page_prefix"
+    } else if ready.is_some() {
         "ordered_filter_prefix"
     } else {
         "scan"
@@ -12284,7 +12295,19 @@ async fn render_records(
     // Walks every node's metric set, so it is request work rather than
     // bookkeeping that rounds to nothing on a wide plan (#7456).
     let stats_started = Instant::now();
-    let runtime = crate::midflight::summarize_plan_runtime(&plan);
+    let mut runtime = crate::midflight::summarize_plan_runtime(&plan);
+    if page_probe {
+        if let Some(read) = &short_probe {
+            // The in-memory filter evaluated the very rows charged by the page scan.
+            runtime = crate::midflight::PlanRuntimeStats {
+                elapsed_compute_nanos: runtime.elapsed_compute_nanos,
+                nodes: runtime.nodes,
+                output_rows: runtime.output_rows,
+                output_batches: runtime.output_batches,
+                ..read.clone()
+            };
+        }
+    }
     record_runtime_metrics("sql", "records", &runtime);
     let stats_elapsed = stats_started.elapsed();
 
@@ -12322,7 +12345,9 @@ async fn render_records(
         served_by: Some(served_by.to_string()),
     });
     if let Some(stats) = body.stats.as_mut() {
-        ordered_probe::add_short_cost(short_probe.as_ref(), stats);
+        if !page_probe {
+            ordered_probe::add_short_cost(short_probe.as_ref(), stats);
+        }
         numeric_probe.add_to(stats);
     }
     let status = if body.truncated {
