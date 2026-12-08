@@ -428,9 +428,25 @@ impl SiglakeStaticTableProvider {
             bypass,
         };
         let (result, reads) = observe_reads(async {
-            let Some((io, tasks)) = self.position_tasks(word_column).await? else {
+            let Some((io, mut tasks)) = self.position_tasks(word_column).await? else {
                 return Ok(None);
             };
+            let families: &[&str] = if matches!(req.predicate, Predicate::Phrase(_)) {
+                &[
+                    siglake_index::positions::phrase_time::PROPERTY,
+                    siglake_index::positions::phrases::PROPERTY,
+                    siglake_index::positions::phrases::GROUPS_PROPERTY,
+                ]
+            } else {
+                &[
+                    siglake_index::frequent::facets::PROPERTY,
+                    siglake_index::frequent::PROPERTY,
+                    siglake_index::positions::presence::PROPERTY,
+                    siglake_index::positions::presence::sparse::PROPERTY,
+                ]
+            };
+            self.attach_catalog_families(&mut tasks, families, req.bypass)
+                .await;
             let files = tasks.len();
             let (io, req) = (&io, &req);
             let mut pending =

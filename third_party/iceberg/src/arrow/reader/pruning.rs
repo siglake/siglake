@@ -1339,6 +1339,29 @@ impl ArrowReader {
         sparse::term_bounds(property, field, rows, terms)
     }
 
+    /// Resolve one complete catalog family, using the same file and schema checks as a positional read.
+    pub fn catalog_position_count(
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        family: &str,
+    ) -> Option<u64> {
+        use siglake_index::positions::{phrases, presence};
+        match family {
+            presence::PROPERTY if presence::enabled() => {}
+            presence::sparse::PROPERTY if presence::sparse::enabled() => {}
+            phrases::PROPERTY if phrases::enabled() => {
+                let (property, field, rows) = Self::position_property(task, column, family)?;
+                return phrases::match_count(property, field, rows, predicate, |term| {
+                    Self::catalog_frequency_count(task, column, term)
+                });
+            }
+            _ => return None,
+        }
+        let (property, field, rows) = Self::position_property(task, column, family)?;
+        presence::match_count(property, field, rows, predicate)
+    }
+
     /// Count strict full-stream word matches for an entire immutable data file.
     pub async fn positional_count(
         file_io: &FileIO,
@@ -1349,15 +1372,8 @@ impl ArrowReader {
     ) -> Result<Option<u64>> {
         use siglake_index::positions::{Predicate, phrases, presence};
         let frequency = || Self::catalog_frequency_count(task, column, predicate);
-        let word_set = |name: &str, enabled: bool| {
-            if !enabled {
-                return None;
-            }
-            let (property, field, rows) = Self::position_property(task, column, name)?;
-            presence::match_count(property, field, rows, predicate)
-        };
-        let common = || word_set(presence::PROPERTY, presence::enabled());
-        let sparse = || word_set(presence::sparse::PROPERTY, presence::sparse::enabled());
+        let common = || Self::catalog_position_count(task, column, predicate, presence::PROPERTY);
+        let sparse = || Self::catalog_position_count(task, column, predicate, presence::sparse::PROPERTY);
         // A disjunction requires joint membership for all its terms. Start with the
         // widest such dictionary before decoding the general frequency property.
         let count = if matches!(predicate, Predicate::Any(terms) if terms.len() > 1) {
@@ -1368,14 +1384,7 @@ impl ArrowReader {
         if let Some(count) = count {
             return Ok(Some(count));
         }
-        if phrases::enabled()
-            && let Some((property, field, rows)) =
-                Self::position_property(task, column, phrases::PROPERTY)
-            && let Some(count) = phrases::match_count(property, field, rows, predicate, |term| {
-                let (df, field, rows) = Self::position_summary(task, column)?;
-                siglake_index::frequent::positional_count(df, field, rows, term)
-            })
-        {
+        if let Some(count) = Self::catalog_position_count(task, column, predicate, phrases::PROPERTY) {
             return Ok(Some(count));
         }
         if let siglake_index::positions::Predicate::Pair { terms, max_distance } = predicate {

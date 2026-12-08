@@ -84,8 +84,13 @@ pub(super) async fn answer(
     else {
         return Ok(None);
     };
+    let bypass = df
+        .task_ctx()
+        .session_config()
+        .get_extension::<siglake_storage::OrderedScanTuning>()
+        .is_some_and(|config| config.bypass_reader_caches);
     let (result, io) = iceberg::io::read_observability::observe_reads(
-        source.indexed_facets(column, &predicate, &groups, &filters),
+        source.indexed_facets(column, &predicate, &groups, &filters, bypass),
     )
     .await;
     let Ok(Some((map, files))) = result else {

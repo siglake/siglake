@@ -14856,6 +14856,30 @@ fn statistics_disposition(
     }
 }
 
+/// A packed frame serves every retained statistics entry that names its snapshot.
+fn catalog_family_disposition(
+    statistics: &StatisticsFile,
+    anchors: &HashSet<i64>,
+) -> Option<StatisticsDisposition> {
+    let blobs = &statistics.blob_metadata;
+    if blobs.is_empty()
+        || !blobs.iter().all(|b| {
+            b.r#type == siglake_index::catalog_family::BLOB_TYPE
+                && b.snapshot_id == statistics.snapshot_id
+                && b.properties
+                    .get("family")
+                    .is_some_and(|s| siglake_index::catalog_family::supported(s))
+        })
+    {
+        return None;
+    }
+    Some(if anchors.contains(&statistics.snapshot_id) {
+        StatisticsDisposition::KeepLive
+    } else {
+        StatisticsDisposition::Retire
+    })
+}
+
 fn statistics_retirement_plan(
     metadata: &iceberg::spec::TableMetadata,
     live_data_files: &HashSet<String>,
@@ -14863,8 +14887,23 @@ fn statistics_retirement_plan(
     let mut report = StatisticsRetirementReport::default();
     let mut snapshot_ids = Vec::new();
     let mut statistics_paths = Vec::new();
+    let anchors: HashSet<i64> = metadata
+        .statistics_iter()
+        .filter(|s| statistics_disposition(s, live_data_files) != StatisticsDisposition::Retire)
+        .flat_map(|s| &s.blob_metadata)
+        .filter_map(|b| {
+            b.properties
+                .get(siglake_index::catalog_family::SOURCE)?
+                .split_once(':')?
+                .0
+                .parse()
+                .ok()
+        })
+        .collect();
     for statistics in metadata.statistics_iter() {
-        match statistics_disposition(statistics, live_data_files) {
+        match catalog_family_disposition(statistics, &anchors)
+            .unwrap_or_else(|| statistics_disposition(statistics, live_data_files))
+        {
             StatisticsDisposition::Retire => {
                 report.eligible += 1;
                 snapshot_ids.push(statistics.snapshot_id);
@@ -15052,6 +15091,26 @@ mod statistics_retirement_tests {
             statistics_disposition(&entry, &live),
             StatisticsDisposition::KeepLive
         );
+    }
+
+    #[test]
+    fn packed_family_lives_as_long_as_any_registered_source_needs_it() {
+        let mut family = blob(siglake_index::catalog_family::BLOB_TYPE, None);
+        family.properties.insert(
+            "family".into(),
+            siglake_index::positions::presence::PROPERTY.into(),
+        );
+        let mut entry = statistics(vec![family]);
+        assert_eq!(
+            catalog_family_disposition(&entry, &HashSet::from([7])),
+            Some(StatisticsDisposition::KeepLive)
+        );
+        assert_eq!(
+            catalog_family_disposition(&entry, &HashSet::new()),
+            Some(StatisticsDisposition::Retire)
+        );
+        entry.blob_metadata.push(blob("unknown", None));
+        assert_eq!(catalog_family_disposition(&entry, &HashSet::new()), None);
     }
 
     #[test]

@@ -116,6 +116,7 @@ pub(crate) trait ManifestProcess: Send + Sync {
 }
 
 pub(crate) struct SnapshotProducer<'a> {
+    pub(super) pack_existing: bool,
     pub(crate) table: &'a Table,
     snapshot_id: i64,
     commit_uuid: Uuid,
@@ -143,6 +144,7 @@ impl<'a> SnapshotProducer<'a> {
             snapshot_properties,
             added_data_files,
             removed_data_files: Vec::new(),
+            pack_existing: false,
             manifest_index: None,
             manifest_counter: (0..),
         }
@@ -174,6 +176,7 @@ impl<'a> SnapshotProducer<'a> {
             snapshot_properties,
             added_data_files,
             removed_data_files: Vec::new(),
+            pack_existing: false,
             manifest_index: None,
             manifest_counter: (0..),
         })
@@ -353,16 +356,16 @@ impl<'a> SnapshotProducer<'a> {
         Ok(())
     }
 
-    // Write manifest file for added data files and return the ManifestFile for ManifestList.
-    async fn write_added_manifest(
+    // Preserve the lineage of existing files while writing a data manifest.
+    async fn write_data_manifest(
         &mut self,
         retained: Vec<crate::spec::ManifestEntryRef>,
     ) -> Result<ManifestFile> {
         let added_data_files = std::mem::take(&mut self.added_data_files);
-        if added_data_files.is_empty() {
+        if added_data_files.is_empty() && retained.is_empty() {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
-                "No added data files found when write an added manifest file",
+                "Cannot write a data manifest with no entries",
             ));
         }
 
@@ -423,7 +426,16 @@ impl<'a> SnapshotProducer<'a> {
         // A small set of same-partition manifests is cheap to combine and can
         // otherwise impose several cold object reads on every query.
         let small_set = candidates.len() < 8;
-        if candidates.len() < 3
+        if self.pack_existing {
+            // A settle transaction can amortize one bounded pass across future queries.
+            // Keep mixed manifests intact when the complete live set cannot be certified.
+            if candidates.len() != manifests.len()
+                || !(2..=16).contains(&candidates.len())
+                || candidates.iter().map(|m| m.manifest_length).sum::<i64>() > 1024 * 1024
+            {
+                return Vec::new();
+            }
+        } else if candidates.len() < 3
             || (small_set && candidates.iter().map(|m| m.manifest_length).sum::<i64>() > 64 * 1024)
         {
             return Vec::new();
@@ -457,7 +469,10 @@ impl<'a> SnapshotProducer<'a> {
             }
             entries.extend(m.entries().iter().cloned());
         }
-        if small_set {
+        if self.pack_existing && entries.len() > 1024 {
+            return Vec::new();
+        }
+        if small_set && !self.pack_existing {
             let partition = self.added_data_files[0].partition();
             if self
                 .added_data_files
@@ -635,8 +650,13 @@ impl<'a> SnapshotProducer<'a> {
             } else {
                 Vec::new()
             };
-            let added_manifest = self.write_added_manifest(retained).await?;
+            let added_manifest = self.write_data_manifest(retained).await?;
             manifest_files.push(added_manifest);
+        } else if self.pack_existing && self.removed_data_files.is_empty() {
+            let retained = self.pack_append_manifests(&mut manifest_files).await;
+            if !retained.is_empty() {
+                manifest_files.push(self.write_data_manifest(retained).await?);
+            }
         }
 
         let manifest_files = manifest_process.process_manifests(self, manifest_files);

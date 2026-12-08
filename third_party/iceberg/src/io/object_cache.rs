@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::mem::size_of_val;
+use std::collections::HashMap;
+use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use crate::encryption::EncryptionManager;
@@ -30,14 +31,30 @@ const DEFAULT_CACHE_SIZE_BYTES: u64 = 32 * 1024 * 1024; // 32MB
 
 #[derive(Clone, Debug)]
 pub(crate) enum CachedItem {
+    CatalogFamily(
+        Arc<HashMap<u32, siglake_index::catalog_family::Value>>,
+        usize,
+    ),
     ManifestList(Arc<ManifestList>),
     Manifest(Arc<Manifest>),
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) enum CachedObjectKey {
+    CatalogFamily(CatalogFamilyKey),
     ManifestList((String, FormatVersion, Option<SchemaId>)),
     Manifest(String),
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+pub(crate) struct CatalogFamilyKey {
+    pub(crate) path: String,
+    pub(crate) offset: u64,
+    pub(crate) end: u64,
+    pub(crate) crc: u32,
+    pub(crate) table: uuid::Uuid,
+    pub(crate) snapshot: i64,
+    pub(crate) name: String,
 }
 
 /// Caches metadata objects deserialized from immutable files
@@ -69,6 +86,7 @@ impl ObjectCache {
             Self {
                 cache: moka::future::Cache::builder()
                     .weigher(|_, val: &CachedItem| match val {
+                        CachedItem::CatalogFamily(_, weight) => *weight,
                         CachedItem::ManifestList(item) => size_of_val(item.as_ref()),
                         CachedItem::Manifest(item) => size_of_val(item.as_ref()),
                     } as u32)
@@ -92,6 +110,47 @@ impl ObjectCache {
             file_io,
             cache_disabled: true,
             encryption_manager,
+        }
+    }
+
+    pub(crate) async fn get_catalog_family(
+        &self,
+        key: &CatalogFamilyKey,
+        bypass: bool,
+        fetch: impl Future<Output = Result<HashMap<u32, siglake_index::catalog_family::Value>>>,
+    ) -> Result<Arc<HashMap<u32, siglake_index::catalog_family::Value>>> {
+        if bypass || self.cache_disabled {
+            return fetch.await.map(Arc::new);
+        }
+        let value = self
+            .cache
+            .entry(CachedObjectKey::CatalogFamily(key.clone()))
+            .or_try_insert_with(async {
+                let values = fetch.await?;
+                let weight = values.capacity()
+                    * size_of::<(u32, siglake_index::catalog_family::Value)>()
+                    + values
+                        .values()
+                        .map(|v| {
+                            v.property.capacity()
+                                + v.data_file.capacity()
+                                + v.statistics_file.capacity()
+                                + v.column.capacity()
+                        })
+                        .sum::<usize>();
+                Ok::<_, Error>(CachedItem::CatalogFamily(Arc::new(values), weight))
+            })
+            .await
+            .map_err(|e| {
+                Error::new(ErrorKind::Unexpected, "could not load catalog family").with_source(e)
+            })?
+            .into_value();
+        match value {
+            CachedItem::CatalogFamily(values, _) => Ok(values),
+            _ => Err(Error::new(
+                ErrorKind::Unexpected,
+                "unexpected catalog family cache value",
+            )),
         }
     }
 

@@ -11,6 +11,7 @@
 
 pub mod aws_credential;
 pub mod catalog_claim;
+mod catalog_families;
 pub mod consumed_proof;
 mod field_filter;
 pub use field_filter::{filter_file_rows, filter_file_rows_with_metrics, FieldFilter};

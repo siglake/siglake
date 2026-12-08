@@ -52,6 +52,21 @@ struct Cli {
 enum Command {
     /// Import immutable, mapped Arrow IPC files into a managed index.
     IngestArrow(bulk::Args),
+    /// Publish query-selectable statistics for an existing managed table.
+    PackTableStatistics {
+        #[arg(long)]
+        index: String,
+        #[arg(long)]
+        table_uuid: uuid::Uuid,
+        #[arg(long, default_value = "warehouse")]
+        warehouse: String,
+        #[arg(long, env = "SIGLAKE_WAREHOUSE_URL")]
+        warehouse_url: Option<String>,
+        #[arg(long, env = "SIGLAKE_CATALOG_URI")]
+        catalog_uri: Option<String>,
+        #[arg(long)]
+        namespace: Option<String>,
+    },
     /// Interactive SQL client for a RUNNING siglake query server
     /// (`/api/v1/sql`): one-shot with a query argument, or a REPL without.
     /// Table output includes the per-query scan stats + server time; use
@@ -933,6 +948,7 @@ fn component_name(cmd: &Command) -> &'static str {
         | Command::GcOrphans { .. }
         | Command::RetentionSweep { .. }
         | Command::DeleteSweep { .. }
+        | Command::PackTableStatistics { .. }
         | Command::RebuildGroupCounts { .. }
         | Command::RebuildTimeAggregates { .. }
         | Command::MigrateSchema { .. }
@@ -978,6 +994,7 @@ fn warehouse_role(command: &Command) -> WarehouseRole {
         | Command::GcOrphans { .. }
         | Command::RetentionSweep { .. }
         | Command::DeleteSweep { .. }
+        | Command::PackTableStatistics { .. }
         | Command::RebuildGroupCounts { .. }
         | Command::RebuildTimeAggregates { .. }
         | Command::MigrateSchema { .. }
@@ -1369,6 +1386,18 @@ async fn run(cli: Cli) -> Result<()> {
     configure_role_caches(warehouse_role(&cli.command));
 
     match cli.command {
+        Command::PackTableStatistics {
+            index, table_uuid, warehouse, warehouse_url, catalog_uri, namespace,
+        } => {
+            let ice = open_iceberg(
+                &cli.data_dir, &warehouse, warehouse_url.as_deref(), catalog_uri.as_deref(), namespace.as_deref(),
+            ).await?;
+            let snapshot = ice.pack_table_statistics(&index, table_uuid).await?;
+            println!("{}", serde_json::json!({
+                "index": index, "table_uuid": table_uuid, "snapshot_id": snapshot
+            }));
+            Ok(())
+        }
         Command::IngestArrow(args) => bulk::run(&cli.data_dir, args).await,
         Command::Ingest { input } => ingest(&cli.data_dir, input).await,
         Command::Sql {

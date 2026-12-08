@@ -528,9 +528,13 @@ impl InputFile {
     ///
     /// For one-time reading, use [`Self::read`] instead.
     pub async fn reader(&self) -> crate::Result<Box<dyn FileRead>> {
+        self.reader_with_cache_bypass(false).await
+    }
+
+    pub(crate) async fn reader_with_cache_bypass(&self, bypass: bool) -> crate::Result<Box<dyn FileRead>> {
         let inner = self.storage.reader(&self.path).await?;
         let max_bytes = object_cache_max_bytes();
-        if max_bytes > 0 && object_cache_cacheable(&self.path) {
+        if !bypass && max_bytes > 0 && object_cache_cacheable(&self.path) {
             Ok(Box::new(CachingFileRead {
                 inner: Arc::from(inner),
                 path: self.path.clone(),

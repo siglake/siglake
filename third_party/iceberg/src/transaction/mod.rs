@@ -65,6 +65,8 @@ mod update_location;
 mod update_properties;
 mod update_schema;
 pub use update_schema::{AddColumn, UpdateSchemaAction};
+mod catalog_families;
+pub use catalog_families::PackCatalogFamilies;
 mod update_statistics;
 mod upgrade_format_version;
 

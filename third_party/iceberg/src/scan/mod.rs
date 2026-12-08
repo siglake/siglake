@@ -17,6 +17,7 @@
 
 //! Table scan api.
 
+pub mod catalog_families;
 mod cache;
 use cache::*;
 mod context;

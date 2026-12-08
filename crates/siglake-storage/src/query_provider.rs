@@ -52,6 +52,7 @@ use iceberg::table::Table;
 use iceberg::Result;
 use siglake_bloom::Tokenizer;
 
+mod catalog_count;
 mod preview;
 mod ranked;
 mod ranked_prefix;
@@ -2496,23 +2497,43 @@ impl SiglakeStaticTableProvider {
         // A leading wildcard may span the entire word dictionary. Preserve verified
         // file counts when only a subset of immutable files needs a body scan.
         let wide_pattern = match predicate {
-            FileTextPredicate::Positions(text @ siglake_index::positions::Predicate::Pattern(p))
-                if p.leading().is_empty() =>
-            {
-                Some((text, p))
-            }
+            FileTextPredicate::Positions(
+                text @ siglake_index::positions::Predicate::Pattern(p),
+            ) if p.leading().is_empty() => Some((text, p)),
             _ => None,
         };
-        let Some(tasks) = self.index_tasks(column, blob_type, wide_pattern.is_none()).await? else {
+        let (planned, planning) = iceberg::io::read_observability::observe_reads(self.index_tasks(
+            column,
+            blob_type,
+            wide_pattern.is_none(),
+        ))
+        .await;
+        let Some(mut tasks) = planned? else {
             return Ok(None);
         };
         let files = tasks.len() as u64;
+        let (resolved, preparation) = iceberg::io::read_observability::observe_reads(
+            catalog_count::prepare(
+                &self.table,
+                &mut tasks,
+                column,
+                predicate,
+                bypass_reader_caches,
+            ),
+        )
+        .await;
+        let Some(resolved) = resolved else {
+            return Ok(None);
+        };
         let file_io = self.table.file_io();
         if let Some((text, pattern)) = wide_pattern {
-            if let Some(count) =
+            if let Some(mut count) =
                 wildcard_count::count(file_io, &tasks, column, text, pattern, bypass_reader_caches)
                     .await?
             {
+                count.io.reads += planning.reads + preparation.reads;
+                count.io.other += planning.other;
+                count.io.index += preparation.index;
                 return Ok(Some(count));
             }
         }
@@ -2559,7 +2580,10 @@ impl SiglakeStaticTableProvider {
                 }))
             }))
             .buffer_unordered(8);
-            let mut sum = FilteredCount::default();
+            let mut sum = FilteredCount {
+                count: resolved,
+                ..Default::default()
+            };
             while let Some(part) = counts.try_next().await? {
                 let Some(p) = part else { return Ok(None) };
                 let Some(n) = sum.count.checked_add(p.count) else {
@@ -2579,10 +2603,10 @@ impl SiglakeStaticTableProvider {
         let result = result
             .map_err(|e| iceberg::Error::new(iceberg::ErrorKind::Unexpected, e.to_string()))?;
         Ok(result.map(|r| {
-            io.reads += r.reads;
+            io.reads += r.reads + preparation.reads + planning.reads;
             io.footer += r.footer;
-            io.index += r.index;
-            io.other += r.other;
+            io.index += r.index + preparation.index;
+            io.other += r.other + planning.other;
             IndexedTermCount {
                 rows: r.count,
                 files,
@@ -2614,6 +2638,15 @@ impl SiglakeStaticTableProvider {
             .map(|tasks| (self.table.file_io().clone(), tasks)))
     }
 
+    pub(crate) async fn attach_catalog_families(
+        &self,
+        tasks: &mut [FileScanTask],
+        families: &[&str],
+        bypass: bool,
+    ) {
+        iceberg::scan::catalog_families::attach(&self.table, tasks, families, bypass).await;
+    }
+
     /// Aggregate selected dimensions for a complete, snapshot-bound set of word summaries.
     pub async fn indexed_facets(
         &self,
@@ -2621,10 +2654,18 @@ impl SiglakeStaticTableProvider {
         predicate: &siglake_index::positions::Predicate,
         groups: &[String],
         filters: &[crate::FieldFilter],
+        bypass: bool,
     ) -> Result<Option<(std::collections::BTreeMap<Vec<Option<String>>, u64>, usize)>> {
-        let Some((_, tasks)) = self.position_tasks(column).await? else {
+        let Some((_, mut tasks)) = self.position_tasks(column).await? else {
             return Ok(None);
         };
+        iceberg::scan::catalog_families::attach(
+            &self.table,
+            &mut tasks,
+            &[siglake_index::frequent::facets::PROPERTY],
+            bypass,
+        )
+        .await;
         let files = tasks.len();
         let mut combined = std::collections::BTreeMap::<Vec<Option<String>>, u64>::new();
         for task in tasks {
