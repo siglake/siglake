@@ -86,7 +86,7 @@ pub struct SegmentedIndexBlob {
     pub positions: Option<siglake_index::positions::PositionBlob>,
     /// Optional exact document counts derived from every group of this file.
     pub frequencies: Option<siglake_index::frequent::FrequencyBuilder>,
-    /// The blob, complete through its trailer.
+    /// Complete segmented term blob, or empty for a position-only write.
     pub bytes: Vec<u8>,
 }
 
@@ -150,6 +150,7 @@ struct SegmentedIndexRequest {
 
 /// One output file's in-progress segmented sidecars.
 struct SegmentedIndexState {
+    position_only: bool,
     positions: std::collections::HashMap<String, siglake_index::positions::PositionWriter>,
     /// Per column: the request, the encoder, the row count of every completed
     /// group, and the current group's incremental index builder.
@@ -371,6 +372,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             sort_order_id: self.sort_order_id,
             segmented: self.segmented_index.as_ref().map(|request| {
                 SegmentedIndexState {
+                    position_only: siglake_index::positions::position_only(),
                     positions: request
                         .columns
                         .iter()
@@ -1190,6 +1192,14 @@ impl ParquetWriter {
                 })
                 .expect("column type checked above");
             let mut positional = segmented.positions.get_mut(&column.column);
+            if segmented.position_only && column.tokenizer == siglake_bloom::Tokenizer::Default {
+                if let Some(writer) = positional {
+                    for text in values.iter() {
+                        writer.push(text.unwrap_or(""));
+                    }
+                    continue;
+                }
+            }
             for i in 0..values.len() {
                 let text = if values.is_null(i) {
                     ""
@@ -1214,25 +1224,23 @@ impl ParquetWriter {
         if segmented.disabled {
             return;
         }
-        let mut indexes = Vec::with_capacity(segmented.writers.len());
-        for (column, _writer, _rows, builder) in &mut segmented.writers {
+        for (column, writer, rows, builder) in &mut segmented.writers {
+            if segmented.position_only
+                && column.tokenizer == siglake_bloom::Tokenizer::Default
+                && segmented.positions.contains_key(&column.column)
+            {
+                rows.push(group_rows as u32);
+                continue;
+            }
             let finished = std::mem::replace(
                 builder,
                 siglake_index::IndexBuilder::with_tokenizer(column.tokenizer),
             );
-            indexes.push(finished.build());
-        }
-        if indexes
-            .iter()
-            .any(|index| index.n_rows() as usize != group_rows)
-        {
-            segmented.disabled = true;
-            segmented.writers.clear();
-            return;
-        }
-        for ((_column, writer, rows, _builder), index) in
-            segmented.writers.iter_mut().zip(indexes)
-        {
+            let index = finished.build();
+            if index.n_rows() as usize != group_rows {
+                segmented.disabled = true;
+                break;
+            }
             metrics::histogram!("siglake_iceberg_segmented_index_group_index_bytes")
                 .record(index.heap_size_bytes() as f64);
             writer.push_group_index(&index);
@@ -1279,19 +1287,38 @@ impl ParquetWriter {
                 Self::record_segmented_write("refused", "row_domain");
                 return;
             }
+            let position_only = segmented.position_only
+                && column.tokenizer == siglake_bloom::Tokenizer::Default
+                && position_writers.contains_key(&column.column);
+            let positions = position_writers
+                .remove(&column.column)
+                .and_then(|w| w.finish());
+            if position_only && positions.is_none() {
+                continue;
+            }
             finished.push(SegmentedIndexBlob {
                 data_file_path: data_file_path.to_string(),
-                positions: position_writers.remove(&column.column).and_then(|w| w.finish()),
+                positions,
                 column: column.column,
                 tokenizer: column.tokenizer,
                 group_rows,
                 frequencies: writer.take_frequency_summary(),
-                bytes: writer.finish(),
+                bytes: if position_only {
+                    Vec::new()
+                } else {
+                    writer.finish()
+                },
             });
         }
         for blob in finished {
-            metrics::histogram!("siglake_iceberg_segmented_index_written_bytes")
-                .record(blob.bytes.len() as f64);
+            if !blob.bytes.is_empty() {
+                metrics::histogram!("siglake_iceberg_segmented_index_written_bytes")
+                    .record(blob.bytes.len() as f64);
+            }
+            if let Some(positions) = &blob.positions {
+                metrics::histogram!("siglake_iceberg_positions_written_bytes")
+                    .record(positions.bytes.len() as f64);
+            }
             sink.push(blob);
             Self::record_segmented_write("written", "none");
         }

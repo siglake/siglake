@@ -17,6 +17,14 @@ pub fn writes_enabled() -> bool {
         .get_or_init(|| std::env::var("SIGLAKE_POSITIONAL_INDEX_WRITES").is_ok_and(|v| v == "1"))
 }
 
+/// Omit the legacy point dictionary only when full positions were requested.
+pub fn position_only() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    writes_enabled()
+        && *ENABLED
+            .get_or_init(|| std::env::var("SIGLAKE_POSITIONAL_INDEX_ONLY").is_ok_and(|v| v == "1"))
+}
+
 /// Each row owns an independent range of virtual ordinals. Its stride covers
 /// the longest word sequence in this physical group.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]

@@ -12735,6 +12735,10 @@ fn tenant_metric_label(namespace: &NamespaceIdent) -> String {
 /// Prototype seg1 never shipped and no longer suppresses a production rebuild
 /// (#5230).
 fn puffin_blob_suppresses_rebuild(blob_type: &str) -> bool {
+    if siglake_index::positions::position_only() && blob_type == siglake_index::positions::BLOB_TYPE
+    {
+        return true;
+    }
     matches!(
         blob_type,
         SIGLAKE_PUFFIN_INVERTED_BLOB_TYPE | siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE
@@ -12922,48 +12926,50 @@ async fn write_segmented_puffin_sidecar(
         let field_id = schema
             .field_id_by_name(blob.column.as_str())
             .unwrap_or_default();
-        let properties = HashMap::from([
-            ("data_file".to_string(), blob.data_file_path.clone()),
-            ("column".to_string(), blob.column.clone()),
-            (
-                "tokenizer".to_string(),
-                tokenizer_name(blob.tokenizer).to_string(),
-            ),
-            (
-                "format".to_string(),
-                siglake_index::segmented::SEGMENTED_V2_FORMAT_PROPERTY.to_string(),
-            ),
-        ]);
-        writer
-            .add(
-                PuffinBlob::builder()
-                    .r#type(siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string())
-                    .fields(vec![field_id])
-                    .snapshot_id(snapshot_id)
-                    .sequence_number(sequence_number)
-                    .data(blob.bytes.clone())
-                    .properties(properties.clone())
-                    .build(),
-                PuffinCompressionCodec::None,
-            )
-            .await
-            .context("PuffinWriter::add")?;
-        // This immutable binding lives in the same catalog transaction as its source file.
-        let mut properties = properties;
-        if let Some(encoded) = blob
-            .frequencies
-            .clone()
-            .and_then(|counts| counts.finish(field_id))
-        {
-            properties.insert(siglake_index::frequent::PROPERTY.to_owned(), encoded);
+        if !blob.bytes.is_empty() {
+            let properties = HashMap::from([
+                ("data_file".to_string(), blob.data_file_path.clone()),
+                ("column".to_string(), blob.column.clone()),
+                (
+                    "tokenizer".to_string(),
+                    tokenizer_name(blob.tokenizer).to_string(),
+                ),
+                (
+                    "format".to_string(),
+                    siglake_index::segmented::SEGMENTED_V2_FORMAT_PROPERTY.to_string(),
+                ),
+            ]);
+            writer
+                .add(
+                    PuffinBlob::builder()
+                        .r#type(siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string())
+                        .fields(vec![field_id])
+                        .snapshot_id(snapshot_id)
+                        .sequence_number(sequence_number)
+                        .data(blob.bytes.clone())
+                        .properties(properties.clone())
+                        .build(),
+                    PuffinCompressionCodec::None,
+                )
+                .await
+                .context("PuffinWriter::add")?;
+            // This immutable binding lives in the same catalog transaction as its source file.
+            let mut properties = properties;
+            if let Some(encoded) = blob
+                .frequencies
+                .clone()
+                .and_then(|counts| counts.finish(field_id))
+            {
+                properties.insert(siglake_index::frequent::PROPERTY.to_owned(), encoded);
+            }
+            statistics_blob_metadata.push(StatisticsBlobMetadata {
+                r#type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
+                snapshot_id,
+                sequence_number,
+                fields: vec![field_id],
+                properties,
+            });
         }
-        statistics_blob_metadata.push(StatisticsBlobMetadata {
-            r#type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
-            snapshot_id,
-            sequence_number,
-            fields: vec![field_id],
-            properties,
-        });
         if let Some(index) = &blob.positions {
             let properties = HashMap::from([
                 ("data_file".into(), blob.data_file_path.clone()),
