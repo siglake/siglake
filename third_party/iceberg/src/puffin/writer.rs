@@ -176,12 +176,21 @@ impl PuffinWriter {
     }
 
     /// Finalizes the Puffin file
-    pub async fn close(mut self) -> Result<()> {
+    pub async fn close(self) -> Result<()> {
+        self.close_with_lengths().await.map(|_| ())
+    }
+
+    /// Close the object and return the committed file and footer lengths in bytes.
+    pub async fn close_with_lengths(mut self) -> Result<(u64, u64)> {
         self.require_complete_stream()?;
         self.write_header_once().await?;
+        let footer_start = self.num_bytes_written;
         self.write_footer().await?;
         self.writer.close().await?;
-        Ok(())
+        Ok((
+            self.num_bytes_written,
+            self.num_bytes_written - footer_start,
+        ))
     }
 
     async fn write(&mut self, bytes: Bytes) -> Result<()> {
@@ -277,7 +286,13 @@ mod tests {
         for (blob, compression_codec) in blobs {
             writer.add(blob, compression_codec).await?;
         }
-        writer.close().await?;
+        let (length, footer_length) = writer.close_with_lengths().await?;
+        let input = file_io.new_input(temp_path)?;
+        assert_eq!(length, input.metadata().await?.size);
+        assert_eq!(
+            footer_length,
+            PuffinReader::new(input).footer_size_in_bytes().await?
+        );
 
         Ok(output_file)
     }

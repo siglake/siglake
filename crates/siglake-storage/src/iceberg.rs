@@ -13129,13 +13129,12 @@ async fn write_segmented_puffin_sidecar(
             });
         }
     }
-    writer.close().await.context("PuffinWriter::close")?;
-    let input = output_file.to_input_file();
-    let file_size_in_bytes = input.metadata().await?.size as i64;
-    let file_footer_size_in_bytes = PuffinReader::new(input)
-        .footer_size_in_bytes()
+    let (file_size, footer_size) = writer
+        .close_with_lengths()
         .await
-        .context("PuffinReader::footer_size_in_bytes")? as i64;
+        .context("PuffinWriter::close")?;
+    let file_size_in_bytes = i64::try_from(file_size)?;
+    let file_footer_size_in_bytes = i64::try_from(footer_size)?;
     Ok(StatisticsFile {
         snapshot_id,
         statistics_path,
@@ -13380,13 +13379,12 @@ async fn write_puffin_sidecar(
             properties,
         });
     }
-    writer.close().await.context("PuffinWriter::close")?;
-    let input = output_file.to_input_file();
-    let file_size_in_bytes = input.metadata().await?.size as i64;
-    let file_footer_size_in_bytes = PuffinReader::new(input)
-        .footer_size_in_bytes()
+    let (file_size, footer_size) = writer
+        .close_with_lengths()
         .await
-        .context("PuffinReader::footer_size_in_bytes")? as i64;
+        .context("PuffinWriter::close")?;
+    let file_size_in_bytes = i64::try_from(file_size)?;
+    let file_footer_size_in_bytes = i64::try_from(footer_size)?;
     Ok(StatisticsFile {
         snapshot_id: snapshot.snapshot_id(),
         statistics_path,
