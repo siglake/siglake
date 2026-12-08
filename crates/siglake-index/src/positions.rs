@@ -489,6 +489,61 @@ pub fn read_group<S: RangeSource>(
     })
 }
 
+/// Exact group-relative membership in physical Parquet order.
+#[derive(Debug)]
+pub struct PhysicalRowSet {
+    pub first_row: u64,
+    pub rows: u32,
+    pub words: Vec<u64>,
+}
+
+pub fn physical_rows<S: RangeSource>(
+    reader: &SegmentedReader<S>,
+    groups: &[Group],
+    records: u64,
+    index: usize,
+    predicate: &Predicate,
+    max_group_rows: usize,
+) -> Option<PhysicalRowSet> {
+    valid_domain(reader, groups, records)?;
+    let &g = groups.get(index)?;
+    if g.rows as usize > max_group_rows {
+        return None;
+    }
+    let offset = groups[..index]
+        .iter()
+        .map(|g| g.indexed_rows() * g.stride)
+        .sum();
+    let matching = matching_group_rows(reader, index, g, offset, predicate);
+    let mut words = vec![0u64; (g.rows as usize).div_ceil(64)];
+    let mut mark = |r: u32| {
+        *words.get_mut(r as usize / 64)? |= 1u64 << (r % 64);
+        Some(())
+    };
+    if let Some(classes) = g.classes {
+        let map = classes.read_map(reader.source(), g.rows);
+        let matching = matching?;
+        let mut hits = vec![false; g.indexed_rows() as usize];
+        for r in matching {
+            *hits.get_mut(r as usize)? = true;
+        }
+        for (row, class) in map?.into_iter().enumerate() {
+            if *hits.get(class as usize)? {
+                mark(row as u32)?;
+            }
+        }
+    } else {
+        for r in matching? {
+            mark(r)?;
+        }
+    }
+    Some(PhysicalRowSet {
+        first_row: groups[..index].iter().map(|g| u64::from(g.rows)).sum(),
+        rows: g.rows,
+        words,
+    })
+}
+
 pub fn count<S: RangeSource>(
     reader: &SegmentedReader<S>,
     groups: &[Group],
@@ -694,6 +749,11 @@ mod tests {
             assert_eq!(block.total_tokens, Some(11));
             assert_eq!(block.lengths, Some(vec![0, 3, 1, 3, 0, 1, 3]));
             assert_eq!(block.terms[0].ordinals, vec![3, 5, 9, 11, 18, 20]);
+            let predicate = Predicate::Phrase(vec!["é".into(), "x".into()]);
+            let matched = physical_rows(&r, &b.layout, 14, index, &predicate, 7).unwrap();
+            assert_eq!(matched.first_row, index as u64 * 7);
+            assert_eq!(matched.words, vec![(1 << 1) | (1 << 3) | (1 << 6)]);
+            assert!(physical_rows(&r, &b.layout, 14, index, &predicate, 6).is_none());
             assert!(read_group(&r, &b.layout, 14, index, &lookup, false, 1, 5).is_none());
             assert_eq!(
                 count(

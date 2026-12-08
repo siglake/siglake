@@ -988,6 +988,49 @@ impl ArrowReader {
         })
     }
 
+    /// Exact physical row membership for a complete strict text predicate.
+    /// The row cap is applied to the full group before allocating its bitset.
+    pub async fn position_matching_rows(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        group: usize,
+        predicate: &siglake_index::positions::Predicate,
+        max_group_rows: usize,
+        cache_bypass: bool,
+    ) -> Result<Option<siglake_index::positions::PhysicalRowSet>> {
+        let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
+        else {
+            return Ok(None);
+        };
+        let spec = RawPruneSpec {
+            all_terms: predicate.all_terms(),
+            ..Default::default()
+        };
+        let domain = SegmentedDomain::PhysicalRows {
+            records: binding.records,
+            layout: &binding.layout,
+            group,
+            predicate,
+            max_group_rows,
+        };
+        let (outcome, _) = segmented_read(
+            file_io,
+            &binding.path,
+            &binding.blob,
+            domain,
+            None,
+            &spec,
+            cache_bypass,
+        )
+        .await?;
+        Ok(if let SegmentedOutcome::PhysicalRows(rows) = outcome {
+            Some(rows)
+        } else {
+            None
+        })
+    }
+
     /// Count strict full-stream word matches for an entire immutable data file.
     pub async fn positional_count(
         file_io: &FileIO,
@@ -1207,6 +1250,7 @@ enum SegmentedOutcome {
     },
     Count(u64),
     PostingBlock(siglake_index::positions::PostingBlock),
+    PhysicalRows(siglake_index::positions::PhysicalRowSet),
     Declined(&'static str),
 }
 
@@ -1220,6 +1264,13 @@ struct PositionBinding {
 #[derive(Clone, Copy)]
 enum SegmentedDomain<'a> {
     PositionLayout(u64, &'a [siglake_index::positions::Group]),
+    PhysicalRows {
+        records: u64,
+        layout: &'a [siglake_index::positions::Group],
+        group: usize,
+        predicate: &'a siglake_index::positions::Predicate,
+        max_group_rows: usize,
+    },
     PostingBlock {
         records: u64,
         layout: &'a [siglake_index::positions::Group],
@@ -1399,6 +1450,7 @@ fn segmented_lookup(
     let layout = match domain {
         SegmentedDomain::PositionLayout(_, layout)
         | SegmentedDomain::Positions(_, layout, _)
+        | SegmentedDomain::PhysicalRows { layout, .. }
         | SegmentedDomain::PostingBlock { layout, .. } => layout,
         _ => &[],
     };
@@ -1429,6 +1481,29 @@ fn segmented_lookup(
                     .map_or(SegmentedOutcome::Declined("row_domain"), |()| {
                         SegmentedOutcome::Count(0)
                     }),
+                parsed,
+            );
+        }
+        SegmentedDomain::PhysicalRows {
+            records,
+            layout,
+            group,
+            predicate,
+            max_group_rows,
+        } => {
+            return (
+                siglake_index::positions::physical_rows(
+                    &index,
+                    layout,
+                    records,
+                    group,
+                    predicate,
+                    max_group_rows,
+                )
+                .map_or(
+                    SegmentedOutcome::Declined("unanswerable"),
+                    SegmentedOutcome::PhysicalRows,
+                ),
                 parsed,
             );
         }
