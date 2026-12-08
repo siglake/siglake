@@ -4319,6 +4319,33 @@ fn sort_batch_to_table_order(table: &Table, batch: RecordBatch) -> Result<Record
     Ok(sorted)
 }
 
+/// Partition a batch after sorting by the table order. Day, month, year and
+/// hour are monotone transforms of time. If the partition source leads the
+/// sort and both endpoints lie in the same period, every row lies there.
+fn split_sorted_write_batch(
+    table: &Table,
+    splitter: &RecordBatchPartitionSplitter,
+    batch: &RecordBatch,
+) -> Result<Vec<(iceberg::spec::PartitionKey, RecordBatch)>> {
+    let metadata = table.metadata();
+    let fields = metadata.default_partition_spec().fields();
+    let sort = metadata.default_sort_order().fields.first();
+    let sorted_by_period = matches!((fields, sort), ([part], Some(key))
+        if part.source_id == key.source_id
+            && key.transform == Transform::Identity
+            && matches!(part.transform, Transform::Day | Transform::Month | Transform::Year | Transform::Hour));
+    if sorted_by_period && batch.num_rows() > 1 {
+        let first = splitter.split(&batch.slice(0, 1))?;
+        let last = splitter.split(&batch.slice(batch.num_rows() - 1, 1))?;
+        if let ([(start, _)], [(end, _)]) = (first.as_slice(), last.as_slice()) {
+            if start.data() == end.data() {
+                return Ok(vec![(start.clone(), batch.clone())]);
+            }
+        }
+    }
+    Ok(splitter.split(batch)?)
+}
+
 /// The Parquet `SortingColumn` footer metadata for `table`'s declared sort order
 /// — so readers (Iceberg, DataFusion, DuckDB, …) can trust the on-disk order.
 /// Flat schema ⇒ Arrow field index == Parquet leaf column index.
@@ -19865,9 +19892,8 @@ impl IcebergContext {
                 spec.clone(),
             )
             .context("RecordBatchPartitionSplitter::try_new")?;
-            let parts = splitter
-                .split(&batch)
-                .context("RecordBatchPartitionSplitter::split")?;
+            let parts = split_sorted_write_batch(table, &splitter, &batch)
+                .context("split sorted write batch")?;
             let schema = table.metadata().current_schema().clone();
             let file_io = table.file_io().clone();
             let sort_order_id_stamp = table.metadata().default_sort_order().order_id as i32;
@@ -35384,6 +35410,61 @@ mod constrained_recluster_dispatch_tests {
         )
         .unwrap();
         in_memory_table_with_sort(schema, sort_order)
+    }
+
+    #[tokio::test]
+    async fn sorted_temporal_partition_reuses_one_period_and_routes_mixed_periods() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ice = IcebergContext::open(tmp.path()).await.unwrap();
+        let table = ice
+            .catalog()
+            .load_table(ice.events_table_ident())
+            .await
+            .unwrap();
+        let splitter = RecordBatchPartitionSplitter::try_new_with_computed_values(
+            table.metadata().current_schema().clone(),
+            table.metadata().default_partition_spec().clone(),
+        )
+        .unwrap();
+        let events: Vec<Event> = [(0, "a"), (86_400, "b"), (1, "c")]
+            .into_iter()
+            .map(|(s, raw)| Event {
+                timestamp: chrono::DateTime::from_timestamp(s, 0).unwrap(),
+                ..Event::now(raw)
+            })
+            .collect();
+        let batch =
+            align_batch_to_table_schema(&table, events_to_record_batch(&events).unwrap()).unwrap();
+        let sorted = sort_batch_to_table_order(&table, batch.clone()).unwrap();
+        let one = sorted.slice(0, 2);
+        let parts = split_sorted_write_batch(&table, &splitter, &one).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!(Arc::ptr_eq(parts[0].1.column(0), one.column(0)));
+        let sizes = |parts: Vec<(iceberg::spec::PartitionKey, RecordBatch)>| {
+            let mut sizes: Vec<_> = parts.into_iter().map(|(_, part)| part.num_rows()).collect();
+            sizes.sort();
+            sizes
+        };
+        assert_eq!(
+            sizes(split_sorted_write_batch(&table, &splitter, &sorted).unwrap()),
+            [1, 2]
+        );
+
+        // The boundary values share a day but the middle row belongs to another
+        // day when raw text leads the sort. The shortcut must not apply.
+        let tx = Transaction::new(&table);
+        let by_text = tx
+            .replace_sort_order()
+            .asc("raw", NullOrder::Last)
+            .apply(tx)
+            .unwrap()
+            .commit(ice.catalog().as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            sizes(split_sorted_write_batch(&by_text, &splitter, &batch).unwrap()),
+            [1, 2]
+        );
     }
 
     #[tokio::test]
