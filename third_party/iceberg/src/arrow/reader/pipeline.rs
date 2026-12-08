@@ -1681,6 +1681,7 @@ mod tests {
             partition_spec: None,
             name_mapping: None,
             case_sensitive: false,
+            field_bounds: vec![],
             statistics_blobs: vec![],
         };
         let batches = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())

@@ -4167,6 +4167,7 @@ mod tests {
         // to answer: it falls through to the whole-file index. The statistics
         // file really does carry that v1 blob.
         let legacy = FileScanTask {
+            field_bounds: vec![],
             statistics_blobs: vec![StatisticsBlobReference {
                 statistics_path: sidecar.clone(),
                 blob_type: "siglake-inverted-v1".to_string(),
@@ -4187,6 +4188,7 @@ mod tests {
         // and registering one under the seg2 type finds no blob to read.
         let (seg1_io, seg1_sidecar) = write_mixed_sidecar_for(&dir, &rows, 512, &data_file).await;
         let seg1 = FileScanTask {
+            field_bounds: vec![],
             statistics_blobs: vec![StatisticsBlobReference {
                 statistics_path: seg1_sidecar,
                 blob_type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
@@ -4210,6 +4212,7 @@ mod tests {
         let (other_io, other_sidecar) =
             write_seg2_sidecar_for(&other_dir, &rows, 400, &data_file).await;
         let mismatched = FileScanTask {
+            field_bounds: vec![],
             statistics_blobs: vec![StatisticsBlobReference {
                 statistics_path: other_sidecar,
                 blob_type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),

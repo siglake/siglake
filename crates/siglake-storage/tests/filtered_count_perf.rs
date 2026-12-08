@@ -138,6 +138,7 @@ async fn collect_scan_batches(
         partition_spec: None,
         name_mapping: None,
         case_sensitive: true,
+        field_bounds: vec![],
         statistics_blobs: vec![],
     })])) as FileScanTaskStream;
 

@@ -1664,6 +1664,7 @@ mod raw_page_group_count_tests {
             partition_spec: None,
             name_mapping: None,
             case_sensitive: true,
+            field_bounds: vec![],
             statistics_blobs: vec![],
         }
     }
@@ -13939,6 +13940,15 @@ impl ApproxHeapBytes for FileScanTask {
         // owned path and vectors, including the delete paths that make the task
         // unsuitable for footer-only aggregation.
         self.data_file_path.len()
+            + self.field_bounds.capacity() * std::mem::size_of::<iceberg::scan::ScanFieldBounds>()
+            + self
+                .field_bounds
+                .iter()
+                .map(|b| match b {
+                    iceberg::scan::ScanFieldBounds::Text { value, .. } => value.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
             + self.project_field_ids.capacity() * std::mem::size_of::<i32>()
             + self.deletes.capacity() * std::mem::size_of::<iceberg::scan::FileScanTaskDeleteFile>()
             + self

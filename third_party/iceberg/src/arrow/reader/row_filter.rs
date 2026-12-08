@@ -1178,6 +1178,7 @@ mod tests {
             partition_spec: None,
             name_mapping: None,
             case_sensitive: false,
+            field_bounds: vec![],
             statistics_blobs: vec![],
         };
 
@@ -1279,6 +1280,7 @@ mod tests {
             partition_spec: None,
             name_mapping: None,
             case_sensitive: false,
+            field_bounds: vec![],
             statistics_blobs: vec![],
         };
 

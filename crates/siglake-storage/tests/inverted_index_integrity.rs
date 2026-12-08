@@ -262,6 +262,7 @@ async fn scan_raw_values(
         partition_spec: None,
         name_mapping: None,
         case_sensitive: true,
+        field_bounds: vec![],
         statistics_blobs,
     };
     let batches = reader

@@ -125,7 +125,19 @@ impl ManifestEntryContext {
             )
             .await;
 
+        let blobs = self
+            .statistics_blobs_by_file
+            .get(self.manifest_entry.file_path());
+        let bounds = if blobs.is_some_and(|refs| {
+            refs.iter()
+                .any(|r| r.blob_type == siglake_index::positions::BLOB_TYPE)
+        }) {
+            crate::scan::ScanFieldBounds::from_data_file(self.manifest_entry.data_file())
+        } else {
+            Vec::new()
+        };
         Ok(FileScanTask::builder()
+            .with_field_bounds(bounds)
             .with_file_size_in_bytes(self.manifest_entry.file_size_in_bytes())
             .with_start(0)
             .with_length(self.manifest_entry.file_size_in_bytes())
@@ -144,12 +156,7 @@ impl ManifestEntryContext {
             .with_partition_spec(None)
             .with_name_mapping(self.name_mapping)
             .with_case_sensitive(self.case_sensitive)
-            .with_statistics_blobs(
-                self.statistics_blobs_by_file
-                    .get(self.manifest_entry.file_path())
-                    .cloned()
-                    .unwrap_or_default(),
-            )
+            .with_statistics_blobs(blobs.cloned().unwrap_or_default())
             .build())
     }
 }

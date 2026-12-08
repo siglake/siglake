@@ -12,6 +12,8 @@
 pub mod aws_credential;
 pub mod catalog_claim;
 pub mod consumed_proof;
+mod field_filter;
+pub use field_filter::{filter_file_rows, filter_file_rows_with_metrics, FieldFilter};
 pub mod iceberg;
 pub mod index_manager;
 pub mod merge;

@@ -162,6 +162,7 @@ async fn scan_raw_values(path: &str, size: u64) -> Vec<String> {
         partition_spec: None,
         name_mapping: None,
         case_sensitive: true,
+        field_bounds: vec![],
         statistics_blobs: vec![],
     };
     let batches = reader

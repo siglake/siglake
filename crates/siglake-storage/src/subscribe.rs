@@ -579,6 +579,7 @@ impl IcebergSubscription {
                         partition_spec: None,
                         name_mapping: None,
                         case_sensitive: true,
+                        field_bounds: vec![],
                         statistics_blobs: vec![],
                     });
                 }

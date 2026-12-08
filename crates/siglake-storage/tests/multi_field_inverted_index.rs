@@ -235,6 +235,7 @@ async fn custom_indexes_write_per_column_blobs_and_prune_non_raw_queries() {
         partition_spec: Some(table.metadata().default_partition_spec().clone()),
         name_mapping: None,
         case_sensitive: false,
+        field_bounds: vec![],
         statistics_blobs: vec![],
     };
     let reader = ArrowReaderBuilder::new(table.file_io().clone(), iceberg::Runtime::current())

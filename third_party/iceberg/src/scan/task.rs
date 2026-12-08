@@ -65,6 +65,80 @@ where
     ))
 }
 
+/// Conservative manifest bounds shared with a selected-row reader.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ScanFieldBounds {
+    /// Closed endpoints in the source timestamp unit.
+    Time {
+        /// Iceberg field identity.
+        id: i32,
+        /// Inclusive lower endpoint.
+        min: i64,
+        /// Inclusive upper endpoint.
+        max: i64,
+        /// Nanoseconds represented by one source integer unit.
+        nanos_per_unit: u32,
+        /// The manifest explicitly records zero nulls.
+        no_nulls: bool,
+    },
+    /// Every non-null source value equals this UTF-8 literal.
+    Text {
+        /// Iceberg field identity.
+        id: i32,
+        /// The single non-null value proven by both endpoints.
+        value: String,
+        /// The manifest explicitly records zero nulls.
+        no_nulls: bool,
+    },
+}
+
+impl ScanFieldBounds {
+    pub(crate) fn from_data_file(file: &crate::spec::DataFile) -> Vec<Self> {
+        use crate::spec::{PrimitiveLiteral as V, PrimitiveType as T};
+        file.lower_bounds()
+            .iter()
+            .filter_map(|(&id, low)| {
+                let high = file.upper_bounds().get(&id)?;
+                if low.data_type() != high.data_type() {
+                    return None;
+                }
+                let no_nulls = file.null_value_counts().get(&id) == Some(&0);
+                match (low.data_type(), low.literal(), high.literal()) {
+                    (
+                        T::Timestamp | T::Timestamptz | T::TimestampNs | T::TimestamptzNs,
+                        V::Long(min),
+                        V::Long(max),
+                    ) if min <= max => {
+                        let nanos_per_unit =
+                            if matches!(low.data_type(), T::Timestamp | T::Timestamptz) {
+                                1000
+                            } else {
+                                1
+                            };
+                        Some(Self::Time {
+                            id,
+                            min: *min,
+                            max: *max,
+                            nanos_per_unit,
+                            no_nulls,
+                        })
+                    }
+                    (T::String, V::String(low), V::String(high))
+                        if low == high && low.len() <= 128 =>
+                    {
+                        Some(Self::Text {
+                            id,
+                            value: low.clone(),
+                            no_nulls,
+                        })
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+}
+
 /// A task to scan part of file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TypedBuilder)]
 #[builder(field_defaults(setter(prefix = "with_")))]
@@ -134,6 +208,12 @@ pub struct FileScanTask {
 
     /// Whether this scan task should treat column names as case-sensitive when binding predicates.
     pub case_sensitive: bool,
+
+    /// Bounds retained for source files with full-word positions, including
+    /// exact null coverage when the immutable manifest provides it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[builder(default)]
+    pub field_bounds: Vec<ScanFieldBounds>,
 
     /// Candidate statistics blobs for this data file, derived during planning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
