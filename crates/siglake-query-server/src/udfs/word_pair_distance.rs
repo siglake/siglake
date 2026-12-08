@@ -33,18 +33,14 @@ fn term(value: &ColumnarValue) -> Result<String> {
             "word_pair_distance expects one alphanumeric word per search term".into(),
         ));
     }
-    Ok(term.to_lowercase())
+    Ok(siglake_core::full_text::fold(&term).into_owned())
 }
 
 fn distance(text: &str, first: &str, second: &str) -> Option<i64> {
     let mut previous_first = None;
     let mut previous_second = None;
     let mut best = i64::MAX;
-    for (i, word) in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .enumerate()
-    {
+    for (i, word) in siglake_core::full_text::words(text).enumerate() {
         let pos = i as i64;
         let (is_first, is_second) = if word.is_ascii() {
             (
@@ -52,7 +48,7 @@ fn distance(text: &str, first: &str, second: &str) -> Option<i64> {
                 word.eq_ignore_ascii_case(second),
             )
         } else {
-            let folded = word.to_lowercase();
+            let folded = siglake_core::full_text::fold(word);
             (folded == first, folded == second)
         };
         if is_second {

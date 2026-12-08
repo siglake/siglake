@@ -29,6 +29,7 @@ pub const RAW_TRIGRAM_BLOOM_KV_KEY: &str = "siglake.raw_trigram_bloom.v1";
 /// reader prune individual row groups, not just whole files.
 pub const RAW_TRIGRAM_ROWGROUP_BLOOM_KV_KEY: &str = "siglake.raw_trigram_rowgroup_blooms.v1";
 
+pub mod full_text;
 pub mod group_counts;
 pub mod grouped_numeric;
 pub mod text_analysis;

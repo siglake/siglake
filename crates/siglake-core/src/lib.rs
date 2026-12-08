@@ -8,6 +8,7 @@ mod json_attr;
 pub use json_attr::{json_attr_lookup, PreparedDottedJsonAttrKey};
 pub mod audit_schema;
 mod build_info;
+pub use siglake_bloom::full_text;
 pub mod index_config;
 pub mod mapping;
 pub mod metrics;
