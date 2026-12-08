@@ -100,6 +100,11 @@ impl PuffinWriter {
         Ok(())
     }
 
+    /// Location of the last completed blob within this statistics file.
+    pub fn last_blob_range(&self) -> Option<(u64, u64)> {
+        self.written_blobs_metadata.last().map(|b| (b.offset(), b.length()))
+    }
+
     /// Write an already compressed blob without retaining its payload in memory.
     ///
     /// `blob.data` must be empty; the stream supplies exactly `compressed_length`

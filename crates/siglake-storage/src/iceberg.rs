@@ -12979,6 +12979,23 @@ async fn write_segmented_puffin_sidecar(
         let field_id = schema
             .field_id_by_name(blob.column.as_str())
             .unwrap_or_default();
+        if let Some(sample) = &blob.preview_sample {
+            let kind = iceberg::arrow::preview_sample::BLOB_TYPE;
+            let mut properties = HashMap::from([
+                ("data_file".to_owned(), blob.data_file_path.clone()),
+                ("crc32".to_owned(), siglake_index::positions::signatures::checksum(sample)),
+            ]);
+            writer.add(PuffinBlob::builder().r#type(kind.to_owned()).fields(vec![])
+                .snapshot_id(snapshot_id).sequence_number(sequence_number)
+                .properties(properties.clone()).data(sample.clone()).build(),
+                PuffinCompressionCodec::None).await.context("write sampled Arrow rows")?;
+            let (start, length) = writer.last_blob_range().context("locate sampled Arrow rows")?;
+            properties.insert("offset".to_owned(), start.to_string());
+            properties.insert("length".to_owned(), length.to_string());
+            statistics_blob_metadata.push(StatisticsBlobMetadata {
+                r#type: kind.to_owned(), snapshot_id, sequence_number, fields: vec![], properties,
+            });
+        }
         if !blob.bytes.is_empty() {
             let properties = HashMap::from([
                 ("data_file".to_string(), blob.data_file_path.clone()),

@@ -86,6 +86,8 @@ pub struct SegmentedIndexBlob {
     pub group_rows: Vec<u32>,
     /// Full source-word positions for opted-in columns.
     pub positions: Option<siglake_index::positions::PositionBlob>,
+    /// Source-bound sampled Arrow rows for unordered filtered reads.
+    pub preview_sample: Option<Vec<u8>>,
     /// Optional projected physical representatives in signature order.
     pub rank_projection: Option<crate::arrow::ranked_projection::Projection>,
     /// Optional exact document counts derived from every group of this file.
@@ -154,6 +156,7 @@ struct SegmentedIndexRequest {
 
 /// One output file's in-progress segmented sidecars.
 struct SegmentedIndexState {
+    preview: Option<crate::arrow::preview_sample::Builder>,
     rank_equality: Option<String>,
     facet_fields: Vec<String>,
     facet_time: Option<String>,
@@ -435,6 +438,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                 }
 
                 SegmentedIndexState {
+                    preview: crate::arrow::preview_sample::Builder::from_environment(self.schema.schema_id()),
                     rank_equality: equality.as_ref().map(|(name, _)| name.clone()),
                     facet_time: time.map(|(name, _)| name),
                     facet_fields: fields.into_iter().map(|(name, _)| name).collect(),
@@ -1234,6 +1238,9 @@ impl ParquetWriter {
         if segmented.disabled {
             return;
         }
+        if segmented.preview.as_mut().is_some_and(|b| b.push(batch).is_none()) {
+            segmented.preview = None;
+        }
         segmented.projections.retain(|_, projection| projection.push(batch).is_some());
         let supported = segmented.writers.iter().all(|(column, ..)| {
             batch
@@ -1401,6 +1408,7 @@ impl ParquetWriter {
             return;
         }
         let sink = segmented.sink;
+        let mut preview = segmented.preview.and_then(|b| b.finish(data_file_path, file_rows));
         let mut projections = segmented.projections;
         let mut position_writers = segmented.positions;
         let mut finished = Vec::with_capacity(segmented.writers.len());
@@ -1419,6 +1427,7 @@ impl ParquetWriter {
                 continue;
             }
             finished.push(SegmentedIndexBlob {
+                preview_sample: preview.take(),
                 parquet_tail,
                 data_file_path: data_file_path.to_string(),
                 rank_projection: if positions.as_ref().is_some_and(|p| p.rank_projection_consistent && p.signatures.is_some()) {
