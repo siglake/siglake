@@ -174,7 +174,11 @@ mod tests {
             "delete-file reads share the scan's physical I/O counters"
         );
         assert!(load(&counters.bytes_footer) > 0);
-        assert!(load(&counters.bytes_index) > 0);
+        assert_eq!(
+            load(&counters.bytes_index),
+            0,
+            "the footer fetch already covers the small delete file's page indexes"
+        );
         assert!(load(&counters.bytes_data) > 0);
         assert_eq!(
             scan_metrics.bytes_read(),
