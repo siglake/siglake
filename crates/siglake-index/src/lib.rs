@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use siglake_bloom::{normalize_query_term, Tokenizer};
 
 pub mod frequent;
+pub mod positions;
 pub mod segmented;
 pub mod spill;
 
