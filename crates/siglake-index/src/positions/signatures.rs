@@ -12,7 +12,8 @@ pub const PROPERTY: &str = "siglake.rank-signatures.crc32";
 /// Length of an uncompressed signature blob immediately before its Puffin footer.
 pub const TAIL_LENGTH: &str = "siglake.rank-signatures.tail-length";
 const WORDS_PER_RANKING: usize = 512;
-const WORDS: usize = WORDS_PER_RANKING * 2;
+const NUMBERS_PER_RANKING: usize = 4;
+const WORDS: usize = (WORDS_PER_RANKING + NUMBERS_PER_RANKING) * 2;
 const PATTERNS: usize = 8192;
 const EXAMPLES: usize = 128;
 const GAP_DEPTH: u32 = 4;
@@ -54,6 +55,17 @@ pub struct Signatures {
     entries: Vec<(Vec<u16>, Members)>,
 }
 
+fn select_vocabulary<'a>(
+    ranked: &mut [(&'a str, u32, u32)],
+    limit: usize,
+    selected: &mut Vec<&'a str>,
+) {
+    ranked.sort_unstable_by_key(|&(word, physical, _)| (std::cmp::Reverse(physical), word));
+    selected.extend(ranked.iter().take(limit).map(|entry| entry.0));
+    ranked.sort_unstable_by_key(|&(word, _, distinct)| (std::cmp::Reverse(distinct), word));
+    selected.extend(ranked.iter().take(limit).map(|entry| entry.0));
+}
+
 impl Builder {
     pub(super) fn add(
         &mut self,
@@ -67,11 +79,21 @@ impl Builder {
             // identifiers, quantities and timestamps with high cardinality.
             // Frequent across physical rows and frequent across distinct messages
             // are different signals when a few messages repeat many times.
-            let mut ranked = Vec::new();
+            let mut words = Vec::new();
+            let mut numbers = Vec::new();
+            let include_numbers =
+                std::env::var("SIGLAKE_RANK_NUMERIC_WORDS").is_ok_and(|v| v == "1");
             for (word, occurrences) in terms {
-                if word.len() > 80 || !word.chars().all(char::is_alphabetic) {
+                let group = if word.len() <= 80 && word.chars().all(char::is_alphabetic) {
+                    &mut words
+                } else if include_numbers
+                    && word.len() == 3
+                    && word.bytes().all(|b| b.is_ascii_digit())
+                {
+                    &mut numbers
+                } else {
                     continue;
-                }
+                };
                 let mut physical = 0u32;
                 let mut distinct = 0u32;
                 let mut previous = None;
@@ -82,16 +104,11 @@ impl Builder {
                         previous = Some(row);
                     }
                 }
-                ranked.push((word.as_str(), physical, distinct));
+                group.push((word.as_str(), physical, distinct));
             }
-            ranked.sort_unstable_by_key(|&(word, physical, _)| (std::cmp::Reverse(physical), word));
-            let mut selected: Vec<_> = ranked
-                .iter()
-                .take(WORDS_PER_RANKING)
-                .map(|entry| entry.0)
-                .collect();
-            ranked.sort_unstable_by_key(|&(word, _, distinct)| (std::cmp::Reverse(distinct), word));
-            selected.extend(ranked.iter().take(WORDS_PER_RANKING).map(|entry| entry.0));
+            let mut selected = Vec::new();
+            select_vocabulary(&mut words, WORDS_PER_RANKING, &mut selected);
+            select_vocabulary(&mut numbers, NUMBERS_PER_RANKING, &mut selected);
             selected.sort_unstable();
             selected.dedup();
             self.words = selected.into_iter().map(str::to_owned).collect();
@@ -364,6 +381,14 @@ impl Signatures {
 mod tests {
     use super::*;
     use crate::positions::PositionWriter;
+
+    #[test]
+    fn vocabulary_budgets_keep_frequent_rows_and_distinct_messages() {
+        let mut ranked = [("100", 1000, 2), ("200", 18, 16), ("300", 3, 3)];
+        let mut numbers = Vec::new();
+        select_vocabulary(&mut ranked, 1, &mut numbers);
+        assert_eq!(numbers, ["100", "200"]);
+    }
 
     #[test]
     fn saturated_gap_refuses_unproved_slop_and_preserves_reverse_cost() {
