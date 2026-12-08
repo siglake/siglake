@@ -1925,7 +1925,6 @@ fn segmented_directory_cache_put(
         directory,
         max_bytes,
     );
-    use siglake_index::segmented::SEGMENTED_BLOB_TYPE;
 }
 
 fn record_segmented_directory_drop(reason: &'static str) {
@@ -2069,6 +2068,7 @@ fn index_matches_row_selection(
 
 #[cfg(test)]
 mod tests {
+    use siglake_index::segmented::SEGMENTED_BLOB_TYPE;
     use std::collections::HashMap;
     use std::ops::Range;
     use std::sync::Arc;
