@@ -7,6 +7,8 @@
 //! Client SQL is READ-ONLY on every entry point here — see [`read_only_sql`]
 //! for what that refuses and why the default was not safe.
 
+mod ordered_probe;
+
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12044,11 +12046,26 @@ async fn render_records(
     // Before `create_physical_plan`, which consumes the DataFrame: execution
     // runs with the session's own config (#2251), on the shared bounded pool.
     let task_ctx = crate::midflight::task_ctx_for(&df);
-    let plan = df
-        .create_physical_plan()
-        .await
-        .map_err(ApiError::internal)?;
-    let plan_elapsed = plan_started.elapsed();
+    let (plan, ready, short_probe, probe_collect) = match ordered_probe::run(&df, resolved).await? {
+        Some(ordered_probe::Attempt::Complete(plan, rows, elapsed)) => {
+            (plan, Some(rows), None, elapsed)
+        }
+        other => {
+            let (short, elapsed) = match other {
+                Some(ordered_probe::Attempt::Short(runtime, elapsed)) => (Some(runtime), elapsed),
+                _ => (None, std::time::Duration::ZERO),
+            };
+            (
+                df.create_physical_plan()
+                    .await
+                    .map_err(ApiError::internal)?,
+                None,
+                short,
+                elapsed,
+            )
+        }
+    };
+    let plan_elapsed = plan_started.elapsed().saturating_sub(probe_collect);
     record_phase_metric("sql", "physical_plan", plan_elapsed);
     // Diagnosis aid (`SIGLAKE_LOG_EXEC_PLANS=1`): log the EXECUTED physical
     // plan. EXPLAIN through the API is misleading for ordered shapes (the
@@ -12068,11 +12085,24 @@ async fn render_records(
     // large candidate sets keep pool routing. Worst-case mis-estimate is
     // bounded by both caps + the mid-flight breaker.
     let inline_exec = cost.as_ref().map(inline_exec_eligible).unwrap_or(false);
-    let batches = if resolved.circuit_breakers {
+    let served_by = if ready.is_some() {
+        "ordered_filter_prefix"
+    } else {
+        "scan"
+    };
+    let probe_rows = short_probe
+        .as_ref()
+        .map_or(0, |probe| probe.leaf_output_rows);
+    let remaining_rows = resolved
+        .max_rows_scanned
+        .saturating_sub(probe_rows as usize);
+    let batches = if let Some(rows) = ready {
+        rows
+    } else if resolved.circuit_breakers {
         match crate::midflight::collect_plan_with_rows_scanned_cap_routed(
             plan.clone(),
             task_ctx,
-            resolved.max_rows_scanned,
+            remaining_rows,
             resolved.priority,
             inline_exec,
         )
@@ -12088,7 +12118,7 @@ async fn render_records(
                 // found too few matches in scan order — degrade to the pruned
                 // TopK plan instead of erroring (today's behavior for this
                 // shape, minus the wasted drain).
-                if let Some(fallback) = residual_fallback {
+                if let Some(fallback) = residual_fallback.filter(|_| short_probe.is_none()) {
                     metrics::counter!("siglake_query_ordered_residual_fallback_total").increment(1);
                     tracing::info!(
                         rows_scanned,
@@ -12128,6 +12158,7 @@ async fn render_records(
                     served_by: Some("scan".into()),
                     ..Default::default()
                 };
+                ordered_probe::add_short_cost(short_probe.as_ref(), &mut stats);
                 numeric_probe.add_to(&mut stats);
                 err.context = Some(serde_json::json!({ "cost": cost, "stats": stats }));
                 if let Some(cache_ctx) = cache_ctx.clone() {
@@ -12152,7 +12183,7 @@ async fn render_records(
             .await
             .map_err(|e| ApiError::from_execution(e, resolved.priority))?
     };
-    let collect_elapsed = collect_started.elapsed();
+    let collect_elapsed = collect_started.elapsed() + probe_collect;
     record_phase_metric("sql", "collect", collect_elapsed);
     // Walks every node's metric set, so it is request work rather than
     // bookkeeping that rounds to nothing on a wide plan (#7456).
@@ -12192,10 +12223,10 @@ async fn render_records(
             distributed: None,
         })),
         scan: scan_detail_from_runtime(&runtime),
-        // The full SQL plan ran: whatever this cost, it is not a fast path.
-        served_by: Some("scan".to_string()),
+        served_by: Some(served_by.to_string()),
     });
     if let Some(stats) = body.stats.as_mut() {
+        ordered_probe::add_short_cost(short_probe.as_ref(), stats);
         numeric_probe.add_to(stats);
     }
     let status = if body.truncated {
