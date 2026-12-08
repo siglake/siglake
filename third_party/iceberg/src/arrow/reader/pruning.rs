@@ -823,7 +823,7 @@ impl ArrowReader {
                 && r.properties.get("data_file").map(String::as_str) == Some(task.data_file_path())
                 && matches!(
                     r.properties.get("tokenizer").map(String::as_str),
-                    Some("unicode-words-v1" | "unicode-word-classes-v1")
+                    Some("unicode-words-v1" | "unicode-word-classes-v1" | "unicode-word-compact-v1")
                 )
                 && r.properties.contains_key(siglake_index::frequent::PROPERTY)
         })?;
@@ -885,7 +885,7 @@ impl ArrowReader {
                 && props.get("data_file").map(String::as_str) == Some(task.data_file_path())
                 && matches!(
                     props.get("tokenizer").map(String::as_str),
-                    Some("unicode-words-v1" | "unicode-word-classes-v1")
+                    Some("unicode-words-v1" | "unicode-word-classes-v1" | "unicode-word-compact-v1")
                 )
         };
         for reference in &task.statistics_blobs {
@@ -903,6 +903,7 @@ impl ArrowReader {
                     b.blob_type() == BLOB_TYPE
                         && b.fields() == [field_id]
                         && bound(b.properties())
+                        && b.properties().get("tokenizer") == reference.properties.get("tokenizer")
                         && b.properties().get(LAYOUT) == reference.properties.get(LAYOUT)
                 })
                 .cloned()
@@ -916,6 +917,13 @@ impl ArrowReader {
             else {
                 continue;
             };
+            let compact = matches!(
+                blob.properties().get("tokenizer").map(String::as_str),
+                Some("unicode-word-compact-v1")
+            );
+            if layout.iter().any(|group| group.compact != compact) {
+                continue;
+            }
             return Ok(Some(PositionBinding {
                 path: reference.statistics_path.clone(),
                 blob,

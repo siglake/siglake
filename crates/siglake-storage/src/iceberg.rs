@@ -12977,7 +12977,9 @@ async fn write_segmented_puffin_sidecar(
                 ("column".into(), blob.column.clone()),
                 (
                     "tokenizer".into(),
-                    if index.layout.iter().any(|g| g.classes.is_some()) {
+                    if index.layout.iter().any(|g| g.compact) {
+                        "unicode-word-compact-v1"
+                    } else if index.layout.iter().any(|g| g.classes.is_some()) {
                         "unicode-word-classes-v1"
                     } else {
                         "unicode-words-v1"

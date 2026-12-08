@@ -38,11 +38,15 @@ impl ClassBuilder {
         true
     }
 
-    pub fn encode(self, out: &mut Vec<u8>) -> GroupClasses {
+    pub fn encode(self, out: &mut Vec<u8>, compact: bool) -> GroupClasses {
         GroupClasses {
             count: self.weights.len() as u32,
             weights: Frame::append(&self.weights, out),
-            map: Frame::append(&self.map, out),
+            map: if compact {
+                Frame::append_map(&self.map, out)
+            } else {
+                Frame::append(&self.map, out)
+            },
         }
     }
 }
@@ -51,15 +55,35 @@ struct Frame {
     offset: u64,
     bytes: u32,
     crc: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    first_use: bool,
 }
 impl Frame {
     fn append(values: &[u32], output: &mut Vec<u8>) -> Self {
         let raw: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let compressed = zstd::bulk::compress(&raw, 1).expect("zstd compression");
+        Self::append_bytes(&raw, output, false)
+    }
+    fn append_map(values: &[u32], out: &mut Vec<u8>) -> Self {
+        let mut next = 0u32;
+        let mut raw = Vec::with_capacity(values.len());
+        for &class in values {
+            let code = if class == next {
+                next += 1;
+                0
+            } else {
+                u64::from(class) + 1
+            };
+            crate::write_varint(&mut raw, code);
+        }
+        Self::append_bytes(&raw, out, true)
+    }
+    fn append_bytes(raw: &[u8], output: &mut Vec<u8>, first_use: bool) -> Self {
+        let compressed = zstd::bulk::compress(raw, 1).expect("zstd compression");
         let frame = Self {
             offset: output.len() as u64,
             bytes: compressed.len() as u32,
-            crc: crc32fast::hash(&raw),
+            crc: crc32fast::hash(raw),
+            first_use,
         };
         output.extend(compressed);
         frame
@@ -68,11 +92,35 @@ impl Frame {
         if n > MAX_GROUP_ROWS {
             return None;
         }
-        let size = (n as usize).checked_mul(4)?;
+        let size = (n as usize).checked_mul(if self.first_use { 5 } else { 4 })?;
         let raw =
             zstd::bulk::decompress(&s.read_attachment(self.offset, self.bytes as usize)?, size)
                 .ok()?;
-        if raw.len() != size || crc32fast::hash(&raw) != self.crc {
+        if crc32fast::hash(&raw) != self.crc {
+            return None;
+        }
+        if self.first_use {
+            let mut cursor = crate::Cursor::new(&raw);
+            let mut next = 0u32;
+            let mut values = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let value = cursor.varint()?;
+                let class = if value == 0 {
+                    let c = next;
+                    next = next.checked_add(1)?;
+                    c
+                } else {
+                    let c = u32::try_from(value - 1).ok()?;
+                    if c >= next {
+                        return None;
+                    }
+                    c
+                };
+                values.push(class);
+            }
+            return (cursor.remaining() == 0).then_some(values);
+        }
+        if raw.len() != size {
             return None;
         }
         Some(
@@ -121,13 +169,21 @@ impl<S: RangeSource> PositionSource<S> {
         let mut start = 0u64;
         for g in groups {
             if let Some(c) = g.classes {
-                if c.count == 0 || c.count >= g.rows || g.rows > MAX_GROUP_ROWS {
+                if c.count == 0
+                    || c.count >= g.rows
+                    || g.rows > MAX_GROUP_ROWS
+                    || c.weights.first_use
+                    || c.map.first_use != g.compact
+                {
                     return None;
                 }
                 for (f, entries) in [(c.weights, c.count), (c.map, g.rows)] {
                     if f.offset != start
                         || f.bytes == 0
-                        || f.bytes as usize > zstd::zstd_safe::compress_bound(entries as usize * 4)
+                        || f.bytes as usize
+                            > zstd::zstd_safe::compress_bound(
+                                entries as usize * if f.first_use { 5 } else { 4 },
+                            )
                     {
                         return None;
                     }

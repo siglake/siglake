@@ -41,6 +41,9 @@ pub struct Group {
     /// Present when identical source text shares one posting sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classes: Option<GroupClasses>,
+    /// Compact reversible dictionary keys and first-use class codes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact: bool,
 }
 
 impl Group {
@@ -85,6 +88,7 @@ pub struct PositionWriter {
     lengths: Vec<u32>,
     class_builder: Option<classes::ClassBuilder>,
     attachments: Vec<u8>,
+    compact: bool,
     valid: bool,
 }
 
@@ -101,6 +105,7 @@ impl PositionWriter {
             lengths: Vec::new(),
             class_builder: classes::enabled().then(classes::ClassBuilder::default),
             attachments: Vec::new(),
+            compact: std::env::var("SIGLAKE_POSITIONAL_COMPACT_ENCODING").is_ok_and(|v| v == "1"),
             valid: true,
         }
     }
@@ -224,7 +229,7 @@ impl PositionWriter {
                     .into_iter()
                     .map(|(row, pos)| row * stride + pos)
                     .collect();
-                (key(&term), ordinals)
+                (key(&term, self.compact), ordinals)
             })
             .collect();
         let tokens = self
@@ -253,7 +258,8 @@ impl PositionWriter {
             rows,
             stride,
             tokens: Some(tokens),
-            classes: classes.map(|c| c.encode(&mut self.attachments)),
+            classes: classes.map(|c| c.encode(&mut self.attachments, self.compact)),
+            compact: self.compact,
         });
         self.rows = 0;
         self.max_words = 0;
@@ -273,7 +279,26 @@ impl PositionWriter {
 }
 
 /// Store arbitrary folded UTF-8 inside the point dictionary's ASCII key space.
-fn key(folded: &str) -> String {
+fn key(folded: &str, compact: bool) -> String {
+    if compact {
+        // ASCII words retain their spelling. Escape z and non-ASCII bytes
+        // with a prefix-free alphabet, preserving arbitrary word prefixes.
+        // Keep even an empty or one-character lookup in the dictionary key domain.
+        let mut out = String::with_capacity(folded.len() + 3);
+        out.push_str("www");
+        for b in folded.bytes() {
+            match b {
+                b'z' => out.push_str("zz"),
+                b'a'..=b'y' | b'0'..=b'9' => out.push(b as char),
+                _ => {
+                    out.push('z');
+                    out.push((b'a' + (b >> 4)) as char);
+                    out.push((b'a' + (b & 15)) as char);
+                }
+            }
+        }
+        return out;
+    }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(1 + folded.len() * 2);
     s.push('w');
@@ -372,7 +397,31 @@ impl RankPostingBlock {
     }
 }
 
-fn decode_key(key: &str) -> Option<String> {
+fn decode_key(key: &str, compact: bool) -> Option<String> {
+    if compact {
+        let mut encoded = key.strip_prefix("www")?.bytes();
+        let mut bytes = Vec::new();
+        while let Some(b) = encoded.next() {
+            bytes.push(match b {
+                b'z' => match encoded.next()? {
+                    b'z' => b'z',
+                    a @ b'a'..=b'p' => {
+                        let b = encoded.next()?.checked_sub(b'a')?;
+                        if b > 15 {
+                            return None;
+                        }
+                        ((a - b'a') << 4) | b
+                    }
+                    _ => return None,
+                },
+                b'a'..=b'y' | b'0'..=b'9' => b,
+                _ => return None,
+            });
+        }
+        return (!bytes.is_empty())
+            .then(|| String::from_utf8(bytes).ok())
+            .flatten();
+    }
     let bytes = key.strip_prefix('w')?.as_bytes();
     if bytes.is_empty() || bytes.len() % 2 != 0 {
         return None;
@@ -469,7 +518,7 @@ pub fn read_rank_group<S: RangeSource>(
         if lookup.term.is_empty() {
             return None;
         }
-        let key = key(&fold(&lookup.term));
+        let key = key(&fold(&lookup.term), g.compact);
         if lookup.prefix {
             match reader.terms_with_prefix(index, &key, max_terms) {
                 Some(found) => dictionary.extend(found),
@@ -501,7 +550,7 @@ pub fn read_rank_group<S: RangeSource>(
     }
     let mut postings = Vec::new();
     for key in dictionary.into_keys() {
-        let word = decode_key(&key)?;
+        let word = decode_key(&key, g.compact)?;
         match reader.postings_in_groups(&key, Some(&[index])) {
             Lookup::Rows(mut ordinals) => {
                 for point in &mut ordinals {
@@ -674,10 +723,10 @@ fn matching_group_rows<S: RangeSource>(
     if let Predicate::Pattern(p) = predicate {
         // Encoded word keys share the w prefix even when the wildcard has no
         // leading literal. Bound dictionary expansion and decline atomically.
-        let terms = reader.terms_with_prefix(group, &key(p.leading()), 65_536)?;
+        let terms = reader.terms_with_prefix(group, &key(p.leading(), layout.compact), 65_536)?;
         let mut matches = Vec::new();
         for (dictionary_key, _) in terms {
-            if p.matches_folded(&decode_key(&dictionary_key)?) {
+            if p.matches_folded(&decode_key(&dictionary_key, layout.compact)?) {
                 if matches.len() >= 512 {
                     return None;
                 }
@@ -709,7 +758,7 @@ fn matching_group_rows<S: RangeSource>(
     }
     let mut positions = Vec::with_capacity(predicate.terms().len());
     for term in predicate.terms() {
-        let key = key(term);
+        let key = key(term, layout.compact);
         let posting = if matches!(predicate, Predicate::Prefix(_)) {
             reader
                 .prefix_rows(&key, Some(&[group]))
@@ -815,9 +864,29 @@ mod tests {
     use super::*;
     use crate::segmented::SliceSource;
     #[test]
+    fn compact_keys_roundtrip_and_preserve_word_prefixes() {
+        let words = [
+            "z", "zz", "zafe", "zero", "af04", "żółty", "zürich", "i̇", "海", "海岸", "ς",
+        ];
+        for word in words {
+            let encoded = key(word, true);
+            assert_eq!(decode_key(&encoded, true).as_deref(), Some(word));
+            for prefix in words {
+                assert_eq!(
+                    encoded.starts_with(&key(prefix, true)),
+                    word.starts_with(prefix)
+                );
+            }
+        }
+        for invalid in ["wwwz", "wwwza", "wwwz7", "wwwzaz", "wwwzpp", "wwwx!"] {
+            assert!(decode_key(invalid, true).is_none());
+        }
+    }
+    #[test]
     fn word_patterns_check_full_keys_then_restore_physical_membership() {
         let mut w = PositionWriter::new(128);
         w.class_builder = Some(Default::default());
+        w.compact = true;
         let input = [
             "cache connection",
             "cécHe",
@@ -853,6 +922,7 @@ mod tests {
     #[test]
     fn repeated_source_values_preserve_physical_lengths_scores_and_weighted_counts() {
         let mut w = PositionWriter::new(96);
+        w.compact = true;
         w.frequencies = Some(Default::default());
         w.class_builder = Some(Default::default());
         let input = ["", "É x É", "x", "É x É", "", "x", "É x É"];
