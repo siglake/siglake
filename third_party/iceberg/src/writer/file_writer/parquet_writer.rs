@@ -150,6 +150,7 @@ struct SegmentedIndexRequest {
 
 /// One output file's in-progress segmented sidecars.
 struct SegmentedIndexState {
+    rank_equality: Option<String>,
     facet_fields: Vec<String>,
     facet_time: Option<String>,
     position_only: bool,
@@ -418,6 +419,10 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                         )
                         .then_some((name, field.id))
                     });
+                let equality = std::env::var("SIGLAKE_RANK_EQUALITY_FIELD").ok().and_then(|name| {
+                    let field = self.schema.as_struct().fields().iter().find(|f| f.name == name)?;
+                    matches!(field.field_type.as_ref(), Type::Primitive(PrimitiveType::String)).then_some((name, field.id))
+                });
                 let mut facet_ids = fields.iter().map(|(_, id)| *id).collect::<Vec<_>>();
                 let time_grid = time.as_ref().map(|(_, id)| (*id, 60_000_000_000i64));
                 if let Some((id, _)) = time_grid {
@@ -425,6 +430,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                 }
 
                 SegmentedIndexState {
+                    rank_equality: equality.as_ref().map(|(name, _)| name.clone()),
                     facet_time: time.map(|(name, _)| name),
                     facet_fields: fields.into_iter().map(|(name, _)| name).collect(),
                     position_only: siglake_index::positions::position_only(),
@@ -436,6 +442,9 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                             let mut writer = siglake_index::positions::PositionWriter::new(
                                 request.target_block_bytes,
                             );
+                            if let Some((_, id)) = &equality {
+                                writer.set_rank_equality(*id);
+                            }
                             writer.set_facets(&facet_ids, time_grid);
                             (column.column.clone(), writer)
                         })
@@ -1246,6 +1255,13 @@ impl ParquetWriter {
                 })
                 .expect("column type checked above");
             let mut positional = segmented.positions.get_mut(&column.column);
+            if let (Some(field), Some(writer)) = (&segmented.rank_equality, positional.as_deref_mut()) {
+                if let Some(values) = batch.column_by_name(field)
+                    .and_then(|array| array.as_any().downcast_ref::<arrow_array::StringArray>())
+                {
+                    writer.capture_rank_equality(values.iter());
+                }
+            }
             if segmented.facet_time.is_some() || !segmented.facet_fields.is_empty() {
                 if let Some(writer) = positional.as_deref_mut() {
                     writer.capture_facets(|facets| {

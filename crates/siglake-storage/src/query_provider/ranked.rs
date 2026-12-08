@@ -165,7 +165,8 @@ async fn score_file(
     cutoff: Option<Hit>,
 ) -> Result<Option<Vec<Hit>>> {
     let (file, task, existing, preloaded) = job;
-    let filters = match coverage(task, filters) {
+    let coverage = coverage(task, filters);
+    let filters = match &coverage {
         Some(FileCoverage::Empty) => return Ok(Some(Vec::new())),
         Some(FileCoverage::All) => &[][..],
         Some(FileCoverage::Residual(_)) => filters,
@@ -180,6 +181,17 @@ async fn score_file(
             fetched.as_ref()
         };
         if let Some(summary) = summary {
+            if let Some(FileCoverage::Residual(residual)) = &coverage {
+                if let [FieldFilter::Utf8Equals { column, value }] = residual.as_slice() {
+                    if let Some(field) = task.schema.field_id_by_name(column) {
+                        if let Some(hits) =
+                            summary.equality_top_k(query, lookups, corpus, file, k, field, value)
+                        {
+                            return Ok(Some(hits));
+                        }
+                    }
+                }
+            }
             if filters.is_empty() {
                 if let Some(hits) = summary.top_k(query, lookups, corpus, file, k) {
                     return Ok(Some(hits));

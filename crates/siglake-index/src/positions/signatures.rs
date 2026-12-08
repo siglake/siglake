@@ -1,6 +1,7 @@
 //! Exact shared word sequences across a file, with bounded physical representatives.
 //! An untracked word separates runs so a phrase can never cross a missing word.
 mod codec;
+mod equality;
 
 use super::{classes::ClassBuilder, Occurrences, PostingBlock, TermPostings, WordLookup};
 use crate::ranking::{representative_scores, Corpus, Hit, RankQuery, TopK};
@@ -33,6 +34,7 @@ pub fn enabled() -> bool {
 
 #[derive(Default)]
 pub(super) struct Builder {
+    partitions: Option<equality::Builder>,
     words: Vec<String>,
     indices: HashMap<Vec<u16>, usize>,
     pattern_words: usize,
@@ -46,6 +48,8 @@ struct Members {
 }
 #[derive(Serialize, Deserialize)]
 pub struct Signatures {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partition: Option<equality::Partition>,
     #[serde(default = "legacy_depth")]
     gap_depth: u32,
     #[serde(default)]
@@ -67,6 +71,21 @@ fn select_vocabulary<'a>(
 }
 
 impl Builder {
+    pub(super) fn set_equality(&mut self, field: i32) {
+        if self.rows == 0 {
+            self.partitions = Some(equality::Builder::new(field));
+        }
+    }
+    pub(super) fn capture_equality<'a>(&mut self, values: impl Iterator<Item = Option<&'a str>>) {
+        if self
+            .partitions
+            .as_mut()
+            .is_some_and(|p| p.append(values).is_none())
+        {
+            self.partitions = None;
+        }
+    }
+
     pub(super) fn add(
         &mut self,
         terms: &HashMap<String, Occurrences>,
@@ -160,13 +179,27 @@ impl Builder {
         }
         for row in 0..physical {
             let class = classes.map_or(row, |c| c.map[row as usize]);
-            let members = &mut self.members[*pattern_ids.get(class as usize)?];
+            let id = *pattern_ids.get(class as usize)?;
+            let members = &mut self.members[id];
+            if self.partitions.as_mut().is_some_and(|p| {
+                p.observe(id, row, self.rows + u64::from(row), members)
+                    .is_none()
+            }) {
+                self.partitions = None;
+            }
             if members.examples.len() < EXAMPLES {
                 members
                     .examples
                     .push(self.rows.checked_add(u64::from(row))?);
             }
             members.count += 1;
+        }
+        if self
+            .partitions
+            .as_mut()
+            .is_some_and(|p| p.end_group(physical).is_none())
+        {
+            self.partitions = None;
         }
         self.rows = self.rows.checked_add(u64::from(physical))?;
         Some(())
@@ -180,18 +213,26 @@ impl Builder {
         for (key, id) in self.indices {
             keys[id] = key;
         }
-        let summary = Signatures {
+        let mut summary = Signatures {
+            partition: self.partitions.and_then(|p| p.finish()),
             gap_depth: GAP_DEPTH,
             token_total,
             words: self.words,
             rows: self.rows,
             entries: keys.into_iter().zip(self.members).collect(),
         };
-        let data = if std::env::var("SIGLAKE_COMPACT_RANK_SIGNATURES").is_ok_and(|v| v == "1") {
-            codec::encode(&summary)?
-        } else {
-            serde_json::to_vec(&summary).ok()?
+        let compact = std::env::var("SIGLAKE_COMPACT_RANK_SIGNATURES").is_ok_and(|v| v == "1");
+        let encode = |s: &Signatures| {
+            if compact {
+                codec::encode(s)
+            } else {
+                serde_json::to_vec(s).ok()
+            }
         };
+        let mut data = encode(&summary)?;
+        if data.len() > MAX_BYTES && summary.partition.take().is_some() {
+            data = encode(&summary)?;
+        }
         if data.len() > MAX_BYTES {
             return None;
         }
@@ -223,7 +264,8 @@ impl Signatures {
             return None;
         }
         let mut total = 0u64;
-        let mut examples = Vec::with_capacity(s.entries.iter().map(|(_, m)| m.examples.len()).sum());
+        let mut examples =
+            Vec::with_capacity(s.entries.iter().map(|(_, m)| m.examples.len()).sum());
         for (key, m) in &s.entries {
             if key.len() > 4096
                 || key.iter().any(|&w| usize::from(w) > s.words.len())
@@ -238,6 +280,13 @@ impl Signatures {
             total = total.checked_add(m.count)?;
         }
         examples.sort_unstable();
+        let mut s = s;
+        if s.partition
+            .as_ref()
+            .is_some_and(|p| !p.valid(rows, &s.entries))
+        {
+            s.partition = None;
+        }
         (total == rows && !examples.windows(2).any(|p| p[0] == p[1])).then_some(s)
     }
 
@@ -345,6 +394,41 @@ impl Signatures {
         }
         hits.sort_unstable_by(|a, b| b.cmp(a));
         Some((hits, remaining))
+    }
+
+    /// Exact top rows after a scalar equality, using the full corpus for scoring.
+    pub fn equality_top_k(
+        &self,
+        query: &RankQuery,
+        lookups: &[WordLookup],
+        corpus: &Corpus,
+        file: usize,
+        k: usize,
+        field: i32,
+        value: &str,
+    ) -> Option<Vec<Hit>> {
+        if k > EXAMPLES {
+            return None;
+        }
+        let partition = self.partition.as_ref()?;
+        let Some(code) = partition.code(field, value)? else {
+            return Some(vec![]);
+        };
+        let scores = self.scores(query, lookups, corpus)?;
+        let mut top = TopK::new(k);
+        for (id, ((_, member), score)) in self.entries.iter().zip(scores).enumerate() {
+            let Some(score) = score else {
+                continue;
+            };
+            for &row in partition.examples(id, code, member)?.iter().take(k) {
+                let hit = Hit { file, row, score };
+                if top.cutoff().is_some_and(|h| hit <= h) {
+                    break;
+                }
+                top.offer(hit);
+            }
+        }
+        Some(top.into_sorted())
     }
 
     /// Every member of a signature has identical word and phrase frequencies.

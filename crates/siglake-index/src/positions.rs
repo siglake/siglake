@@ -130,6 +130,19 @@ impl PositionWriter {
             valid: true,
         }
     }
+    /// Bind an optional scalar equality to ranked representatives at file creation.
+    pub fn set_rank_equality(&mut self, field: i32) {
+        if let Some(summary) = &mut self.signatures {
+            summary.set_equality(field);
+        }
+    }
+    /// Supply exactly one scalar category per physical input row.
+    pub fn capture_rank_equality<'a>(&mut self, values: impl Iterator<Item = Option<&'a str>>) {
+        if let Some(summary) = &mut self.signatures {
+            summary.capture_equality(values);
+        }
+    }
+
     pub fn set_facets(&mut self, fields: &[i32], time: Option<(i32, i64)>) {
         if let Some(frequencies) = self.frequencies.as_mut() {
             frequencies.facets =

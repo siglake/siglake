@@ -1,6 +1,6 @@
 //! Bounded word sequences and delta-encoded physical representatives.
-use super::{EXAMPLES, Members, PATTERNS, Signatures, WORDS};
-use crate::{Cursor, write_varint};
+use super::{Members, Signatures, EXAMPLES, PATTERNS, WORDS};
+use crate::{write_varint, Cursor};
 
 pub(super) const MAGIC: &[u8; 4] = b"RSG2";
 
@@ -29,6 +29,10 @@ pub(super) fn encode(summary: &Signatures) -> Option<Vec<u8>> {
             write_varint(&mut out, row.checked_sub(previous)?);
             previous = row;
         }
+    }
+    if let Some(p) = &summary.partition {
+        out.extend_from_slice(b"EQ01");
+        out.extend(serde_json::to_vec(p).ok()?);
     }
     Some(out)
 }
@@ -74,7 +78,16 @@ pub(super) fn decode(body: &[u8]) -> Option<Signatures> {
         }
         entries.push((sequence, Members { count, examples }));
     }
-    (cursor.remaining() == 0).then_some(Signatures {
+    let partition = if cursor.remaining() == 0 {
+        None
+    } else {
+        if cursor.take(4)? != b"EQ01" {
+            return None;
+        }
+        Some(serde_json::from_slice(cursor.take(cursor.remaining())?).ok()?)
+    };
+    Some(Signatures {
+        partition,
         gap_depth,
         rows,
         token_total,
@@ -89,6 +102,7 @@ mod tests {
     #[test]
     fn compact_and_legacy_blobs_decode_to_identical_physical_members() {
         let summary = Signatures {
+            partition: None,
             gap_depth: 4,
             rows: 4,
             token_total: Some(12),
