@@ -27,6 +27,20 @@ CTEs, joins and subqueries are outside that rewrite's supported domain.
 There is no phrase slop parameter or relevance score. Use explicit ordering
 when order matters.
 
+## Measure proximity between two words (0.5.0 development)
+
+`word_pair_distance(text, first, second)` returns the minimum positional
+displacement from an adjacent, ordered pair of literal words. Adjacent words
+in order have distance zero. Each intervening word adds one. Reversing the
+pair adds two. Both matches must occupy distinct positions. A missing pair
+or null input produces SQL NULL. The function compares case-folded words
+using Unicode lowercase and counts every alphanumeric word, including
+one-character words, through the end of the string.
+
+```sql
+SELECT count(*) FROM logs WHERE word_pair_distance(body, 'failed', 'order') <= 2;
+```
+
 ## Inspect an analyzer (0.5.0 development)
 
 `search_analyze(text, analyzer)` returns a UTF-8 JSON string describing the
