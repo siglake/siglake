@@ -611,3 +611,132 @@ async fn named_stream_replays_files_and_rolls_back_an_incomplete_group() -> Resu
     assert_eq!(stored(&ice).await?.len(), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn original_parquet_groups_preserve_nanos_and_bind_retries_to_original_bytes() -> Result<()> {
+    use arrow_array::TimestampNanosecondArray;
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use parquet::arrow::ArrowWriter;
+    use siglake_storage::iceberg::bulk::ParquetSource;
+
+    let root = tempfile::tempdir()?;
+    let destination = root.path().join("warehouse");
+    let path = root.path().join("events.parquet");
+    let nanos = 1758585600180955029i64;
+    let write_source = |changed: &str| -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "Timestamp",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("Body", DataType::Utf8, false),
+        ]));
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), None)?;
+        for (i, name) in [changed, "second"].into_iter().enumerate() {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(
+                        TimestampNanosecondArray::from(vec![nanos + i as i64]).with_timezone("UTC"),
+                    ),
+                    Arc::new(StringArray::from(vec![name])),
+                ],
+            )?;
+            writer.write(&batch)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+        Ok(())
+    };
+    write_source("first")?;
+    let ice = IcebergContext::open(&destination).await?.with_tuning(
+        siglake_storage::iceberg::IcebergTuning {
+            segmented_index_at_flush: Some(true),
+            ..Default::default()
+        },
+    );
+    let ident = ice.create_index(&config()).await?;
+    let (uuid, _) = ice.describe_bulk_target("records").await?;
+    let mut source = ParquetSource::open(&path, 0, None)?;
+    let ack = ice
+        .append_parquet_source_group("records", uuid, "src", &mut source, 1 << 20, 4)
+        .await?
+        .unwrap();
+    assert_eq!((ack.units, ack.rows, ack.appended_rows), (2, 2, 2));
+    assert!(ice
+        .append_parquet_source_group("records", uuid, "src", &mut source, 1 << 20, 4)
+        .await?
+        .is_none());
+    let snapshots = ice.snapshot_count_for(&ident).await?;
+    drop(ice);
+    let ice = IcebergContext::open(&destination).await?.with_tuning(
+        siglake_storage::iceberg::IcebergTuning {
+            segmented_index_at_flush: Some(true),
+            ..Default::default()
+        },
+    );
+    for ordinal in [1, 0] {
+        let mut range = ParquetSource::open(&path, ordinal, Some(1))?;
+        let ack = ice
+            .append_parquet_source_group("records", uuid, "src", &mut range, 1 << 20, 1)
+            .await?
+            .unwrap();
+        assert_eq!((ack.rows, ack.appended_rows), (1, 0));
+    }
+    let mut rows = Vec::new();
+    fn files(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(d)? {
+            let path = e?.path();
+            if path.is_dir() {
+                files(&path, out)?;
+            } else if path.extension().is_some_and(|x| x == "parquet") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut parquet = Vec::new();
+    files(&destination, &mut parquet)?;
+    for f in parquet {
+        let src = std::fs::File::open(f)?;
+        for batch in
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(src)?.build()?
+        {
+            let batch = batch?;
+            let c = batch
+                .column_by_name("attributes")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let t = batch
+                .column_by_name("Timestamp")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                rows.push((t.value(i), c.value(i).to_owned()));
+            }
+        }
+    }
+    rows.sort();
+    assert_eq!(
+        rows,
+        vec![
+            (nanos / 1000, format!(r#"{{"Timestamp":{nanos}}}"#)),
+            (nanos / 1000, format!(r#"{{"Timestamp":{}}}"#, nanos + 1))
+        ]
+    );
+    write_source("other")?;
+    let mut mutated = ParquetSource::open(&path, 0, Some(1))?;
+    let err = ice
+        .append_parquet_source_group("records", uuid, "src", &mut mutated, 1 << 20, 1)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("different payload"));
+    assert_eq!(ice.snapshot_count_for(&ident).await?, snapshots);
+    assert!(ParquetSource::open(&path, usize::MAX, Some(2)).is_err());
+    Ok(())
+}

@@ -1,6 +1,9 @@
 //! Atomic, source-identified publication of mapped Arrow IPC units.
 
+mod parquet_projection;
+mod parquet_source;
 mod stream;
+pub use parquet_source::ParquetSource;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

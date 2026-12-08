@@ -13,7 +13,7 @@ pub struct Args {
     #[arg(long)]
     index: String,
     /// Print the target identity and mapped Arrow schema.
-    #[arg(long,conflicts_with_all=["source","table_uuid","inputs","unit_stdin"])]
+    #[arg(long,conflicts_with_all=["source","table_uuid","inputs","unit_stdin","parquet_source"])]
     describe: bool,
     /// Stable source name. The filename identifies a unit within this source.
     #[arg(long, required_unless_present = "describe")]
@@ -43,8 +43,17 @@ pub struct Args {
     /// precedes exactly N IPC bytes. Finish with a JSON line {"end":unit_count} and EOF.
     #[arg(long, requires = "target_file_mib", conflicts_with = "inputs")]
     unit_stdin: bool,
+    /// Import rows directly from bounded original Parquet row groups into the mapped table.
+    #[arg(long,requires="target_file_mib",conflicts_with_all=["unit_stdin","inputs"])]
+    parquet_source: Option<PathBuf>,
+    /// First physical input group, starting at zero.
+    #[arg(long, requires = "parquet_source")]
+    first_row_group: Option<usize>,
+    /// Number of consecutive original groups to append.
+    #[arg(long, requires = "parquet_source")]
+    row_groups: Option<usize>,
     /// Uncompressed Arrow IPC files named by the source's stable unit IDs.
-    #[arg(value_name="FILE",required_unless_present_any=["describe","unit_stdin"],num_args=1..)]
+    #[arg(value_name="FILE",required_unless_present_any=["describe","unit_stdin","parquet_source"],num_args=1..)]
     inputs: Vec<PathBuf>,
 }
 
@@ -162,6 +171,27 @@ pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
     let source = args.source.context("missing source")?;
     let uuid = args.table_uuid.context("missing table UUID")?;
     if let Some(target) = args.target_file_mib {
+        if let Some(path) = args.parquet_source {
+            let mut input = siglake_storage::iceberg::bulk::ParquetSource::open(
+                &path,
+                args.first_row_group.unwrap_or(0),
+                args.row_groups,
+            )?;
+            while let Some(ack) = ice
+                .append_parquet_source_group(
+                    &args.index,
+                    uuid,
+                    &source,
+                    &mut input,
+                    target as usize * 1024 * 1024,
+                    args.files_per_commit.unwrap_or(1) as usize,
+                )
+                .await?
+            {
+                println!("{}", serde_json::to_string(&ack)?);
+            }
+            return Ok(());
+        }
         if args.unit_stdin {
             let source_stream = std::io::stdin();
             let mut units = FramedUnits::new(source_stream.lock()).peekable();

@@ -411,6 +411,63 @@ struct SourceUnits<'a, I> {
     loaded: super::Shards,
 }
 
+enum SourceUnit {
+    Ipc(BulkUnit),
+    Parquet(super::parquet_source::FrozenGroup),
+}
+
+impl SourceUnit {
+    fn identity(&self) -> Result<(&str, String, usize)> {
+        let (name, digest, bytes) = match self {
+            Self::Ipc(u) => {
+                ensure!(
+                    u.ipc.len() <= MAX_UNIT_BYTES,
+                    "IPC unit exceeds {MAX_UNIT_BYTES} bytes"
+                );
+                (u.name.as_str(), sha(&u.ipc), u.ipc.len())
+            }
+            Self::Parquet(g) => (g.name.as_str(), g.digest.clone(), g.compressed_bytes()),
+        };
+        ensure!(
+            !name.is_empty() && name.len() <= 1024,
+            "invalid bulk unit name"
+        );
+        Ok((name, digest, bytes))
+    }
+    async fn write(
+        self,
+        writer: &mut StreamWriter<'_>,
+        schema: &SchemaRef,
+        config: &IndexConfig,
+    ) -> Result<u64> {
+        match self {
+            Self::Ipc(u) => {
+                let batches = decode_unit(&arrow::buffer::Buffer::from_vec(u.ipc), schema, config)
+                    .with_context(|| format!("decode bulk unit {}", u.name))?;
+                let rows = batches.iter().map(|batch| batch.num_rows() as u64).sum();
+                for batch in batches {
+                    writer.write(batch).await?;
+                }
+                Ok(rows)
+            }
+            Self::Parquet(group) => {
+                let expected = group.rows as u64;
+                let mut rows = 0;
+                for batch in group.batches(config)? {
+                    let batch = batch?;
+                    rows += batch.num_rows() as u64;
+                    writer.write(batch).await?;
+                }
+                ensure!(
+                    rows == expected,
+                    "decoded source row count differs from its metadata"
+                );
+                Ok(rows)
+            }
+        }
+    }
+}
+
 enum Publication {
     Durable(BulkAck, usize),
     Unacknowledged(Vec<String>, anyhow::Error, usize),
@@ -439,7 +496,7 @@ impl StreamWriter<'_> {
         targets: Targets,
     ) -> Result<Publication>
     where
-        I: Iterator<Item = Result<BulkUnit>>,
+        I: Iterator<Item = Result<SourceUnit>>,
     {
         let mapping = self
             .table
@@ -461,15 +518,8 @@ impl StreamWriter<'_> {
             appended_rows: 0,
         };
         for unit in input.units.take(MAX_UNITS) {
-            let BulkUnit { name, ipc } = unit?;
-            ensure!(
-                !name.is_empty() && name.len() <= 1024,
-                "invalid bulk unit name"
-            );
-            ensure!(
-                ipc.len() <= MAX_UNIT_BYTES,
-                "IPC unit exceeds {MAX_UNIT_BYTES} bytes"
-            );
+            let unit = unit?;
+            let (name, digest, unit_bytes) = unit.identity()?;
             let key = if let Some(file) = input.files.get(consumed) {
                 if consumed % RECEIPT_LOOKAHEAD == 0 {
                     let missing = input.files[consumed..]
@@ -481,15 +531,14 @@ impl StreamWriter<'_> {
                 }
                 file.key.clone()
             } else {
-                let key = unit_key(input.source, &name);
+                let key = unit_key(input.source, name);
                 if !loaded.contains_key(&key[..2]) {
                     loaded.extend(pages(self.table, std::iter::once(key.as_str())).await?);
                 }
                 key
             };
             consumed += 1;
-            bytes += ipc.len() as u64;
-            let digest = sha(&ipc);
+            bytes += unit_bytes as u64;
             if let Some(prior) = digests.insert(key.clone(), digest.clone()) {
                 ensure!(
                     prior == digest,
@@ -504,13 +553,7 @@ impl StreamWriter<'_> {
                     );
                     ack.rows += committed.rows;
                 } else {
-                    let batches =
-                        decode_unit(&arrow::buffer::Buffer::from_vec(ipc), &schema, config)
-                            .with_context(|| format!("decode bulk unit {name}"))?;
-                    let rows = batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
-                    for batch in batches {
-                        self.write(batch).await?;
-                    }
+                    let rows = unit.write(&mut self, &schema, config).await?;
                     ack.rows += rows;
                     ack.appended_rows += rows;
                     receipts.insert(key, Receipt { digest, rows });
@@ -600,7 +643,7 @@ impl IcebergContext {
         }
         let input = SourceUnits {
             source,
-            units,
+            units: units.map(|unit| unit.map(SourceUnit::Ipc)),
             files: &[],
             loaded: super::Shards::new(),
         };
@@ -609,6 +652,49 @@ impl IcebergContext {
             Publication::Unacknowledged(_, err, _) => {
                 Err(err.context("source transaction unacknowledged. Replay the immutable source"))
             }
+        }
+    }
+
+    /// Read original column chunks into a bounded immutable buffer, transform
+    /// batches with the current mapping, and publish their receipts atomically.
+    pub async fn append_parquet_source_group(
+        &self,
+        index: &str,
+        uuid: uuid::Uuid,
+        source: &str,
+        parquet: &mut super::ParquetSource,
+        target: usize,
+        files_per_commit: usize,
+    ) -> Result<Option<BulkAck>> {
+        let limits = Targets::new(index, source, target, files_per_commit)?;
+        if parquet.finished() {
+            return Ok(None);
+        }
+        let table = self
+            .load_append_target(&self.index_table_ident(index), Some(&uuid.to_string()))
+            .await?;
+        let config = index_config_from_table(index, &table)?.context("missing mapped index")?;
+        let writer = StreamWriter::new(self, &table, &config)?;
+        ensure!(
+            !writer.needs_legacy_index(),
+            "direct Parquet import on an indexed table requires segmented indexes at flush"
+        );
+        let units = std::iter::from_fn(|| {
+            parquet
+                .read_next()
+                .transpose()
+                .map(|g| g.map(SourceUnit::Parquet))
+        });
+        let input = SourceUnits {
+            source,
+            units,
+            files: &[],
+            loaded: super::Shards::new(),
+        };
+        match writer.consume(&config, input, limits).await? {
+            Publication::Durable(ack, _) => Ok(Some(ack)),
+            Publication::Unacknowledged(_, error, _) => Err(error
+                .context("source transaction unacknowledged. Replay the original Parquet range")),
         }
     }
 
@@ -707,7 +793,7 @@ impl IcebergContext {
             });
             let input = SourceUnits {
                 source,
-                units,
+                units: units.map(|unit| unit.map(SourceUnit::Ipc)),
                 files: sources,
                 loaded,
             };
