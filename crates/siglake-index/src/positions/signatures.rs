@@ -1,5 +1,7 @@
 //! Exact shared word sequences across a file, with bounded physical representatives.
 //! An untracked word separates runs so a phrase can never cross a missing word.
+mod codec;
+
 use super::{classes::ClassBuilder, Occurrences, PostingBlock, TermPostings, WordLookup};
 use crate::ranking::{representative_scores, Corpus, Hit, RankQuery, TopK};
 use serde::{Deserialize, Serialize};
@@ -168,7 +170,11 @@ impl Builder {
             rows: self.rows,
             entries: keys.into_iter().zip(self.members).collect(),
         };
-        let data = serde_json::to_vec(&summary).ok()?;
+        let data = if std::env::var("SIGLAKE_COMPACT_RANK_SIGNATURES").is_ok_and(|v| v == "1") {
+            codec::encode(&summary)?
+        } else {
+            serde_json::to_vec(&summary).ok()?
+        };
         if data.len() > MAX_BYTES {
             return None;
         }
@@ -181,8 +187,16 @@ impl Signatures {
         if data.len() > MAX_BYTES || crc32fast::hash(data) != u32::from_str_radix(crc, 16).ok()? {
             return None;
         }
-        let raw = zstd::bulk::decompress(data, MAX_BYTES).ok()?;
-        let s: Self = serde_json::from_slice(&raw).ok()?;
+        let capacity = match zstd::zstd_safe::get_frame_content_size(data).ok()? {
+            Some(n) => usize::try_from(n).ok().filter(|&n| n <= MAX_BYTES)?,
+            None => MAX_BYTES,
+        };
+        let raw = zstd::bulk::decompress(data, capacity).ok()?;
+        let s: Self = if raw.starts_with(codec::MAGIC) {
+            codec::decode(&raw)?
+        } else {
+            serde_json::from_slice(&raw).ok()?
+        };
         if !(1..=GAP_DEPTH).contains(&s.gap_depth)
             || s.rows != rows
             || s.words.len() > WORDS
@@ -192,20 +206,22 @@ impl Signatures {
             return None;
         }
         let mut total = 0u64;
-        let mut seen = HashSet::new();
+        let mut examples = Vec::with_capacity(s.entries.iter().map(|(_, m)| m.examples.len()).sum());
         for (key, m) in &s.entries {
             if key.len() > 4096
                 || key.iter().any(|&w| usize::from(w) > s.words.len())
                 || m.count == 0
                 || m.examples.len() as u64 != m.count.min(EXAMPLES as u64)
                 || m.examples.windows(2).any(|w| w[0] >= w[1])
-                || m.examples.iter().any(|&r| r >= rows || !seen.insert(r))
+                || m.examples.last().is_some_and(|&r| r >= rows)
             {
                 return None;
             }
+            examples.extend_from_slice(&m.examples);
             total = total.checked_add(m.count)?;
         }
-        (total == rows).then_some(s)
+        examples.sort_unstable();
+        (total == rows && !examples.windows(2).any(|p| p[0] == p[1])).then_some(s)
     }
 
     /// Exact physical document frequency and maximum term frequency for a tracked word.
