@@ -263,12 +263,70 @@ impl WordPattern {
         }
     }
     pub fn matches_text(&self, text: &str) -> bool {
+        let anchored = match &self.shape {
+            PatternShape::Exact(s) => Some((s, true, true)),
+            PatternShape::Prefix(s) => Some((s, true, false)),
+            PatternShape::Suffix(s) => Some((s, false, true)),
+            PatternShape::Contains(s) => Some((s, false, false)),
+            _ => None,
+        };
+        if let Some((literal, left, right)) = anchored {
+            if text.is_ascii() && literal.is_ascii() {
+                return matches_ascii_word(text, literal, left, right);
+            }
+        }
         words(text).any(|w| self.matches_folded(&fold(w)))
     }
 }
+// A nonempty ASCII alphanumeric literal fits inside exactly one word. Check
+// only its requested boundaries, without allocating or folding other words.
+fn matches_ascii_word(text: &str, term: &str, left: bool, right: bool) -> bool {
+    let bytes = text.as_bytes();
+    let Some(&first) = term.as_bytes().first() else {
+        return bytes.iter().any(u8::is_ascii_alphanumeric);
+    };
+    let find = |first: u8| {
+        text.match_indices(char::from(first)).any(|(start, _)| {
+            let end = start + term.len();
+            (!left || start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+                && bytes
+                    .get(start..end)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(term.as_bytes()))
+                && (!right || bytes.get(end).is_none_or(|c| !c.is_ascii_alphanumeric()))
+        })
+    };
+    find(first) || (first.is_ascii_alphabetic() && find(first.to_ascii_uppercase()))
+}
+
 #[cfg(test)]
 mod pattern_tests {
     use super::*;
+    #[test]
+    fn literal_shortcut_preserves_each_anchor_case_and_unicode_folding() {
+        for pattern in [
+            "*", "x", "pay", "pay*", "*pay", "*pay*", "42", "*42*", "*k*", "*i",
+        ] {
+            let compiled = WordPattern::new(pattern).unwrap();
+            for text in [
+                "",
+                "-_-",
+                "PaY",
+                "xPAY",
+                "PayX",
+                "XPAYX",
+                "a pay.",
+                "xxP-AY",
+                "42+x42",
+                "K",
+                "İ",
+                "支付 Pay",
+            ] {
+                let source = words(text).any(|word| compiled.matches_folded(&fold(word)));
+                assert_eq!(compiled.matches_text(text), source, "{pattern} {text}");
+            }
+        }
+    }
+
     #[test]
     fn wildcard_preserves_full_word_anchors_and_unicode_scalar_width() {
         for (p, text, yes) in [
