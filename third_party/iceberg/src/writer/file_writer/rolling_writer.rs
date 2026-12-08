@@ -250,6 +250,10 @@ impl<B: FileWriterBuilder, L: LocationGenerator, F: FileNameGenerator> CurrentFi
         self.inner.as_ref().unwrap().current_row_num()
     }
 
+    fn current_index_size(&self) -> usize {
+        self.inner.as_ref().map_or(0, |w| w.current_index_size())
+    }
+
     fn current_written_size(&self) -> usize {
         self.inner.as_ref().unwrap().current_written_size()
     }

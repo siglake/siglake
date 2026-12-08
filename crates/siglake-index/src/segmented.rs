@@ -272,6 +272,11 @@ impl Default for SegmentedWriter {
 }
 
 impl SegmentedWriter {
+    /// Completed group data retained until this file's sidecar is published.
+    pub fn encoded_bytes(&self) -> usize {
+        self.out.len()
+    }
+
     pub fn new(target_block_bytes: usize) -> Self {
         Self::with_format(target_block_bytes, SegmentedFormat::Seg1)
     }

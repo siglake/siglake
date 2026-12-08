@@ -99,6 +99,11 @@ pub struct PositionWriter {
 }
 
 impl PositionWriter {
+    /// Encoded postings and class maps of completed physical groups.
+    pub fn encoded_bytes(&self) -> usize {
+        self.segments.encoded_bytes().saturating_add(self.attachments.len())
+    }
+
     pub fn new(block_bytes: usize) -> Self {
         Self {
             segments: SegmentedWriter::new_v2(block_bytes),

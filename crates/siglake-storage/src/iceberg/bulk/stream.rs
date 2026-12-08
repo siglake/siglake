@@ -16,9 +16,16 @@ use std::path::PathBuf;
 
 // Fetch only the shards the next input window might consume.
 const RECEIPT_LOOKAHEAD: usize = 16;
-// Cap the input represented by a single publication on very compressible data.
 const MAX_FINISHED_INDEX_BYTES: usize = 128 * 1024 * 1024;
-const MAX_STAGED_INPUT: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_OPEN_INDEX_BYTES: usize = 384 * 1024 * 1024;
+const MAX_FILE_TARGET: usize = 1024 * 1024 * 1024;
+
+// Source bytes bound transaction replay work even when the input compresses
+// almost entirely. The writer retains at most one admitted IPC unit at a time.
+fn max_staged_input(target: usize) -> u64 {
+    (16 * 1024 * 1024 * 1024u64).max((target as u64) * 32)
+}
+
 type Writer =
     DataFileWriter<ParquetWriterBuilder, DefaultLocationGenerator, DefaultFileNameGenerator>;
 
@@ -408,7 +415,7 @@ impl IcebergContext {
             "invalid source name"
         );
         ensure!(
-            !paths.is_empty() && (1..=512 * 1024 * 1024).contains(&target),
+            !paths.is_empty() && (1..=MAX_FILE_TARGET).contains(&target),
             "invalid streaming bulk target or empty input"
         );
         let inputs = paths
@@ -512,7 +519,7 @@ impl IcebergContext {
                             "different payload for duplicate source unit {}",
                             input.name
                         );
-                        if bytes >= MAX_STAGED_INPUT {
+                        if bytes >= max_staged_input(target) {
                             break 'read_units;
                         }
                         continue;
@@ -547,7 +554,13 @@ impl IcebergContext {
                     if (files_per_commit == 1 && written >= target)
                         || (files_per_commit > 1 && writer.files.len() >= files_per_commit)
                         || writer.finished_index_bytes >= MAX_FINISHED_INDEX_BYTES
-                        || bytes >= MAX_STAGED_INPUT
+                        || writer.run.as_ref().is_some_and(|r| {
+                            writer
+                                .finished_index_bytes
+                                .saturating_add(r.writer.current_index_size())
+                                >= MAX_OPEN_INDEX_BYTES
+                        })
+                        || bytes >= max_staged_input(target)
                     {
                         break 'read_units;
                     }
@@ -571,5 +584,19 @@ impl IcebergContext {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn staging_bounds_grow_only_for_large_compressed_targets() {
+        let mib = 1024 * 1024;
+        let gib = (mib * 1024) as u64;
+        assert_eq!(max_staged_input(192 * mib), 16 * gib);
+        assert_eq!(max_staged_input(512 * mib), 16 * gib);
+        assert_eq!(max_staged_input(MAX_FILE_TARGET), 32 * gib);
     }
 }

@@ -426,6 +426,10 @@ pub trait CurrentFileStatus {
     fn current_row_num(&self) -> usize;
     /// Get the current file written size.
     fn current_written_size(&self) -> usize;
+    /// Encoded secondary index bytes accumulated for completed row groups.
+    fn current_index_size(&self) -> usize {
+        0
+    }
 }
 
 #[cfg(test)]

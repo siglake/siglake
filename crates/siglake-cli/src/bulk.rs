@@ -26,7 +26,7 @@ pub struct Args {
     commit_mib: u64,
     /// Stream bounded IPC units into a Parquet file of this compressed size.
     /// Publish at a unit boundary once the encoder reaches the target.
-    #[arg(long, conflicts_with = "commit_mib", value_parser=clap::value_parser!(u64).range(1..=512))]
+    #[arg(long, conflicts_with = "commit_mib", value_parser=clap::value_parser!(u64).range(1..=1024))]
     target_file_mib: Option<u64>,
     /// Target this many streamed data files per snapshot, rounding to whole source units.
     #[arg(long, requires="target_file_mib", value_parser=clap::value_parser!(u64).range(1..=8))]

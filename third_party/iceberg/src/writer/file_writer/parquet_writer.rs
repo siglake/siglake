@@ -1554,6 +1554,14 @@ impl CurrentFileStatus for ParquetWriter {
         self.current_row_num
     }
 
+    fn current_index_size(&self) -> usize {
+        self.segmented.as_ref().map_or(0, |index| {
+            let terms = index.writers.iter().map(|(_, w, _, _)| w.encoded_bytes());
+            let positions = index.positions.values().map(|w| w.encoded_bytes());
+            terms.chain(positions).fold(0usize, usize::saturating_add)
+        })
+    }
+
     fn current_written_size(&self) -> usize {
         if let Some(inner) = self.inner_writer.as_ref() {
             // A writer that owns row-group formation may roll only between
