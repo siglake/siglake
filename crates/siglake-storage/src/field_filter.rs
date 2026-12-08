@@ -331,14 +331,11 @@ pub(crate) async fn count_filtered_file(
         }
         return Ok(Some(result));
     };
-    let Some(layout) = ArrowReader::position_layout(io, task, column, bypass).await? else {
+    let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {
         return Ok(None);
     };
-    for group in 0..layout.len() {
-        let Some(matched) =
-            ArrowReader::position_matching_rows(io, task, column, group, text, 4_194_304, bypass)
-                .await?
-        else {
+    for group in 0..reader.groups().len() {
+        let Some(matched) = reader.matching_rows(group, text, 4_194_304).await? else {
             return Ok(None);
         };
         let mut ordinals = Vec::new();
