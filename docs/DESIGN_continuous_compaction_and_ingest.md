@@ -658,6 +658,24 @@ The existing constrained decoded-work handoff reclamation is not a universal
 peak-memory bound. Do not interpret available decoded-byte permits as proof
 that enough process memory remains for another worker.
 
+The first two-worker ARM prototype arm completed the same source checks in
+757.68 seconds versus 1,022.37 for its interleaved two-worker control: 34.9%
+higher committed throughput. Compactor CPU work was 1,020.86 versus 1,000.22
+seconds (2.1% more); mean engine CPU rose from 0.979 to 1.349 cores. Both
+produced 262 files. Cgroup peak memory rose from 3.53 to 7.28 GiB. The second
+control and prototype repetition remain pending, so this is preliminary.
+
+A useful next experiment separates preparation parallelism from append-batch
+concurrency: map independent source segments within a batch on a bounded CPU
+pool, then concatenate and commit the original-sized batch. That may use spare
+cores without dividing the decoded budget into smaller output files. Preserve
+input order/schema, charge all retained input and prepared output until every
+child releases ownership, and bound queued jobs as well as active workers.
+Compare fixed outer batch concurrency with several inner preparation widths;
+do not change batch width and CPU width together. Measure allocator residency
+and deferred compaction work, not just current rows/second. This design has
+not been implemented or measured.
+
 ### Proposed adaptive policy
 
 Start with an opt-in mode and an explicit maximum. Preserve fixed-concurrency
