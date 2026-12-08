@@ -54,6 +54,41 @@ impl ArrowReader {
     /// Take a stream of FileScanTasks and reads all the files.
     /// Returns a [`ScanResult`] containing the record batch stream and scan metrics.
     pub fn read(self, tasks: FileScanTaskStream) -> Result<ScanResult> {
+        self.read_with_ordinals(tasks, None)
+    }
+
+    /// Read a sorted, unique set of physical rows from a complete immutable
+    /// file. Use the ordinary schema/field-ID, projection and page readers.
+    pub fn read_file_rows(self, task: FileScanTask, rows: Vec<u64>) -> Result<ScanResult> {
+        if task.record_count.is_none()
+            || task.start != 0
+            || task.length != task.file_size_in_bytes
+            || task.predicate.is_some()
+            || !task.deletes.is_empty()
+            || self.raw_prune_spec.is_some()
+            || !self.promoted_prune.is_empty()
+            || self.reverse
+            || rows.windows(2).any(|pair| pair[0] >= pair[1])
+            || rows
+                .last()
+                .is_some_and(|last| *last >= task.record_count.unwrap_or(0))
+        {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "invalid file row selection",
+            ));
+        }
+        self.read_with_ordinals(
+            Box::pin(futures::stream::iter([Ok(task)])),
+            Some(rows.into()),
+        )
+    }
+
+    fn read_with_ordinals(
+        self,
+        tasks: FileScanTaskStream,
+        ordinals: Option<Arc<[u64]>>,
+    ) -> Result<ScanResult> {
         let concurrency_limit_data_files = self.concurrency_limit_data_files;
         let output_order_preserved = self.output_order_preserved;
         let scan_metrics = ScanMetrics::new(
@@ -62,6 +97,7 @@ impl ArrowReader {
         );
 
         let task_reader = FileScanTaskReader {
+            ordinals,
             batch_size: self.batch_size,
             file_io: self.file_io,
             delete_file_loader: self
@@ -125,6 +161,7 @@ impl ArrowReader {
 /// [`ArrowReader::read`] call and cloned per task.
 #[derive(Clone)]
 struct FileScanTaskReader {
+    ordinals: Option<Arc<[u64]>>,
     batch_size: Option<usize>,
     file_io: FileIO,
     delete_file_loader: CachingDeleteFileLoader,
@@ -142,10 +179,57 @@ struct FileScanTaskReader {
     reversed_chunk_rows: Option<usize>,
 }
 
+/// Parquet row selections address the concatenation of the selected groups.
+fn select_file_ordinals(
+    groups: impl Iterator<Item = i64>,
+    ordinals: &[u64],
+    records: Option<u64>,
+) -> Result<(Vec<usize>, parquet::arrow::arrow_reader::RowSelection)> {
+    let error = || {
+        Error::new(
+            ErrorKind::DataInvalid,
+            "file row ordinals differ from declared Parquet layout",
+        )
+    };
+    let mut selected = Vec::new();
+    let mut ranges = Vec::with_capacity(ordinals.len());
+    let mut start = 0u64;
+    let mut selected_len = 0usize;
+    let mut requested = ordinals.iter().copied().peekable();
+    for (index, rows) in groups.enumerate() {
+        let rows = u64::try_from(rows).map_err(|_| error())?;
+        let end = start.checked_add(rows).ok_or_else(error)?;
+        if requested.peek().is_some_and(|&row| row < end) {
+            selected.push(index);
+            while let Some(row) = requested.next_if(|row| *row < end) {
+                let offset = usize::try_from(row.checked_sub(start).ok_or_else(error)?)
+                    .map_err(|_| error())?;
+                let lo = selected_len.checked_add(offset).ok_or_else(error)?;
+                ranges.push(lo..lo.checked_add(1).ok_or_else(error)?);
+            }
+            selected_len = selected_len
+                .checked_add(usize::try_from(rows).map_err(|_| error())?)
+                .ok_or_else(error)?;
+        }
+        start = end;
+    }
+    if requested.next().is_some() || Some(start) != records {
+        return Err(error());
+    }
+    Ok((
+        selected,
+        parquet::arrow::arrow_reader::RowSelection::from_consecutive_ranges(
+            ranges.into_iter(),
+            selected_len,
+        ),
+    ))
+}
+
 impl FileScanTaskReader {
     async fn process(self, task: FileScanTask) -> Result<ArrowRecordBatchStream> {
-        let should_load_page_index =
-            (self.row_selection_enabled && task.predicate.is_some()) || !task.deletes.is_empty();
+        let should_load_page_index = (self.row_selection_enabled && task.predicate.is_some())
+            || !task.deletes.is_empty()
+            || self.ordinals.is_some();
         let mut parquet_read_options = self.parquet_read_options;
         parquet_read_options.preload_page_index = should_load_page_index;
 
@@ -521,6 +605,23 @@ impl FileScanTaskReader {
             });
         }
 
+        if let Some(ordinals) = &self.ordinals {
+            let metadata = record_batch_stream_builder.metadata();
+            if row_selection.is_some()
+                || selected_row_group_indices
+                    .as_ref()
+                    .is_some_and(|g| g.len() != metadata.num_row_groups())
+            {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "file row selection encountered an additional pruning predicate",
+                ));
+            }
+            let rows = metadata.row_groups().iter().map(|g| g.num_rows());
+            let (groups, selection) = select_file_ordinals(rows, ordinals, task.record_count)?;
+            selected_row_group_indices = Some(groups);
+            row_selection = Some(selection);
+        }
         let row_group_count = record_batch_stream_builder.metadata().num_row_groups();
         let row_groups_read = selected_row_group_indices
             .as_ref()
@@ -1364,6 +1465,63 @@ mod tests {
             .await
             .unwrap();
         (batches, counters)
+    }
+
+    #[tokio::test]
+    async fn physical_ordinals_select_original_rows_across_skipped_groups() {
+        let directory = TempDir::new().unwrap();
+        let path = write_ordered_fixture(
+            directory.path().to_str().unwrap(),
+            "ordinal",
+            (0..17).map(Some).collect(),
+            (100..117).collect(),
+        );
+        let mut task = ordered_fixture_task(&path, ordered_fixture_schema());
+        task.length = task.file_size_in_bytes;
+        task.record_count = Some(17);
+        task.project_field_ids = vec![2];
+        let reader = || {
+            ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_batch_size(2)
+                .build()
+        };
+        for rows in [vec![], vec![0], vec![3, 4, 12, 15, 16]] {
+            let batches: Vec<_> = reader()
+                .read_file_rows(task.clone(), rows.clone())
+                .unwrap()
+                .stream()
+                .try_collect()
+                .await
+                .unwrap();
+            let values: Vec<_> = batches
+                .iter()
+                .flat_map(|b| {
+                    assert_eq!(b.num_columns(), 1);
+                    b.column(0)
+                        .as_primitive::<arrow_array::types::Int32Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(
+                values,
+                rows.iter().map(|&r| 100 + r as i32).collect::<Vec<_>>()
+            );
+        }
+        for invalid in [vec![2, 2], vec![3, 2], vec![17]] {
+            assert!(reader().read_file_rows(task.clone(), invalid).is_err());
+        }
+        task.record_count = Some(18);
+        assert!(
+            reader()
+                .read_file_rows(task, vec![0])
+                .unwrap()
+                .stream()
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
