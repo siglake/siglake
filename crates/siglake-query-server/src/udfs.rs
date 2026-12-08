@@ -39,6 +39,7 @@ use datafusion::scalar::ScalarValue;
 use regex::Regex;
 use siglake_bloom::{default_token_slices, Tokenizer};
 
+mod relevance;
 mod search_analyze;
 mod word_pair_distance;
 
@@ -53,6 +54,7 @@ pub const MATCH_ALIAS_FN: &str = "match";
 /// Register the query-layer UDFs on a `SessionContext`. Idempotent:
 /// re-registering replaces the prior definition.
 pub fn register_udfs(ctx: &SessionContext) {
+    relevance::register(ctx);
     ctx.register_udf(ScalarUDF::from(search_analyze::SearchAnalyzeUdf::new()));
     ctx.register_udf(ScalarUDF::from(word_pair_distance::WordPairDistance::new()));
     ctx.register_udf(ScalarUDF::from(KvExtractUdf::new()));

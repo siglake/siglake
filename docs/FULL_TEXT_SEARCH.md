@@ -41,6 +41,38 @@ one-character words, through the end of the string.
 SELECT count(*) FROM logs WHERE word_pair_distance(body, 'failed', 'order') <= 2;
 ```
 
+## Score term and phrase matches
+
+SQL can rank rows by relevance using statistics from the same table snapshot.
+`text_frequency(body, 'payment failed')` counts adjacent, case-folded word
+sequences across the entire body, including overlapping matches.
+`text_token_count(body)` returns the number of Unicode alphanumeric words.
+Both preserve SQL NULL for a missing body.
+
+`bm25_idf(document_frequency, document_count)` calculates the inverse document
+frequency. `bm25_score(frequency, document_length, average_length, weight)`
+returns the BM25 contribution with k1 = 1.2 and b = 0.75. For a phrase, use its
+occurrence count and the sum of its constituent term weights. Add contributions
+for matching clauses after applying the query's inclusion and exclusion rules.
+Supply a document length of 1 when the field was indexed without length norms.
+Use a consistent statistics scope for all scored rows.
+
+```sql
+WITH docs AS (
+  SELECT id, text_token_count(body) AS dl, text_frequency(body, 'payment') AS tf
+  FROM events
+), corpus AS (
+  SELECT count(*) AS n, count(*) FILTER (WHERE tf > 0) AS df,
+         avg(coalesce(dl, 0)) AS avgdl
+  FROM docs
+)
+SELECT id, bm25_score(tf, dl, avgdl, bm25_idf(df, n)) AS score
+FROM docs CROSS JOIN corpus
+WHERE tf > 0
+ORDER BY score DESC, id
+LIMIT 100;
+```
+
 ## Inspect an analyzer (0.5.0 development)
 
 `search_analyze(text, analyzer)` returns a UTF-8 JSON string describing the
