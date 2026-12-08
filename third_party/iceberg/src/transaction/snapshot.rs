@@ -354,7 +354,10 @@ impl<'a> SnapshotProducer<'a> {
     }
 
     // Write manifest file for added data files and return the ManifestFile for ManifestList.
-    async fn write_added_manifest(&mut self) -> Result<ManifestFile> {
+    async fn write_added_manifest(
+        &mut self,
+        retained: Vec<crate::spec::ManifestEntryRef>,
+    ) -> Result<ManifestFile> {
         let added_data_files = std::mem::take(&mut self.added_data_files);
         if added_data_files.is_empty() {
             return Err(Error::new(
@@ -378,10 +381,74 @@ impl<'a> SnapshotProducer<'a> {
             }
         });
         let mut writer = self.new_manifest_writer(ManifestContentType::Data)?;
+        for entry in retained {
+            writer.add_existing_entry(entry.as_ref().clone())?;
+        }
         for entry in manifest_entries {
             writer.add_entry(entry)?;
         }
         writer.write_manifest_file().await
+    }
+
+    /// Fold a bounded set of small, live-only manifests into the new append
+    /// manifest. File sequence numbers and original adding snapshots come
+    /// from the committed manifest list. Older snapshots keep their old lists.
+    async fn pack_append_manifests(
+        &self,
+        manifests: &mut Vec<ManifestFile>,
+    ) -> Vec<crate::spec::ManifestEntryRef> {
+        use futures::StreamExt;
+        if self.table.metadata().format_version() != FormatVersion::V2 {
+            return Vec::new();
+        }
+        let metadata = self.table.metadata();
+        let mut candidates: Vec<_> = manifests
+            .iter()
+            .filter(|m| {
+                m.content == ManifestContentType::Data
+                    && m.partition_spec_id == metadata.default_partition_spec_id()
+                    && m.key_metadata.is_none()
+                    && m.deleted_files_count == Some(0)
+                    && (1..=256 * 1024).contains(&m.manifest_length)
+                    && m.added_files_count
+                        .zip(m.existing_files_count)
+                        .is_some_and(|(a, e)| u64::from(a) + u64::from(e) <= 256)
+            })
+            .collect();
+        if candidates.len() < 8 {
+            return Vec::new();
+        }
+        candidates.sort_unstable_by_key(|m| (m.manifest_length, &m.manifest_path));
+        candidates.truncate(16);
+        let cache = self.table.object_cache();
+        let mut reads = FuturesUnordered::new();
+        let mut packed = HashSet::new();
+        for source in candidates {
+            let source = source.clone();
+            let cache = cache.clone();
+            packed.insert(source.manifest_path.clone());
+            reads.push(async move { cache.get_manifest(&source).await });
+        }
+        let mut entries = Vec::new();
+        while let Some(read) = reads.next().await {
+            let Ok(m) = read else { return Vec::new() };
+            if m.metadata().schema_id() != metadata.current_schema_id()
+                || m.metadata().format_version() != &FormatVersion::V2
+                || m.metadata().content() != &ManifestContentType::Data
+                || m.entries().len() > 256
+                || !m.entries().iter().all(|e| {
+                    e.is_alive()
+                        && e.snapshot_id.is_some()
+                        && e.sequence_number.is_some()
+                        && e.file_sequence_number.is_some()
+                })
+            {
+                return Vec::new();
+            }
+            entries.extend(m.entries().iter().cloned());
+        }
+        manifests.retain(|m| !packed.contains(&m.manifest_path));
+        entries
     }
 
     /// Rewrite current data manifests while removing the requested live files.
@@ -531,7 +598,21 @@ impl<'a> SnapshotProducer<'a> {
 
         // Process added entries.
         if !self.added_data_files.is_empty() {
-            let added_manifest = self.write_added_manifest().await?;
+            let retained = if self.removed_data_files.is_empty()
+                && snapshot_produce_operation.operation() == Operation::Append
+                && (self
+                    .table
+                    .metadata()
+                    .properties()
+                    .get("siglake.pack-append-manifests")
+                    .is_some_and(|v| v == "true")
+                    || std::env::var("SIGLAKE_PACK_APPEND_MANIFESTS").is_ok_and(|v| v == "1"))
+            {
+                self.pack_append_manifests(&mut manifest_files).await
+            } else {
+                Vec::new()
+            };
+            let added_manifest = self.write_added_manifest(retained).await?;
             manifest_files.push(added_manifest);
         }
 

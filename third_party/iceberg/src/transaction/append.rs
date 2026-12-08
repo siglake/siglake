@@ -368,6 +368,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn packed_append_preserves_lineage_snapshots_and_delete_manifests() {
+        let (base, _directory, tombstones) = make_table_with_delete_only_manifest().await;
+        let metadata = base
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_properties(HashMap::from([(
+                "siglake.pack-append-manifests".into(),
+                "true".into(),
+            )]))
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let mut table = base.with_metadata(Arc::new(metadata));
+        let mut history = Vec::new();
+        let mut expected = HashMap::new();
+        for i in 0..10 {
+            let path = format!("{}/batch-{i}.parquet", table.metadata().location());
+            let file = DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(path.clone())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(1)
+                .partition_spec_id(table.metadata().default_partition_spec_id())
+                .partition(Struct::from_iter([Some(Literal::long(100))]))
+                .build()
+                .unwrap();
+            let action = Transaction::new(&table)
+                .fast_append()
+                .add_data_files([file]);
+            let mut mutation = Arc::new(action).commit(&table).await.unwrap();
+            let mut builder = table.metadata().clone().into_builder(None);
+            for update in mutation.take_updates() {
+                builder = update.apply(builder).unwrap();
+            }
+            table = table.with_metadata(Arc::new(builder.build().unwrap().metadata));
+            let snapshot = table.metadata().current_snapshot().unwrap().clone();
+            expected.insert(path, (snapshot.snapshot_id(), snapshot.sequence_number()));
+            history.push((snapshot, expected.clone()));
+        }
+        for (snapshot, files) in history {
+            let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+            assert!(list.entries().iter().any(|m| m.manifest_path == tombstones));
+            if files.len() == 10 {
+                assert!(list.entries().len() < 6);
+            }
+            let mut retained = HashMap::new();
+            for m in list.entries() {
+                let manifest = m.load_manifest(table.file_io()).await.unwrap();
+                for e in manifest.entries() {
+                    let file = e.data_file().file_path();
+                    if e.is_alive() && files.contains_key(file) {
+                        let origin = files[file];
+                        assert_eq!(e.snapshot_id, Some(origin.0));
+                        assert_eq!(e.sequence_number, Some(origin.1));
+                        assert_eq!(e.file_sequence_number, Some(origin.1));
+                        assert!(retained.insert(file.to_owned(), origin).is_none());
+                    }
+                }
+            }
+            assert_eq!(retained, files);
+        }
+    }
+
+    #[tokio::test]
     async fn test_empty_data_append_action() {
         let table = make_v2_minimal_table();
         let tx = Transaction::new(&table);
