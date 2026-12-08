@@ -640,6 +640,24 @@ into a single transaction only with explicit conflict/retry and row-conservation
 tests. Measure semaphore wait separately from commit work. More merge workers
 alone cannot parallelize a serialized full-manifest walk.
 
+The first ARM CPU-offload arm with one worker passed the 100-million-row source
+checks in 1,170.75 seconds, with 262 live files. This does not establish a speed
+improvement over the original one-worker controls. Cgroup peak memory was
+6.39 GiB versus 2.81 GiB in the first control. At completed-cycle boundaries,
+median allocator resident memory was 4,590.63 MiB versus 1,377.06 MiB, while
+live allocated memory was only about 15 versus 13 MiB. Cgroup memory includes
+file cache; allocator resident memory is a separate observation, not RSS.
+
+This introduces a memory qualification requirement before any adaptive rollout.
+Investigate whether worker reuse, arena retention or delayed decay explains
+the additional residency. Compare a bounded dedicated preparation pool and
+allocator background reclamation in separate registered experiments, changing
+one factor at a time. Preserve ownership through cancellation and measure
+actual cgroup pressure, allocator allocated/active/resident bytes and CPU cost.
+The existing constrained decoded-work handoff reclamation is not a universal
+peak-memory bound. Do not interpret available decoded-byte permits as proof
+that enough process memory remains for another worker.
+
 ### Proposed adaptive policy
 
 Start with an opt-in mode and an explicit maximum. Preserve fixed-concurrency
