@@ -560,6 +560,43 @@ Keep the rejected run and all validation errors as evidence, not performance
 observations. An unrelated AWS credential-provider timeout during untimed
 validation is tracked separately from drain speed.
 
+The corrected AWS fixed-concurrency sweep finished on December 8. Five of six
+registered arms passed the pilot's source checks; the eight-worker arm failed
+untimed timestamp validation after three credential-signing HTTP 500 responses.
+Its observed drain time is retained but excluded from speedup comparisons.
+
+| Baseline mode | Drain wall, seconds | Mean engine CPU cores | Compactor CPU seconds | Live files at observed gate |
+| --- | --- | --- | --- | --- |
+| Combined, 1 worker, first | 1,154.80 | 0.859 | 990.34 | 262 |
+| Combined, 2 workers | 1,024.39 | 0.973 | 995.52 | 262 |
+| Combined, 4 workers | 1,136.73 | 0.885 | 1,003.64 | 502 |
+| Combined, 1 worker, repeat | 1,160.76 | 0.857 | 993.90 | 262 |
+| Separate drain/maintenance, 4 workers | 1,013.40 | 1.575 | 1,593.50 | 374 |
+
+The one-worker controls differ by 0.52%. Relative to their median, two workers
+improved throughput by 13.0%; four combined workers improved it by only 1.9%.
+The four-worker batch median shrank from 482.83 to 249.70 MiB decoded, with
+91.6% more files and higher observed expiry time. More configured workers did
+not translate into more CPU use in the combined role.
+
+Separating roles improved throughput by 14.2% over the one-worker median, but
+used about 61% more compactor CPU work. Its sampled simultaneous container
+memory peak was 9.12 GiB, versus 2.45–2.51 GiB in the one-worker controls.
+Combined trials had a 40 GiB compactor limit; split roles had 28 GiB for drain
+and 12 GiB for maintenance. The internal decoded-admission budgets are separate
+per process, not a single shared budget. Separate maintenance also rewrote
+files before the drain gate, so its 374-file layout is not an append-only
+geometry comparison. Each non-control setting has only one cloud repetition.
+
+These timings cover a preloaded WAL through committed rows and pending-zero,
+including process startup, but exclude client ingestion and final compaction
+settlement. The query server was stopped throughout measured draining. The
+split arm needed one permitted credential-only retry during untimed timestamp
+validation; all attempts remain recorded. This cloud baseline supports the
+CPU-offload experiment, not a default-concurrency increase. The registered
+follow-up uses the final owned-guard prototype, ARM release qualification and
+interleaved two-worker controls on the same host and sealed seed.
+
 ### Proposed adaptive policy
 
 Start with an opt-in mode and an explicit maximum. Preserve fixed-concurrency
