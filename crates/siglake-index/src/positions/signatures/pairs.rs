@@ -160,6 +160,7 @@ mod tests {
     #[test]
     fn distances_preserve_direction_gaps_repeated_terms_and_physical_counts() {
         let mut source = Signatures {
+            partition: None,
             words: vec!["a".into(), "b".into(), "c".into()],
             gap_depth: 4,
             rows: 8,
