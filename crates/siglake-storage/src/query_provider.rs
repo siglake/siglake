@@ -53,6 +53,7 @@ use iceberg::Result;
 use siglake_bloom::Tokenizer;
 
 mod ranked;
+mod ranked_prefix;
 use crate::index_manager::{loaded_table_index_config, text_field_tokenizers};
 
 const DEFAULT_SCAN_DECODED_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;

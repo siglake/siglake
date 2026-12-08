@@ -358,6 +358,17 @@ impl SiglakeStaticTableProvider {
         {
             return Ok(None);
         }
+        if let RankQuery::Prefix(prefix) = query {
+            if filters.is_empty() {
+                if let Some(result) = super::ranked_prefix::probe(
+                    &io, &tasks, column, prefix, fields, &schema, k, bypass,
+                )
+                .await?
+                {
+                    return Ok(Some(result));
+                }
+            }
+        }
         let lookups = query.lookups();
         let words: Vec<_> = lookups
             .iter()
