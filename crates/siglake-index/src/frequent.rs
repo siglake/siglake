@@ -29,6 +29,7 @@ pub struct FrequencyBuilder {
     max_tf: Option<Vec<u32>>,
     masks: Option<BTreeMap<u64, u64>>,
     rows: u64,
+    pub(crate) token_total: Option<u128>,
     pub(crate) prefix_counts: Option<BTreeMap<String, u64>>,
     pub(crate) pattern_counts: Option<BTreeMap<String, u64>>,
 }
@@ -131,6 +132,7 @@ impl FrequencyBuilder {
             terms: self.terms,
             counts: self.counts,
             max_tf: self.max_tf,
+            token_total: self.token_total.and_then(|n| u64::try_from(n).ok()),
             prefixes: self.prefix_counts,
             patterns: self.pattern_counts,
             masks: self.masks.map(|m| m.into_iter().collect()),
@@ -159,6 +161,8 @@ struct FrequencySummary {
     counts: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_tf: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefixes: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,7 +209,25 @@ pub fn word_statistics(
     rows: u64,
     words: &[String],
 ) -> Option<Vec<Option<WordStatistics>>> {
+    word_statistics_from(decode(property, field, rows)?, words)
+}
+
+/// Total normalized word occurrences and exact per-word statistics share one
+/// checked file binding. Older summaries decline this combined operation.
+pub fn corpus_statistics(
+    property: &str,
+    field: i32,
+    rows: u64,
+    words: &[String],
+) -> Option<(u64, Vec<Option<WordStatistics>>)> {
     let s = decode(property, field, rows)?;
+    let total = s.token_total?;
+    Some((total, word_statistics_from(s, words)?))
+}
+fn word_statistics_from(
+    s: FrequencySummary,
+    words: &[String],
+) -> Option<Vec<Option<WordStatistics>>> {
     let maxima = s.max_tf?;
     if maxima.len() != s.counts.len() {
         return None;

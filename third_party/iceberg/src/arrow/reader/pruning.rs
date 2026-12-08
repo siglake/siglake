@@ -849,6 +849,17 @@ impl ArrowReader {
         siglake_index::frequent::word_statistics(properties, field, rows, words)
     }
 
+    /// Read a verified file token total and distinct-document word statistics
+    /// directly from its immutable catalog binding. Older files decline.
+    pub fn position_corpus_statistics(
+        task: &FileScanTask,
+        column: &str,
+        words: &[String],
+    ) -> Option<(u64, Vec<Option<siglake_index::frequent::WordStatistics>>)> {
+        let (property, field, rows) = Self::position_summary(task, column)?;
+        siglake_index::frequent::corpus_statistics(property, field, rows, words)
+    }
+
     async fn position_binding(
         file_io: &FileIO,
         task: &FileScanTask,

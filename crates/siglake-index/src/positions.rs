@@ -233,6 +233,9 @@ impl PositionWriter {
             .enumerate()
             .map(|(i, &n)| u64::from(n) * classes.as_ref().map_or(1, |c| u64::from(c.weights[i])))
             .sum();
+        if let Some(summary) = self.frequencies.as_mut() {
+            *summary.token_total.get_or_insert(0) += u128::from(tokens);
+        }
         let terminals: Vec<_> = self
             .lengths
             .drain(..)
@@ -809,6 +812,9 @@ mod tests {
         let summary = b.frequencies.unwrap().finish(4).unwrap();
         let words = vec!["é".into(), "x".into()];
         let df = crate::frequent::word_statistics(&summary, 4, 14, &words).unwrap();
+        let (total, same) = crate::frequent::corpus_statistics(&summary, 4, 14, &words).unwrap();
+        assert_eq!(total, 22);
+        assert_eq!(same, df);
         assert_eq!(df[0].unwrap().document_frequency, 6);
         assert_eq!(df[0].unwrap().max_tf, 2);
         assert_eq!(df[1].unwrap().document_frequency, 10);
