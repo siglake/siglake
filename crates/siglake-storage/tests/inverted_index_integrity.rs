@@ -214,7 +214,7 @@ async fn write_sidecar(
             file_extent: None,
             statistics_path: path,
             blob_type: BLOB_TYPE.to_string(),
-            properties,
+            properties: properties.into(),
         },
         range,
     )

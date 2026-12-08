@@ -17,7 +17,7 @@
 
 //! Table API for Apache Iceberg
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::arrow::ArrowReaderBuilder;
 use crate::encryption::EncryptionManager;
@@ -26,7 +26,7 @@ use crate::inspect::MetadataTable;
 use crate::io::FileIO;
 use crate::io::object_cache::ObjectCache;
 use crate::runtime::Runtime;
-use crate::scan::TableScanBuilder;
+use crate::scan::{FileStatistics, TableScanBuilder, statistics_blobs_by_file};
 use crate::spec::{ManifestListReader, SchemaRef, SnapshotRef, TableMetadata, TableMetadataRef};
 use crate::{Error, ErrorKind, Result, TableIdent};
 
@@ -182,6 +182,7 @@ impl TableBuilder {
         };
 
         Ok(Table {
+            statistics_by_file: Arc::default(),
             file_io,
             metadata_location,
             metadata,
@@ -200,6 +201,7 @@ pub struct Table {
     file_io: FileIO,
     metadata_location: Option<String>,
     metadata: TableMetadataRef,
+    statistics_by_file: Arc<OnceLock<Arc<FileStatistics>>>,
     identifier: TableIdent,
     readonly: bool,
     object_cache: Arc<ObjectCache>,
@@ -211,6 +213,7 @@ impl Table {
     /// Sets the [`Table`] metadata and returns an updated instance with the new metadata applied.
     pub(crate) fn with_metadata(mut self, metadata: TableMetadataRef) -> Self {
         self.metadata = metadata;
+        self.statistics_by_file = Arc::default();
         self
     }
 
@@ -232,6 +235,13 @@ impl Table {
     /// Returns current metadata.
     pub fn metadata(&self) -> &TableMetadata {
         &self.metadata
+    }
+
+    /// Derived from these immutable metadata bytes, including statistics-only commits.
+    pub(crate) fn statistics_blobs_by_file(&self) -> Arc<FileStatistics> {
+        self.statistics_by_file
+            .get_or_init(|| Arc::new(statistics_blobs_by_file(&self.metadata)))
+            .clone()
     }
 
     /// Returns current metadata ref.
@@ -420,6 +430,45 @@ mod tests {
         );
         let json = fs::read_to_string(path).unwrap();
         serde_json::from_str(&json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn scan_statistics_follow_each_metadata_version() {
+        let original = load_test_metadata("TableMetadataV2Valid.json");
+        let snapshot_id = original.current_snapshot().unwrap().snapshot_id();
+        let metadata = |id: &str| {
+            let mut json = serde_json::to_value(&original).unwrap();
+            json["statistics"] = serde_json::json!([{
+            "snapshot-id": snapshot_id,
+            "statistics-path": format!("file:///metadata/{id}.puffin"),
+            "file-size-in-bytes": 42,
+            "file-footer-size-in-bytes": 20,
+            "blob-metadata": [{
+                "type": "indexed", "snapshot-id": snapshot_id,
+                "sequence-number": 1, "fields": [1],
+                "properties": {"data_file": "one.parquet", "version": id}
+            }]
+            }]);
+            serde_json::from_value::<TableMetadata>(json).unwrap()
+        };
+        let table = StaticTable::from_metadata(
+            metadata("one"),
+            TableIdent::from_strs(["tests", "idx"]).unwrap(),
+            FileIO::new_with_fs(),
+        )
+        .await
+        .unwrap()
+        .into_table();
+        let old = table.statistics_blobs_by_file();
+        assert!(Arc::ptr_eq(&old, &table.clone().statistics_blobs_by_file()));
+        let first = &old["one.parquet"][0];
+        assert!(Arc::ptr_eq(&first.properties, &first.clone().properties));
+        let updated = table.with_metadata(Arc::new(metadata("two")));
+        assert_eq!(old["one.parquet"][0].properties["version"], "one");
+        assert_eq!(
+            updated.statistics_blobs_by_file()["one.parquet"][0].properties["version"],
+            "two"
+        );
     }
 
     #[tokio::test]

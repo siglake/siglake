@@ -3049,7 +3049,7 @@ mod tests {
             properties: properties
                 .into_iter()
                 .chain([("row_group_size".to_string(), "4".to_string())])
-                .collect(),
+                .collect::<HashMap<_, _>>().into(),
         }];
         for cache_bypass in [false, false, true] {
             let index =
@@ -3060,8 +3060,7 @@ mod tests {
             assert_eq!(index.matching_rows_all(&["database"]), [0, 3, 6]);
         }
 
-        task.statistics_blobs[0]
-            .properties
+        Arc::make_mut(&mut task.statistics_blobs[0].properties)
             .insert("row_group_size".to_string(), "3".to_string());
         assert!(
             ArrowReader::puffin_inverted_index(&file_io, &task, &metadata, "raw", false)
@@ -4522,12 +4521,12 @@ mod tests {
                 file_extent: None,
                 statistics_path: sidecar.clone(),
                 blob_type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
-                properties: blob_properties.clone(),
+                properties: blob_properties.clone().into(),
             }])
             .build();
         let mut complete = task.clone();
         complete.length = complete.file_size_in_bytes;
-        let p = &mut complete.statistics_blobs[0].properties;
+        let p = Arc::make_mut(&mut complete.statistics_blobs[0].properties);
         p.insert("format".into(), "seg2".into());
         p.insert("tokenizer".into(), "default".into());
         let terms = ["rareneedle".to_owned()];
@@ -4574,8 +4573,7 @@ mod tests {
                 }
                 "path" => invalid.data_file_path = "other".into(),
                 _ => {
-                    invalid.statistics_blobs[0]
-                        .properties
+                    Arc::make_mut(&mut invalid.statistics_blobs[0].properties)
                         .insert("tokenizer".into(), "raw".into());
                 }
             }
@@ -4648,7 +4646,7 @@ mod tests {
                 file_extent: None,
                 statistics_path: sidecar.clone(),
                 blob_type: "siglake-inverted-v1".to_string(),
-                properties: blob_properties.clone(),
+                properties: blob_properties.clone().into(),
             }],
             ..task.clone()
         };
@@ -4670,7 +4668,7 @@ mod tests {
                 file_extent: None,
                 statistics_path: seg1_sidecar,
                 blob_type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
-                properties: blob_properties,
+                properties: blob_properties.into(),
             }],
             ..task.clone()
         };
@@ -4698,7 +4696,7 @@ mod tests {
                 properties: HashMap::from([
                     ("data_file".to_string(), data_file.clone()),
                     ("column".to_string(), "raw".to_string()),
-                ]),
+                ]).into(),
             }],
             ..task
         };

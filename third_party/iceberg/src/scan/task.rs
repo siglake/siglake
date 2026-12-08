@@ -43,7 +43,7 @@ pub struct StatisticsBlobReference {
     /// Blob type recorded in table metadata.
     pub blob_type: String,
     /// Blob properties used for data-file and column matching.
-    pub properties: HashMap<String, String>,
+    pub properties: Arc<HashMap<String, String>>,
 }
 
 /// Serialization helper that always returns NotImplementedError.

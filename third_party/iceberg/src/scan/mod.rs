@@ -79,9 +79,11 @@ pub struct TableScanBuilder<'a> {
     use_current_schema: bool,
 }
 
-fn statistics_blobs_by_file(
+pub(crate) type FileStatistics = HashMap<String, Vec<StatisticsBlobReference>>;
+
+pub(crate) fn statistics_blobs_by_file(
     metadata: &crate::spec::TableMetadata,
-) -> HashMap<String, Vec<StatisticsBlobReference>> {
+) -> FileStatistics {
     let mut by_file: HashMap<String, Vec<StatisticsBlobReference>> = HashMap::new();
     for statistics in metadata.statistics_iter() {
         for blob in &statistics.blob_metadata {
@@ -97,7 +99,7 @@ fn statistics_blobs_by_file(
                         .ok()
                         .zip(u64::try_from(statistics.file_footer_size_in_bytes).ok()),
                     blob_type: blob.r#type.clone(),
-                    properties: blob.properties.clone(),
+                    properties: Arc::new(blob.properties.clone()),
                 });
         }
     }
@@ -373,7 +375,7 @@ impl<'a> TableScanBuilder<'a> {
             partition_filter_cache: Arc::new(PartitionFilterCache::new()),
             manifest_evaluator_cache: Arc::new(ManifestEvaluatorCache::new()),
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
-            statistics_blobs_by_file: Arc::new(statistics_blobs_by_file(self.table.metadata())),
+            statistics_blobs_by_file: self.table.statistics_blobs_by_file(),
         };
 
         Ok(TableScan {
