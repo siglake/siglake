@@ -106,7 +106,11 @@ impl PositionWriter {
 
     pub fn new(block_bytes: usize) -> Self {
         Self {
-            segments: SegmentedWriter::new_v2(block_bytes),
+            segments: if std::env::var("SIGLAKE_POSITIONAL_SPLIT_STREAMS").is_ok_and(|v| v == "1") {
+                SegmentedWriter::new_position_streams(block_bytes)
+            } else {
+                SegmentedWriter::new_v2(block_bytes)
+            },
             groups: Vec::new(),
             terms: HashMap::new(),
             frequencies: crate::frequent::enabled()
@@ -282,10 +286,13 @@ impl PositionWriter {
         if !terminals.is_empty() {
             postings.insert("len".into(), terminals);
         }
-        self.segments.push_group_index(&InvertedIndex {
-            postings,
-            n_rows: virtual_rows,
-        });
+        self.segments.push_group_with_stride(
+            &InvertedIndex {
+                postings,
+                n_rows: virtual_rows,
+            },
+            stride,
+        );
         self.groups.push(Group {
             rows,
             stride,
@@ -475,7 +482,9 @@ pub fn valid_domain<S: RangeSource>(
     groups: &[Group],
     records: u64,
 ) -> Option<()> {
-    if reader.directory().format_property() != crate::segmented::SEGMENTED_V2_FORMAT_PROPERTY
+    if !reader
+        .directory()
+        .matches_position_strides(groups.iter().map(|g| g.stride))
         || reader.n_groups() != groups.len()
     {
         return None;
@@ -956,6 +965,7 @@ mod tests {
     #[test]
     fn repeated_source_values_preserve_physical_lengths_scores_and_weighted_counts() {
         let mut w = PositionWriter::new(96);
+        w.segments = SegmentedWriter::new_position_streams(96);
         w.compact = true;
         w.frequencies = Some(Default::default());
         w.class_builder = Some(Default::default());

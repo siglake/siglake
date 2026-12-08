@@ -91,6 +91,7 @@ pub const SEGMENTED_VERSION: u8 = 1;
 /// Version of the block-compressed layout. Version 1 bytes and discovery
 /// names remain separate and readable.
 pub const SEGMENTED_V2_VERSION: u8 = 2;
+const POSITION_STREAM_VERSION: u8 = 3;
 /// `dir_offset: u64 | dir_len: u64 | dir_crc: u32 | version: u8 | magic: [u8; 4]`.
 pub const SEGMENTED_TRAILER_LEN: usize = 8 + 8 + 4 + 1 + 4;
 /// Puffin blob type a segmented sidecar would be registered under. Distinct
@@ -231,6 +232,7 @@ struct V2BlockEntry {
 enum SegmentedFormat {
     Seg1,
     Seg2,
+    PositionStreams,
 }
 
 impl SegmentedFormat {
@@ -238,12 +240,15 @@ impl SegmentedFormat {
         match self {
             Self::Seg1 => SEGMENTED_VERSION,
             Self::Seg2 => SEGMENTED_V2_VERSION,
+            Self::PositionStreams => POSITION_STREAM_VERSION,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GroupEntry {
+    /// Coordinate width when row gaps and word positions occupy separate streams.
+    position_stride: u32,
     first_row: u32,
     n_rows: u32,
     dict_offset: u64,
@@ -287,6 +292,10 @@ impl SegmentedWriter {
         Self::with_format(target_block_bytes, SegmentedFormat::Seg2)
     }
 
+    pub(crate) fn new_position_streams(target_block_bytes: usize) -> Self {
+        Self::with_format(target_block_bytes, SegmentedFormat::PositionStreams)
+    }
+
     fn with_format(target_block_bytes: usize, format: SegmentedFormat) -> Self {
         let mut out = Vec::new();
         out.extend_from_slice(SEGMENTED_MAGIC);
@@ -326,12 +335,18 @@ impl SegmentedWriter {
     /// Append one row group from an index built over exactly that group's rows
     /// (its ordinals are group-relative, `0..group.n_rows()`).
     pub fn push_group_index(&mut self, group: &InvertedIndex) {
+        self.push_group_with_stride(group, 1);
+    }
+
+    pub(crate) fn push_group_with_stride(&mut self, group: &InvertedIndex, stride: u32) {
         if let Some(frequency) = self.frequencies.as_mut() {
             frequency.add_group(group);
         }
         match self.format {
             SegmentedFormat::Seg1 => self.push_group_index_v1(group),
-            SegmentedFormat::Seg2 => self.push_group_index_v2(group),
+            SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => {
+                self.push_group_index_v2(group, stride)
+            }
         }
     }
 
@@ -380,6 +395,7 @@ impl SegmentedWriter {
         let dict_len = self.out.len() as u64 - dict_offset;
 
         self.groups.push(GroupEntry {
+            position_stride: 0,
             first_row: self.next_row,
             n_rows: group.n_rows(),
             dict_offset,
@@ -391,15 +407,26 @@ impl SegmentedWriter {
         self.next_row += group.n_rows();
     }
 
-    fn push_group_index_v2(&mut self, group: &InvertedIndex) {
+    fn push_group_index_v2(&mut self, group: &InvertedIndex, position_stride: u32) {
         let mut raw_postings = Vec::new();
         let mut entries: Vec<(&str, u32, u32)> = Vec::with_capacity(group.terms().len());
         for (term, rows) in group.terms() {
             let start = raw_postings.len();
-            let mut prev = 0u32;
-            for &row in rows {
-                write_varint(&mut raw_postings, u64::from(row - prev));
-                prev = row;
+            let mut previous = 0u32;
+            if self.format == SegmentedFormat::PositionStreams {
+                for &point in rows {
+                    let row = point / position_stride;
+                    write_varint(&mut raw_postings, u64::from(row - previous));
+                    previous = row;
+                }
+                for &point in rows {
+                    write_varint(&mut raw_postings, u64::from(point % position_stride));
+                }
+            } else {
+                for &point in rows {
+                    write_varint(&mut raw_postings, u64::from(point - previous));
+                    previous = point;
+                }
             }
             entries.push((term, rows.len() as u32, (raw_postings.len() - start) as u32));
         }
@@ -463,6 +490,11 @@ impl SegmentedWriter {
         let dict_len = self.out.len() as u64 - dict_offset;
 
         self.groups.push(GroupEntry {
+            position_stride: if self.format == SegmentedFormat::PositionStreams {
+                position_stride
+            } else {
+                0
+            },
             first_row: self.next_row,
             n_rows: group.n_rows(),
             dict_offset,
@@ -513,6 +545,9 @@ fn encode_directory(n_rows: u32, groups: &[GroupEntry], format: SegmentedFormat)
     for group in groups {
         write_varint(&mut dir, u64::from(group.first_row));
         write_varint(&mut dir, u64::from(group.n_rows));
+        if format == SegmentedFormat::PositionStreams {
+            write_varint(&mut dir, u64::from(group.position_stride));
+        }
         write_varint(&mut dir, group.dict_offset);
         write_varint(&mut dir, group.dict_len);
         write_varint(&mut dir, group.postings_offset);
@@ -528,7 +563,7 @@ fn encode_directory(n_rows: u32, groups: &[GroupEntry], format: SegmentedFormat)
                     write_varint(&mut dir, block.postings_base);
                     dir.extend_from_slice(&block.crc.to_le_bytes());
                 }
-                SegmentedFormat::Seg2 => {
+                SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => {
                     let v2 = block.v2.as_ref().expect("seg2 block metadata");
                     write_varint(&mut dir, u64::from(v2.raw_len));
                     write_varint(&mut dir, v2.postings_offset);
@@ -942,6 +977,7 @@ impl SegmentedDirectory {
         let format = match trailer[SEGMENTED_TRAILER_LEN - 5] {
             SEGMENTED_VERSION => SegmentedFormat::Seg1,
             SEGMENTED_V2_VERSION => SegmentedFormat::Seg2,
+            POSITION_STREAM_VERSION => SegmentedFormat::PositionStreams,
             _ => return None,
         };
         let dir_offset = u64::from_le_bytes(trailer[0..8].try_into().ok()?);
@@ -972,6 +1008,15 @@ impl SegmentedDirectory {
         for _ in 0..n_groups {
             let first_row = u32::try_from(c.varint()?).ok()?;
             let group_rows = u32::try_from(c.varint()?).ok()?;
+            let position_stride = if format == SegmentedFormat::PositionStreams {
+                let stride = u32::try_from(c.varint()?).ok()?;
+                if stride == 0 || group_rows % stride != 0 {
+                    return None;
+                }
+                stride
+            } else {
+                0
+            };
             let dict_offset = c.varint()?;
             let group_dict_len = c.varint()?;
             let postings_offset = c.varint()?;
@@ -1027,7 +1072,7 @@ impl SegmentedDirectory {
                         0,
                         u32::from_le_bytes(c.take(4)?.try_into().ok()?),
                     ),
-                    SegmentedFormat::Seg2 => (
+                    SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => (
                         u32::try_from(c.varint()?).ok()?,
                         0,
                         c.varint()?,
@@ -1063,7 +1108,7 @@ impl SegmentedDirectory {
                         }
                         previous_base = Some(postings_base);
                     }
-                    SegmentedFormat::Seg2 => {
+                    SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => {
                         if len == 0
                             || raw_len == 0
                             || block_postings_len == 0
@@ -1085,7 +1130,7 @@ impl SegmentedDirectory {
                     len,
                     postings_base,
                     crc,
-                    v2: (format == SegmentedFormat::Seg2).then(|| {
+                    v2: (format != SegmentedFormat::Seg1).then(|| {
                         Box::new(V2BlockEntry {
                             raw_len,
                             postings_offset,
@@ -1096,12 +1141,13 @@ impl SegmentedDirectory {
                     }),
                 });
             }
-            if format == SegmentedFormat::Seg2
+            if format != SegmentedFormat::Seg1
                 && (dict_cursor != group_dict_len || postings_cursor != postings_len)
             {
                 return None;
             }
             groups.push(GroupEntry {
+                position_stride,
                 first_row,
                 n_rows: group_rows,
                 dict_offset,
@@ -1141,11 +1187,24 @@ impl SegmentedDirectory {
         self.blob_len
     }
 
+    /// Check the positional container and bind each packed stride to its
+    /// independently recorded word layout before interpreting occurrences.
+    pub(crate) fn matches_position_strides(&self, strides: impl Iterator<Item = u32>) -> bool {
+        match self.format {
+            SegmentedFormat::Seg1 => false,
+            SegmentedFormat::Seg2 => true,
+            SegmentedFormat::PositionStreams => {
+                self.groups.iter().map(|g| g.position_stride).eq(strides)
+            }
+        }
+    }
+
     /// The metadata `format` value for this directory's byte layout.
     pub fn format_property(&self) -> &'static str {
         match self.format {
             SegmentedFormat::Seg1 => "seg1",
             SegmentedFormat::Seg2 => SEGMENTED_V2_FORMAT_PROPERTY,
+            SegmentedFormat::PositionStreams => "position-streams-v1",
         }
     }
 
@@ -1324,7 +1383,7 @@ impl<S: RangeSource> SegmentedReader<S> {
             };
             let base = match self.directory.format {
                 SegmentedFormat::Seg1 => block.postings_base,
-                SegmentedFormat::Seg2 => 0,
+                SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => 0,
             };
             scan_block(&bytes, base, |word, n, _, _| {
                 if word.starts_with(prefix.as_bytes()) {
@@ -1742,7 +1801,7 @@ impl<S: RangeSource> SegmentedReader<S> {
                 };
                 let postings_base = match self.directory.format {
                     SegmentedFormat::Seg1 => block.postings_base,
-                    SegmentedFormat::Seg2 => 0,
+                    SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => 0,
                 };
                 let walked = scan_block(&bytes, postings_base, |term, df, offset, len| {
                     if std::str::from_utf8(term)
@@ -1862,7 +1921,7 @@ impl<S: RangeSource> SegmentedReader<S> {
         let mut hit: Option<(u64, u32, u32)> = None;
         let postings_base = match self.directory.format {
             SegmentedFormat::Seg1 => block.postings_base,
-            SegmentedFormat::Seg2 => 0,
+            SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => 0,
         };
         scan_block(&bytes, postings_base, |term, df, offset, len| {
             match term.cmp(normalized.as_bytes()) {
@@ -1887,7 +1946,7 @@ impl<S: RangeSource> SegmentedReader<S> {
         )?;
         let bytes = match self.directory.format {
             SegmentedFormat::Seg1 => stored,
-            SegmentedFormat::Seg2 => {
+            SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => {
                 let v2 = block.v2.as_ref()?;
                 zstd::bulk::decompress(&stored, v2.raw_len as usize).ok()?
             }
@@ -1929,7 +1988,7 @@ impl<S: RangeSource> SegmentedReader<S> {
                     .read(group.postings_offset + offset, len as usize)
                     .ok_or(())?
             }
-            SegmentedFormat::Seg2 => {
+            SegmentedFormat::Seg2 | SegmentedFormat::PositionStreams => {
                 let block = group.blocks.get(block_index).ok_or(())?;
                 let v2 = block.v2.as_ref().ok_or(())?;
                 if offset + u64::from(len) > u64::from(v2.postings_raw_len) {
@@ -1952,6 +2011,9 @@ impl<S: RangeSource> SegmentedReader<S> {
                     .to_vec()
             }
         };
+        if self.directory.format == SegmentedFormat::PositionStreams {
+            return decode_position_rows(&bytes, group, df);
+        }
         let mut c = Reader::new(&bytes);
         let mut rows = Vec::new();
         let mut previous = 0u32;
@@ -1973,6 +2035,37 @@ impl<S: RangeSource> SegmentedReader<S> {
         }
         Ok(rows)
     }
+}
+
+/// Reconstruct the same virtual points as a delta list, using separately
+/// compressed row gaps and within-row positions. Both streams contain `df` entries.
+fn decode_position_rows(bytes: &[u8], group: &GroupEntry, df: u32) -> Result<Vec<u32>, ()> {
+    let mut c = Reader::new(bytes);
+    // There is at least one row-gap and one position byte per point.
+    if df == 0 || df as usize > bytes.len() / 2 {
+        return Err(());
+    }
+    let mut rows = Vec::with_capacity(df as usize);
+    let mut row = 0u32;
+    for _ in 0..df {
+        let delta = u32::try_from(c.varint().ok_or(())?).map_err(|_| ())?;
+        row = row.checked_add(delta).ok_or(())?;
+        rows.push(row.checked_mul(group.position_stride).ok_or(())?);
+    }
+    let mut previous = None;
+    for point in &mut rows {
+        let pos = u32::try_from(c.varint().ok_or(())?).map_err(|_| ())?;
+        if pos >= group.position_stride {
+            return Err(());
+        }
+        let relative = point.checked_add(pos).ok_or(())?;
+        if relative >= group.n_rows || previous.is_some_and(|p| p >= relative) {
+            return Err(());
+        }
+        previous = Some(relative);
+        *point = relative.checked_add(group.first_row).ok_or(())?;
+    }
+    (c.remaining() == 0).then_some(rows).ok_or(())
 }
 
 /// Walk one dictionary block, handing each term's bytes, document frequency and
@@ -3550,6 +3643,46 @@ mod tests {
     /// #5006's fallback opens a second reader on the same blob when a held
     /// directory turns out not to be its. Both opens share one source, so the
     /// second pays for no range the first already fetched.
+    #[test]
+    fn packed_occurrences_bind_stride_and_validate_each_coordinate() {
+        let g = GroupEntry {
+            first_row: 100,
+            n_rows: 30,
+            position_stride: 10,
+            dict_offset: 0,
+            dict_len: 0,
+            postings_offset: 0,
+            postings_len: 0,
+            blocks: vec![],
+        };
+        assert_eq!(
+            decode_position_rows(&[0, 0, 2, 0, 4, 9], &g, 3),
+            Ok(vec![100, 104, 129])
+        );
+        for corrupt in [
+            &[0, 0, 2, 0, 0, 9][..],
+            &[0, 0, 2, 4, 2, 9],
+            &[0, 0, 2, 0, 4, 10],
+            &[0, 0, 3, 0, 4, 9],
+            &[0, 0, 2, 0, 4, 9, 0],
+            &[0, 0, 2, 0, 4],
+        ] {
+            assert!(decode_position_rows(corrupt, &g, 3).is_err());
+        }
+        let mut writer = SegmentedWriter::new_position_streams(128);
+        let data = InvertedIndex {
+            postings: std::collections::BTreeMap::from([("example".into(), vec![0, 4, 29])]),
+            n_rows: 30,
+        };
+        writer.push_group_with_stride(&data, 10);
+        let reader = SegmentedReader::open(SliceSource::new(writer.finish())).unwrap();
+        assert_eq!(reader.postings("example"), Lookup::Rows(vec![0, 4, 29]));
+        assert!(reader
+            .directory()
+            .matches_position_strides([10].into_iter()));
+        assert!(!reader.directory().matches_position_strides([5].into_iter()));
+    }
+
     #[test]
     fn adjacent_misses_share_bounded_physical_fetches_and_fail_closed() {
         let s = StagedSource::new(64);
