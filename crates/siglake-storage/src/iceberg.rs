@@ -13008,6 +13008,9 @@ async fn write_segmented_puffin_sidecar(
                 .context("PuffinWriter::add")?;
             // This immutable binding lives in the same catalog transaction as its source file.
             let mut properties = properties;
+            if let Some(tail) = blob.parquet_tail {
+                properties.insert(iceberg::arrow::parquet_tail::PROPERTY.to_owned(), tail.encode());
+            }
             if let Some(encoded) = blob
                 .frequencies
                 .clone()
@@ -13057,6 +13060,9 @@ async fn write_segmented_puffin_sidecar(
                 )
                 .await?;
             let mut properties = properties;
+            if let Some(tail) = blob.parquet_tail {
+                properties.insert(iceberg::arrow::parquet_tail::PROPERTY.to_owned(), tail.encode());
+            }
             if let Some(signatures) = &index.signatures {
                 use siglake_index::positions::signatures::{BLOB_TYPE, PROPERTY, checksum};
                 let crc = checksum(signatures);

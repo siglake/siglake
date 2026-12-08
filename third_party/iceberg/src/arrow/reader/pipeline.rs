@@ -235,6 +235,14 @@ impl FileScanTaskReader {
             || self.ordinals.is_some();
         let mut parquet_read_options = self.parquet_read_options;
         parquet_read_options.preload_page_index = should_load_page_index;
+        if let Some(hint) = crate::arrow::parquet_tail::hint(
+            &task,
+            parquet_read_options.preload_offset_index(),
+            parquet_read_options.preload_column_index(),
+        ) {
+            parquet_read_options.metadata_size_hint = parquet_read_options
+                .metadata_size_hint.map(|limit| limit.min(hint));
+        }
 
         let delete_filter_rx = self
             .delete_file_loader

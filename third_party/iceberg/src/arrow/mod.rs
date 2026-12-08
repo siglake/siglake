@@ -19,6 +19,7 @@
 
 /// Projections of rows represented by a file ranking summary.
 pub mod ranked_projection;
+pub mod parquet_tail;
 
 mod schema;
 pub use schema::*;

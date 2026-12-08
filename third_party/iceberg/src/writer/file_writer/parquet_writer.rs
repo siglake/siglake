@@ -74,6 +74,8 @@ pub struct SegmentedIndexColumn {
 /// (`docs/DESIGN_segmented_inverted_index.md`).
 #[derive(Clone, Debug)]
 pub struct SegmentedIndexBlob {
+    /// Sizes of the immutable Parquet footer and its trailing page indexes.
+    pub parquet_tail: Option<crate::arrow::parquet_tail::Extents>,
     /// The data file whose rows these postings address.
     pub data_file_path: String,
     /// The indexed column.
@@ -1388,6 +1390,7 @@ impl ParquetWriter {
         row_counts: &[u32],
         file_rows: u64,
         data_file_path: &str,
+        parquet_tail: Option<crate::arrow::parquet_tail::Extents>,
     ) {
         if segmented.disabled {
             Self::record_segmented_write("refused", "column");
@@ -1416,6 +1419,7 @@ impl ParquetWriter {
                 continue;
             }
             finished.push(SegmentedIndexBlob {
+                parquet_tail,
                 data_file_path: data_file_path.to_string(),
                 rank_projection: if positions.as_ref().is_some_and(|p| p.rank_projection_consistent && p.signatures.is_some()) {
                     projections.remove(&column.column).and_then(|p| p.finish())
@@ -1639,6 +1643,9 @@ impl FileWriter for ParquetWriter {
             // the failure the shipped format's stamped `row_group_size` cannot
             // see.
             if let Some(segmented) = self.segmented.take() {
+                let parquet_tail = crate::arrow::parquet_tail::Extents::from_footer(
+                    writer.into_inner().trailer, written_size as u64, &parquet_metadata,
+                );
                 let row_counts: Vec<u32> = parquet_metadata
                     .row_groups()
                     .iter()
@@ -1649,6 +1656,7 @@ impl FileWriter for ParquetWriter {
                     &row_counts,
                     self.current_row_num as u64,
                     self.output_file.location(),
+                    parquet_tail,
                 );
             }
 
@@ -1719,19 +1727,25 @@ impl CurrentFileStatus for ParquetWriter {
 /// # NOTES
 ///
 /// We keep this wrapper been used inside only.
-struct AsyncFileWriter(Box<dyn FileWrite>);
+struct AsyncFileWriter {
+    writer: Box<dyn FileWrite>,
+    trailer: [u8; 8],
+}
 
 impl AsyncFileWriter {
     /// Create a new `AsyncFileWriter` with the given writer.
     pub fn new(writer: Box<dyn FileWrite>) -> Self {
-        Self(writer)
+        Self { writer, trailer: [0; 8] }
     }
 }
 
 impl ArrowAsyncFileWriter for AsyncFileWriter {
     fn write(&mut self, bs: Bytes) -> BoxFuture<'_, parquet::errors::Result<()>> {
+        let retained = bs.len().min(self.trailer.len());
+        self.trailer.rotate_left(retained);
+        self.trailer[8 - retained..].copy_from_slice(&bs[bs.len() - retained..]);
         Box::pin(async {
-            self.0
+            self.writer
                 .write(bs)
                 .await
                 .map_err(|err| parquet::errors::ParquetError::External(Box::new(err)))
@@ -1740,7 +1754,7 @@ impl ArrowAsyncFileWriter for AsyncFileWriter {
 
     fn complete(&mut self) -> BoxFuture<'_, parquet::errors::Result<()>> {
         Box::pin(async {
-            self.0
+            self.writer
                 .close()
                 .await
                 .map_err(|err| parquet::errors::ParquetError::External(Box::new(err)))
@@ -3645,6 +3659,14 @@ mod tests {
         let mut blobs = sink.take();
         assert_eq!(blobs.len(), 1);
         let blob = blobs.pop().unwrap();
+        let emitted = std::fs::read(&path)?;
+        let from_file = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(&path)?)?;
+        let expected_tail = crate::arrow::parquet_tail::Extents::from_footer(
+            emitted[emitted.len() - 8..].try_into().unwrap(),
+            emitted.len() as u64,
+            from_file.metadata(),
+        ).unwrap();
+        assert_eq!(blob.parquet_tail.unwrap().encode(), expected_tail.encode());
         assert_eq!(blob.group_rows, vec![2, 2, 1]);
         let reader = SegmentedReader::open(SliceSource::new(blob.bytes)).unwrap();
         assert_eq!(reader.group_rows(), vec![2, 2, 1]);
