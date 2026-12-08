@@ -106,3 +106,13 @@ Compare a candidate against a reference measured at the same scale, precision
 and resource limit. Bounds such as zero errors and full source coverage
 require equality. Report unavailable counters and unmeasured workloads
 explicitly.
+
+The published per-query measurements also cover 20 workloads outside the
+57-query aggregate. One counts pairs of terms at a specified phrase slop.
+Nineteen rank the top 100 matches by relevance, including Boolean, phrase,
+prefix and regular-expression filters. Measure these in a separate comparison
+group. Register an independent position and ranking oracle, including term
+frequency, document length, corpus statistics, ties, and row multiplicities.
+All 77 workloads with published reference timings contribute to the
+per-workload release assessment. Keep the 15 without timings visible in the
+92-query registry.
