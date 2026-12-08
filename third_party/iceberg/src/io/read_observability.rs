@@ -62,7 +62,44 @@ impl ObjectStoreReadPhase {
     }
 }
 
+/// Object reads issued by futures polled inside one observation scope.
+/// Child tasks need their own scope. Counts do not include unrelated requests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopedReads {
+    /// Actual object read requests.
+    pub reads: u64,
+    /// Puffin or Parquet footer bytes.
+    pub footer: u64,
+    /// Index range bytes.
+    pub index: u64,
+    /// Other object bytes fetched within the scope.
+    pub other: u64,
+}
+
+tokio::task_local! {
+    static SCOPED_READS: std::cell::Cell<ScopedReads>;
+}
+
+/// Measure a single pass of a reader without resetting process counters.
+pub async fn observe_reads<F: Future>(future: F) -> (F::Output, ScopedReads) {
+    SCOPED_READS
+        .scope(std::cell::Cell::default(), async move {
+            (future.await, SCOPED_READS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 pub(crate) fn record_object_store_reads(phase: ObjectStoreReadPhase, reads: usize, bytes: u64) {
+    let _ = SCOPED_READS.try_with(|cell| {
+        let mut observed = cell.get();
+        observed.reads += reads as u64;
+        match phase {
+            ObjectStoreReadPhase::Footer => observed.footer += bytes,
+            ObjectStoreReadPhase::Index => observed.index += bytes,
+            _ => observed.other += bytes,
+        }
+        cell.set(observed);
+    });
     // Planning-time manifest reads have their own phase metrics. The cumulative
     // byte counter is the reader total used by scan tests and excludes them.
     if phase != ObjectStoreReadPhase::Manifest {

@@ -32,8 +32,8 @@ pub use query_provider::{
     DecodedFileCachePopulationStats, FileAttributionSnapshot, OrderedMergeGlobalBudget,
     OrderedResidualHint, OrderedScanLimit, OrderedScanTuning, OrderedSourceFilter,
     PreferredScanOrder, QueryCancel, QueryExecutionId, ScanPartitionTracker, ScanSettle, ScanShard,
-    SiglakeIcebergTableScan, CANONICAL_EVENT_TIME_FIELD, FILE_ATTRIBUTION_CAP,
-    UNATTRIBUTED_QUERY_EXECUTION_ID,
+    SiglakeIcebergTableScan, SiglakeStaticTableProvider, CANONICAL_EVENT_TIME_FIELD,
+    FILE_ATTRIBUTION_CAP, UNATTRIBUTED_QUERY_EXECUTION_ID,
 };
 
 /// Arrow field-metadata key carrying the configured text tokenizer name for a

@@ -203,6 +203,15 @@ struct MatchUdf {
     signature: Signature,
 }
 
+/// Identifies only this server's exact positive term predicates.
+pub(crate) fn indexed_match_requires_all(fun: &ScalarUDF) -> Option<bool> {
+    match fun.inner().as_any().downcast_ref::<MatchUdf>()?.mode {
+        MatchMode::AllTerms => Some(true),
+        MatchMode::AnyTerm => Some(false),
+        _ => None,
+    }
+}
+
 impl MatchUdf {
     fn new(name: &'static str, mode: MatchMode) -> Self {
         Self {

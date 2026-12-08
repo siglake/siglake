@@ -1181,6 +1181,47 @@ impl<S: RangeSource> SegmentedReader<S> {
         self.directory.resident_bytes()
     }
 
+    /// Exact cardinality of a term across the file. The checksummed dictionary
+    /// records the number of distinct row ordinals in each disjoint group.
+    /// Walk all groups even on a missing range so a staged reader can fetch
+    /// their dictionary blocks together.
+    pub fn document_count(&self, term: &str) -> Option<u64> {
+        let term = normalize_query_term(term)?;
+        let mut total = Some(0u64);
+        for group in &self.directory.groups {
+            match self.locate_term(group, &term) {
+                Ok(Some((_, _, _, df))) if df <= group.n_rows => {
+                    total = total.and_then(|n| n.checked_add(u64::from(df)));
+                }
+                Ok(None) => {}
+                _ => total = None,
+            }
+        }
+        total
+    }
+
+    /// Count a positive conjunction or disjunction using at most one group's
+    /// decoded ordinals at a time. A single term needs only its dictionary.
+    pub fn matching_document_count(&self, terms: &[&str], require_all: bool) -> Option<u64> {
+        if let [term] = terms {
+            return self.document_count(term);
+        }
+        if terms.is_empty() {
+            return None;
+        }
+        let mut sum = Some(0u64);
+        for group in 0..self.n_groups() {
+            let selected = [group];
+            let rows = if require_all {
+                self.matching_rows_all_in_groups(terms, Some(&selected))
+            } else {
+                self.matching_rows_any_in_groups(terms, Some(&selected))
+            };
+            sum = rows.and_then(|rows| sum?.checked_add(rows.len() as u64));
+        }
+        sum
+    }
+
     /// Ascending file-physical ordinals containing `term`, across every group.
     pub fn postings(&self, term: &str) -> Lookup {
         self.postings_in_groups(term, None)
@@ -1983,6 +2024,40 @@ mod tests {
             writer.push_group_rows(chunk.iter().map(String::as_str));
         }
         writer.finish()
+    }
+
+    #[test]
+    fn exact_counts_cover_each_group_once_and_use_no_single_term_postings() {
+        let rows = [
+            "alpha alpha",
+            "gamma",
+            "ALPHA beta",
+            "beta alpha",
+            "",
+            "beta",
+        ];
+        let mut writer = SegmentedWriter::new_v2(256);
+        for group in rows.chunks(2) {
+            writer.push_group_rows(group.iter().copied());
+        }
+        let bytes = writer.finish();
+        let reader = open(bytes.clone());
+        for (terms, all, expected) in [
+            (vec!["alpha"], true, 3),
+            (vec!["absent"], false, 0),
+            (vec!["alpha", "beta"], true, 2),
+            (vec!["alpha", "beta"], false, 4),
+            (vec!["alpha", "alpha"], true, 3),
+            (vec!["beta", "gamma"], true, 0),
+        ] {
+            assert_eq!(reader.matching_document_count(&terms, all), Some(expected));
+        }
+        let mut broken = bytes.clone();
+        broken[reader.directory.groups[0].dict_offset as usize] ^= 1;
+        assert_eq!(open(broken).document_count("alpha"), None);
+        let mut broken = bytes;
+        broken[reader.directory.groups[0].postings_offset as usize] ^= 1;
+        assert_eq!(open(broken).document_count("alpha"), Some(3));
     }
 
     #[test]

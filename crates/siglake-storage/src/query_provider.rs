@@ -2425,7 +2425,90 @@ pub struct SiglakeStaticTableProvider {
     schema: ArrowSchemaRef,
 }
 
+/// Exact count and the sidecar IO observed while evaluating it.
+pub struct IndexedTermCount {
+    pub rows: u64,
+    pub files: u64,
+    pub io: iceberg::io::read_observability::ScopedReads,
+}
+
 impl SiglakeStaticTableProvider {
+    /// Resolve the complete file set from this provider's immutable view. One
+    /// missing sidecar or outstanding delete requires the ordinary scan.
+    pub async fn indexed_term_count(
+        &self,
+        column: &str,
+        terms: &[String],
+        require_all: bool,
+        bypass_reader_caches: bool,
+    ) -> Result<Option<IndexedTermCount>> {
+        if !iceberg::arrow::ArrowReader::segmented_reads_enabled() {
+            return Ok(None);
+        }
+        let Some(field) = self
+            .schema
+            .fields()
+            .iter()
+            .find(|field| field.name() == column)
+        else {
+            return Ok(None);
+        };
+        if field
+            .metadata()
+            .get(crate::TEXT_TOKENIZER_FIELD_METADATA_KEY)
+            .map(String::as_str)
+            != Some("default")
+            || field.data_type() != &arrow_schema::DataType::Utf8
+        {
+            return Ok(None);
+        }
+        let mut scan = self.table.scan().select([column]);
+        if let Some(id) = self.snapshot_id {
+            scan = scan.snapshot_id(id);
+        }
+        let tasks = scan
+            .build()?
+            .plan_files()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        let files = tasks.len() as u64;
+        if tasks.iter().any(|task| {
+            !task.deletes.is_empty()
+                || !task.statistics_blobs.iter().any(|r| {
+                    r.blob_type == siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE
+                        && r.properties.get("column").is_some_and(|v| v == column)
+                })
+        }) {
+            return Ok(None);
+        }
+        let file_io = self.table.file_io();
+        let (rows, io) = iceberg::io::read_observability::observe_reads(async {
+            let mut counts = futures::stream::iter(tasks.into_iter().map(|task| async move {
+                iceberg::arrow::ArrowReader::segmented_term_count(
+                    file_io,
+                    &task,
+                    column,
+                    terms,
+                    require_all,
+                    bypass_reader_caches,
+                )
+                .await
+            }))
+            .buffer_unordered(8);
+            let mut sum = 0u64;
+            while let Some(n) = counts.try_next().await? {
+                let Some(next) = n.and_then(|n| sum.checked_add(n)) else {
+                    return Ok(None);
+                };
+                sum = next;
+            }
+            Ok::<_, iceberg::Error>(Some(sum))
+        })
+        .await;
+        Ok(rows?.map(|rows| IndexedTermCount { rows, files, io }))
+    }
+
     pub async fn try_new_from_table(table: Table) -> Result<Self> {
         let schema = Arc::new(schema_with_text_tokenizers(&table)?);
         Ok(Self {

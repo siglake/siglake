@@ -8137,6 +8137,109 @@ fn detect_windowed_count_fast_path(plan: &LogicalPlan) -> Option<WindowedCountFa
     })
 }
 
+/// A single exact COUNT(*) over a sealed source and a positive token predicate.
+/// Keep the registered provider to preserve the query's schema and snapshot.
+fn indexed_count_predicate(
+    plan: &LogicalPlan,
+) -> Option<(
+    &datafusion::logical_expr::TableScan,
+    &str,
+    Vec<String>,
+    bool,
+)> {
+    use datafusion::scalar::ScalarValue;
+    let plan = match plan {
+        LogicalPlan::Projection(p) if projection_is_passthrough(&p.expr) => p.input.as_ref(),
+        other => other,
+    };
+    let LogicalPlan::Aggregate(agg) = plan else {
+        return None;
+    };
+    if !agg.group_expr.is_empty()
+        || agg.aggr_expr.len() != 1
+        || !is_exact_count_star(&agg.aggr_expr[0])
+    {
+        return None;
+    }
+    let LogicalPlan::Filter(f) = agg.input.as_ref() else {
+        return None;
+    };
+    let LogicalPlan::TableScan(scan) = f.input.as_ref() else {
+        return None;
+    };
+    if scan.fetch.is_some() || !scan.filters.is_empty() {
+        return None;
+    }
+    let Expr::ScalarFunction(function) = &f.predicate else {
+        return None;
+    };
+    let require_all = crate::udfs::indexed_match_requires_all(&function.func)?;
+    let [Expr::Column(column), Expr::Literal(ScalarValue::Utf8(Some(query)), _)] =
+        function.args.as_slice()
+    else {
+        return None;
+    };
+    let mut terms = siglake_bloom::tokenize(query);
+    terms.sort_unstable();
+    terms.dedup();
+    (!terms.is_empty()).then_some((scan, &column.name, terms, require_all))
+}
+
+async fn try_indexed_count_records(
+    df: &DataFrame,
+    cost: CostReport,
+    delta: Option<&BufferDelta>,
+) -> Option<crate::format::RecordsResponse> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !ENABLED.get_or_init(|| std::env::var("SIGLAKE_INDEX_ONLY_COUNTS").is_ok_and(|v| v == "1")) {
+        return None;
+    }
+    let plan = df.logical_plan();
+    let output = single_output_name(plan.schema().as_ref())?;
+    let (scan, column, terms, require_all) = indexed_count_predicate(plan)?;
+    if delta.is_some_and(|d| d.rows(scan.table_name.table(), None) != 0) {
+        return None;
+    }
+    let provider = datafusion::datasource::source_as_provider(&scan.source).ok()?;
+    let source = provider
+        .as_any()
+        .downcast_ref::<siglake_storage::SiglakeStaticTableProvider>()?;
+    let bypass = df
+        .task_ctx()
+        .session_config()
+        .get_extension::<siglake_storage::OrderedScanTuning>()
+        .is_some_and(|config| config.bypass_reader_caches);
+    let count = source
+        .indexed_term_count(column, &terms, require_all, bypass)
+        .await
+        .ok()??;
+    let rows = i64::try_from(count.rows).ok()?;
+    let bytes = count.io.index + count.io.footer + count.io.other;
+    Some(crate::format::RecordsResponse {
+        columns: vec![output.clone()],
+        row_count: 1,
+        rows: serde_json::json!([{ output: rows }]),
+        truncated: false,
+        max_rows: None,
+        cost: Some(cost),
+        stats: Some(crate::format::ScanStats {
+            served_by: Some("segmented_term_count".into()),
+            bytes_scanned: bytes,
+            scan: Some(Box::new(crate::format::ScanDetail {
+                files_planned: count.files,
+                bytes_index: count.io.index,
+                bytes_footer: count.io.footer,
+                bytes_other: count.io.other,
+                object_store_reads: count.io.reads,
+                fetched_bytes: bytes,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }),
+        approximation: None,
+    })
+}
+
 /// Serve a windowed `count(*)` from the per-snapshot time-bucket aggregate (core
 /// from warm metadata + ≤2 small boundary ranges). Coordinator-local only.
 /// Returns `None` (fall through to the planner/scan) for an open-ended window or
@@ -8152,7 +8255,7 @@ async fn try_windowed_count_fast_path_records(
         return Ok(None);
     }
     let Some(fp) = detect_windowed_count_fast_path(df.logical_plan()) else {
-        return Ok(None);
+        return Ok(try_indexed_count_records(df, cost, delta).await);
     };
     let buffered = delta.map_or(0, |d| d.rows(&fp.table_name, Some(&fp.time_bounds)));
     let Some(count) = ice
@@ -16469,6 +16572,40 @@ mod tests {
             .logical_plan()
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn indexed_count_only_accepts_the_complete_token_predicate() {
+        let events = (0..4).map(smoke_event).collect();
+        let (_tmp, _ice, ctx, df) = dataframe_for(
+            "SELECT count(*) AS n FROM events WHERE match_terms(raw, 'FAILED failed charge')",
+            events,
+        )
+        .await;
+        let (_, column, terms, all) = indexed_count_predicate(df.logical_plan()).unwrap();
+        assert_eq!(column, "raw");
+        assert_eq!(terms, ["charge", "failed"]);
+        assert!(all);
+        let df = ctx
+            .sql("SELECT count(*) FROM events WHERE match_any(raw, 'failed fatal')")
+            .await
+            .unwrap();
+        assert!(!indexed_count_predicate(df.logical_plan()).unwrap().3);
+        for query in [
+            "SELECT count(raw) FROM events WHERE match_terms(raw, 'error')",
+            "SELECT count(*) FROM events WHERE match_terms(raw, 'to')",
+            "SELECT count(*) FROM events WHERE NOT match_terms(raw, 'error')",
+            "SELECT count(*) FROM events WHERE match_terms(raw, 'error') AND host = 'a'",
+            "SELECT count(*) FROM events WHERE match_terms(lower(raw), 'error')",
+            "SELECT count(*) FROM events WHERE match_phrase(raw, 'error happened')",
+            "SELECT count(*) FROM events WHERE match_terms(raw, 'error') GROUP BY host",
+        ] {
+            let df = ctx.sql(query).await.unwrap();
+            assert!(
+                indexed_count_predicate(df.logical_plan()).is_none(),
+                "{query}"
+            );
+        }
     }
 
     #[tokio::test]

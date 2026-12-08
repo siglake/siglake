@@ -717,6 +717,90 @@ impl ArrowReader {
         Ok(Some(selection))
     }
 
+    /// Whether bounded segmented index reads are enabled for this process.
+    pub fn segmented_reads_enabled() -> bool {
+        segmented_index_reads_enabled()
+    }
+
+    /// Return an exact count for one immutable, complete, delete-free file.
+    /// Extra predicates, missing sidecars and incompatible bindings decline.
+    pub async fn segmented_term_count(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        terms: &[String],
+        require_all: bool,
+        cache_bypass: bool,
+    ) -> Result<Option<u64>> {
+        let Some(records) = task.record_count else {
+            return Ok(None);
+        };
+        let Some(field_id) = task.schema.field_id_by_name(column) else {
+            return Ok(None);
+        };
+        if terms.is_empty()
+            || !task.deletes.is_empty()
+            || task.start != 0
+            || task.length != task.file_size_in_bytes
+            || task.predicate.is_some()
+        {
+            return Ok(None);
+        }
+        let blob_type = siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE;
+        let bound = |p: &HashMap<String, String>| {
+            p.get("column").map(String::as_str) == Some(column)
+                && p.get("tokenizer").map(String::as_str) == Some("default")
+                && p.get("data_file").map(String::as_str) == Some(task.data_file_path())
+                && p.get("format").map(String::as_str)
+                    == Some(siglake_index::segmented::SEGMENTED_V2_FORMAT_PROPERTY)
+        };
+        let mut spec = RawPruneSpec {
+            column: column.into(),
+            ..Default::default()
+        };
+        if require_all {
+            spec.all_terms = terms.to_vec();
+        } else {
+            spec.any_terms = terms.to_vec();
+        }
+        for reference in &task.statistics_blobs {
+            if reference.blob_type != blob_type || !bound(&reference.properties) {
+                continue;
+            }
+            let reader = PuffinReader::new(file_io.new_input(&reference.statistics_path)?)
+                .with_cache_bypass(cache_bypass);
+            let Some(blob) = reader
+                .file_metadata()
+                .await?
+                .blobs()
+                .iter()
+                .find(|blob| {
+                    blob.blob_type() == blob_type
+                        && blob.fields() == [field_id]
+                        && bound(blob.properties())
+                })
+                .cloned()
+            else {
+                continue;
+            };
+            let (outcome, _) = segmented_read(
+                file_io,
+                &reference.statistics_path,
+                &blob,
+                SegmentedDomain::Count(records),
+                None,
+                &spec,
+                cache_bypass,
+            )
+            .await?;
+            return Ok(match outcome {
+                SegmentedOutcome::Count(rows) => Some(rows),
+                _ => None,
+            });
+        }
+        Ok(None)
+    }
+
     async fn segmented_index_row_selection(
         file_io: &FileIO,
         task: &FileScanTask,
@@ -898,7 +982,14 @@ enum SegmentedOutcome {
         rows: Vec<u32>,
         resident_bytes: usize,
     },
+    Count(u64),
     Declined(&'static str),
+}
+
+#[derive(Clone, Copy)]
+enum SegmentedDomain<'a> {
+    Groups(&'a [u64]),
+    Count(u64),
 }
 
 /// One segmented lookup over one blob, driven in **stages** (#5007): the
@@ -926,6 +1017,27 @@ async fn segmented_matching_rows(
     statistics_path: &str,
     blob_metadata: &crate::puffin::BlobMetadata,
     row_counts: &[u64],
+    groups: Option<&[usize]>,
+    spec: &RawPruneSpec,
+    cache_bypass: bool,
+) -> Result<(SegmentedOutcome, SegmentedReadCost)> {
+    segmented_read(
+        file_io,
+        statistics_path,
+        blob_metadata,
+        SegmentedDomain::Groups(row_counts),
+        groups,
+        spec,
+        cache_bypass,
+    )
+    .await
+}
+
+async fn segmented_read(
+    file_io: &FileIO,
+    statistics_path: &str,
+    blob_metadata: &crate::puffin::BlobMetadata,
+    domain: SegmentedDomain<'_>,
     groups: Option<&[usize]>,
     spec: &RawPruneSpec,
     cache_bypass: bool,
@@ -963,7 +1075,7 @@ async fn segmented_matching_rows(
     loop {
         let (outcome, parsed) = segmented_lookup(
             source.clone(),
-            row_counts,
+            domain,
             groups,
             spec,
             directory.as_ref().map(Arc::clone),
@@ -1028,7 +1140,7 @@ async fn segmented_matching_rows(
 /// answer.
 fn segmented_lookup(
     source: siglake_index::segmented::StagedSource,
-    row_counts: &[u64],
+    domain: SegmentedDomain<'_>,
     groups: Option<&[usize]>,
     spec: &RawPruneSpec,
     held: Option<Arc<siglake_index::segmented::SegmentedDirectory>>,
@@ -1054,8 +1166,33 @@ fn segmented_lookup(
     let Some((index, parsed)) = opened else {
         return (SegmentedOutcome::Declined("open"), None);
     };
-    if !index.matches_row_groups(row_counts) {
-        return (SegmentedOutcome::Declined("row_domain"), parsed);
+    match domain {
+        SegmentedDomain::Groups(rows) if !index.matches_row_groups(rows) => {
+            return (SegmentedOutcome::Declined("row_domain"), parsed);
+        }
+        SegmentedDomain::Count(rows) => {
+            if index.directory().format_property()
+                != siglake_index::segmented::SEGMENTED_V2_FORMAT_PROPERTY
+                || u64::from(index.n_rows()) != rows
+            {
+                return (SegmentedOutcome::Declined("row_domain"), parsed);
+            }
+            let require_all = !spec.all_terms.is_empty();
+            let terms = if require_all {
+                &spec.all_terms
+            } else {
+                &spec.any_terms
+            };
+            let terms: Vec<_> = terms.iter().map(String::as_str).collect();
+            return (
+                index.matching_document_count(&terms, require_all).map_or(
+                    SegmentedOutcome::Declined("unanswerable"),
+                    SegmentedOutcome::Count,
+                ),
+                parsed,
+            );
+        }
+        _ => {}
     }
     let resident_bytes = index.resident_bytes();
     let mut matching = None;
@@ -3536,6 +3673,69 @@ mod tests {
                 properties: blob_properties.clone(),
             }])
             .build();
+        let mut complete = task.clone();
+        complete.length = complete.file_size_in_bytes;
+        let p = &mut complete.statistics_blobs[0].properties;
+        p.insert("format".into(), "seg2".into());
+        p.insert("tokenizer".into(), "default".into());
+        let terms = ["rareneedle".to_owned()];
+        let expected = rows
+            .iter()
+            .filter(|row| {
+                row.split_ascii_whitespace()
+                    .any(|word| word == "rareneedle")
+            })
+            .count() as u64;
+        assert_eq!(
+            ArrowReader::segmented_term_count(&file_io, &complete, "raw", &terms, true, true)
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+        for mutation in ["count", "range", "delete", "field", "path", "tokenizer"] {
+            let mut invalid = complete.clone();
+            match mutation {
+                "count" => invalid.record_count = Some(1),
+                "range" => invalid.start = 5,
+                "delete" => invalid.deletes.push(crate::scan::FileScanTaskDeleteFile {
+                    file_path: "deleted".into(),
+                    file_size_in_bytes: 0,
+                    file_type: crate::spec::DataContentType::PositionDeletes,
+                    partition_spec_id: 0,
+                    equality_ids: None,
+                }),
+                "field" => {
+                    invalid.schema = Arc::new(
+                        Schema::builder()
+                            .with_schema_id(1)
+                            .with_fields(vec![
+                                NestedField::required(
+                                    2,
+                                    "raw",
+                                    Type::Primitive(PrimitiveType::String),
+                                )
+                                .into(),
+                            ])
+                            .build()
+                            .unwrap(),
+                    )
+                }
+                "path" => invalid.data_file_path = "other".into(),
+                _ => {
+                    invalid.statistics_blobs[0]
+                        .properties
+                        .insert("tokenizer".into(), "raw".into());
+                }
+            }
+            assert_eq!(
+                ArrowReader::segmented_term_count(&file_io, &invalid, "raw", &terms, true, true)
+                    .await
+                    .unwrap(),
+                None,
+                "{mutation}"
+            );
+        }
+
         let spec = all_terms_spec(&["rareneedle"]);
         let v1 = siglake_index::InvertedIndex::from_rows(rows.iter().map(String::as_str));
         let matching = v1.postings("rareneedle").unwrap().to_vec();
