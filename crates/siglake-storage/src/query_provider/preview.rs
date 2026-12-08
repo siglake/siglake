@@ -91,7 +91,7 @@ impl SiglakeStaticTableProvider {
             scan = scan.snapshot_id(id);
         }
         let scan = scan.build()?;
-        let (task, planning) = observe_reads(async {
+        let (task, mut planning) = observe_reads(async {
             let mut tasks = scan.plan_files().await?;
             let mut selected: Option<FileScanTask> = None;
             while let Some(task) = tasks.try_next().await? {
@@ -115,13 +115,67 @@ impl SiglakeStaticTableProvider {
         let Some(task) = task? else {
             return Ok((planning, None));
         };
-        let Some(prefix) = conjunctive_prefix(&task, take, maximum, prefix, scope) else {
-            return Ok((planning, None));
-        };
         let attribution = FileAttributionCollector::new(&self.table, std::iter::once(&task));
         attribution.observe(&task, FileAttributionOutcome::ReaderOpened);
         let file_rows = task.record_count.unwrap();
         let file_bytes = task.file_size_in_bytes;
+        if std::env::var("SIGLAKE_PREVIEW_READS").as_deref() == Ok("1") {
+            let requested = fields
+                .iter()
+                .map(|f| self.schema.field_with_name(f).cloned())
+                .collect::<std::result::Result<Vec<_>, _>>();
+            if let Ok(requested) = requested {
+                let schema = Arc::new(arrow::datatypes::Schema::new(requested));
+                let (batch, work) = observe_reads(iceberg::arrow::preview_sample::read(
+                    self.table.file_io(),
+                    &task,
+                    &schema,
+                    byte_limit / 3,
+                ))
+                .await;
+                planning.reads += work.reads;
+                planning.index += work.index;
+                if let Some(batch) = batch {
+                    let rows = batch.num_rows();
+                    let decoded = batch.get_array_memory_size();
+                    if rows <= maximum
+                        && decoded.saturating_mul(2).saturating_add(rows.div_ceil(8)) <= byte_limit
+                    {
+                        let filtered = filter(&batch).map_err(|e| {
+                            iceberg::Error::new(
+                                iceberg::ErrorKind::Unexpected,
+                                "sample predicate failed",
+                            )
+                            .with_source(e)
+                        })?;
+                        let full = filtered.num_rows() >= take;
+                        metrics::counter!("siglake_file_preview_samples_total",
+                            "outcome" => if full { "full" } else { "short" })
+                        .increment(1);
+                        let batches = if full {
+                            vec![filtered.slice(0, take)]
+                        } else {
+                            Vec::new()
+                        };
+                        return Ok((
+                            planning,
+                            Some(FilePreview {
+                                batches,
+                                rows,
+                                decoded,
+                                file_bytes,
+                                file_rows,
+                                io: iceberg::arrow::ScanMetrics::default(),
+                                attribution: attribution.snapshot(true),
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+        let Some(prefix) = conjunctive_prefix(&task, take, maximum, prefix, scope) else {
+            return Ok((planning, None));
+        };
         let ordinals = (0..file_rows.min(prefix as u64)).collect();
         // A short selection frequently comes from a small file with a small footer.
         // A larger footer is fetched on demand by the ordinary Parquet reader.
