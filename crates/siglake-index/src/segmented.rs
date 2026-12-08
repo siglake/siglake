@@ -351,6 +351,7 @@ impl SegmentedWriter {
         let mut blocks: Vec<BlockEntry> = Vec::new();
         let mut block = Vec::new();
         let mut block_terms: Vec<(&str, u32, u32)> = Vec::new();
+        let mut estimated_bytes = 2usize;
         let mut postings_cursor = 0u64; // within the group's postings section
         let mut block_postings_base = 0u64;
         for entry in entries {
@@ -358,15 +359,12 @@ impl SegmentedWriter {
             postings_cursor += u64::from(entry.2);
             // Cheap running estimate of the payload this block will encode to;
             // the exact size comes out of `encode_block`.
-            let estimate: usize = block_terms
-                .iter()
-                .map(|(term, _, _)| term.len() + 6)
-                .sum::<usize>()
-                + 2;
-            if estimate >= self.target_block_bytes {
+            estimated_bytes += entry.0.len() + 6;
+            if estimated_bytes >= self.target_block_bytes {
                 encode_block(&mut block, &block_terms);
                 blocks.push(self.flush_block(&block, dict_offset, block_postings_base));
                 block_terms.clear();
+                estimated_bytes = 2;
                 block_postings_base = postings_cursor;
             }
         }
@@ -406,20 +404,18 @@ impl SegmentedWriter {
         let mut raw_blocks: Vec<(Vec<u8>, u64, u64)> = Vec::new();
         let mut block = Vec::new();
         let mut block_terms: Vec<(&str, u32, u32)> = Vec::new();
+        let mut estimated_bytes = 2usize;
         let mut postings_cursor = 0u64;
         let mut block_postings_base = 0u64;
         for entry in entries {
             block_terms.push(entry);
             postings_cursor += u64::from(entry.2);
-            let estimate = block_terms
-                .iter()
-                .map(|(term, _, _)| term.len() + 6)
-                .sum::<usize>()
-                + 2;
-            if estimate >= self.target_block_bytes {
+            estimated_bytes += entry.0.len() + 6;
+            if estimated_bytes >= self.target_block_bytes {
                 encode_block(&mut block, &block_terms);
                 raw_blocks.push((block.clone(), block_postings_base, postings_cursor));
                 block_terms.clear();
+                estimated_bytes = 2;
                 block_postings_base = postings_cursor;
             }
         }
