@@ -1,12 +1,12 @@
 //! Atomic, source-identified publication of mapped Arrow IPC units.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Cursor;
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
+use arrow::buffer::Buffer;
 use arrow::compute::concat_batches;
-use arrow::ipc::reader::{read_footer_length, FileReader};
+use arrow::ipc::reader::{read_footer_length, FileDecoder};
 use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
@@ -203,13 +203,17 @@ impl TransactionAction for PublishReceipts {
 /// Check physical block bounds before the IPC reader allocates any buffers.
 /// Mapped fields are scalar or UTF-8. Dictionaries and compression need a
 /// separate decoded-memory admission contract.
-fn validate_blocks(ipc: &[u8]) -> Result<()> {
+fn checked_footer(ipc: &[u8]) -> Result<arrow::ipc::Footer<'_>> {
     let tail = ipc.len().checked_sub(10).context("truncated IPC file")?;
     let len = read_footer_length(ipc[tail..].try_into()?)?;
     let start = tail.checked_sub(len).context("invalid IPC footer length")?;
     let footer = arrow::ipc::root_as_footer(&ipc[start..tail])
         .map_err(|err| anyhow::anyhow!("invalid IPC footer: {err:?}"))?;
-    ensure!(footer.schema().is_some(), "missing IPC schema");
+    let fields = footer.schema().context("missing IPC schema")?;
+    ensure!(
+        fields.endianness().equals_to_target_endianness(),
+        "IPC source endianness differs from the target"
+    );
     ensure!(
         footer.dictionaries().is_none_or(|v| v.is_empty()),
         "dictionary IPC units must be decoded before import"
@@ -256,13 +260,12 @@ fn validate_blocks(ipc: &[u8]) -> Result<()> {
         previous_end = end;
     }
     ensure!(rows > 0, "empty IPC unit");
-    Ok(())
+    Ok(footer)
 }
 
-fn decode_unit(ipc: &[u8], schema: &SchemaRef, config: &IndexConfig) -> Result<Vec<RecordBatch>> {
-    validate_blocks(ipc)?;
-    let reader = FileReader::try_new(Cursor::new(ipc), None)?;
-    let fields = reader.schema();
+fn decode_unit(ipc: &Buffer, schema: &SchemaRef, config: &IndexConfig) -> Result<Vec<RecordBatch>> {
+    let footer = checked_footer(ipc)?;
+    let fields = arrow::ipc::convert::fb_to_schema(footer.schema().expect("validated IPC schema"));
     ensure!(
         fields.fields().len() == schema.fields().len(),
         "IPC field count differs from the index mapping"
@@ -277,9 +280,20 @@ fn decode_unit(ipc: &[u8], schema: &SchemaRef, config: &IndexConfig) -> Result<V
             got.data_type()
         );
     }
-    reader
-        .map(|r| {
-            let batch = r?;
+    let decoder = FileDecoder::new(Arc::new(fields), footer.version());
+    footer
+        .recordBatches()
+        .expect("validated IPC record batches")
+        .iter()
+        .map(|block| {
+            // The immutable input owns these bytes through retries and any
+            // array views. Bounds and row counts were checked above. The
+            // decoder retains its normal validation and alignment handling.
+            let length = block.metaDataLength() as usize + block.bodyLength() as usize;
+            let data = ipc.slice_with_length(block.offset() as usize, length);
+            let batch = decoder
+                .read_record_batch(block, &data)?
+                .context("expected IPC record batch")?;
             for (i, field) in schema.fields().iter().enumerate() {
                 let residual = i == config.doc_mapping.field_mappings.len();
                 if residual
@@ -321,7 +335,8 @@ fn decode_unit(ipc: &[u8], schema: &SchemaRef, config: &IndexConfig) -> Result<V
 struct Input {
     key: String,
     digest: String,
-    unit: BulkUnit,
+    name: String,
+    ipc: Buffer,
 }
 
 impl IcebergContext {
@@ -387,7 +402,12 @@ impl IcebergContext {
                     unit.name
                 );
             } else {
-                inputs.push(Input { key, digest, unit });
+                inputs.push(Input {
+                    key,
+                    digest,
+                    name: unit.name,
+                    ipc: Buffer::from_vec(unit.ipc),
+                });
             }
         }
         let ident = self.index_table_ident(index);
@@ -413,7 +433,7 @@ impl IcebergContext {
                         ensure!(
                             receipt.digest == input.digest,
                             "different payload for committed source unit {}",
-                            input.unit.name
+                            input.name
                         );
                         ack.rows += receipt.rows;
                     }
@@ -441,8 +461,8 @@ impl IcebergContext {
             let mut batches = Vec::new();
             let mut receipts = BTreeMap::new();
             for input in pending {
-                let decoded = decode_unit(&input.unit.ipc, &schema, &config)
-                    .with_context(|| format!("decode bulk unit {}", input.unit.name))?;
+                let decoded = decode_unit(&input.ipc, &schema, &config)
+                    .with_context(|| format!("decode bulk unit {}", input.name))?;
                 let rows = decoded.iter().map(|b| b.num_rows() as u64).sum::<u64>();
                 ack.rows += rows;
                 ack.appended_rows += rows;
@@ -496,5 +516,54 @@ impl IcebergContext {
                 Err(err) => last_error = Some(err),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::ipc::writer::FileWriter;
+    use arrow_array::{ArrayRef, TimestampMicrosecondArray};
+
+    #[test]
+    fn decoded_payload_shares_input_storage_and_handles_unaligned_blocks() -> Result<()> {
+        let config: IndexConfig = serde_json::from_value(serde_json::json!({
+            "index_id": "records",
+            "doc_mapping": {
+                "mode": "strict", "timestamp_field": "Timestamp",
+                "field_mappings": [
+                    {"name":"Timestamp","type":"datetime","required":true},
+                    {"name":"Body","type":"text","required":true}
+                ]
+            }
+        }))?;
+        let schema = config.to_arrow_schema();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![42]).with_timezone("+00:00"))
+                    as ArrayRef,
+                Arc::new(StringArray::from(vec!["immutable text"])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ],
+        )?;
+        let mut writer = FileWriter::try_new(Vec::new(), &schema)?;
+        writer.write(&batch)?;
+        let bytes = writer.into_inner()?;
+        for offset in [0, 1] {
+            let mut owned = vec![0; offset];
+            owned.extend_from_slice(&bytes);
+            let ipc = Buffer::from_vec(owned).slice(offset);
+            let address = ipc.as_ptr() as usize;
+            let decoded = decode_unit(&ipc, &schema, &config)?;
+            assert_eq!(decoded, [batch.clone()]);
+            let body = decoded[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert!((address..address + ipc.len()).contains(&(body.value_data().as_ptr() as usize)));
+        }
+        Ok(())
     }
 }
