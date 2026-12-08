@@ -75,3 +75,34 @@ from local tests. Do not import historical benchmark numbers as new results.
 Phrase positions, proximity, BM25, highlighting, fuzzy search and a Tantivy
 sidecar remain later decisions driven by measured requirements. Quickwit is
 not introduced as a second authoritative store.
+
+## Ingestion and search qualification for 0.5.0
+
+The one-billion-row load took 68,469.91 seconds from the archived start through
+confirmed final compaction. The matched-precision target is 2,454.24 seconds
+on 16 vCPUs and 64 GiB. The compacted baseline contains 530 Parquet files and
+no published Body postings. Its first 14 count queries produced 18 correct
+responses, 23 timeouts and one error across 42 attempts.
+
+| Work | Qualification |
+| --- | --- |
+| Publish mapped Arrow batches into object-backed Iceberg tables. Charge reading, mapping, staging, indexing and publication to the load. | Query all source rows after discarding the ingest process and staging files. Replay the same and partially overlapping units. Verify exact multiplicities, residual values and table identity across retries. |
+| Preserve sorted input when actual values satisfy the declared order. Group contiguous units to approach final file size during the first write. | Record final file sizes, temporal overlap, rewritten rows and bytes, commit retries, and time until a subsequent clean compaction pass. Repeat with unordered input and batches spanning partition boundaries. |
+| Share S3 transports and signers per configuration, and avoid opening manifests with proven-disjoint file membership. Reuse immutable liveness information during expiry. | Measure requests, bytes, commit wait, retained history, late-arriving appends, expiring credentials and unrelated table incarnations. |
+| Publish bounded Body postings with the snapshot for both append and rewrite. Selective reads fetch the blocks required by the query. | Census every live data file and its index coverage. Check each answer against the source, including phrase boundaries, exact counts and timestamp ties. Measure query latency, GETs, bytes, memory and CPU for each workload. |
+| Attribute CPU time and memory to the adapter, engine and catalog. Bound preparation, writer jobs and staging separately. | Compare matched 1M, 100M and then independent 1B runs. Record spill, cgroup memory peaks and compaction work during ingest and after the last acknowledgment. |
+
+Release qualification uses the original input file and a declared timestamp
+precision. The timed load starts before source conversion. Record last
+acknowledgment, visibility of all rows, last layout change and confirmed
+quiescence separately. Sampled peaks, current live bytes, total physical bytes
+including history, object counts and modeled costs retain their units and scope.
+
+For queries, record every cold and hot attempt, comparison settings, cache
+resets and source validation. Use all 57 comparison queries across three
+rounds with three attempts each. Preserve each timeout, error and incorrect
+answer. Report latency for individual queries alongside geometric means.
+Compare a candidate against a reference measured at the same scale, precision
+and resource limit. Bounds such as zero errors and full source coverage
+require equality. Report unavailable counters and unmeasured workloads
+explicitly.
