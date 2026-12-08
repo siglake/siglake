@@ -317,6 +317,7 @@ pub struct PuffinReader {
     input_file: InputFile,
     file_metadata: OnceCell<Arc<FileMetadata>>,
     cache_bypass: bool,
+    file_extent: Option<(u64, u64)>,
 }
 
 impl PuffinReader {
@@ -326,7 +327,14 @@ impl PuffinReader {
             input_file,
             file_metadata: OnceCell::new(),
             cache_bypass: false,
+            file_extent: None,
         }
+    }
+
+    /// Use lengths declared by the statistics file entry to plan footer reads.
+    pub(crate) fn with_file_extent(mut self, extent: Option<(u64, u64)>) -> Self {
+        self.file_extent = extent;
+        self
     }
 
     /// Bypass process-global immutable metadata and blob caches.
@@ -349,13 +357,15 @@ impl PuffinReader {
                 let input_file = self.input_file.clone();
                 let cache_path = path.clone();
                 let cache_bypass = self.cache_bypass;
+                let extent = self.file_extent;
                 metadata_debouncer()
                     .run(path, "puffin_metadata", move || async move {
                         if !cache_bypass && let Some(metadata) = metadata_cache_get(&cache_path) {
                             tokio::task::coop::consume_budget().await;
                             return Ok(metadata);
                         }
-                        let metadata = Arc::new(FileMetadata::read(&input_file).await?);
+                        let metadata =
+                            Arc::new(FileMetadata::read_with_extent(&input_file, extent).await?);
                         if !cache_bypass {
                             metadata_cache_put(cache_path, metadata.clone());
                         }

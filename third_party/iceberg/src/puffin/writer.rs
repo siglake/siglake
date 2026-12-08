@@ -293,6 +293,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_extent_saves_one_read_and_stale_sizes_remain_safe() {
+        let directory = TempDir::new().unwrap();
+        let input = write_puffin_file(
+            &directory,
+            vec![(blob_0(), CompressionCodec::None)],
+            HashMap::new(),
+        )
+        .await
+        .unwrap()
+        .to_input_file();
+        let size = input.metadata().await.unwrap().size;
+        let bytes = std::fs::read(input.location()).unwrap();
+        let payload =
+            u32::from_le_bytes(bytes[bytes.len() - 12..bytes.len() - 8].try_into().unwrap());
+        let footer = u64::from(payload) + 16;
+        let second = directory.path().join("second.puffin");
+        std::fs::write(&second, bytes).unwrap();
+        let cold_input = FileIO::new_with_fs()
+            .new_input(second.to_str().unwrap())
+            .unwrap();
+        let (expected, full) =
+            crate::io::read_observability::observe_reads(FileMetadata::read(&cold_input)).await;
+        let expected = expected.unwrap();
+        let (bound, reads) = crate::io::read_observability::observe_reads(
+            FileMetadata::read_with_extent(&input, Some((size, footer))),
+        )
+        .await;
+        assert_eq!(bound.unwrap(), expected);
+        assert_eq!(reads.reads + 1, full.reads);
+        assert_eq!(reads.footer + 4, full.footer);
+        for extent in [
+            (size + 1, footer),
+            (size, footer - 1),
+            (size, u64::MAX),
+            (0, 0),
+        ] {
+            assert_eq!(
+                FileMetadata::read_with_extent(&input, Some(extent))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_write_uncompressed_empty_file() {
         let temp_dir = TempDir::new().unwrap();
 

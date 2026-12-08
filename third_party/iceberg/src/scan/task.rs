@@ -37,6 +37,9 @@ pub type FileScanTaskStream = BoxStream<'static, Result<FileScanTask>>;
 pub struct StatisticsBlobReference {
     /// Statistics file path containing the candidate blob.
     pub statistics_path: String,
+    /// Committed object and footer lengths for a range read of the immutable footer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_extent: Option<(u64, u64)>,
     /// Blob type recorded in table metadata.
     pub blob_type: String,
     /// Blob properties used for data-file and column matching.

@@ -93,6 +93,9 @@ fn statistics_blobs_by_file(
                 .or_default()
                 .push(StatisticsBlobReference {
                     statistics_path: statistics.statistics_path.clone(),
+                    file_extent: u64::try_from(statistics.file_size_in_bytes)
+                        .ok()
+                        .zip(u64::try_from(statistics.file_footer_size_in_bytes).ok()),
                     blob_type: blob.r#type.clone(),
                     properties: blob.properties.clone(),
                 });

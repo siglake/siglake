@@ -400,6 +400,7 @@ impl ArrowReader {
             }
 
             let reader = PuffinReader::new(file_io.new_input(&reference.statistics_path)?)
+                .with_file_extent(reference.file_extent)
                 .with_cache_bypass(cache_bypass);
             let blob_metadata = reader
                 .file_metadata()
@@ -773,6 +774,7 @@ impl ArrowReader {
                 return Ok(Some(rows));
             }
             let reader = PuffinReader::new(file_io.new_input(&reference.statistics_path)?)
+                .with_file_extent(reference.file_extent)
                 .with_cache_bypass(cache_bypass);
             let Some(blob) = reader
                 .file_metadata()
@@ -947,6 +949,7 @@ impl ArrowReader {
                 continue;
             };
             let reader = PuffinReader::new(io.new_input(&reference.statistics_path)?)
+                .with_file_extent(reference.file_extent)
                 .with_cache_bypass(bypass);
             let metadata = reader.file_metadata().await?;
             let Some(blob) = metadata.blobs().iter().find(|b| {
@@ -1001,6 +1004,7 @@ impl ArrowReader {
                 continue;
             }
             let reader = PuffinReader::new(file_io.new_input(&reference.statistics_path)?)
+                .with_file_extent(reference.file_extent)
                 .with_cache_bypass(cache_bypass);
             let Some(blob) = reader
                 .file_metadata()
@@ -1339,6 +1343,7 @@ impl ArrowReader {
                 continue;
             }
             let reader = PuffinReader::new(file_io.new_input(&reference.statistics_path)?)
+                .with_file_extent(reference.file_extent)
                 .with_cache_bypass(cache_bypass);
             let blob_metadata = reader
                 .file_metadata()
@@ -2962,6 +2967,7 @@ mod tests {
         writer.close().await.unwrap();
 
         task.statistics_blobs = vec![StatisticsBlobReference {
+            file_extent: None,
             statistics_path: puffin_path,
             blob_type: "siglake-inverted-v1".to_string(),
             properties: properties
@@ -4437,6 +4443,7 @@ mod tests {
             .with_project_field_ids(vec![1])
             .with_case_sensitive(false)
             .with_statistics_blobs(vec![StatisticsBlobReference {
+                file_extent: None,
                 statistics_path: sidecar.clone(),
                 blob_type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
                 properties: blob_properties.clone(),
@@ -4562,6 +4569,7 @@ mod tests {
         let legacy = FileScanTask {
             field_bounds: vec![],
             statistics_blobs: vec![StatisticsBlobReference {
+                file_extent: None,
                 statistics_path: sidecar.clone(),
                 blob_type: "siglake-inverted-v1".to_string(),
                 properties: blob_properties.clone(),
@@ -4583,6 +4591,7 @@ mod tests {
         let seg1 = FileScanTask {
             field_bounds: vec![],
             statistics_blobs: vec![StatisticsBlobReference {
+                file_extent: None,
                 statistics_path: seg1_sidecar,
                 blob_type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
                 properties: blob_properties,
@@ -4607,6 +4616,7 @@ mod tests {
         let mismatched = FileScanTask {
             field_bounds: vec![],
             statistics_blobs: vec![StatisticsBlobReference {
+                file_extent: None,
                 statistics_path: other_sidecar,
                 blob_type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
                 properties: HashMap::from([

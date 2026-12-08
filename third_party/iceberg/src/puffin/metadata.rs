@@ -339,6 +339,56 @@ impl FileMetadata {
         )
         .await?;
 
+        Self::decode_footer(&footer_bytes, footer_payload_length)
+    }
+
+    /// Validate the real object extent, header, footer and declared payload
+    /// length. A missing or stale catalog extent falls back to normal parsing.
+    pub(crate) async fn read_with_extent(
+        input_file: &InputFile,
+        extent: Option<(u64, u64)>,
+    ) -> Result<FileMetadata> {
+        const MAX_HINT: u64 = 16 * 1024 * 1024;
+        let framing = u64::from(Self::FOOTER_STRUCT_LENGTH + Self::MAGIC_LENGTH);
+        let header_size = u64::from(Self::MAGIC_LENGTH);
+        let Some((size, footer)) = extent.filter(|&(size, footer)| {
+            footer >= framing && footer <= MAX_HINT && size.saturating_sub(footer) >= header_size
+        }) else {
+            return Self::read(input_file).await;
+        };
+        let reader = input_file.reader().await?;
+        let planned_payload = (footer - framing) as u32;
+        let read_header = async {
+            let value = reader.read_with_outcome(0..header_size).await?;
+            if value.fetched {
+                record_object_store_reads(
+                    ObjectStoreReadPhase::Footer,
+                    1,
+                    value.bytes.len() as u64,
+                );
+            }
+            Self::check_magic(&value.bytes)
+        };
+        let (metadata, header, bytes) = futures::join!(
+            input_file.metadata(),
+            read_header,
+            Self::read_footer_bytes(reader.as_ref(), size, planned_payload)
+        );
+        let actual_size = metadata?.size;
+        if actual_size != size {
+            return Self::read(input_file).await;
+        }
+        header?;
+        let bytes = bytes?;
+        let payload_offset = bytes.len() - usize::from(Self::FOOTER_STRUCT_LENGTH);
+        let encoded = u32::from_le_bytes(bytes[payload_offset..payload_offset + 4].try_into()?);
+        if encoded != planned_payload {
+            return Self::read(input_file).await;
+        }
+        Self::decode_footer(&bytes, encoded)
+    }
+
+    fn decode_footer(footer_bytes: &[u8], footer_payload_length: u32) -> Result<FileMetadata> {
         let magic_length = FileMetadata::MAGIC_LENGTH as usize;
         // check first four bytes of footer
         FileMetadata::check_magic(&footer_bytes[..magic_length])?;

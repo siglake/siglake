@@ -211,6 +211,7 @@ async fn write_sidecar(
     let range = blob.offset()..blob.offset() + blob.length();
     (
         StatisticsBlobReference {
+            file_extent: None,
             statistics_path: path,
             blob_type: BLOB_TYPE.to_string(),
             properties,
