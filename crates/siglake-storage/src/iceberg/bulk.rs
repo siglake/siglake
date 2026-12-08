@@ -279,6 +279,31 @@ fn checked_footer(ipc: &[u8]) -> Result<arrow::ipc::Footer<'_>> {
     Ok(footer)
 }
 
+/// Verify independent string values, including repeated external input. Reuse
+/// a validated value only after exact byte equality. The set borrows from one
+/// batch and has a fixed entry limit, even for a high-cardinality JSON field.
+fn validate_json_values(column: &StringArray, name: &str) -> Result<()> {
+    const MAX_CACHED_VALUES: usize = 1024;
+    let mut checked = datafusion::common::HashSet::<&str>::default();
+    let mut previous = None;
+    for value in column.iter().flatten() {
+        if previous == Some(value) {
+            continue;
+        }
+        previous = Some(value);
+        let cache = value.len() >= 64;
+        if cache && checked.contains(value) {
+            continue;
+        }
+        serde_json::from_str::<serde::de::IgnoredAny>(value)
+            .with_context(|| format!("invalid JSON in field {name}"))?;
+        if cache && checked.len() < MAX_CACHED_VALUES {
+            checked.insert(value);
+        }
+    }
+    Ok(())
+}
+
 fn decode_unit(ipc: &Buffer, schema: &SchemaRef, config: &IndexConfig) -> Result<Vec<RecordBatch>> {
     let footer = checked_footer(ipc)?;
     let fields = arrow::ipc::convert::fb_to_schema(footer.schema().expect("validated IPC schema"));
@@ -333,10 +358,7 @@ fn decode_unit(ipc: &Buffer, schema: &SchemaRef, config: &IndexConfig) -> Result
                             "lenient mapping requires a null residual column"
                         );
                     }
-                    for value in column.iter().flatten() {
-                        serde_json::from_str::<serde::de::IgnoredAny>(value)
-                            .with_context(|| format!("invalid JSON in field {}", field.name()))?;
-                    }
+                    validate_json_values(column, field.name())?;
                 }
             }
             // Reattach the canonical field IDs and check required fields for nulls.
@@ -530,6 +552,29 @@ mod tests {
     use super::*;
     use arrow::ipc::writer::FileWriter;
     use arrow_array::{ArrayRef, TimestampMicrosecondArray};
+
+    #[test]
+    fn repeated_json_still_validates_every_distinct_value_after_the_cache_fills() {
+        let prefix = "x".repeat(80);
+        let first = format!(r#"{{"field":"{prefix}"}}"#);
+        let mut values = vec![
+            Some(first.clone()),
+            None,
+            Some("[]".into()),
+            Some(first.clone()),
+        ];
+        for n in 0..1600 {
+            values.push(Some(format!(r#"{{"field":"{prefix}","n":{n}}}"#)));
+        }
+        values.push(Some(first.clone()));
+        validate_json_values(&StringArray::from(values.clone()), "payload").unwrap();
+        let mut broken = first;
+        broken.pop();
+        broken.push(']');
+        values.push(Some(broken));
+        let error = validate_json_values(&StringArray::from(values), "payload").unwrap_err();
+        assert!(error.to_string().contains("invalid JSON in field payload"));
+    }
 
     #[test]
     fn decoded_payload_shares_input_storage_and_handles_unaligned_blocks() -> Result<()> {
