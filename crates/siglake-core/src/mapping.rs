@@ -475,6 +475,7 @@ mod tests {
                     },
                 ],
                 timestamp_field: "event_time".into(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["host".into()],
                 default_search_fields: vec!["raw".into()],
             },

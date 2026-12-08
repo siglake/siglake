@@ -57,6 +57,7 @@ fn typed_template(template_id: &str, pattern: &str) -> IndexTemplate {
                 },
             ],
             timestamp_field: "event_time".into(),
+            parquet_plain_string_fields: None,
             tag_fields: vec!["host".into(), "service".into()],
             default_search_fields: vec!["raw".into()],
         },

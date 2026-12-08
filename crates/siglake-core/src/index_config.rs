@@ -284,6 +284,10 @@ pub struct DocMapping {
     pub field_mappings: Vec<FieldMapping>,
     /// Required event-time field.
     pub timestamp_field: String,
+    /// Text or JSON columns to store with plain Parquet encoding. An empty
+    /// list uses dictionaries. An omitted list inherits the deployment setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parquet_plain_string_fields: Option<Vec<String>>,
     /// Fields treated as low-cardinality tags for pruning.
     #[serde(default)]
     pub tag_fields: Vec<String>,
@@ -337,6 +341,8 @@ pub enum IndexConfigError {
     TimestampFieldMustBeDatetime(String),
     #[error("timestamp_field `{0}` must be required")]
     TimestampFieldMustBeRequired(String),
+    #[error("plain Parquet field `{0}` must be a declared text or JSON field or the residual attributes column")]
+    InvalidPlainStringField(String),
     #[error("tag field `{0}` does not name a declared field")]
     UnknownTagField(String),
     #[error("default search field `{0}` does not name a declared field")]
@@ -403,6 +409,19 @@ impl IndexConfig {
             return Err(IndexConfigError::TimestampFieldMustBeRequired(
                 self.doc_mapping.timestamp_field.clone(),
             ));
+        }
+
+        if let Some(fields) = &self.doc_mapping.parquet_plain_string_fields {
+            for name in fields {
+                if name == RESIDUAL_ATTRIBUTES_FIELD {
+                    continue;
+                }
+                if !declared.get(name.as_str()).is_some_and(|field| {
+                    matches!(field.field_type, FieldType::Text { .. } | FieldType::Json)
+                }) {
+                    return Err(IndexConfigError::InvalidPlainStringField(name.clone()));
+                }
+            }
         }
 
         for tag_field in &self.doc_mapping.tag_fields {
@@ -522,6 +541,7 @@ impl IndexConfig {
                     },
                 ],
                 timestamp_field: "timestamp".into(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec![
                     "host".into(),
                     "source".into(),
@@ -629,11 +649,43 @@ mod tests {
                     field("service", FieldType::Text { tokenizer: None }, false),
                 ],
                 timestamp_field: "timestamp".into(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["service".into()],
                 default_search_fields: vec!["message".into()],
             },
             retention: None,
             index_at_flush: None,
+        }
+    }
+
+    #[test]
+    fn parquet_plain_string_fields_validate_and_round_trip() {
+        let mut cfg = valid_config();
+        let old_json = serde_json::to_value(&cfg).unwrap();
+        assert!(old_json["doc_mapping"]
+            .get("parquet_plain_string_fields")
+            .is_none());
+        assert_eq!(
+            serde_json::from_value::<IndexConfig>(old_json).unwrap(),
+            cfg
+        );
+
+        cfg.doc_mapping
+            .field_mappings
+            .push(field("context", FieldType::Json, false));
+        for names in [vec![], vec!["message", "context", "attributes"]] {
+            cfg.doc_mapping.parquet_plain_string_fields =
+                Some(names.into_iter().map(str::to_owned).collect());
+            cfg.validate().unwrap();
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(serde_json::from_value::<IndexConfig>(json).unwrap(), cfg);
+        }
+        for name in ["timestamp", "unknown"] {
+            cfg.doc_mapping.parquet_plain_string_fields = Some(vec![name.to_owned()]);
+            assert_eq!(
+                cfg.validate(),
+                Err(IndexConfigError::InvalidPlainStringField(name.to_owned()))
+            );
         }
     }
 
@@ -805,6 +857,7 @@ mod tests {
                 mode: MappingMode::Dynamic,
                 field_mappings,
                 timestamp_field: "f0".into(),
+                parquet_plain_string_fields: None,
                 tag_fields: Vec::new(),
                 default_search_fields: Vec::new(),
             },
@@ -852,6 +905,7 @@ mod tests {
                     field("payload", FieldType::Json, false),
                 ],
                 timestamp_field: "timestamp".into(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["ok".into()],
                 default_search_fields: vec!["message".into()],
             },
@@ -991,6 +1045,7 @@ mod tests {
                     field("payload", FieldType::Json, false),
                 ],
                 timestamp_field: "timestamp".into(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["enabled".into()],
                 default_search_fields: vec!["message".into()],
             },

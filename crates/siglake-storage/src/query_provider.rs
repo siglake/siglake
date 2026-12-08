@@ -9512,6 +9512,7 @@ mod tests {
                     text_field("message"),
                 ],
                 timestamp_field: "ts".to_string(),
+                parquet_plain_string_fields: None,
                 tag_fields: Vec::new(),
                 default_search_fields: vec!["message".to_string()],
             },

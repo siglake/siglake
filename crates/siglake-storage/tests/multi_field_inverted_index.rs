@@ -76,6 +76,7 @@ fn logs_config() -> IndexConfig {
                 ),
             ],
             timestamp_field: "ts".to_string(),
+            parquet_plain_string_fields: None,
             tag_fields: vec!["service".to_string()],
             default_search_fields: vec!["message".to_string(), "title".to_string()],
         },

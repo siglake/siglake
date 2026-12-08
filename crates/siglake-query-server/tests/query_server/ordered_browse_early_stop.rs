@@ -367,6 +367,7 @@ async fn bare_browse_of_a_custom_event_time_index_is_newest_first() {
                 },
             ],
             timestamp_field: "ts".to_string(),
+            parquet_plain_string_fields: None,
             tag_fields: Vec::new(),
             default_search_fields: vec!["message".to_string()],
         },

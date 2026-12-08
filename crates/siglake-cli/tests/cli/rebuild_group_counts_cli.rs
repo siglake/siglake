@@ -72,6 +72,7 @@ fn config() -> IndexConfig {
                 field("bytes", FieldType::Long),
             ],
             timestamp_field: "timestamp".to_string(),
+            parquet_plain_string_fields: None,
             tag_fields: vec!["method".to_string()],
             default_search_fields: vec![],
         },

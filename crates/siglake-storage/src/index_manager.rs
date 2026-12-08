@@ -288,6 +288,7 @@ pub fn builtin_traces_template() -> IndexTemplate {
                 },
             ],
             timestamp_field: "timestamp".to_string(),
+            parquet_plain_string_fields: None,
             tag_fields: vec![
                 "service".to_string(),
                 "name".to_string(),
@@ -1371,6 +1372,7 @@ mod tests {
                     ),
                 ],
                 timestamp_field: "ts".to_string(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["service".to_string()],
                 default_search_fields: vec!["message".to_string()],
             },

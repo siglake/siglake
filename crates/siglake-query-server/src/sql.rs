@@ -13422,6 +13422,7 @@ mod tests {
                     ),
                 ],
                 timestamp_field: "ts".to_string(),
+                parquet_plain_string_fields: None,
                 tag_fields: Vec::new(),
                 default_search_fields: default_search_fields
                     .into_iter()
@@ -14138,6 +14139,7 @@ mod tests {
                     ),
                 ],
                 timestamp_field: "timestamp".to_string(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["region".to_string(), "Region".to_string()],
                 default_search_fields: Vec::new(),
             },
@@ -17985,6 +17987,7 @@ mod tests {
                     ),
                 ],
                 timestamp_field: "timestamp".to_string(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["level".to_string()],
                 default_search_fields: Vec::new(),
             },

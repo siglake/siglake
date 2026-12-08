@@ -62,6 +62,7 @@ fn index_config(id: &str) -> IndexConfig {
             // batch, so it is over the 4,096-entry INLINE ceiling and the wide
             // object is its only Tier-1 carrier — which is what makes a short
             // wide object visible end to end here.
+            parquet_plain_string_fields: None,
             tag_fields: vec!["host".to_string()],
             default_search_fields: vec![],
         },

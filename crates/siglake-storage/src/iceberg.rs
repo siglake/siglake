@@ -4052,6 +4052,39 @@ fn attributes_column_compression_from(configured: Option<&str>) -> Compression {
 mod attributes_compression_tests {
     use super::*;
 
+    #[test]
+    fn plain_string_fields_preserve_other_column_encodings() {
+        use arrow_schema::{DataType, Field, Schema};
+        let fields = [
+            ("large", DataType::LargeUtf8),
+            ("view", DataType::Utf8View),
+            ("text", DataType::Utf8),
+            ("tag", DataType::Utf8),
+            ("number", DataType::Int64),
+        ];
+        let schema = Schema::new(fields.map(|(name, ty)| Field::new(name, ty, true)).to_vec());
+        let names = ["large", "view", "text", "number", "missing"].map(str::to_owned);
+        let props = siglake_writer_properties(
+            &schema,
+            &names,
+            &[],
+            1024,
+            None,
+            vec![],
+            None,
+            vec![],
+            false,
+        );
+        for name in ["large", "view", "text"] {
+            let path = ColumnPath::from(name);
+            assert!(!props.dictionary_enabled(&path));
+            assert_eq!(props.encoding(&path), Some(Encoding::PLAIN));
+        }
+        for name in ["tag", "number", "missing"] {
+            assert!(props.dictionary_enabled(&ColumnPath::from(name)));
+        }
+    }
+
     /// `attributes` must compress at level 1 while everything else stays at 3.
     ///
     /// The two halves are equally load-bearing. Level 1 on `attributes` is the
@@ -4070,6 +4103,7 @@ mod attributes_compression_tests {
     fn attributes_compresses_at_level_one_and_nothing_else_does() {
         let props = siglake_writer_properties(
             &arrow_schema::Schema::empty(),
+            &[],
             &["host", "source"],
             1024,
             None,
@@ -5649,8 +5683,24 @@ mod sorted_time_encoding_tests {
     }
 }
 
+fn plain_string_fields_for_table(table: &Table) -> Result<Vec<String>> {
+    if let Some(fields) = loaded_table_index_config(table)?
+        .and_then(|config| config.doc_mapping.parquet_plain_string_fields)
+    {
+        return Ok(fields);
+    }
+    Ok(std::env::var("SIGLAKE_PARQUET_PLAIN_STRING_FIELDS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 fn siglake_writer_properties(
     schema: &arrow_schema::Schema,
+    plain_string_fields: &[String],
     bloom_columns: &[&str],
     max_row_group_rows: usize,
     raw_bloom_hex: Option<String>,
@@ -5697,16 +5747,15 @@ fn siglake_writer_properties(
         .set_column_encoding(ColumnPath::from("timestamp"), Encoding::DELTA_BINARY_PACKED);
     // Long, varied strings can compress more tightly as plain values. Apply
     // this choice only to named top-level strings in the current schema.
-    if let Ok(fields) = std::env::var("SIGLAKE_PARQUET_PLAIN_STRING_FIELDS") {
-        for name in fields.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if schema.field_with_name(name).is_ok_and(|f| {
-                matches!(f.data_type(), arrow_schema::DataType::Utf8 | arrow_schema::DataType::LargeUtf8)
-            }) {
-                let path = ColumnPath::new(vec![name.to_owned()]);
-                builder = builder
-                    .set_column_dictionary_enabled(path.clone(), false)
-                    .set_column_encoding(path, Encoding::PLAIN);
-            }
+    for name in plain_string_fields {
+        if schema
+            .field_with_name(name)
+            .is_ok_and(|field| field.data_type().is_string())
+        {
+            let path = ColumnPath::new(vec![name.clone()]);
+            builder = builder
+                .set_column_dictionary_enabled(path.clone(), false)
+                .set_column_encoding(path, Encoding::PLAIN);
         }
     }
     if mapped_sort_time_encoding() {
@@ -20103,6 +20152,8 @@ impl IcebergContext {
         }
         let batch = align_batch_to_table_schema(table, batch)?;
         let batch = sort_batch_to_table_order(table, batch)?;
+        let plain_strings = plain_string_fields_for_table(table)?;
+        let plain_strings = plain_strings.as_slice();
         let sorting_columns = table_sorting_columns(table, batch.schema().as_ref());
         let location_gen = DefaultLocationGenerator::new(table.metadata())
             .context("default location generator")?;
@@ -20191,6 +20242,7 @@ impl IcebergContext {
             let mut parquet_builder = ParquetWriterBuilder::new(
                 siglake_writer_properties(
                     batch.schema().as_ref(),
+                    plain_strings,
                     bloom_columns,
                     row_group_rows,
                     raw_bloom,
@@ -20308,6 +20360,7 @@ impl IcebergContext {
                     let mut parquet_builder = ParquetWriterBuilder::new(
                         siglake_writer_properties(
                             sub.schema().as_ref(),
+                            plain_strings,
                             bloom_columns,
                             row_group_rows,
                             raw_bloom,
@@ -22733,6 +22786,7 @@ impl IcebergContext {
         let mut parquet_builder = ParquetWriterBuilder::new(
             siglake_writer_properties(
                 arrow_schema.as_ref(),
+                &plain_string_fields_for_table(table)?,
                 bloom_columns,
                 row_group_rows,
                 None,
@@ -39134,6 +39188,7 @@ mod table_cache_incarnation_tests {
                 mode: MappingMode::Dynamic,
                 field_mappings,
                 timestamp_field: "ts".to_string(),
+                parquet_plain_string_fields: None,
                 tag_fields: vec!["service".to_string()],
                 default_search_fields: vec!["message".to_string()],
             },
@@ -41400,6 +41455,7 @@ mod predicate_count_tier_cost_measurement {
                         ),
                     ],
                     timestamp_field: "timestamp".to_string(),
+                    parquet_plain_string_fields: None,
                     tag_fields: vec!["method".to_string()],
                     default_search_fields: vec![],
                 },

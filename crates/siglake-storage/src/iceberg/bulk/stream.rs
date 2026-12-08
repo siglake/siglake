@@ -153,6 +153,7 @@ impl<'a> StreamWriter<'a> {
         let bloom = self.bloom.iter().map(String::as_str).collect::<Vec<_>>();
         let props = siglake_writer_properties(
             self.schema.as_ref(),
+            &plain_string_fields_for_table(self.table)?,
             &bloom,
             sampled_row_bytes(sample).map_or_else(
                 || target_row_group_rows_with_target(None, self.ice.target_row_group_bytes()),

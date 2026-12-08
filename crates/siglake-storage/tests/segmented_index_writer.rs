@@ -1972,6 +1972,7 @@ fn rolled_index_config(index_id: &str, columns: usize) -> IndexConfig {
             mode: MappingMode::Dynamic,
             field_mappings,
             timestamp_field: "timestamp".to_string(),
+            parquet_plain_string_fields: None,
             tag_fields: Vec::new(),
             default_search_fields: ROLLED_COLUMNS[..columns]
                 .iter()
