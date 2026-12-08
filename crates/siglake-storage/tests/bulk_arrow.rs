@@ -539,3 +539,75 @@ async fn multi_file_source_group_publishes_one_snapshot_and_replays_in_smaller_g
     assert_eq!(ice.snapshot_count_for(&ident).await?, before + 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn named_stream_replays_files_and_rolls_back_an_incomplete_group() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ice = IcebergContext::open(temp.path()).await?.with_tuning(
+        siglake_storage::iceberg::IcebergTuning {
+            segmented_index_at_flush: Some(true),
+            index_at_flush: Some(true),
+            ..Default::default()
+        },
+    );
+    let ident = ice.create_index(&config()).await?;
+    let (uuid, _) = ice.describe_bulk_target("records").await?;
+    let target = 16 * 1024 * 1024;
+    let before = ice.snapshot_count_for(&ident).await?;
+    let mut wrong_table = vec![Ok(unit("one", "a", "{}"))].into_iter().peekable();
+    assert!(ice
+        .append_bulk_stream_group(
+            "records",
+            uuid::Uuid::new_v4(),
+            "producer",
+            &mut wrong_table,
+            target,
+            2
+        )
+        .await
+        .is_err());
+    let mut incomplete = vec![
+        Ok(unit("one", "a", "{}")),
+        Err(anyhow::anyhow!("lost input")),
+    ]
+    .into_iter()
+    .peekable();
+    assert!(ice
+        .append_bulk_stream_group("records", uuid, "producer", &mut incomplete, target, 2)
+        .await
+        .is_err());
+    assert_eq!(ice.snapshot_count_for(&ident).await?, before);
+    let mut valid = vec![
+        Ok(unit("one", "a", "{}")),
+        Ok(unit("one", "a", "{}")),
+        Ok(unit("two", "b", "[]")),
+    ]
+    .into_iter()
+    .peekable();
+    let ack = ice
+        .append_bulk_stream_group("records", uuid, "producer", &mut valid, target, 2)
+        .await?
+        .unwrap();
+    assert_eq!((ack.units, ack.rows, ack.appended_rows), (2, 2, 2));
+    assert!(ice
+        .append_bulk_stream_group("records", uuid, "producer", &mut valid, target, 2)
+        .await?
+        .is_none());
+    let published = ice.snapshot_count_for(&ident).await?;
+    let data = temp.path().join("one");
+    std::fs::write(&data, unit("one", "a", "{}").ipc)?;
+    let (retry, _) = ice
+        .append_bulk_file_group("records", uuid, "producer", &[data], target, 2)
+        .await?;
+    assert_eq!((retry.rows, retry.appended_rows), (1, 0));
+    let mut changed = vec![Ok(unit("two", "changed", "[]"))]
+        .into_iter()
+        .peekable();
+    assert!(ice
+        .append_bulk_stream_group("records", uuid, "producer", &mut changed, target, 2)
+        .await
+        .is_err());
+    assert_eq!(ice.snapshot_count_for(&ident).await?, published);
+    assert_eq!(stored(&ice).await?.len(), 2);
+    Ok(())
+}

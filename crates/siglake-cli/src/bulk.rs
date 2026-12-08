@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -13,7 +13,7 @@ pub struct Args {
     #[arg(long)]
     index: String,
     /// Print the target identity and mapped Arrow schema.
-    #[arg(long,conflicts_with_all=["source","table_uuid","inputs"])]
+    #[arg(long,conflicts_with_all=["source","table_uuid","inputs","unit_stdin"])]
     describe: bool,
     /// Stable source name. The filename identifies a unit within this source.
     #[arg(long, required_unless_present = "describe")]
@@ -39,9 +39,104 @@ pub struct Args {
     catalog_uri: Option<String>,
     #[arg(long)]
     namespace: Option<String>,
+    /// Read bounded named IPC files from stdin. Each JSON line {"name":"...","bytes":N}
+    /// precedes exactly N IPC bytes. Finish with a JSON line {"end":unit_count} and EOF.
+    #[arg(long, requires = "target_file_mib", conflicts_with = "inputs")]
+    unit_stdin: bool,
     /// Uncompressed Arrow IPC files named by the source's stable unit IDs.
-    #[arg(value_name="FILE",required_unless_present="describe",num_args=1..)]
+    #[arg(value_name="FILE",required_unless_present_any=["describe","unit_stdin"],num_args=1..)]
     inputs: Vec<PathBuf>,
+}
+
+struct FramedUnits<R> {
+    reader: R,
+    units: u64,
+    finished: bool,
+}
+
+impl<R: BufRead> FramedUnits<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            units: 0,
+            finished: false,
+        }
+    }
+
+    fn frame(&mut self) -> Result<Option<BulkUnit>> {
+        const HEADER_LIMIT: usize = 4096;
+        let mut header = Vec::new();
+        self.reader
+            .by_ref()
+            .take((HEADER_LIMIT + 1) as u64)
+            .read_until(b'\n', &mut header)?;
+        ensure!(
+            !header.is_empty() && header.len() <= HEADER_LIMIT && header.last() == Some(&b'\n'),
+            "truncated or oversized IPC stream header"
+        );
+        let value: serde_json::Value = serde_json::from_slice(&header)?;
+        let fields = value
+            .as_object()
+            .context("expected an IPC stream header object")?;
+        if let Some(end) = fields.get("end") {
+            ensure!(
+                fields.len() == 1 && end.as_u64() == Some(self.units),
+                "incorrect final IPC unit count"
+            );
+            ensure!(
+                self.reader.fill_buf()?.is_empty(),
+                "unexpected data after final IPC stream header"
+            );
+            return Ok(None);
+        }
+        ensure!(fields.len() == 2, "expected IPC unit name and byte length");
+        let name = fields
+            .get("name")
+            .and_then(|name| name.as_str())
+            .context("missing IPC unit name")?;
+        ensure!(
+            !name.is_empty() && name.len() <= 1024,
+            "invalid IPC unit name"
+        );
+        let size = fields
+            .get("bytes")
+            .and_then(|bytes| bytes.as_u64())
+            .context("invalid IPC unit byte length")?;
+        ensure!(
+            size > 0 && size <= MAX_UNIT_BYTES as u64,
+            "IPC stream unit exceeds limit or is empty"
+        );
+        let mut ipc = vec![0; size as usize];
+        self.reader
+            .read_exact(&mut ipc)
+            .with_context(|| format!("truncated IPC unit {name}"))?;
+        self.units += 1;
+        Ok(Some(BulkUnit {
+            name: name.to_owned(),
+            ipc,
+        }))
+    }
+}
+
+impl<R: BufRead> Iterator for FramedUnits<R> {
+    type Item = Result<BulkUnit>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        match self.frame() {
+            Ok(Some(unit)) => Some(Ok(unit)),
+            Ok(None) => {
+                self.finished = true;
+                None
+            }
+            Err(err) => {
+                self.finished = true;
+                Some(Err(err))
+            }
+        }
+    }
 }
 
 pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
@@ -67,6 +162,24 @@ pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
     let source = args.source.context("missing source")?;
     let uuid = args.table_uuid.context("missing table UUID")?;
     if let Some(target) = args.target_file_mib {
+        if args.unit_stdin {
+            let source_stream = std::io::stdin();
+            let mut units = FramedUnits::new(source_stream.lock()).peekable();
+            while let Some(ack) = ice
+                .append_bulk_stream_group(
+                    &args.index,
+                    uuid,
+                    &source,
+                    &mut units,
+                    target as usize * 1024 * 1024,
+                    args.files_per_commit.unwrap_or(1) as usize,
+                )
+                .await?
+            {
+                println!("{}", serde_json::to_string(&ack)?);
+            }
+            return Ok(());
+        }
         let mut paths = args.inputs.as_slice();
         while !paths.is_empty() {
             let (ack, consumed) = ice
@@ -130,4 +243,35 @@ pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
         println!("{}", serde_json::to_string(&ack)?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod frames_tests {
+    use super::*;
+
+    #[test]
+    fn reads_exact_payload_then_checks_the_end_count() {
+        let mut input = FramedUnits::new(
+            &b"{\"bytes\":4,\"name\":\"a\"}\nfoo\n{\"name\":\"b\",\"bytes\":1}\nx{\"end\":2}\n"[..],
+        );
+        assert_eq!(input.next().unwrap().unwrap().ipc, b"foo\n");
+        assert_eq!(input.next().unwrap().unwrap().name, "b");
+        assert!(input.next().is_none());
+    }
+
+    #[test]
+    fn rejects_truncated_oversized_and_extra_input() {
+        for bytes in [
+            &b""[..],
+            b"{\"end\":1}\n",
+            b"{\"end\":0}\nx",
+            b"{\"name\":\"a\",\"bytes\":7}\nshort",
+            b"{\"name\":\"a\",\"bytes\":134217729}\n",
+            b"{\"name\":\"a\",\"bytes\":1}\nx",
+        ] {
+            let mut frames = FramedUnits::new(bytes);
+            assert!(frames.by_ref().any(|unit| unit.is_err()));
+            assert!(frames.next().is_none());
+        }
+    }
 }

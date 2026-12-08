@@ -378,7 +378,240 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[derive(Clone, Copy)]
+struct Targets {
+    bytes: usize,
+    files: usize,
+}
+
+impl Targets {
+    fn new(index: &str, source: &str, bytes: usize, files: usize) -> Result<Self> {
+        validate_index_id(index)?;
+        ensure!(
+            !source.is_empty() && source.len() <= 1024,
+            "invalid source name"
+        );
+        ensure!(
+            (1..=MAX_FILE_TARGET).contains(&bytes),
+            "invalid streaming bulk file target"
+        );
+        ensure!(
+            (1..=8).contains(&files),
+            "expected 1 to 8 files per bulk transaction"
+        );
+        Ok(Self { bytes, files })
+    }
+}
+
+struct SourceUnits<'a, I> {
+    source: &'a str,
+    units: I,
+    // Known filenames permit parallel receipt lookups without reading IPC ahead.
+    files: &'a [SourceFile<'a>],
+    loaded: super::Shards,
+}
+
+enum Publication {
+    Durable(BulkAck, usize),
+    Unacknowledged(Vec<String>, anyhow::Error, usize),
+}
+
+impl StreamWriter<'_> {
+    fn needs_legacy_index(&self) -> bool {
+        let segmented = self.ice.tuning.segmented_index_at_flush.unwrap_or_else(|| {
+            segmented_index_writes_enabled_from(
+                std::env::var("SIGLAKE_SEGMENTED_INDEX_AT_FLUSH")
+                    .ok()
+                    .as_deref(),
+            )
+        });
+        let legacy = !segmented && !self.index_columns.is_empty();
+        #[cfg(feature = "experimental-exact-point-rollup")]
+        let legacy =
+            legacy || exact_point_experiment_namespace(self.table.identifier().namespace());
+        legacy
+    }
+
+    async fn consume<I>(
+        mut self,
+        config: &IndexConfig,
+        input: SourceUnits<'_, I>,
+        targets: Targets,
+    ) -> Result<Publication>
+    where
+        I: Iterator<Item = Result<BulkUnit>>,
+    {
+        let mapping = self
+            .table
+            .metadata()
+            .properties()
+            .get(DOC_MAPPING_PROPERTY_KEY)
+            .context("missing index mapping")?
+            .clone();
+        let schema = config.to_arrow_schema();
+        let mut loaded = input.loaded;
+        let mut receipts = BTreeMap::new();
+        let mut digests = HashMap::new();
+        let mut bytes = 0;
+        let mut consumed = 0;
+        let mut ack = BulkAck {
+            table_uuid: self.table.metadata().uuid(),
+            units: 0,
+            rows: 0,
+            appended_rows: 0,
+        };
+        for unit in input.units.take(MAX_UNITS) {
+            let BulkUnit { name, ipc } = unit?;
+            ensure!(
+                !name.is_empty() && name.len() <= 1024,
+                "invalid bulk unit name"
+            );
+            ensure!(
+                ipc.len() <= MAX_UNIT_BYTES,
+                "IPC unit exceeds {MAX_UNIT_BYTES} bytes"
+            );
+            let key = if let Some(file) = input.files.get(consumed) {
+                if consumed % RECEIPT_LOOKAHEAD == 0 {
+                    let missing = input.files[consumed..]
+                        .iter()
+                        .take(RECEIPT_LOOKAHEAD)
+                        .map(|f| f.key.as_str())
+                        .filter(|k| !loaded.contains_key(&k[..2]));
+                    loaded.extend(pages(self.table, missing).await?);
+                }
+                file.key.clone()
+            } else {
+                let key = unit_key(input.source, &name);
+                if !loaded.contains_key(&key[..2]) {
+                    loaded.extend(pages(self.table, std::iter::once(key.as_str())).await?);
+                }
+                key
+            };
+            consumed += 1;
+            bytes += ipc.len() as u64;
+            let digest = sha(&ipc);
+            if let Some(prior) = digests.insert(key.clone(), digest.clone()) {
+                ensure!(
+                    prior == digest,
+                    "different payload for duplicate source unit {name}"
+                );
+            } else {
+                ack.units += 1;
+                if let Some(committed) = loaded[&key[..2]].get(&key) {
+                    ensure!(
+                        committed.digest == digest,
+                        "different payload for committed source unit {name}"
+                    );
+                    ack.rows += committed.rows;
+                } else {
+                    let batches =
+                        decode_unit(&arrow::buffer::Buffer::from_vec(ipc), &schema, config)
+                            .with_context(|| format!("decode bulk unit {name}"))?;
+                    let rows = batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
+                    for batch in batches {
+                        self.write(batch).await?;
+                    }
+                    ack.rows += rows;
+                    ack.appended_rows += rows;
+                    receipts.insert(key, Receipt { digest, rows });
+                }
+            }
+            let written = self.bytes_written();
+            if targets.files > 1 && written.saturating_sub(self.closed_bytes) >= targets.bytes {
+                self.close_run().await?;
+            }
+            if (targets.files == 1 && written >= targets.bytes)
+                || (targets.files > 1 && self.files.len() >= targets.files)
+                || self.finished_index_bytes >= MAX_FINISHED_INDEX_BYTES
+                || self.run.as_ref().is_some_and(|r| {
+                    self.finished_index_bytes
+                        .saturating_add(r.writer.current_index_size())
+                        >= MAX_OPEN_INDEX_BYTES
+                })
+                || bytes >= max_staged_input(targets.bytes)
+            {
+                break;
+            }
+        }
+        if receipts.is_empty() {
+            return Ok(Publication::Durable(ack, consumed));
+        }
+        let keys = receipts.keys().cloned().collect();
+        let proof = PublishReceipts {
+            units: receipts,
+            mapping,
+            schema_id: self.table.metadata().current_schema_id(),
+            promoted: promotion_properties(self.table),
+        };
+        Ok(match self.publish(proof).await {
+            Ok(()) => Publication::Durable(ack, consumed),
+            Err(err) => Publication::Unacknowledged(keys, err, consumed),
+        })
+    }
+}
+
 impl IcebergContext {
+    /// Consume one bounded transaction from a single-pass source. After an error
+    /// the caller can replay the immutable source from its last durable ACK.
+    pub async fn append_bulk_stream_group<I>(
+        &self,
+        index: &str,
+        uuid: uuid::Uuid,
+        source: &str,
+        units: &mut std::iter::Peekable<I>,
+        target: usize,
+        files_per_commit: usize,
+    ) -> Result<Option<BulkAck>>
+    where
+        I: Iterator<Item = Result<BulkUnit>>,
+    {
+        let limits = Targets::new(index, source, target, files_per_commit)?;
+        if units.peek().is_none() {
+            return Ok(None);
+        }
+        let table = self
+            .load_append_target(&self.index_table_ident(index), Some(&uuid.to_string()))
+            .await?;
+        let config = index_config_from_table(index, &table)?.context("missing mapped index")?;
+        let writer = StreamWriter::new(self, &table, &config)?;
+        if writer.needs_legacy_index() {
+            let mut group = Vec::new();
+            let mut size = 0;
+            while let Some(next) = units.peek() {
+                if let Ok(unit) = next {
+                    if !group.is_empty() && unit.ipc.len() > MAX_COMMIT_BYTES - size {
+                        break;
+                    }
+                }
+                let unit = units.next().expect("peeked unit")?;
+                ensure!(
+                    unit.ipc.len() <= MAX_UNIT_BYTES,
+                    "IPC unit exceeds {MAX_UNIT_BYTES} bytes"
+                );
+                size += unit.ipc.len();
+                group.push(unit);
+                if group.len() == MAX_UNITS {
+                    break;
+                }
+            }
+            return Ok(Some(
+                self.append_bulk_units(index, uuid, source, group).await?,
+            ));
+        }
+        let input = SourceUnits {
+            source,
+            units,
+            files: &[],
+            loaded: super::Shards::new(),
+        };
+        match writer.consume(&config, input, limits).await? {
+            Publication::Durable(ack, _) => Ok(Some(ack)),
+            Publication::Unacknowledged(_, err, _) => {
+                Err(err.context("source transaction unacknowledged. Replay the immutable source"))
+            }
+        }
+    }
+
     /// Stage consecutive source files up to the compressed output target, then
     /// publish Parquet, indexes and source receipts together. Returns the number
     /// of input paths consumed, including identical or previously committed units.
@@ -406,19 +639,8 @@ impl IcebergContext {
         target: usize,
         files_per_commit: usize,
     ) -> Result<(BulkAck, usize)> {
-        ensure!(
-            (1..=8).contains(&files_per_commit),
-            "expected 1 to 8 files per bulk transaction"
-        );
-        validate_index_id(index)?;
-        ensure!(
-            !source.is_empty() && source.len() <= 1024,
-            "invalid source name"
-        );
-        ensure!(
-            !paths.is_empty() && (1..=MAX_FILE_TARGET).contains(&target),
-            "invalid streaming bulk target or empty input"
-        );
+        let limits = Targets::new(index, source, target, files_per_commit)?;
+        ensure!(!paths.is_empty(), "empty bulk input");
         let inputs = paths
             .iter()
             .take(MAX_UNITS)
@@ -445,18 +667,8 @@ impl IcebergContext {
         loop {
             let table = self.load_append_target(&ident, Some(&uuid_str)).await?;
             let cfg = index_config_from_table(index, &table)?.context("missing mapped index")?;
-            let mut writer = StreamWriter::new(self, &table, &cfg)?;
-            let segmented = self.tuning.segmented_index_at_flush.unwrap_or_else(|| {
-                segmented_index_writes_enabled_from(
-                    std::env::var("SIGLAKE_SEGMENTED_INDEX_AT_FLUSH")
-                        .ok()
-                        .as_deref(),
-                )
-            });
-            let legacy = !segmented && !writer.index_columns.is_empty();
-            #[cfg(feature = "experimental-exact-point-rollup")]
-            let legacy = legacy || exact_point_experiment_namespace(table.identifier().namespace());
-            if legacy {
+            let writer = StreamWriter::new(self, &table, &cfg)?;
+            if writer.needs_legacy_index() {
                 // Preserve the configured footer index or experimental rollup format.
                 let mut units = Vec::new();
                 let mut size = 0;
@@ -475,12 +687,6 @@ impl IcebergContext {
                 let n = units.len();
                 return Ok((self.append_bulk_units(index, uuid, source, units).await?, n));
             }
-            let mapping = table
-                .metadata()
-                .properties()
-                .get(DOC_MAPPING_PROPERTY_KEY)
-                .context("missing index mapping")?
-                .clone();
             let mut loaded = super::Shards::new();
             if let Some((previous_keys, err)) = previous.take() {
                 let keys: Vec<String> = previous_keys;
@@ -492,95 +698,23 @@ impl IcebergContext {
                     return Err(err);
                 }
             }
-            let schema = cfg.to_arrow_schema();
-            let mut receipts = BTreeMap::new();
-            let mut digests = HashMap::new();
-            let mut bytes = 0;
-            let mut consumed = 0;
-            let mut ack = BulkAck {
-                table_uuid: uuid,
-                units: 0,
-                rows: 0,
-                appended_rows: 0,
+            let sources = &inputs[..limit];
+            let units = sources.iter().map(|input| {
+                Ok(BulkUnit {
+                    name: input.name.to_owned(),
+                    ipc: read_file(input.path)?,
+                })
+            });
+            let input = SourceUnits {
+                source,
+                units,
+                files: sources,
+                loaded,
             };
-            'read_units: for chunk in inputs[..limit].chunks(RECEIPT_LOOKAHEAD) {
-                let missing = chunk
-                    .iter()
-                    .map(|f| f.key.as_str())
-                    .filter(|key| !loaded.contains_key(&key[..2]));
-                loaded.extend(pages(&table, missing).await?);
-                for input in chunk {
-                    let ipc = read_file(input.path)?;
-                    bytes += ipc.len() as u64;
-                    consumed += 1;
-                    let digest = sha(&ipc);
-                    if let Some(prior) = digests.insert(input.key.as_str(), digest.clone()) {
-                        ensure!(
-                            prior == digest,
-                            "different payload for duplicate source unit {}",
-                            input.name
-                        );
-                        if bytes >= max_staged_input(target) {
-                            break 'read_units;
-                        }
-                        continue;
-                    }
-                    ack.units += 1;
-                    if let Some(committed) =
-                        loaded.get(&input.key[..2]).and_then(|p| p.get(&input.key))
-                    {
-                        ensure!(
-                            committed.digest == digest,
-                            "different payload for committed source unit {}",
-                            input.name
-                        );
-                        ack.rows += committed.rows;
-                    } else {
-                        let batches =
-                            decode_unit(&arrow::buffer::Buffer::from_vec(ipc), &schema, &cfg)
-                                .with_context(|| format!("decode bulk unit {}", input.name))?;
-                        let rows = batches.iter().map(|b| b.num_rows() as u64).sum::<u64>();
-                        for batch in batches {
-                            writer.write(batch).await?;
-                        }
-                        ack.rows += rows;
-                        ack.appended_rows += rows;
-                        receipts.insert(input.key.clone(), Receipt { digest, rows });
-                    }
-                    let written = writer.bytes_written();
-                    if files_per_commit > 1 && written.saturating_sub(writer.closed_bytes) >= target
-                    {
-                        writer.close_run().await?;
-                    }
-                    if (files_per_commit == 1 && written >= target)
-                        || (files_per_commit > 1 && writer.files.len() >= files_per_commit)
-                        || writer.finished_index_bytes >= MAX_FINISHED_INDEX_BYTES
-                        || writer.run.as_ref().is_some_and(|r| {
-                            writer
-                                .finished_index_bytes
-                                .saturating_add(r.writer.current_index_size())
-                                >= MAX_OPEN_INDEX_BYTES
-                        })
-                        || bytes >= max_staged_input(target)
-                    {
-                        break 'read_units;
-                    }
-                }
-            }
-            if receipts.is_empty() {
-                return Ok((ack, consumed));
-            }
-            let pending = receipts.keys().cloned().collect::<Vec<_>>();
-            let proof = PublishReceipts {
-                units: receipts,
-                mapping,
-                schema_id: table.metadata().current_schema_id(),
-                promoted: promotion_properties(&table),
-            };
-            match writer.publish(proof).await {
-                Ok(()) => return Ok((ack, consumed)),
-                Err(err) => {
-                    previous = Some((pending, err));
+            match writer.consume(&cfg, input, limits).await? {
+                Publication::Durable(ack, consumed) => return Ok((ack, consumed)),
+                Publication::Unacknowledged(keys, err, consumed) => {
+                    previous = Some((keys, err));
                     limit = consumed;
                 }
             }
