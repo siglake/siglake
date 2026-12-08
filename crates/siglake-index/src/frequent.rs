@@ -2,6 +2,8 @@
 //! The first populated row group selects candidates. Every subsequent group
 //! contributes to those same candidates, including rows with no indexed words.
 
+pub mod facets;
+
 use std::collections::BTreeMap;
 
 use base64::Engine;
@@ -24,6 +26,7 @@ const MAX_MASKS: usize = 512;
 
 #[derive(Clone, Debug, Default)]
 pub struct FrequencyBuilder {
+    pub facets: Option<facets::Builder>,
     terms: Vec<String>,
     counts: Vec<u64>,
     max_tf: Option<Vec<u32>>,
@@ -59,13 +62,14 @@ impl FrequencyBuilder {
         store_max_tf: bool,
         inspect: impl FnMut(&str, Option<(&mut [u64], u64)>) -> Option<(u32, u32)>,
     ) {
-        self.add_weighted(n, None, candidates, store_max_tf, inspect);
+        self.add_weighted(n, None, None, candidates, store_max_tf, inspect);
     }
 
     pub(crate) fn add_weighted<'a>(
         &mut self,
         n: u32,
         weights: Option<&[u32]>,
+        classes: Option<&[u32]>,
         candidates: impl Iterator<Item = (&'a str, u32)>,
         store_max_tf: bool,
         mut inspect: impl FnMut(&str, Option<(&mut [u64], u64)>) -> Option<(u32, u32)>,
@@ -110,6 +114,15 @@ impl FrequencyBuilder {
                 }
             }
         }
+        if let Some(facets) = self.facets.as_mut() {
+            if row_masks
+                .as_deref()
+                .and_then(|masks| facets.add_masks(n, masks, classes))
+                .is_none()
+            {
+                self.facets = None;
+            }
+        }
         if let (Some(counts), Some(row_masks)) = (&mut self.masks, row_masks) {
             for (i, mask) in row_masks.into_iter().enumerate() {
                 *counts.entry(mask).or_default() += weights.map_or(1, |w| u64::from(w[i]));
@@ -120,6 +133,10 @@ impl FrequencyBuilder {
             }
         }
         self.rows += u64::from(n);
+    }
+
+    pub fn facet_property(&self, field: i32) -> Option<String> {
+        self.facets.as_ref()?.encode(field, self.rows, &self.terms)
     }
 
     pub fn finish(self, field: i32) -> Option<String> {

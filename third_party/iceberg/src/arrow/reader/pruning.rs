@@ -806,11 +806,11 @@ impl ArrowReader {
         Ok(None)
     }
 
-    fn position_property<'a>(
+    fn bound_position_properties<'a>(
         task: &'a FileScanTask,
         column: &str,
         key: &str,
-    ) -> Option<(&'a str, i32, u64)> {
+    ) -> Option<(&'a HashMap<String, String>, i32, u64)> {
         if !siglake_index::frequent::enabled()
             || !task.deletes.is_empty()
             || task.start != 0
@@ -831,11 +831,64 @@ impl ArrowReader {
                 )
                 && r.properties.contains_key(key)
         })?;
-        Some((reference.properties.get(key)?.as_str(), field, rows))
+        Some((&reference.properties, field, rows))
+    }
+
+    fn position_property<'a>(
+        task: &'a FileScanTask,
+        column: &str,
+        key: &str,
+    ) -> Option<(&'a str, i32, u64)> {
+        let (properties, field, rows) = Self::bound_position_properties(task, column, key)?;
+        Some((properties.get(key)?.as_str(), field, rows))
     }
 
     fn position_summary<'a>(task: &'a FileScanTask, column: &str) -> Option<(&'a str, i32, u64)> {
         Self::position_property(task, column, siglake_index::frequent::PROPERTY)
+    }
+
+    /// Fixed-width UTC bucket counts from the complete catalog-bound joint summary.
+    pub fn position_time_counts(
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        time_id: i32,
+        width: i64,
+        origin: i64,
+    ) -> Option<std::collections::BTreeMap<i64, u64>> {
+        let (properties, field, rows) =
+            Self::bound_position_properties(task, column, siglake_index::frequent::facets::PROPERTY)?;
+        siglake_index::frequent::facets::time_counts(
+            properties.get(siglake_index::frequent::facets::PROPERTY)?,
+            properties.get(siglake_index::frequent::PROPERTY)?,
+            field,
+            rows,
+            predicate,
+            time_id,
+            width,
+            origin,
+        )
+    }
+
+    /// Exact counts by a bounded set of string fields, with optional IN predicates.
+    pub fn position_facet_counts(
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        groups: &[i32],
+        equals: &[(i32, Vec<String>)],
+    ) -> Option<std::collections::BTreeMap<Vec<Option<String>>, u64>> {
+        let (properties, field, rows) =
+            Self::bound_position_properties(task, column, siglake_index::frequent::facets::PROPERTY)?;
+        siglake_index::frequent::facets::group_counts(
+            properties.get(siglake_index::frequent::facets::PROPERTY)?,
+            properties.get(siglake_index::frequent::PROPERTY)?,
+            field,
+            rows,
+            predicate,
+            groups,
+            equals,
+        )
     }
 
     /// Exact distinct-document frequency and maximum within-document term
@@ -1141,6 +1194,65 @@ impl ArrowReader {
         })
     }
 
+    /// Resolve complete group frequencies using only the immutable catalog binding.
+    pub fn catalog_position_group_counts(
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+    ) -> Option<Vec<(u32, u64)>> {
+        use siglake_index::positions::phrases;
+        if phrases::groups_enabled()
+            && matches!(predicate, siglake_index::positions::Predicate::Phrase(_))
+            && let Some((phrase, field, rows)) =
+                Self::position_property(task, column, phrases::PROPERTY)
+            && let Some((groups, _, _)) =
+                Self::position_property(task, column, phrases::GROUPS_PROPERTY)
+            && let Some(counts) = phrases::group_counts(phrase, groups, field, rows, predicate)
+        {
+            return Some(counts);
+        }
+        None
+    }
+
+    /// Exact per-group match cardinalities, sharing the file binding, range
+    /// requests and dictionary across the entire aggregation.
+    pub async fn positional_group_counts(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        cache_bypass: bool,
+    ) -> Result<Option<Vec<(u32, u64)>>> {
+        if let Some(counts) = Self::catalog_position_group_counts(task, column, predicate) {
+            return Ok(Some(counts));
+        }
+        let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
+        else {
+            return Ok(None);
+        };
+        let spec = RawPruneSpec {
+            all_terms: predicate.all_terms(),
+            ..Default::default()
+        };
+        let domain =
+            SegmentedDomain::PositionGroupCounts(binding.records, &binding.layout, predicate);
+        let (outcome, _) = segmented_read(
+            file_io,
+            &binding.path,
+            &binding.blob,
+            domain,
+            None,
+            &spec,
+            cache_bypass,
+        )
+        .await?;
+        Ok(if let SegmentedOutcome::GroupCounts(counts) = outcome {
+            Some(counts)
+        } else {
+            None
+        })
+    }
+
     /// Count strict full-stream word matches for an entire immutable data file.
     pub async fn positional_count(
         file_io: &FileIO,
@@ -1379,6 +1491,7 @@ fn segmented_cost(
 /// which is that this index said nothing about the file.
 #[derive(Debug)]
 enum SegmentedOutcome {
+    GroupCounts(Vec<(u32, u64)>),
     Matching {
         rows: Vec<u32>,
         resident_bytes: usize,
@@ -1515,6 +1628,11 @@ impl PositionIndexReader {
 
 #[derive(Clone, Copy)]
 enum SegmentedDomain<'a> {
+    PositionGroupCounts(
+        u64,
+        &'a [siglake_index::positions::Group],
+        &'a siglake_index::positions::Predicate,
+    ),
     PositionLayout(u64, &'a [siglake_index::positions::Group]),
     PhysicalRows {
         records: u64,
@@ -1664,8 +1782,8 @@ async fn segmented_read_with_directory(
             directory = Some(parsed);
         }
         let max_fetch_bytes = match domain {
-            SegmentedDomain::Positions(..) | SegmentedDomain::PhysicalRows { .. }
-            | SegmentedDomain::PostingBlock { .. } => 1 << 20,
+            SegmentedDomain::Positions(..) | SegmentedDomain::PositionGroupCounts(..)
+            | SegmentedDomain::PhysicalRows { .. } | SegmentedDomain::PostingBlock { .. } => 1 << 20,
             _ => 0,
         };
         let fetches = source.take_fetches(max_fetch_bytes);
@@ -1730,6 +1848,7 @@ fn segmented_lookup(
     let layout = match domain {
         SegmentedDomain::PositionLayout(_, layout)
         | SegmentedDomain::Positions(_, layout, _)
+        | SegmentedDomain::PositionGroupCounts(_, layout, _)
         | SegmentedDomain::PhysicalRows { layout, .. }
         | SegmentedDomain::PostingBlock { layout, .. } => layout,
         _ => &[],
@@ -1798,6 +1917,15 @@ fn segmented_lookup(
                     .map(SegmentedOutcome::PostingBlock)
             };
             return (block.unwrap_or(SegmentedOutcome::Declined("unanswerable")),parsed);
+        }
+        SegmentedDomain::PositionGroupCounts(records, layout, predicate) => {
+            return (
+                siglake_index::positions::group_counts(&index, layout, records, predicate).map_or(
+                    SegmentedOutcome::Declined("unanswerable"),
+                    SegmentedOutcome::GroupCounts,
+                ),
+                parsed,
+            );
         }
         SegmentedDomain::Positions(records, layout, predicate) => {
             return (

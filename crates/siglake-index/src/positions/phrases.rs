@@ -7,6 +7,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const PROPERTY: &str = "siglake.phrase-counts.v1";
+pub const GROUPS_PROPERTY: &str = "siglake.phrase-groups.v1";
+const MAX_GROUP_CELLS: usize = 256 * 1024;
+
+pub fn groups_enabled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SIGLAKE_POSITIONAL_PHRASE_GROUP_COUNTS").is_ok_and(|v| v == "1")
+    })
+}
 pub fn enabled() -> bool {
     static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| {
@@ -21,6 +30,8 @@ const MAX_WORDS_IN_GROUP: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Summary {
+    #[serde(skip)]
+    groups: Option<std::sync::Arc<Vec<(u32, Vec<u32>)>>>,
     field: i32,
     rows: u64,
     anchors: Vec<String>,
@@ -49,6 +60,28 @@ impl Summary {
             base64::engine::general_purpose::STANDARD.encode(compressed)
         ))
     }
+    /// Additional per-row-group counts, bound to the exact candidate dictionary.
+    pub fn encode_groups(&self, field: i32) -> Option<String> {
+        let groups = self.groups.as_deref()?;
+        if field <= 0 || groups.is_empty() {
+            return None;
+        }
+        let candidate_crc = crc32fast::hash(&serde_json::to_vec(&self.sequences).ok()?);
+        let raw = serde_json::to_vec(&(field, self.rows, candidate_crc, groups)).ok()?;
+        if raw.len() > MAX_RAW_BYTES {
+            return None;
+        }
+        let compressed = zstd::bulk::compress(&raw, 1).ok()?;
+        if compressed.len() > MAX_COMPRESSED_BYTES {
+            return None;
+        }
+        Some(format!(
+            "{:08x}.{}",
+            crc32fast::hash(&raw),
+            base64::engine::general_purpose::STANDARD.encode(compressed)
+        ))
+    }
+
     fn decode(property: &str, field: i32, rows: u64) -> Option<Self> {
         if property.len() > MAX_COMPRESSED_BYTES * 2 {
             return None;
@@ -171,7 +204,22 @@ impl Builder {
         }
         if self.ac.is_none() {
             self.seed(&docs, &starts, classes, rows)?;
+            self.summary.groups = groups_enabled().then(|| std::sync::Arc::new(Vec::new()));
         }
+        if self.summary.groups.as_ref().is_some_and(|groups| {
+            groups
+                .len()
+                .saturating_add(1)
+                .saturating_mul(self.summary.counts.len())
+                > MAX_GROUP_CELLS
+        }) {
+            self.summary.groups = None;
+        }
+        let previous = self
+            .summary
+            .groups
+            .as_ref()
+            .map(|_| self.summary.counts.clone());
         let ac = self.ac.as_ref()?;
         let anchors: HashMap<_, _> = self
             .summary
@@ -209,12 +257,71 @@ impl Builder {
                 }
             }
         }
+        if let (Some(groups), Some(previous)) = (&mut self.summary.groups, previous) {
+            // The matcher has visited each physical source row at most once per phrase.
+            let delta = self
+                .summary
+                .counts
+                .iter()
+                .zip(previous)
+                .map(|(&n, old)| u32::try_from(n - old).ok().filter(|&n| n <= rows))
+                .collect::<Option<Vec<_>>>()?;
+            std::sync::Arc::make_mut(groups).push((rows, delta));
+        }
         self.summary.rows += u64::from(rows);
         Some(())
     }
     pub fn finish(self) -> Option<Summary> {
         self.ac.map(|_| self.summary)
     }
+}
+
+/// Validate the full physical group domain before accepting a selected phrase's counts.
+pub fn group_counts(
+    property: &str,
+    groups: &str,
+    field: i32,
+    rows: u64,
+    predicate: &Predicate,
+) -> Option<Vec<(u32, u64)>> {
+    let Predicate::Phrase(words) = predicate else {
+        return None;
+    };
+    let s = Summary::decode(property, field, rows)?;
+    let key = words.join(" ");
+    let term = s.sequences.iter().position(|v| v == &key)?;
+    if groups.len() > MAX_COMPRESSED_BYTES * 2 {
+        return None;
+    }
+    let (crc, encoded) = groups.split_once('.')?;
+    let encoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let raw = zstd::bulk::decompress(&encoded, MAX_RAW_BYTES).ok()?;
+    if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
+        return None;
+    }
+    let (id, n, hash, groups): (i32, u64, u32, Vec<(u32, Vec<u32>)>) =
+        serde_json::from_slice(&raw).ok()?;
+    if id != field
+        || n != rows
+        || groups.len().checked_mul(s.sequences.len())? > MAX_GROUP_CELLS
+        || hash != crc32fast::hash(&serde_json::to_vec(&s.sequences).ok()?)
+    {
+        return None;
+    }
+    let mut domain = 0u64;
+    let mut matched = 0u64;
+    let mut result = Vec::with_capacity(groups.len());
+    for (size, counts) in groups {
+        if size == 0 || counts.len() != s.sequences.len() || counts[term] > size {
+            return None;
+        }
+        domain = domain.checked_add(u64::from(size))?;
+        matched = matched.checked_add(u64::from(counts[term]))?;
+        result.push((size, u64::from(counts[term])));
+    }
+    (domain == rows && matched == s.counts[term]).then_some(result)
 }
 
 /// Exact conditional counts for one tracked phrase and an optional same-field
@@ -278,6 +385,33 @@ pub fn match_count(
 mod tests {
     use super::*;
     use crate::positions::PositionWriter;
+    #[test]
+    fn phrase_group_counts_bind_candidate_order_row_domain_and_weighted_total() {
+        let summary = Summary {
+            rows: 7,
+            anchors: vec![],
+            sequences: vec!["first pair".into(), "second pair".into()],
+            counts: vec![3, 2],
+            masks: vec![None, None],
+            groups: Some(std::sync::Arc::new(vec![(4, vec![2, 0]), (3, vec![1, 2])])),
+            ..Default::default()
+        };
+        let groups = summary.encode_groups(4).unwrap();
+        let property = summary.encode(4).unwrap();
+        let p = Predicate::Phrase(vec!["second".into(), "pair".into()]);
+        assert_eq!(
+            group_counts(&property, &groups, 4, 7, &p),
+            Some(vec![(4, 0), (3, 2)])
+        );
+        assert!(group_counts(&property, &groups, 4, 8, &p).is_none());
+        assert!(group_counts(&property, &groups, 11, 7, &p).is_none());
+        let mut mismatch = summary.clone();
+        mismatch.sequences.reverse();
+        assert!(group_counts(&mismatch.encode(4).unwrap(), &groups, 4, 7, &p).is_none());
+        let mut mismatch = summary;
+        mismatch.counts[1] = 5;
+        assert!(group_counts(&mismatch.encode(4).unwrap(), &groups, 4, 7, &p).is_none());
+    }
     #[test]
     fn overlapping_sequences_and_compounds_use_full_source_weights_and_later_groups() {
         let mut writer = PositionWriter::new(160);

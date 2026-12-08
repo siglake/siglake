@@ -8,6 +8,7 @@
 //! for what that refuses and why the default was not safe.
 
 mod ordered_probe;
+mod text_facets;
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
@@ -9143,6 +9144,11 @@ async fn try_group_count_fast_path_records_with_bindings(
     if shard.is_some() {
         return Ok(None);
     }
+    if std::env::var("SIGLAKE_INDEXED_FACETS").as_deref() == Ok("1") {
+        if let Some(answer) = Box::pin(text_facets::answer(df, &cost, delta)).await? {
+            return Ok(Some(answer));
+        }
+    }
     let Some(fp) = detect_group_count_fast_path(df.logical_plan()) else {
         return Ok(None);
     };
@@ -9422,31 +9428,87 @@ async fn try_date_histogram_fast_path_records(
     let Some(fp) = detect_date_histogram_fast_path(df.logical_plan()) else {
         return Ok(None);
     };
-    let Some(mut rows) = ice
-        .date_histogram_counts(
-            &fp.table_name,
+    let mut indexed_stats = None;
+    let mut rows = if let Some((scan, word, predicate, time_column)) = fp.indexed.as_ref() {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED
+            .get_or_init(|| std::env::var("SIGLAKE_INDEXED_TIME_HISTOGRAMS").as_deref() == Ok("1"))
+            || shard.is_some()
+            || delta.is_some_and(|d| d.rows(&fp.table_name, None) != 0)
+        {
+            return Ok(None);
+        }
+        let provider =
+            datafusion::datasource::source_as_provider(&scan.source).map_err(ApiError::internal)?;
+        let Some(source) = provider
+            .as_any()
+            .downcast_ref::<siglake_storage::SiglakeStaticTableProvider>()
+        else {
+            return Ok(None);
+        };
+        let bypass = df
+            .task_ctx()
+            .session_config()
+            .get_extension::<siglake_storage::OrderedScanTuning>()
+            .is_some_and(|c| c.bypass_reader_caches);
+        let Ok(Some(result)) = Box::pin(source.indexed_time_histogram(
+            word,
+            predicate,
+            time_column,
             fp.interval_ns,
             fp.origin_ns,
-            shard,
-            fp.time_bounds,
-        )
+            bypass,
+        ))
         .await
-        .map_err(ApiError::internal)?
-    else {
-        return Ok(None);
-    };
-    // #61 hybrid: fold the buffered rows' buckets before ordering/limit.
-    if let Some(delta) = delta {
-        let (lo, hi) = BufferDelta::bounds_ns(fp.time_bounds.as_ref());
-        let folded = delta.histogram(&fp.table_name, fp.interval_ns, fp.origin_ns, lo, hi);
-        if !folded.is_empty() {
-            let mut map: std::collections::BTreeMap<i64, i64> = rows.into_iter().collect();
-            for (b, c) in folded {
-                *map.entry(b).or_default() += c;
+        else {
+            return Ok(None);
+        };
+        let read = result.io;
+        let bytes = read.index + read.footer + read.other;
+        indexed_stats = Some(crate::format::ScanStats {
+            rows_scanned: result.timestamp_rows,
+            bytes_scanned: bytes,
+            served_by: Some("indexed_time_histogram".into()),
+            scan: Some(Box::new(crate::format::ScanDetail {
+                files_planned: result.files as u64,
+                files_read: result.files as u64,
+                object_store_reads: read.reads,
+                bytes_index: read.index,
+                bytes_footer: read.footer,
+                bytes_other: read.other,
+                fetched_bytes: bytes,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        result.buckets
+    } else {
+        let Some(mut rows) = ice
+            .date_histogram_counts(
+                &fp.table_name,
+                fp.interval_ns,
+                fp.origin_ns,
+                shard,
+                fp.time_bounds,
+            )
+            .await
+            .map_err(ApiError::internal)?
+        else {
+            return Ok(None);
+        };
+        if let Some(delta) = delta {
+            let (lo, hi) = BufferDelta::bounds_ns(fp.time_bounds.as_ref());
+            let folded = delta.histogram(&fp.table_name, fp.interval_ns, fp.origin_ns, lo, hi);
+            if !folded.is_empty() {
+                let mut map: std::collections::BTreeMap<i64, i64> = rows.into_iter().collect();
+                for (bucket, count) in folded {
+                    *map.entry(bucket).or_default() += count;
+                }
+                rows = map.into_iter().collect();
             }
-            rows = map.into_iter().collect();
         }
-    }
+        rows
+    };
     // Storage returns buckets ascending; honor an ORDER BY bucket DESC.
     if fp.bucket_sort_ascending == Some(false) {
         rows.reverse();
@@ -9503,6 +9565,9 @@ async fn try_date_histogram_fast_path_records(
     .map_err(|e| ApiError::internal(anyhow::anyhow!("build date_histogram batch: {e}")))?;
 
     let mut body = crate::format::batches_to_records(&[batch], None).map_err(ApiError::internal)?;
+    if let Some(stats) = indexed_stats {
+        body.stats = Some(stats);
+    }
     body.cost = Some(cost);
     Ok(Some(body))
 }
@@ -9903,7 +9968,13 @@ fn detect_group_count_fast_path(plan: &LogicalPlan) -> Option<GroupCountFastPath
 }
 
 #[derive(Debug, Clone)]
-struct DateHistogramFastPath {
+struct DateHistogramFastPath<'a> {
+    indexed: Option<(
+        &'a datafusion::logical_expr::logical_plan::TableScan,
+        &'a str,
+        siglake_storage::PositionPredicate,
+        &'a str,
+    )>,
     table_name: String,
     interval_ns: i64,
     origin_ns: i64,
@@ -9925,7 +9996,7 @@ struct DateHistogramFastPath {
 /// the date-histogram shape. v1 requires a bare table scan (no `WHERE`); a
 /// filtered histogram falls back to the planner. The stride must be a pure
 /// time interval (no month component — `date_bin` rejects months anyway).
-fn detect_date_histogram_fast_path(plan: &LogicalPlan) -> Option<DateHistogramFastPath> {
+fn detect_date_histogram_fast_path(plan: &LogicalPlan) -> Option<DateHistogramFastPath<'_>> {
     let mut limit: Option<usize> = None;
     let mut sort: Option<(String, bool)> = None;
     let mut plan = plan;
@@ -9989,26 +10060,48 @@ fn detect_date_histogram_fast_path(plan: &LogicalPlan) -> Option<DateHistogramFa
     {
         return None;
     }
-    let (interval_ns, origin_ns) = parse_date_bin_over_timestamp(&aggregate.group_expr[0])
-        .or_else(|| parse_date_trunc_over_timestamp(&aggregate.group_expr[0]))?;
-
-    // The aggregate input is either a bare `TableScan` (unfiltered) or a
-    // `Filter{predicate, input: TableScan}` whose predicate is a PURE time range
-    // (Phase 1 windowed histogram). A mixed time+dimensional filter →
-    // `extract_exact_time_bounds_from_expr` returns `None` → falls back.
-    let (table_name, time_bounds) = match aggregate.input.as_ref() {
-        LogicalPlan::TableScan(scan) if is_count_fast_path_table(scan.table_name.table()) => {
-            (scan.table_name.table().to_string(), None)
+    let (scan, filter) = match aggregate.input.as_ref() {
+        LogicalPlan::TableScan(scan) => (scan, None),
+        LogicalPlan::Filter(filter) => {
+            let LogicalPlan::TableScan(scan) = filter.input.as_ref() else {
+                return None;
+            };
+            (scan, Some(filter))
         }
-        LogicalPlan::Filter(filter) => match filter.input.as_ref() {
-            LogicalPlan::TableScan(scan) if is_count_fast_path_table(scan.table_name.table()) => {
-                let bounds =
-                    extract_exact_time_bounds_from_expr(&filter.predicate, filter.input.schema())?;
-                (scan.table_name.table().to_string(), Some(bounds))
-            }
-            _ => return None,
-        },
         _ => return None,
+    };
+    if !is_count_fast_path_table(scan.table_name.table())
+        || scan.fetch.is_some()
+        || !scan.filters.is_empty()
+    {
+        return None;
+    }
+    let table_name = scan.table_name.table().to_string();
+    let indexed = filter.and_then(|f| {
+        let (word, siglake_storage::FileTextPredicate::Positions(predicate)) =
+            indexed_filter(&f.predicate)?
+        else {
+            return None;
+        };
+        let (_, time) = date_trunc_fixed_grid(&aggregate.group_expr[0])?;
+        Some((scan, word, predicate, time.try_as_col()?.name.as_str()))
+    });
+    let ((interval_ns, origin_ns), time_bounds) = if indexed.is_some() {
+        (
+            (date_trunc_fixed_grid(&aggregate.group_expr[0])?.0, 0),
+            None,
+        )
+    } else {
+        let grid = parse_date_bin_over_timestamp(&aggregate.group_expr[0])
+            .or_else(|| parse_date_trunc_over_timestamp(&aggregate.group_expr[0]))?;
+        let bounds = match filter {
+            Some(filter) => Some(extract_exact_time_bounds_from_expr(
+                &filter.predicate,
+                filter.input.schema(),
+            )?),
+            None => None,
+        };
+        (grid, bounds)
     };
 
     let aggregate_fields = aggregate.schema.fields();
@@ -10048,6 +10141,7 @@ fn detect_date_histogram_fast_path(plan: &LogicalPlan) -> Option<DateHistogramFa
     let _ = count_output_column;
 
     Some(DateHistogramFastPath {
+        indexed,
         table_name,
         interval_ns,
         origin_ns,
@@ -10094,6 +10188,11 @@ fn parse_date_bin_over_timestamp(expr: &Expr) -> Option<(i64, i64)> {
 /// epoch multiple) and the calendar units (`month`/`quarter`/`year`, variable
 /// width) are NOT fixed buckets → `None`, so they fall back to full SQL.
 fn parse_date_trunc_over_timestamp(expr: &Expr) -> Option<(i64, i64)> {
+    let (interval_ns, time_column) = date_trunc_fixed_grid(expr)?;
+    expr_is_timestamp_column(time_column).then_some((interval_ns, 0))
+}
+
+fn date_trunc_fixed_grid(expr: &Expr) -> Option<(i64, &Expr)> {
     use datafusion::scalar::ScalarValue;
     let mut expr = expr;
     while let Expr::Alias(alias) = expr {
@@ -10118,9 +10217,6 @@ fn parse_date_trunc_over_timestamp(expr: &Expr) -> Option<(i64, i64)> {
         | ScalarValue::Utf8View(Some(s)) => s.to_ascii_lowercase(),
         _ => return None,
     };
-    if !expr_is_timestamp_column(&call.args[1]) {
-        return None;
-    }
     let interval_ns: i64 = match unit.as_str() {
         "second" => 1_000_000_000,
         "minute" => 60_000_000_000,
@@ -10129,7 +10225,7 @@ fn parse_date_trunc_over_timestamp(expr: &Expr) -> Option<(i64, i64)> {
         // `week`/`month`/`quarter`/`year`: not a fixed epoch-aligned width.
         _ => return None,
     };
-    Some((interval_ns, 0))
+    Some((interval_ns, &call.args[1]))
 }
 
 fn expr_is_timestamp_column(expr: &Expr) -> bool {

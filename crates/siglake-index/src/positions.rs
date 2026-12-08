@@ -130,6 +130,33 @@ impl PositionWriter {
             valid: true,
         }
     }
+    pub fn set_facets(&mut self, fields: &[i32], time: Option<(i32, i64)>) {
+        if let Some(frequencies) = self.frequencies.as_mut() {
+            frequencies.facets =
+                crate::frequent::facets::Builder::new(fields).and_then(|mut facets| {
+                    if let Some((id, width)) = time {
+                        facets.time_dimension(id, width)?
+                    }
+                    Some(facets)
+                });
+        }
+    }
+
+    pub fn capture_facets(
+        &mut self,
+        capture: impl FnOnce(&mut crate::frequent::facets::Builder) -> Option<()>,
+    ) {
+        if let Some(frequencies) = self.frequencies.as_mut() {
+            if frequencies
+                .facets
+                .as_mut()
+                .is_some_and(|facets| capture(facets).is_none())
+            {
+                frequencies.facets = None;
+            }
+        }
+    }
+
     pub fn push(&mut self, text: &str) {
         if !self.valid {
             return;
@@ -227,6 +254,7 @@ impl PositionWriter {
             frequencies.add_weighted(
                 rows,
                 classes.as_ref().map(|c| c.weights.as_slice()),
+                classes.as_ref().map(|c| c.map.as_slice()),
                 terms
                     .iter()
                     .map(|(term, data)| (term.as_str(), data.documents)),
@@ -726,8 +754,35 @@ pub fn count<S: RangeSource>(
     records: u64,
     predicate: &Predicate,
 ) -> Option<u64> {
+    let mut total = 0u64;
+    visit_group_counts(reader, groups, records, predicate, |_, n| total += n)?;
+    Some(total)
+}
+
+/// Physical rows and exact matching rows for each group, in file order.
+/// Visit all groups even while the range source is gathering IO for a stage.
+pub fn group_counts<S: RangeSource>(
+    reader: &SegmentedReader<S>,
+    groups: &[Group],
+    records: u64,
+    predicate: &Predicate,
+) -> Option<Vec<(u32, u64)>> {
+    let mut counts = Vec::with_capacity(groups.len());
+    visit_group_counts(reader, groups, records, predicate, |rows, n| {
+        counts.push((rows, n))
+    })?;
+    Some(counts)
+}
+
+fn visit_group_counts<S: RangeSource>(
+    reader: &SegmentedReader<S>,
+    groups: &[Group],
+    records: u64,
+    predicate: &Predicate,
+    mut apply: impl FnMut(u32, u64),
+) -> Option<()> {
     valid_domain(reader, groups, records)?;
-    let mut sum = Some(0u64);
+    let mut complete = true;
     let mut offset = 0u32;
     for (i, g) in groups.iter().enumerate() {
         let rows = matching_group_rows(reader, i, *g, offset, predicate);
@@ -742,10 +797,14 @@ pub fn count<S: RangeSource>(
         } else {
             rows.map(|rows| rows.len() as u64)
         };
-        sum = count.and_then(|n| sum?.checked_add(n));
+        if let Some(count) = count.filter(|n| *n <= u64::from(g.rows)) {
+            apply(g.rows, count);
+        } else {
+            complete = false;
+        }
         offset = offset.checked_add(g.indexed_rows().checked_mul(g.stride)?)?;
     }
-    sum
+    complete.then_some(())
 }
 
 fn matching_group_rows<S: RangeSource>(
@@ -1015,6 +1074,9 @@ mod tests {
                 PositionSource::new(SliceSource::new(b.bytes.clone()), &b.layout).unwrap(),
             )
             .unwrap();
+            let predicate = Predicate::All(vec!["é".into()]);
+            assert_eq!(group_counts(&r, &b.layout, 14, &predicate), Some(vec![(7, 3), (7, 3)]));
+            assert!(group_counts(&r, &b.layout, 13, &predicate).is_none());
             let block = read_group(&r, &b.layout, 14, index, &lookup, true, 1, 7).unwrap();
             assert_eq!(block.first_row, index as u64 * 7);
             assert_eq!(block.total_tokens, Some(11));

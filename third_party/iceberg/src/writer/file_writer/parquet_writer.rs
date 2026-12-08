@@ -150,6 +150,8 @@ struct SegmentedIndexRequest {
 
 /// One output file's in-progress segmented sidecars.
 struct SegmentedIndexState {
+    facet_fields: Vec<String>,
+    facet_time: Option<String>,
     position_only: bool,
     positions: std::collections::HashMap<String, siglake_index::positions::PositionWriter>,
     /// Per column: the request, the encoder, the row count of every completed
@@ -371,19 +373,71 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             time_bucket_disabled: false,
             sort_order_id: self.sort_order_id,
             segmented: self.segmented_index.as_ref().map(|request| {
+                let fields = std::env::var("SIGLAKE_POSITIONAL_FACET_FIELDS")
+                    .ok()
+                    .and_then(|names| {
+                        let names: Vec<_> = names.split(',').map(str::trim).collect();
+                        if !(1..=4).contains(&names.len()) {
+                            return None;
+                        }
+                        names
+                            .into_iter()
+                            .map(|name| {
+                                let field = self
+                                    .schema
+                                    .as_struct()
+                                    .fields()
+                                    .iter()
+                                    .find(|f| f.name == name)?;
+                                matches!(
+                                    field.field_type.as_ref(),
+                                    Type::Primitive(PrimitiveType::String)
+                                )
+                                .then_some((name.to_string(), field.id))
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .unwrap_or_default();
+                let time = std::env::var("SIGLAKE_POSITIONAL_FACET_TIME")
+                    .ok()
+                    .and_then(|name| {
+                        let field = self
+                            .schema
+                            .as_struct()
+                            .fields()
+                            .iter()
+                            .find(|f| f.name == name)?;
+                        matches!(
+                            field.field_type.as_ref(),
+                            Type::Primitive(
+                                PrimitiveType::Timestamp
+                                    | PrimitiveType::Timestamptz
+                                    | PrimitiveType::TimestampNs
+                                    | PrimitiveType::TimestamptzNs
+                            )
+                        )
+                        .then_some((name, field.id))
+                    });
+                let mut facet_ids = fields.iter().map(|(_, id)| *id).collect::<Vec<_>>();
+                let time_grid = time.as_ref().map(|(_, id)| (*id, 60_000_000_000i64));
+                if let Some((id, _)) = time_grid {
+                    facet_ids.push(id);
+                }
+
                 SegmentedIndexState {
+                    facet_time: time.map(|(name, _)| name),
+                    facet_fields: fields.into_iter().map(|(name, _)| name).collect(),
                     position_only: siglake_index::positions::position_only(),
                     positions: request
                         .columns
                         .iter()
                         .filter(|_| siglake_index::positions::writes_enabled())
                         .map(|column| {
-                            (
-                                column.column.clone(),
-                                siglake_index::positions::PositionWriter::new(
-                                    request.target_block_bytes,
-                                ),
-                            )
+                            let mut writer = siglake_index::positions::PositionWriter::new(
+                                request.target_block_bytes,
+                            );
+                            writer.set_facets(&facet_ids, time_grid);
+                            (column.column.clone(), writer)
                         })
                         .collect(),
                     writers: request
@@ -1192,6 +1246,39 @@ impl ParquetWriter {
                 })
                 .expect("column type checked above");
             let mut positional = segmented.positions.get_mut(&column.column);
+            if segmented.facet_time.is_some() || !segmented.facet_fields.is_empty() {
+                if let Some(writer) = positional.as_deref_mut() {
+                    writer.capture_facets(|facets| {
+                        let mut columns = Vec::with_capacity(segmented.facet_fields.len());
+                        for field in &segmented.facet_fields {
+                            let index = batch.schema().index_of(field).ok()?;
+                            let values = batch
+                                .column(index)
+                                .as_any()
+                                .downcast_ref::<arrow_array::StringArray>()?;
+                            columns.push(values.iter());
+                        }
+                        facets.append(batch.num_rows(), columns)?;
+                        if let Some(field) = &segmented.facet_time {
+                            let array = batch.column(batch.schema().index_of(field).ok()?);
+                            macro_rules! take {
+                                ($t:ty,$n:expr) => {
+                                    if let Some(a) = array.as_any().downcast_ref::<$t>() {
+                                        return facets.append_time(batch.num_rows(), $n, a.iter());
+                                    }
+                                };
+                            }
+                            take!(arrow_array::TimestampSecondArray, 1_000_000_000);
+                            take!(arrow_array::TimestampMillisecondArray, 1_000_000);
+                            take!(arrow_array::TimestampMicrosecondArray, 1_000);
+                            take!(arrow_array::TimestampNanosecondArray, 1);
+                            return None;
+                        }
+                        Some(())
+                    });
+                }
+            }
+
             if segmented.position_only && column.tokenizer == siglake_bloom::Tokenizer::Default {
                 if let Some(writer) = positional {
                     for text in values.iter() {

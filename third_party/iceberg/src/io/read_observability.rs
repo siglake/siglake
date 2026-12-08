@@ -89,6 +89,11 @@ pub async fn observe_reads<F: Future>(future: F) -> (F::Output, ScopedReads) {
         .await
 }
 
+/// Account for one completed Parquet metadata range read by an external reader.
+pub fn record_footer_read(bytes: usize) {
+    record_object_store_reads(ObjectStoreReadPhase::Footer,1,bytes as u64);
+}
+
 pub(crate) fn record_object_store_reads(phase: ObjectStoreReadPhase, reads: usize, bytes: u64) {
     let _ = SCOPED_READS.try_with(|cell| {
         let mut observed = cell.get();

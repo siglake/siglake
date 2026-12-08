@@ -321,7 +321,7 @@ pub(crate) async fn count_filtered_file(
         return Ok(None);
     };
     let mut result = FilteredCount::default();
-    let FileCoverage::Residual(_) = scope else {
+    let FileCoverage::Residual(residual) = scope else {
         if matches!(scope, FileCoverage::All) {
             let Some(count) = ArrowReader::positional_count(io, task, column, text, bypass).await?
             else {
@@ -331,6 +331,28 @@ pub(crate) async fn count_filtered_file(
         }
         return Ok(Some(result));
     };
+    // A timestamp range proven to cover the complete file leaves only its
+    // remaining equalities to intersect with this file's exact word masks.
+    let equals = residual
+        .iter()
+        .map(|filter| {
+            let FieldFilter::Utf8Equals { column, value } = filter else {
+                return None;
+            };
+            let field = task.schema.field_by_name(column)?;
+            matches!(
+                field.field_type.as_ref(),
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String)
+            )
+            .then(|| (field.id, vec![value.clone()]))
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(counts) = equals
+        .and_then(|checks| ArrowReader::position_facet_counts(task, column, text, &[], &checks))
+    {
+        result.count = counts.values().next().copied().unwrap_or(0);
+        return Ok(Some(result));
+    }
     let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {
         return Ok(None);
     };

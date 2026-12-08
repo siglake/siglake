@@ -15,6 +15,7 @@ pub mod consumed_proof;
 mod field_filter;
 pub use field_filter::{filter_file_rows, filter_file_rows_with_metrics, FieldFilter};
 pub mod iceberg;
+pub mod filtered_time;
 pub mod index_manager;
 pub mod merge;
 pub mod numeric_topk;

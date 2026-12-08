@@ -1,0 +1,526 @@
+//! Exact counts over the joint values of bounded string dimensions and common word masks.
+use super::{FrequencySummary, MaskPredicate};
+use crate::positions::Predicate;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const PROPERTY: &str = "siglake.word-facets.v1";
+const MAX_FIELDS: usize = 4;
+const MAX_VALUES: usize = 128;
+const MAX_ENTRIES: usize = 4096;
+const MAX_BYTES: usize = 128 * 1024;
+const MAX_ROWS: usize = 1_048_576;
+
+#[derive(Clone, Debug)]
+struct Dimension {
+    field: i32,
+    found: HashMap<String, u8>,
+    values: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Builder {
+    dimensions: Vec<Dimension>,
+    time: Option<(i32, i64)>,
+    pending_time: usize,
+    physical: Vec<u32>,
+    counts: HashMap<(u64, u32), u64>,
+}
+
+impl Builder {
+    pub fn new(fields: &[i32]) -> Option<Self> {
+        if fields.is_empty()
+            || fields.len() > MAX_FIELDS
+            || fields.iter().any(|id| *id <= 0)
+            || fields.iter().collect::<HashSet<_>>().len() != fields.len()
+        {
+            return None;
+        }
+        Some(Self {
+            dimensions: fields
+                .iter()
+                .map(|id| Dimension {
+                    field: *id,
+                    found: HashMap::new(),
+                    values: vec![],
+                })
+                .collect(),
+            time: None,
+            pending_time: 0,
+            physical: vec![],
+            counts: HashMap::new(),
+        })
+    }
+
+    /// Configure the final dimension as an epoch-aligned, fixed-width time bucket.
+    pub fn time_dimension(&mut self, field: i32, width: i64) -> Option<()> {
+        if width <= 0
+            || self.dimensions.last()?.field != field
+            || !self.counts.is_empty()
+            || !self.physical.is_empty()
+        {
+            return None;
+        }
+        self.time = Some((field, width));
+        Some(())
+    }
+
+    /// Append one Arrow slice, retaining only its packed dimension codes.
+    /// Null has code zero, distinct from the code of an empty string.
+    pub fn append<'a, I: Iterator<Item = Option<&'a str>>>(
+        &mut self,
+        rows: usize,
+        columns: impl IntoIterator<Item = I>,
+    ) -> Option<()> {
+        if self.pending_time != 0 {
+            return None;
+        }
+        let start = self.physical.len();
+        let end = start.checked_add(rows)?;
+        if end > MAX_ROWS {
+            return None;
+        }
+        self.physical.resize(end, 0);
+        let mut count = 0;
+        for (di, mut values) in columns.into_iter().enumerate() {
+            let dim = self.dimensions.get_mut(di)?;
+            for packed in &mut self.physical[start..] {
+                let Some(value) = values.next()? else {
+                    continue;
+                };
+                let code = if let Some(&id) = dim.found.get(value) {
+                    id
+                } else {
+                    if dim.values.len() >= MAX_VALUES || value.len() > 256 {
+                        return None;
+                    }
+                    let id = (dim.values.len() + 1) as u8;
+                    dim.found.insert(value.to_owned(), id);
+                    dim.values.push(value.to_owned());
+                    id
+                };
+                *packed |= u32::from(code) << (di * 8);
+            }
+            if values.next().is_some() {
+                return None;
+            }
+            count += 1;
+        }
+        if self.time.is_some() {
+            self.pending_time = rows;
+        }
+        (count + usize::from(self.time.is_some()) == self.dimensions.len()).then_some(())
+    }
+    /// Consume precisely the timestamp slice corresponding to the string columns
+    /// most recently supplied. Ordinary monotonic runs reuse the last bucket code.
+    pub fn append_time(
+        &mut self,
+        rows: usize,
+        ns_per_unit: i64,
+        mut values: impl Iterator<Item = Option<i64>>,
+    ) -> Option<()> {
+        let (_, width) = self.time?;
+        if rows != self.pending_time || ns_per_unit <= 0 {
+            return None;
+        }
+        let shift = (self.dimensions.len() - 1) * 8;
+        let dimension = self.dimensions.last_mut()?;
+        let start = self.physical.len().checked_sub(rows)?;
+        let mut previous = None;
+        for code in &mut self.physical[start..] {
+            let Some(raw) = values.next()? else { continue };
+            let ns = raw.checked_mul(ns_per_unit)?;
+            let bucket = ns.div_euclid(width).checked_mul(width)?;
+            let id = match previous {
+                Some((value, id)) if value == bucket => id,
+                _ => {
+                    let value = bucket.to_string();
+                    let id = if let Some(&id) = dimension.found.get(&value) {
+                        id
+                    } else {
+                        if dimension.values.len() >= MAX_VALUES {
+                            return None;
+                        }
+                        let id = (dimension.values.len() + 1) as u8;
+                        dimension.values.push(value.clone());
+                        dimension.found.insert(value, id);
+                        id
+                    };
+                    previous = Some((bucket, id));
+                    id
+                }
+            };
+            *code |= u32::from(id) << shift;
+        }
+        if values.next().is_some() {
+            return None;
+        }
+        self.pending_time = 0;
+        Some(())
+    }
+    pub(super) fn add_masks(
+        &mut self,
+        rows: u32,
+        masks: &[u64],
+        classes: Option<&[u32]>,
+    ) -> Option<()> {
+        if self.pending_time != 0
+            || self.physical.len() != rows as usize
+            || classes.is_some_and(|c| c.len() != self.physical.len())
+            || (classes.is_none() && masks.len() != self.physical.len())
+        {
+            return None;
+        }
+        for (i, packed) in self.physical.drain(..).enumerate() {
+            let idx = classes.map_or(i, |c| c[i] as usize);
+            let mask = *masks.get(idx)?;
+            *self.counts.entry((mask, packed)).or_default() += 1;
+            if self.counts.len() > MAX_ENTRIES {
+                return None;
+            }
+        }
+        Some(())
+    }
+    pub(super) fn encode(&self, field: i32, total: u64, terms: &[String]) -> Option<String> {
+        if !self.physical.is_empty()
+            || self
+                .counts
+                .values()
+                .try_fold(0u64, |sum, &v| sum.checked_add(v))?
+                != total
+        {
+            return None;
+        }
+        let mut counts: Vec<_> = self
+            .counts
+            .iter()
+            .map(|(&(m, code), &n)| (m, code, n))
+            .collect();
+        counts.sort_unstable();
+        let summary = Summary {
+            field,
+            time: self.time,
+            rows: total,
+            terms: terms.iter().take(64).cloned().collect(),
+            dimensions: self
+                .dimensions
+                .iter()
+                .map(|d| (d.field, d.values.clone()))
+                .collect(),
+            counts,
+        };
+        let raw = serde_json::to_vec(&summary).ok()?;
+        if raw.len() > MAX_BYTES {
+            return None;
+        }
+        let data = zstd::bulk::compress(&raw, 1).ok()?;
+        Some(format!(
+            "{:08x}.{}",
+            crc32fast::hash(&raw),
+            base64::engine::general_purpose::STANDARD.encode(data)
+        ))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Summary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time: Option<(i32, i64)>,
+    field: i32,
+    rows: u64,
+    terms: Vec<String>,
+    dimensions: Vec<(i32, Vec<String>)>,
+    counts: Vec<(u64, u32, u64)>,
+}
+
+/// Resolve the actual group key values, coalescing duplicate tuples when only some
+/// dimensions were requested. A partial or differently bound summary declines.
+pub fn group_counts(
+    data: &str,
+    words: &str,
+    field: i32,
+    rows: u64,
+    predicate: &Predicate,
+    groups: &[i32],
+    equals: &[(i32, Vec<String>)],
+) -> Option<BTreeMap<Vec<Option<String>>, u64>> {
+    evaluate(data, words, field, rows, predicate, groups, equals, None)
+}
+
+pub fn time_counts(
+    data: &str,
+    words: &str,
+    field: i32,
+    rows: u64,
+    predicate: &Predicate,
+    time_id: i32,
+    width: i64,
+    origin: i64,
+) -> Option<BTreeMap<i64, u64>> {
+    let values = evaluate(
+        data,
+        words,
+        field,
+        rows,
+        predicate,
+        &[time_id],
+        &[],
+        Some((time_id, width, origin)),
+    )?;
+    let mut counts = BTreeMap::<i64, u64>::new();
+    for (keys, n) in values {
+        let [Some(key)] = keys.as_slice() else {
+            return None;
+        };
+        let ns = key.parse::<i64>().ok()?;
+        let (o, w) = (i128::from(origin), i128::from(width));
+        let bucket = i64::try_from((i128::from(ns) - o).div_euclid(w) * w + o).ok()?;
+        let c = counts.entry(bucket).or_default();
+        *c = c.checked_add(n)?;
+    }
+    Some(counts)
+}
+
+fn evaluate(
+    data: &str,
+    words: &str,
+    field: i32,
+    rows: u64,
+    predicate: &Predicate,
+    groups: &[i32],
+    equals: &[(i32, Vec<String>)],
+    time: Option<(i32, i64, i64)>,
+) -> Option<BTreeMap<Vec<Option<String>>, u64>> {
+    if data.len() > 2 * MAX_BYTES {
+        return None;
+    }
+    let (crc, bytes) = data.split_once('.')?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes)
+        .ok()?;
+    let raw = zstd::bulk::decompress(&bytes, MAX_BYTES).ok()?;
+    if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
+        return None;
+    }
+    let summary: Summary = serde_json::from_slice(&raw).ok()?;
+    if let Some((id, width, origin)) = time {
+        let (stored, grain) = summary.time?;
+        if stored != id
+            || grain <= 0
+            || width <= 0
+            || width % grain != 0
+            || origin.rem_euclid(grain) != 0
+        {
+            return None;
+        }
+    } else if summary
+        .time
+        .is_some_and(|(id, _)| groups.contains(&id) || equals.iter().any(|(f, _)| *f == id))
+    {
+        return None;
+    }
+    let frequent = super::decode(words, field, rows)?;
+    if summary.field != field
+        || summary.rows != rows
+        || summary.dimensions.len() > MAX_FIELDS
+        || summary.dimensions.is_empty()
+        || summary.counts.len() > MAX_ENTRIES
+        || !summary.terms.iter().eq(frequent.terms.iter().take(64))
+    {
+        return None;
+    }
+    let ids: HashSet<_> = summary.dimensions.iter().map(|d| d.0).collect();
+    if ids.len() != summary.dimensions.len()
+        || summary.dimensions.iter().any(|(id, d)| {
+            *id <= 0 || d.len() > MAX_VALUES || d.iter().collect::<HashSet<_>>().len() != d.len()
+        })
+    {
+        return None;
+    }
+    let locate = |field: &i32| summary.dimensions.iter().position(|(id, _)| id == field);
+    let projected = groups.iter().map(locate).collect::<Option<Vec<_>>>()?;
+    let checks = equals
+        .iter()
+        .map(|(field, vals)| Some((locate(field)?, vals)))
+        .collect::<Option<Vec<_>>>()?;
+    let compiled = compile(&frequent, predicate)?;
+    let mut total = 0u64;
+    let mut out = BTreeMap::<Vec<Option<String>>, u64>::new();
+    for (mask, packed, n) in summary.counts {
+        if n == 0
+            || summary.dimensions.len() < MAX_FIELDS
+                && packed >> (summary.dimensions.len() * 8) != 0
+        {
+            return None;
+        }
+        let codes = [
+            (packed & 255) as usize,
+            ((packed >> 8) & 255) as usize,
+            ((packed >> 16) & 255) as usize,
+            (packed >> 24) as usize,
+        ];
+        if summary
+            .dimensions
+            .iter()
+            .zip(codes)
+            .any(|((_, d), code)| code > d.len())
+        {
+            return None;
+        }
+        total = total.checked_add(n)?;
+        let value = |i: usize| codes[i].checked_sub(1).map(|j| &summary.dimensions[i].1[j]);
+        if compiled.matches(mask)
+            && checks
+                .iter()
+                .all(|(i, values)| value(*i).is_some_and(|s| values.contains(s)))
+        {
+            let key = projected.iter().map(|&i| value(i).cloned()).collect();
+            let v = out.entry(key).or_default();
+            *v = v.checked_add(n)?;
+        }
+    }
+    (total == rows).then_some(out)
+}
+
+fn compile(summary: &FrequencySummary, predicate: &Predicate) -> Option<MaskPredicate> {
+    if let Predicate::Prefix(terms) = predicate {
+        let [prefix] = terms.as_slice() else {
+            return None;
+        };
+        let expected = *summary.prefixes.as_ref()?.get(prefix)?;
+        let bitmask = summary
+            .terms
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, s)| s.starts_with(prefix))
+            .fold(0, |m, (i, _)| m | (1u64 << i));
+        let masks = summary.masks.as_ref()?;
+        if masks.iter().try_fold(0u64, |n, (_, v)| n.checked_add(*v))? != summary.rows
+            || masks
+                .iter()
+                .filter(|(m, _)| m & bitmask != 0)
+                .try_fold(0u64, |n, (_, v)| n.checked_add(*v))?
+                != expected
+        {
+            return None;
+        }
+        return Some(MaskPredicate::Any(bitmask));
+    }
+    MaskPredicate::prepare(summary, predicate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frequent::FrequencyBuilder;
+
+    #[test]
+    fn grouped_masks_keep_null_empty_and_changed_classes_distinct() {
+        let words = |s: &str| Predicate::All(vec![s.into()]);
+        let mut freq = FrequencyBuilder::default();
+        let mut facet = Builder::new(&[12, 13]).unwrap();
+        let left = [None, Some(""), Some("a"), Some("a")];
+        let right = [Some("x"), Some("x"), Some("y"), Some("x")];
+        facet
+            .append(4, [left.into_iter(), right.into_iter()])
+            .unwrap();
+        freq.facets = Some(facet);
+        freq.add_weighted(
+            4,
+            Some(&[3, 1]),
+            Some(&[0, 0, 1, 0]),
+            [("alpha", 3), ("beta", 1)].into_iter(),
+            true,
+            |term, mark| {
+                let row = usize::from(term == "beta");
+                if let Some((m, bit)) = mark {
+                    m[row] |= bit
+                }
+                Some((if row == 1 { 1 } else { 3 }, 1))
+            },
+        );
+        freq.prefix_counts = Some(BTreeMap::from([("al".into(), 3), ("b".into(), 2)]));
+        let data = freq.facet_property(17).unwrap();
+        let names = freq.finish(17).unwrap();
+        let all = group_counts(&data, &names, 17, 4, &words("alpha"), &[12], &[]).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[&vec![None]], 1);
+        assert_eq!(all[&vec![Some("".into())]], 1);
+        let chosen = group_counts(
+            &data,
+            &names,
+            17,
+            4,
+            &Predicate::Prefix(vec!["al".into()]),
+            &[13],
+            &[(12, vec!["a".into()])],
+        )
+        .unwrap();
+        assert_eq!(chosen, BTreeMap::from([(vec![Some("x".into())], 1)]));
+        assert!(group_counts(
+            &data,
+            &names,
+            17,
+            4,
+            &Predicate::Prefix(vec!["b".into()]),
+            &[12],
+            &[]
+        )
+        .is_none());
+        assert!(group_counts(&data, &names, 16, 4, &words("alpha"), &[12], &[]).is_none());
+        assert!(group_counts(&data, &names, 17, 5, &words("alpha"), &[12], &[]).is_none());
+        assert!(group_counts(&data, &names, 17, 4, &words("untracked"), &[12], &[]).is_none());
+        assert!(group_counts(&data, &names, 17, 4, &words("alpha"), &[99], &[]).is_none());
+        assert!(group_counts(&data[1..], &names, 17, 4, &words("alpha"), &[12], &[]).is_none());
+    }
+    #[test]
+    fn time_facet_requires_complete_aligned_buckets_and_exact_coverage() {
+        let mut freq = FrequencyBuilder::default();
+        let mut facet = Builder::new(&[12, 19]).unwrap();
+        facet.time_dimension(19, 60).unwrap();
+        facet.append(4, [[Some("x"); 4].into_iter()]).unwrap();
+        facet
+            .append_time(4, 1, [Some(-1), Some(0), Some(99), Some(127)].into_iter())
+            .unwrap();
+        freq.facets = Some(facet);
+        freq.add_weighted(4, None, None, [("term", 4)].into_iter(), true, |_, mark| {
+            if let Some((m, bit)) = mark {
+                for v in m {
+                    *v |= bit
+                }
+            }
+            Some((4, 1))
+        });
+        let data = freq.facet_property(17).unwrap();
+        let words = freq.finish(17).unwrap();
+        let p = Predicate::All(vec!["term".into()]);
+        assert_eq!(
+            time_counts(&data, &words, 17, 4, &p, 19, 120, 0).unwrap(),
+            BTreeMap::from([(-120, 1), (0, 2), (120, 1)])
+        );
+        assert!(time_counts(&data, &words, 17, 4, &p, 12, 120, 0).is_none());
+        assert!(time_counts(&data, &words, 17, 4, &p, 19, 30, 0).is_none());
+        assert!(time_counts(&data, &words, 17, 4, &p, 19, 120, 10).is_none());
+        assert!(group_counts(&data, &words, 17, 4, &p, &[19], &[]).is_none());
+        let mut incomplete = Builder::new(&[19]).unwrap();
+        incomplete.time_dimension(19, 60).unwrap();
+        incomplete
+            .append(1, Vec::<std::iter::Empty<Option<&str>>>::new())
+            .unwrap();
+        assert!(incomplete.add_masks(1, &[0], None).is_none());
+    }
+
+    #[test]
+    fn incomplete_or_over_capacity_dimension_streams_decline() {
+        assert!(Builder::new(&[1, 1]).is_none());
+        let mut facet = Builder::new(&[1]).unwrap();
+        assert!(facet.append(2, [["x"].into_iter().map(Some)]).is_none());
+        let mut facet = Builder::new(&[1]).unwrap();
+        let vals: Vec<_> = (0..=MAX_VALUES).map(|i| i.to_string()).collect();
+        assert!(facet
+            .append(vals.len(), [vals.iter().map(|v| Some(v.as_str()))])
+            .is_none());
+    }
+}

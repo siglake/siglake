@@ -13082,6 +13082,13 @@ async fn write_segmented_puffin_sidecar(
             }
             if let Some(encoded) = index
                 .frequencies
+                .as_ref()
+                .and_then(|counts| counts.facet_property(field_id))
+            {
+                properties.insert(siglake_index::frequent::facets::PROPERTY.to_owned(), encoded);
+            }
+            if let Some(encoded) = index
+                .frequencies
                 .clone()
                 .and_then(|counts| counts.finish(field_id))
             {
@@ -13102,6 +13109,16 @@ async fn write_segmented_puffin_sidecar(
                     siglake_index::positions::phrases::PROPERTY.to_owned(),
                     encoded,
                 );
+                if let Some(groups) = index
+                    .phrases
+                    .as_ref()
+                    .and_then(|summary| summary.encode_groups(field_id))
+                {
+                    properties.insert(
+                        siglake_index::positions::phrases::GROUPS_PROPERTY.to_owned(),
+                        groups,
+                    );
+                }
             }
             statistics_blob_metadata.push(StatisticsBlobMetadata {
                 r#type: siglake_index::positions::BLOB_TYPE.to_owned(),
@@ -29840,6 +29857,7 @@ impl parquet::arrow::async_reader::AsyncFileReader for RawPageAsyncReader {
             .map(|result| {
                 let bytes =
                     result.map_err(|err| parquet::errors::ParquetError::External(Box::new(err)))?;
+                iceberg::io::read_observability::record_footer_read(bytes.len());
                 #[cfg(test)]
                 footer_io_probe::note(bytes.len() as u64);
                 Ok(bytes)
@@ -29953,12 +29971,19 @@ async fn raw_page_load_metadata(input: &InputFile) -> Result<ParquetMetaData> {
         .metadata()
         .await
         .with_context(|| format!("metadata {}", input.location()))?;
+    raw_page_load_metadata_sized(input, metadata.size).await
+}
+
+pub(crate) async fn raw_page_load_metadata_sized(
+    input: &InputFile,
+    size: u64,
+) -> Result<ParquetMetaData> {
     let reader = input
         .reader()
         .await
         .with_context(|| format!("reader {}", input.location()))?;
     let mut parquet_reader = RawPageAsyncReader::new(
-        metadata.size,
+        size,
         reader,
         ParquetMetaDataOptions::new().with_encoding_stats_as_mask(true),
     );
@@ -29970,7 +29995,7 @@ async fn raw_page_load_metadata(input: &InputFile) -> Result<ParquetMetaData> {
         .with_column_index_policy(PageIndexPolicy::Skip)
         .with_offset_index_policy(PageIndexPolicy::Skip);
     metadata_reader
-        .try_load(&mut parquet_reader, metadata.size)
+        .try_load(&mut parquet_reader, size)
         .await
         .with_context(|| format!("load parquet metadata {}", input.location()))?;
     metadata_reader

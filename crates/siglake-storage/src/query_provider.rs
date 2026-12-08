@@ -2590,6 +2590,67 @@ impl SiglakeStaticTableProvider {
             .map(|tasks| (self.table.file_io().clone(), tasks)))
     }
 
+    /// Aggregate selected dimensions for a complete, snapshot-bound set of word summaries.
+    pub async fn indexed_facets(
+        &self,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        groups: &[String],
+        filters: &[crate::FieldFilter],
+    ) -> Result<Option<(std::collections::BTreeMap<Vec<Option<String>>, u64>, usize)>> {
+        let Some((_, tasks)) = self.position_tasks(column).await? else {
+            return Ok(None);
+        };
+        let files = tasks.len();
+        let mut combined = std::collections::BTreeMap::<Vec<Option<String>>, u64>::new();
+        for task in tasks {
+            let field = |name: &str| {
+                let f = task
+                    .schema
+                    .as_struct()
+                    .fields()
+                    .iter()
+                    .find(|f| f.name == name)?;
+                matches!(
+                    f.field_type.as_ref(),
+                    iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String)
+                )
+                .then_some(f.id)
+            };
+            let Some(ids) = groups.iter().map(|s| field(s)).collect::<Option<Vec<_>>>() else {
+                return Ok(None);
+            };
+            let Some(checks) = filters
+                .iter()
+                .map(|f| match f {
+                    crate::FieldFilter::Utf8Equals { column, value } => {
+                        Some((field(column)?, vec![value.clone()]))
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(None);
+            };
+            let Some(counts) = iceberg::arrow::ArrowReader::position_facet_counts(
+                &task, column, predicate, &ids, &checks,
+            ) else {
+                return Ok(None);
+            };
+            for (group, count) in counts {
+                let total = combined.entry(group).or_default();
+                let Some(sum) = total.checked_add(count) else {
+                    return Ok(None);
+                };
+                *total = sum;
+            }
+            if combined.len() > 4096 {
+                return Ok(None);
+            }
+        }
+        Ok(Some((combined, files)))
+    }
+
     async fn complete_index_tasks(
         &self,
         column: &str,
