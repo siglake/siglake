@@ -1,3 +1,4 @@
+mod bulk_arrow_cli;
 mod compactor_once_batching_cli;
 mod e2e_pipeline;
 mod otel_shutdown_flush;

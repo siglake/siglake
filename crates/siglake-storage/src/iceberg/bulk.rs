@@ -1,0 +1,500 @@
+//! Atomic, source-identified publication of mapped Arrow IPC units.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use arrow::compute::concat_batches;
+use arrow::ipc::reader::{read_footer_length, FileReader};
+use arrow_array::{Array, RecordBatch, StringArray};
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use futures::future::try_join_all;
+use iceberg::table::Table;
+use iceberg::transaction::{ActionCommit, TransactionAction};
+use iceberg::{Error, ErrorKind, TableRequirement, TableUpdate};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use siglake_core::index_config::{
+    validate_index_id, FieldType, IndexConfig, DOC_MAPPING_PROPERTY_KEY,
+};
+use uuid::Uuid;
+
+use super::IcebergContext;
+use crate::index_manager::index_config_from_table;
+
+pub const MAX_UNIT_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_COMMIT_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_UNITS: usize = 1024;
+const MAX_RECEIPT_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+pub struct BulkUnit {
+    pub name: String,
+    pub ipc: Vec<u8>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkAck {
+    pub table_uuid: Uuid,
+    pub units: usize,
+    pub rows: u64,
+    pub appended_rows: u64,
+}
+
+/// Each table property points to an immutable page in its own table location.
+/// At most 256 roots accumulate irrespective of the number of acknowledged
+/// units. Snapshot expiration and WAL-claim pruning do not remove the roots.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    digest: String,
+    rows: u64,
+}
+
+type Page = BTreeMap<String, Receipt>;
+type Shards = BTreeMap<String, Page>;
+
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn unit_key(source: &str, name: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update((source.len() as u64).to_be_bytes());
+    hash.update(source.as_bytes());
+    hash.update(name.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+fn property(shard: &str) -> String {
+    format!("siglake.bulk.receipts.v1.{shard}")
+}
+
+fn object_path(table: &Table, pointer: &str) -> String {
+    format!(
+        "{}/bulk-receipts/v1/{}/{pointer}.json",
+        table.metadata().location().trim_end_matches('/'),
+        table.metadata().uuid()
+    )
+}
+
+async fn read_page(table: &Table, shard: &str) -> Result<Page> {
+    let Some(pointer) = table.metadata().properties().get(&property(shard)) else {
+        return Ok(Page::new());
+    };
+    let (id, digest) = pointer
+        .split_once('.')
+        .context("invalid bulk receipt pointer")?;
+    ensure!(
+        Uuid::parse_str(id).is_ok()
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid bulk receipt pointer"
+    );
+    let bytes = table
+        .file_io()
+        .new_input(object_path(table, pointer))?
+        .read()
+        .await?;
+    ensure!(
+        bytes.len() <= MAX_RECEIPT_PAGE_BYTES && sha(&bytes) == digest,
+        "bulk receipt page integrity check failed"
+    );
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+async fn pages<'a>(table: &Table, keys: impl Iterator<Item = &'a str>) -> Result<Shards> {
+    let unique = keys
+        .map(|key| &key[..2])
+        .collect::<std::collections::BTreeSet<_>>();
+    Ok(try_join_all(unique.into_iter().map(|shard| async move {
+        Ok::<_, anyhow::Error>((shard.to_string(), read_page(table, shard).await?))
+    }))
+    .await?
+    .into_iter()
+    .collect())
+}
+
+#[derive(Clone)]
+struct PublishReceipts {
+    units: BTreeMap<String, Receipt>,
+    mapping: String,
+    schema_id: i32,
+    promoted: [Option<String>; 3],
+}
+
+fn promotion_properties(table: &Table) -> [Option<String>; 3] {
+    [
+        siglake_core::PROMOTED_PROPERTY_KEY,
+        siglake_core::PROMOTED_PROPERTY_V2_KEY,
+        siglake_core::PROMOTED_PROPERTY_V3_KEY,
+    ]
+    .map(|k| table.metadata().properties().get(k).cloned())
+}
+
+impl PublishReceipts {
+    async fn updates(&self, table: &Table) -> Result<HashMap<String, String>> {
+        ensure!(
+            table.metadata().current_schema_id() == self.schema_id
+                && table.metadata().properties().get(DOC_MAPPING_PROPERTY_KEY)
+                    == Some(&self.mapping)
+                && promotion_properties(table) == self.promoted,
+            "index schema or mapping changed during bulk publication"
+        );
+        let mut shards = pages(table, self.units.keys().map(String::as_str)).await?;
+        for (key, receipt) in &self.units {
+            let page = shards
+                .get_mut(&key[..2])
+                .expect("loaded all requested shards");
+            ensure!(
+                !page.contains_key(key),
+                "bulk unit was concurrently committed"
+            );
+            page.insert(key.clone(), receipt.clone());
+        }
+        let writes = shards.into_iter().map(|(shard, page)| async move {
+            let bytes = serde_json::to_vec(&page)?;
+            ensure!(
+                bytes.len() <= MAX_RECEIPT_PAGE_BYTES,
+                "bulk receipt shard exceeds its size limit"
+            );
+            // Unique object names also keep two writers on local storage from
+            // opening an already published page for truncation.
+            let pointer = format!("{}.{}", Uuid::new_v4(), sha(&bytes));
+            table
+                .file_io()
+                .new_output(object_path(table, &pointer))?
+                .write(bytes.into())
+                .await?;
+            Ok::<_, anyhow::Error>((property(&shard), pointer))
+        });
+        Ok(try_join_all(writes).await?.into_iter().collect())
+    }
+}
+
+#[async_trait]
+impl TransactionAction for PublishReceipts {
+    async fn commit(self: Arc<Self>, table: &Table) -> iceberg::Result<ActionCommit> {
+        let updates = self.updates(table).await.map_err(|err| {
+            Error::new(
+                ErrorKind::DataInvalid,
+                format!("bulk receipt publication: {err:#}"),
+            )
+        })?;
+        Ok(ActionCommit::new(
+            vec![TableUpdate::SetProperties { updates }],
+            vec![
+                TableRequirement::UuidMatch {
+                    uuid: table.metadata().uuid(),
+                },
+                TableRequirement::CurrentSchemaIdMatch {
+                    current_schema_id: self.schema_id,
+                },
+                TableRequirement::RefSnapshotIdMatch {
+                    r#ref: "main".into(),
+                    snapshot_id: table.metadata().current_snapshot_id(),
+                },
+            ],
+        ))
+    }
+}
+
+/// Check physical block bounds before the IPC reader allocates any buffers.
+/// Mapped fields are scalar or UTF-8. Dictionaries and compression need a
+/// separate decoded-memory admission contract.
+fn validate_blocks(ipc: &[u8]) -> Result<()> {
+    let tail = ipc.len().checked_sub(10).context("truncated IPC file")?;
+    let len = read_footer_length(ipc[tail..].try_into()?)?;
+    let start = tail.checked_sub(len).context("invalid IPC footer length")?;
+    let footer = arrow::ipc::root_as_footer(&ipc[start..tail])
+        .map_err(|err| anyhow::anyhow!("invalid IPC footer: {err:?}"))?;
+    ensure!(footer.schema().is_some(), "missing IPC schema");
+    ensure!(
+        footer.dictionaries().is_none_or(|v| v.is_empty()),
+        "dictionary IPC units must be decoded before import"
+    );
+    let blocks = footer
+        .recordBatches()
+        .context("missing IPC record batches")?;
+    ensure!(
+        !blocks.is_empty() && blocks.len() <= 4096,
+        "expected 1 to 4096 IPC record batches per unit"
+    );
+    let mut previous_end = 0usize;
+    let mut rows = 0i64;
+    for block in blocks {
+        let offset = usize::try_from(block.offset())?;
+        let metadata = usize::try_from(block.metaDataLength())?;
+        let header_end = offset
+            .checked_add(metadata)
+            .context("invalid IPC block offset")?;
+        let end = header_end
+            .checked_add(usize::try_from(block.bodyLength())?)
+            .context("invalid IPC body length")?;
+        ensure!(
+            offset >= previous_end && end <= start,
+            "overlapping or truncated IPC block"
+        );
+        let header = &ipc[offset..header_end];
+        let prefix = if header.starts_with(&[255; 4]) { 8 } else { 4 };
+        let message =
+            arrow::ipc::root_as_message(header.get(prefix..).context("truncated IPC metadata")?)
+                .map_err(|err| anyhow::anyhow!("invalid IPC block header: {err:?}"))?;
+        let batch = message
+            .header_as_record_batch()
+            .context("expected IPC record batch")?;
+        ensure!(
+            batch.compression().is_none(),
+            "expected uncompressed IPC unit"
+        );
+        ensure!(batch.length() >= 0, "negative IPC row count");
+        rows = rows
+            .checked_add(batch.length())
+            .context("invalid IPC row count")?;
+        ensure!(rows <= 16_777_216, "too many rows in one IPC unit");
+        previous_end = end;
+    }
+    ensure!(rows > 0, "empty IPC unit");
+    Ok(())
+}
+
+fn decode_unit(ipc: &[u8], schema: &SchemaRef, config: &IndexConfig) -> Result<Vec<RecordBatch>> {
+    validate_blocks(ipc)?;
+    let reader = FileReader::try_new(Cursor::new(ipc), None)?;
+    let fields = reader.schema();
+    ensure!(
+        fields.fields().len() == schema.fields().len(),
+        "IPC field count differs from the index mapping"
+    );
+    for (got, want) in fields.fields().iter().zip(schema.fields()) {
+        ensure!(
+            got.name() == want.name() && got.data_type() == want.data_type(),
+            "expected field {} ({}) but received {} ({})",
+            want.name(),
+            want.data_type(),
+            got.name(),
+            got.data_type()
+        );
+    }
+    reader
+        .map(|r| {
+            let batch = r?;
+            for (i, field) in schema.fields().iter().enumerate() {
+                let residual = i == config.doc_mapping.field_mappings.len();
+                if residual
+                    || config
+                        .doc_mapping
+                        .field_mappings
+                        .get(i)
+                        .is_some_and(|field| matches!(field.field_type, FieldType::Json))
+                {
+                    let column = batch
+                        .column(i)
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .context("expected a JSON string column")?;
+                    if residual
+                        && config.doc_mapping.mode
+                            == siglake_core::index_config::MappingMode::Lenient
+                    {
+                        ensure!(
+                            column.null_count() == batch.num_rows(),
+                            "lenient mapping requires a null residual column"
+                        );
+                    }
+                    for value in column.iter().flatten() {
+                        serde_json::from_str::<serde::de::IgnoredAny>(value)
+                            .with_context(|| format!("invalid JSON in field {}", field.name()))?;
+                    }
+                }
+            }
+            // Reattach the canonical field IDs and check required fields for nulls.
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                batch.columns().to_vec(),
+            )?)
+        })
+        .collect()
+}
+
+struct Input {
+    key: String,
+    digest: String,
+    unit: BulkUnit,
+}
+
+impl IcebergContext {
+    pub async fn describe_bulk_target(&self, index: &str) -> Result<(Uuid, IndexConfig)> {
+        validate_index_id(index)?;
+        let table = self
+            .load_append_target(&self.index_table_ident(index), None)
+            .await?;
+        ensure!(
+            table
+                .metadata()
+                .properties()
+                .contains_key(DOC_MAPPING_PROPERTY_KEY),
+            "bulk import requires a mapped index"
+        );
+        let config = index_config_from_table(index, &table)?.context("missing index mapping")?;
+        Ok((table.metadata().uuid(), config))
+    }
+
+    /// Each IPC unit is immutable within a named source and table incarnation.
+    /// Groups may be resized or retried after a lost acknowledgement.
+    pub async fn append_bulk_units(
+        &self,
+        index: &str,
+        table_uuid: Uuid,
+        source: &str,
+        units: Vec<BulkUnit>,
+    ) -> Result<BulkAck> {
+        validate_index_id(index)?;
+        ensure!(
+            !source.is_empty() && source.len() <= 1024,
+            "source must be 1 to 1024 bytes"
+        );
+        ensure!(
+            !units.is_empty() && units.len() <= MAX_UNITS,
+            "expected 1 to {MAX_UNITS} bulk units"
+        );
+        let mut inputs = Vec::new();
+        let mut seen = HashMap::new();
+        let mut total = 0usize;
+        for unit in units {
+            ensure!(
+                !unit.name.is_empty() && unit.name.len() <= 1024,
+                "invalid bulk unit name"
+            );
+            ensure!(
+                unit.ipc.len() <= MAX_UNIT_BYTES,
+                "IPC unit exceeds {MAX_UNIT_BYTES} bytes"
+            );
+            total = total
+                .checked_add(unit.ipc.len())
+                .context("bulk size overflow")?;
+            ensure!(
+                total <= MAX_COMMIT_BYTES,
+                "bulk group exceeds {MAX_COMMIT_BYTES} bytes"
+            );
+            let key = unit_key(source, &unit.name);
+            let digest = sha(&unit.ipc);
+            if let Some(existing) = seen.insert(key.clone(), digest.clone()) {
+                ensure!(
+                    existing == digest,
+                    "duplicate unit name with differing payloads: {}",
+                    unit.name
+                );
+            } else {
+                inputs.push(Input { key, digest, unit });
+            }
+        }
+        let ident = self.index_table_ident(index);
+        let uuid = table_uuid.to_string();
+        let mut previous_pending = inputs.len() + 1;
+        let mut last_error = None;
+        loop {
+            let table = self.load_append_target(&ident, Some(&uuid)).await?;
+            let pages = pages(&table, inputs.iter().map(|input| input.key.as_str())).await?;
+            let mut ack = BulkAck {
+                table_uuid,
+                units: inputs.len(),
+                rows: 0,
+                appended_rows: 0,
+            };
+            let mut pending = Vec::new();
+            for input in &inputs {
+                let receipt = pages
+                    .get(&input.key[..2])
+                    .and_then(|page| page.get(&input.key));
+                match receipt {
+                    Some(receipt) => {
+                        ensure!(
+                            receipt.digest == input.digest,
+                            "different payload for committed source unit {}",
+                            input.unit.name
+                        );
+                        ack.rows += receipt.rows;
+                    }
+                    None => pending.push(input),
+                }
+            }
+            if pending.is_empty() {
+                return Ok(ack);
+            }
+            // A competing writer may publish part of this group. Rebuild the
+            // append only when a newly recorded receipt proves forward progress.
+            if pending.len() >= previous_pending {
+                return Err(last_error.expect("retried after a failed append"));
+            }
+            previous_pending = pending.len();
+            let mapping = table
+                .metadata()
+                .properties()
+                .get(DOC_MAPPING_PROPERTY_KEY)
+                .context("bulk import requires a mapped index")?
+                .clone();
+            let config =
+                index_config_from_table(index, &table)?.context("missing index mapping")?;
+            let schema = config.to_arrow_schema();
+            let mut batches = Vec::new();
+            let mut receipts = BTreeMap::new();
+            for input in pending {
+                let decoded = decode_unit(&input.unit.ipc, &schema, &config)
+                    .with_context(|| format!("decode bulk unit {}", input.unit.name))?;
+                let rows = decoded.iter().map(|b| b.num_rows() as u64).sum::<u64>();
+                ack.rows += rows;
+                ack.appended_rows += rows;
+                receipts.insert(
+                    input.key.clone(),
+                    Receipt {
+                        digest: input.digest.clone(),
+                        rows,
+                    },
+                );
+                batches.extend(decoded);
+            }
+            let batch = if batches.len() == 1 {
+                batches.pop().unwrap()
+            } else {
+                concat_batches(&schema, &batches)?
+            };
+            drop(batches);
+            let bloom: Vec<_> = config
+                .doc_mapping
+                .tag_fields
+                .iter()
+                .filter(|name| {
+                    config.doc_mapping.field_mappings.iter().any(|f| {
+                        f.name.as_str() == name.as_str()
+                            && matches!(f.field_type, FieldType::Text { .. } | FieldType::Json)
+                    })
+                })
+                .map(String::as_str)
+                .collect();
+            let proof = PublishReceipts {
+                units: receipts,
+                mapping,
+                schema_id: table.metadata().current_schema_id(),
+                promoted: promotion_properties(&table),
+            };
+            match self
+                .append_to_loaded_table(
+                    table,
+                    batch,
+                    &bloom,
+                    HashMap::new(),
+                    None,
+                    proof,
+                    Some(siglake_core::ATTR_EXTRACTOR_VERSION),
+                    None,
+                )
+                .await
+            {
+                Ok(_) => return Ok(ack),
+                Err(err) => last_error = Some(err),
+            }
+        }
+    }
+}

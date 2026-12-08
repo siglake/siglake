@@ -22,6 +22,7 @@ use siglake_storage::{
 };
 use siglake_wal::WalWriter;
 
+mod bulk;
 mod sql_client;
 
 const DEFAULT_OTLP_GRPC_LISTEN: &str = "0.0.0.0:4317";
@@ -49,6 +50,8 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Import immutable, mapped Arrow IPC files into a managed index.
+    IngestArrow(bulk::Args),
     /// Interactive SQL client for a RUNNING siglake query server
     /// (`/api/v1/sql`): one-shot with a query argument, or a REPL without.
     /// Table output includes the per-query scan stats + server time; use
@@ -920,7 +923,7 @@ fn component_name(cmd: &Command) -> &'static str {
         Command::Compactor { .. } => "compactor",
         Command::Sql { .. } => "query",
         Command::SqlDirect { .. } => "query",
-        Command::Ingest { .. } => "ingest",
+        Command::Ingest { .. } | Command::IngestArrow(_) => "ingest",
         Command::Query { .. } => "query",
         Command::Gen { .. }
         | Command::IcebergDemo { .. }
@@ -966,6 +969,7 @@ fn warehouse_role(command: &Command) -> WarehouseRole {
         | Command::IngestServer { .. }
         | Command::Sql { .. }
         | Command::Ingest { .. }
+        | Command::IngestArrow(_)
         | Command::Query { .. }
         | Command::Gen { .. }
         | Command::WalRecover { .. }
@@ -1365,6 +1369,7 @@ async fn run(cli: Cli) -> Result<()> {
     configure_role_caches(warehouse_role(&cli.command));
 
     match cli.command {
+        Command::IngestArrow(args) => bulk::run(&cli.data_dir, args).await,
         Command::Ingest { input } => ingest(&cli.data_dir, input).await,
         Command::Sql {
             query: q,

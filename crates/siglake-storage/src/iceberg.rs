@@ -9,6 +9,8 @@
 //! `LocalFsStorageFactory` for an S3 factory and the SQLite URI for a
 //! Postgres URI; the `IcebergContext` API stays the same.
 
+pub mod bulk;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
@@ -18522,7 +18524,7 @@ impl IcebergContext {
         bloom_columns: &[&str],
         snapshot_props: HashMap<String, String>,
         index_spec: Option<&[InvertedIndexSpec]>,
-        proof_action: MergeConsumedProofAction,
+        proof_action: impl ApplyTransactionAction,
         file_extractor_version: Option<u32>,
         work_guard: Option<AppendWorkGuard>,
     ) -> Result<usize> {
@@ -18779,7 +18781,7 @@ impl IcebergContext {
         let tx = Transaction::new(&table);
         let tx = proof_action
             .apply(tx)
-            .context("MergeConsumedProofAction::apply")?;
+            .context("attach append identity action")?;
         // Skip Iceberg's duplicate-file validation: it loads EVERY manifest and
         // scans EVERY entry on each commit to check the added files aren't already
         // referenced — O(live files) per commit (O(n²) over a table's life, and
