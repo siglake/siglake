@@ -13097,6 +13097,17 @@ async fn write_segmented_puffin_sidecar(
                         PuffinCompressionCodec::None,
                     )
                     .await?;
+                use siglake_index::positions::signatures::pairs;
+                if pairs::enabled() {
+                    let rows = index.layout.iter().try_fold(0u64, |n, g| {
+                        n.checked_add(u64::from(g.rows))
+                    });
+                    if let Some(encoded) =
+                        rows.and_then(|n| pairs::encode(signatures, &crc, field_id, n))
+                    {
+                        properties.insert(pairs::PROPERTY.to_owned(), encoded);
+                    }
+                }
                 properties.insert(PROPERTY.to_owned(), crc);
                 if index_in_file + 1 == blobs.len() {
                     properties.insert(

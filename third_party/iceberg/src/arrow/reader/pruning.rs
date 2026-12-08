@@ -1318,6 +1318,16 @@ impl ArrowReader {
             return Ok(Some(count));
         }
         if let siglake_index::positions::Predicate::Pair { terms, max_distance } = predicate {
+            use siglake_index::positions::signatures::{self, pairs};
+            if pairs::enabled()
+                && let Some((properties, field, rows)) =
+                    Self::bound_position_properties(task, column, pairs::PROPERTY)
+                && let Some((counts, crc)) =
+                    properties.get(pairs::PROPERTY).zip(properties.get(signatures::PROPERTY))
+                && let Some(count) = pairs::match_count(counts, crc, field, rows, terms, *max_distance)
+            {
+                return Ok(Some(count));
+            }
             if let Some(summary) = Self::rank_signatures(file_io, task, column, cache_bypass).await? {
                 if let Some(matches) = summary.pair_count(terms, *max_distance) {
                     return Ok(Some(matches));

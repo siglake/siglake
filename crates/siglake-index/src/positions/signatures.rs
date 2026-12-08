@@ -2,6 +2,7 @@
 //! An untracked word separates runs so a phrase can never cross a missing word.
 mod codec;
 mod equality;
+pub mod pairs;
 
 use super::{classes::ClassBuilder, Occurrences, PostingBlock, TermPostings, WordLookup};
 use crate::ranking::{representative_scores, Corpus, Hit, RankQuery, TopK};
