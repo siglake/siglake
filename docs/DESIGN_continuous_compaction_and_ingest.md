@@ -676,6 +676,49 @@ do not change batch width and CPU width together. Measure allocator residency
 and deferred compaction work, not just current rows/second. This design has
 not been implemented or measured.
 
+### Completed CPU preparation cloud comparison
+
+All six registered CPU-study arms completed the same 100-million-row replay
+and source checks on the independent m8gd.4xlarge host. Both repeated controls
+and both two-worker prototype runs produced 262 files. The measurements exclude
+client ingestion and final compaction, and the source count/grouped sums and
+timestamp bounds are not a full row-multiset or 57-query qualification.
+
+| Configuration | Drain seconds | Mean engine cores | Compactor cgroup peak GiB | Live files |
+|---|---:|---:|---:|---:|
+| Baseline, two workers, repeat A | 1,022.37 | 0.979 | 3.53 | 262 |
+| Baseline, two workers, repeat B | 1,018.34 | 0.979 | 3.52 | 262 |
+| CPU preparation, one worker | 1,170.75 | 0.875 | 6.39 | 262 |
+| CPU preparation, two workers, repeat A | 757.68 | 1.349 | 7.28 | 262 |
+| CPU preparation, two workers, repeat B | 759.69 | 1.346 | 7.08 | 262 |
+| CPU preparation, four workers | 639.28 | 1.604 | 6.59 | 502 |
+
+Two-worker medians are 1,020.35 versus 758.68 seconds: **34.5% higher drain
+throughput**, with roughly 2.3% more compactor CPU work and the same file count.
+Median cgroup peak doubles from 3.52 to 7.18 GiB; it includes file cache and is
+not equivalent to anonymous RSS. The four-worker result is faster but divides
+the decoded budget into smaller batches and produces 91.6% more files. These
+short replay results cannot establish the full-load settlement improvement;
+late-history expiry and serialized rewrite commits remain separate bottlenecks.
+No OOM or poisoned segments were observed. Untimed credential retries remain in
+the evidence; two repetitions do not support statistical-significance claims.
+
+The next CPU experiment should keep batch geometry fixed and compare a bounded
+dedicated preparation pool with the existing shared blocking pool. Source shows
+WAL reads and preparation both use Tokio `spawn_blocking`; a batch can submit
+64 read jobs. Preparation moving among those workers/allocator arenas is a
+plausible retention mechanism, not a proven cause. Instrument worker reuse,
+active/queued jobs and allocator allocated/active/resident bytes, alongside
+cgroup memory pressure. Test background reclamation separately. Preserve owned
+input and output admission across cancellation. This evidence supports further
+opt-in qualification; it does not justify an adaptive controller or new default.
+
+Artifacts: manager investigation `20261207-hippodrome/drain-cloud/analysis-cpu-final/`
+contains per-arm CSV/JSON and resource summaries; `plots-cpu-final/` contains PNG
+and SVG comparisons. All six original archives are retained. Deployed source is
+baseline `da53c53` plus the compactor-only patch from `c321462`, with the source
+and image hashes recorded in the study registration.
+
 ### Proposed adaptive policy
 
 Start with an opt-in mode and an explicit maximum. Preserve fixed-concurrency
