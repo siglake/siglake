@@ -77,7 +77,24 @@ impl Builder {
             .iter()
             .map(|s| batch.schema().index_of(s).ok())
             .collect::<Option<Vec<_>>>()?;
-        let projected = batch.project(&ids).ok()?;
+        let mut projected = batch.project(&ids).ok()?;
+        let extent = projected
+            .columns()
+            .iter()
+            .try_fold(0usize, |bytes, column| {
+                bytes.checked_add(column.to_data().get_slice_memory_size().ok()?)
+            })?;
+        if extent > MAX_GROUP_BYTES.saturating_sub(self.pending_bytes) {
+            return None;
+        }
+        // IPC field slices can retain the complete multi-column message.
+        // Detach small projected slices before holding them through a row group.
+        let retained = projected.get_array_memory_size();
+        if retained > extent.saturating_mul(2).saturating_add(64 * 1024) {
+            let length = u32::try_from(projected.num_rows()).ok()?;
+            projected =
+                take_record_batch(&projected, &UInt32Array::from_iter_values(0..length)).ok()?;
+        }
         self.pending_bytes = self
             .pending_bytes
             .checked_add(projected.get_array_memory_size())?;
@@ -339,6 +356,30 @@ mod tests {
     use crate::puffin::{Blob, CompressionCodec, PuffinReader, PuffinWriter};
     use arrow_array::{ArrayRef, StringArray, TimestampNanosecondArray};
     use std::collections::HashMap;
+
+    #[test]
+    fn detached_slices_keep_only_the_selected_fields_and_rows() {
+        let large = "x".repeat(256 * 1024);
+        let source = RecordBatch::try_from_iter([(
+            "message",
+            Arc::new(StringArray::from(vec![
+                Some(large.as_str()),
+                None,
+                Some("ok"),
+            ])) as ArrayRef,
+        )])
+        .unwrap();
+        let slice = source.slice(1, 2);
+        let mut builder = Builder {
+            fields: vec!["message".into()],
+            ..Default::default()
+        };
+        builder.push(&slice).unwrap();
+        assert!(builder.pending_bytes < 64 * 1024);
+        assert_eq!(builder.pending[0], slice);
+        builder.finish_group(&[(0, 0), (1, 1)], 2).unwrap();
+        assert!(builder.finish().is_some());
+    }
 
     #[tokio::test]
     async fn projection_reorders_across_groups_and_checks_each_physical_row() {
