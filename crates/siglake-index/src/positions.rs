@@ -141,7 +141,7 @@ impl PositionWriter {
             lengths: Vec::new(),
             class_builder: classes::enabled().then(classes::ClassBuilder::default),
             attachments: Vec::new(),
-            presence: presence::enabled().then(presence::Summary::default),
+            presence: (presence::enabled() || presence::sparse::enabled()).then(presence::Summary::default),
             compact: std::env::var("SIGLAKE_POSITIONAL_COMPACT_ENCODING").is_ok_and(|v| v == "1"),
             phrase_builder: phrases::enabled().then(phrases::Builder::default),
             valid: true,

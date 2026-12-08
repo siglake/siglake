@@ -6,6 +6,8 @@ use super::{Occurrences, Predicate};
 use base64::Engine;
 use std::collections::{HashMap, HashSet};
 
+pub mod sparse;
+
 pub const PROPERTY: &str = "siglake.word-presence.v1";
 const SEED_WORDS: usize = 768;
 const MAX_SEED_VOCABULARY: usize = 8192;
@@ -23,6 +25,7 @@ pub fn enabled() -> bool {
 
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
+    census: Option<sparse::Census>,
     words: Vec<String>,
     seed_len: usize,
     // Words omitted during seeding cannot be added later without revisiting their old rows.
@@ -78,6 +81,9 @@ impl Summary {
                 self.seen_words = None;
             }
         }
+        if self.rows == 0 && sparse::enabled() {
+            self.census = Some(sparse::Census::default());
+        }
         let active: Vec<_> = self
             .words
             .iter()
@@ -98,6 +104,13 @@ impl Summary {
                     masks[(row - start) as usize][lane] |= bit;
                 }
             }
+            if self
+                .census
+                .as_mut()
+                .is_some_and(|c| c.add_masks(&masks, self.seed_len).is_none())
+            {
+                self.census = None;
+            }
             for (i, mask) in masks.into_iter().enumerate() {
                 let mask = if seed_only {
                     seed_mask(mask, self.seed_len)
@@ -110,13 +123,18 @@ impl Summary {
                     if self.words.len() == self.seed_len {
                         return None;
                     }
+                    let census = self.census.take();
                     *self = self.project_seed();
+                    self.census = census;
                     if self.counts.len() > MAX_COMBINATIONS {
                         return None;
                     }
                     seed_only = true;
                 }
             }
+        }
+        if let Some(census) = &mut self.census {
+            census.add_terms(terms, classes, weights, &self.words[..self.seed_len]);
         }
         self.rows = self.rows.checked_add(u64::from(rows))?;
         Some(())
@@ -129,6 +147,7 @@ impl Summary {
             *counts.entry(seed_mask(mask, self.seed_len)).or_default() += count;
         }
         Self {
+            census: None,
             words: self.words[..self.seed_len].to_vec(),
             seed_len: self.seed_len,
             seen_words: None,
@@ -141,6 +160,16 @@ impl Summary {
     /// first occurrence after the seed, so its preceding positions are empty.
     pub(super) fn ranking_words(&self, include_seed: bool) -> &[String] {
         if include_seed { &self.words } else { &self.words[self.seed_len..] }
+    }
+
+    pub fn sparse_property(&self, field: i32) -> Option<String> {
+        self.census.as_ref()?.encode(self, field)
+    }
+
+    pub fn sparse_statistics(&self, field: i32) -> Option<String> {
+        self.census
+            .as_ref()?
+            .stats(field, self.rows, &self.words[..self.seed_len])
     }
 
     pub fn encode(&self, field: i32) -> Option<String> {

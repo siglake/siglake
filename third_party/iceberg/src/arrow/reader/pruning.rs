@@ -1325,6 +1325,20 @@ impl ArrowReader {
         siglake_index::frequent::positional_count(property, field, rows, predicate)
     }
 
+    /// Exact physical document frequency and peak per-row frequency for covered sparse words.
+    pub fn sparse_word_bounds(
+        task: &FileScanTask,
+        column: &str,
+        terms: &[String],
+    ) -> Option<Vec<Option<siglake_index::positions::presence::sparse::SparseTermBounds>>> {
+        use siglake_index::positions::presence::sparse;
+        if !sparse::enabled() {
+            return None;
+        }
+        let (property, field, rows) = Self::position_property(task, column, sparse::STATS_PROPERTY)?;
+        sparse::term_bounds(property, field, rows, terms)
+    }
+
     /// Count strict full-stream word matches for an entire immutable data file.
     pub async fn positional_count(
         file_io: &FileIO,
@@ -1340,6 +1354,13 @@ impl ArrowReader {
         if presence::enabled()
             && let Some((property, field, rows)) =
                 Self::position_property(task, column, presence::PROPERTY)
+            && let Some(n) = presence::match_count(property, field, rows, predicate)
+        {
+            return Ok(Some(n));
+        }
+        if presence::sparse::enabled()
+            && let Some((property, field, rows)) =
+                Self::position_property(task, column, presence::sparse::PROPERTY)
             && let Some(n) = presence::match_count(property, field, rows, predicate)
         {
             return Ok(Some(n));

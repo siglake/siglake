@@ -13160,6 +13160,15 @@ async fn write_segmented_puffin_sidecar(
             {
                 properties.insert(siglake_index::frequent::PROPERTY.to_owned(), encoded);
             }
+            if let Some(summary) = &index.presence {
+                use siglake_index::positions::presence::sparse;
+                if let Some(encoded) = summary.sparse_property(field_id) {
+                    properties.insert(sparse::PROPERTY.to_owned(), encoded);
+                }
+                if let Some(encoded) = summary.sparse_statistics(field_id) {
+                    properties.insert(sparse::STATS_PROPERTY.to_owned(), encoded);
+                }
+            }
             if let Some(encoded) = index.presence.as_ref().and_then(|s| s.encode(field_id)) {
                 properties.insert(
                     siglake_index::positions::presence::PROPERTY.to_owned(),
