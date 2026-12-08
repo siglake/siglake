@@ -12987,6 +12987,14 @@ async fn write_segmented_puffin_sidecar(
                     PuffinCompressionCodec::None,
                 )
                 .await?;
+            let mut properties = properties;
+            if let Some(encoded) = index
+                .frequencies
+                .clone()
+                .and_then(|counts| counts.finish(field_id))
+            {
+                properties.insert(siglake_index::frequent::PROPERTY.to_owned(), encoded);
+            }
             statistics_blob_metadata.push(StatisticsBlobMetadata {
                 r#type: siglake_index::positions::BLOB_TYPE.to_owned(),
                 snapshot_id,

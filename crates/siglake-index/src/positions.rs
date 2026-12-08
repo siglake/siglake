@@ -32,12 +32,34 @@ pub struct Group {
 pub struct PositionBlob {
     pub layout: Vec<Group>,
     pub bytes: Vec<u8>,
+    pub frequencies: Option<crate::frequent::FrequencyBuilder>,
+}
+
+#[derive(Default)]
+struct Occurrences {
+    points: Vec<(u32, u32)>,
+    documents: u32,
+    last_tf: u32,
+    max_tf: u32,
+}
+impl Occurrences {
+    fn push(&mut self, row: u32, pos: u32) {
+        if self.points.last().is_some_and(|&(r, _)| r == row) {
+            self.last_tf += 1
+        } else {
+            self.documents += 1;
+            self.last_tf = 1
+        }
+        self.max_tf = self.max_tf.max(self.last_tf);
+        self.points.push((row, pos));
+    }
 }
 
 pub struct PositionWriter {
     segments: SegmentedWriter,
     groups: Vec<Group>,
-    terms: HashMap<String, Vec<(u32, u32)>>,
+    terms: HashMap<String, Occurrences>,
+    frequencies: Option<crate::frequent::FrequencyBuilder>,
     rows: u32,
     max_words: u32,
     lengths: Vec<u32>,
@@ -50,6 +72,8 @@ impl PositionWriter {
             segments: SegmentedWriter::new_v2(block_bytes),
             groups: Vec::new(),
             terms: HashMap::new(),
+            frequencies: crate::frequent::enabled()
+                .then(crate::frequent::FrequencyBuilder::default),
             rows: 0,
             max_words: 0,
             lengths: Vec::new(),
@@ -67,11 +91,12 @@ impl PositionWriter {
                 return;
             };
             let term = fold(word);
-            let item = (self.rows, pos);
             if let Some(postings) = self.terms.get_mut(term.as_ref()) {
-                postings.push(item);
+                postings.push(self.rows, pos);
             } else {
-                self.terms.insert(term.into_owned(), vec![item]);
+                let mut postings = Occurrences::default();
+                postings.push(self.rows, pos);
+                self.terms.insert(term.into_owned(), postings);
             }
             let Some(n) = pos.checked_add(1) else {
                 self.valid = false;
@@ -104,10 +129,30 @@ impl PositionWriter {
             self.terms.clear();
             return;
         }
+        if let Some(frequencies) = self.frequencies.as_mut() {
+            let terms = &self.terms;
+            frequencies.add(
+                rows,
+                terms
+                    .iter()
+                    .map(|(term, data)| (term.as_str(), data.documents)),
+                true,
+                |term, mark| {
+                    let data = terms.get(term)?;
+                    if let Some((masks, bit)) = mark {
+                        for &(row, _) in &data.points {
+                            masks[row as usize] |= bit;
+                        }
+                    }
+                    Some((data.documents, data.max_tf))
+                },
+            );
+        }
         let mut postings: std::collections::BTreeMap<_, _> = std::mem::take(&mut self.terms)
             .into_iter()
             .map(|(term, points)| {
                 let ordinals = points
+                    .points
                     .into_iter()
                     .map(|(row, pos)| row * stride + pos)
                     .collect();
@@ -140,6 +185,7 @@ impl PositionWriter {
         (self.valid && self.rows == 0).then(|| PositionBlob {
             layout: self.groups,
             bytes: self.segments.finish(),
+            frequencies: self.frequencies,
         })
     }
 }
@@ -454,6 +500,34 @@ fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u
 mod tests {
     use super::*;
     use crate::segmented::SliceSource;
+    #[test]
+    fn strict_summary_counts_documents_separately_from_word_occurrences() {
+        let mut w = PositionWriter::new(256);
+        w.frequencies = Some(Default::default());
+        for text in ["a a A", "a É", "", "É"] {
+            w.push(text)
+        }
+        w.finish_group(4);
+        for text in ["a a", "É É É é"] {
+            w.push(text)
+        }
+        w.finish_group(2);
+        let property = w.finish().unwrap().frequencies.unwrap().finish(9).unwrap();
+        let words = ["a".into(), "é".into(), "untracked".into()];
+        let stats = crate::frequent::word_statistics(&property, 9, 6, &words).unwrap();
+        assert_eq!(
+            stats
+                .iter()
+                .map(|s| s.map(|s| (s.document_frequency, s.max_tf)))
+                .collect::<Vec<_>>(),
+            [Some((3, 3)), Some((3, 4)), None]
+        );
+        assert_eq!(
+            crate::frequent::match_count(&property, 9, 6, &words[..2], true),
+            Some(1)
+        );
+    }
+
     #[test]
     fn bounded_postings_expose_distinct_terms_positions_and_exact_lengths() {
         let mut w = PositionWriter::new(128);

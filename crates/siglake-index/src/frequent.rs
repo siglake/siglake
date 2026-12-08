@@ -26,18 +26,39 @@ const MAX_MASKS: usize = 512;
 pub struct FrequencyBuilder {
     terms: Vec<String>,
     counts: Vec<u64>,
+    max_tf: Option<Vec<u32>>,
     masks: Option<BTreeMap<u64, u64>>,
     rows: u64,
 }
 
 impl FrequencyBuilder {
     pub fn add_group(&mut self, group: &InvertedIndex) {
-        let n = group.n_rows();
-        if self.terms.is_empty() && group.n_terms() != 0 {
-            let mut ranked: Vec<_> = group.terms().filter(|(term, _)| term.len() <= 80).collect();
-            let rank = |a: &(&str, &[u32]), b: &(&str, &[u32])| {
-                b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0))
-            };
+        self.add(
+            group.n_rows(),
+            group.terms().map(|(word, rows)| (word, rows.len() as u32)),
+            false,
+            |term, mark| {
+                let rows = group.postings.get(term)?;
+                if let Some((masks, bit)) = mark {
+                    for &row in rows {
+                        masks[row as usize] |= bit;
+                    }
+                }
+                Some((rows.len() as u32, 0))
+            },
+        )
+    }
+
+    pub(crate) fn add<'a>(
+        &mut self,
+        n: u32,
+        candidates: impl Iterator<Item = (&'a str, u32)>,
+        store_max_tf: bool,
+        mut inspect: impl FnMut(&str, Option<(&mut [u64], u64)>) -> Option<(u32, u32)>,
+    ) {
+        if self.terms.is_empty() {
+            let mut ranked: Vec<_> = candidates.filter(|(term, _)| term.len() <= 80).collect();
+            let rank = |a: &(&str, u32), b: &(&str, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0));
             if ranked.len() > MAX_TERMS {
                 ranked.select_nth_unstable_by(MAX_TERMS, rank);
                 ranked.truncate(MAX_TERMS);
@@ -48,6 +69,7 @@ impl FrequencyBuilder {
                 .map(|(term, _)| term.to_owned())
                 .collect();
             self.counts.resize(self.terms.len(), 0);
+            self.max_tf = store_max_tf.then(|| vec![0; self.terms.len()]);
             let mut masks = BTreeMap::new();
             if self.rows != 0 {
                 masks.insert(0, self.rows);
@@ -60,13 +82,14 @@ impl FrequencyBuilder {
         }
         let mut row_masks = self.masks.as_ref().map(|_| vec![0u64; n as usize]);
         for (i, term) in self.terms.iter().enumerate() {
-            let Some(postings) = group.postings.get(term) else {
-                continue;
-            };
-            self.counts[i] += postings.len() as u64;
-            if let Some(masks) = row_masks.as_mut().filter(|_| i < MASK_TERMS) {
-                for &row in postings {
-                    masks[row as usize] |= 1u64 << i;
+            let mark = row_masks
+                .as_deref_mut()
+                .filter(|_| i < MASK_TERMS)
+                .map(|m| (m, 1u64 << i));
+            if let Some((df, tf)) = inspect(term, mark) {
+                self.counts[i] += u64::from(df);
+                if let Some(maxima) = self.max_tf.as_mut() {
+                    maxima[i] = maxima[i].max(tf);
                 }
             }
         }
@@ -91,6 +114,7 @@ impl FrequencyBuilder {
             rows: self.rows,
             terms: self.terms,
             counts: self.counts,
+            max_tf: self.max_tf,
             masks: self.masks.map(|m| m.into_iter().collect()),
         };
         let bytes = serde_json::to_vec(&summary).ok()?;
@@ -112,19 +136,13 @@ struct FrequencySummary {
     rows: u64,
     terms: Vec<String>,
     counts: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tf: Option<Vec<u32>>,
     masks: Option<Vec<(u64, u64)>>,
 }
 
-/// The property is bound to the field id and the entire immutable row domain.
-/// An untracked term is unknown and requires the ordinary posting lookup.
-pub fn match_count(
-    property: &str,
-    field: i32,
-    rows: u64,
-    terms: &[String],
-    all: bool,
-) -> Option<u64> {
-    if terms.is_empty() || property.len() > MAX_BYTES * 2 {
+fn decode(property: &str, field: i32, rows: u64) -> Option<FrequencySummary> {
+    if property.len() > MAX_BYTES * 2 {
         return None;
     }
     let (crc, payload) = property.split_once('.')?;
@@ -145,6 +163,55 @@ pub fn match_count(
     {
         return None;
     }
+    Some(summary)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WordStatistics {
+    pub document_frequency: u64,
+    pub max_tf: u32,
+}
+
+/// Decode one file's exact statistics once for all requested folded words.
+/// Unrepresented words have no known document frequency.
+pub fn word_statistics(
+    property: &str,
+    field: i32,
+    rows: u64,
+    words: &[String],
+) -> Option<Vec<Option<WordStatistics>>> {
+    let s = decode(property, field, rows)?;
+    let maxima = s.max_tf?;
+    if maxima.len() != s.counts.len() {
+        return None;
+    }
+    Some(
+        words
+            .iter()
+            .map(|word| {
+                let i = s.terms.iter().position(|t| t == word)?;
+                Some(WordStatistics {
+                    document_frequency: s.counts[i],
+                    max_tf: maxima[i],
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The property is bound to the field id and the entire immutable row domain.
+/// An untracked term is unknown and requires the ordinary posting lookup.
+pub fn match_count(
+    property: &str,
+    field: i32,
+    rows: u64,
+    terms: &[String],
+    all: bool,
+) -> Option<u64> {
+    if terms.is_empty() {
+        return None;
+    }
+    let summary = decode(property, field, rows)?;
     let mut selected = 0u64;
     for term in terms {
         let index = summary.terms.iter().position(|s| s == term)?;

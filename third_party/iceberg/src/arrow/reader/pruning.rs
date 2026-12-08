@@ -806,6 +806,46 @@ impl ArrowReader {
         Ok(None)
     }
 
+    fn position_summary<'a>(task: &'a FileScanTask, column: &str) -> Option<(&'a str, i32, u64)> {
+        if !siglake_index::frequent::enabled()
+            || !task.deletes.is_empty()
+            || task.start != 0
+            || task.length != task.file_size_in_bytes
+            || task.predicate.is_some()
+        {
+            return None;
+        }
+        let rows = task.record_count?;
+        let field = task.schema.field_id_by_name(column)?;
+        let reference = task.statistics_blobs.iter().find(|r| {
+            r.blob_type == siglake_index::positions::BLOB_TYPE
+                && r.properties.get("column").map(String::as_str) == Some(column)
+                && r.properties.get("data_file").map(String::as_str) == Some(task.data_file_path())
+                && r.properties.get("tokenizer").map(String::as_str) == Some("unicode-words-v1")
+                && r.properties.contains_key(siglake_index::frequent::PROPERTY)
+        })?;
+        Some((
+            reference
+                .properties
+                .get(siglake_index::frequent::PROPERTY)?
+                .as_str(),
+            field,
+            rows,
+        ))
+    }
+
+    /// Exact distinct-document frequency and maximum within-document term
+    /// frequency for tracked words, from the immutable file's catalog entry.
+    /// Untracked words must be resolved from their verified occurrence lists.
+    pub fn position_word_statistics(
+        task: &FileScanTask,
+        column: &str,
+        words: &[String],
+    ) -> Option<Vec<Option<siglake_index::frequent::WordStatistics>>> {
+        let (properties, field, rows) = Self::position_summary(task, column)?;
+        siglake_index::frequent::word_statistics(properties, field, rows, words)
+    }
+
     async fn position_binding(
         file_io: &FileIO,
         task: &FileScanTask,
@@ -950,6 +990,22 @@ impl ArrowReader {
         predicate: &siglake_index::positions::Predicate,
         cache_bypass: bool,
     ) -> Result<Option<u64>> {
+        use siglake_index::positions::Predicate as PositionPredicate;
+        if let PositionPredicate::All(terms) | PositionPredicate::Any(terms) = predicate {
+            if let Some(count) =
+                Self::position_summary(task, column).and_then(|(property, field, rows)| {
+                    siglake_index::frequent::match_count(
+                        property,
+                        field,
+                        rows,
+                        terms,
+                        matches!(predicate, PositionPredicate::All(_)),
+                    )
+                })
+            {
+                return Ok(Some(count));
+            }
+        }
         let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
         else {
             return Ok(None);
