@@ -507,7 +507,7 @@ async fn assert_sidecar_describes_file(
 
 /// Assert the three copies of a seg2 blob's snapshot identity: the snapshot,
 /// the table's `StatisticsFile` entry and the physical Puffin footer.
-async fn assert_current_seg2_sequence_agreement(table: &Table) {
+async fn assert_current_index_sequence(table: &Table, blob_type: &str) {
     let snapshot = table
         .metadata()
         .current_snapshot()
@@ -520,9 +520,12 @@ async fn assert_current_seg2_sequence_agreement(table: &Table) {
     let table_blobs: Vec<_> = statistics
         .blob_metadata
         .iter()
-        .filter(|blob| blob.r#type == SEGMENTED_V2_BLOB_TYPE)
+        .filter(|blob| blob.r#type == blob_type)
         .collect();
-    assert!(!table_blobs.is_empty(), "the statistics entry carries seg2");
+    assert!(
+        !table_blobs.is_empty(),
+        "the output snapshot carries {blob_type}"
+    );
     for blob in table_blobs {
         assert_eq!(blob.snapshot_id, snapshot.snapshot_id());
         assert_eq!(blob.sequence_number, snapshot.sequence_number());
@@ -537,7 +540,7 @@ async fn assert_current_seg2_sequence_agreement(table: &Table) {
     let physical_blobs: Vec<_> = physical
         .blobs()
         .iter()
-        .filter(|blob| blob.blob_type() == SEGMENTED_V2_BLOB_TYPE)
+        .filter(|blob| blob.blob_type() == blob_type)
         .collect();
     assert_eq!(physical_blobs.len(), statistics.blob_metadata.len());
     for blob in physical_blobs {
@@ -792,7 +795,7 @@ fn an_append_before_the_first_commit_attempt_refreshes_seg2_sequence_metadata() 
                 .sequence_number(),
             before + 2
         );
-        assert_current_seg2_sequence_agreement(&table).await;
+        assert_current_index_sequence(&table, SEGMENTED_V2_BLOB_TYPE).await;
     });
 }
 
@@ -833,7 +836,7 @@ fn an_append_during_a_forced_cas_retry_refreshes_seg2_sequence_metadata() {
             .load_table(rewrite.events_table_ident())
             .await
             .unwrap();
-        assert_current_seg2_sequence_agreement(&table).await;
+        assert_current_index_sequence(&table, SEGMENTED_V2_BLOB_TYPE).await;
         assert_eq!(
             registered_seg2_blobs(&table).len(),
             1,
@@ -844,6 +847,120 @@ fn an_append_during_a_forced_cas_retry_refreshes_seg2_sequence_metadata() {
             live.iter().any(|file| file.file_path() == indexed_file),
             "the retry registers the Parquet output already written by the rewrite"
         );
+    });
+}
+
+#[test]
+fn in_memory_recluster_commits_its_built_index_on_the_successful_cas_attempt() {
+    serialized(|_| async move {
+        for (segmented, rebuild, blob_type) in [
+            (true, false, Some(SEGMENTED_V2_BLOB_TYPE)),
+            (false, true, Some("siglake-inverted-v1")),
+            (false, false, None),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("warehouse");
+            let mut writer = open_fixture_with_tuning(
+                &root,
+                IcebergTuning {
+                    index_at_flush: Some(false),
+                    index_footer_max_bytes: Some(1),
+                    segmented_index_writes: Some(segmented),
+                    index_rebuild: Some(rebuild),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let fresh = append_rows(&writer, 0..90, 90, 10).await;
+            let rival = IcebergContext::open(&root).await.unwrap();
+            let gated = TestCatalog::new(writer.catalog().clone())
+                .before_first_update_with_base(move || {
+                    let rival = rival.clone();
+                    async move {
+                        rival
+                            .append_events(&[Event::now("intervening row")])
+                            .await
+                            .unwrap();
+                    }
+                })
+                .shared();
+            writer = writer.with_catalog_for_test(gated.clone());
+            let ident = writer.events_table_ident();
+            let result = writer
+                .recluster_files_with(
+                    ident,
+                    fresh,
+                    &[],
+                    &ReclusterMergeOptions {
+                        force_streaming: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.rows, 90);
+            assert!(gated.fired());
+            assert_eq!(text_counts(&writer).await.0, 91);
+            let table = writer.catalog().load_table(ident).await.unwrap();
+            let id = table.metadata().current_snapshot_id().unwrap();
+            if let Some(kind) = blob_type {
+                assert_current_index_sequence(&table, kind).await;
+                let statistics = table.metadata().statistics_for_snapshot(id).unwrap();
+                assert_eq!(statistics.blob_metadata.len(), 1);
+                let output_path = &statistics.blob_metadata[0].properties["data_file"];
+                let files = writer.live_data_files(ident).await.unwrap();
+                assert!(files
+                    .iter()
+                    .any(|f| f.record_count() == 90 && f.file_path() == output_path));
+            } else {
+                assert!(table.metadata().statistics_for_snapshot(id).is_none());
+            }
+            assert_eq!(text_counts(&writer).await.1, 9);
+        }
+    });
+}
+
+#[test]
+fn segmented_append_commits_data_and_sidecar_together_on_cas_retry() {
+    serialized(|_| async move {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("warehouse");
+        let writer = open_fixture_with_tuning(
+            &root,
+            IcebergTuning {
+                segmented_index_at_flush: Some(true),
+                index_at_flush: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+        // Initialize the table before installing the simulated competing commit.
+        writer.append_events(&[Event::now("first")]).await.unwrap();
+        let rival = IcebergContext::open(&root).await.unwrap();
+        let gated = TestCatalog::new(writer.catalog().clone())
+            .before_first_update_with_base(move || {
+                let rival = rival.clone();
+                async move {
+                    rival
+                        .append_events(&[Event::now("concurrent")])
+                        .await
+                        .unwrap();
+                }
+            })
+            .shared();
+        let writer = writer.with_catalog_for_test(gated.clone());
+        writer
+            .append_events(&[Event::now("rareneedle")])
+            .await
+            .unwrap();
+        assert!(gated.fired());
+        let table = writer
+            .catalog()
+            .load_table(writer.events_table_ident())
+            .await
+            .unwrap();
+        assert_current_index_sequence(&table, SEGMENTED_V2_BLOB_TYPE).await;
+        assert_eq!(text_counts(&writer).await, (3, 1, 0));
     });
 }
 

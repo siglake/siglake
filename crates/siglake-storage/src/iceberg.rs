@@ -2446,6 +2446,7 @@ struct PuffinSidecarBlobSpec {
 struct WriteBatchOutput {
     data_files: Vec<DataFile>,
     puffin_blobs: Vec<PuffinSidecarBlobSpec>,
+    segmented_blobs: Vec<SegmentedIndexBlob>,
 }
 
 /// Policy controlling which files [`IcebergContext::recluster_pass`] selects.
@@ -11693,28 +11694,37 @@ fn segmented_index_columns_for_table(
     arrow_schema: &arrow_schema::Schema,
     inverted_index_enabled: bool,
 ) -> Result<Vec<SegmentedIndexColumn>> {
-    Ok(
-        inverted_index_spec_for_table(table, None, inverted_index_enabled)?
-            .into_iter()
-            .filter(|spec| {
-                matches!(
-                    arrow_schema
-                        .field_with_name(spec.column.as_str())
-                        .map(|field| field.data_type()),
-                    Ok(arrow_schema::DataType::Utf8)
-                )
-            })
-            .map(|spec| SegmentedIndexColumn {
-                column: spec.column,
-                tokenizer: spec.tokenizer,
-            })
-            .collect(),
-    )
+    Ok(segmented_index_columns(
+        inverted_index_spec_for_table(table, None, inverted_index_enabled)?,
+        arrow_schema,
+    ))
+}
+
+fn segmented_index_columns(
+    specs: Vec<InvertedIndexSpec>,
+    arrow_schema: &arrow_schema::Schema,
+) -> Vec<SegmentedIndexColumn> {
+    specs
+        .into_iter()
+        .filter(|spec| {
+            matches!(
+                arrow_schema
+                    .field_with_name(spec.column.as_str())
+                    .map(|field| field.data_type()),
+                Ok(arrow_schema::DataType::Utf8)
+            )
+        })
+        .map(|spec| SegmentedIndexColumn {
+            column: spec.column,
+            tokenizer: spec.tokenizer,
+        })
+        .collect()
 }
 
 fn record_batch_inverted_indexes(
     batch: &RecordBatch,
     specs: &[InvertedIndexSpec],
+    footer_only_limit: Option<usize>,
 ) -> Vec<SerializedInvertedIndex> {
     if specs.is_empty() {
         return Vec::new();
@@ -11733,8 +11743,20 @@ fn record_batch_inverted_indexes(
             continue;
         };
         let mut builder = siglake_index::IndexBuilder::with_tokenizer(spec.tokenizer);
-        for value in col.iter() {
-            builder.push_row(value.unwrap_or(""));
+        if let Some(limit) = footer_only_limit {
+            let mut postings = 0usize;
+            let fits = col.iter().all(|value| {
+                postings =
+                    postings.saturating_add(builder.push_row_count_postings(value.unwrap_or("")));
+                postings <= limit
+            });
+            if !fits {
+                continue;
+            }
+        } else {
+            for value in col.iter() {
+                builder.push_row(value.unwrap_or(""));
+            }
         }
         let index = builder.build();
         if index.n_terms() == 0 {
@@ -12016,6 +12038,8 @@ pub struct IcebergTuning {
     /// inverted-index sidecar for its output as it merges. `None` = as
     /// `SIGLAKE_SEGMENTED_INDEX_WRITES` says, which is off.
     pub segmented_index_writes: Option<bool>,
+    /// Build segmented sidecars on indexed appends. Env: SIGLAKE_SEGMENTED_INDEX_AT_FLUSH.
+    pub segmented_index_at_flush: Option<bool>,
     /// Dictionary-block byte target for that sidecar. `None` = as
     /// `SIGLAKE_SEGMENTED_INDEX_BLOCK_BYTES` says, which is the codec's 4 KiB.
     pub segmented_index_block_bytes: Option<usize>,
@@ -12867,47 +12891,54 @@ async fn write_segmented_puffin_sidecar(
     })
 }
 
-/// Registers a rewrite's already-built seg2 blobs against the snapshot the
-/// rewrite action produced on this transaction attempt.
-///
-/// Transaction retries re-apply actions after refreshing their base. Writing
-/// the Puffin file here, after `RewriteFilesAction`, gives both its physical
-/// footer and its table metadata the refreshed snapshot's sequence number.
-/// The immutable Parquet output and seg2 bytes are reused; a Puffin file from a
-/// failed CAS attempt remains unreferenced and is reclaimed as an orphan.
-struct PublishSegmentedStatisticsAction {
+enum OutputIndexes {
+    Segmented(Vec<SegmentedIndexBlob>),
+    Spilled(Vec<PuffinSidecarBlobSpec>),
+}
+
+/// Publish the index in the same transaction as its data. An intervening commit
+/// can change the sequence number. Stamp a fresh Puffin footer from the output
+/// snapshot on each attempt, reusing the finished postings and data files.
+struct PublishIndexStatisticsAction {
     snapshot_id: i64,
-    blobs: Vec<SegmentedIndexBlob>,
+    indexes: OutputIndexes,
 }
 
 #[async_trait::async_trait]
-impl TransactionAction for PublishSegmentedStatisticsAction {
+impl TransactionAction for PublishIndexStatisticsAction {
     async fn commit(self: Arc<Self>, table: &Table) -> iceberg::Result<ActionCommit> {
         let snapshot = table.metadata().current_snapshot().ok_or_else(|| {
             IcebergError::new(
                 IcebergErrorKind::Unexpected,
-                "segmented statistics action found no rewrite snapshot",
+                "index statistics action found no output snapshot",
             )
         })?;
         if snapshot.snapshot_id() != self.snapshot_id {
             return Err(IcebergError::new(
                 IcebergErrorKind::Unexpected,
-                "segmented statistics action did not follow its rewrite snapshot",
+                "index statistics action did not follow its output snapshot",
             )
             .with_context("expected_snapshot_id", self.snapshot_id.to_string())
             .with_context("found_snapshot_id", snapshot.snapshot_id().to_string()));
         }
-        let statistics = write_segmented_puffin_sidecar(
-            table,
-            snapshot.snapshot_id(),
-            snapshot.sequence_number(),
-            &self.blobs,
-        )
-        .await
+        let statistics = match &self.indexes {
+            OutputIndexes::Segmented(blobs) => {
+                write_segmented_puffin_sidecar(
+                    table,
+                    snapshot.snapshot_id(),
+                    snapshot.sequence_number(),
+                    blobs,
+                )
+                .await
+            }
+            OutputIndexes::Spilled(blobs) => {
+                write_puffin_sidecar(table, snapshot, blobs.iter().cloned()).await
+            }
+        }
         .map_err(|err| {
             IcebergError::new(
                 IcebergErrorKind::Unexpected,
-                "failed to write segmented index sidecar",
+                "failed to write output index sidecar",
             )
             .with_source(err)
         })?;
@@ -13033,7 +13064,7 @@ fn record_registration_deferral(
 async fn write_puffin_sidecar(
     table: &Table,
     snapshot: &iceberg::spec::Snapshot,
-    blobs: Vec<PuffinSidecarBlobSpec>,
+    blobs: impl ExactSizeIterator<Item = PuffinSidecarBlobSpec>,
 ) -> Result<StatisticsFile> {
     let statistics_path = next_puffin_sidecar_path(table)?;
     let output_file = table
@@ -18681,6 +18712,13 @@ impl IcebergContext {
                 index_spec,
                 0,
                 file_extractor_version,
+                self.tuning.segmented_index_at_flush.unwrap_or_else(|| {
+                    segmented_index_writes_enabled_from(
+                        std::env::var("SIGLAKE_SEGMENTED_INDEX_AT_FLUSH")
+                            .ok()
+                            .as_deref(),
+                    )
+                }),
             )
             .await?;
         let data_file_count = write_output.data_files.len();
@@ -18747,7 +18785,21 @@ impl IcebergContext {
         if !snapshot_props.is_empty() {
             action = action.set_snapshot_properties(snapshot_props);
         }
+        let publish =
+            (!write_output.segmented_blobs.is_empty()).then(|| PublishIndexStatisticsAction {
+                snapshot_id: iceberg::transaction::reserve_snapshot_id(&table),
+                indexes: OutputIndexes::Segmented(write_output.segmented_blobs),
+            });
+        if let Some(publish) = &publish {
+            action = action.with_snapshot_id(publish.snapshot_id);
+        }
         let tx = action.apply(tx).context("FastAppendAction::apply")?;
+        let tx = match publish {
+            Some(publish) => publish
+                .apply(tx)
+                .context("PublishIndexStatisticsAction::apply")?,
+            None => tx,
+        };
         // Bounded against compaction rewrites — see `table_commit_lock`.
         let committed = {
             let _commit_guard = self
@@ -18986,7 +19038,7 @@ impl IcebergContext {
             .ok_or_else(|| {
                 anyhow::anyhow!("snapshot {snapshot_id} not present on committed table")
             })?;
-        let statistics = write_puffin_sidecar(table, snapshot, blobs).await?;
+        let statistics = write_puffin_sidecar(table, snapshot, blobs.into_iter()).await?;
         self.commit_puffin_statistics(table, statistics, snapshot_id, covered_files)
             .await
     }
@@ -19584,10 +19636,12 @@ impl IcebergContext {
             index_spec,
             rewrite_gen,
             Some(siglake_core::promotion_extractor_version(&promoted)),
+            rewrite_gen > 0 && self.segmented_index_writes_enabled(),
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_batch_to_data_files_with_extractor_version(
         &self,
         table: &Table,
@@ -19596,6 +19650,7 @@ impl IcebergContext {
         index_spec: Option<&[InvertedIndexSpec]>,
         rewrite_gen: u32,
         file_extractor_version: Option<u32>,
+        segmented_indexes: bool,
     ) -> Result<WriteBatchOutput> {
         // Physically order rows by the table's declared Iceberg sort order
         // (time-first) before writing, so every write path — compactor append,
@@ -19677,6 +19732,26 @@ impl IcebergContext {
             inverted_index_spec_for_table(table, index_spec, self.inverted_index_enabled())?
         };
 
+        let segmented_sink = (segmented_indexes && !index_spec.is_empty())
+            .then(|| Arc::new(SegmentedIndexSink::new()));
+        let (segmented_columns, index_spec) = if segmented_sink.is_some() {
+            (
+                segmented_index_columns(index_spec, batch.schema().as_ref()),
+                Vec::new(),
+            )
+        } else {
+            (Vec::new(), index_spec)
+        };
+        let configure_writer = |builder: ParquetWriterBuilder| match &segmented_sink {
+            Some(sink) => builder.with_segmented_index(
+                segmented_columns.clone(),
+                self.segmented_index_block_bytes(),
+                Arc::clone(sink),
+            ),
+            None => builder,
+        };
+        let footer_only_limit = (rewrite_gen > 0 && !self.index_rebuild_enabled())
+            .then(|| self.index_footer_max_bytes());
         let spec = table.metadata().default_partition_spec();
         let (data_files, puffin_blobs) = if spec.is_unpartitioned() {
             // Index build (inverted-index tokenization + raw trigram bloom) timed
@@ -19693,7 +19768,8 @@ impl IcebergContext {
             // have aimed the index-deferral decision at the wrong component.
             let idx_start = std::time::Instant::now();
             let inv_start = std::time::Instant::now();
-            let serialized_indexes = record_batch_inverted_indexes(&batch, &index_spec);
+            let serialized_indexes =
+                record_batch_inverted_indexes(&batch, &index_spec, footer_only_limit);
             metrics::histogram!("siglake_write_inverted_index_build_seconds")
                 .record(inv_start.elapsed().as_secs_f64());
             let bloom_start = std::time::Instant::now();
@@ -19738,7 +19814,7 @@ impl IcebergContext {
                 }
             }
             let rolling_builder = RollingFileWriterBuilder::new_with_default_file_size(
-                parquet_builder,
+                configure_writer(parquet_builder),
                 table.file_io().clone(),
                 location_gen,
                 name_gen,
@@ -19808,7 +19884,8 @@ impl IcebergContext {
                     metrics::histogram!("siglake_write_raw_file_bloom_build_seconds")
                         .record(bloom_start.elapsed().as_secs_f64());
                     let inv_start = std::time::Instant::now();
-                    let serialized_indexes = record_batch_inverted_indexes(&sub, &index_spec);
+                    let serialized_indexes =
+                        record_batch_inverted_indexes(&sub, &index_spec, footer_only_limit);
                     metrics::histogram!("siglake_write_inverted_index_build_seconds")
                         .record(inv_start.elapsed().as_secs_f64());
                     metrics::histogram!("siglake_write_index_build_seconds", "stage" => "inline")
@@ -19849,7 +19926,7 @@ impl IcebergContext {
                         parquet_builder = parquet_builder.with_raw_rowgroup_bloom_column(col);
                     }
                     let rolling_builder = RollingFileWriterBuilder::new_with_default_file_size(
-                        parquet_builder,
+                        configure_writer(parquet_builder),
                         file_io,
                         location_gen,
                         DefaultFileNameGenerator::new(
@@ -19902,6 +19979,7 @@ impl IcebergContext {
         Ok(WriteBatchOutput {
             data_files,
             puffin_blobs,
+            segmented_blobs: segmented_sink.map(|s| s.take()).unwrap_or_default(),
         })
     }
 
@@ -21132,6 +21210,7 @@ impl IcebergContext {
                 index_spec,
                 0,
                 file_extractor_version(file.file_path()),
+                false,
             )
             .await?;
         Ok(Some(DeleteTaskCandidateRewrite {
@@ -23141,19 +23220,17 @@ impl IcebergContext {
             "recluster merge dispatch"
         );
 
-        // #4377: the segmented sidecars this rewrite's streaming output builds
-        // as it emits row groups, collected here and registered in the same
-        // transaction as the rewrite below. `None` unless the writer is opted
-        // in, and then nothing about the output changes. The in-RAM arm keeps
-        // its inline v1 index and contributes nothing here (it holds the whole
-        // bin decoded, which is the case the format's bounded build is not for).
-        let segmented_sink = self
-            .segmented_index_writes_enabled()
-            .then(|| Arc::new(SegmentedIndexSink::new()));
+        // Streaming writers share this sink across output files. The batch
+        // writer returns its completed sidecars with its output.
+        let segmented_sink = (merge_path != MergePathKind::InRamSort
+            && self.segmented_index_writes_enabled())
+        .then(|| Arc::new(SegmentedIndexSink::new()));
 
         // Produce the re-clustered output files + the row count carried through.
         // The decision above is logged before a decoder or whole-bin concat is
         // opened, so an OOM artifact identifies the selected allocation shape.
+        let mut spill_blobs = Vec::new();
+        let mut segmented_blobs = Vec::new();
         let (added, rows) = match merge_path {
             MergePathKind::PageBounded => {
                 self.merge_files_page_bounded(
@@ -23193,6 +23270,10 @@ impl IcebergContext {
                 let write_output = self
                     .write_batch_to_data_files(&table, combined, bloom_columns, None, out_gen)
                     .await?;
+                if self.index_rebuild_enabled() {
+                    spill_blobs = write_output.puffin_blobs;
+                }
+                segmented_blobs = write_output.segmented_blobs;
                 (write_output.data_files, rows)
             }
         };
@@ -23236,9 +23317,20 @@ impl IcebergContext {
         // base. That keeps the physical footer's sequence aligned across a
         // stale first base and every CAS retry (#5260). The immutable Parquet
         // output and completed seg2 bytes are reused on every attempt.
-        let segmented_blobs = segmented_sink.map(|sink| sink.take()).unwrap_or_default();
-        let segmented_snapshot_id = (!segmented_blobs.is_empty())
-            .then(|| iceberg::transaction::reserve_snapshot_id(&table));
+        if let Some(sink) = segmented_sink {
+            segmented_blobs.extend(sink.take());
+        }
+        let indexes = if !segmented_blobs.is_empty() {
+            Some(OutputIndexes::Segmented(segmented_blobs))
+        } else if !spill_blobs.is_empty() {
+            Some(OutputIndexes::Spilled(spill_blobs))
+        } else {
+            None
+        };
+        let publish = indexes.map(|indexes| PublishIndexStatisticsAction {
+            snapshot_id: iceberg::transaction::reserve_snapshot_id(&table),
+            indexes,
+        });
 
         let tx = Transaction::new(&table);
         let mut action = tx
@@ -23259,20 +23351,17 @@ impl IcebergContext {
         if let Some(index) = manifest_index {
             action = action.with_manifest_index(index);
         }
-        if let Some(reserved) = segmented_snapshot_id {
-            action = action.with_snapshot_id(reserved);
+        if let Some(publish) = &publish {
+            action = action.with_snapshot_id(publish.snapshot_id);
         }
         // B.1.1: ALL per-snapshot aggregates now live in the fixed-path side object,
         // which persists across the recluster (rows unchanged → still valid against
         // total-records). No summary carry-forward needed anymore.
         let tx = action.apply(tx).context("RewriteFilesAction::apply")?;
-        let tx = match segmented_snapshot_id {
-            Some(snapshot_id) => PublishSegmentedStatisticsAction {
-                snapshot_id,
-                blobs: segmented_blobs,
-            }
-            .apply(tx)
-            .context("PublishSegmentedStatisticsAction::apply")?,
+        let tx = match publish {
+            Some(publish) => publish
+                .apply(tx)
+                .context("PublishIndexStatisticsAction::apply")?,
             None => tx,
         };
         {

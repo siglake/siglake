@@ -32,6 +32,7 @@ use crate::transaction::{ActionCommit, TransactionAction};
 /// FastAppendAction is a transaction action for fast append data files to the table.
 pub struct FastAppendAction {
     check_duplicate: bool,
+    snapshot_id: Option<i64>,
     // below are properties used to create SnapshotProducer when commit
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
@@ -42,6 +43,7 @@ impl FastAppendAction {
     pub(crate) fn new() -> Self {
         Self {
             check_duplicate: true,
+            snapshot_id: None,
             commit_uuid: None,
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
@@ -51,6 +53,13 @@ impl FastAppendAction {
     /// Set whether to check duplicate files
     pub fn with_check_duplicate(mut self, v: bool) -> Self {
         self.check_duplicate = v;
+        self
+    }
+
+    /// Use a reserved id when another transaction action publishes statistics
+    /// against this append on every commit attempt.
+    pub fn with_snapshot_id(mut self, snapshot_id: i64) -> Self {
+        self.snapshot_id = Some(snapshot_id);
         self
     }
 
@@ -76,12 +85,15 @@ impl FastAppendAction {
 #[async_trait]
 impl TransactionAction for FastAppendAction {
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
-        let snapshot_producer = SnapshotProducer::new(
-            table,
-            self.commit_uuid.unwrap_or_else(Uuid::now_v7),
-            self.snapshot_properties.clone(),
-            self.added_data_files.clone(),
-        );
+        let uuid = self.commit_uuid.unwrap_or_else(Uuid::now_v7);
+        let snapshot_producer = match self.snapshot_id {
+            Some(id) => SnapshotProducer::new_with_snapshot_id(
+                table, id, uuid, self.snapshot_properties.clone(), self.added_data_files.clone(),
+            )?,
+            None => SnapshotProducer::new(
+                table, uuid, self.snapshot_properties.clone(), self.added_data_files.clone(),
+            ),
+        };
 
         // validate added files
         snapshot_producer.validate_added_data_files()?;

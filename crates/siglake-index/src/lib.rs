@@ -126,15 +126,23 @@ impl IndexBuilder {
     /// Index the next row's `raw` text. The row ordinal is assigned in call
     /// order (0-based), so callers must push rows in the file's physical order.
     pub fn push_row(&mut self, raw: &str) {
+        self.push_row_count_postings(raw);
+    }
+
+    /// Add a row and return its count of distinct postings. Each posting needs
+    /// at least one encoded byte, even when its ordinal delta is zero.
+    pub fn push_row_count_postings(&mut self, raw: &str) -> usize {
         let ordinal = self.n_rows;
         // Distinct tokens only — a term appears once per row in the postings.
         let mut seen: Vec<String> = self.tokenizer.tokenize(raw);
         seen.sort();
         seen.dedup();
+        let count = seen.len();
         for token in seen {
             self.postings.entry(token).or_default().push(ordinal);
         }
         self.n_rows += 1;
+        count
     }
 
     /// Finalize. Postings are already ascending (ordinals pushed in order) and
