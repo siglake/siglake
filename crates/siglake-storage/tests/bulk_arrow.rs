@@ -27,9 +27,13 @@ fn config() -> IndexConfig {
 }
 
 fn unit(name: &str, body: &str, labels: &str) -> BulkUnit {
+    unit_at(name, body, labels, 1758585600180955)
+}
+
+fn unit_at(name: &str, body: &str, labels: &str, timestamp: i64) -> BulkUnit {
     let schema = config().to_arrow_schema();
     let columns: Vec<arrow_array::ArrayRef> = vec![
-        Arc::new(TimestampMicrosecondArray::from(vec![1758585600180955]).with_timezone("+00:00")),
+        Arc::new(TimestampMicrosecondArray::from(vec![timestamp]).with_timezone("+00:00")),
         Arc::new(StringArray::from(vec![body])),
         Arc::new(StringArray::from(vec![labels])),
         Arc::new(StringArray::from(vec![
@@ -251,5 +255,128 @@ async fn small_receipt_page_spills_without_losing_earlier_units() -> Result<()> 
         )
         .await
         .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn streamed_files_split_at_sort_and_partition_boundaries_and_replay() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let units = tempfile::tempdir()?;
+    let ice = IcebergContext::open(temp.path()).await?.with_tuning(
+        siglake_storage::iceberg::IcebergTuning {
+            segmented_index_at_flush: Some(true),
+            index_at_flush: Some(true),
+            ..Default::default()
+        },
+    );
+    let ident = ice.create_index(&config()).await?;
+    let (uuid, _) = ice.describe_bulk_target("records").await?;
+    let start = 1758585600180955;
+    let paths: Vec<_> = [
+        ("a", start),
+        ("b", start + 100),
+        ("c", start + 20),
+        ("d", start + 86_400_000_000i64),
+    ]
+    .into_iter()
+    .map(|(name, ts)| {
+        let p = units.path().join(name);
+        std::fs::write(&p, unit_at(name, name, "{}", ts).ipc).unwrap();
+        p
+    })
+    .collect();
+    let mut replay = paths.clone();
+    replay.push(paths[0].clone());
+    let (ack, n) = ice
+        .append_bulk_files("records", uuid, "ordered", &replay, 1 << 20)
+        .await?;
+    assert_eq!((ack.units, ack.rows, ack.appended_rows, n), (4, 4, 4, 5));
+    let rows = ice.live_data_files(&ident).await?;
+    assert_eq!(rows.len(), 3);
+    let mut sizes = rows.iter().map(|f| f.record_count()).collect::<Vec<_>>();
+    sizes.sort();
+    assert_eq!(sizes, [1, 1, 2]);
+    let snapshots = ice.snapshot_count_for(&ident).await?;
+    let (ack, _) = ice
+        .append_bulk_files("records", uuid, "ordered", &paths, 1 << 20)
+        .await?;
+    assert_eq!((ack.rows, ack.appended_rows), (4, 0));
+    assert_eq!(ice.snapshot_count_for(&ident).await?, snapshots);
+    assert_eq!(
+        stored(&ice)
+            .await?
+            .iter()
+            .map(|r| r.0.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c", "d"]
+    );
+    let first = units.path().join("pending");
+    std::fs::write(&first, unit("pending", "pending", "{}").ipc)?;
+    let broken = units.path().join("broken");
+    std::fs::write(&broken, b"truncated")?;
+    assert!(ice
+        .append_bulk_files(
+            "records",
+            uuid,
+            "ordered",
+            &[first.clone(), broken],
+            1 << 20
+        )
+        .await
+        .is_err());
+    assert_eq!(ice.snapshot_count_for(&ident).await?, snapshots);
+    std::fs::write(&paths[0], unit("a", "changed", "{}").ipc)?;
+    assert!(ice
+        .append_bulk_files(
+            "records",
+            uuid,
+            "ordered",
+            &[first.clone(), paths[0].clone()],
+            1 << 20
+        )
+        .await
+        .is_err());
+    assert_eq!(ice.snapshot_count_for(&ident).await?, snapshots);
+    assert_eq!(
+        ice.append_bulk_files("records", uuid, "ordered", &[first], 1 << 20)
+            .await?
+            .0
+            .appended_rows,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn concurrent_stream_and_unit_commit_acknowledge_shared_rows_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let left = IcebergContext::open(dir.path()).await?.with_tuning(
+        siglake_storage::iceberg::IcebergTuning {
+            segmented_index_at_flush: Some(true),
+            ..Default::default()
+        },
+    );
+    left.create_index(&config()).await?;
+    let right = IcebergContext::open(dir.path()).await?;
+    let (uuid, _) = left.describe_bulk_target("records").await?;
+    let source = tempfile::tempdir()?;
+    let paths = ["a", "b"].map(|n| {
+        let p = source.path().join(n);
+        std::fs::write(&p, unit(n, n, "{}").ipc).unwrap();
+        p
+    });
+    let (l, r) = tokio::join!(
+        left.append_bulk_files("records", uuid, "parallel", &paths, 1 << 20),
+        right.append_bulk_units(
+            "records",
+            uuid,
+            "parallel",
+            vec![unit("b", "b", "{}"), unit("c", "c", "{}")]
+        )
+    );
+    assert_eq!(l?.0.rows, 2);
+    assert_eq!(r?.rows, 2);
+    let observer = IcebergContext::open(dir.path()).await?;
+    assert_eq!(stored(&observer).await?.len(), 3);
     Ok(())
 }

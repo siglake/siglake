@@ -24,6 +24,10 @@ pub struct Args {
     /// Maximum combined IPC bytes per durable commit, in MiB.
     #[arg(long,default_value_t=512,value_parser=clap::value_parser!(u64).range(1..=1024))]
     commit_mib: u64,
+    /// Stream bounded IPC units into a Parquet file of this compressed size.
+    /// Publish at a unit boundary once the encoder reaches the target.
+    #[arg(long, conflicts_with = "commit_mib", value_parser=clap::value_parser!(u64).range(1..=512))]
+    target_file_mib: Option<u64>,
     #[arg(long, default_value = "warehouse")]
     warehouse: String,
     #[arg(long, env = "SIGLAKE_WAREHOUSE_URL")]
@@ -59,6 +63,23 @@ pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
     }
     let source = args.source.context("missing source")?;
     let uuid = args.table_uuid.context("missing table UUID")?;
+    if let Some(target) = args.target_file_mib {
+        let mut paths = args.inputs.as_slice();
+        while !paths.is_empty() {
+            let (ack, consumed) = ice
+                .append_bulk_files(
+                    &args.index,
+                    uuid,
+                    &source,
+                    paths,
+                    target as usize * 1024 * 1024,
+                )
+                .await?;
+            println!("{}", serde_json::to_string(&ack)?);
+            paths = &paths[consumed..];
+        }
+        return Ok(());
+    }
     let limit = (args.commit_mib as usize * 1024 * 1024).min(MAX_COMMIT_BYTES);
     let mut units = Vec::new();
     let mut bytes = 0usize;

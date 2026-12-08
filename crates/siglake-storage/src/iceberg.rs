@@ -2446,6 +2446,49 @@ struct PuffinSidecarBlobSpec {
     bytes: Vec<u8>,
 }
 
+fn compute_append_deltas(
+    gc_batch: &RecordBatch,
+    gc_columns: &[String],
+    gc_declared: &[String],
+    gc_deltas_enabled: bool,
+    gc_table_cap: usize,
+    gc_base_cap: usize,
+    gc_sketch_m: usize,
+) -> AppendAggregateDeltas {
+    let cols: Vec<&str> = gc_columns.iter().map(String::as_str).collect();
+    // The delta covers EVERY column, not just the ones the inline object
+    // turns down: classifying per batch would put `host` inline while it
+    // still had few distinct values and then drop it — and its early rows
+    // with it — the moment it outgrew the inline cap, which is the exact
+    // column the feature exists to serve. The inline share is DERIVED
+    // from it rather than recomputed, since the base result is just the
+    // table-cap result restricted to columns that fit.
+    let (delta_gc, wide_gc, sketches) = if gc_deltas_enabled {
+        let declared: Vec<&str> = gc_declared.iter().map(String::as_str).collect();
+        let (wide, sketches) =
+            file_group_counts_and_sketches(gc_batch, &cols, &declared, gc_table_cap, gc_sketch_m);
+        (
+            wide.as_ref()
+                .and_then(|wide| base_subset_of(wide, gc_base_cap)),
+            wide,
+            sketches,
+        )
+    } else {
+        (file_group_counts(gc_batch, &cols, gc_base_cap), None, None)
+    };
+    let delta_tb = file_time_buckets(gc_batch, "timestamp", SNAPSHOT_TIME_BUCKET_BASE_NS);
+    let delta_tg = file_time_group_counts(gc_batch, &cols, SNAPSHOT_TIME_BUCKET_BASE_NS);
+    (delta_gc, wide_gc, delta_tb, delta_tg, sketches)
+}
+
+type AppendAggregateDeltas = (
+    Option<FileGroupCounts>,
+    Option<FileGroupCounts>,
+    Option<TimeBucketCounts>,
+    Option<TimeGroupCounts>,
+    Option<GroupCountSketches>,
+);
+
 #[derive(Clone, Debug, Default)]
 struct WriteBatchOutput {
     data_files: Vec<DataFile>,
@@ -18642,17 +18685,6 @@ impl IcebergContext {
         // this handle committed against — the one `load_append_target` fenced —
         // so a publisher that stalls past a drop-and-recreate publishes into
         // its own dropped prefix, never into the replacement's.
-        let side_incarnation = aggregate_incarnation(&table);
-        if side_incarnation.is_none() {
-            tracing::warn!(
-                table = %table_ident,
-                "table carries no UUID; aggregates are neither published nor read for it \
-                 and every GROUP BY falls back to the exact per-file tiers"
-            );
-        }
-        let side_path = side_aggregates_path(&table);
-        let side_file_io = table.file_io().clone();
-        let side_location = table.metadata().location().to_string();
         // Both aggregates' contributions from ONE pass over the batch.
         //
         // The delta covers EVERY column, not just the ones the inline object
@@ -18709,36 +18741,15 @@ impl IcebergContext {
             if let Some(work_guard) = &aggregate_input.guard {
                 work_guard.blocking_child_started();
             }
-            let gc_batch = &aggregate_input.value;
-            let cols: Vec<&str> = gc_columns.iter().map(String::as_str).collect();
-            // The delta covers EVERY column, not just the ones the inline object
-            // turns down: classifying per batch would put `host` inline while it
-            // still had few distinct values and then drop it — and its early rows
-            // with it — the moment it outgrew the inline cap, which is the exact
-            // column the feature exists to serve. The inline share is DERIVED
-            // from it rather than recomputed, since the base result is just the
-            // table-cap result restricted to columns that fit.
-            let (delta_gc, wide_gc, sketches) = if gc_deltas_enabled {
-                let declared: Vec<&str> = gc_declared.iter().map(String::as_str).collect();
-                let (wide, sketches) = file_group_counts_and_sketches(
-                    gc_batch,
-                    &cols,
-                    &declared,
-                    gc_table_cap,
-                    gc_sketch_m,
-                );
-                (
-                    wide.as_ref()
-                        .and_then(|wide| base_subset_of(wide, gc_base_cap)),
-                    wide,
-                    sketches,
-                )
-            } else {
-                (file_group_counts(gc_batch, &cols, gc_base_cap), None, None)
-            };
-            let delta_tb = file_time_buckets(gc_batch, "timestamp", SNAPSHOT_TIME_BUCKET_BASE_NS);
-            let delta_tg = file_time_group_counts(gc_batch, &cols, SNAPSHOT_TIME_BUCKET_BASE_NS);
-            let result = (delta_gc, wide_gc, delta_tb, delta_tg, sketches);
+            let result = compute_append_deltas(
+                &aggregate_input.value,
+                &gc_columns,
+                &gc_declared,
+                gc_deltas_enabled,
+                gc_table_cap,
+                gc_base_cap,
+                gc_sketch_m,
+            );
             aggregate_input.replace(result)
         });
 
@@ -18804,8 +18815,50 @@ impl IcebergContext {
         )
         .record(join_start.elapsed().as_secs_f64());
 
+        self.publish_prepared_append(
+            &table,
+            write_output,
+            (delta_gc, wide_gc, delta_tb, delta_tg, delta_sketches),
+            bloom_columns,
+            snapshot_props,
+            proof_action,
+            #[cfg(feature = "experimental-exact-point-rollup")]
+            exact_point_delta,
+        )
+        .await?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_prepared_append(
+        &self,
+        table: &Table,
+        write_output: WriteBatchOutput,
+        deltas: AppendAggregateDeltas,
+        bloom_columns: &[&str],
+        snapshot_props: HashMap<String, String>,
+        proof_action: impl ApplyTransactionAction,
+        #[cfg(feature = "experimental-exact-point-rollup")] exact_point_delta: Option<
+            ExperimentalExactPointDelta,
+        >,
+    ) -> Result<()> {
+        let table_ident = table.identifier();
+        let table_label = table_ident.name();
+        let gc_table_cap = self.table_group_count_cardinality();
+        let (delta_gc, wide_gc, delta_tb, delta_tg, delta_sketches) = deltas;
+        let side_incarnation = aggregate_incarnation(table);
+        if side_incarnation.is_none() {
+            tracing::warn!(
+                table = %table_ident,
+                "table carries no UUID; aggregates are neither published nor read for it \
+                 and every GROUP BY falls back to the exact per-file tiers"
+            );
+        }
+        let side_path = side_aggregates_path(table);
+        let side_file_io = table.file_io().clone();
+        let side_location = table.metadata().location().to_string();
         let commit_start = std::time::Instant::now();
-        let tx = Transaction::new(&table);
+        let tx = Transaction::new(table);
         let tx = proof_action
             .apply(tx)
             .context("attach append identity action")?;
@@ -18826,7 +18879,7 @@ impl IcebergContext {
         }
         let publish =
             (!write_output.segmented_blobs.is_empty()).then(|| PublishIndexStatisticsAction {
-                snapshot_id: iceberg::transaction::reserve_snapshot_id(&table),
+                snapshot_id: iceberg::transaction::reserve_snapshot_id(table),
                 indexes: OutputIndexes::Segmented(write_output.segmented_blobs),
             });
         if let Some(publish) = &publish {
@@ -19044,7 +19097,7 @@ impl IcebergContext {
         }
         self.invalidate_cached_table(table_ident).await;
 
-        Ok(rows)
+        Ok(())
     }
 
     async fn register_puffin_sidecar_for_snapshot(

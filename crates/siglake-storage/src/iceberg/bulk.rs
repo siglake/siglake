@@ -1,5 +1,7 @@
 //! Atomic, source-identified publication of mapped Arrow IPC units.
 
+mod stream;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -495,18 +497,8 @@ impl IcebergContext {
                 concat_batches(&schema, &batches)?
             };
             drop(batches);
-            let bloom: Vec<_> = config
-                .doc_mapping
-                .tag_fields
-                .iter()
-                .filter(|name| {
-                    config.doc_mapping.field_mappings.iter().any(|f| {
-                        f.name.as_str() == name.as_str()
-                            && matches!(f.field_type, FieldType::Text { .. } | FieldType::Json)
-                    })
-                })
-                .map(String::as_str)
-                .collect();
+            let bloom = super::index_bloom_columns(&config);
+            let bloom = bloom.iter().map(String::as_str).collect::<Vec<_>>();
             let proof = PublishReceipts {
                 units: receipts,
                 mapping,
