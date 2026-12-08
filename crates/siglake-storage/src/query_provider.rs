@@ -2479,26 +2479,10 @@ impl SiglakeStaticTableProvider {
             }
             FileTextPredicate::Positions(_) => siglake_index::positions::BLOB_TYPE,
         };
-        let mut scan = self.table.scan().select([column]);
-        if let Some(id) = self.snapshot_id {
-            scan = scan.snapshot_id(id);
-        }
-        let tasks = scan
-            .build()?
-            .plan_files()
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let files = tasks.len() as u64;
-        if tasks.iter().any(|task| {
-            !task.deletes.is_empty()
-                || !task.statistics_blobs.iter().any(|r| {
-                    r.blob_type == blob_type
-                        && r.properties.get("column").is_some_and(|v| v == column)
-                })
-        }) {
+        let Some(tasks) = self.complete_index_tasks(column, blob_type).await? else {
             return Ok(None);
-        }
+        };
+        let files = tasks.len() as u64;
         let file_io = self.table.file_io();
         let (rows, io) = iceberg::io::read_observability::observe_reads(async {
             let mut counts = futures::stream::iter(tasks.into_iter().map(|task| async move {
@@ -2538,6 +2522,53 @@ impl SiglakeStaticTableProvider {
         })
         .await;
         Ok(rows?.map(|rows| IndexedTermCount { rows, files, io }))
+    }
+
+    /// All immutable delete-free data files for this snapshot and word column,
+    /// suitable for scoring across a consistent global document population.
+    pub async fn position_tasks(
+        &self,
+        column: &str,
+    ) -> Result<Option<(iceberg::io::FileIO, Vec<FileScanTask>)>> {
+        if !iceberg::arrow::ArrowReader::segmented_reads_enabled()
+            || !self
+                .schema
+                .field_with_name(column)
+                .is_ok_and(|f| f.data_type() == &arrow_schema::DataType::Utf8)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .complete_index_tasks(column, siglake_index::positions::BLOB_TYPE)
+            .await?
+            .map(|tasks| (self.table.file_io().clone(), tasks)))
+    }
+
+    async fn complete_index_tasks(
+        &self,
+        column: &str,
+        blob_type: &str,
+    ) -> Result<Option<Vec<FileScanTask>>> {
+        let mut scan = self.table.scan().select([column]);
+        if let Some(id) = self.snapshot_id {
+            scan = scan.snapshot_id(id);
+        }
+        let tasks = scan
+            .build()?
+            .plan_files()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        if tasks.iter().any(|task| {
+            !task.deletes.is_empty()
+                || !task.statistics_blobs.iter().any(|r| {
+                    r.blob_type == blob_type
+                        && r.properties.get("column").is_some_and(|v| v == column)
+                })
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(tasks))
     }
 
     pub async fn try_new_from_table(table: Table) -> Result<Self> {

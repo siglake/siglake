@@ -1215,6 +1215,70 @@ impl<S: RangeSource> SegmentedReader<S> {
         total
     }
 
+    /// Cardinality encoded in one verified dictionary block. An absent term has
+    /// zero occurrences and a missing or invalid range has no answer.
+    pub fn frequency_in_group(&self, group: usize, term: &str) -> Option<u32> {
+        let group = self.directory.groups.get(group)?;
+        let term = normalize_query_term(term)?;
+        match self.locate_term(group, &term).ok()? {
+            Some((_, _, _, n)) if n <= group.n_rows => Some(n),
+            Some(_) => None,
+            None => Some(0),
+        }
+    }
+
+    /// Enumerate the dictionary keys under a prefix without reading postings.
+    /// A prefix wider than the caller's budget declines as a whole.
+    pub fn terms_with_prefix(
+        &self,
+        group: usize,
+        prefix: &str,
+        limit: usize,
+    ) -> Option<Vec<(String, u32)>> {
+        let group = self.directory.groups.get(group)?;
+        let prefix = normalize_query_term(prefix)?;
+        let first = group
+            .blocks
+            .partition_point(|b| b.first_term.as_ref() <= prefix.as_str())
+            .saturating_sub(1);
+        let mut found = Vec::new();
+        let mut readable = true;
+        for block in group.blocks.iter().skip(first) {
+            if block.first_term.as_ref() > prefix.as_str() && !block.first_term.starts_with(&prefix)
+            {
+                break;
+            }
+            let Some(bytes) = self.read_block(group, block) else {
+                readable = false;
+                continue;
+            };
+            let base = match self.directory.format {
+                SegmentedFormat::Seg1 => block.postings_base,
+                SegmentedFormat::Seg2 => 0,
+            };
+            scan_block(&bytes, base, |word, n, _, _| {
+                if word.starts_with(prefix.as_bytes()) {
+                    if let Ok(term) = std::str::from_utf8(word) {
+                        if n > group.n_rows || found.len() >= limit {
+                            readable = false;
+                            return false;
+                        }
+                        found.push((term.to_owned(), n));
+                    } else {
+                        readable = false;
+                        return false;
+                    }
+                }
+                true
+            })
+            .ok()?;
+            if found.len() >= limit && !readable {
+                return None;
+            }
+        }
+        readable.then_some(found)
+    }
+
     /// Count a positive conjunction or disjunction using at most one group's
     /// decoded ordinals at a time. A single term needs only its dictionary.
     pub fn matching_document_count(&self, terms: &[&str], require_all: bool) -> Option<u64> {

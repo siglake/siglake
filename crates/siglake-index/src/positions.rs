@@ -23,6 +23,9 @@ pub fn writes_enabled() -> bool {
 pub struct Group {
     pub rows: u32,
     pub stride: u32,
+    /// Sum of full word counts. Older position blobs lack per-row lengths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +40,7 @@ pub struct PositionWriter {
     terms: HashMap<String, Vec<(u32, u32)>>,
     rows: u32,
     max_words: u32,
+    lengths: Vec<u32>,
     valid: bool,
 }
 
@@ -48,6 +52,7 @@ impl PositionWriter {
             terms: HashMap::new(),
             rows: 0,
             max_words: 0,
+            lengths: Vec::new(),
             valid: true,
         }
     }
@@ -55,6 +60,7 @@ impl PositionWriter {
         if !self.valid {
             return;
         }
+        let mut length = 0;
         for (pos, word) in words(text).enumerate() {
             let Ok(pos) = u32::try_from(pos) else {
                 self.valid = false;
@@ -71,8 +77,10 @@ impl PositionWriter {
                 self.valid = false;
                 return;
             };
+            length = n;
             self.max_words = self.max_words.max(n);
         }
+        self.lengths.push(length);
         match self.rows.checked_add(1) {
             Some(n) => self.rows = n,
             None => self.valid = false,
@@ -96,7 +104,7 @@ impl PositionWriter {
             self.terms.clear();
             return;
         }
-        let postings = std::mem::take(&mut self.terms)
+        let mut postings: std::collections::BTreeMap<_, _> = std::mem::take(&mut self.terms)
             .into_iter()
             .map(|(term, points)| {
                 let ordinals = points
@@ -106,11 +114,25 @@ impl PositionWriter {
                 (key(&term), ordinals)
             })
             .collect();
+        let tokens = self.lengths.iter().map(|&n| u64::from(n)).sum();
+        let terminals: Vec<_> = self
+            .lengths
+            .drain(..)
+            .enumerate()
+            .filter_map(|(row, n)| n.checked_sub(1).map(|last| row as u32 * stride + last))
+            .collect();
+        if !terminals.is_empty() {
+            postings.insert("len".into(), terminals);
+        }
         self.segments.push_group_index(&InvertedIndex {
             postings,
             n_rows: virtual_rows,
         });
-        self.groups.push(Group { rows, stride });
+        self.groups.push(Group {
+            rows,
+            stride,
+            tokens: Some(tokens),
+        });
         self.rows = 0;
         self.max_words = 0;
     }
@@ -156,28 +178,174 @@ impl Predicate {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct WordLookup {
+    /// Unicode-folded search term or prefix.
+    pub term: String,
+    pub prefix: bool,
+}
+
+#[derive(Debug)]
+pub struct TermPostings {
+    pub word: String,
+    /// Sorted group-relative word positions. Divide by stride for the row.
+    pub ordinals: Vec<u32>,
+}
+
+#[derive(Debug)]
+pub struct PostingBlock {
+    pub first_row: u64,
+    pub rows: u32,
+    pub stride: u32,
+    pub terms: Vec<TermPostings>,
+    pub lengths: Option<Vec<u32>>,
+    pub total_tokens: Option<u64>,
+}
+
+fn decode_key(key: &str) -> Option<String> {
+    let bytes = key.strip_prefix('w')?.as_bytes();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let digits = bytes
+        .chunks_exact(2)
+        .map(|pair| {
+            let hex = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(hex, 16).ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    String::from_utf8(digits).ok()
+}
+
+pub fn valid_domain<S: RangeSource>(
+    reader: &SegmentedReader<S>,
+    groups: &[Group],
+    records: u64,
+) -> Option<()> {
+    if reader.directory().format_property() != crate::segmented::SEGMENTED_V2_FORMAT_PROPERTY
+        || reader.n_groups() != groups.len()
+    {
+        return None;
+    }
+    let mut count = 0u64;
+    let mut ranges = Vec::with_capacity(groups.len());
+    for g in groups {
+        if g.stride == 0
+            || g.tokens
+                .is_some_and(|n| n > u64::from(g.rows) * u64::from(g.stride))
+        {
+            return None;
+        }
+        count = count.checked_add(u64::from(g.rows))?;
+        ranges.push(u64::from(g.rows.checked_mul(g.stride)?));
+    }
+    (records == count && reader.matches_row_groups(&ranges)).then_some(())
+}
+
+pub fn read_group<S: RangeSource>(
+    reader: &SegmentedReader<S>,
+    groups: &[Group],
+    records: u64,
+    index: usize,
+    lookups: &[WordLookup],
+    with_lengths: bool,
+    max_terms: usize,
+    max_occurrences: usize,
+) -> Option<PostingBlock> {
+    valid_domain(reader, groups, records)?;
+    let g = *groups.get(index)?;
+    let first_row = groups[..index].iter().map(|g| u64::from(g.rows)).sum();
+    let start: u32 = groups[..index].iter().map(|g| g.rows * g.stride).sum();
+    let mut dictionary = std::collections::BTreeMap::new();
+    let mut ready = true;
+    for lookup in lookups {
+        if lookup.term.is_empty() {
+            return None;
+        }
+        let key = key(&fold(&lookup.term));
+        if lookup.prefix {
+            match reader.terms_with_prefix(index, &key, max_terms) {
+                Some(found) => dictionary.extend(found),
+                None => ready = false,
+            }
+        } else {
+            match reader.frequency_in_group(index, &key) {
+                Some(0) => {}
+                Some(df) => {
+                    dictionary.insert(key, df);
+                }
+                None => ready = false,
+            }
+        }
+        if dictionary.len() > max_terms {
+            return None;
+        }
+    }
+    if !ready {
+        return None;
+    }
+    let amount = dictionary
+        .values()
+        .try_fold(0usize, |n, &df| n.checked_add(df as usize))?;
+    if amount > max_occurrences
+        || with_lengths && (g.tokens.is_none() || g.rows as usize > max_occurrences)
+    {
+        return None;
+    }
+    let mut postings = Vec::new();
+    for key in dictionary.into_keys() {
+        let word = decode_key(&key)?;
+        match reader.postings_in_groups(&key, Some(&[index])) {
+            Lookup::Rows(mut ordinals) => {
+                for point in &mut ordinals {
+                    *point = point.checked_sub(start)?
+                }
+                postings.push(TermPostings { word, ordinals });
+            }
+            _ => ready = false,
+        }
+    }
+    let lengths = if with_lengths {
+        let mut lengths = vec![0u32; g.rows as usize];
+        match reader.postings_in_groups("len", Some(&[index])) {
+            Lookup::Rows(points) => {
+                for point in points {
+                    let p = point.checked_sub(start)?;
+                    let length = lengths.get_mut((p / g.stride) as usize)?;
+                    if *length != 0 {
+                        return None;
+                    }
+                    *length = p % g.stride + 1;
+                }
+            }
+            Lookup::Absent => {}
+            Lookup::Unanswerable => ready = false,
+        }
+        if Some(lengths.iter().map(|&n| u64::from(n)).sum()) != g.tokens {
+            ready = false;
+        }
+        Some(lengths)
+    } else {
+        None
+    };
+    ready.then_some(PostingBlock {
+        first_row,
+        rows: g.rows,
+        stride: g.stride,
+        terms: postings,
+        lengths,
+        total_tokens: g.tokens,
+    })
+}
+
 pub fn count<S: RangeSource>(
     reader: &SegmentedReader<S>,
     groups: &[Group],
     records: u64,
     predicate: &Predicate,
 ) -> Option<u64> {
-    if reader.directory().format_property() != crate::segmented::SEGMENTED_V2_FORMAT_PROPERTY
-        || groups.len() != reader.n_groups()
-        || predicate.terms().is_empty()
-    {
-        return None;
-    }
-    let mut physical_rows = 0u64;
-    let mut virtual_rows = Vec::with_capacity(groups.len());
-    for g in groups {
-        if g.stride == 0 {
-            return None;
-        }
-        physical_rows = physical_rows.checked_add(u64::from(g.rows))?;
-        virtual_rows.push(u64::from(g.rows.checked_mul(g.stride)?));
-    }
-    if physical_rows != records || !reader.matches_row_groups(&virtual_rows) {
+    valid_domain(reader, groups, records)?;
+    if predicate.terms().is_empty() {
         return None;
     }
     let keys: Vec<String> = predicate.terms().iter().map(|word| key(word)).collect();
@@ -286,6 +454,61 @@ fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u
 mod tests {
     use super::*;
     use crate::segmented::SliceSource;
+    #[test]
+    fn bounded_postings_expose_distinct_terms_positions_and_exact_lengths() {
+        let mut w = PositionWriter::new(128);
+        for text in ["prefix prelude prelude", "", "PREFIX x"] {
+            w.push(text)
+        }
+        w.finish_group(3);
+        for text in ["a a a", "a A b", "k"] {
+            w.push(text)
+        }
+        w.finish_group(3);
+        let b = w.finish().unwrap();
+        let r = SegmentedReader::open(SliceSource::new(b.bytes)).unwrap();
+        let query = [WordLookup {
+            term: "PRE".into(),
+            prefix: true,
+        }];
+        let block = read_group(&r, &b.layout, 6, 0, &query, true, 2, 4).unwrap();
+        assert_eq!(block.lengths, Some(vec![3, 0, 2]));
+        assert_eq!(block.total_tokens, Some(5));
+        assert_eq!(
+            block
+                .terms
+                .iter()
+                .map(|t| t.word.as_str())
+                .collect::<Vec<_>>(),
+            ["prefix", "prelude"]
+        );
+        assert_eq!(block.terms[0].ordinals, vec![0, 6]);
+        assert_eq!(block.terms[1].ordinals, vec![1, 2]);
+        assert!(read_group(&r, &b.layout, 6, 0, &query, false, 1, 4).is_none());
+        assert!(read_group(&r, &b.layout, 6, 0, &query, false, 2, 3).is_none());
+        let block = read_group(
+            &r,
+            &b.layout,
+            6,
+            1,
+            &[WordLookup {
+                term: "a".into(),
+                prefix: false,
+            }],
+            true,
+            1,
+            8,
+        )
+        .unwrap();
+        assert_eq!(block.first_row, 3);
+        assert_eq!(block.lengths, Some(vec![3, 3, 1]));
+        assert_eq!(block.terms[0].ordinals, vec![0, 1, 2, 3, 4]);
+        let mut legacy = b.layout.clone();
+        legacy[0].tokens = None;
+        assert!(read_group(&r, &legacy, 6, 0, &query, true, 2, 4).is_none());
+        assert!(read_group(&r, &legacy, 6, 0, &query, false, 2, 4).is_some());
+    }
+
     #[test]
     fn strict_positions_never_cross_rows_or_groups_and_match_source_sequences() {
         let rows = vec![

@@ -806,14 +806,12 @@ impl ArrowReader {
         Ok(None)
     }
 
-    /// Count strict full-stream word matches for an entire immutable data file.
-    pub async fn positional_count(
+    async fn position_binding(
         file_io: &FileIO,
         task: &FileScanTask,
         column: &str,
-        predicate: &siglake_index::positions::Predicate,
         cache_bypass: bool,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<PositionBinding>> {
         use siglake_index::positions::{BLOB_TYPE, Group, LAYOUT};
         let Some(records) = task.record_count else {
             return Ok(None);
@@ -861,27 +859,120 @@ impl ArrowReader {
             else {
                 continue;
             };
-            let spec = RawPruneSpec {
-                all_terms: predicate.terms().to_vec(),
-                ..Default::default()
-            };
-            let (outcome, _) = segmented_read(
-                file_io,
-                &reference.statistics_path,
-                &blob,
-                SegmentedDomain::Positions(records, &layout, predicate),
-                None,
-                &spec,
-                cache_bypass,
-            )
-            .await?;
-            return Ok(if let SegmentedOutcome::Count(n) = outcome {
-                Some(n)
-            } else {
-                None
-            });
+            return Ok(Some(PositionBinding {
+                path: reference.statistics_path.clone(),
+                blob,
+                layout,
+                records,
+            }));
         }
         Ok(None)
+    }
+
+    /// Verify the source, field, row domain and range directory before exposing
+    /// per-group word counts to a snapshot-level ranking plan.
+    pub async fn position_layout(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        cache_bypass: bool,
+    ) -> Result<Option<Vec<siglake_index::positions::Group>>> {
+        let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
+        else {
+            return Ok(None);
+        };
+        let (outcome, _) = segmented_read(
+            file_io,
+            &binding.path,
+            &binding.blob,
+            SegmentedDomain::PositionLayout(binding.records, &binding.layout),
+            None,
+            &RawPruneSpec::default(),
+            cache_bypass,
+        )
+        .await?;
+        Ok(matches!(outcome, SegmentedOutcome::Count(_)).then_some(binding.layout))
+    }
+
+    /// Read bounded occurrence lists for just one physical group. Positions
+    /// are relative to that group. An incompatible binding, excessive expansion
+    /// or unavailable required lengths declines.
+    pub async fn position_posting_block(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        group: usize,
+        lookups: &[siglake_index::positions::WordLookup],
+        with_lengths: bool,
+        max_terms: usize,
+        max_occurrences: usize,
+        cache_bypass: bool,
+    ) -> Result<Option<siglake_index::positions::PostingBlock>> {
+        let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
+        else {
+            return Ok(None);
+        };
+        let spec = RawPruneSpec {
+            all_terms: lookups.iter().map(|lookup| lookup.term.clone()).collect(),
+            ..Default::default()
+        };
+        let domain = SegmentedDomain::PostingBlock {
+            records: binding.records,
+            layout: &binding.layout,
+            group,
+            lookups,
+            with_lengths,
+            max_terms,
+            max_occurrences,
+        };
+        let (outcome, _) = segmented_read(
+            file_io,
+            &binding.path,
+            &binding.blob,
+            domain,
+            None,
+            &spec,
+            cache_bypass,
+        )
+        .await?;
+        Ok(if let SegmentedOutcome::PostingBlock(block) = outcome {
+            Some(block)
+        } else {
+            None
+        })
+    }
+
+    /// Count strict full-stream word matches for an entire immutable data file.
+    pub async fn positional_count(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        cache_bypass: bool,
+    ) -> Result<Option<u64>> {
+        let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
+        else {
+            return Ok(None);
+        };
+        let spec = RawPruneSpec {
+            all_terms: predicate.terms().to_vec(),
+            ..Default::default()
+        };
+        let (outcome, _) = segmented_read(
+            file_io,
+            &binding.path,
+            &binding.blob,
+            SegmentedDomain::Positions(binding.records, &binding.layout, predicate),
+            None,
+            &spec,
+            cache_bypass,
+        )
+        .await?;
+        Ok(if let SegmentedOutcome::Count(n) = outcome {
+            Some(n)
+        } else {
+            None
+        })
     }
 
     async fn segmented_index_row_selection(
@@ -1064,11 +1155,30 @@ enum SegmentedOutcome {
         resident_bytes: usize,
     },
     Count(u64),
+    PostingBlock(siglake_index::positions::PostingBlock),
     Declined(&'static str),
+}
+
+struct PositionBinding {
+    path: String,
+    blob: crate::puffin::BlobMetadata,
+    layout: Vec<siglake_index::positions::Group>,
+    records: u64,
 }
 
 #[derive(Clone, Copy)]
 enum SegmentedDomain<'a> {
+    PositionLayout(u64, &'a [siglake_index::positions::Group]),
+    PostingBlock {
+        records: u64,
+        layout: &'a [siglake_index::positions::Group],
+        group: usize,
+        lookups: &'a [siglake_index::positions::WordLookup],
+        with_lengths: bool,
+        max_terms: usize,
+        max_occurrences: usize,
+    },
+
     Positions(
         u64,
         &'a [siglake_index::positions::Group],
@@ -1253,6 +1363,42 @@ fn segmented_lookup(
         return (SegmentedOutcome::Declined("open"), None);
     };
     match domain {
+        SegmentedDomain::PositionLayout(records, layout) => {
+            return (
+                siglake_index::positions::valid_domain(&index, layout, records)
+                    .map_or(SegmentedOutcome::Declined("row_domain"), |()| {
+                        SegmentedOutcome::Count(0)
+                    }),
+                parsed,
+            );
+        }
+        SegmentedDomain::PostingBlock {
+            records,
+            layout,
+            group,
+            lookups,
+            with_lengths,
+            max_terms,
+            max_occurrences,
+        } => {
+            return (
+                siglake_index::positions::read_group(
+                    &index,
+                    layout,
+                    records,
+                    group,
+                    lookups,
+                    with_lengths,
+                    max_terms,
+                    max_occurrences,
+                )
+                .map_or(
+                    SegmentedOutcome::Declined("unanswerable"),
+                    SegmentedOutcome::PostingBlock,
+                ),
+                parsed,
+            );
+        }
         SegmentedDomain::Positions(records, layout, predicate) => {
             return (
                 siglake_index::positions::count(&index, layout, records, predicate).map_or(
