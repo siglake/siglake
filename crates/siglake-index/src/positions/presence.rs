@@ -24,6 +24,7 @@ pub fn enabled() -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
     words: Vec<String>,
+    seed_len: usize,
     // Words omitted during seeding cannot be added later without revisiting their old rows.
     seen_words: Option<HashSet<String>>,
     counts: HashMap<Bits, u64>,
@@ -56,6 +57,7 @@ impl Summary {
             }
             self.words = candidates.into_iter().map(|(k, _)| k.to_owned()).collect();
             self.words.sort_unstable();
+            self.seed_len = self.words.len();
         } else if let Some(seen) = &mut self.seen_words {
             // A word first encountered in this group has an exact zero bit in all prior masks.
             let mut new: Vec<_> = terms
@@ -82,6 +84,7 @@ impl Summary {
             .enumerate()
             .filter_map(|(i, w)| Some((i / 64, 1u64 << (i % 64), &terms.get(w)?.points)))
             .collect();
+        let mut seed_only = false;
         // Fixed windows keep temporary masks under 2 MiB on high-cardinality groups.
         for start in (0..classes).step_by(16384) {
             let end = classes.min(start.saturating_add(16384));
@@ -96,10 +99,22 @@ impl Summary {
                 }
             }
             for (i, mask) in masks.into_iter().enumerate() {
+                let mask = if seed_only {
+                    seed_mask(mask, self.seed_len)
+                } else {
+                    mask
+                };
                 let n = weights.map_or(1, |w| u64::from(w[start as usize + i]));
                 *self.counts.entry(mask).or_default() += n;
                 if self.counts.len() > MAX_COMBINATIONS {
-                    return None;
+                    if self.words.len() == self.seed_len {
+                        return None;
+                    }
+                    *self = self.project_seed();
+                    if self.counts.len() > MAX_COMBINATIONS {
+                        return None;
+                    }
+                    seed_only = true;
                 }
             }
         }
@@ -107,10 +122,33 @@ impl Summary {
         Some(())
     }
 
+    fn project_seed(&self) -> Self {
+        // Every previously counted physical row keeps its original seed bits.
+        let mut counts = HashMap::new();
+        for (&mask, &count) in &self.counts {
+            *counts.entry(seed_mask(mask, self.seed_len)).or_default() += count;
+        }
+        Self {
+            words: self.words[..self.seed_len].to_vec(),
+            seed_len: self.seed_len,
+            seen_words: None,
+            counts,
+            rows: self.rows,
+        }
+    }
+
     pub fn encode(&self, field: i32) -> Option<String> {
         if field <= 0 || self.rows == 0 || self.words.is_empty() {
             return None;
         }
+        self.encode_dictionary(field).or_else(|| {
+            (self.words.len() > self.seed_len)
+                .then(|| self.project_seed().encode_dictionary(field))
+                .flatten()
+        })
+    }
+
+    fn encode_dictionary(&self, field: i32) -> Option<String> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&field.to_le_bytes());
         bytes.extend_from_slice(&self.rows.to_le_bytes());
@@ -164,6 +202,15 @@ impl Summary {
             base64::engine::general_purpose::STANDARD.encode(compressed)
         ))
     }
+}
+
+fn seed_mask(mut bits: Bits, words: usize) -> Bits {
+    let lane = words / 64;
+    if lane < LANES {
+        bits[lane] &= (1u64 << (words % 64)) - 1;
+        bits[lane + 1..].fill(0);
+    }
+    bits
 }
 
 enum Selection {
@@ -357,6 +404,67 @@ mod tests {
         );
         let either = Predicate::Any(vec!["after".into(), "waaa".into()]);
         assert_eq!(match_count(&blob, 7, 5, &either), Some(3));
+    }
+
+    #[test]
+    fn late_word_overflow_preserves_exact_seed_counts() {
+        let mut first = HashMap::<String, Occurrences>::new();
+        first.entry("seed".into()).or_default().push(0, 0);
+        let mut summary = Summary::default();
+        summary.add(&first, 1, 1, None).unwrap();
+        let rows = (MAX_COMBINATIONS + 1) as u32;
+        let mut next = HashMap::<String, Occurrences>::new();
+        for i in 0..14 {
+            let term = format!("late{}", (b'a' + i) as char);
+            for row in 0..rows {
+                if row & (1 << i) != 0 {
+                    next.entry(term.clone()).or_default().push(row, 0);
+                }
+            }
+        }
+        next.entry("seed".into()).or_default().push(0, 0);
+        summary.add(&next, rows, rows, None).unwrap();
+        assert_eq!(summary.words, ["seed"]);
+        let property = summary.encode(8).unwrap();
+        let total = u64::from(rows) + 1;
+        assert_eq!(
+            match_count(&property, 8, total, &Predicate::All(vec!["seed".into()])),
+            Some(2)
+        );
+        assert_eq!(
+            match_count(&property, 8, total, &Predicate::All(vec!["latea".into()])),
+            None
+        );
+    }
+
+    #[test]
+    fn encoded_byte_budget_preserves_seed_coverage() {
+        let mut summary = Summary {
+            words: (0..MAX_WORDS)
+                .map(|index| format!("word{index:04}"))
+                .collect(),
+            seed_len: 1,
+            rows: MAX_COMBINATIONS as u64,
+            ..Default::default()
+        };
+        for i in 0..MAX_COMBINATIONS as u64 {
+            let mut mask = [0; LANES];
+            mask[0] = i % 2;
+            mask[LANES - 1] = i;
+            summary.counts.insert(mask, 1);
+        }
+        assert!(summary.encode_dictionary(7).is_none());
+        let property = summary.encode(7).unwrap();
+        let count = |word: &str| {
+            match_count(
+                &property,
+                7,
+                summary.rows,
+                &Predicate::All(vec![word.into()]),
+            )
+        };
+        assert_eq!(count("word0000"), Some(summary.rows / 2));
+        assert_eq!(count("word0001"), None);
     }
 
     #[test]
