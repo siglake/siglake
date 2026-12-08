@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use siglake_bloom::full_text::{fold, words};
 use std::collections::HashMap;
 mod classes;
+mod prefixes;
 pub use classes::{GroupClasses, PositionSource};
 
 pub const BLOB_TYPE: &str = "siglake.word-positions.v1";
@@ -180,6 +181,14 @@ impl PositionWriter {
                 }
             }
             let terms = &self.terms;
+            if prefixes::enabled() {
+                prefixes::add(
+                    frequencies,
+                    terms,
+                    indexed_rows,
+                    classes.as_ref().map(|c| c.weights.as_slice()),
+                );
+            }
             frequencies.add_weighted(
                 rows,
                 classes.as_ref().map(|c| c.weights.as_slice()),
