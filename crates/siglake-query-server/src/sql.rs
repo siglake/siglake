@@ -8178,19 +8178,29 @@ fn indexed_filter(expr: &Expr) -> Option<(&str, siglake_storage::FileTextPredica
     if let Expr::BinaryExpr(cmp) = expr {
         use datafusion::logical_expr::Operator;
         if matches!(cmp.op, Operator::And | Operator::Or) {
-            let (left_column, FileTextPredicate::Positions(left)) = indexed_filter(&cmp.left)?
+            // A positive word condition excludes NULL text. Therefore AND NOT
+            // is a set difference when the negated expression is total for
+            // all present text. Standalone complements cannot use this rule.
+            let (left_expr, right_expr, subtract) = match (&*cmp.left, &*cmp.right, cmp.op) {
+                (left, Expr::Not(right), Operator::And) => (left, right.as_ref(), true),
+                (Expr::Not(right), left, Operator::And) => (left, right.as_ref(), true),
+                (left, right, _) => (left, right, false),
+            };
+            let (left_column, FileTextPredicate::Positions(left)) = indexed_filter(left_expr)?
             else {
                 return None;
             };
-            let (right_column, FileTextPredicate::Positions(right)) = indexed_filter(&cmp.right)?
+            let (right_column, FileTextPredicate::Positions(right)) = indexed_filter(right_expr)?
             else {
                 return None;
             };
-            if left_column != right_column {
+            if left_column != right_column || subtract && !right.total_on_present_text() {
                 return None;
             }
             let (left, right) = (Box::new(left), Box::new(right));
-            let combined = if cmp.op == Operator::And {
+            let combined = if subtract {
+                PositionPredicate::AndNot(left, right)
+            } else if cmp.op == Operator::And {
                 PositionPredicate::And(left, right)
             } else {
                 PositionPredicate::Or(left, right)
@@ -16697,7 +16707,21 @@ mod tests {
                 ..
             ))
         ));
+        let neg = ctx
+            .sql(
+                "SELECT count(*) FROM events WHERE word_terms(raw,'x') AND NOT word_terms(raw,'y')",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            indexed_count_predicate(neg.logical_plan()).unwrap().2,
+            siglake_storage::FileTextPredicate::Positions(
+                siglake_storage::PositionPredicate::AndNot(..)
+            )
+        ));
         for query in [
+            "SELECT count(*) FROM events WHERE NOT word_terms(raw, 'missing')",
+            "SELECT count(*) FROM events WHERE word_terms(raw, 'x') AND NOT (word_pair_distance(raw,'x','y')<=1)",
             "SELECT count(raw) FROM events WHERE match_terms(raw, 'error')",
             "SELECT count(*) FROM events WHERE match_terms(raw, 'to')",
             "SELECT count(*) FROM events WHERE NOT match_terms(raw, 'error')",

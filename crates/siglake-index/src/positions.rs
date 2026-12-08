@@ -280,6 +280,7 @@ pub enum Predicate {
     Prefix(Vec<String>),
     And(Box<Predicate>, Box<Predicate>),
     Or(Box<Predicate>, Box<Predicate>),
+    AndNot(Box<Predicate>, Box<Predicate>),
     /// Ordered words at most the requested distance apart. A reverse adjacent pair costs two.
     Pair {
         terms: [String; 2],
@@ -290,7 +291,7 @@ pub enum Predicate {
 impl Predicate {
     pub fn all_terms(&self) -> Vec<String> {
         match self {
-            Self::And(a, b) | Self::Or(a, b) => {
+            Self::And(a, b) | Self::Or(a, b) | Self::AndNot(a, b) => {
                 let mut terms = a.all_terms();
                 terms.extend(b.all_terms());
                 terms
@@ -298,11 +299,22 @@ impl Predicate {
             _ => self.terms().to_vec(),
         }
     }
+    /// Word predicates on a non-null input are always true or false.
+    /// A missing word pair yields SQL NULL even when its input exists.
+    pub fn total_on_present_text(&self) -> bool {
+        match self {
+            Self::Pair { .. } => false,
+            Self::And(a, b) | Self::Or(a, b) | Self::AndNot(a, b) => {
+                a.total_on_present_text() && b.total_on_present_text()
+            }
+            _ => true,
+        }
+    }
     pub fn terms(&self) -> &[String] {
         match self {
             Self::Phrase(t) | Self::All(t) | Self::Any(t) | Self::Prefix(t) => t,
             Self::Pair { terms, .. } => terms,
-            Self::And(..) | Self::Or(..) => &[],
+            Self::And(..) | Self::Or(..) | Self::AndNot(..) => &[],
         }
     }
 }
@@ -512,16 +524,27 @@ fn matching_group_rows<S: RangeSource>(
     offset: u32,
     predicate: &Predicate,
 ) -> Option<Vec<u32>> {
-    if let Predicate::And(a, b) | Predicate::Or(a, b) = predicate {
+    if let Predicate::And(a, b) | Predicate::Or(a, b) | Predicate::AndNot(a, b) = predicate {
         // Visit both children before returning a miss, to issue the whole
         // stage of independent dictionary/posting ranges together.
         let left = matching_group_rows(reader, group, layout, offset, a);
         let right = matching_group_rows(reader, group, layout, offset, b);
         let (left, right) = (left?, right?);
-        return Some(if matches!(predicate, Predicate::And(..)) {
-            crate::intersect_sorted(&left, &right)
-        } else {
-            crate::union_sorted(&left, &right)
+        return Some(match predicate {
+            Predicate::And(..) => crate::intersect_sorted(&left, &right),
+            Predicate::Or(..) => crate::union_sorted(&left, &right),
+            Predicate::AndNot(..) => {
+                let mut excluded = right.iter().peekable();
+                left.into_iter()
+                    .filter(|row| {
+                        while excluded.peek().is_some_and(|r| **r < *row) {
+                            excluded.next();
+                        }
+                        excluded.peek().is_none_or(|r| **r != *row)
+                    })
+                    .collect()
+            }
+            _ => unreachable!(),
         });
     }
     if predicate.terms().is_empty() {
@@ -613,7 +636,11 @@ fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Ve
                 forward.is_some_and(|gap| gap - 1 <= *max_distance)
                     || reverse.is_some_and(|gap| u64::from(gap) + 1 <= u64::from(*max_distance))
             }
-            Predicate::Any(_) | Predicate::Prefix(_) | Predicate::And(..) | Predicate::Or(..) => {
+            Predicate::Any(_)
+            | Predicate::Prefix(_)
+            | Predicate::And(..)
+            | Predicate::Or(..)
+            | Predicate::AndNot(..) => {
                 unreachable!()
             }
         };

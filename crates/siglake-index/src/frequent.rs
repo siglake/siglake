@@ -262,6 +262,7 @@ enum MaskPredicate {
     Any(u64),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
+    AndNot(Box<Self>, Box<Self>),
 }
 impl MaskPredicate {
     fn prepare(summary: &FrequencySummary, p: &crate::positions::Predicate) -> Option<Self> {
@@ -286,6 +287,10 @@ impl MaskPredicate {
                 Box::new(Self::prepare(summary, a)?),
                 Box::new(Self::prepare(summary, b)?),
             )),
+            P::AndNot(a, b) => Some(Self::AndNot(
+                Box::new(Self::prepare(summary, a)?),
+                Box::new(Self::prepare(summary, b)?),
+            )),
             P::Or(a, b) => Some(Self::Or(
                 Box::new(Self::prepare(summary, a)?),
                 Box::new(Self::prepare(summary, b)?),
@@ -299,6 +304,7 @@ impl MaskPredicate {
             Self::Any(v) => mask & v != 0,
             Self::And(a, b) => a.matches(mask) && b.matches(mask),
             Self::Or(a, b) => a.matches(mask) || b.matches(mask),
+            Self::AndNot(a, b) => a.matches(mask) && !b.matches(mask),
         }
     }
 }
@@ -320,7 +326,7 @@ pub fn positional_count(
     if let P::All(terms) | P::Any(terms) = predicate {
         return match_count(property, field, rows, terms, matches!(predicate, P::All(_)));
     }
-    if !matches!(predicate, P::And(..) | P::Or(..)) {
+    if !matches!(predicate, P::And(..) | P::Or(..) | P::AndNot(..)) {
         return None;
     }
     let summary = decode(property, field, rows)?;
