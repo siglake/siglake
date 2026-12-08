@@ -28,6 +28,9 @@ pub const MAX_UNIT_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_COMMIT_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_UNITS: usize = 1024;
 const MAX_RECEIPT_PAGE_BYTES: usize = 4 * 1024 * 1024;
+// 256 shards keep the total embedded payload in a table version below 128 KiB.
+const INLINE_RECEIPT_BYTES: usize = 512;
+const INLINE_RECEIPT_PREFIX: &str = "inline:";
 
 pub struct BulkUnit {
     pub name: String,
@@ -42,7 +45,7 @@ pub struct BulkAck {
     pub appended_rows: u64,
 }
 
-/// Each table property points to an immutable page in its own table location.
+/// Each shard property holds a small receipt page or points to its immutable object.
 /// At most 256 roots accumulate irrespective of the number of acknowledged
 /// units. Snapshot expiration and WAL-claim pruning do not remove the roots.
 #[derive(Clone, Serialize, Deserialize)]
@@ -83,6 +86,13 @@ async fn read_page(table: &Table, shard: &str) -> Result<Page> {
     let Some(pointer) = table.metadata().properties().get(&property(shard)) else {
         return Ok(Page::new());
     };
+    if let Some(json) = pointer.strip_prefix(INLINE_RECEIPT_PREFIX) {
+        ensure!(
+            json.len() <= INLINE_RECEIPT_BYTES,
+            "oversize inline bulk receipt page"
+        );
+        return Ok(serde_json::from_str(json)?);
+    }
     let (id, digest) = pointer
         .split_once('.')
         .context("invalid bulk receipt pointer")?;
@@ -154,7 +164,11 @@ impl PublishReceipts {
             page.insert(key.clone(), receipt.clone());
         }
         let writes = shards.into_iter().map(|(shard, page)| async move {
-            let bytes = serde_json::to_vec(&page)?;
+            let json = serde_json::to_string(&page)?;
+            if json.len() <= INLINE_RECEIPT_BYTES {
+                return Ok((property(&shard), format!("{INLINE_RECEIPT_PREFIX}{json}")));
+            }
+            let bytes = json.into_bytes();
             ensure!(
                 bytes.len() <= MAX_RECEIPT_PAGE_BYTES,
                 "bulk receipt shard exceeds its size limit"

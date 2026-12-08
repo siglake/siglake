@@ -217,3 +217,39 @@ async fn overlapping_groups_publish_each_unit_once() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn small_receipt_page_spills_without_losing_earlier_units() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let ice = IcebergContext::open(temp.path()).await?;
+    let ident = ice.create_index(&config()).await?;
+    let (uuid, _) = ice.describe_bulk_target("records").await?;
+    // Stable source keys chosen from one receipt shard.
+    let names = ["unit-836", "unit-898", "unit-953", "unit-1035"];
+    let inputs = |subset: &[&str]| subset.iter().map(|name| unit(name, name, "{}")).collect();
+    ice.append_bulk_units("records", uuid, "source", inputs(&names[..2]))
+        .await?;
+    let shard = "siglake.bulk.receipts.v1.00";
+    let table = ice.catalog().load_table(&ident).await?;
+    assert!(table.metadata().properties()[shard].starts_with("inline:"));
+    ice.append_bulk_units("records", uuid, "source", inputs(&names[2..]))
+        .await?;
+    let table = ice.catalog().load_table(&ident).await?;
+    assert!(!table.metadata().properties()[shard].starts_with("inline:"));
+    drop(ice);
+    let restarted = IcebergContext::open(temp.path()).await?;
+    let ack = restarted
+        .append_bulk_units("records", uuid, "source", inputs(&names))
+        .await?;
+    assert_eq!((ack.rows, ack.appended_rows), (4, 0));
+    assert!(restarted
+        .append_bulk_units(
+            "records",
+            uuid,
+            "source",
+            vec![unit(names[0], "changed", "{}")]
+        )
+        .await
+        .is_err());
+    Ok(())
+}
