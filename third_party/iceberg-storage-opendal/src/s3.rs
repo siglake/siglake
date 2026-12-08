@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use iceberg::io::{
     CLIENT_REGION, S3_ACCESS_KEY_ID, S3_ALLOW_ANONYMOUS, S3_ASSUME_ROLE_ARN,
@@ -125,12 +125,7 @@ pub(crate) fn s3_config_parse(mut m: HashMap<String, String>) -> Result<S3Config
     Ok(cfg)
 }
 
-/// Build new opendal operator from give path.
-pub(crate) fn s3_config_build(
-    cfg: &S3Config,
-    customized_credential_load: &Option<CustomAwsCredentialLoader>,
-    path: &str,
-) -> Result<Operator> {
+pub(crate) fn s3_bucket_key(path: &str) -> Result<(String, &str)> {
     let url = Url::parse(path)?;
     let bucket = url.host_str().ok_or_else(|| {
         Error::new(
@@ -138,7 +133,66 @@ pub(crate) fn s3_config_build(
             format!("Invalid s3 url: {path}, missing bucket"),
         )
     })?;
+    let prefix = format!("{}://{bucket}/", url.scheme());
+    let key = path.strip_prefix(&prefix).ok_or_else(|| {
+        Error::new(
+            ErrorKind::DataInvalid,
+            format!("Invalid s3 url: {path}, should start with {prefix}"),
+        )
+    })?;
+    Ok((bucket.to_owned(), key))
+}
 
+const MAX_BUCKET_OPERATORS: usize = 16;
+
+/// Reuse each bucket's HTTP connections and refreshable signer for this configuration.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct S3BucketStorage {
+    config: S3Config,
+    #[serde(skip)]
+    customized_credential_load: Option<CustomAwsCredentialLoader>,
+    #[serde(skip)]
+    operators: Mutex<VecDeque<(String, Operator)>>,
+}
+
+impl S3BucketStorage {
+    pub(crate) fn new(config: S3Config, loader: Option<CustomAwsCredentialLoader>) -> Self {
+        Self {
+            config,
+            customized_credential_load: loader,
+            operators: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn operator(&self, bucket: &str) -> Result<Operator> {
+        let mut operators = self.operators.lock().map_err(|_| {
+            Error::new(
+                ErrorKind::Unexpected,
+                "S3 bucket operator cache lock poisoned",
+            )
+        })?;
+        if let Some((_, op)) = operators.iter().find(|(name, _)| name == bucket) {
+            return Ok(op.clone());
+        }
+        // Construction is synchronous. Credential lookup and object I/O occur after this lock is released.
+        let op = crate::with_io_layers(s3_config_build(
+            &self.config,
+            &self.customized_credential_load,
+            bucket,
+        )?);
+        if operators.len() == MAX_BUCKET_OPERATORS {
+            operators.pop_front();
+        }
+        operators.push_back((bucket.to_owned(), op.clone()));
+        Ok(op)
+    }
+}
+
+fn s3_config_build(
+    cfg: &S3Config,
+    customized_credential_load: &Option<CustomAwsCredentialLoader>,
+    bucket: &str,
+) -> Result<Operator> {
     let mut builder = cfg
         .clone()
         .into_builder()
@@ -186,7 +240,9 @@ mod tests {
 
     use iceberg::io::S3_PATH_STYLE_ACCESS;
 
-    use super::s3_config_parse;
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     fn parse_with(prop: Option<&str>) -> bool {
         let mut props = HashMap::new();
@@ -202,5 +258,92 @@ mod tests {
         assert!(parse_with(None));
         assert!(parse_with(Some("false")));
         assert!(!parse_with(Some("true")));
+    }
+
+    #[derive(Debug)]
+    struct RotatingProvider(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl ProvideCredential for RotatingProvider {
+        type Credential = AwsCredential;
+
+        async fn provide_credential(
+            &self,
+            _: &reqsign_core::Context,
+        ) -> reqsign_core::Result<Option<AwsCredential>> {
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Err(reqsign_core::Error::credential_invalid(
+                    "provider unavailable",
+                ));
+            }
+            Ok(Some(AwsCredential {
+                access_key_id: format!("testkey{call}"),
+                secret_access_key: "testsecret".into(),
+                session_token: None,
+                expires_in: (call == 1)
+                    .then(|| reqsign_core::time::Timestamp::now() + Duration::from_secs(60)),
+            }))
+        }
+    }
+
+    fn test_storage(calls: Arc<std::sync::atomic::AtomicUsize>) -> crate::OpenDalStorage {
+        let mut cfg = S3Config::default();
+        cfg.region = Some("us-east-1".into());
+        cfg.endpoint = Some("http://127.0.0.1:9".into());
+        crate::OpenDalStorage::S3(Arc::new(S3BucketStorage::new(
+            cfg,
+            Some(CustomAwsCredentialLoader::new(RotatingProvider(calls))),
+        )))
+    }
+
+    #[tokio::test]
+    async fn signer_recovers_rotates_then_shares_fresh_credentials() {
+        let calls = Arc::default();
+        let storage = test_storage(Arc::clone(&calls));
+        let sign = |path| {
+            let (op, key) = storage.create_operator(path).unwrap();
+            async move { op.presign_stat(key, Duration::from_secs(1)).await }
+        };
+        assert!(sign(&"s3://logs/first").await.is_err());
+        assert!(
+            sign(&"s3://logs/second")
+                .await
+                .unwrap()
+                .uri()
+                .to_string()
+                .contains("testkey1")
+        );
+        let responses =
+            futures::future::join_all((0..32).map(|_| sign(&"s3a://logs/data/file"))).await;
+        for response in responses {
+            assert!(response.unwrap().uri().to_string().contains("testkey2"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn bucket_cache_is_bounded_and_isolated_by_storage_configuration() {
+        let first = test_storage(Arc::default());
+        let other = test_storage(Arc::default());
+        let (op, key) = first.create_operator(&"s3://logs/a%20b").unwrap();
+        assert_eq!(key, "a%20b");
+        let alias = first
+            .clone()
+            .create_operator(&"s3n://logs/another")
+            .unwrap()
+            .0;
+        assert!(Arc::ptr_eq(op.inner(), alias.inner()));
+        let isolated = other.create_operator(&"s3://logs/a").unwrap().0;
+        assert!(!Arc::ptr_eq(op.inner(), isolated.inner()));
+        assert!(first.create_operator(&"s3://user@logs/a").is_err());
+        for i in 0..MAX_BUCKET_OPERATORS {
+            let next = first
+                .create_operator(&format!("s3://bucket-{i}/file"))
+                .unwrap()
+                .0;
+            assert!(!Arc::ptr_eq(op.inner(), next.inner()));
+        }
+        let fresh = first.create_operator(&"s3://logs/a").unwrap().0;
+        assert!(!Arc::ptr_eq(op.inner(), fresh.inner()));
     }
 }

@@ -92,7 +92,6 @@ cfg_if! {
 cfg_if! {
     if #[cfg(feature = "opendal-s3")] {
         mod s3;
-        use opendal::services::S3Config;
         pub use s3::*;
     }
 }
@@ -147,10 +146,12 @@ impl StorageFactory for OpenDalStorageFactory {
             #[cfg(feature = "opendal-s3")]
             OpenDalStorageFactory::S3 {
                 customized_credential_load,
-            } => Ok(Arc::new(OpenDalStorage::S3 {
-                config: s3_config_parse(config.props().clone())?.into(),
-                customized_credential_load: customized_credential_load.clone(),
-            })),
+            } => Ok(Arc::new(OpenDalStorage::S3(Arc::new(
+                S3BucketStorage::new(
+                    s3_config_parse(config.props().clone())?,
+                    customized_credential_load.clone(),
+                ),
+            )))),
             #[cfg(feature = "opendal-gcs")]
             OpenDalStorageFactory::Gcs => Ok(Arc::new(OpenDalStorage::Gcs {
                 config: gcs_config_parse(config.props().clone())?.into(),
@@ -204,13 +205,7 @@ pub enum OpenDalStorage {
     /// Accepts any S3-family URL (`s3://`, `s3a://`, `s3n://`); the scheme is
     /// derived from the path at call time.
     #[cfg(feature = "opendal-s3")]
-    S3 {
-        /// S3 configuration.
-        config: Arc<S3Config>,
-        /// Custom AWS credential loader.
-        #[serde(skip)]
-        customized_credential_load: Option<s3::CustomAwsCredentialLoader>,
-    },
+    S3(Arc<S3BucketStorage>),
     /// GCS storage variant.
     #[cfg(feature = "opendal-gcs")]
     Gcs {
@@ -244,6 +239,15 @@ pub enum OpenDalStorage {
         /// HuggingFace Hub configuration (token + endpoint).
         config: Arc<HfConfig>,
     },
+}
+
+fn with_io_layers(operator: Operator) -> Operator {
+    operator.layer(TimeoutLayer::new()).layer(
+        RetryLayer::new()
+            .with_jitter()
+            .with_min_delay(std::time::Duration::from_millis(100))
+            .with_max_times(5),
+    )
 }
 
 impl OpenDalStorage {
@@ -284,30 +288,9 @@ impl OpenDalStorage {
                 }
             }
             #[cfg(feature = "opendal-s3")]
-            OpenDalStorage::S3 {
-                config,
-                customized_credential_load,
-            } => {
-                let op = s3_config_build(config, customized_credential_load, path)?;
-                let op_info = op.info();
-
-                // Use the URL scheme in the path for prefix matching. This enables
-                // use of S3-compatible storage backends using custom schemes (e.g., `minio://`, `r2://`).
-                let url = url::Url::parse(path).map_err(|e| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid s3 url: {path}: {e}"),
-                    )
-                })?;
-                let prefix = format!("{}://{}/", url.scheme(), op_info.name());
-                if path.starts_with(&prefix) {
-                    (op, &path[prefix.len()..])
-                } else {
-                    return Err(Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid s3 url: {path}, should start with {prefix}"),
-                    ));
-                }
+            OpenDalStorage::S3(storage) => {
+                let (bucket, key) = s3_bucket_key(path)?;
+                return Ok((storage.operator(&bucket)?, key));
             }
             #[cfg(feature = "opendal-gcs")]
             OpenDalStorage::Gcs { config } => {
@@ -365,13 +348,7 @@ impl OpenDalStorage {
         // Transient errors are common for object stores; we retry temporary
         // failures with exponential backoff. The retry behavior also
         // benefits non-object-store backends.
-        let operator = operator.layer(TimeoutLayer::new()).layer(
-            RetryLayer::new()
-                .with_jitter()
-                .with_min_delay(std::time::Duration::from_millis(100))
-                .with_max_times(5),
-        );
-        Ok((operator, relative_path))
+        Ok((with_io_layers(operator), relative_path))
     }
 
     /// Returns a cache key used by `delete_stream` to group paths by storage operator.
@@ -402,24 +379,7 @@ impl OpenDalStorage {
             #[cfg(feature = "opendal-fs")]
             OpenDalStorage::LocalFs => Ok(path.strip_prefix("file:/").unwrap_or(&path[1..])),
             #[cfg(feature = "opendal-s3")]
-            OpenDalStorage::S3 { .. } => {
-                let url = url::Url::parse(path)?;
-                let bucket = url.host_str().ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid s3 url: {path}, missing bucket"),
-                    )
-                })?;
-                let prefix = format!("{}://{}/", url.scheme(), bucket);
-                if path.starts_with(&prefix) {
-                    Ok(&path[prefix.len()..])
-                } else {
-                    Err(Error::new(
-                        ErrorKind::DataInvalid,
-                        format!("Invalid s3 url: {path}, should start with {prefix}"),
-                    ))
-                }
-            }
+            OpenDalStorage::S3(_) => s3_bucket_key(path).map(|(_, key)| key),
             #[cfg(feature = "opendal-gcs")]
             OpenDalStorage::Gcs { .. } => {
                 let url = url::Url::parse(path)?;
@@ -987,10 +947,7 @@ mod tests {
     #[cfg(feature = "opendal-s3")]
     #[test]
     fn test_relativize_path_s3() {
-        let storage = OpenDalStorage::S3 {
-            config: Arc::new(S3Config::default()),
-            customized_credential_load: None,
-        };
+        let storage = OpenDalStorage::S3(Arc::new(S3BucketStorage::new(Default::default(), None)));
 
         // All S3-family schemes are accepted by the same storage instance.
         // Custom schemes for S3-compatible stores (e.g., `minio://`) are also
