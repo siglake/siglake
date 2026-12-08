@@ -17,7 +17,7 @@ pub(super) const MAX_GROUP_ROWS: u32 = 4 * 1024 * 1024;
 pub(super) struct ClassBuilder {
     intern: HashMap<String, u32>,
     intern_bytes: usize,
-    map: Vec<u32>,
+    pub(super) map: Vec<u32>,
     pub weights: Vec<u32>,
 }
 impl ClassBuilder {

@@ -6,6 +6,7 @@ license.workspace = true
 description = "Per-file inverted index (term → row-ordinal postings) for exact term search + row-level pruning."
 
 [dependencies]
+aho-corasick = "1"
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

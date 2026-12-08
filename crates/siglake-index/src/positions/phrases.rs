@@ -1,0 +1,330 @@
+//! File-bound exact frequencies for recurring word sequences. Sampling chooses
+//! the sequences to track. Counts cover every physical source row.
+use super::{classes::ClassBuilder, Occurrences, Predicate};
+use aho_corasick::AhoCorasick;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const PROPERTY: &str = "siglake.phrase-counts.v1";
+pub fn enabled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("SIGLAKE_POSITIONAL_PHRASE_SUMMARIES").is_ok_and(|v| v == "1")
+    })
+}
+const SEED_ROWS: usize = 4096;
+const MAX_SEQUENCE_BYTES: usize = 96;
+const MAX_RAW_BYTES: usize = 1024 * 1024;
+const MAX_COMPRESSED_BYTES: usize = 64 * 1024;
+const MAX_WORDS_IN_GROUP: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Summary {
+    field: i32,
+    rows: u64,
+    anchors: Vec<String>,
+    sequences: Vec<String>,
+    counts: Vec<u64>,
+    masks: Vec<Option<BTreeMap<u64, u64>>>,
+}
+impl Summary {
+    pub fn encode(&self, field: i32) -> Option<String> {
+        if field <= 0 || self.rows == 0 || self.sequences.is_empty() {
+            return None;
+        }
+        let mut s = self.clone();
+        s.field = field;
+        let bytes = serde_json::to_vec(&s).ok()?;
+        if bytes.len() > MAX_RAW_BYTES {
+            return None;
+        }
+        let compressed = zstd::bulk::compress(&bytes, 3).ok()?;
+        if compressed.len() > MAX_COMPRESSED_BYTES {
+            return None;
+        }
+        Some(format!(
+            "{:08x}.{}",
+            crc32fast::hash(&bytes),
+            base64::engine::general_purpose::STANDARD.encode(compressed)
+        ))
+    }
+    fn decode(property: &str, field: i32, rows: u64) -> Option<Self> {
+        if property.len() > MAX_COMPRESSED_BYTES * 2 {
+            return None;
+        }
+        let (crc, b64) = property.split_once('.')?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+        let raw = zstd::bulk::decompress(&bytes, MAX_RAW_BYTES).ok()?;
+        if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
+            return None;
+        }
+        let s: Self = serde_json::from_slice(&raw).ok()?;
+        (s.field == field
+            && s.rows == rows
+            && s.anchors.len() <= 64
+            && s.sequences.len() == s.counts.len()
+            && s.masks.len() == s.counts.len()
+            && s.sequences.len() <= 1600)
+            .then_some(s)
+    }
+}
+#[derive(Default)]
+pub(super) struct Builder {
+    summary: Summary,
+    ac: Option<AhoCorasick>,
+}
+impl Builder {
+    fn seed(
+        &mut self,
+        docs: &[&str],
+        starts: &[usize],
+        classes: Option<&ClassBuilder>,
+        rows: u32,
+    ) -> Option<()> {
+        let mut sample = vec![0u32; starts.len() - 1];
+        for r in 0..SEED_ROWS.min(rows as usize) {
+            sample[classes.map_or(r, |c| c.map[r] as usize)] += 1;
+        }
+        let mut words = HashMap::new();
+        let mut sequences: Vec<HashMap<String, u32>> = (0..9).map(|_| HashMap::new()).collect();
+        let mut visits = 0usize;
+        for (r, weight) in sample.into_iter().enumerate().filter(|(_, w)| *w > 0) {
+            let doc = &docs[starts[r]..starts[r + 1]];
+            visits = visits.checked_add(doc.len())?;
+            if visits > 131_072 {
+                return None;
+            }
+            for w in doc
+                .iter()
+                .copied()
+                .filter(|w| w.len() <= 80)
+                .collect::<HashSet<_>>()
+            {
+                *words.entry(w.to_owned()).or_default() += weight;
+            }
+            for n in 2..=8.min(doc.len()) {
+                let unique: HashSet<_> = doc
+                    .windows(n)
+                    .filter(|w| {
+                        w.iter().map(|s| s.len()).sum::<usize>() + n - 1 <= MAX_SEQUENCE_BYTES
+                    })
+                    .collect();
+                for w in unique {
+                    *sequences[n].entry(w.join(" ")).or_default() += weight;
+                }
+            }
+        }
+        fn top(map: HashMap<String, u32>, limit: usize, min: u32) -> Vec<String> {
+            let mut v: Vec<_> = map.into_iter().filter(|(_, n)| *n >= min).collect();
+            let rank =
+                |a: &(String, u32), b: &(String, u32)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+            if v.len() > limit {
+                v.select_nth_unstable_by(limit, rank);
+                v.truncate(limit);
+            }
+            v.sort_unstable_by(rank);
+            v.into_iter().map(|(s, _)| s).collect()
+        }
+        self.summary.anchors = top(words, 64, 1);
+        for (n, m) in sequences.into_iter().enumerate().skip(2) {
+            let limit = match n {
+                2..=4 => 128,
+                5..=7 => 64,
+                _ => 1024,
+            };
+            for s in top(m, limit, 2) {
+                self.summary.sequences.push(s);
+                self.summary.counts.push(0);
+                self.summary.masks.push((n <= 4).then(BTreeMap::new));
+            }
+        }
+        if self.summary.sequences.is_empty() {
+            return None;
+        }
+        self.ac =
+            Some(AhoCorasick::new(self.summary.sequences.iter().map(|s| format!(" {s} "))).ok()?);
+        Some(())
+    }
+    pub(super) fn add(
+        &mut self,
+        terms: &HashMap<String, Occurrences>,
+        lengths: &[u32],
+        classes: Option<&ClassBuilder>,
+        rows: u32,
+    ) -> Option<()> {
+        let mut starts = Vec::with_capacity(lengths.len() + 1);
+        starts.push(0usize);
+        let mut size = 0usize;
+        for &n in lengths {
+            size = size.checked_add(n as usize)?;
+            starts.push(size);
+        }
+        if size > MAX_WORDS_IN_GROUP {
+            return None;
+        }
+        let mut docs = vec![""; size];
+        for (word, data) in terms {
+            for &(r, p) in &data.points {
+                docs[starts[r as usize] + p as usize] = word;
+            }
+        }
+        if self.ac.is_none() {
+            self.seed(&docs, &starts, classes, rows)?;
+        }
+        let ac = self.ac.as_ref()?;
+        let anchors: HashMap<_, _> = self
+            .summary
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.as_str(), 1u64 << i))
+            .collect();
+        let mut seen = vec![usize::MAX; self.summary.sequences.len()];
+        let mut doc = String::new();
+        for (r, b) in starts.windows(2).enumerate() {
+            doc.clear();
+            doc.push(' ');
+            let mut mask = 0;
+            for &w in &docs[b[0]..b[1]] {
+                doc.push_str(w);
+                doc.push(' ');
+                if let Some(bit) = anchors.get(w) {
+                    mask |= bit;
+                }
+            }
+            let weight = classes.map_or(1, |c| u64::from(c.weights[r]));
+            for m in ac.find_overlapping_iter(doc.as_bytes()) {
+                let i = m.pattern().as_usize();
+                if seen[i] == r {
+                    continue;
+                }
+                seen[i] = r;
+                self.summary.counts[i] += weight;
+                if let Some(bins) = &mut self.summary.masks[i] {
+                    *bins.entry(mask).or_default() += weight;
+                    if bins.len() > 64 {
+                        self.summary.masks[i] = None;
+                    }
+                }
+            }
+        }
+        self.summary.rows += u64::from(rows);
+        Some(())
+    }
+    pub fn finish(self) -> Option<Summary> {
+        self.ac.map(|_| self.summary)
+    }
+}
+
+/// Exact conditional counts for one tracked phrase and an optional same-field
+/// word predicate. Union additionally needs its independent word count.
+pub fn match_count(
+    property: &str,
+    field: i32,
+    rows: u64,
+    p: &Predicate,
+    word_total: impl FnOnce(&Predicate) -> Option<u64>,
+) -> Option<u64> {
+    let (phrase, other) = match p {
+        Predicate::Phrase(v) => (v, None),
+        Predicate::And(a, b) | Predicate::Or(a, b) => match (&**a, &**b) {
+            (Predicate::Phrase(v), term @ (Predicate::All(_) | Predicate::Any(_)))
+            | (term @ (Predicate::All(_) | Predicate::Any(_)), Predicate::Phrase(v)) => {
+                (v, Some(term))
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let s = Summary::decode(property, field, rows)?;
+    let key = phrase.join(" ");
+    let i = s.sequences.iter().position(|v| *v == key)?;
+    let total = s.counts[i];
+    if total > rows {
+        return None;
+    }
+    let Some(other) = other else {
+        return Some(total);
+    };
+    let mask = other.terms().iter().try_fold(0u64, |m, w| {
+        Some(m | 1u64.checked_shl(s.anchors.iter().position(|anchor| anchor == w)? as u32)?)
+    })?;
+    let bins = s.masks[i].as_ref()?;
+    let (mut population, mut matched) = (0u64, 0u64);
+    for (bits, weight) in bins {
+        population = population.checked_add(*weight)?;
+        if if matches!(other, Predicate::All(_)) {
+            bits & mask == mask
+        } else {
+            bits & mask != 0
+        } {
+            matched = matched.checked_add(*weight)?;
+        }
+    }
+    if population != total {
+        return None;
+    }
+    if matches!(p, Predicate::And(..)) {
+        Some(matched)
+    } else {
+        let sum = total
+            .checked_add(word_total(other)?)?
+            .checked_sub(matched)?;
+        (sum <= rows).then_some(sum)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::positions::PositionWriter;
+    #[test]
+    fn overlapping_sequences_and_compounds_use_full_source_weights_and_later_groups() {
+        let mut writer = PositionWriter::new(160);
+        writer.phrase_builder = Some(Builder::default());
+        writer.class_builder = Some(Default::default());
+        for line in ["a a a tag", "a a", "a a a tag", "tag a", ""] {
+            writer.push(line)
+        }
+        writer.finish_group(5);
+        for line in ["a a late", "a a late", "missing", "a a a tag"] {
+            writer.push(line)
+        }
+        writer.finish_group(4);
+        let p = writer.finish().unwrap().phrases.unwrap().encode(8).unwrap();
+        let phrase = || Predicate::Phrase(vec!["a".into(), "a".into()]);
+        let term = || Predicate::All(vec!["tag".into()]);
+        assert_eq!(match_count(&p, 8, 9, &phrase(), |_| None), Some(6));
+        assert_eq!(
+            match_count(
+                &p,
+                8,
+                9,
+                &Predicate::And(Box::new(phrase()), Box::new(term())),
+                |_| None
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            match_count(
+                &p,
+                8,
+                9,
+                &Predicate::Or(Box::new(phrase()), Box::new(term())),
+                |_| Some(4)
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            match_count(
+                &p,
+                8,
+                9,
+                &Predicate::Phrase(vec!["a".into(), "late".into()]),
+                |_| None
+            ),
+            None
+        );
+        assert_eq!(match_count(&p, 9, 9, &phrase(), |_| None), None);
+    }
+}

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use siglake_bloom::full_text::{fold, words};
 use std::collections::HashMap;
 mod classes;
+pub mod phrases;
 mod prefixes;
 mod wildcards;
 pub use classes::{GroupClasses, PositionSource};
@@ -56,6 +57,7 @@ pub struct PositionBlob {
     pub layout: Vec<Group>,
     pub bytes: Vec<u8>,
     pub frequencies: Option<crate::frequent::FrequencyBuilder>,
+    pub phrases: Option<phrases::Summary>,
 }
 
 #[derive(Default)]
@@ -89,6 +91,7 @@ pub struct PositionWriter {
     class_builder: Option<classes::ClassBuilder>,
     attachments: Vec<u8>,
     compact: bool,
+    phrase_builder: Option<phrases::Builder>,
     valid: bool,
 }
 
@@ -106,6 +109,7 @@ impl PositionWriter {
             class_builder: classes::enabled().then(classes::ClassBuilder::default),
             attachments: Vec::new(),
             compact: std::env::var("SIGLAKE_POSITIONAL_COMPACT_ENCODING").is_ok_and(|v| v == "1"),
+            phrase_builder: phrases::enabled().then(phrases::Builder::default),
             valid: true,
         }
     }
@@ -221,6 +225,13 @@ impl PositionWriter {
                 },
             );
         }
+        if let Some(p) = self.phrase_builder.as_mut() {
+            if p.add(&self.terms, &self.lengths, classes.as_ref(), rows)
+                .is_none()
+            {
+                self.phrase_builder = None;
+            }
+        }
         let mut postings: std::collections::BTreeMap<_, _> = std::mem::take(&mut self.terms)
             .into_iter()
             .map(|(term, points)| {
@@ -274,6 +285,7 @@ impl PositionWriter {
                 self.attachments
             },
             frequencies: self.frequencies,
+            phrases: self.phrase_builder.and_then(|p| p.finish()),
         })
     }
 }

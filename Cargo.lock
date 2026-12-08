@@ -6442,6 +6442,7 @@ dependencies = [
 name = "siglake-index"
 version = "0.4.1"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "crc32fast",
  "serde",

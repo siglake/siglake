@@ -13012,6 +13012,16 @@ async fn write_segmented_puffin_sidecar(
             {
                 properties.insert(siglake_index::frequent::PROPERTY.to_owned(), encoded);
             }
+            if let Some(encoded) = index
+                .phrases
+                .as_ref()
+                .and_then(|summary| summary.encode(field_id))
+            {
+                properties.insert(
+                    siglake_index::positions::phrases::PROPERTY.to_owned(),
+                    encoded,
+                );
+            }
             statistics_blob_metadata.push(StatisticsBlobMetadata {
                 r#type: siglake_index::positions::BLOB_TYPE.to_owned(),
                 snapshot_id,

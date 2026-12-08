@@ -806,7 +806,11 @@ impl ArrowReader {
         Ok(None)
     }
 
-    fn position_summary<'a>(task: &'a FileScanTask, column: &str) -> Option<(&'a str, i32, u64)> {
+    fn position_property<'a>(
+        task: &'a FileScanTask,
+        column: &str,
+        key: &str,
+    ) -> Option<(&'a str, i32, u64)> {
         if !siglake_index::frequent::enabled()
             || !task.deletes.is_empty()
             || task.start != 0
@@ -825,16 +829,13 @@ impl ArrowReader {
                     r.properties.get("tokenizer").map(String::as_str),
                     Some("unicode-words-v1" | "unicode-word-classes-v1" | "unicode-word-compact-v1")
                 )
-                && r.properties.contains_key(siglake_index::frequent::PROPERTY)
+                && r.properties.contains_key(key)
         })?;
-        Some((
-            reference
-                .properties
-                .get(siglake_index::frequent::PROPERTY)?
-                .as_str(),
-            field,
-            rows,
-        ))
+        Some((reference.properties.get(key)?.as_str(), field, rows))
+    }
+
+    fn position_summary<'a>(task: &'a FileScanTask, column: &str) -> Option<(&'a str, i32, u64)> {
+        Self::position_property(task, column, siglake_index::frequent::PROPERTY)
     }
 
     /// Exact distinct-document frequency and maximum within-document term
@@ -1098,6 +1099,17 @@ impl ArrowReader {
             siglake_index::frequent::positional_count(property, field, rows, predicate)
         }) {
             return Ok(Some(n));
+        }
+        use siglake_index::positions::phrases;
+        if phrases::enabled()
+            && let Some((property, field, rows)) =
+                Self::position_property(task, column, phrases::PROPERTY)
+            && let Some(count) = phrases::match_count(property, field, rows, predicate, |term| {
+                let (df, field, rows) = Self::position_summary(task, column)?;
+                siglake_index::frequent::positional_count(df, field, rows, term)
+            })
+        {
+            return Ok(Some(count));
         }
         let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
         else {
