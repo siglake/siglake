@@ -223,9 +223,11 @@ async fn run_enabled(df: &DataFrame, limits: &ResolvedLimits) -> Result<Option<A
     let Some(browse) = plan_browse(df, limits.max_rows_scanned) else {
         return Ok(None);
     };
-    let (state, _) = df.clone().into_parts();
-    // The session retains the order of the original query and the original
-    // table provider. The full residual stays above a separate, wider LIMIT.
+    let (mut state, _) = df.clone().into_parts();
+    // Each ordered source already supplies one sequential stream. Preserve
+    // demand through the filter so its LIMIT stops the read at the kth match.
+    // A round-robin repartition would poll ahead to seed every merge input.
+    state.config_mut().options_mut().execution.target_partitions = 1;
     let candidate = DataFrame::new(state, browse.plan);
     let task = crate::midflight::task_ctx_for(&candidate);
     let Ok(plan) = candidate.create_physical_plan().await else {
@@ -338,14 +340,19 @@ mod tests {
             assert_eq!(shape.prefix, 8192);
             let expected = df.clone().collect().await.unwrap();
             match run_enabled(&df, &limits).await.unwrap() {
-                Some(Attempt::Complete(_, actual, _)) if hit => assert_eq!(
-                    crate::format::batches_to_records(&actual, None)
-                        .unwrap()
-                        .rows,
-                    crate::format::batches_to_records(&expected, None)
-                        .unwrap()
-                        .rows
-                ),
+                Some(Attempt::Complete(plan, actual, _)) if hit => {
+                    assert_eq!(
+                        crate::format::batches_to_records(&actual, None)
+                            .unwrap()
+                            .rows,
+                        crate::format::batches_to_records(&expected, None)
+                            .unwrap()
+                            .rows
+                    );
+                    let read = crate::midflight::summarize_plan_runtime(&plan);
+                    assert!(read.leaf_output_rows < shape.prefix as u64);
+                    assert_eq!(ctx.state().config().target_partitions(), 2);
+                }
                 Some(Attempt::Short(cost, _)) if !hit => {
                     assert!(cost.leaf_output_rows > 0);
                     assert_eq!(expected.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
