@@ -951,13 +951,24 @@ impl ArrowReader {
             let reader = PuffinReader::new(io.new_input(&reference.statistics_path)?)
                 .with_file_extent(reference.file_extent)
                 .with_cache_bypass(bypass);
-            let metadata = reader.file_metadata().await?;
-            let Some(blob) = metadata.blobs().iter().find(|b| {
+            let matches = |b: &crate::puffin::BlobMetadata| {
                 b.blob_type() == signatures::BLOB_TYPE
                     && b.fields() == [field]
                     && bound(b.properties())
                     && b.properties().get(signatures::PROPERTY) == Some(crc)
-            }) else {
+            };
+            if let Some(length) = reference
+                .properties
+                .get(signatures::TAIL_LENGTH)
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&n| (1..=12 * 1024 * 1024).contains(&n))
+                && let Some(bytes) = reader.bound_tail_blob(length, matches).await?
+                && let Some(decoded) = signatures::Signatures::decode(&bytes, crc, rows)
+            {
+                return Ok(Some(decoded));
+            }
+            let metadata = reader.file_metadata().await?;
+            let Some(blob) = metadata.blobs().iter().find(|b| matches(b)) else {
                 continue;
             };
             if blob.length() > 12 * 1024 * 1024 {

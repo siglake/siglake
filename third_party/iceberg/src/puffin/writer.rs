@@ -354,6 +354,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adjacent_blob_must_match_its_committed_footer() {
+        let directory = TempDir::new().unwrap();
+        let first = blob_0();
+        let last = blob_1();
+        let expected = last.data().to_vec();
+        let input = write_puffin_file(
+            &directory,
+            vec![
+                (first, CompressionCodec::None),
+                (last, CompressionCodec::None),
+            ],
+            HashMap::new(),
+        )
+        .await
+        .unwrap()
+        .to_input_file();
+        let size = input.metadata().await.unwrap().size;
+        let raw = std::fs::read(input.location()).unwrap();
+        let footer = u64::from(u32::from_le_bytes(
+            raw[raw.len() - 12..raw.len() - 8].try_into().unwrap(),
+        )) + 16;
+        let reader = PuffinReader::new(input)
+            .with_file_extent(Some((size, footer)))
+            .with_cache_bypass(true);
+        let length = expected.len() as u64;
+        let got = reader
+            .bound_tail_blob(length, |_| true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.as_ref(), expected.as_slice());
+        assert!(
+            reader
+                .bound_tail_blob(length, |_| false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader
+                .bound_tail_blob(length - 1, |_| true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader
+                .bound_tail_blob(u64::MAX, |_| true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn test_write_uncompressed_empty_file() {
         let temp_dir = TempDir::new().unwrap();
 

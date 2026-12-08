@@ -444,6 +444,42 @@ impl PuffinReader {
         })
     }
 
+    /// Read a terminal uncompressed blob and validate its physical address and
+    /// binding against the footer returned by the same object request.
+    pub(crate) async fn bound_tail_blob(
+        &self,
+        length: u64,
+        matches: impl Fn(&BlobMetadata) -> bool,
+    ) -> Result<Option<bytes::Bytes>> {
+        let Some((size, footer)) = self.file_extent else {
+            return Ok(None);
+        };
+        let path = self.input_file.location();
+        if !self.cache_bypass && metadata_cache_get(path).is_some() {
+            return Ok(None);
+        }
+        let Some((metadata, bytes)) =
+            FileMetadata::read_bound_tail(&self.input_file, self.file_extent, length).await?
+        else {
+            return Ok(None);
+        };
+        let offset = size - footer - length;
+        let valid = metadata.blobs().iter().any(|blob| {
+            blob.offset() == offset
+                && blob.length() == length
+                && blob.compression_codec() == CompressionCodec::None
+                && matches(blob)
+        });
+        if !self.cache_bypass {
+            metadata_cache_put(path.to_owned(), Arc::new(metadata));
+        }
+        if valid {
+            PUFFIN_BLOB_FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            metrics::counter!("siglake_iceberg_puffin_blob_fetches_total").increment(1);
+        }
+        Ok(valid.then_some(bytes))
+    }
+
     /// Open an addressable reader over one uncompressed blob.
     pub async fn blob_range_reader(&self, blob_metadata: &BlobMetadata) -> Result<BlobRangeReader> {
         if blob_metadata.compression_codec() != CompressionCodec::None {

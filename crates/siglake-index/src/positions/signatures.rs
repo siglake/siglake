@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const BLOB_TYPE: &str = "siglake.rank-signatures.v1";
 pub const PROPERTY: &str = "siglake.rank-signatures.crc32";
+/// Length of an uncompressed signature blob immediately before its Puffin footer.
+pub const TAIL_LENGTH: &str = "siglake.rank-signatures.tail-length";
 const WORDS_PER_RANKING: usize = 512;
 const WORDS: usize = WORDS_PER_RANKING * 2;
 const PATTERNS: usize = 8192;

@@ -348,13 +348,29 @@ impl FileMetadata {
         input_file: &InputFile,
         extent: Option<(u64, u64)>,
     ) -> Result<FileMetadata> {
+        if let Some((metadata, _)) = Self::read_bound_tail(input_file, extent, 0).await? {
+            return Ok(metadata);
+        }
+        Self::read(input_file).await
+    }
+
+    /// Read a committed footer together with an optional preceding byte range.
+    /// Both lengths are hints. The object and its embedded framing decide validity.
+    pub(crate) async fn read_bound_tail(
+        input_file: &InputFile,
+        extent: Option<(u64, u64)>,
+        preceding: u64,
+    ) -> Result<Option<(FileMetadata, Bytes)>> {
         const MAX_HINT: u64 = 16 * 1024 * 1024;
         let framing = u64::from(Self::FOOTER_STRUCT_LENGTH + Self::MAGIC_LENGTH);
         let header_size = u64::from(Self::MAGIC_LENGTH);
         let Some((size, footer)) = extent.filter(|&(size, footer)| {
-            footer >= framing && footer <= MAX_HINT && size.saturating_sub(footer) >= header_size
+            footer >= framing
+                && footer <= MAX_HINT
+                && preceding <= MAX_HINT
+                && size.saturating_sub(footer + preceding) >= header_size
         }) else {
-            return Self::read(input_file).await;
+            return Ok(None);
         };
         let reader = input_file.reader().await?;
         let planned_payload = (footer - framing) as u32;
@@ -369,23 +385,39 @@ impl FileMetadata {
             }
             Self::check_magic(&value.bytes)
         };
-        let (metadata, header, bytes) = futures::join!(
-            input_file.metadata(),
-            read_header,
-            Self::read_footer_bytes(reader.as_ref(), size, planned_payload)
-        );
+        let length = footer + preceding;
+        let read_tail = async {
+            let fetched = reader.read_with_outcome(size - length..size).await?;
+            if fetched.fetched {
+                let actual = fetched.bytes.len() as u64;
+                let index = actual.min(preceding);
+                record_object_store_reads(ObjectStoreReadPhase::Footer, 1, actual - index);
+                if index > 0 {
+                    record_object_store_reads(ObjectStoreReadPhase::Index, 0, index);
+                }
+            }
+            Ok::<_, Error>(fetched.bytes)
+        };
+        let (metadata, header, bytes) =
+            futures::join!(input_file.metadata(), read_header, read_tail);
         let actual_size = metadata?.size;
         if actual_size != size {
-            return Self::read(input_file).await;
+            return Ok(None);
         }
         header?;
         let bytes = bytes?;
-        let payload_offset = bytes.len() - usize::from(Self::FOOTER_STRUCT_LENGTH);
-        let encoded = u32::from_le_bytes(bytes[payload_offset..payload_offset + 4].try_into()?);
-        if encoded != planned_payload {
-            return Self::read(input_file).await;
+        if bytes.len() as u64 != length {
+            return Ok(None);
         }
-        Self::decode_footer(&bytes, encoded)
+        let footer_bytes = bytes.slice(preceding as usize..);
+        let payload_offset = footer_bytes.len() - usize::from(Self::FOOTER_STRUCT_LENGTH);
+        let encoded =
+            u32::from_le_bytes(footer_bytes[payload_offset..payload_offset + 4].try_into()?);
+        if encoded != planned_payload {
+            return Ok(None);
+        }
+        let metadata = Self::decode_footer(&footer_bytes, encoded)?;
+        Ok(Some((metadata, bytes.slice(..preceding as usize))))
     }
 
     fn decode_footer(footer_bytes: &[u8], footer_payload_length: u32) -> Result<FileMetadata> {

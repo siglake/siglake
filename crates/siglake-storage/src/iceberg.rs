@@ -12975,7 +12975,7 @@ async fn write_segmented_puffin_sidecar(
         .context("PuffinWriter::new")?;
     let schema = table.metadata().current_schema();
     let mut statistics_blob_metadata = Vec::with_capacity(blobs.len());
-    for blob in blobs {
+    for (index_in_file, blob) in blobs.iter().enumerate() {
         let field_id = schema
             .field_id_by_name(blob.column.as_str())
             .unwrap_or_default();
@@ -13079,6 +13079,12 @@ async fn write_segmented_puffin_sidecar(
                     )
                     .await?;
                 properties.insert(PROPERTY.to_owned(), crc);
+                if index_in_file + 1 == blobs.len() {
+                    properties.insert(
+                        siglake_index::positions::signatures::TAIL_LENGTH.to_owned(),
+                        signatures.len().to_string(),
+                    );
+                }
             }
             if let Some(encoded) = index
                 .frequencies
