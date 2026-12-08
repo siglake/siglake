@@ -125,8 +125,7 @@ impl PositionWriter {
     pub fn new(block_bytes: usize) -> Self {
         Self {
             rank_projection_consistent: true,
-            late_words: std::env::var("SIGLAKE_RANK_LATE_WORDS").is_ok_and(|v| v == "1")
-                .then(signatures::LateWords::default),
+            late_words: signatures::LateWords::configured(),
             signatures: signatures::enabled().then(signatures::Builder::default),
             segments: if std::env::var("SIGLAKE_POSITIONAL_SPLIT_STREAMS").is_ok_and(|v| v == "1") {
                 SegmentedWriter::new_position_streams(block_bytes)
@@ -334,8 +333,7 @@ impl PositionWriter {
             }
         }
         if let (Some(late), Some(seed)) = (&mut self.late_words, &self.signatures) {
-            let words = self.presence.as_ref().map_or(&[][..], presence::Summary::late_words);
-            if late.add(seed, words, &self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
+            if late.add(seed, self.presence.as_ref(), &self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
                 self.rank_projection_consistent = false;
                 self.late_words = None;
             }

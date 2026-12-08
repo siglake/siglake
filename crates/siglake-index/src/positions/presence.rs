@@ -137,9 +137,10 @@ impl Summary {
         }
     }
 
-    /// Words whose first occurrence was proved to be after the initial group.
-    pub(super) fn late_words(&self) -> &[String] {
-        &self.words[self.seed_len..]
+    /// The seed is exact from the first group. Each later word has a proven
+    /// first occurrence after the seed, so its preceding positions are empty.
+    pub(super) fn ranking_words(&self, include_seed: bool) -> &[String] {
+        if include_seed { &self.words } else { &self.words[self.seed_len..] }
     }
 
     pub fn encode(&self, field: i32) -> Option<String> {

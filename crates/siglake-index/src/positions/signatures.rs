@@ -75,20 +75,38 @@ fn select_vocabulary<'a>(
 /// Preserve the original file summary if additional words consume a file budget.
 #[derive(Default)]
 pub(super) struct LateWords {
+    include_seed: bool,
     consumed: usize,
     pub(super) expanded: Option<Builder>,
 }
 
 impl LateWords {
+    pub(super) fn configured() -> Option<Self> {
+        let include_seed = std::env::var("SIGLAKE_RANK_EXTENDED_WORDS").is_ok_and(|v| v == "1");
+        (include_seed || std::env::var("SIGLAKE_RANK_LATE_WORDS").is_ok_and(|v| v == "1"))
+            .then_some(Self {
+                include_seed,
+                ..Self::default()
+            })
+    }
+
     pub(super) fn add(
         &mut self,
         seed: &Builder,
-        source: &[String],
+        presence: Option<&super::presence::Summary>,
         terms: &HashMap<String, Occurrences>,
         classes: Option<&ClassBuilder>,
         indexed: u32,
         physical: u32,
     ) -> Option<()> {
+        let source = presence.map_or(&[][..], |p| p.ranking_words(self.include_seed));
+        if self.include_seed && seed.rows == 0 && !source.is_empty() {
+            // The first group is still available to score for both vocabularies.
+            // Start with every original term and retain its independent budget fallback.
+            let mut expanded = seed.clone();
+            expanded.seed_vocabulary(terms, classes);
+            self.expanded = Some(expanded);
+        }
         if let Some(new) = source.get(self.consumed..) {
             self.consumed = source.len();
             for word in new {
@@ -125,6 +143,47 @@ impl Builder {
         }
     }
 
+    fn seed_vocabulary(
+        &mut self,
+        terms: &HashMap<String, Occurrences>,
+        classes: Option<&ClassBuilder>,
+    ) {
+        // Alphabetic terms share stable sequences even in text containing
+        // identifiers, quantities and timestamps with high cardinality.
+        // Frequent across physical rows and frequent across distinct messages
+        // are different signals when a few messages repeat many times.
+        let mut words = Vec::new();
+        let mut numbers = Vec::new();
+        let include_numbers = std::env::var("SIGLAKE_RANK_NUMERIC_WORDS").is_ok_and(|v| v == "1");
+        for (word, occurrences) in terms {
+            let group = if word.len() <= 80 && word.chars().all(char::is_alphabetic) {
+                &mut words
+            } else if include_numbers && word.len() == 3 && word.bytes().all(|b| b.is_ascii_digit())
+            {
+                &mut numbers
+            } else {
+                continue;
+            };
+            let mut physical = 0u32;
+            let mut distinct = 0u32;
+            let mut previous = None;
+            for &(row, _) in &occurrences.points {
+                if previous != Some(row) {
+                    physical += classes.map_or(1, |c| c.weights[row as usize]);
+                    distinct += 1;
+                    previous = Some(row);
+                }
+            }
+            group.push((word.as_str(), physical, distinct));
+        }
+        let mut selected = Vec::new();
+        select_vocabulary(&mut words, WORDS_PER_RANKING, &mut selected);
+        select_vocabulary(&mut numbers, NUMBERS_PER_RANKING, &mut selected);
+        selected.sort_unstable();
+        selected.dedup();
+        self.words = selected.into_iter().map(str::to_owned).collect();
+    }
+
     pub(super) fn add(
         &mut self,
         terms: &HashMap<String, Occurrences>,
@@ -133,43 +192,7 @@ impl Builder {
         physical: u32,
     ) -> Option<()> {
         if self.words.is_empty() && !terms.is_empty() {
-            // Alphabetic terms share stable sequences even in text containing
-            // identifiers, quantities and timestamps with high cardinality.
-            // Frequent across physical rows and frequent across distinct messages
-            // are different signals when a few messages repeat many times.
-            let mut words = Vec::new();
-            let mut numbers = Vec::new();
-            let include_numbers =
-                std::env::var("SIGLAKE_RANK_NUMERIC_WORDS").is_ok_and(|v| v == "1");
-            for (word, occurrences) in terms {
-                let group = if word.len() <= 80 && word.chars().all(char::is_alphabetic) {
-                    &mut words
-                } else if include_numbers
-                    && word.len() == 3
-                    && word.bytes().all(|b| b.is_ascii_digit())
-                {
-                    &mut numbers
-                } else {
-                    continue;
-                };
-                let mut physical = 0u32;
-                let mut distinct = 0u32;
-                let mut previous = None;
-                for &(row, _) in &occurrences.points {
-                    if previous != Some(row) {
-                        physical += classes.map_or(1, |c| c.weights[row as usize]);
-                        distinct += 1;
-                        previous = Some(row);
-                    }
-                }
-                group.push((word.as_str(), physical, distinct));
-            }
-            let mut selected = Vec::new();
-            select_vocabulary(&mut words, WORDS_PER_RANKING, &mut selected);
-            select_vocabulary(&mut numbers, NUMBERS_PER_RANKING, &mut selected);
-            selected.sort_unstable();
-            selected.dedup();
-            self.words = selected.into_iter().map(str::to_owned).collect();
+            self.seed_vocabulary(terms, classes);
         }
         if indexed as usize > 2_000_000 {
             return None;
@@ -354,7 +377,10 @@ impl Signatures {
             }
             base = base.checked_add(members.examples.len() as u32)?;
         }
-        addresses.iter().all(|&a| a != u32::MAX).then_some(addresses)
+        addresses
+            .iter()
+            .all(|&a| a != u32::MAX)
+            .then_some(addresses)
     }
 
     /// Exact physical document frequency and maximum term frequency for a tracked word.
@@ -539,6 +565,54 @@ mod tests {
         let mut numbers = Vec::new();
         select_vocabulary(&mut ranked, 1, &mut numbers);
         assert_eq!(numbers, ["100", "200"]);
+    }
+
+    #[test]
+    fn expanded_seed_scores_low_frequency_terms_from_the_first_group() {
+        fn build(include_seed: bool) -> Signatures {
+            let mut writer = PositionWriter::new(4096);
+            writer.signatures = Some(Builder::default());
+            writer.presence = Some(super::super::presence::Summary::default());
+            writer.late_words = Some(LateWords {
+                include_seed,
+                ..Default::default()
+            });
+            for i in 0..550 {
+                let term = format!(
+                    "word{}{}",
+                    char::from(b'a' + (i / 26) as u8),
+                    char::from(b'a' + (i % 26) as u8)
+                );
+                writer.push(&term);
+                writer.push(&term);
+            }
+            writer.push("zundel");
+            writer.finish_group(1101);
+            writer.push("later zundel");
+            writer.finish_group(1);
+            let bytes = writer.finish().unwrap().signatures.unwrap();
+            Signatures::decode(&bytes, &checksum(&bytes), 1102).unwrap()
+        }
+        assert!(build(false).word_statistics("zundel").is_none());
+        let summary = build(true);
+        assert_eq!(
+            summary
+                .word_statistics("zundel")
+                .unwrap()
+                .document_frequency,
+            2
+        );
+        assert_eq!(
+            summary.word_statistics("later").unwrap().document_frequency,
+            1
+        );
+        assert_eq!(
+            summary
+                .word_statistics("wordaa")
+                .unwrap()
+                .document_frequency,
+            2
+        );
     }
 
     #[test]
