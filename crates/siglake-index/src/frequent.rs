@@ -239,6 +239,82 @@ pub fn match_count(
     (covered == rows).then_some(matched)
 }
 
+enum MaskPredicate {
+    All(u64),
+    Any(u64),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+}
+impl MaskPredicate {
+    fn prepare(summary: &FrequencySummary, p: &crate::positions::Predicate) -> Option<Self> {
+        use crate::positions::Predicate as P;
+        match p {
+            P::All(terms) | P::Any(terms) => {
+                if terms.is_empty() {
+                    return None;
+                }
+                let mut mask = 0;
+                for term in terms {
+                    let i = summary.terms.iter().position(|word| word == term)?;
+                    mask |= 1u64.checked_shl(i as u32)?;
+                }
+                Some(if matches!(p, P::All(_)) {
+                    Self::All(mask)
+                } else {
+                    Self::Any(mask)
+                })
+            }
+            P::And(a, b) => Some(Self::And(
+                Box::new(Self::prepare(summary, a)?),
+                Box::new(Self::prepare(summary, b)?),
+            )),
+            P::Or(a, b) => Some(Self::Or(
+                Box::new(Self::prepare(summary, a)?),
+                Box::new(Self::prepare(summary, b)?),
+            )),
+            _ => None,
+        }
+    }
+    fn matches(&self, mask: u64) -> bool {
+        match self {
+            Self::All(v) => mask & v == *v,
+            Self::Any(v) => mask & v != 0,
+            Self::And(a, b) => a.matches(mask) && b.matches(mask),
+            Self::Or(a, b) => a.matches(mask) || b.matches(mask),
+        }
+    }
+}
+
+pub fn positional_count(
+    property: &str,
+    field: i32,
+    rows: u64,
+    predicate: &crate::positions::Predicate,
+) -> Option<u64> {
+    use crate::positions::Predicate as P;
+    if let P::All(terms) | P::Any(terms) = predicate {
+        return match_count(property, field, rows, terms, matches!(predicate, P::All(_)));
+    }
+    if !matches!(predicate, P::And(..) | P::Or(..)) {
+        return None;
+    }
+    let summary = decode(property, field, rows)?;
+    let p = MaskPredicate::prepare(&summary, predicate)?;
+    let masks = summary.masks?;
+    if masks.len() > MAX_MASKS {
+        return None;
+    }
+    let mut covered = 0u64;
+    let mut matched = 0u64;
+    for (mask, count) in masks {
+        covered = covered.checked_add(count)?;
+        if p.matches(mask) {
+            matched = matched.checked_add(count)?
+        }
+    }
+    (covered == rows).then_some(matched)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

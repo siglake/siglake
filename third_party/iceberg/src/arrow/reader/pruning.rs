@@ -990,28 +990,17 @@ impl ArrowReader {
         predicate: &siglake_index::positions::Predicate,
         cache_bypass: bool,
     ) -> Result<Option<u64>> {
-        use siglake_index::positions::Predicate as PositionPredicate;
-        if let PositionPredicate::All(terms) | PositionPredicate::Any(terms) = predicate {
-            if let Some(count) =
-                Self::position_summary(task, column).and_then(|(property, field, rows)| {
-                    siglake_index::frequent::match_count(
-                        property,
-                        field,
-                        rows,
-                        terms,
-                        matches!(predicate, PositionPredicate::All(_)),
-                    )
-                })
-            {
-                return Ok(Some(count));
-            }
+        if let Some(n) = Self::position_summary(task, column).and_then(|(property, field, rows)| {
+            siglake_index::frequent::positional_count(property, field, rows, predicate)
+        }) {
+            return Ok(Some(n));
         }
         let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
         else {
             return Ok(None);
         };
         let spec = RawPruneSpec {
-            all_terms: predicate.terms().to_vec(),
+            all_terms: predicate.all_terms(),
             ..Default::default()
         };
         let (outcome, _) = segmented_read(

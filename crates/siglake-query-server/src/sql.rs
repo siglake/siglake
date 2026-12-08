@@ -8146,8 +8146,6 @@ fn indexed_count_predicate(
     &str,
     siglake_storage::FileTextPredicate,
 )> {
-    use datafusion::scalar::ScalarValue;
-    use siglake_storage::{FileTextPredicate, PositionPredicate};
     let plan = match plan {
         LogicalPlan::Projection(p) if projection_is_passthrough(&p.expr) => p.input.as_ref(),
         other => other,
@@ -8170,8 +8168,35 @@ fn indexed_count_predicate(
     if scan.fetch.is_some() || !scan.filters.is_empty() {
         return None;
     }
-    if let Expr::BinaryExpr(cmp) = &f.predicate {
+    let (column, predicate) = indexed_filter(&f.predicate)?;
+    Some((scan, column, predicate))
+}
+
+fn indexed_filter(expr: &Expr) -> Option<(&str, siglake_storage::FileTextPredicate)> {
+    use datafusion::scalar::ScalarValue;
+    use siglake_storage::{FileTextPredicate, PositionPredicate};
+    if let Expr::BinaryExpr(cmp) = expr {
         use datafusion::logical_expr::Operator;
+        if matches!(cmp.op, Operator::And | Operator::Or) {
+            let (left_column, FileTextPredicate::Positions(left)) = indexed_filter(&cmp.left)?
+            else {
+                return None;
+            };
+            let (right_column, FileTextPredicate::Positions(right)) = indexed_filter(&cmp.right)?
+            else {
+                return None;
+            };
+            if left_column != right_column {
+                return None;
+            }
+            let (left, right) = (Box::new(left), Box::new(right));
+            let combined = if cmp.op == Operator::And {
+                PositionPredicate::And(left, right)
+            } else {
+                PositionPredicate::Or(left, right)
+            };
+            return Some((left_column, FileTextPredicate::Positions(combined)));
+        }
         let Expr::Literal(limit, _) = cmp.right.as_ref() else {
             return None;
         };
@@ -8203,7 +8228,6 @@ fn indexed_count_predicate(
             siglake_core::full_text::fold(b).into_owned(),
         ];
         return Some((
-            scan,
             &column.name,
             FileTextPredicate::Positions(PositionPredicate::Pair {
                 terms,
@@ -8211,7 +8235,7 @@ fn indexed_count_predicate(
             }),
         ));
     }
-    let Expr::ScalarFunction(function) = &f.predicate else {
+    let Expr::ScalarFunction(function) = expr else {
         return None;
     };
     let [Expr::Column(column), Expr::Literal(ScalarValue::Utf8(Some(query)), _)] =
@@ -8241,7 +8265,7 @@ fn indexed_count_predicate(
                 WordMode::Prefix => PositionPredicate::Prefix(terms),
             })
         };
-    Some((scan, &column.name, predicate))
+    Some((&column.name, predicate))
 }
 
 async fn try_indexed_count_records(
@@ -16666,12 +16690,20 @@ mod tests {
                 ..
             }
         ));
+        let compound=ctx.sql("SELECT count(*) FROM events WHERE word_phrase(raw, 'a b') OR word_any(raw, 'error')").await.unwrap();
+        assert!(matches!(
+            indexed_count_predicate(compound.logical_plan()).unwrap().2,
+            siglake_storage::FileTextPredicate::Positions(siglake_storage::PositionPredicate::Or(
+                ..
+            ))
+        ));
         for query in [
             "SELECT count(raw) FROM events WHERE match_terms(raw, 'error')",
             "SELECT count(*) FROM events WHERE match_terms(raw, 'to')",
             "SELECT count(*) FROM events WHERE NOT match_terms(raw, 'error')",
             "SELECT count(*) FROM events WHERE match_terms(raw, 'error') AND host = 'a'",
             "SELECT count(*) FROM events WHERE match_terms(lower(raw), 'error')",
+            "SELECT count(*) FROM events WHERE word_terms(raw, 'error') OR word_phrase(host, 'error')",
             "SELECT count(*) FROM events WHERE match_phrase(raw, 'error happened')",
             "SELECT count(*) FROM events WHERE match_terms(raw, 'error') GROUP BY host",
         ] {

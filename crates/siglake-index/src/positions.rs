@@ -208,6 +208,8 @@ pub enum Predicate {
     All(Vec<String>),
     Any(Vec<String>),
     Prefix(Vec<String>),
+    And(Box<Predicate>, Box<Predicate>),
+    Or(Box<Predicate>, Box<Predicate>),
     /// Ordered words at most the requested distance apart. A reverse adjacent pair costs two.
     Pair {
         terms: [String; 2],
@@ -216,10 +218,21 @@ pub enum Predicate {
 }
 
 impl Predicate {
+    pub fn all_terms(&self) -> Vec<String> {
+        match self {
+            Self::And(a, b) | Self::Or(a, b) => {
+                let mut terms = a.all_terms();
+                terms.extend(b.all_terms());
+                terms
+            }
+            _ => self.terms().to_vec(),
+        }
+    }
     pub fn terms(&self) -> &[String] {
         match self {
             Self::Phrase(t) | Self::All(t) | Self::Any(t) | Self::Prefix(t) => t,
             Self::Pair { terms, .. } => terms,
+            Self::And(..) | Self::Or(..) => &[],
         }
     }
 }
@@ -391,50 +404,73 @@ pub fn count<S: RangeSource>(
     predicate: &Predicate,
 ) -> Option<u64> {
     valid_domain(reader, groups, records)?;
-    if predicate.terms().is_empty() {
-        return None;
-    }
-    let keys: Vec<String> = predicate.terms().iter().map(|word| key(word)).collect();
     let mut sum = Some(0u64);
     let mut offset = 0u32;
     for (i, g) in groups.iter().enumerate() {
-        let mut positions = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let posting = if matches!(predicate, Predicate::Prefix(_)) {
-                reader
-                    .prefix_rows(key, Some(&[i]))
-                    .map_or(Lookup::Unanswerable, Lookup::Rows)
-            } else {
-                reader.postings_in_groups(key, Some(&[i]))
-            };
-            match posting {
-                Lookup::Rows(mut rows) => {
-                    for row in &mut rows {
-                        *row = row.checked_sub(offset)?
-                    }
-                    positions.push(rows)
-                }
-                Lookup::Absent => positions.push(Vec::new()),
-                Lookup::Unanswerable => {
-                    sum = None;
-                }
-            }
-        }
-        if positions.len() == keys.len() {
-            sum = sum.and_then(|sum| sum.checked_add(count_group(&positions, *g, predicate)));
-        }
+        let rows = matching_group_rows(reader, i, *g, offset, predicate);
+        sum = rows.and_then(|rows| sum?.checked_add(rows.len() as u64));
         offset = offset.checked_add(g.rows.checked_mul(g.stride)?)?;
     }
     sum
 }
 
-fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u64 {
+fn matching_group_rows<S: RangeSource>(
+    reader: &SegmentedReader<S>,
+    group: usize,
+    layout: Group,
+    offset: u32,
+    predicate: &Predicate,
+) -> Option<Vec<u32>> {
+    if let Predicate::And(a, b) | Predicate::Or(a, b) = predicate {
+        // Visit both children before returning a miss, to issue the whole
+        // stage of independent dictionary/posting ranges together.
+        let left = matching_group_rows(reader, group, layout, offset, a);
+        let right = matching_group_rows(reader, group, layout, offset, b);
+        let (left, right) = (left?, right?);
+        return Some(if matches!(predicate, Predicate::And(..)) {
+            crate::intersect_sorted(&left, &right)
+        } else {
+            crate::union_sorted(&left, &right)
+        });
+    }
+    if predicate.terms().is_empty() {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(predicate.terms().len());
+    for term in predicate.terms() {
+        let key = key(term);
+        let posting = if matches!(predicate, Predicate::Prefix(_)) {
+            reader
+                .prefix_rows(&key, Some(&[group]))
+                .map_or(Lookup::Unanswerable, Lookup::Rows)
+        } else {
+            reader.postings_in_groups(&key, Some(&[group]))
+        };
+        match posting {
+            Lookup::Rows(mut rows) => {
+                for row in &mut rows {
+                    *row = row.checked_sub(offset)?
+                }
+                positions.push(rows);
+            }
+            Lookup::Absent => positions.push(Vec::new()),
+            Lookup::Unanswerable => {}
+        }
+    }
+    (positions.len() == predicate.terms().len()).then(|| group_rows(&positions, layout, predicate))
+}
+
+fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Vec<u32> {
     if matches!(predicate, Predicate::Any(_) | Predicate::Prefix(_)) {
         let mut hits = vec![false; group.rows as usize];
         for row in positions.iter().flatten() {
             hits[(row / group.stride) as usize] = true
         }
-        return hits.iter().filter(|v| **v).count() as u64;
+        return hits
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, hit)| hit.then_some(i as u32))
+            .collect();
     }
     let (k, anchor) = positions
         .iter()
@@ -442,7 +478,7 @@ fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u
         .min_by_key(|(_, list)| list.len())
         .unwrap();
     let mut last = None;
-    let mut hits = 0;
+    let mut hits = Vec::new();
     for &point in anchor {
         let row = point / group.stride;
         if Some(row) == last {
@@ -486,10 +522,12 @@ fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u
                 forward.is_some_and(|gap| gap - 1 <= *max_distance)
                     || reverse.is_some_and(|gap| u64::from(gap) + 1 <= u64::from(*max_distance))
             }
-            Predicate::Any(_) | Predicate::Prefix(_) => unreachable!(),
+            Predicate::Any(_) | Predicate::Prefix(_) | Predicate::And(..) | Predicate::Or(..) => {
+                unreachable!()
+            }
         };
         if hit {
-            hits += 1;
+            hits.push(row);
             last = Some(row)
         }
     }
@@ -500,6 +538,36 @@ fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u
 mod tests {
     use super::*;
     use crate::segmented::SliceSource;
+    #[test]
+    fn compound_counts_union_overlaps_and_preserve_phrase_order() {
+        let mut w = PositionWriter::new(128);
+        w.frequencies = Some(Default::default());
+        for group in [["x a b", "x b a", "a b"], ["a", "b", "x"]] {
+            for value in group {
+                w.push(value)
+            }
+            w.finish_group(3);
+        }
+        let blob = w.finish().unwrap();
+        let property = blob.frequencies.unwrap().finish(1).unwrap();
+        let reader = SegmentedReader::open(SliceSource::new(blob.bytes)).unwrap();
+        let term = |t: &str| Box::new(Predicate::All(vec![t.to_owned()]));
+        let both = || Box::new(Predicate::And(term("a"), term("b")));
+        let overlap = Predicate::Or(term("x"), both());
+        assert_eq!(count(&reader, &blob.layout, 6, &overlap), Some(4));
+        assert_eq!(
+            crate::frequent::positional_count(&property, 1, 6, &overlap),
+            Some(4)
+        );
+        let phrase = Box::new(Predicate::Phrase(vec!["a".into(), "b".into()]));
+        let intersection = Predicate::And(phrase, term("x"));
+        assert_eq!(count(&reader, &blob.layout, 6, &intersection), Some(1));
+        assert_eq!(
+            crate::frequent::positional_count(&property, 1, 6, &intersection),
+            None
+        );
+    }
+
     #[test]
     fn strict_summary_counts_documents_separately_from_word_occurrences() {
         let mut w = PositionWriter::new(256);
