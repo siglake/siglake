@@ -1,12 +1,15 @@
 //! Exact word-set counts for recurring source rows. A file's first populated
-//! group chooses the alphabetic vocabulary. Every group contributes to the
+//! group seeds the alphabetic vocabulary. Later groups may add previously unseen
+//! words while there is room. Every group contributes to the
 //! joint distribution, including rows containing none of the selected words.
 use super::{Occurrences, Predicate};
 use base64::Engine;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const PROPERTY: &str = "siglake.word-presence.v1";
-const LANES: usize = 12;
+const SEED_WORDS: usize = 768;
+const MAX_SEED_VOCABULARY: usize = 8192;
+const LANES: usize = 16;
 const MAX_WORDS: usize = LANES * 64;
 const MAX_COMBINATIONS: usize = 8192;
 const MAX_RAW: usize = 1024 * 1024;
@@ -21,6 +24,8 @@ pub fn enabled() -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
     words: Vec<String>,
+    // Words omitted during seeding cannot be added later without revisiting their old rows.
+    seen_words: Option<HashSet<String>>,
     counts: HashMap<Bits, u64>,
     rows: u64,
 }
@@ -33,24 +38,43 @@ impl Summary {
         classes: u32,
         weights: Option<&[u32]>,
     ) -> Option<()> {
+        let eligible = |word: &str| {
+            word.len() <= 64
+                && word.chars().take(3).count() == 3
+                && word.chars().all(char::is_alphabetic)
+        };
+        let rank = |a: &(&String, &Occurrences), b: &(&String, &Occurrences)| {
+            b.1.documents.cmp(&a.1.documents).then_with(|| a.0.cmp(b.0))
+        };
         if self.words.is_empty() {
-            let mut candidates: Vec<_> = terms
-                .iter()
-                .filter(|(word, _)| {
-                    word.len() <= 64
-                        && word.chars().take(3).count() == 3
-                        && word.chars().all(char::is_alphabetic)
-                })
-                .collect();
-            let rank = |a: &(&String, &Occurrences), b: &(&String, &Occurrences)| {
-                b.1.documents.cmp(&a.1.documents).then_with(|| a.0.cmp(b.0))
-            };
-            if candidates.len() > MAX_WORDS {
-                candidates.select_nth_unstable_by(MAX_WORDS, rank);
-                candidates.truncate(MAX_WORDS);
+            let mut candidates: Vec<_> = terms.iter().filter(|(w, _)| eligible(w)).collect();
+            self.seen_words = (candidates.len() <= MAX_SEED_VOCABULARY)
+                .then(|| candidates.iter().map(|(w, _)| (*w).clone()).collect());
+            if candidates.len() > SEED_WORDS {
+                candidates.select_nth_unstable_by(SEED_WORDS, rank);
+                candidates.truncate(SEED_WORDS);
             }
             self.words = candidates.into_iter().map(|(k, _)| k.to_owned()).collect();
             self.words.sort_unstable();
+        } else if let Some(seen) = &mut self.seen_words {
+            // A word first encountered in this group has an exact zero bit in all prior masks.
+            let mut new: Vec<_> = terms
+                .iter()
+                .filter(|(w, _)| eligible(w) && !seen.contains(w.as_str()))
+                .collect();
+            let remaining = MAX_WORDS - self.words.len();
+            if new.len() > remaining {
+                new.select_nth_unstable_by(remaining, rank);
+                new.truncate(remaining);
+            }
+            new.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (word, _) in new {
+                seen.insert(word.clone());
+                self.words.push(word.clone());
+            }
+            if self.words.len() == MAX_WORDS {
+                self.seen_words = None;
+            }
         }
         let active: Vec<_> = self
             .words
@@ -91,7 +115,13 @@ impl Summary {
         bytes.extend_from_slice(&field.to_le_bytes());
         bytes.extend_from_slice(&self.rows.to_le_bytes());
         bytes.extend_from_slice(&(self.words.len() as u16).to_le_bytes());
-        for w in &self.words {
+        // Keep the persistent dictionary in lexical order even when later groups append words.
+        let mut order: Vec<_> = (0..self.words.len()).collect();
+        order.sort_unstable_by_key(|&i| &self.words[i]);
+        let mut sorted_slot = vec![0usize; order.len()];
+        for (slot, &index) in order.iter().enumerate() {
+            sorted_slot[index] = slot;
+            let w = &self.words[index];
             bytes.push(w.len() as u8);
             bytes.extend_from_slice(w.as_bytes());
         }
@@ -99,7 +129,23 @@ impl Summary {
         counts.sort_unstable_by_key(|(m, _)| *m);
         bytes.extend_from_slice(&(counts.len() as u16).to_le_bytes());
         let lanes = self.words.len().div_ceil(64);
+        let changed = sorted_slot.iter().enumerate().any(|(i, &s)| i != s);
         for (mask, count) in counts {
+            let mut sorted = [0; LANES];
+            let mask = if changed {
+                for (lane, &bits) in mask[..lanes].iter().enumerate() {
+                    let mut bits = bits;
+                    while bits != 0 {
+                        let index = lane * 64 + bits.trailing_zeros() as usize;
+                        let slot = sorted_slot[index];
+                        sorted[slot / 64] |= 1u64 << (slot % 64);
+                        bits &= bits - 1;
+                    }
+                }
+                &sorted
+            } else {
+                mask
+            };
             for word in &mask[..lanes] {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
@@ -276,12 +322,41 @@ mod tests {
         assert_eq!(match_count(&encoded, 7, 12, &both), Some(8));
         assert_eq!(
             match_count(&encoded, 7, 12, &Predicate::All(vec!["later".into()])),
-            None
+            Some(1)
         );
         assert_eq!(match_count(&encoded, 8, 12, &query), None);
         assert_eq!(match_count(&encoded, 7, 11, &query), None);
         let bad = format!("00000000.{}", encoded.split_once('.').unwrap().1);
         assert_eq!(match_count(&bad, 7, 12, &query), None);
+    }
+
+    #[test]
+    fn later_vocabulary_keeps_prior_omissions_unknown() {
+        let mut terms = HashMap::<String, Occurrences>::new();
+        for i in 0..=SEED_WORDS {
+            // Distinct fixed-width spellings give deterministic equal-document-frequency ordering.
+            let word = format!(
+                "w{}{}{}",
+                (b'a' + (i / 676) as u8) as char,
+                (b'a' + ((i / 26) % 26) as u8) as char,
+                (b'a' + (i % 26) as u8) as char
+            );
+            terms.entry(word).or_default().push(0, 0);
+        }
+        let omitted = terms.keys().max().unwrap().clone();
+        let mut summary = Summary::default();
+        summary.add(&terms, 2, 2, None).unwrap();
+        let mut later = HashMap::<String, Occurrences>::new();
+        later.entry(omitted.clone()).or_default().push(0, 0);
+        later.entry("after".into()).or_default().push(1, 0);
+        summary.add(&later, 3, 2, Some(&[1, 2])).unwrap();
+        let blob = summary.encode(7).unwrap();
+        assert_eq!(
+            match_count(&blob, 7, 5, &Predicate::All(vec![omitted])),
+            None
+        );
+        let either = Predicate::Any(vec!["after".into(), "waaa".into()]);
+        assert_eq!(match_count(&blob, 7, 5, &either), Some(3));
     }
 
     #[test]
