@@ -624,6 +624,22 @@ The next metadata experiment should keep the retention policy fixed:
   metadata requests, provider loads, wall time, memory and retry counts against
   the identical frozen history. Then qualify total load-to-settlement time.
 
+The full billion-row run exposes another metadata bottleneck after draining.
+The first five completed rewrite transactions spent 444.94 seconds inside
+`Transaction::commit`, excluding time waiting for the shared table commit
+semaphore. Source inspection shows that each removal rewrite serially loads
+all manifests in the current snapshot, even when the bin removes only three
+to six data files. Other merge workers queue behind that commit. This is a
+source-confirmed mechanism, not a measured attribution of every request.
+
+Extend the metadata experiment to rewrite commits: reuse operators first,
+share a bounded cache of immutable manifests, and qualify bounded concurrent
+reads while retaining the proof that every requested removal was live on the
+refreshed transaction base. Consider grouping nonoverlapping completed bins
+into a single transaction only with explicit conflict/retry and row-conservation
+tests. Measure semaphore wait separately from commit work. More merge workers
+alone cannot parallelize a serialized full-manifest walk.
+
 ### Proposed adaptive policy
 
 Start with an opt-in mode and an explicit maximum. Preserve fixed-concurrency
