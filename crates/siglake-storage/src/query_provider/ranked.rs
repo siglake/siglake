@@ -20,9 +20,16 @@ const PARALLEL_FILES: usize = 8;
 const MAX_EXPANSION: usize = 512;
 const MAX_OCCURRENCES: usize = 2_000_000;
 
+use iceberg::arrow::ranked_projection::BoundProjection;
+type BoundSignatures = (
+    siglake_index::positions::signatures::Signatures,
+    Option<BoundProjection>,
+);
+type ProjectionRows = (BoundProjection, BTreeMap<u64, u32>);
+
 struct FileStatistics {
     reader: Option<PositionIndexReader>,
-    signatures: Option<siglake_index::positions::signatures::Signatures>,
+    signatures: Option<BoundSignatures>,
     corpus: Corpus,
     maxima: BTreeMap<String, u32>,
 }
@@ -61,8 +68,8 @@ async fn file_statistics(
         };
     let mut signatures = None;
     if tokens.is_none() || summaries.iter().any(Option::is_none) {
-        signatures = ArrowReader::rank_signatures(io, task, column, bypass).await?;
-        if let Some(summary) = &signatures {
+        signatures = ArrowReader::bound_rank_signatures(io, task, column, bypass).await?;
+        if let Some((summary, _)) = &signatures {
             tokens = tokens.or(summary.token_total);
             for (word, stat) in words.iter().zip(&mut summaries) {
                 if stat.is_none() {
@@ -151,7 +158,7 @@ async fn score_file(
         usize,
         &FileScanTask,
         Option<&PositionIndexReader>,
-        Option<&siglake_index::positions::signatures::Signatures>,
+        Option<&BoundSignatures>,
     ),
     column: &str,
     query: &RankQuery,
@@ -163,6 +170,7 @@ async fn score_file(
     filters: &[FieldFilter],
     ceiling: f64,
     cutoff: Option<Hit>,
+    projection: &std::sync::OnceLock<ProjectionRows>,
 ) -> Result<Option<Vec<Hit>>> {
     let (file, task, existing, preloaded) = job;
     let coverage = coverage(task, filters);
@@ -177,26 +185,38 @@ async fn score_file(
         let summary = if preloaded.is_some() {
             preloaded
         } else {
-            fetched = ArrowReader::rank_signatures(io, task, column, bypass).await?;
+            fetched = ArrowReader::bound_rank_signatures(io, task, column, bypass).await?;
             fetched.as_ref()
         };
-        if let Some(summary) = summary {
-            if let Some(FileCoverage::Residual(residual)) = &coverage {
-                if let [FieldFilter::Utf8Equals { column, value }] = residual.as_slice() {
-                    if let Some(field) = task.schema.field_id_by_name(column) {
-                        if let Some(hits) =
+        if let Some((summary, covered)) = summary {
+            let direct = match &coverage {
+                Some(FileCoverage::All) => summary.top_k(query, lookups, corpus, file, k),
+                Some(FileCoverage::Residual(residual)) => match residual.as_slice() {
+                    [FieldFilter::Utf8Equals { column, value }] => {
+                        task.schema.field_id_by_name(column).and_then(|field| {
                             summary.equality_top_k(query, lookups, corpus, file, k, field, value)
-                        {
-                            return Ok(Some(hits));
-                        }
+                        })
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(hits) = direct {
+                if let Some(covered) = covered {
+                    let mut ordinals: Vec<_> = hits.iter().map(|h| h.row).collect();
+                    ordinals.sort_unstable();
+                    if let Some(addresses) = summary.projection_addresses(&ordinals) {
+                        let _ = projection.set((
+                            covered.clone(),
+                            ordinals.into_iter().zip(addresses).collect(),
+                        ));
                     }
                 }
+                return Ok(Some(hits));
             }
-            if filters.is_empty() {
-                if let Some(hits) = summary.top_k(query, lookups, corpus, file, k) {
-                    return Ok(Some(hits));
-                }
-            } else if let Some((hits, unseen)) = summary.filter_probe(query, lookups, corpus, file)
+            if let Some((hits, unseen)) = (!filters.is_empty())
+                .then(|| summary.filter_probe(query, lookups, corpus, file))
+                .flatten()
             {
                 let mut sampled = TopK::new(k);
                 if !filter_competitors(io, task, filters, bypass, &hits, cutoff, k, &mut sampled)
@@ -313,8 +333,21 @@ async fn read_winning_rows(
     task: FileScanTask,
     mut rows: Vec<(u64, usize)>,
     bypass: bool,
+    fields: &Arc<Schema>,
+    projection: Option<&ProjectionRows>,
 ) -> Result<(Vec<RecordBatch>, Vec<(u64, usize)>)> {
     rows.sort_unstable();
+    if let Some((covered, indexed)) = projection {
+        if let Some(addresses) = rows
+            .iter()
+            .map(|(row, _)| indexed.get(row).map(|&index| (*row, index)))
+            .collect::<Option<Vec<_>>>()
+        {
+            if let Some(batch) = covered.rows(fields, &addresses).await {
+                return Ok((vec![batch], rows));
+            }
+        }
+    }
     let ordinals = rows.iter().map(|r| r.0).collect();
     let reader = ArrowReaderBuilder::new(io.clone(), iceberg::Runtime::current())
         .with_cache_bypass(bypass)
@@ -448,6 +481,9 @@ impl SiglakeStaticTableProvider {
         priority.sort_unstable_by(|a, b| b.cmp(a));
         // Obtain a real cutoff from the most promising file, then fan out
         // only to files whose upper bound can still enter the global top-k.
+        let projections: Vec<_> = (0..tasks.len())
+            .map(|_| std::sync::OnceLock::new())
+            .collect();
         let mut next = 0;
         while next < priority.len() {
             let width = if next == 0 { 1 } else { PARALLEL_FILES };
@@ -472,6 +508,7 @@ impl SiglakeStaticTableProvider {
                     filters,
                     bound.score,
                     cutoff,
+                    &projections[i],
                 ));
             }
             if scoring.is_empty() {
@@ -517,7 +554,14 @@ impl SiglakeStaticTableProvider {
                 return Ok(None);
             };
             task.project_field_ids = ids;
-            reads.push(read_winning_rows(&io, task, rows, bypass));
+            reads.push(read_winning_rows(
+                &io,
+                task,
+                rows,
+                bypass,
+                &projected,
+                projections[file].get(),
+            ));
         }
         let mut ready = stream::iter(reads).buffer_unordered(PARALLEL_FILES);
         while let Some((batches, rows)) = ready.try_next().await? {

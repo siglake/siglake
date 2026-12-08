@@ -105,9 +105,6 @@ impl LateWords {
         }
         Some(())
     }
-    pub(super) fn finish(self, tokens: Option<u64>) -> Option<Vec<u8>> {
-        self.expanded?.finish(tokens)
-    }
 }
 
 impl Builder {
@@ -245,6 +242,18 @@ impl Builder {
         Some(())
     }
 
+    pub(super) fn representatives_since(&self, first: u64) -> Option<Vec<(u32, u32)>> {
+        let mut rows = Vec::new();
+        for (id, members) in self.members.iter().enumerate() {
+            let start = members.examples.partition_point(|&row| row < first);
+            for &row in &members.examples[start..] {
+                rows.push((u32::try_from(row.checked_sub(first)?).ok()?, id as u32));
+            }
+        }
+        rows.sort_unstable();
+        Some(rows)
+    }
+
     pub(super) fn finish(self, token_total: Option<u64>) -> Option<Vec<u8>> {
         if self.rows == 0 || self.words.is_empty() {
             return None;
@@ -328,6 +337,22 @@ impl Signatures {
             s.partition = None;
         }
         (total == rows && !examples.windows(2).any(|p| p[0] == p[1])).then_some(s)
+    }
+
+    /// Locate physically selected rows in the sequence-major projection.
+    /// Unrepresented rows must be fetched through the regular Parquet reader.
+    pub fn projection_addresses(&self, sorted_rows: &[u64]) -> Option<Vec<u32>> {
+        let mut addresses = vec![u32::MAX; sorted_rows.len()];
+        let mut base = 0u32;
+        for (_, members) in &self.entries {
+            for (i, &row) in members.examples.iter().enumerate() {
+                if let Ok(at) = sorted_rows.binary_search(&row) {
+                    addresses[at] = base.checked_add(i as u32)?;
+                }
+            }
+            base = base.checked_add(members.examples.len() as u32)?;
+        }
+        addresses.iter().all(|&a| a != u32::MAX).then_some(addresses)
     }
 
     /// Exact physical document frequency and maximum term frequency for a tracked word.

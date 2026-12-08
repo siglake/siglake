@@ -470,9 +470,11 @@ impl PuffinReader {
                 && blob.compression_codec() == CompressionCodec::None
                 && matches(blob)
         });
+        let metadata = Arc::new(metadata);
         if !self.cache_bypass {
-            metadata_cache_put(path.to_owned(), Arc::new(metadata));
+            metadata_cache_put(path.to_owned(), Arc::clone(&metadata));
         }
+        let _ = self.file_metadata.set(metadata);
         if valid {
             PUFFIN_BLOB_FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             metrics::counter!("siglake_iceberg_puffin_blob_fetches_total").increment(1);

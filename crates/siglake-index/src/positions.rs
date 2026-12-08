@@ -56,6 +56,8 @@ impl Group {
 }
 #[derive(Clone, Debug)]
 pub struct PositionBlob {
+    /// Every group supplied its physical representatives from the serialized summary.
+    pub rank_projection_consistent: bool,
     pub signatures: Option<Vec<u8>>,
     pub layout: Vec<Group>,
     pub bytes: Vec<u8>,
@@ -85,6 +87,7 @@ impl Occurrences {
 }
 
 pub struct PositionWriter {
+    rank_projection_consistent: bool,
     late_words: Option<signatures::LateWords>,
     signatures: Option<signatures::Builder>,
     segments: SegmentedWriter,
@@ -103,6 +106,16 @@ pub struct PositionWriter {
 }
 
 impl PositionWriter {
+    /// Physical rows retained by the ranking summary in the completed group,
+    /// with their stable sequence number. Rows are relative to the group start.
+    pub fn ranking_representatives(&self, first: u64) -> Option<Vec<(u32, u32)>> {
+        if !self.rank_projection_consistent {
+            return None;
+        }
+        self.late_words.as_ref().and_then(|late| late.expanded.as_ref())
+            .or(self.signatures.as_ref())?.representatives_since(first)
+    }
+
     /// Encoded postings and class maps of completed physical groups.
     pub fn encoded_bytes(&self) -> usize {
         self.segments.encoded_bytes().saturating_add(self.attachments.len())
@@ -110,6 +123,7 @@ impl PositionWriter {
 
     pub fn new(block_bytes: usize) -> Self {
         Self {
+            rank_projection_consistent: true,
             late_words: std::env::var("SIGLAKE_RANK_LATE_WORDS").is_ok_and(|v| v == "1")
                 .then(signatures::LateWords::default),
             signatures: signatures::enabled().then(signatures::Builder::default),
@@ -313,6 +327,7 @@ impl PositionWriter {
         if let (Some(late), Some(seed)) = (&mut self.late_words, &self.signatures) {
             let words = self.presence.as_ref().map_or(&[][..], presence::Summary::late_words);
             if late.add(seed, words, &self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
+                self.rank_projection_consistent = false;
                 self.late_words = None;
             }
         }
@@ -368,13 +383,24 @@ impl PositionWriter {
         self.max_words = 0;
     }
     pub fn finish(mut self) -> Option<PositionBlob> {
-        (self.valid && self.rows == 0).then(|| PositionBlob {
-            signatures: self.signatures.and_then(|s| {
-                let tokens = self.groups.iter().try_fold(0u64, |total, group| {
-                    total.checked_add(group.tokens?)
-                });
-                self.late_words.take().and_then(|late| late.finish(tokens)).or_else(|| s.finish(tokens))
-            }),
+        if !self.valid || self.rows != 0 {
+            return None;
+        }
+        let signatures = self.signatures.and_then(|seed| {
+            let tokens = self.groups.iter().try_fold(0u64, |total, group| {
+                total.checked_add(group.tokens?)
+            });
+            if let Some(expanded) = self.late_words.take().and_then(|late| late.expanded) {
+                if let Some(bytes) = expanded.finish(tokens) {
+                    return Some(bytes);
+                }
+                self.rank_projection_consistent = false;
+            }
+            seed.finish(tokens)
+        });
+        Some(PositionBlob {
+            signatures,
+            rank_projection_consistent: self.rank_projection_consistent,
             layout: self.groups,
             bytes: if self.attachments.is_empty() {
                 self.segments.finish()

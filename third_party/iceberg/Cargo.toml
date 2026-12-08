@@ -68,6 +68,9 @@ version = "58"
 [dependencies.arrow-cast]
 version = "58"
 
+[dependencies.arrow-ipc]
+version = "58"
+
 [dependencies.arrow-ord]
 version = "58"
 

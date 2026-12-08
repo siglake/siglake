@@ -13060,6 +13060,25 @@ async fn write_segmented_puffin_sidecar(
             if let Some(signatures) = &index.signatures {
                 use siglake_index::positions::signatures::{BLOB_TYPE, PROPERTY, checksum};
                 let crc = checksum(signatures);
+                if let Some(projection) = &blob.rank_projection {
+                    use iceberg::arrow::ranked_projection;
+                    let directory_crc = checksum(projection.directory.as_bytes());
+                    let mut binding = HashMap::from([
+                        ("column".to_owned(), blob.column.clone()),
+                        ("data_file".to_owned(), blob.data_file_path.clone()),
+                        ("schema-id".to_owned(), schema.schema_id().to_string()),
+                        (PROPERTY.to_owned(), crc.clone()),
+                        (ranked_projection::PROPERTY.to_owned(), directory_crc.clone()),
+                    ]);
+                    binding.insert(ranked_projection::DIRECTORY.to_owned(), projection.directory.clone());
+                    writer.add(
+                        PuffinBlob::builder().r#type(ranked_projection::BLOB_TYPE.to_owned())
+                            .fields(vec![field_id]).snapshot_id(snapshot_id)
+                            .sequence_number(sequence_number).properties(binding)
+                            .data(projection.bytes.clone()).build(), PuffinCompressionCodec::None
+                    ).await?;
+                    properties.insert(ranked_projection::PROPERTY.to_owned(), directory_crc);
+                }
                 let binding = HashMap::from([
                     ("column".to_owned(), blob.column.clone()),
                     ("data_file".to_owned(), blob.data_file_path.clone()),

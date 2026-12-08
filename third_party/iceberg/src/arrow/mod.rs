@@ -17,6 +17,9 @@
 
 //! Conversion between Iceberg and Arrow schema
 
+/// Projections of rows represented by a file ranking summary.
+pub mod ranked_projection;
+
 mod schema;
 pub use schema::*;
 

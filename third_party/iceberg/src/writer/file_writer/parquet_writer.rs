@@ -84,6 +84,8 @@ pub struct SegmentedIndexBlob {
     pub group_rows: Vec<u32>,
     /// Full source-word positions for opted-in columns.
     pub positions: Option<siglake_index::positions::PositionBlob>,
+    /// Optional projected physical representatives in signature order.
+    pub rank_projection: Option<crate::arrow::ranked_projection::Projection>,
     /// Optional exact document counts derived from every group of this file.
     pub frequencies: Option<siglake_index::frequent::FrequencyBuilder>,
     /// Complete segmented term blob, or empty for a position-only write.
@@ -153,6 +155,7 @@ struct SegmentedIndexState {
     rank_equality: Option<String>,
     facet_fields: Vec<String>,
     facet_time: Option<String>,
+    projections: std::collections::HashMap<String, crate::arrow::ranked_projection::Builder>,
     position_only: bool,
     positions: std::collections::HashMap<String, siglake_index::positions::PositionWriter>,
     /// Per column: the request, the encoder, the row count of every completed
@@ -434,6 +437,10 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                     facet_time: time.map(|(name, _)| name),
                     facet_fields: fields.into_iter().map(|(name, _)| name).collect(),
                     position_only: siglake_index::positions::position_only(),
+                    projections: request.columns.iter().filter_map(|col| {
+                        if !siglake_index::positions::signatures::enabled() { return None; }
+                        Some((col.column.clone(), crate::arrow::ranked_projection::Builder::from_environment()?))
+                    }).collect(),
                     positions: request
                         .columns
                         .iter()
@@ -1225,6 +1232,7 @@ impl ParquetWriter {
         if segmented.disabled {
             return;
         }
+        segmented.projections.retain(|_, projection| projection.push(batch).is_some());
         let supported = segmented.writers.iter().all(|(column, ..)| {
             batch
                 .schema()
@@ -1349,8 +1357,15 @@ impl ParquetWriter {
             writer.push_group_index(&index);
             rows.push(index.n_rows());
         }
-        for writer in segmented.positions.values_mut() {
+        for (field, writer) in &mut segmented.positions {
             writer.finish_group(group_rows as u32);
+            if let Some(projection) = segmented.projections.get_mut(field) {
+                let accepted = writer.ranking_representatives(segmented.rows)
+                    .and_then(|selected| projection.finish_group(&selected, group_rows));
+                if accepted.is_none() {
+                    segmented.projections.remove(field);
+                }
+            }
         }
         segmented.rows += group_rows as u64;
     }
@@ -1383,6 +1398,7 @@ impl ParquetWriter {
             return;
         }
         let sink = segmented.sink;
+        let mut projections = segmented.projections;
         let mut position_writers = segmented.positions;
         let mut finished = Vec::with_capacity(segmented.writers.len());
         for (column, mut writer, group_rows, _builder) in segmented.writers {
@@ -1401,6 +1417,9 @@ impl ParquetWriter {
             }
             finished.push(SegmentedIndexBlob {
                 data_file_path: data_file_path.to_string(),
+                rank_projection: if positions.as_ref().is_some_and(|p| p.rank_projection_consistent && p.signatures.is_some()) {
+                    projections.remove(&column.column).and_then(|p| p.finish())
+                } else { None },
                 positions,
                 column: column.column,
                 tokenizer: column.tokenizer,

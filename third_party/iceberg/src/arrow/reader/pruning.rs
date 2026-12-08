@@ -923,6 +923,16 @@ impl ArrowReader {
         column: &str,
         bypass: bool,
     ) -> Result<Option<siglake_index::positions::signatures::Signatures>> {
+        Ok(Self::bound_rank_signatures(io, task, column, bypass).await?.map(|v| v.0))
+    }
+
+    /// Read validated signatures and the exact catalog checksum that bound them.
+    pub async fn bound_rank_signatures(
+        io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        bypass: bool,
+    ) -> Result<Option<(siglake_index::positions::signatures::Signatures, Option<crate::arrow::ranked_projection::BoundProjection>)>> {
         use siglake_index::positions::{self, signatures};
         let Some(rows) = task.record_count else {
             return Ok(None);
@@ -948,9 +958,9 @@ impl ArrowReader {
             let Some(crc) = reference.properties.get(signatures::PROPERTY) else {
                 continue;
             };
-            let reader = PuffinReader::new(io.new_input(&reference.statistics_path)?)
+            let reader = Arc::new(PuffinReader::new(io.new_input(&reference.statistics_path)?)
                 .with_file_extent(reference.file_extent)
-                .with_cache_bypass(bypass);
+                .with_cache_bypass(bypass));
             let matches = |b: &crate::puffin::BlobMetadata| {
                 b.blob_type() == signatures::BLOB_TYPE
                     && b.fields() == [field]
@@ -965,7 +975,11 @@ impl ArrowReader {
                 && let Some(bytes) = reader.bound_tail_blob(length, matches).await?
                 && let Some(decoded) = signatures::Signatures::decode(&bytes, crc, rows)
             {
-                return Ok(Some(decoded));
+                let projection = crate::arrow::ranked_projection::BoundProjection::bind(
+                    Arc::clone(&reader), task, column, crc,
+                    reference.properties.get(crate::arrow::ranked_projection::PROPERTY)
+                ).await;
+                return Ok(Some((decoded, projection)));
             }
             let metadata = reader.file_metadata().await?;
             let Some(blob) = metadata.blobs().iter().find(|b| matches(b)) else {
@@ -976,7 +990,11 @@ impl ArrowReader {
             }
             let bytes = reader.blob(blob).await?;
             if let Some(decoded) = signatures::Signatures::decode(bytes.data(), crc, rows) {
-                return Ok(Some(decoded));
+                let projection = crate::arrow::ranked_projection::BoundProjection::bind(
+                    Arc::clone(&reader), task, column, crc,
+                    reference.properties.get(crate::arrow::ranked_projection::PROPERTY)
+                ).await;
+                return Ok(Some((decoded, projection)));
             }
         }
         Ok(None)
