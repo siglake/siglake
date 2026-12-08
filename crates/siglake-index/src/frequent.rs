@@ -54,6 +54,17 @@ impl FrequencyBuilder {
         n: u32,
         candidates: impl Iterator<Item = (&'a str, u32)>,
         store_max_tf: bool,
+        inspect: impl FnMut(&str, Option<(&mut [u64], u64)>) -> Option<(u32, u32)>,
+    ) {
+        self.add_weighted(n, None, candidates, store_max_tf, inspect);
+    }
+
+    pub(crate) fn add_weighted<'a>(
+        &mut self,
+        n: u32,
+        weights: Option<&[u32]>,
+        candidates: impl Iterator<Item = (&'a str, u32)>,
+        store_max_tf: bool,
         mut inspect: impl FnMut(&str, Option<(&mut [u64], u64)>) -> Option<(u32, u32)>,
     ) {
         if self.terms.is_empty() {
@@ -80,7 +91,10 @@ impl FrequencyBuilder {
         if n > 1_048_576 {
             self.masks = None;
         }
-        let mut row_masks = self.masks.as_ref().map(|_| vec![0u64; n as usize]);
+        let mut row_masks = self
+            .masks
+            .as_ref()
+            .map(|_| vec![0u64; weights.map_or(n as usize, <[u32]>::len)]);
         for (i, term) in self.terms.iter().enumerate() {
             let mark = row_masks
                 .as_deref_mut()
@@ -94,8 +108,8 @@ impl FrequencyBuilder {
             }
         }
         if let (Some(counts), Some(row_masks)) = (&mut self.masks, row_masks) {
-            for mask in row_masks {
-                *counts.entry(mask).or_default() += 1;
+            for (i, mask) in row_masks.into_iter().enumerate() {
+                *counts.entry(mask).or_default() += weights.map_or(1, |w| u64::from(w[i]));
                 if counts.len() > MAX_MASKS {
                     self.masks = None;
                     break;

@@ -622,6 +622,10 @@ pub trait RangeSource {
     /// Exactly `len` bytes at `offset`, or `None` if that range is not wholly
     /// inside the blob (or the read failed).
     fn read(&self, offset: u64, len: usize) -> Option<Vec<u8>>;
+    /// Optional row-class frame outside the segmented dictionary.
+    fn read_attachment(&self, _offset: u64, _len: usize) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// An in-memory [`RangeSource`] that counts what a reader asked for. The bytes

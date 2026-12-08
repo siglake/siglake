@@ -1,0 +1,193 @@
+//! Identical text shares a word sequence within one physical group. Count
+//! queries use multiplicities. Ranking expands only the requested terms.
+use super::{Group, TermPostings};
+use crate::segmented::RangeSource;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub(super) fn enabled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::var("SIGLAKE_POSITIONAL_CLASS_INDEX").is_ok_and(|v| v == "1"))
+}
+
+const MAX_INTERN_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_GROUP_ROWS: u32 = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct ClassBuilder {
+    intern: HashMap<String, u32>,
+    intern_bytes: usize,
+    map: Vec<u32>,
+    pub weights: Vec<u32>,
+}
+impl ClassBuilder {
+    pub fn add(&mut self, text: &str) -> bool {
+        if let Some(&id) = self.intern.get(text) {
+            self.map.push(id);
+            self.weights[id as usize] += 1;
+            return false;
+        }
+        let id = self.weights.len() as u32;
+        let cost = text.len().saturating_add(48);
+        if self.intern_bytes.saturating_add(cost) <= MAX_INTERN_BYTES {
+            self.intern_bytes += cost;
+            self.intern.insert(text.to_string(), id);
+        }
+        self.weights.push(1);
+        self.map.push(id);
+        true
+    }
+
+    pub fn encode(self, out: &mut Vec<u8>) -> GroupClasses {
+        GroupClasses {
+            count: self.weights.len() as u32,
+            weights: Frame::append(&self.weights, out),
+            map: Frame::append(&self.map, out),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Frame {
+    offset: u64,
+    bytes: u32,
+    crc: u32,
+}
+impl Frame {
+    fn append(values: &[u32], output: &mut Vec<u8>) -> Self {
+        let raw: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let compressed = zstd::bulk::compress(&raw, 1).expect("zstd compression");
+        let frame = Self {
+            offset: output.len() as u64,
+            bytes: compressed.len() as u32,
+            crc: crc32fast::hash(&raw),
+        };
+        output.extend(compressed);
+        frame
+    }
+    fn read<S: RangeSource>(&self, s: &S, n: u32) -> Option<Vec<u32>> {
+        if n > MAX_GROUP_ROWS {
+            return None;
+        }
+        let size = (n as usize).checked_mul(4)?;
+        let raw =
+            zstd::bulk::decompress(&s.read_attachment(self.offset, self.bytes as usize)?, size)
+                .ok()?;
+        if raw.len() != size || crc32fast::hash(&raw) != self.crc {
+            return None;
+        }
+        Some(
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect(),
+        )
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct GroupClasses {
+    pub(super) count: u32,
+    weights: Frame,
+    map: Frame,
+}
+impl GroupClasses {
+    pub fn read_weights<S: RangeSource>(&self, s: &S, rows: u32) -> Option<Vec<u32>> {
+        let v = self.weights.read(s, self.count)?;
+        (v.iter().all(|&w| w > 0)
+            && v.iter().map(|&w| u64::from(w)).sum::<u64>() == u64::from(rows))
+        .then_some(v)
+    }
+    pub fn read_map<S: RangeSource>(&self, s: &S, rows: u32) -> Option<Vec<u32>> {
+        let v = self.map.read(s, rows)?;
+        let mut next = 0;
+        for &class in &v {
+            if class == next {
+                next = next.checked_add(1)?
+            } else if class > next {
+                return None;
+            }
+        }
+        (next == self.count).then_some(v)
+    }
+}
+
+/// Expose the segmented bytes following the row maps. Older layouts start at
+/// byte zero. The two bounded frame reads retain the underlying I/O counters.
+#[derive(Clone)]
+pub struct PositionSource<S> {
+    inner: S,
+    start: u64,
+}
+impl<S: RangeSource> PositionSource<S> {
+    pub fn new(inner: S, groups: &[Group]) -> Option<Self> {
+        let mut start = 0u64;
+        for g in groups {
+            if let Some(c) = g.classes {
+                if c.count == 0 || c.count >= g.rows || g.rows > MAX_GROUP_ROWS {
+                    return None;
+                }
+                for (f, entries) in [(c.weights, c.count), (c.map, g.rows)] {
+                    if f.offset != start
+                        || f.bytes == 0
+                        || f.bytes as usize > zstd::zstd_safe::compress_bound(entries as usize * 4)
+                    {
+                        return None;
+                    }
+                    start = start.checked_add(u64::from(f.bytes))?;
+                }
+            }
+        }
+        (start < inner.len()).then_some(Self { inner, start })
+    }
+}
+impl<S: RangeSource> RangeSource for PositionSource<S> {
+    fn len(&self) -> u64 {
+        self.inner.len() - self.start
+    }
+    fn read(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        if offset.checked_add(len as u64)? > self.len() {
+            return None;
+        }
+        self.inner.read(self.start.checked_add(offset)?, len)
+    }
+    fn read_attachment(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        if offset.checked_add(len as u64)? > self.start {
+            return None;
+        }
+        self.inner.read(offset, len)
+    }
+}
+
+pub(super) fn expand(
+    terms: &mut [TermPostings],
+    lengths: &mut Option<Vec<u32>>,
+    map: &[u32],
+    g: Group,
+    budget: usize,
+) -> Option<()> {
+    let mut remaining = budget;
+    for term in terms {
+        let old = std::mem::take(&mut term.ordinals);
+        let mut spans = vec![0usize; g.indexed_rows() as usize + 1];
+        for point in &old {
+            *spans.get_mut((point / g.stride) as usize + 1)? += 1
+        }
+        for i in 1..spans.len() {
+            spans[i] += spans[i - 1]
+        }
+        for (row, &class) in map.iter().enumerate() {
+            let i = class as usize;
+            let points = &old[spans[i]..spans[i + 1]];
+            remaining = remaining.checked_sub(points.len())?;
+            for point in points {
+                term.ordinals.push(
+                    (row as u32)
+                        .checked_mul(g.stride)?
+                        .checked_add(point % g.stride)?,
+                );
+            }
+        }
+    }
+    if let Some(original) = lengths.take() {
+        *lengths = Some(map.iter().map(|&c| original[c as usize]).collect());
+    }
+    Some(())
+}

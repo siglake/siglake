@@ -821,7 +821,10 @@ impl ArrowReader {
             r.blob_type == siglake_index::positions::BLOB_TYPE
                 && r.properties.get("column").map(String::as_str) == Some(column)
                 && r.properties.get("data_file").map(String::as_str) == Some(task.data_file_path())
-                && r.properties.get("tokenizer").map(String::as_str) == Some("unicode-words-v1")
+                && matches!(
+                    r.properties.get("tokenizer").map(String::as_str),
+                    Some("unicode-words-v1" | "unicode-word-classes-v1")
+                )
                 && r.properties.contains_key(siglake_index::frequent::PROPERTY)
         })?;
         Some((
@@ -869,7 +872,10 @@ impl ArrowReader {
         let bound = |props: &HashMap<String, String>| {
             props.get("column").map(String::as_str) == Some(column)
                 && props.get("data_file").map(String::as_str) == Some(task.data_file_path())
-                && props.get("tokenizer").map(String::as_str) == Some("unicode-words-v1")
+                && matches!(
+                    props.get("tokenizer").map(String::as_str),
+                    Some("unicode-words-v1" | "unicode-word-classes-v1")
+                )
         };
         for reference in &task.statistics_blobs {
             if reference.blob_type != BLOB_TYPE || !bound(&reference.properties) {
@@ -1390,6 +1396,15 @@ fn segmented_lookup(
     Option<Arc<siglake_index::segmented::SegmentedDirectory>>,
 ) {
     use siglake_index::segmented::SegmentedReader;
+    let layout = match domain {
+        SegmentedDomain::PositionLayout(_, layout)
+        | SegmentedDomain::Positions(_, layout, _)
+        | SegmentedDomain::PostingBlock { layout, .. } => layout,
+        _ => &[],
+    };
+    let Some(source) = siglake_index::positions::PositionSource::new(source, layout) else {
+        return (SegmentedOutcome::Declined("position_layout"), None);
+    };
     let opened = match held {
         Some(directory) => SegmentedReader::open_with_directory(source.clone(), directory)
             .map(|index| (index, None))

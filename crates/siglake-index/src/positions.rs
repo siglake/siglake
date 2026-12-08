@@ -7,6 +7,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use siglake_bloom::full_text::{fold, words};
 use std::collections::HashMap;
+mod classes;
+pub use classes::{GroupClasses, PositionSource};
 
 pub const BLOB_TYPE: &str = "siglake.word-positions.v1";
 pub const LAYOUT: &str = "siglake.word-layout.v1";
@@ -34,8 +36,16 @@ pub struct Group {
     /// Sum of full word counts. Older position blobs lack per-row lengths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
+    /// Present when identical source text shares one posting sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classes: Option<GroupClasses>,
 }
 
+impl Group {
+    fn indexed_rows(&self) -> u32 {
+        self.classes.map_or(self.rows, |c| c.count)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct PositionBlob {
     pub layout: Vec<Group>,
@@ -71,6 +81,8 @@ pub struct PositionWriter {
     rows: u32,
     max_words: u32,
     lengths: Vec<u32>,
+    class_builder: Option<classes::ClassBuilder>,
+    attachments: Vec<u8>,
     valid: bool,
 }
 
@@ -85,6 +97,8 @@ impl PositionWriter {
             rows: 0,
             max_words: 0,
             lengths: Vec::new(),
+            class_builder: classes::enabled().then(classes::ClassBuilder::default),
+            attachments: Vec::new(),
             valid: true,
         }
     }
@@ -92,6 +106,19 @@ impl PositionWriter {
         if !self.valid {
             return;
         }
+        if self.rows == u32::MAX
+            || self.class_builder.is_some() && self.rows >= classes::MAX_GROUP_ROWS
+        {
+            self.valid = false;
+            return;
+        }
+        self.rows += 1;
+        if let Some(classes) = self.class_builder.as_mut() {
+            if !classes.add(text) {
+                return;
+            }
+        }
+        let row = self.lengths.len() as u32;
         let mut length = 0;
         for (pos, word) in words(text).enumerate() {
             let Ok(pos) = u32::try_from(pos) else {
@@ -100,10 +127,10 @@ impl PositionWriter {
             };
             let term = fold(word);
             if let Some(postings) = self.terms.get_mut(term.as_ref()) {
-                postings.push(self.rows, pos);
+                postings.push(row, pos);
             } else {
                 let mut postings = Occurrences::default();
-                postings.push(self.rows, pos);
+                postings.push(row, pos);
                 self.terms.insert(term.into_owned(), postings);
             }
             let Some(n) = pos.checked_add(1) else {
@@ -114,10 +141,6 @@ impl PositionWriter {
             self.max_words = self.max_words.max(n);
         }
         self.lengths.push(length);
-        match self.rows.checked_add(1) {
-            Some(n) => self.rows = n,
-            None => self.valid = false,
-        }
     }
 
     pub fn finish_group(&mut self, rows: u32) {
@@ -127,7 +150,13 @@ impl PositionWriter {
             return;
         }
         let stride = self.max_words.max(1);
-        let Some(virtual_rows) = rows.checked_mul(stride) else {
+        let classes = self
+            .class_builder
+            .as_mut()
+            .map(std::mem::take)
+            .filter(|c| c.weights.len() < rows as usize);
+        let indexed_rows = self.lengths.len() as u32;
+        let Some(virtual_rows) = indexed_rows.checked_mul(stride) else {
             self.valid = false;
             self.terms.clear();
             return;
@@ -138,9 +167,22 @@ impl PositionWriter {
             return;
         }
         if let Some(frequencies) = self.frequencies.as_mut() {
+            if let Some(classes) = &classes {
+                for points in self.terms.values_mut() {
+                    points.documents = 0;
+                    let mut last = None;
+                    for &(row, _) in &points.points {
+                        if last != Some(row) {
+                            points.documents += classes.weights[row as usize];
+                            last = Some(row);
+                        }
+                    }
+                }
+            }
             let terms = &self.terms;
-            frequencies.add(
+            frequencies.add_weighted(
                 rows,
+                classes.as_ref().map(|c| c.weights.as_slice()),
                 terms
                     .iter()
                     .map(|(term, data)| (term.as_str(), data.documents)),
@@ -167,7 +209,12 @@ impl PositionWriter {
                 (key(&term), ordinals)
             })
             .collect();
-        let tokens = self.lengths.iter().map(|&n| u64::from(n)).sum();
+        let tokens = self
+            .lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| u64::from(n) * classes.as_ref().map_or(1, |c| u64::from(c.weights[i])))
+            .sum();
         let terminals: Vec<_> = self
             .lengths
             .drain(..)
@@ -185,14 +232,20 @@ impl PositionWriter {
             rows,
             stride,
             tokens: Some(tokens),
+            classes: classes.map(|c| c.encode(&mut self.attachments)),
         });
         self.rows = 0;
         self.max_words = 0;
     }
-    pub fn finish(self) -> Option<PositionBlob> {
+    pub fn finish(mut self) -> Option<PositionBlob> {
         (self.valid && self.rows == 0).then(|| PositionBlob {
             layout: self.groups,
-            bytes: self.segments.finish(),
+            bytes: if self.attachments.is_empty() {
+                self.segments.finish()
+            } else {
+                self.attachments.extend(self.segments.finish());
+                self.attachments
+            },
             frequencies: self.frequencies,
         })
     }
@@ -304,7 +357,7 @@ pub fn valid_domain<S: RangeSource>(
             return None;
         }
         count = count.checked_add(u64::from(g.rows))?;
-        ranges.push(u64::from(g.rows.checked_mul(g.stride)?));
+        ranges.push(u64::from(g.indexed_rows().checked_mul(g.stride)?));
     }
     (records == count && reader.matches_row_groups(&ranges)).then_some(())
 }
@@ -322,7 +375,10 @@ pub fn read_group<S: RangeSource>(
     valid_domain(reader, groups, records)?;
     let g = *groups.get(index)?;
     let first_row = groups[..index].iter().map(|g| u64::from(g.rows)).sum();
-    let start: u32 = groups[..index].iter().map(|g| g.rows * g.stride).sum();
+    let start: u32 = groups[..index]
+        .iter()
+        .map(|g| g.indexed_rows() * g.stride)
+        .sum();
     let mut dictionary = std::collections::BTreeMap::new();
     let mut ready = true;
     for lookup in lookups {
@@ -372,8 +428,8 @@ pub fn read_group<S: RangeSource>(
             _ => ready = false,
         }
     }
-    let lengths = if with_lengths {
-        let mut lengths = vec![0u32; g.rows as usize];
+    let mut lengths = if with_lengths {
+        let mut lengths = vec![0u32; g.indexed_rows() as usize];
         match reader.postings_in_groups("len", Some(&[index])) {
             Lookup::Rows(points) => {
                 for point in points {
@@ -388,13 +444,20 @@ pub fn read_group<S: RangeSource>(
             Lookup::Absent => {}
             Lookup::Unanswerable => ready = false,
         }
-        if Some(lengths.iter().map(|&n| u64::from(n)).sum()) != g.tokens {
-            ready = false;
-        }
         Some(lengths)
     } else {
         None
     };
+    if let Some(classes) = g.classes {
+        // Load the remap alongside the term ranges on staged stores.
+        let map = classes.read_map(reader.source(), g.rows)?;
+        if ready {
+            classes::expand(&mut postings, &mut lengths, &map, g, max_occurrences)?;
+        }
+    }
+    if let Some(values) = &lengths {
+        ready &= Some(values.iter().map(|&n| u64::from(n)).sum()) == g.tokens;
+    }
     ready.then_some(PostingBlock {
         first_row,
         rows: g.rows,
@@ -416,8 +479,19 @@ pub fn count<S: RangeSource>(
     let mut offset = 0u32;
     for (i, g) in groups.iter().enumerate() {
         let rows = matching_group_rows(reader, i, *g, offset, predicate);
-        sum = rows.and_then(|rows| sum?.checked_add(rows.len() as u64));
-        offset = offset.checked_add(g.rows.checked_mul(g.stride)?)?;
+        let count = if let Some(classes) = g.classes {
+            let weights = classes.read_weights(reader.source(), g.rows);
+            rows.and_then(|rows| {
+                let weights = weights?;
+                rows.into_iter().try_fold(0u64, |s, row| {
+                    s.checked_add(u64::from(*weights.get(row as usize)?))
+                })
+            })
+        } else {
+            rows.map(|rows| rows.len() as u64)
+        };
+        sum = count.and_then(|n| sum?.checked_add(n));
+        offset = offset.checked_add(g.indexed_rows().checked_mul(g.stride)?)?;
     }
     sum
 }
@@ -470,7 +544,7 @@ fn matching_group_rows<S: RangeSource>(
 
 fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Vec<u32> {
     if matches!(predicate, Predicate::Any(_) | Predicate::Prefix(_)) {
-        let mut hits = vec![false; group.rows as usize];
+        let mut hits = vec![false; group.indexed_rows() as usize];
         for row in positions.iter().flatten() {
             hits[(row / group.stride) as usize] = true
         }
@@ -546,6 +620,64 @@ fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Ve
 mod tests {
     use super::*;
     use crate::segmented::SliceSource;
+    #[test]
+    fn repeated_source_values_preserve_physical_lengths_scores_and_weighted_counts() {
+        let mut w = PositionWriter::new(96);
+        w.frequencies = Some(Default::default());
+        w.class_builder = Some(Default::default());
+        let input = ["", "É x É", "x", "É x É", "", "x", "É x É"];
+        for _ in 0..2 {
+            for t in input {
+                w.push(t)
+            }
+            w.finish_group(7);
+        }
+        let b = w.finish().unwrap();
+        assert!(b.layout.iter().all(|g| g.classes.is_some()));
+        let summary = b.frequencies.unwrap().finish(4).unwrap();
+        let words = vec!["é".into(), "x".into()];
+        let df = crate::frequent::word_statistics(&summary, 4, 14, &words).unwrap();
+        assert_eq!(df[0].unwrap().document_frequency, 6);
+        assert_eq!(df[0].unwrap().max_tf, 2);
+        assert_eq!(df[1].unwrap().document_frequency, 10);
+        assert_eq!(
+            crate::frequent::match_count(&summary, 4, 14, &words, true),
+            Some(6)
+        );
+        let lookup = [WordLookup {
+            term: "é".into(),
+            prefix: true,
+        }];
+        for index in [0, 1] {
+            let r = SegmentedReader::open(
+                PositionSource::new(SliceSource::new(b.bytes.clone()), &b.layout).unwrap(),
+            )
+            .unwrap();
+            let block = read_group(&r, &b.layout, 14, index, &lookup, true, 1, 7).unwrap();
+            assert_eq!(block.first_row, index as u64 * 7);
+            assert_eq!(block.total_tokens, Some(11));
+            assert_eq!(block.lengths, Some(vec![0, 3, 1, 3, 0, 1, 3]));
+            assert_eq!(block.terms[0].ordinals, vec![3, 5, 9, 11, 18, 20]);
+            assert!(read_group(&r, &b.layout, 14, index, &lookup, false, 1, 5).is_none());
+            assert_eq!(
+                count(
+                    &r,
+                    &b.layout,
+                    14,
+                    &Predicate::Phrase(vec!["é".into(), "x".into()])
+                ),
+                Some(6)
+            );
+        }
+        let mut corrupted = b.bytes;
+        corrupted[0] ^= 1;
+        let r = SegmentedReader::open(
+            PositionSource::new(SliceSource::new(corrupted), &b.layout).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(count(&r, &b.layout, 14, &Predicate::All(words)), None);
+    }
+
     #[test]
     fn compound_counts_union_overlaps_and_preserve_phrase_order() {
         let mut w = PositionWriter::new(128);

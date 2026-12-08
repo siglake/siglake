@@ -12974,7 +12974,15 @@ async fn write_segmented_puffin_sidecar(
             let properties = HashMap::from([
                 ("data_file".into(), blob.data_file_path.clone()),
                 ("column".into(), blob.column.clone()),
-                ("tokenizer".into(), "unicode-words-v1".to_owned()),
+                (
+                    "tokenizer".into(),
+                    if index.layout.iter().any(|g| g.classes.is_some()) {
+                        "unicode-word-classes-v1"
+                    } else {
+                        "unicode-words-v1"
+                    }
+                    .to_owned(),
+                ),
                 (
                     siglake_index::positions::LAYOUT.into(),
                     serde_json::to_string(&index.layout)?,
