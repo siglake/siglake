@@ -22,7 +22,13 @@ pub fn enabled() -> bool {
         std::env::var("SIGLAKE_POSITIONAL_PHRASE_SUMMARIES").is_ok_and(|v| v == "1")
     })
 }
-const SEED_ROWS: usize = 4096;
+const SEED_ROWS: u32 = 4096;
+
+fn seed_rows(rows: u32) -> impl Iterator<Item = usize> {
+    // Physical row order can cluster log templates within a group.
+    let samples = rows.min(SEED_ROWS);
+    (0..samples).map(move |i| (u64::from(i) * u64::from(rows) / u64::from(samples)) as usize)
+}
 const MAX_SEQUENCE_BYTES: usize = 96;
 const MAX_RAW_BYTES: usize = 1024 * 1024;
 const MAX_COMPRESSED_BYTES: usize = 64 * 1024;
@@ -202,7 +208,7 @@ impl Builder {
         rows: u32,
     ) -> Option<()> {
         let mut sample = vec![0u32; starts.len() - 1];
-        for r in 0..SEED_ROWS.min(rows as usize) {
+        for r in seed_rows(rows) {
             sample[classes.map_or(r, |c| c.map[r] as usize)] += 1;
         }
         let mut words = HashMap::new();
@@ -522,6 +528,17 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
+    #[test]
+    fn seed_visits_distinct_physical_rows_across_the_group() {
+        assert_eq!(seed_rows(0).count(), 0);
+        assert!(seed_rows(5).eq(0..5));
+        assert!(seed_rows(SEED_ROWS * 3).eq((0..SEED_ROWS as usize * 3).step_by(3)));
+        let large: Vec<_> = seed_rows(u32::MAX).collect();
+        assert_eq!(large.len(), SEED_ROWS as usize);
+        assert!(large.windows(2).all(|w| w[0] < w[1]));
+        assert!(large.last().copied().unwrap() > u32::MAX as usize / 2);
+    }
+
     #[test]
     fn phrase_group_counts_bind_candidate_order_row_domain_and_weighted_total() {
         let summary = Summary {
