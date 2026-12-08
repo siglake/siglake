@@ -3,6 +3,7 @@
 use super::ordered_probe::Attempt;
 use super::*;
 use crate::midflight::PlanRuntimeStats;
+use arrow_array::RecordBatch;
 use datafusion::datasource::{provider_as_source, source_as_provider, MemTable};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::logical_expr::logical_plan::{FetchType, SkipType};
@@ -144,8 +145,46 @@ async fn run_enabled(df: &DataFrame, limits: &ResolvedLimits) -> Result<Option<A
         .get_extension::<siglake_storage::OrderedScanTuning>()
         .is_some_and(|c| c.bypass_reader_caches);
     let started = Instant::now();
+    let scope = indexed_filtered_fields(&filter.predicate, filter.input.schema());
+    let maximum = (limits.max_rows_scanned / 2).min(131_072);
+    let (state, _) = df.clone().into_parts();
+    let mut predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>> = None;
+    let filter_batch = |batch: &RecordBatch| -> datafusion::common::Result<RecordBatch> {
+        if predicate.is_none() {
+            let schema = DFSchema::try_from_qualified_schema(
+                scan.table_name.clone(),
+                batch.schema().as_ref(),
+            )?;
+            predicate = Some(state.create_physical_expr(filter.predicate.clone(), &schema)?);
+        }
+        let mask = predicate
+            .as_ref()
+            .unwrap()
+            .evaluate(batch)?
+            .into_array(batch.num_rows())?;
+        let mask = mask
+            .as_any()
+            .downcast_ref::<arrow_array::BooleanArray>()
+            .ok_or_else(|| {
+                datafusion::error::DataFusionError::Internal(
+                    "file preview predicate must be boolean".into(),
+                )
+            })?;
+        Ok(datafusion::arrow::compute::filter_record_batch(
+            batch, mask,
+        )?)
+    };
     let (planning, file) = table
-        .preview_file_pages(&fields, take, prefix, MAX_PREFIX_BYTES, bypass)
+        .preview_file_pages(
+            &fields,
+            take,
+            prefix,
+            maximum,
+            scope.as_ref().map(|(name, pred)| (*name, pred)),
+            MAX_PREFIX_BYTES,
+            bypass,
+            filter_batch,
+        )
         .await
         .map_err(ApiError::internal)?;
     let work = storage_cost(planning, file.as_ref());
@@ -171,12 +210,10 @@ async fn run_enabled(df: &DataFrame, limits: &ResolvedLimits) -> Result<Option<A
         provider_as_source(Arc::new(mem)),
         None,
     )
-    .and_then(|x| x.filter(filter.predicate.clone()))
     .and_then(|x| x.project(project.expr.clone()))
     .and_then(|x| x.limit(0, Some(take)))
     .and_then(|x| x.build())
     .map_err(ApiError::internal)?;
-    let (state, _) = df.clone().into_parts();
     let candidate = DataFrame::new(state, plan);
     let plan = candidate
         .create_physical_plan()

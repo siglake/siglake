@@ -12,6 +12,60 @@ pub struct FilePreview {
     pub attribution: FileAttributionSnapshot,
 }
 
+/// Use complete field/word coverage to size a physical sample. The caller still
+/// evaluates the original filter and checks that the requested page is full.
+fn conjunctive_prefix(
+    task: &FileScanTask,
+    take: usize,
+    maximum: usize,
+    default: usize,
+    scope: Option<(&str, &FileTextPredicate)>,
+) -> Option<usize> {
+    let Some((column, FileTextPredicate::FilteredPositions { text, filters })) = scope else {
+        return Some(default);
+    };
+    let siglake_index::positions::Predicate::All(words) = text else {
+        return Some(default);
+    };
+    if words.len() < 2
+        || !filters
+            .iter()
+            .any(|f| matches!(f, crate::FieldFilter::Utf8Equals { .. }))
+    {
+        return Some(default);
+    }
+    let rows = task.record_count?;
+    let checks = match crate::field_filter::coverage(task, filters)? {
+        crate::field_filter::FileCoverage::Empty => return None,
+        crate::field_filter::FileCoverage::All => Vec::new(),
+        crate::field_filter::FileCoverage::Residual(filters) => filters
+            .into_iter()
+            .map(|f| {
+                let crate::FieldFilter::Utf8Equals { column, value } = f else {
+                    return None;
+                };
+                Some((task.schema.field_id_by_name(column)?, vec![value.clone()]))
+            })
+            .collect::<Option<Vec<_>>>()?,
+    };
+    let histogram =
+        iceberg::arrow::ArrowReader::position_facet_counts(task, column, text, &[], &checks)?;
+    let matches = histogram.values().next().copied().unwrap_or(0);
+    prefix_for_population(rows, matches, take, maximum)
+}
+
+fn prefix_for_population(rows: u64, matches: u64, take: usize, maximum: usize) -> Option<usize> {
+    if matches < take as u64 || matches > rows {
+        return None;
+    }
+    // Round upward and allow sampling variation within a non-uniform file.
+    let estimate = (u128::from(rows) * (take as u128) * 5).div_ceil(u128::from(matches) * 4);
+    let bound = usize::try_from(estimate.min(u128::from(rows)))
+        .ok()?
+        .max(take);
+    (bound <= maximum).then_some(bound)
+}
+
 impl SiglakeStaticTableProvider {
     /// Choose a complete Parquet task with no deletes. Prefer the smallest eligible
     /// file to limit the offset index and footer required for random row selection.
@@ -20,10 +74,13 @@ impl SiglakeStaticTableProvider {
         fields: &[String],
         take: usize,
         prefix: usize,
+        maximum: usize,
+        scope: Option<(&str, &FileTextPredicate)>,
         byte_limit: usize,
         bypass: bool,
+        mut filter: impl FnMut(&RecordBatch) -> datafusion::common::Result<RecordBatch> + Send,
     ) -> Result<(ScopedReads, Option<FilePreview>)> {
-        if take == 0 || take > prefix || prefix > 32_768 || byte_limit == 0 {
+        if take == 0 || take > prefix || maximum < prefix || maximum > 131_072 || byte_limit == 0 {
             return Err(iceberg::Error::new(
                 iceberg::ErrorKind::DataInvalid,
                 "invalid file preview bounds",
@@ -58,6 +115,9 @@ impl SiglakeStaticTableProvider {
         let Some(task) = task? else {
             return Ok((planning, None));
         };
+        let Some(prefix) = conjunctive_prefix(&task, take, maximum, prefix, scope) else {
+            return Ok((planning, None));
+        };
         let attribution = FileAttributionCollector::new(&self.table, std::iter::once(&task));
         attribution.observe(&task, FileAttributionOutcome::ReaderOpened);
         let file_rows = task.record_count.unwrap();
@@ -84,15 +144,57 @@ impl SiglakeStaticTableProvider {
             attribution: attribution.snapshot(true),
         };
         let mut stream = scan.stream();
+        let mut retained_bytes: usize = 0;
+        let mut retained_rows = 0;
         while let Some(batch) = stream.try_next().await? {
             result.rows += batch.num_rows();
             result.decoded = result.decoded.saturating_add(batch.get_array_memory_size());
-            if result.decoded > byte_limit {
+            // Filtering can temporarily hold both the decoded batch and a copy of
+            // its qualifying values, plus one validity bit per input row.
+            let working_bytes = batch
+                .get_array_memory_size()
+                .saturating_mul(2)
+                .saturating_add(batch.num_rows().div_ceil(8));
+            if retained_bytes.saturating_add(working_bytes) > byte_limit
+                || result.io.bytes_read() > byte_limit as u64
+            {
                 result.batches.clear();
                 break;
             }
+            let batch = filter(&batch).map_err(|e| {
+                iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "file preview predicate failed",
+                )
+                .with_source(e)
+            })?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let batch = batch.slice(0, batch.num_rows().min(take - retained_rows));
+            retained_rows += batch.num_rows();
+            retained_bytes = retained_bytes.saturating_add(batch.get_array_memory_size());
             result.batches.push(batch);
+            if retained_rows == take {
+                break;
+            }
         }
         Ok((planning, Some(result)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn density_guides_rare_conjunctions_under_the_scan_budget() {
+        assert_eq!(
+            prefix_for_population(1_000_000, 1000, 100, 131_072),
+            Some(125_000)
+        );
+        assert_eq!(prefix_for_population(1_000_000, 1000, 100, 65_536), None);
+        assert_eq!(prefix_for_population(100, 100, 100, 100), Some(100));
+        assert_eq!(prefix_for_population(1_000_000, 99, 100, 131_072), None);
+        assert_eq!(prefix_for_population(100, 101, 10, 100), None);
     }
 }
