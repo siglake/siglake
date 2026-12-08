@@ -13114,6 +13114,13 @@ async fn write_segmented_puffin_sidecar(
                         properties.insert(pairs::PROPERTY.to_owned(), encoded);
                     }
                 }
+                use siglake_index::positions::signatures::bounds;
+                if bounds::enabled() {
+                    let rows: u64 = index.layout.iter().map(|g| u64::from(g.rows)).sum();
+                    if let Some(encoded) = bounds::encode(signatures, &crc, field_id, rows) {
+                        properties.insert(bounds::PROPERTY.to_owned(), encoded);
+                    }
+                }
                 properties.insert(PROPERTY.to_owned(), crc);
                 if index_in_file + 1 == blobs.len() {
                     properties.insert(

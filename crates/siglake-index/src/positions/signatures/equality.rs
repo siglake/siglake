@@ -124,6 +124,25 @@ impl Builder {
 }
 
 impl Partition {
+    pub(super) fn dimension(&self) -> (i32, &[String]) {
+        (self.field, &self.values)
+    }
+
+    pub(super) fn visit_values(&self, pattern: usize, mut visit: impl FnMut(usize)) -> Option<()> {
+        let mut take = |code: u8| {
+            if let Some(i) = code.checked_sub(1) {
+                visit(usize::from(i));
+            }
+        };
+        match self.patterns.get(pattern)? {
+            Pattern::One(code) => take(*code),
+            Pattern::Mixed(buckets) => {
+                for &code in buckets.keys() { take(code); }
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn code(&self, field: i32, value: &str) -> Option<Option<u8>> {
         (field == self.field).then(|| {
             self.values

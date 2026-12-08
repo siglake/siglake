@@ -467,9 +467,15 @@ impl SiglakeStaticTableProvider {
                 .as_ref()
                 .and_then(|r| r.groups().iter().map(|g| g.stride).max())
                 .unwrap_or(u32::MAX);
+            let conditional = filters.iter().find_map(|filter| match filter {
+                FieldFilter::Utf8Equals { column: category, value } =>
+                    ArrowReader::position_equality_maxima(&tasks[i], column, category, value, &words),
+                _ => None,
+            });
             let bound = query
                 .score_ceiling(&corpus, lengths, &|word| {
-                    maxima[i].get(word).copied().unwrap_or(longest)
+                    conditional.as_ref().and_then(|m| m.get(word))
+                        .or_else(|| maxima[i].get(word)).copied().unwrap_or(longest)
                 })
                 .unwrap_or(f64::INFINITY);
             priority.push(Hit {

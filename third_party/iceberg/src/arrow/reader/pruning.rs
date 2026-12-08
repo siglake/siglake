@@ -905,6 +905,15 @@ impl ArrowReader {
         siglake_index::frequent::word_statistics(properties, field, rows, words)
     }
 
+    /// Maximum term frequencies among rows whose scalar field equals the requested value.
+    pub fn position_equality_maxima(task: &FileScanTask, column: &str, category: &str, value: &str, words: &[String])
+        -> Option<std::collections::BTreeMap<String,u32>> {
+        use siglake_index::positions::signatures::{PROPERTY, bounds};
+        let category = task.schema.field_id_by_name(category)?;
+        let (properties, field, rows) = Self::bound_position_properties(task, column, bounds::PROPERTY)?;
+        bounds::lookup(properties.get(bounds::PROPERTY)?, properties.get(PROPERTY)?, field, rows, category, value, words)
+    }
+
     /// Read a verified file token total and distinct-document word statistics
     /// directly from its immutable catalog binding. Older files decline.
     pub fn position_corpus_statistics(

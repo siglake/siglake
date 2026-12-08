@@ -1,5 +1,6 @@
 //! Exact shared word sequences across a file, with bounded physical representatives.
 //! An untracked word separates runs so a phrase can never cross a missing word.
+pub mod bounds;
 mod codec;
 mod equality;
 pub mod pairs;
