@@ -28,7 +28,7 @@ pub(super) struct Projection {
 }
 
 impl Projection {
-    pub fn new(config: &IndexConfig, input: &SchemaRef) -> Result<Self> {
+    pub fn new(config: &IndexConfig, input: &SchemaRef, excluded: &[String]) -> Result<Self> {
         let doc = &config.doc_mapping;
         let schema = config.to_arrow_schema();
         let mut seen = HashSet::new();
@@ -46,6 +46,12 @@ impl Projection {
             );
             fields.push(idx);
         }
+        for name in excluded {
+            ensure!(
+                schema.index_of(name).is_err(),
+                "cannot exclude mapped field {name}"
+            );
+        }
         let residual = input.index_of("attributes").ok();
         let extras: Vec<_> = input
             .fields()
@@ -55,7 +61,8 @@ impl Projection {
                 (!schema
                     .fields()
                     .iter()
-                    .any(|target| target.name() == f.name()))
+                    .any(|target| target.name() == f.name())
+                    && excluded.binary_search(f.name()).is_err())
                 .then_some(i)
             })
             .collect();
@@ -380,9 +387,13 @@ mod tests {
             ),
         ])
         .unwrap();
-        let strict = Projection::new(&cfg("strict"), &source.schema());
+        let strict = Projection::new(&cfg("strict"), &source.schema(), &[]);
         assert!(strict.is_err());
-        let projection = Projection::new(&cfg("dynamic"), &source.schema()).unwrap();
+        assert!(
+            Projection::new(&cfg("strict"), &source.schema(), &["unmapped".to_owned()]).is_ok()
+        );
+        assert!(Projection::new(&cfg("strict"), &source.schema(), &["ts".to_owned()]).is_err());
+        let projection = Projection::new(&cfg("dynamic"), &source.schema(), &[]).unwrap();
         let mapped = projection.project(&source).unwrap();
         let times = mapped
             .column(0)
@@ -404,7 +415,7 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(r.value(1)).unwrap(),
             serde_json::json!({"ts":17002,"unmapped":9})
         );
-        let lenient = Projection::new(&cfg("lenient"), &source.schema())
+        let lenient = Projection::new(&cfg("lenient"), &source.schema(), &[])
             .unwrap()
             .project(&source)
             .unwrap();
@@ -425,7 +436,7 @@ mod tests {
             .unwrap()
         };
         let first = one(r#"{ "already" : "mapped" }"#);
-        let projection = Projection::new(&cfg("strict"), &first.schema()).unwrap();
+        let projection = Projection::new(&cfg("strict"), &first.schema(), &[]).unwrap();
         let mapped = projection.project(&first).unwrap();
         assert!(Arc::ptr_eq(mapped.column(3), first.column(1)));
         assert!(projection.project(&one("invalid")).is_err());

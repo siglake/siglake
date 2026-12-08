@@ -46,6 +46,9 @@ pub struct Args {
     /// Import rows directly from bounded original Parquet row groups into the mapped table.
     #[arg(long,requires="target_file_mib",conflicts_with_all=["unit_stdin","inputs"])]
     parquet_source: Option<PathBuf>,
+    /// Exclude a named input-only column before applying the declared mapping. Repeatable.
+    #[arg(long, requires = "parquet_source")]
+    exclude_source_field: Vec<String>,
     /// First physical input group, starting at zero.
     #[arg(long, requires = "parquet_source")]
     first_row_group: Option<usize>,
@@ -176,7 +179,8 @@ pub async fn run(data_dir: &Path, args: Args) -> Result<()> {
                 &path,
                 args.first_row_group.unwrap_or(0),
                 args.row_groups,
-            )?;
+            )?
+            .with_excluded_fields(args.exclude_source_field)?;
             while let Some(ack) = ice
                 .append_parquet_source_group(
                     &args.index,

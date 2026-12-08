@@ -30,6 +30,7 @@ pub struct ParquetSource {
     data_end: u64,
     footer_digest: [u8; 32],
     metadata: ArrowReaderMetadata,
+    excluded: Arc<Vec<String>>,
     next: usize,
     end: usize,
 }
@@ -86,9 +87,29 @@ impl ParquetSource {
             data_end,
             footer_digest,
             metadata,
+            excluded: Arc::default(),
             next: first,
             end,
         })
+    }
+
+    /// Exclude explicitly named non-mapped input columns before applying the mapping.
+    pub fn with_excluded_fields(mut self, mut fields: Vec<String>) -> Result<Self> {
+        fields.sort();
+        ensure!(
+            fields.len() <= 256 && fields.windows(2).all(|pair| pair[0] != pair[1]),
+            "repeated or excessive source exclusions"
+        );
+        for field in &fields {
+            ensure!(
+                !field.is_empty()
+                    && field.len() <= 1024
+                    && self.metadata.schema().index_of(field).is_ok(),
+                "unknown Parquet exclusion {field}"
+            );
+        }
+        self.excluded = Arc::new(fields);
+        Ok(self)
     }
 
     pub(super) fn finished(&self) -> bool {
@@ -136,6 +157,11 @@ impl ParquetSource {
         let mut hash = Sha256::new();
         hash.update(b"siglake.parquet.source.v1");
         hash.update(self.footer_digest);
+        hash.update((self.excluded.len() as u64).to_le_bytes());
+        for field in self.excluded.iter() {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
         hash.update((ordinal as u64).to_le_bytes());
         hash.update(&bytes);
         self.next += 1;
@@ -149,6 +175,7 @@ impl ParquetSource {
             },
             rows: group.num_rows().try_into()?,
             ordinal,
+            excluded: self.excluded.clone(),
             metadata: self.metadata.clone(),
         }))
     }
@@ -159,6 +186,7 @@ pub(super) struct FrozenGroup {
     pub(super) digest: String,
     pub(super) rows: usize,
     input: GroupBytes,
+    excluded: Arc<Vec<String>>,
     metadata: ArrowReaderMetadata,
     ordinal: usize,
 }
@@ -172,7 +200,7 @@ impl FrozenGroup {
         self,
         config: &IndexConfig,
     ) -> Result<impl Iterator<Item = Result<RecordBatch>>> {
-        let projection = Projection::new(config, self.metadata.schema())?;
+        let projection = Projection::new(config, self.metadata.schema(), &self.excluded)?;
         let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(self.input, self.metadata)
             .with_row_groups(vec![self.ordinal])
             .with_batch_size(4096)
