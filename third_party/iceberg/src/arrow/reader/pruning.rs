@@ -1347,23 +1347,26 @@ impl ArrowReader {
         predicate: &siglake_index::positions::Predicate,
         cache_bypass: bool,
     ) -> Result<Option<u64>> {
-        if let Some(n) = Self::catalog_frequency_count(task, column, predicate) {
-            return Ok(Some(n));
-        }
-        use siglake_index::positions::{phrases, presence};
-        if presence::enabled()
-            && let Some((property, field, rows)) =
-                Self::position_property(task, column, presence::PROPERTY)
-            && let Some(n) = presence::match_count(property, field, rows, predicate)
-        {
-            return Ok(Some(n));
-        }
-        if presence::sparse::enabled()
-            && let Some((property, field, rows)) =
-                Self::position_property(task, column, presence::sparse::PROPERTY)
-            && let Some(n) = presence::match_count(property, field, rows, predicate)
-        {
-            return Ok(Some(n));
+        use siglake_index::positions::{Predicate, phrases, presence};
+        let frequency = || Self::catalog_frequency_count(task, column, predicate);
+        let word_set = |name: &str, enabled: bool| {
+            if !enabled {
+                return None;
+            }
+            let (property, field, rows) = Self::position_property(task, column, name)?;
+            presence::match_count(property, field, rows, predicate)
+        };
+        let common = || word_set(presence::PROPERTY, presence::enabled());
+        let sparse = || word_set(presence::sparse::PROPERTY, presence::sparse::enabled());
+        // A disjunction requires joint membership for all its terms. Start with the
+        // widest such dictionary before decoding the general frequency property.
+        let count = if matches!(predicate, Predicate::Any(terms) if terms.len() > 1) {
+            sparse().or_else(common).or_else(frequency)
+        } else {
+            frequency().or_else(common).or_else(sparse)
+        };
+        if let Some(count) = count {
+            return Ok(Some(count));
         }
         if phrases::enabled()
             && let Some((property, field, rows)) =
