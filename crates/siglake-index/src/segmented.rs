@@ -1562,6 +1562,21 @@ impl<S: RangeSource> SegmentedReader<S> {
         substr: &str,
         groups: Option<&[usize]>,
     ) -> Option<Vec<u32>> {
+        self.matching_dictionary_rows(substr, groups, false)
+    }
+
+    /// Row ordinals of terms beginning with this prefix. Directory first keys
+    /// bound the dictionary reads to the blocks intersecting the prefix.
+    pub fn prefix_rows(&self, prefix: &str, groups: Option<&[usize]>) -> Option<Vec<u32>> {
+        self.matching_dictionary_rows(prefix, groups, true)
+    }
+
+    fn matching_dictionary_rows(
+        &self,
+        substr: &str,
+        groups: Option<&[usize]>,
+        prefix: bool,
+    ) -> Option<Vec<u32>> {
         let normalized = normalize_query_term(substr)?;
         let indices = self.group_indices(groups)?;
         let mut rows: Vec<u32> = Vec::new();
@@ -1572,7 +1587,21 @@ impl<S: RangeSource> SegmentedReader<S> {
         for index in indices {
             let group = &self.directory.groups[index];
             let mut matches: Vec<(usize, u64, u32, u32)> = Vec::new();
-            for (block_index, block) in group.blocks.iter().enumerate() {
+            let first = if prefix {
+                group
+                    .blocks
+                    .partition_point(|b| b.first_term.as_ref() <= normalized.as_str())
+                    .saturating_sub(1)
+            } else {
+                0
+            };
+            for (block_index, block) in group.blocks.iter().enumerate().skip(first) {
+                if prefix
+                    && block.first_term.as_ref() > normalized.as_str()
+                    && !block.first_term.starts_with(&normalized)
+                {
+                    break;
+                }
                 let Some(bytes) = self.read_block(group, block) else {
                     unanswerable = true;
                     continue;
@@ -1583,7 +1612,13 @@ impl<S: RangeSource> SegmentedReader<S> {
                 };
                 let walked = scan_block(&bytes, postings_base, |term, df, offset, len| {
                     if std::str::from_utf8(term)
-                        .map(|term| term.contains(&normalized))
+                        .map(|term| {
+                            if prefix {
+                                term.starts_with(&normalized)
+                            } else {
+                                term.contains(&normalized)
+                            }
+                        })
                         .unwrap_or(false)
                     {
                         matches.push((block_index, offset, len, df));

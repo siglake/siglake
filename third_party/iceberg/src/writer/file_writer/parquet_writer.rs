@@ -82,6 +82,8 @@ pub struct SegmentedIndexBlob {
     pub tokenizer: siglake_bloom::Tokenizer,
     /// Rows per sidecar group, in group order.
     pub group_rows: Vec<u32>,
+    /// Full source-word positions for opted-in columns.
+    pub positions: Option<siglake_index::positions::PositionBlob>,
     /// Optional exact document counts derived from every group of this file.
     pub frequencies: Option<siglake_index::frequent::FrequencyBuilder>,
     /// The blob, complete through its trailer.
@@ -148,6 +150,7 @@ struct SegmentedIndexRequest {
 
 /// One output file's in-progress segmented sidecars.
 struct SegmentedIndexState {
+    positions: std::collections::HashMap<String, siglake_index::positions::PositionWriter>,
     /// Per column: the request, the encoder, the row count of every completed
     /// group, and the current group's incremental index builder.
     writers: Vec<(
@@ -368,6 +371,19 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             sort_order_id: self.sort_order_id,
             segmented: self.segmented_index.as_ref().map(|request| {
                 SegmentedIndexState {
+                    positions: request
+                        .columns
+                        .iter()
+                        .filter(|_| siglake_index::positions::writes_enabled())
+                        .map(|column| {
+                            (
+                                column.column.clone(),
+                                siglake_index::positions::PositionWriter::new(
+                                    request.target_block_bytes,
+                                ),
+                            )
+                        })
+                        .collect(),
                     writers: request
                         .columns
                         .iter()
@@ -1173,8 +1189,17 @@ impl ParquetWriter {
                         .downcast_ref::<arrow_array::StringArray>()
                 })
                 .expect("column type checked above");
+            let mut positional = segmented.positions.get_mut(&column.column);
             for i in 0..values.len() {
-                builder.push_row(if values.is_null(i) { "" } else { values.value(i) });
+                let text = if values.is_null(i) {
+                    ""
+                } else {
+                    values.value(i)
+                };
+                builder.push_row(text);
+                if let Some(writer) = positional.as_deref_mut() {
+                    writer.push(text);
+                }
             }
         }
     }
@@ -1213,6 +1238,9 @@ impl ParquetWriter {
             writer.push_group_index(&index);
             rows.push(index.n_rows());
         }
+        for writer in segmented.positions.values_mut() {
+            writer.finish_group(group_rows as u32);
+        }
         segmented.rows += group_rows as u64;
     }
 
@@ -1244,6 +1272,7 @@ impl ParquetWriter {
             return;
         }
         let sink = segmented.sink;
+        let mut position_writers = segmented.positions;
         let mut finished = Vec::with_capacity(segmented.writers.len());
         for (column, mut writer, group_rows, _builder) in segmented.writers {
             if group_rows != row_counts {
@@ -1252,6 +1281,7 @@ impl ParquetWriter {
             }
             finished.push(SegmentedIndexBlob {
                 data_file_path: data_file_path.to_string(),
+                positions: position_writers.remove(&column.column).and_then(|w| w.finish()),
                 column: column.column,
                 tokenizer: column.tokenizer,
                 group_rows,

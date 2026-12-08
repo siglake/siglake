@@ -12964,6 +12964,37 @@ async fn write_segmented_puffin_sidecar(
             fields: vec![field_id],
             properties,
         });
+        if let Some(index) = &blob.positions {
+            let properties = HashMap::from([
+                ("data_file".into(), blob.data_file_path.clone()),
+                ("column".into(), blob.column.clone()),
+                ("tokenizer".into(), "unicode-words-v1".to_owned()),
+                (
+                    siglake_index::positions::LAYOUT.into(),
+                    serde_json::to_string(&index.layout)?,
+                ),
+            ]);
+            writer
+                .add(
+                    PuffinBlob::builder()
+                        .r#type(siglake_index::positions::BLOB_TYPE.to_owned())
+                        .fields(vec![field_id])
+                        .snapshot_id(snapshot_id)
+                        .sequence_number(sequence_number)
+                        .data(index.bytes.clone())
+                        .properties(properties.clone())
+                        .build(),
+                    PuffinCompressionCodec::None,
+                )
+                .await?;
+            statistics_blob_metadata.push(StatisticsBlobMetadata {
+                r#type: siglake_index::positions::BLOB_TYPE.to_owned(),
+                snapshot_id,
+                sequence_number,
+                fields: vec![field_id],
+                properties,
+            });
+        }
     }
     writer.close().await.context("PuffinWriter::close")?;
     let input = output_file.to_input_file();
@@ -14482,6 +14513,7 @@ fn siglake_owned_statistics_blob(blob_type: &str) -> bool {
         SIGLAKE_PUFFIN_INVERTED_BLOB_TYPE
             | siglake_index::segmented::SEGMENTED_BLOB_TYPE
             | siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE
+            | siglake_index::positions::BLOB_TYPE
     )
 }
 

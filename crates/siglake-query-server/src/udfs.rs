@@ -214,6 +214,19 @@ struct MatchUdf {
     signature: Signature,
 }
 
+pub(crate) use word_phrase::Mode as WordMode;
+pub(crate) fn strict_word_mode(fun: &ScalarUDF) -> Option<WordMode> {
+    fun.inner()
+        .as_any()
+        .downcast_ref::<word_phrase::Words>()
+        .map(|f| f.mode())
+}
+pub(crate) fn is_word_pair_distance(fun: &ScalarUDF) -> bool {
+    fun.inner()
+        .as_any()
+        .is::<word_pair_distance::WordPairDistance>()
+}
+
 /// Identifies only this server's exact positive term predicates.
 pub(crate) fn indexed_match_requires_all(fun: &ScalarUDF) -> Option<bool> {
     match fun.inner().as_any().downcast_ref::<MatchUdf>()?.mode {

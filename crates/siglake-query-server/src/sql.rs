@@ -8144,10 +8144,10 @@ fn indexed_count_predicate(
 ) -> Option<(
     &datafusion::logical_expr::TableScan,
     &str,
-    Vec<String>,
-    bool,
+    siglake_storage::FileTextPredicate,
 )> {
     use datafusion::scalar::ScalarValue;
+    use siglake_storage::{FileTextPredicate, PositionPredicate};
     let plan = match plan {
         LogicalPlan::Projection(p) if projection_is_passthrough(&p.expr) => p.input.as_ref(),
         other => other,
@@ -8170,19 +8170,78 @@ fn indexed_count_predicate(
     if scan.fetch.is_some() || !scan.filters.is_empty() {
         return None;
     }
+    if let Expr::BinaryExpr(cmp) = &f.predicate {
+        use datafusion::logical_expr::Operator;
+        let Expr::Literal(limit, _) = cmp.right.as_ref() else {
+            return None;
+        };
+        let mut limit = u32::try_from(literal_nonnegative_usize(limit)?).ok()?;
+        match cmp.op {
+            Operator::LtEq => {}
+            Operator::Lt => limit = limit.checked_sub(1)?,
+            _ => return None,
+        }
+        let Expr::ScalarFunction(func) = cmp.left.as_ref() else {
+            return None;
+        };
+        if !crate::udfs::is_word_pair_distance(&func.func) {
+            return None;
+        }
+        let [Expr::Column(column), Expr::Literal(ScalarValue::Utf8(Some(a)), _), Expr::Literal(ScalarValue::Utf8(Some(b)), _)] =
+            func.args.as_slice()
+        else {
+            return None;
+        };
+        if [a, b]
+            .iter()
+            .any(|w| w.is_empty() || !w.chars().all(char::is_alphanumeric))
+        {
+            return None;
+        }
+        let terms = [
+            siglake_core::full_text::fold(a).into_owned(),
+            siglake_core::full_text::fold(b).into_owned(),
+        ];
+        return Some((
+            scan,
+            &column.name,
+            FileTextPredicate::Positions(PositionPredicate::Pair {
+                terms,
+                max_distance: limit,
+            }),
+        ));
+    }
     let Expr::ScalarFunction(function) = &f.predicate else {
         return None;
     };
-    let require_all = crate::udfs::indexed_match_requires_all(&function.func)?;
     let [Expr::Column(column), Expr::Literal(ScalarValue::Utf8(Some(query)), _)] =
         function.args.as_slice()
     else {
         return None;
     };
-    let mut terms = siglake_bloom::tokenize(query);
-    terms.sort_unstable();
-    terms.dedup();
-    (!terms.is_empty()).then_some((scan, &column.name, terms, require_all))
+    let predicate =
+        if let Some(require_all) = crate::udfs::indexed_match_requires_all(&function.func) {
+            let mut terms = siglake_bloom::tokenize(query);
+            terms.sort_unstable();
+            terms.dedup();
+            if terms.is_empty() {
+                return None;
+            }
+            FileTextPredicate::DefaultTerms { terms, require_all }
+        } else {
+            let mode = crate::udfs::strict_word_mode(&function.func)?;
+            let terms = siglake_core::full_text::Phrase::new(query)?
+                .terms()
+                .to_vec();
+            use crate::udfs::WordMode;
+            FileTextPredicate::Positions(match mode {
+                WordMode::Phrase => PositionPredicate::Phrase(terms),
+                WordMode::All => PositionPredicate::All(terms),
+                WordMode::Any => PositionPredicate::Any(terms),
+                WordMode::Prefix => PositionPredicate::Prefix(terms),
+            })
+        };
+    Some((scan, &column.name, predicate))
 }
 
 async fn try_indexed_count_records(
@@ -8196,7 +8255,7 @@ async fn try_indexed_count_records(
     }
     let plan = df.logical_plan();
     let output = single_output_name(plan.schema().as_ref())?;
-    let (scan, column, terms, require_all) = indexed_count_predicate(plan)?;
+    let (scan, column, predicate) = indexed_count_predicate(plan)?;
     if delta.is_some_and(|d| d.rows(scan.table_name.table(), None) != 0) {
         return None;
     }
@@ -8210,7 +8269,7 @@ async fn try_indexed_count_records(
         .get_extension::<siglake_storage::OrderedScanTuning>()
         .is_some_and(|config| config.bypass_reader_caches);
     let count = source
-        .indexed_term_count(column, &terms, require_all, bypass)
+        .indexed_term_count(column, &predicate, bypass)
         .await
         .ok()??;
     let rows = i64::try_from(count.rows).ok()?;
@@ -16582,7 +16641,17 @@ mod tests {
             events,
         )
         .await;
-        let (_, column, terms, all) = indexed_count_predicate(df.logical_plan()).unwrap();
+        let (
+            _,
+            column,
+            siglake_storage::FileTextPredicate::DefaultTerms {
+                terms,
+                require_all: all,
+            },
+        ) = indexed_count_predicate(df.logical_plan()).unwrap()
+        else {
+            panic!("term count")
+        };
         assert_eq!(column, "raw");
         assert_eq!(terms, ["charge", "failed"]);
         assert!(all);
@@ -16590,7 +16659,13 @@ mod tests {
             .sql("SELECT count(*) FROM events WHERE match_any(raw, 'failed fatal')")
             .await
             .unwrap();
-        assert!(!indexed_count_predicate(df.logical_plan()).unwrap().3);
+        assert!(matches!(
+            indexed_count_predicate(df.logical_plan()).unwrap().2,
+            siglake_storage::FileTextPredicate::DefaultTerms {
+                require_all: false,
+                ..
+            }
+        ));
         for query in [
             "SELECT count(raw) FROM events WHERE match_terms(raw, 'error')",
             "SELECT count(*) FROM events WHERE match_terms(raw, 'to')",

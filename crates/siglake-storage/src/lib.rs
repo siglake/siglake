@@ -29,12 +29,13 @@ pub use query_provider::{
     initialize_decoded_file_cache_metrics, reset_decoded_file_cache_population_peaks,
     settle_scan_partitions, with_query_execution_id, CancelOnDrop, ClippedAdmissionWave,
     ClippedGroupOrder, ClippedScanLimit, DecodedFileCacheFootprint,
-    DecodedFileCachePopulationStats, FileAttributionSnapshot, OrderedMergeGlobalBudget,
-    OrderedResidualHint, OrderedScanLimit, OrderedScanTuning, OrderedSourceFilter,
-    PreferredScanOrder, QueryCancel, QueryExecutionId, ScanPartitionTracker, ScanSettle, ScanShard,
-    SiglakeIcebergTableScan, SiglakeStaticTableProvider, CANONICAL_EVENT_TIME_FIELD,
-    FILE_ATTRIBUTION_CAP, UNATTRIBUTED_QUERY_EXECUTION_ID,
+    DecodedFileCachePopulationStats, FileAttributionSnapshot, FileTextPredicate,
+    OrderedMergeGlobalBudget, OrderedResidualHint, OrderedScanLimit, OrderedScanTuning,
+    OrderedSourceFilter, PreferredScanOrder, QueryCancel, QueryExecutionId, ScanPartitionTracker,
+    ScanSettle, ScanShard, SiglakeIcebergTableScan, SiglakeStaticTableProvider,
+    CANONICAL_EVENT_TIME_FIELD, FILE_ATTRIBUTION_CAP, UNATTRIBUTED_QUERY_EXECUTION_ID,
 };
+pub use siglake_index::positions::Predicate as PositionPredicate;
 
 /// Arrow field-metadata key carrying the configured text tokenizer name for a
 /// queryable column. The storage/query path stamps it from the table mapping so

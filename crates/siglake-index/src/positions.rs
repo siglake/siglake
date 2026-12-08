@@ -11,6 +11,12 @@ use std::collections::HashMap;
 pub const BLOB_TYPE: &str = "siglake.word-positions.v1";
 pub const LAYOUT: &str = "siglake.word-layout.v1";
 
+pub fn writes_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("SIGLAKE_POSITIONAL_INDEX_WRITES").is_ok_and(|v| v == "1"))
+}
+
 /// Each row owns an independent range of virtual ordinals. Its stride covers
 /// the longest word sequence in this physical group.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -133,6 +139,7 @@ pub enum Predicate {
     Phrase(Vec<String>),
     All(Vec<String>),
     Any(Vec<String>),
+    Prefix(Vec<String>),
     /// Ordered words at most the requested distance apart. A reverse adjacent pair costs two.
     Pair {
         terms: [String; 2],
@@ -143,7 +150,7 @@ pub enum Predicate {
 impl Predicate {
     pub fn terms(&self) -> &[String] {
         match self {
-            Self::Phrase(t) | Self::All(t) | Self::Any(t) => t,
+            Self::Phrase(t) | Self::All(t) | Self::Any(t) | Self::Prefix(t) => t,
             Self::Pair { terms, .. } => terms,
         }
     }
@@ -179,7 +186,14 @@ pub fn count<S: RangeSource>(
     for (i, g) in groups.iter().enumerate() {
         let mut positions = Vec::with_capacity(keys.len());
         for key in &keys {
-            match reader.postings_in_groups(key, Some(&[i])) {
+            let posting = if matches!(predicate, Predicate::Prefix(_)) {
+                reader
+                    .prefix_rows(key, Some(&[i]))
+                    .map_or(Lookup::Unanswerable, Lookup::Rows)
+            } else {
+                reader.postings_in_groups(key, Some(&[i]))
+            };
+            match posting {
                 Lookup::Rows(mut rows) => {
                     for row in &mut rows {
                         *row = row.checked_sub(offset)?
@@ -201,7 +215,7 @@ pub fn count<S: RangeSource>(
 }
 
 fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u64 {
-    if matches!(predicate, Predicate::Any(_)) {
+    if matches!(predicate, Predicate::Any(_) | Predicate::Prefix(_)) {
         let mut hits = vec![false; group.rows as usize];
         for row in positions.iter().flatten() {
             hits[(row / group.stride) as usize] = true
@@ -258,7 +272,7 @@ fn count_group(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> u
                 forward.is_some_and(|gap| gap - 1 <= *max_distance)
                     || reverse.is_some_and(|gap| u64::from(gap) + 1 <= u64::from(*max_distance))
             }
-            Predicate::Any(_) => unreachable!(),
+            Predicate::Any(_) | Predicate::Prefix(_) => unreachable!(),
         };
         if hit {
             hits += 1;
@@ -316,6 +330,8 @@ mod tests {
                 "{text}"
             );
         }
+        let prefixes = Predicate::Prefix(vec!["ord".into(), "k".into()]);
+        assert_eq!(count(&r, &b.layout, 9, &prefixes), Some(6));
         let pair = |limit| Predicate::Pair {
             terms: ["place".into(), "order".into()],
             max_distance: limit,

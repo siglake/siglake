@@ -806,6 +806,84 @@ impl ArrowReader {
         Ok(None)
     }
 
+    /// Count strict full-stream word matches for an entire immutable data file.
+    pub async fn positional_count(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        cache_bypass: bool,
+    ) -> Result<Option<u64>> {
+        use siglake_index::positions::{BLOB_TYPE, Group, LAYOUT};
+        let Some(records) = task.record_count else {
+            return Ok(None);
+        };
+        let Some(field_id) = task.schema.field_id_by_name(column) else {
+            return Ok(None);
+        };
+        if !task.deletes.is_empty()
+            || task.start != 0
+            || task.length != task.file_size_in_bytes
+            || task.predicate.is_some()
+        {
+            return Ok(None);
+        }
+        let bound = |props: &HashMap<String, String>| {
+            props.get("column").map(String::as_str) == Some(column)
+                && props.get("data_file").map(String::as_str) == Some(task.data_file_path())
+                && props.get("tokenizer").map(String::as_str) == Some("unicode-words-v1")
+        };
+        for reference in &task.statistics_blobs {
+            if reference.blob_type != BLOB_TYPE || !bound(&reference.properties) {
+                continue;
+            }
+            let reader = PuffinReader::new(file_io.new_input(&reference.statistics_path)?)
+                .with_cache_bypass(cache_bypass);
+            let Some(blob) = reader
+                .file_metadata()
+                .await?
+                .blobs()
+                .iter()
+                .find(|b| {
+                    b.blob_type() == BLOB_TYPE
+                        && b.fields() == [field_id]
+                        && bound(b.properties())
+                        && b.properties().get(LAYOUT) == reference.properties.get(LAYOUT)
+                })
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(layout) = blob
+                .properties()
+                .get(LAYOUT)
+                .and_then(|s| serde_json::from_str::<Vec<Group>>(s).ok())
+            else {
+                continue;
+            };
+            let spec = RawPruneSpec {
+                all_terms: predicate.terms().to_vec(),
+                ..Default::default()
+            };
+            let (outcome, _) = segmented_read(
+                file_io,
+                &reference.statistics_path,
+                &blob,
+                SegmentedDomain::Positions(records, &layout, predicate),
+                None,
+                &spec,
+                cache_bypass,
+            )
+            .await?;
+            return Ok(if let SegmentedOutcome::Count(n) = outcome {
+                Some(n)
+            } else {
+                None
+            });
+        }
+        Ok(None)
+    }
+
     async fn segmented_index_row_selection(
         file_io: &FileIO,
         task: &FileScanTask,
@@ -916,9 +994,7 @@ fn segmented_index_reads_enabled() -> bool {
 
 fn segmented_index_reads_from(raw: Option<&str>) -> bool {
     matches!(
-        raw.map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
 }
@@ -993,6 +1069,11 @@ enum SegmentedOutcome {
 
 #[derive(Clone, Copy)]
 enum SegmentedDomain<'a> {
+    Positions(
+        u64,
+        &'a [siglake_index::positions::Group],
+        &'a siglake_index::positions::Predicate,
+    ),
     Groups(&'a [u64]),
     Count(u64),
 }
@@ -1172,6 +1253,15 @@ fn segmented_lookup(
         return (SegmentedOutcome::Declined("open"), None);
     };
     match domain {
+        SegmentedDomain::Positions(records, layout, predicate) => {
+            return (
+                siglake_index::positions::count(&index, layout, records, predicate).map_or(
+                    SegmentedOutcome::Declined("unanswerable"),
+                    SegmentedOutcome::Count,
+                ),
+                parsed,
+            );
+        }
         SegmentedDomain::Groups(rows) if !index.matches_row_groups(rows) => {
             return (SegmentedOutcome::Declined("row_domain"), parsed);
         }

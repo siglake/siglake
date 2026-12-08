@@ -2425,6 +2425,16 @@ pub struct SiglakeStaticTableProvider {
     schema: ArrowSchemaRef,
 }
 
+/// Only predicates whose complete truth can be recovered from their corresponding index.
+#[derive(Debug)]
+pub enum FileTextPredicate {
+    DefaultTerms {
+        terms: Vec<String>,
+        require_all: bool,
+    },
+    Positions(siglake_index::positions::Predicate),
+}
+
 /// Exact count and the sidecar IO observed while evaluating it.
 pub struct IndexedTermCount {
     pub rows: u64,
@@ -2438,8 +2448,7 @@ impl SiglakeStaticTableProvider {
     pub async fn indexed_term_count(
         &self,
         column: &str,
-        terms: &[String],
-        require_all: bool,
+        predicate: &FileTextPredicate,
         bypass_reader_caches: bool,
     ) -> Result<Option<IndexedTermCount>> {
         if !iceberg::arrow::ArrowReader::segmented_reads_enabled() {
@@ -2453,15 +2462,23 @@ impl SiglakeStaticTableProvider {
         else {
             return Ok(None);
         };
-        if field
-            .metadata()
-            .get(crate::TEXT_TOKENIZER_FIELD_METADATA_KEY)
-            .map(String::as_str)
-            != Some("default")
-            || field.data_type() != &arrow_schema::DataType::Utf8
-        {
+        if field.data_type() != &arrow_schema::DataType::Utf8 {
             return Ok(None);
         }
+        let blob_type = match predicate {
+            FileTextPredicate::DefaultTerms { .. } => {
+                if field
+                    .metadata()
+                    .get(crate::TEXT_TOKENIZER_FIELD_METADATA_KEY)
+                    .map(String::as_str)
+                    != Some("default")
+                {
+                    return Ok(None);
+                }
+                siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE
+            }
+            FileTextPredicate::Positions(_) => siglake_index::positions::BLOB_TYPE,
+        };
         let mut scan = self.table.scan().select([column]);
         if let Some(id) = self.snapshot_id {
             scan = scan.snapshot_id(id);
@@ -2476,7 +2493,7 @@ impl SiglakeStaticTableProvider {
         if tasks.iter().any(|task| {
             !task.deletes.is_empty()
                 || !task.statistics_blobs.iter().any(|r| {
-                    r.blob_type == siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE
+                    r.blob_type == blob_type
                         && r.properties.get("column").is_some_and(|v| v == column)
                 })
         }) {
@@ -2485,15 +2502,29 @@ impl SiglakeStaticTableProvider {
         let file_io = self.table.file_io();
         let (rows, io) = iceberg::io::read_observability::observe_reads(async {
             let mut counts = futures::stream::iter(tasks.into_iter().map(|task| async move {
-                iceberg::arrow::ArrowReader::segmented_term_count(
-                    file_io,
-                    &task,
-                    column,
-                    terms,
-                    require_all,
-                    bypass_reader_caches,
-                )
-                .await
+                match predicate {
+                    FileTextPredicate::DefaultTerms { terms, require_all } => {
+                        iceberg::arrow::ArrowReader::segmented_term_count(
+                            file_io,
+                            &task,
+                            column,
+                            terms,
+                            *require_all,
+                            bypass_reader_caches,
+                        )
+                        .await
+                    }
+                    FileTextPredicate::Positions(predicate) => {
+                        iceberg::arrow::ArrowReader::positional_count(
+                            file_io,
+                            &task,
+                            column,
+                            predicate,
+                            bypass_reader_caches,
+                        )
+                        .await
+                    }
+                }
             }))
             .buffer_unordered(8);
             let mut sum = 0u64;
