@@ -782,3 +782,24 @@ async fn original_parquet_groups_preserve_nanos_and_bind_retries_to_original_byt
     assert!(ParquetSource::open(&path, usize::MAX, Some(2)).is_err());
     Ok(())
 }
+
+#[test]
+fn small_parquet_row_groups_share_a_bounded_upload() -> Result<()> {
+    use parquet::arrow::ArrowWriter;
+    use siglake_storage::iceberg::bulk::parquet_packet;
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("small-groups.parquet");
+    let batch = RecordBatch::try_from_iter([(
+        "Body",
+        Arc::new(StringArray::from(vec!["test"])) as arrow_array::ArrayRef,
+    )])?;
+    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), None)?;
+    for _ in 0..130 {
+        writer.write(&batch)?;
+        writer.flush()?;
+    }
+    writer.close()?;
+    assert_eq!(parquet_packet::requests(&path, 0, None)?, [0..130]);
+    Ok(())
+}

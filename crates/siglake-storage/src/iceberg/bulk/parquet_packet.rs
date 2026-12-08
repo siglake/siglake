@@ -17,7 +17,9 @@ const MAGIC: &[u8; 8] = b"SLPQ0001";
 const MAX_HEADER: usize = 32 << 10;
 const MAX_TRAILER: u64 = (64 << 20) + 8;
 const MAX_TRANSFER: u64 = 2 << 30;
-const MAX_GROUPS: usize = 128;
+// Small physical row groups may share an upload and a final Parquet file.
+// The compressed-byte ceiling independently limits every request body.
+const MAX_GROUPS: usize = 4096;
 
 /// Publication settings used by one authenticated source upload.
 #[derive(Clone, Debug, Serialize, Deserialize)]
