@@ -27,6 +27,7 @@ struct Candidate {
 
 #[derive(Clone, Default, Debug)]
 pub(super) struct Census {
+    collect_context: bool,
     masks: Vec<Bits>,
     ids: HashMap<Bits, u16>,
     classes: Vec<u16>,
@@ -71,6 +72,13 @@ impl SparseTermBounds {
 }
 
 impl Census {
+    pub(super) fn new(collect_context: bool) -> Self {
+        Self {
+            collect_context,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn add_masks(&mut self, masks: &[Bits], seed: usize) -> Option<()> {
         if self.classes.len().checked_add(masks.len())? > MAX_CLASSES {
             return None;
@@ -102,7 +110,7 @@ impl Census {
     ) {
         // The exact seed membership stays separate. Only words outside it
         // contribute to the compact conservative sketch.
-        let contexts = (rows <= 262_144).then(|| {
+        let contexts = (self.collect_context && rows <= 262_144).then(|| {
             let mut sketches = vec![[0; 8]; rows as usize];
             for (word, data) in terms {
                 if !eligible(word) || seed.binary_search(word).is_ok() {
@@ -163,7 +171,7 @@ impl Census {
                     for (slot, &mask) in candidate.neighbors.iter_mut().zip(&values[row as usize]) {
                         *slot |= mask;
                     }
-                } else {
+                } else if self.collect_context {
                     candidate.neighbors = [u64::MAX; 8];
                 }
                 self.occupied += 1;
@@ -228,7 +236,7 @@ impl Census {
     }
 
     pub(super) fn stats(&self, field: i32, rows: u64, seed: &[String]) -> Option<String> {
-        if field <= 0 || rows == 0 {
+        if !self.collect_context || field <= 0 || rows == 0 {
             return None;
         }
         let mut records: Vec<_> = self
@@ -353,7 +361,7 @@ mod tests {
     #[test]
     fn sparse_memberships_preserve_weighted_overlaps_and_late_candidates() {
         let mut summary = Summary::default();
-        summary.census = Some(Census::default());
+        summary.census = Some(Census::new(true));
         let mut first = HashMap::<String, Occurrences>::new();
         first.entry("anchor".into()).or_default().push(0, 0);
         summary.add(&first, 3, 2, Some(&[1, 2])).unwrap();
@@ -395,9 +403,36 @@ mod tests {
     }
 
     #[test]
+    fn count_only_census_preserves_word_masks_without_context_statistics() {
+        let mut first = HashMap::<String, Occurrences>::new();
+        first.entry("common".into()).or_default().push(0, 0);
+        let mut late = HashMap::<String, Occurrences>::new();
+        late.entry("uncommon".into()).or_default().push(1, 0);
+        let build = |context| {
+            let mut summary = Summary {
+                census: Some(Census::new(context)),
+                ..Default::default()
+            };
+            summary.add(&first, 2, 2, None).unwrap();
+            summary.add(&late, 4, 2, Some(&[1, 3])).unwrap();
+            (summary.sparse_property(8), summary.sparse_statistics(8))
+        };
+        let (plain, no_stats) = build(false);
+        let (with_context, with_stats) = build(true);
+        assert_eq!(plain, with_context);
+        let pred = Predicate::Any(vec!["common".into(), "uncommon".into()]);
+        assert_eq!(
+            super::super::match_count(&plain.unwrap(), 8, 6, &pred),
+            Some(4)
+        );
+        assert!(no_stats.is_none());
+        assert!(with_stats.is_some());
+    }
+
+    #[test]
     fn exceeded_word_budget_remains_unknown_on_later_rows() {
         let mut summary = Summary::default();
-        summary.census = Some(Census::default());
+        summary.census = Some(Census::new(true));
         let mut initial = HashMap::<String, Occurrences>::new();
         initial.entry("anchor".into()).or_default().push(0, 0);
         summary.add(&initial, 1, 1, None).unwrap();

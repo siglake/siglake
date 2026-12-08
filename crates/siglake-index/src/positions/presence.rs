@@ -82,7 +82,7 @@ impl Summary {
             }
         }
         if self.rows == 0 && sparse::enabled() {
-            self.census = Some(sparse::Census::default());
+            self.census = Some(sparse::Census::new(super::signatures::enabled()));
         }
         let active: Vec<_> = self
             .words
