@@ -42,6 +42,7 @@ use siglake_bloom::{default_token_slices, Tokenizer};
 mod relevance;
 mod search_analyze;
 mod word_pair_distance;
+mod word_phrase;
 
 pub const KV_EXTRACT_FN: &str = "kv_extract";
 pub const ATTR_GET_FN: &str = "attr_get";
@@ -55,6 +56,14 @@ pub const MATCH_ALIAS_FN: &str = "match";
 /// re-registering replaces the prior definition.
 pub fn register_udfs(ctx: &SessionContext) {
     relevance::register(ctx);
+    for mode in [
+        word_phrase::Mode::All,
+        word_phrase::Mode::Any,
+        word_phrase::Mode::Phrase,
+        word_phrase::Mode::Prefix,
+    ] {
+        ctx.register_udf(ScalarUDF::from(word_phrase::Words::new(mode)));
+    }
     ctx.register_udf(ScalarUDF::from(search_analyze::SearchAnalyzeUdf::new()));
     ctx.register_udf(ScalarUDF::from(word_pair_distance::WordPairDistance::new()));
     ctx.register_udf(ScalarUDF::from(KvExtractUdf::new()));

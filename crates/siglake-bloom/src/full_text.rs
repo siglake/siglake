@@ -18,9 +18,134 @@ pub fn fold(word: &str) -> Cow<'_, str> {
     }
 }
 
+/// A compiled phrase in the full position stream. The prefix table preserves
+/// overlapping matches without buffering source words or restarting the scan.
+pub struct Phrase {
+    terms: Vec<String>,
+    prefix: Vec<usize>,
+}
+
+impl Phrase {
+    pub fn new(text: &str) -> Option<Self> {
+        let terms: Vec<_> = words(text).map(|word| fold(word).into_owned()).collect();
+        if terms.is_empty() {
+            return None;
+        }
+        let mut prefix = vec![0usize; terms.len()];
+        for i in 1..terms.len() {
+            let mut matched = prefix[i - 1];
+            while matched > 0 && terms[i] != terms[matched] {
+                matched = prefix[matched - 1];
+            }
+            if terms[i] == terms[matched] {
+                matched += 1;
+            }
+            prefix[i] = matched;
+        }
+        Some(Self { terms, prefix })
+    }
+
+    pub fn terms(&self) -> &[String] {
+        &self.terms
+    }
+
+    fn word_matches(word: &str, term: &str, prefix: bool) -> bool {
+        if word.is_ascii() {
+            return if prefix {
+                word.get(..term.len())
+                    .is_some_and(|w| w.eq_ignore_ascii_case(term))
+            } else {
+                word.eq_ignore_ascii_case(term)
+            };
+        }
+        let word = fold(word);
+        if prefix {
+            word.starts_with(term)
+        } else {
+            word == term
+        }
+    }
+
+    pub fn matches_any(&self, text: &str, prefix: bool) -> bool {
+        words(text).any(|word| {
+            self.terms
+                .iter()
+                .any(|term| Self::word_matches(word, term, prefix))
+        })
+    }
+
+    pub fn matches_all(&self, text: &str) -> bool {
+        if self.terms.len() > 64 {
+            return self
+                .terms
+                .iter()
+                .all(|term| words(text).any(|word| Self::word_matches(word, term, false)));
+        }
+        let mut needed = u64::MAX >> (64 - self.terms.len());
+        for word in words(text) {
+            let mut pending = needed;
+            while pending != 0 {
+                let bit = pending.trailing_zeros();
+                pending &= pending - 1;
+                if Self::word_matches(word, &self.terms[bit as usize], false) {
+                    needed &= !(1u64 << bit);
+                }
+            }
+            if needed == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        let mut matched = 0;
+        for word in words(text) {
+            let folded = (!word.is_ascii()).then(|| fold(word));
+            let eq = |term: &str| match &folded {
+                Some(value) => value.as_ref() == term,
+                None => word.eq_ignore_ascii_case(term),
+            };
+            while matched > 0 && !eq(&self.terms[matched]) {
+                matched = self.prefix[matched - 1];
+            }
+            if eq(&self.terms[matched]) {
+                matched += 1;
+                if matched == self.terms.len() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn word_sets_and_prefixes_extend_through_the_entire_source() {
+        let long = "failed ".to_owned() + &"body ".repeat(80) + "ORDER";
+        let p = Phrase::new("order FAILED failed").unwrap();
+        assert!(p.matches_all(&long));
+        assert!(!p.matches_all("failed body"));
+        assert!(Phrase::new("ord").unwrap().matches_any(&long, true));
+        assert!(!Phrase::new("ord").unwrap().matches_any(&long, false));
+        assert!(Phrase::new("k 2").unwrap().matches_all("K,2"));
+    }
+
+    #[test]
+    fn phrase_requires_every_position_including_short_words() {
+        let phrase = Phrase::new("A a B").unwrap();
+        assert!(phrase.matches("A-A...a,b!"));
+        assert!(!phrase.matches("a x a b"));
+        let long = "a ".repeat(80) + "K É!";
+        assert!(Phrase::new("k É").unwrap().matches(&long));
+        assert!(!Phrase::new("k e").unwrap().matches(&long));
+        assert!(Phrase::new("place order").unwrap().matches("place---ORDER"));
+        assert!(!Phrase::new("place order").unwrap().matches("replace order"));
+    }
+
     #[test]
     fn positions_include_short_and_unicode_words_and_continue_past_sixty_four() {
         assert_eq!(
