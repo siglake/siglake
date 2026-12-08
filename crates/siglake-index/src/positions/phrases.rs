@@ -28,6 +28,75 @@ const MAX_RAW_BYTES: usize = 1024 * 1024;
 const MAX_COMPRESSED_BYTES: usize = 64 * 1024;
 const MAX_WORDS_IN_GROUP: usize = 4 * 1024 * 1024;
 
+/// Repeated phrases that occur in the same physical documents often have the
+/// same per-group counts. Store their row-group vectors once per file.
+#[derive(Serialize, Deserialize)]
+struct GroupDictionary {
+    field: i32,
+    rows: u64,
+    candidates_crc: u32,
+    sizes: Vec<u32>,
+    phrase_vectors: Vec<u16>,
+    vectors: Vec<Vec<u32>>,
+}
+
+impl GroupDictionary {
+    fn build(
+        field: i32,
+        rows: u64,
+        candidates_crc: u32,
+        groups: &[(u32, Vec<u32>)],
+        phrases: usize,
+    ) -> Option<Self> {
+        if phrases == 0
+            || groups.len().checked_mul(phrases)? > MAX_GROUP_CELLS
+            || groups.iter().any(|(_, counts)| counts.len() != phrases)
+        {
+            return None;
+        }
+        let sizes = groups.iter().map(|(rows, _)| *rows).collect();
+        let mut keys = HashMap::<Vec<u32>, u16>::new();
+        let mut phrase_vectors = Vec::with_capacity(phrases);
+        for index in 0..phrases {
+            let counts: Vec<_> = groups.iter().map(|(_, counts)| counts[index]).collect();
+            let next = u16::try_from(keys.len()).ok()?;
+            let id = *keys.entry(counts).or_insert(next);
+            phrase_vectors.push(id);
+        }
+        let mut vectors = vec![Vec::new(); keys.len()];
+        for (key, id) in keys {
+            vectors[usize::from(id)] = key;
+        }
+        Some(Self {
+            field,
+            rows,
+            candidates_crc,
+            sizes,
+            phrase_vectors,
+            vectors,
+        })
+    }
+
+    fn selected(self, phrases: usize, term: usize) -> Option<Vec<(u32, u32)>> {
+        if self.sizes.is_empty()
+            || self.sizes.len().checked_mul(phrases)? > MAX_GROUP_CELLS
+            || self.phrase_vectors.len() != phrases
+            || self.vectors.len() > phrases
+            || self.vectors.iter().any(|c| c.len() != self.sizes.len())
+            || self
+                .phrase_vectors
+                .iter()
+                .any(|id| usize::from(*id) >= self.vectors.len())
+        {
+            return None;
+        }
+        let vector = self
+            .vectors
+            .get(usize::from(*self.phrase_vectors.get(term)?))?;
+        Some(self.sizes.into_iter().zip(vector.iter().copied()).collect())
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Summary {
     #[serde(skip)]
@@ -67,19 +136,36 @@ impl Summary {
             return None;
         }
         let candidate_crc = crc32fast::hash(&serde_json::to_vec(&self.sequences).ok()?);
-        let raw = serde_json::to_vec(&(field, self.rows, candidate_crc, groups)).ok()?;
-        if raw.len() > MAX_RAW_BYTES {
-            return None;
+        let encode = |version: &str, raw: Vec<u8>| {
+            if raw.len() > MAX_RAW_BYTES {
+                return None;
+            }
+            let compressed = zstd::bulk::compress(&raw, 1).ok()?;
+            if compressed.len() > MAX_COMPRESSED_BYTES {
+                return None;
+            }
+            Some(format!(
+                "{version}{:08x}.{}",
+                crc32fast::hash(&raw),
+                base64::engine::general_purpose::STANDARD.encode(compressed)
+            ))
+        };
+        if groups.len() >= 8 {
+            let dict = GroupDictionary::build(
+                field,
+                self.rows,
+                candidate_crc,
+                groups,
+                self.sequences.len(),
+            )?;
+            if let Some(property) = encode("d.", serde_json::to_vec(&dict).ok()?) {
+                return Some(property);
+            }
         }
-        let compressed = zstd::bulk::compress(&raw, 1).ok()?;
-        if compressed.len() > MAX_COMPRESSED_BYTES {
-            return None;
-        }
-        Some(format!(
-            "{:08x}.{}",
-            crc32fast::hash(&raw),
-            base64::engine::general_purpose::STANDARD.encode(compressed)
-        ))
+        encode(
+            "",
+            serde_json::to_vec(&(field, self.rows, candidate_crc, groups)).ok()?,
+        )
     }
 
     fn decode(property: &str, field: i32, rows: u64) -> Option<Self> {
@@ -293,7 +379,8 @@ pub fn group_counts(
     if groups.len() > MAX_COMPRESSED_BYTES * 2 {
         return None;
     }
-    let (crc, encoded) = groups.split_once('.')?;
+    let dictionary = groups.strip_prefix("d.");
+    let (crc, encoded) = dictionary.unwrap_or(groups).split_once('.')?;
     let encoded = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .ok()?;
@@ -301,25 +388,38 @@ pub fn group_counts(
     if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
         return None;
     }
-    let (id, n, hash, groups): (i32, u64, u32, Vec<(u32, Vec<u32>)>) =
-        serde_json::from_slice(&raw).ok()?;
-    if id != field
-        || n != rows
-        || groups.len().checked_mul(s.sequences.len())? > MAX_GROUP_CELLS
-        || hash != crc32fast::hash(&serde_json::to_vec(&s.sequences).ok()?)
-    {
-        return None;
-    }
+    let expected_hash = crc32fast::hash(&serde_json::to_vec(&s.sequences).ok()?);
+    let selected = if dictionary.is_some() {
+        let values: GroupDictionary = serde_json::from_slice(&raw).ok()?;
+        if values.field != field || values.rows != rows || values.candidates_crc != expected_hash {
+            return None;
+        }
+        values.selected(s.sequences.len(), term)?
+    } else {
+        let (id, n, hash, groups): (i32, u64, u32, Vec<(u32, Vec<u32>)>) =
+            serde_json::from_slice(&raw).ok()?;
+        if id != field
+            || n != rows
+            || hash != expected_hash
+            || groups.len().checked_mul(s.sequences.len())? > MAX_GROUP_CELLS
+        {
+            return None;
+        }
+        groups
+            .into_iter()
+            .map(|(size, counts)| (counts.len() == s.sequences.len()).then(|| (size, counts[term])))
+            .collect::<Option<Vec<_>>>()?
+    };
     let mut domain = 0u64;
     let mut matched = 0u64;
-    let mut result = Vec::with_capacity(groups.len());
-    for (size, counts) in groups {
-        if size == 0 || counts.len() != s.sequences.len() || counts[term] > size {
+    let mut result = Vec::with_capacity(selected.len());
+    for (size, count) in selected {
+        if size == 0 || count > size {
             return None;
         }
         domain = domain.checked_add(u64::from(size))?;
-        matched = matched.checked_add(u64::from(counts[term]))?;
-        result.push((size, u64::from(counts[term])));
+        matched = matched.checked_add(u64::from(count))?;
+        result.push((size, u64::from(count)));
     }
     (domain == rows && matched == s.counts[term]).then_some(result)
 }
@@ -385,6 +485,43 @@ pub fn match_count(
 mod tests {
     use super::*;
     use crate::positions::PositionWriter;
+    #[test]
+    fn repeated_group_vectors_remain_exact_on_wide_files() {
+        let g: Vec<_> = (0..80).map(|i| (1000, vec![i, i / 2, i])).collect();
+        let sums: Vec<_> = (0..3)
+            .map(|j| g.iter().map(|(_, counts)| u64::from(counts[j])).sum())
+            .collect();
+        let summary = Summary {
+            rows: 80000,
+            sequences: vec![
+                "one phrase".into(),
+                "other phrase".into(),
+                "same rows".into(),
+            ],
+            counts: sums,
+            masks: vec![None, None, None],
+            groups: Some(std::sync::Arc::new(g.clone())),
+            ..Default::default()
+        };
+        let dict = GroupDictionary::build(8, 80000, 42, &g, 3).unwrap();
+        assert_eq!(dict.vectors.len(), 2);
+        let encoded = summary.encode_groups(8).unwrap();
+        assert!(encoded.starts_with("d."));
+        let counts = group_counts(
+            &summary.encode(8).unwrap(),
+            &encoded,
+            8,
+            80000,
+            &Predicate::Phrase(vec!["same".into(), "rows".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            counts,
+            g.iter()
+                .map(|(sz, c)| (*sz, u64::from(c[2])))
+                .collect::<Vec<_>>()
+        );
+    }
     #[test]
     fn phrase_group_counts_bind_candidate_order_row_domain_and_weighted_total() {
         let summary = Summary {
