@@ -4069,6 +4069,7 @@ mod attributes_compression_tests {
     #[test]
     fn attributes_compresses_at_level_one_and_nothing_else_does() {
         let props = siglake_writer_properties(
+            &arrow_schema::Schema::empty(),
             &["host", "source"],
             1024,
             None,
@@ -5605,7 +5606,51 @@ fn native_blooms_enabled() -> bool {
         .is_ok_and(|v| matches!(v.as_str(), "on" | "1" | "true"))
 }
 
+fn mapped_sort_time_encoding() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("SIGLAKE_PARQUET_SORTED_TIME_ENCODING").as_deref() == Ok("1"))
+}
+
+fn sorted_time_path(schema: &arrow_schema::Schema, order: &[SortingColumn]) -> Option<ColumnPath> {
+    let index = usize::try_from(order.first()?.column_idx).ok()?;
+    let field = schema.fields().get(index)?;
+    matches!(field.data_type(), arrow_schema::DataType::Timestamp(_, _))
+        .then(|| ColumnPath::new(vec![field.name().clone()]))
+}
+
+#[cfg(test)]
+mod sorted_time_encoding_tests {
+    use super::*;
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+
+    #[test]
+    fn select_only_the_leading_typed_sort_column() {
+        let schema = Schema::new(vec![
+            Field::new("when", DataType::Utf8, false),
+            Field::new(
+                "Event.Time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]);
+        let key = |column_idx| SortingColumn {
+            column_idx,
+            descending: true,
+            nulls_first: false,
+        };
+        assert_eq!(
+            sorted_time_path(&schema, &[key(1)]).unwrap().parts(),
+            &["Event.Time".to_string()]
+        );
+        for order in [vec![], vec![key(-1)], vec![key(3)], vec![key(0), key(1)]] {
+            assert!(sorted_time_path(&schema, &order).is_none());
+        }
+    }
+}
+
 fn siglake_writer_properties(
+    schema: &arrow_schema::Schema,
     bloom_columns: &[&str],
     max_row_group_rows: usize,
     raw_bloom_hex: Option<String>,
@@ -5650,6 +5695,13 @@ fn siglake_writer_properties(
         // no-op, so this is safe to apply uniformly across tables.
         .set_column_dictionary_enabled(ColumnPath::from("timestamp"), false)
         .set_column_encoding(ColumnPath::from("timestamp"), Encoding::DELTA_BINARY_PACKED);
+    if mapped_sort_time_encoding() {
+        if let Some(path) = sorted_time_path(schema, &sorting_columns) {
+            builder = builder
+                .set_column_dictionary_enabled(path.clone(), false)
+                .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
+        }
+    }
     if !sorting_columns.is_empty() {
         builder = builder.set_sorting_columns(Some(sorting_columns));
     }
@@ -20001,6 +20053,7 @@ impl IcebergContext {
                 split_footer_and_puffin_indexes(serialized_indexes, self.index_footer_max_bytes());
             let mut parquet_builder = ParquetWriterBuilder::new(
                 siglake_writer_properties(
+                    batch.schema().as_ref(),
                     bloom_columns,
                     row_group_rows,
                     raw_bloom,
@@ -20117,6 +20170,7 @@ impl IcebergContext {
                         split_footer_and_puffin_indexes(serialized_indexes, index_footer_max_bytes);
                     let mut parquet_builder = ParquetWriterBuilder::new(
                         siglake_writer_properties(
+                            sub.schema().as_ref(),
                             bloom_columns,
                             row_group_rows,
                             raw_bloom,
@@ -22539,6 +22593,7 @@ impl IcebergContext {
         );
         let mut parquet_builder = ParquetWriterBuilder::new(
             siglake_writer_properties(
+                arrow_schema.as_ref(),
                 bloom_columns,
                 row_group_rows,
                 None,
