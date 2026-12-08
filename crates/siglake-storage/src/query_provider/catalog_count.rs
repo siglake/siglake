@@ -30,11 +30,28 @@ pub(super) async fn prepare(
     }) {
         return Some(0);
     }
+    let phrase_with_terms = match text {
+        Predicate::And(a, b) | Predicate::Or(a, b) => matches!(
+            (a.as_ref(), b.as_ref()),
+            (Predicate::Phrase(_), Predicate::All(_) | Predicate::Any(_))
+                | (Predicate::All(_) | Predicate::Any(_), Predicate::Phrase(_))
+        ),
+        _ => false,
+    };
+    // A union needs the independent word count as well as its overlap with the phrase.
+    if phrase_with_terms
+        && matches!(text, Predicate::Or(..))
+        && phrases::enabled()
+        && frequent::enabled()
+    {
+        catalog_families::attach(table, tasks, &[frequent::PROPERTY], bypass).await;
+    }
     let preferred: &[&str] = match text {
         Predicate::Any(terms) if terms.len() > 1 => {
             &[presence::sparse::PROPERTY, presence::PROPERTY]
         }
         Predicate::Phrase(_) => &[phrases::PROPERTY],
+        _ if phrase_with_terms => &[phrases::PROPERTY],
         _ => &[],
     };
     let mut total = 0u64;
