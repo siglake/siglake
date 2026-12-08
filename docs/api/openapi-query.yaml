@@ -2262,6 +2262,15 @@ components:
         mode:
           $ref: "#/components/schemas/MappingMode"
           description: Handling mode for unmapped attributes.
+        parquet_plain_string_fields:
+          type:
+          - array
+          - "null"
+          items:
+            type: string
+          description: |-
+            Text or JSON columns to store with plain Parquet encoding. An empty
+            list uses dictionaries. An omitted list inherits the deployment setting.
         tag_fields:
           type: array
           items:
