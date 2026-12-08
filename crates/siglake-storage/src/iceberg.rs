@@ -13036,6 +13036,16 @@ async fn write_segmented_puffin_sidecar(
     })
 }
 
+trait AppendProof: ApplyTransactionAction {
+    fn coordinates_bulk_publication(&self) -> bool;
+}
+
+impl AppendProof for MergeConsumedProofAction {
+    fn coordinates_bulk_publication(&self) -> bool {
+        false
+    }
+}
+
 enum OutputIndexes {
     Segmented(Vec<SegmentedIndexBlob>),
     Spilled(Vec<PuffinSidecarBlobSpec>),
@@ -13376,6 +13386,7 @@ fn query_audit_sort_order(schema: &iceberg::spec::Schema) -> Result<SortOrder> {
 #[derive(Clone)]
 pub struct IcebergContext {
     catalog: Arc<dyn Catalog>,
+    bulk_publication_pool: Option<sqlx::PgPool>,
     namespace: NamespaceIdent,
     /// Namespace configured when the warehouse context was opened. Sibling
     /// tenant contexts retain it so compatibility reads can be restricted to
@@ -14875,6 +14886,7 @@ impl IcebergContext {
         ensure_namespace(self.catalog.as_ref(), &namespace).await?;
         let ctx = Self {
             catalog: self.catalog.clone(),
+            bulk_publication_pool: self.bulk_publication_pool.clone(),
             namespace,
             default_namespace: self.default_namespace.clone(),
             table_ident,
@@ -14944,6 +14956,18 @@ impl IcebergContext {
             .await
             .with_context(|| format!("loading SQL catalog at {catalog_uri}"))?;
         let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+        // A waiting publisher must never reserve the catalog connection needed
+        // by the publisher holding the transaction-scoped advisory lock.
+        let bulk_publication_pool = catalog_uri
+            .starts_with("postgres")
+            .then(|| {
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(4)
+                    .min_connections(0)
+                    .connect_lazy(catalog_uri)
+            })
+            .transpose()
+            .context("configure bulk publication connections")?;
 
         let namespace = NamespaceIdent::new(namespace_name.to_string());
         let table_ident = TableIdent::new(namespace.clone(), TABLE_NAME.to_string());
@@ -14952,6 +14976,7 @@ impl IcebergContext {
 
         let ctx = Self {
             catalog,
+            bulk_publication_pool,
             namespace: namespace.clone(),
             default_namespace: namespace,
             table_ident,
@@ -18667,7 +18692,7 @@ impl IcebergContext {
         bloom_columns: &[&str],
         snapshot_props: HashMap<String, String>,
         index_spec: Option<&[InvertedIndexSpec]>,
-        proof_action: impl ApplyTransactionAction,
+        proof_action: impl AppendProof,
         file_extractor_version: Option<u32>,
         work_guard: Option<AppendWorkGuard>,
     ) -> Result<usize> {
@@ -18910,7 +18935,7 @@ impl IcebergContext {
         deltas: AppendAggregateDeltas,
         bloom_columns: &[&str],
         snapshot_props: HashMap<String, String>,
-        proof_action: impl ApplyTransactionAction,
+        proof_action: impl AppendProof,
         #[cfg(feature = "experimental-exact-point-rollup")] exact_point_delta: Option<
             ExperimentalExactPointDelta,
         >,
@@ -18931,6 +18956,7 @@ impl IcebergContext {
         let side_file_io = table.file_io().clone();
         let side_location = table.metadata().location().to_string();
         let commit_start = std::time::Instant::now();
+        let bulk = proof_action.coordinates_bulk_publication();
         let tx = Transaction::new(table);
         let tx = proof_action
             .apply(tx)
@@ -18972,6 +18998,12 @@ impl IcebergContext {
                 .acquire()
                 .await
                 .expect("commit semaphore closed");
+            let _publication = match &self.bulk_publication_pool {
+                Some(pool) if bulk => {
+                    Some(bulk::lock_publication(pool, table.metadata().uuid()).await?)
+                }
+                _ => None,
+            };
             let committed = tx
                 .commit(self.catalog.as_ref())
                 .await

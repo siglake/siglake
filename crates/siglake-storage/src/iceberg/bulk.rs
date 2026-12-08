@@ -279,6 +279,27 @@ impl PublishReceipts {
     }
 }
 
+impl super::AppendProof for PublishReceipts {
+    fn coordinates_bulk_publication(&self) -> bool {
+        true
+    }
+}
+
+/// Order independent bulk publishers after their data files and postings exist.
+/// Cancellation rolls back this transaction and releases its table-scoped lock.
+pub(super) async fn lock_publication(
+    pool: &sqlx::PgPool,
+    table_uuid: uuid::Uuid,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut transaction = pool.begin().await.context("begin bulk publication guard")?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(table_uuid.to_string())
+        .execute(&mut *transaction)
+        .await
+        .context("acquire bulk table publication guard")?;
+    Ok(transaction)
+}
+
 #[async_trait]
 impl TransactionAction for PublishReceipts {
     async fn commit(self: Arc<Self>, table: &Table) -> iceberg::Result<ActionCommit> {
@@ -642,6 +663,35 @@ mod tests {
     use super::*;
     use arrow::ipc::writer::FileWriter;
     use arrow_array::{ArrayRef, TimestampMicrosecondArray};
+
+    #[tokio::test]
+    #[ignore = "requires live PostgreSQL"]
+    async fn bulk_publication_lock_is_table_scoped_and_released_on_cancellation() -> Result<()> {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let uri = std::env::var("SIGLAKE_TEST_JOBS_POSTGRES_URI")?;
+        let pool = sqlx::PgPool::connect(&uri).await?;
+        let other_process = sqlx::PgPool::connect(&uri).await?;
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let held = lock_publication(&pool, first).await?;
+        let unrelated = timeout(
+            Duration::from_secs(3),
+            lock_publication(&other_process, second),
+        )
+        .await??;
+
+        let mut blocked = Box::pin(lock_publication(&other_process, first));
+        assert!(timeout(Duration::from_millis(100), &mut blocked)
+            .await
+            .is_err());
+        drop(held);
+        let acquired = timeout(Duration::from_secs(3), blocked).await??;
+        drop(acquired);
+        drop(unrelated);
+        Ok(())
+    }
 
     #[test]
     fn repeated_json_still_validates_every_distinct_value_after_the_cache_fills() {
