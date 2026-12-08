@@ -262,6 +262,7 @@ pub struct SegmentedWriter {
     target_block_bytes: usize,
     tokenizer: Tokenizer,
     format: SegmentedFormat,
+    frequencies: Option<crate::frequent::FrequencyBuilder>,
 }
 
 impl Default for SegmentedWriter {
@@ -292,12 +293,23 @@ impl SegmentedWriter {
             target_block_bytes: target_block_bytes.max(64),
             tokenizer: Tokenizer::Default,
             format,
+            frequencies: None,
         }
     }
 
     pub fn with_tokenizer(mut self, tokenizer: Tokenizer) -> Self {
         self.tokenizer = tokenizer;
         self
+    }
+
+    /// Track a bounded exact synopsis from the same immutable group postings.
+    pub fn with_frequency_summary(mut self, enabled: bool) -> Self {
+        self.frequencies = enabled.then(crate::frequent::FrequencyBuilder::default);
+        self
+    }
+
+    pub fn take_frequency_summary(&mut self) -> Option<crate::frequent::FrequencyBuilder> {
+        self.frequencies.take()
     }
 
     /// Append one row group's rows, in the group's physical row order.
@@ -309,6 +321,9 @@ impl SegmentedWriter {
     /// Append one row group from an index built over exactly that group's rows
     /// (its ordinals are group-relative, `0..group.n_rows()`).
     pub fn push_group_index(&mut self, group: &InvertedIndex) {
+        if let Some(frequency) = self.frequencies.as_mut() {
+            frequency.add_group(group);
+        }
         match self.format {
             SegmentedFormat::Seg1 => self.push_group_index_v1(group),
             SegmentedFormat::Seg2 => self.push_group_index_v2(group),

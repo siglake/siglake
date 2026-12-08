@@ -12948,6 +12948,15 @@ async fn write_segmented_puffin_sidecar(
             )
             .await
             .context("PuffinWriter::add")?;
+        // This immutable binding lives in the same catalog transaction as its source file.
+        let mut properties = properties;
+        if let Some(encoded) = blob
+            .frequencies
+            .clone()
+            .and_then(|counts| counts.finish(field_id))
+        {
+            properties.insert(siglake_index::frequent::PROPERTY.to_owned(), encoded);
+        }
         statistics_blob_metadata.push(StatisticsBlobMetadata {
             r#type: siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE.to_string(),
             snapshot_id,

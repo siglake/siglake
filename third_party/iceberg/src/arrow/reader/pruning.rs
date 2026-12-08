@@ -767,6 +767,11 @@ impl ArrowReader {
             if reference.blob_type != blob_type || !bound(&reference.properties) {
                 continue;
             }
+            if siglake_index::frequent::enabled() && let Some(rows) = reference.properties.get(siglake_index::frequent::PROPERTY).and_then(|data|
+                siglake_index::frequent::match_count(data, field_id, records, terms, require_all)
+            ) {
+                return Ok(Some(rows));
+            }
             let reader = PuffinReader::new(file_io.new_input(&reference.statistics_path)?)
                 .with_cache_bypass(cache_bypass);
             let Some(blob) = reader

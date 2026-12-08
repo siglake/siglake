@@ -6,6 +6,9 @@ license.workspace = true
 description = "Per-file inverted index (term → row-ordinal postings) for exact term search + row-level pruning."
 
 [dependencies]
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 siglake-bloom = { workspace = true }
 crc32fast = { workspace = true }
 zstd = { workspace = true }

@@ -6442,7 +6442,10 @@ dependencies = [
 name = "siglake-index"
 version = "0.4.1"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
+ "serde",
+ "serde_json",
  "siglake-bloom",
  "tempfile",
  "zstd",

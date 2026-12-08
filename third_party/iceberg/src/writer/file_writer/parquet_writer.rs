@@ -82,6 +82,8 @@ pub struct SegmentedIndexBlob {
     pub tokenizer: siglake_bloom::Tokenizer,
     /// Rows per sidecar group, in group order.
     pub group_rows: Vec<u32>,
+    /// Optional exact document counts derived from every group of this file.
+    pub frequencies: Option<siglake_index::frequent::FrequencyBuilder>,
     /// The blob, complete through its trailer.
     pub bytes: Vec<u8>,
 }
@@ -375,7 +377,9 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                                 siglake_index::segmented::SegmentedWriter::new_v2(
                                     request.target_block_bytes,
                                 )
-                                .with_tokenizer(column.tokenizer),
+                                .with_tokenizer(column.tokenizer)
+                                .with_frequency_summary(column.tokenizer == siglake_bloom::Tokenizer::Default
+                                    && siglake_index::frequent::enabled()),
                                 Vec::new(),
                                 siglake_index::IndexBuilder::with_tokenizer(column.tokenizer),
                             )
@@ -1241,7 +1245,7 @@ impl ParquetWriter {
         }
         let sink = segmented.sink;
         let mut finished = Vec::with_capacity(segmented.writers.len());
-        for (column, writer, group_rows, _builder) in segmented.writers {
+        for (column, mut writer, group_rows, _builder) in segmented.writers {
             if group_rows != row_counts {
                 Self::record_segmented_write("refused", "row_domain");
                 return;
@@ -1251,6 +1255,7 @@ impl ParquetWriter {
                 column: column.column,
                 tokenizer: column.tokenizer,
                 group_rows,
+                frequencies: writer.take_frequency_summary(),
                 bytes: writer.finish(),
             });
         }
