@@ -18,12 +18,13 @@ use std::path::PathBuf;
 const RECEIPT_LOOKAHEAD: usize = 16;
 const MAX_FINISHED_INDEX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OPEN_INDEX_BYTES: usize = 384 * 1024 * 1024;
-const MAX_FILE_TARGET: usize = 1024 * 1024 * 1024;
+const MAX_FILE_TARGET: usize = super::MAX_FILE_TARGET_MIB as usize * 1024 * 1024;
 
 // Source bytes bound transaction replay work even when the input compresses
 // almost entirely. The writer retains at most one admitted IPC unit at a time.
 fn max_staged_input(target: usize) -> u64 {
-    (16 * 1024 * 1024 * 1024u64).max((target as u64) * 32)
+    const GIB: u64 = 1024 * 1024 * 1024;
+    ((target as u64) * 32).clamp(16 * GIB, 32 * GIB)
 }
 
 type Writer =
@@ -818,6 +819,9 @@ mod bounds_tests {
         let gib = (mib * 1024) as u64;
         assert_eq!(max_staged_input(192 * mib), 16 * gib);
         assert_eq!(max_staged_input(512 * mib), 16 * gib);
+        assert_eq!(max_staged_input(1024 * mib), 32 * gib);
         assert_eq!(max_staged_input(MAX_FILE_TARGET), 32 * gib);
+        assert!(Targets::new("logs", "source", 2048 * mib, 1).is_ok());
+        assert!(Targets::new("logs", "source", 2048 * mib + 1, 1).is_err());
     }
 }

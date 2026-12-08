@@ -60,7 +60,7 @@ impl Header {
         ensure!(
             !p.source.is_empty()
                 && p.source.len() <= 1024
-                && (1..=1024).contains(&p.target_file_mib)
+                && (1..=super::MAX_FILE_TARGET_MIB).contains(&p.target_file_mib)
                 && (1..=8).contains(&p.files_per_commit)
                 && p.exclude_source_fields.len() <= 256,
             "invalid upload publication settings"

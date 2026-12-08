@@ -32,6 +32,8 @@ use super::IcebergContext;
 use crate::index_manager::index_config_from_table;
 
 pub const MAX_UNIT_BYTES: usize = 128 * 1024 * 1024;
+/// Largest compressed Parquet file target accepted by streaming file publication.
+pub const MAX_FILE_TARGET_MIB: u64 = 2048;
 pub const MAX_COMMIT_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_UNITS: usize = 1024;
 const MAX_RECEIPT_PAGE_BYTES: usize = 4 * 1024 * 1024;

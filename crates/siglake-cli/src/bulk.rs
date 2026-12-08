@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
-use siglake_storage::iceberg::bulk::{BulkUnit, MAX_COMMIT_BYTES, MAX_UNIT_BYTES};
+use siglake_storage::iceberg::bulk::{
+    BulkUnit, MAX_COMMIT_BYTES, MAX_FILE_TARGET_MIB, MAX_UNIT_BYTES,
+};
 use uuid::Uuid;
 
 #[derive(clap::Args, Debug)]
@@ -26,7 +28,7 @@ pub struct Args {
     commit_mib: u64,
     /// Stream bounded IPC units into a Parquet file of this compressed size.
     /// Publish at a unit boundary once the encoder reaches the target.
-    #[arg(long, conflicts_with = "commit_mib", value_parser=clap::value_parser!(u64).range(1..=1024))]
+    #[arg(long, conflicts_with = "commit_mib", value_parser=clap::value_parser!(u64).range(1..=MAX_FILE_TARGET_MIB))]
     target_file_mib: Option<u64>,
     /// Target this many streamed data files per snapshot, rounding to whole source units.
     #[arg(long, requires="target_file_mib", value_parser=clap::value_parser!(u64).range(1..=8))]
