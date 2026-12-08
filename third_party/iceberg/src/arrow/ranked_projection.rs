@@ -300,6 +300,8 @@ pub(crate) async fn read(
             group.push(selected.next()?);
         }
         let bytes = source.read_at(start, end - start).await.ok()?;
+        metrics::counter!("siglake_rank_projection_read_ranges_total").increment(1);
+        metrics::counter!("siglake_rank_projection_read_bytes_total").increment(bytes.len() as u64);
         for (idx, rows) in group {
             let at = usize::try_from(offsets[idx] - start).ok()?;
             let (compressed, raw, crc) = &d.blocks[idx];
@@ -339,6 +341,7 @@ pub(crate) async fn read(
             let projected = RecordBatch::try_new(Arc::clone(fields), cols).ok()?;
             let take = UInt32Array::from_iter_values(rows.iter().map(|&(_, row)| row));
             output.push(take_record_batch(&projected, &take).ok()?);
+            metrics::counter!("siglake_rank_projection_decoded_blocks_total").increment(1);
             for (order, _) in rows {
                 reorder[order] = next;
                 next += 1;

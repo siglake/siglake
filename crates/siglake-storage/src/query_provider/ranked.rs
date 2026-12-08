@@ -202,6 +202,7 @@ async fn score_file(
                 _ => None,
             };
             if let Some(hits) = direct {
+                metrics::counter!("siglake_rank_files_total", "method" => "signature").increment(1);
                 if let Some(covered) = covered {
                     let mut ordinals: Vec<_> = hits.iter().map(|h| h.row).collect();
                     ordinals.sort_unstable();
@@ -225,6 +226,7 @@ async fn score_file(
                     return Ok(None);
                 }
                 if unseen <= cutoff.max(sampled.cutoff()) {
+                    metrics::counter!("siglake_rank_files_total", "method" => "signature_filtered").increment(1);
                     return Ok(Some(sampled.into_sorted()));
                 }
             }
@@ -282,6 +284,7 @@ async fn score_file(
             return Ok(None);
         }
     }
+    metrics::counter!("siglake_rank_files_total", "method" => "positions").increment(1);
     Ok(Some(top.into_sorted()))
 }
 
@@ -344,6 +347,8 @@ async fn read_winning_rows(
             .collect::<Option<Vec<_>>>()
         {
             if let Some(batch) = covered.rows(fields, &addresses).await {
+                metrics::counter!("siglake_rank_winner_rows_total", "source" => "projection")
+                    .increment(batch.num_rows() as u64);
                 return Ok((vec![batch], rows));
             }
         }
@@ -361,6 +366,8 @@ async fn read_winning_rows(
         batches.iter().map(RecordBatch::num_rows).sum::<usize>() == rows.len(),
         "selected Parquet row count mismatch"
     );
+    metrics::counter!("siglake_rank_winner_rows_total", "source" => "parquet")
+        .increment(rows.len() as u64);
     Ok((batches, rows))
 }
 
@@ -491,6 +498,7 @@ impl SiglakeStaticTableProvider {
             .map(|_| std::sync::OnceLock::new())
             .collect();
         let mut next = 0;
+        let mut scored_files = 0;
         while next < priority.len() {
             let width = if next == 0 { 1 } else { PARALLEL_FILES };
             let end = (next + width).min(priority.len());
@@ -520,6 +528,7 @@ impl SiglakeStaticTableProvider {
             if scoring.is_empty() {
                 break;
             }
+            scored_files += scoring.len();
             let mut partial = stream::iter(scoring).buffer_unordered(PARALLEL_FILES);
             while let Some(result) = partial.try_next().await? {
                 let Some(hits) = result else { return Ok(None) };
@@ -529,6 +538,8 @@ impl SiglakeStaticTableProvider {
             }
             next = end;
         }
+        metrics::counter!("siglake_rank_files_total", "method" => "score_bound")
+            .increment((priority.len() - scored_files) as u64);
         let hits = top.into_sorted();
         if hits.is_empty() {
             return Ok(Some(RecordBatch::new_empty(schema)));
