@@ -423,3 +423,194 @@ prerequisite for sustained high-rate ingest.
 2. **B.1.1** move `group_counts` to the side object (commit speedup).
 3. **A.4.2** explicit levels; **B.1.2–B.1.5** ingest levers; measure toward 1TB/h.
 4. Scale (A.4.4 / B.2) only after single-node levers are exhausted.
+
+
+## December 2026: resource-aware drain scaling investigation
+
+Status: investigation and experiment specification, 2026-12-08. No adaptive
+controller or new deployment default is implemented by this section. The
+Hippodrome billion-row baseline remains pinned at `da53c533` while a separately
+provisioned machine tests the existing controls. Manager task: 8457.
+
+### What the current code actually does
+
+The filesystem dispatcher in `Compactor::run_once_at` maintains a
+`FuturesUnordered` set and continuously tops up completed batches. However,
+`SIGLAKE_DRAIN_CONCURRENCY` defaults to **1**, is read at cycle entry, and has no
+CPU-utilization feedback. Raising it overlaps asynchronous operations; it does
+not make every stage execute on another CPU core.
+
+`commit_batches` performs managed-field carrier mapping and concatenation
+synchronously inside that dispatcher. Sorting, inline inverted-index building,
+and some Parquet encoding also run inline in the storage future. In contrast,
+WAL readers, promotion extraction and aggregate preparation already offload
+some work. The mapping/encoding distinction matters: putting several futures
+in one set does not parallelize their synchronous sections.
+
+`drain_decoded_budget_bytes` currently computes approximately
+`min(operator_ceiling, clamp(memory_limit / 8, 64 MiB, 1 GiB))`. The **1 GiB
+upper bound is in the resolver**, not just the default environment setting;
+raising `SIGLAKE_DRAIN_INFLIGHT_BUDGET_MB` alone cannot exceed it. Claim selection
+then divides this shared target by worker count. On the observed workload a
+64-segment batch decodes to about 0.47 GiB. Two workers can retain that batch
+size; four or eight workers generally select smaller batches. More workers can
+therefore increase files, catalog commits and later compaction work.
+
+The catalog-claim implementation is a separate scheduler. It overlaps segment
+GETs (`SIGLAKE_DRAIN_FETCH_CONCURRENCY`, default 16), then processes decoded
+subgroups. It does not use the filesystem dispatcher or its worker setting.
+Neither a filesystem-mode worker increase nor a local-WAL result demonstrates
+fleet scaling. Multiple filesystem drain processes are not the proposed
+scale-out mechanism: changing to catalog claims requires the documented WAL
+ownership handover and mirrored data.
+
+The combined loop awaits `run_expire_once` before its next drain cycle. In the
+billion-row baseline, this path consumed 4,581.90 / 11,105.23 observed loop
+seconds (41.3%) at 23:22 UTC. Recent drain groups took 30–33 seconds, followed
+by 40–62 seconds in the expiry path. The compactor averaged 0.382 CPU cores
+across a 631-second interval on a 16-vCPU machine. These measurements identify
+serialization, not exhausted CPU capacity.
+
+`RetireObsoleteStatisticsAction` calls `retained_live_data_file_paths`, which
+sequentially reads retained snapshot manifest lists and unique manifests. It
+already deduplicates manifest paths within a pass. This is a concrete candidate
+for the low-CPU expiry cost; the current stage timer does not prove its share.
+The filesystem baseline does not have catalog-claim configuration, so
+`compact_acknowledged_proofs` returns immediately there. Do not attribute the
+expiry span to that cleanup or to S3 object deletion without further evidence.
+
+### First experiments, before adding a controller
+
+1. Replay identical sealed WAL with fixed filesystem concurrency 1, 2, 4 and 8.
+   Hold source revision, schema, indexing, hardware, total memory budget and
+   decoded-input budget fixed. Report batch geometry as well as rows/second.
+2. Compare the combined role with the existing separate drain/maintenance
+   roles, keeping their **combined** memory allowance fixed. Do not claim that
+   disabling maintenance altogether is sustainable ingest performance. Separate
+   processes have separate internal admission state; equal total cgroup limits
+   do not make their decoded-memory gates one shared cross-process semaphore.
+   Attribute a split-role result to the deployment as a whole and report its
+   observed simultaneous memory use.
+3. Time expiry substeps and their object reads. Evaluate bounded concurrent
+   manifest reads and safe early exit once every candidate statistics file is
+   proved live. Any cache must be bounded and keyed by immutable metadata
+   identity; current live files alone cannot justify retiring an index still
+   referenced by a retained older snapshot.
+4. Move the measured CPU-heavy preparation stages to a bounded worker pool,
+   then repeat the same sweep. Offloading alone is not proof of throughput gain.
+   Keep decoded memory and the consumed-WAL ownership attached to every child,
+   including completed output waiting to be joined.
+
+The local pilot uses a debug build, local files and SQLite, and checks an exact
+three-million-row replay (the first source million repeated three times).
+It can expose the concurrency mechanism and fragmentation, but supplies no AWS
+speedup claim. The separate cloud pilot uses the first original 100 million
+rows, a pinned release build, m8gd.4xlarge, Postgres, NVMe WAL and S3. Its trials
+fork the same empty catalog/table identities into independent object prefixes
+and replay the same sealed WAL. Timed drain completion is distinct from final
+layout settlement; exact count and source-derived grouped checks are required
+before considering any throughput number. The billion-row head-to-head remains
+the final workload qualification.
+
+The completed local pilot ran three balanced-order repetitions per setting:
+
+| Drain workers | Median wall (range), seconds | Median CPU cores | Peak RSS, GiB | Output files |
+| --- | --- | --- | --- | --- |
+| 1 | 243.92 (243.70–245.28) | 1.082 | 1.882 | 8 |
+| 2 | 242.26 (242.21–243.68) | 1.085 | 2.739 | 8 |
+| 4 | 242.98 (242.78–247.51) | 1.081 | 2.407 | 16 |
+
+All nine runs passed the exact three-million-row count and full multiset check
+of Timestamp, ServiceName, SeverityText and Body. Differences in median time
+were below 1%; this experiment does not establish a useful speedup. Four
+workers doubled output files and increased live Parquet bytes from 116,561,762
+to 118,353,930 (1.54%). Peak RSS is the maximum observed process RSS across the
+three repetitions, not a container memory cap. The result supports separating
+batch geometry from concurrency and investigating CPU offload before adding
+an idle-CPU controller. It does not predict the S3/Postgres release-build result.
+
+An isolated CPU-preparation prototype on `experiment/drain-scaling-20261208`
+then replayed the identical sealed WAL in twelve further runs: three repeats
+each of prototype concurrency 1/2/4 and a one-worker existing-code control.
+The measured prototype revision was `63ceccb`; mapping and concatenation run
+in blocking jobs whose input and completed output retain an `AppendWorkGuard`.
+No batch-size, decoded-budget, indexing or maintenance setting changed.
+
+| Workers | Existing median wall, seconds | Prototype median wall (range), seconds | Speedup at same worker count | Prototype median CPU cores | Prototype maximum peak RSS, GiB |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 243.92 | 243.05 (242.50–243.17) | 1.004× | 1.081 | 2.336 |
+| 2 | 242.26 | 157.31 (156.73–157.37) | 1.540× | 1.698 | 3.227 |
+| 4 | 242.98 | 117.20 (116.89–117.23) | 2.073× | 2.285 | 3.564 |
+
+The repeated one-worker control had a 243.78-second median (242.47–244.48).
+All twenty-one local replays passed exact counts and the complete four-field
+multiset check. Output geometry stayed identical at each worker count: eight
+files for one/two workers and sixteen for four. Offloading makes the existing
+worker setting useful in this local mechanism test, at a higher memory peak;
+it does not solve the batch-fragmentation or serial-maintenance costs.
+
+The cloud experiment is still required before drawing a production conclusion.
+Its first setup used an outdated loader archive without carrier aliases and
+was disqualified when source timestamp validation exposed ingestion-time values.
+The corrected seed uses the same loader binary as the billion-row baseline;
+every sealed WAL header must lie inside the source nanosecond range and the
+global bounds must match exactly. Each completed trial also checks stored
+microsecond timestamp bounds and the source-derived grouped counts/sums.
+Keep the rejected run and all validation errors as evidence, not performance
+observations. An unrelated AWS credential-provider timeout during untimed
+validation is tracked separately from drain speed.
+
+### Proposed adaptive policy
+
+Start with an opt-in mode and an explicit maximum. Preserve fixed-concurrency
+configuration as an override. Use **backlog/freshness and measured throughput**
+as the objective; spare CPU is an opportunity signal, not an instruction to
+keep adding workers.
+
+- Resolve usable CPU from affinity/cpuset and container quota, rather than the
+  host's physical core count. Sample CPU use and throttling, current/peak memory,
+  memory pressure, decoded admission, object-store waits, catalog conflicts,
+  completed rows and oldest pending age. Missing or stale samples hold the
+  target rather than being interpreted as idle resources.
+- Keep a stable per-batch decoded target. Choose worker count separately from
+  batch size so each probe changes one dimension. A later resource-derived
+  memory ceiling must reserve space for encoding, indexing, caches and
+  maintenance; replacing the current 1 GiB clamp needs explicit qualification.
+- When backlog persists, resources have headroom and there is no elevated
+  pressure/error signal, probe one additional worker. Allow the probe to finish
+  enough comparable batches; retain it only if committed throughput improves
+  without materially worsening memory, retries, file count or query freshness.
+  Use hysteresis and a cooldown. Thresholds such as a 30-second observation
+  window or a 5% gain are experiment parameters, not established defaults.
+- Reduce the target on pressure, CPU throttling, sustained commit contention,
+  stalled progress or diminishing throughput. Let existing work finish;
+  shrinking concurrency must not abandon a claimed WAL batch. At an empty
+  backlog, return toward the minimum.
+- Bound CPU workers, asynchronous I/O and catalog commits separately. Give
+  tenants/indexes fair admission. A busy table must not monopolize the queue,
+  and nested per-segment readers must not multiply into an unbounded pool.
+
+Admission must use owned byte permits spanning the **real allocation lifetime**,
+not merely the lifetime of an async future. `spawn_blocking` work can outlive a
+cancelled parent. Preserve the existing `DecodedWorkLease`/`AppendWorkGuard`
+semantics and extend them to any new worker/output queues; do not release input
+budget while detached work retains it. The existing oversized-segment exception
+is not a hard peak-memory guarantee and must remain visible in the controller's
+contract. Keep the packaged 1 GiB shared drain/recluster gate intact.
+
+### Acceptance and rollout
+
+First establish a useful fixed setting; then compare adaptive scheduling with
+that setting under low/high backlog, bursty ingestion, constrained CPU/memory,
+slow S3 and catalog contention. A higher CPU percentage is insufficient. Record
+acknowledged-to-committed latency, settled load wall time, rows/CPU-second,
+occupied-node cost, peak memory, object requests/bytes, catalog retries,
+files/committed-row, compaction work and concurrent query latency.
+
+Correctness gates include exact source counts and aggregates, concurrent
+same-table commits, mixed schemas/indexes, table recreation, failure/retry,
+restart recovery and cancellation while a blocking child holds memory. Query
+answers must remain correct across WAL/committed transitions and after
+compaction. No OOM, stranded claim or false proof retirement is acceptable.
+Promote a default only after the representative full workload and sustained
+mixed-load qualification, not from the fastest short pilot.
