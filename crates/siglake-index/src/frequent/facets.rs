@@ -320,7 +320,8 @@ fn evaluate(
     {
         return None;
     }
-    let frequent = super::decode(words, field, rows)?;
+    let bytes = super::payload(words)?;
+    let frequent = super::decode_bound(&bytes, field, rows)?;
     if summary.field != field
         || summary.rows != rows
         || summary.dimensions.len() > MAX_FIELDS
@@ -383,12 +384,15 @@ fn evaluate(
     (total == rows).then_some(out)
 }
 
-fn compile(summary: &FrequencySummary, predicate: &Predicate) -> Option<MaskPredicate> {
+fn compile(
+    summary: &FrequencySummary<&serde_json::value::RawValue>,
+    predicate: &Predicate,
+) -> Option<MaskPredicate> {
     if let Predicate::Prefix(terms) = predicate {
         let [prefix] = terms.as_slice() else {
             return None;
         };
-        let expected = *summary.prefixes.as_ref()?.get(prefix)?;
+        let expected = super::lexical::lookup(summary.prefixes?, prefix)?;
         let bitmask = summary
             .terms
             .iter()
@@ -408,7 +412,7 @@ fn compile(summary: &FrequencySummary, predicate: &Predicate) -> Option<MaskPred
         }
         return Some(MaskPredicate::Any(bitmask));
     }
-    MaskPredicate::prepare(summary, predicate)
+    MaskPredicate::prepare(&summary.terms, predicate)
 }
 
 #[cfg(test)]

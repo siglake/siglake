@@ -3,6 +3,7 @@
 //! contributes to those same candidates, including rows with no indexed words.
 
 pub mod facets;
+mod lexical;
 
 use std::collections::BTreeMap;
 
@@ -171,7 +172,8 @@ impl FrequencyBuilder {
 }
 
 #[derive(Serialize, Deserialize)]
-struct FrequencySummary {
+#[serde(bound(deserialize = "P: Deserialize<'de>, W: Deserialize<'de>"))]
+struct FrequencySummary<P = serde::de::IgnoredAny, W = serde::de::IgnoredAny> {
     field: i32,
     rows: u64,
     terms: Vec<String>,
@@ -181,13 +183,13 @@ struct FrequencySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     token_total: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prefixes: Option<BTreeMap<String, u64>>,
+    prefixes: Option<P>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    patterns: Option<BTreeMap<String, u64>>,
+    patterns: Option<W>,
     masks: Option<Vec<(u64, u64)>>,
 }
 
-fn decode(property: &str, field: i32, rows: u64) -> Option<FrequencySummary> {
+fn payload(property: &str) -> Option<Vec<u8>> {
     if property.len() > MAX_BYTES * 2 {
         return None;
     }
@@ -200,7 +202,19 @@ fn decode(property: &str, field: i32, rows: u64) -> Option<FrequencySummary> {
     if crc32fast::hash(&bytes) != expected {
         return None;
     }
-    let summary: FrequencySummary = serde_json::from_slice(&bytes).ok()?;
+    Some(bytes)
+}
+
+fn decode(property: &str, field: i32, rows: u64) -> Option<FrequencySummary> {
+    decode_bound(&payload(property)?, field, rows)
+}
+
+fn decode_bound<'a, P: Deserialize<'a>, W: Deserialize<'a>>(
+    bytes: &'a [u8],
+    field: i32,
+    rows: u64,
+) -> Option<FrequencySummary<P, W>> {
+    let summary: FrequencySummary<P, W> = serde_json::from_slice(bytes).ok()?;
     if summary.field != field
         || summary.rows != rows
         || summary.terms.len() > MAX_TERMS
@@ -311,7 +325,7 @@ enum MaskPredicate {
     AndNot(Box<Self>, Box<Self>),
 }
 impl MaskPredicate {
-    fn prepare(summary: &FrequencySummary, p: &crate::positions::Predicate) -> Option<Self> {
+    fn prepare(words: &[String], p: &crate::positions::Predicate) -> Option<Self> {
         use crate::positions::Predicate as P;
         match p {
             P::All(terms) | P::Any(terms) => {
@@ -320,7 +334,7 @@ impl MaskPredicate {
                 }
                 let mut mask = 0;
                 for term in terms {
-                    let i = summary.terms.iter().position(|word| word == term)?;
+                    let i = words.iter().position(|word| word == term)?;
                     mask |= 1u64.checked_shl(i as u32)?;
                 }
                 Some(if matches!(p, P::All(_)) {
@@ -330,16 +344,16 @@ impl MaskPredicate {
                 })
             }
             P::And(a, b) => Some(Self::And(
-                Box::new(Self::prepare(summary, a)?),
-                Box::new(Self::prepare(summary, b)?),
+                Box::new(Self::prepare(words, a)?),
+                Box::new(Self::prepare(words, b)?),
             )),
             P::AndNot(a, b) => Some(Self::AndNot(
-                Box::new(Self::prepare(summary, a)?),
-                Box::new(Self::prepare(summary, b)?),
+                Box::new(Self::prepare(words, a)?),
+                Box::new(Self::prepare(words, b)?),
             )),
             P::Or(a, b) => Some(Self::Or(
-                Box::new(Self::prepare(summary, a)?),
-                Box::new(Self::prepare(summary, b)?),
+                Box::new(Self::prepare(words, a)?),
+                Box::new(Self::prepare(words, b)?),
             )),
             _ => None,
         }
@@ -362,16 +376,21 @@ pub fn positional_count(
     predicate: &crate::positions::Predicate,
 ) -> Option<u64> {
     use crate::positions::Predicate as P;
-    if let P::Pattern(p) = predicate {
-        let value = *decode(property, field, rows)?.patterns?.get(p.literal())?;
-        return (value <= rows).then_some(value);
-    }
-    if let P::Prefix(terms) = predicate {
-        let [prefix] = terms.as_slice() else {
-            return None;
+    if matches!(predicate, P::Pattern(_) | P::Prefix(_)) {
+        let bytes = payload(property)?;
+        let summary: FrequencySummary<&serde_json::value::RawValue, &serde_json::value::RawValue> =
+            decode_bound(&bytes, field, rows)?;
+        let count = match predicate {
+            P::Pattern(p) => lexical::lookup(summary.patterns?, p.literal())?,
+            P::Prefix(terms) => {
+                let [prefix] = terms.as_slice() else {
+                    return None;
+                };
+                lexical::lookup(summary.prefixes?, prefix)?
+            }
+            _ => return None,
         };
-        let value = *decode(property, field, rows)?.prefixes?.get(prefix)?;
-        return (value <= rows).then_some(value);
+        return (count <= rows).then_some(count);
     }
     if let P::All(terms) | P::Any(terms) = predicate {
         return match_count(property, field, rows, terms, matches!(predicate, P::All(_)));
@@ -380,7 +399,7 @@ pub fn positional_count(
         return None;
     }
     let summary = decode(property, field, rows)?;
-    let p = MaskPredicate::prepare(&summary, predicate)?;
+    let p = MaskPredicate::prepare(&summary.terms, predicate)?;
     let masks = summary.masks?;
     if masks.len() > MAX_MASKS {
         return None;
