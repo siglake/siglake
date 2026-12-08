@@ -7,7 +7,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::{create_udf, ColumnarValue, Volatility};
 use datafusion::prelude::SessionContext;
-use siglake_core::full_text::{fold, words};
+use siglake_core::full_text::{words, Phrase};
 use std::sync::Arc;
 
 pub(super) fn register(ctx: &SessionContext) {
@@ -56,62 +56,16 @@ fn finish(args: &[ColumnarValue], result: ArrayRef) -> Result<ColumnarValue> {
     }
 }
 
-/// Match contiguous words and count overlapping occurrences. The prefix table
-/// lets each row be scored in a single pass, including repeated query terms.
-struct Phrase {
-    tokens: Vec<String>,
-    prefix: Vec<usize>,
-}
-
-impl Phrase {
-    fn new(literal: &str) -> Result<Self> {
-        let tokens: Vec<_> = words(literal).map(|w| fold(w).into_owned()).collect();
-        if tokens.is_empty() {
-            return Err(DataFusionError::Execution(
-                "text_frequency requires at least one query word".into(),
-            ));
-        }
-        let mut prefix = vec![0; tokens.len()];
-        let mut matched = 0;
-        for i in 1..tokens.len() {
-            while matched > 0 && tokens[i] != tokens[matched] {
-                matched = prefix[matched - 1];
-            }
-            if tokens[i] == tokens[matched] {
-                matched += 1;
-            }
-            prefix[i] = matched;
-        }
-        Ok(Self { tokens, prefix })
-    }
-
-    fn frequency(&self, text: &str) -> i64 {
-        let mut count = 0;
-        let mut matched = 0;
-        for token in words(text) {
-            let token = fold(token);
-            while matched > 0 && token != self.tokens[matched] {
-                matched = self.prefix[matched - 1];
-            }
-            if token == self.tokens[matched] {
-                matched += 1;
-            }
-            if matched == self.tokens.len() {
-                count += 1;
-                matched = self.prefix[matched - 1];
-            }
-        }
-        count
-    }
-}
-
 fn text_frequency(args: &[ColumnarValue]) -> Result<ColumnarValue> {
     let ColumnarValue::Scalar(literal) = &args[1] else {
         return Err(DataFusionError::Execution(
             "text_frequency requires a literal search phrase".into(),
         ));
     };
-    let phrase = Phrase::new(&query_scalar_string(literal, "text_frequency")?)?;
+    let phrase =
+        Phrase::new(&query_scalar_string(literal, "text_frequency")?).ok_or_else(|| {
+            DataFusionError::Execution("text_frequency requires at least one query word".into())
+        })?;
     let arrays = ColumnarValue::values_to_arrays(&args[..1])?;
     let values = arrays[0].as_string::<i32>();
     let scores = Int64Array::from_iter(values.iter().map(|v| v.map(|s| phrase.frequency(s))));
@@ -208,7 +162,7 @@ mod tests {
                 .frequency(&("z ".repeat(80) + "K É")),
             1
         );
-        assert!(Phrase::new("...").is_err());
+        assert!(Phrase::new("...").is_none());
     }
 
     #[tokio::test]

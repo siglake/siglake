@@ -98,25 +98,31 @@ impl Phrase {
         false
     }
 
-    pub fn matches(&self, text: &str) -> bool {
+    fn occurrences<'a>(&'a self, text: &'a str) -> impl Iterator<Item = ()> + 'a {
         let mut matched = 0;
-        for word in words(text) {
-            let folded = (!word.is_ascii()).then(|| fold(word));
-            let eq = |term: &str| match &folded {
-                Some(value) => value.as_ref() == term,
-                None => word.eq_ignore_ascii_case(term),
-            };
+        words(text).filter_map(move |word| {
+            let eq = |term: &str| Self::word_matches(word, term, false);
             while matched > 0 && !eq(&self.terms[matched]) {
                 matched = self.prefix[matched - 1];
             }
             if eq(&self.terms[matched]) {
                 matched += 1;
                 if matched == self.terms.len() {
-                    return true;
+                    matched = self.prefix[matched - 1];
+                    return Some(());
                 }
             }
-        }
-        false
+            None
+        })
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        self.occurrences(text).next().is_some()
+    }
+
+    /// Count every contiguous occurrence, including overlaps.
+    pub fn frequency(&self, text: &str) -> i64 {
+        self.occurrences(text).count() as i64
     }
 }
 
