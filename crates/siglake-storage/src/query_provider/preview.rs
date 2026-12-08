@@ -66,6 +66,39 @@ fn prefix_for_population(rows: u64, matches: u64, take: usize, maximum: usize) -
     (bound <= maximum).then_some(bound)
 }
 
+/// Stop evaluating the original row predicate once enough physical rows have matched.
+/// A short sample cannot satisfy the limit and leaves execution to the full scan.
+fn filter_sample(
+    sample: &RecordBatch,
+    take: usize,
+    mut filter: impl FnMut(&RecordBatch) -> datafusion::common::Result<RecordBatch>,
+) -> datafusion::common::Result<Vec<RecordBatch>> {
+    let mut result = Vec::new();
+    let mut offset = 0;
+    let mut retained = 0;
+    let mut batch_size = take.max(512);
+    while offset < sample.num_rows() {
+        let size = batch_size.min(sample.num_rows() - offset);
+        let matches = filter(&sample.slice(offset, size))?;
+        offset += size;
+        let keep = matches.num_rows().min(take - retained);
+        if keep > 0 {
+            result.push(matches.slice(0, keep));
+            retained += keep;
+            if retained == take {
+                return Ok(result);
+            }
+        }
+        // Use observed selectivity to avoid calling the expression for many tiny batches.
+        batch_size = if retained == 0 {
+            sample.num_rows() - offset
+        } else {
+            (offset * (take - retained)).div_ceil(retained).max(512)
+        };
+    }
+    Ok(Vec::new())
+}
+
 impl SiglakeStaticTableProvider {
     /// Choose a complete Parquet task with no deletes. Prefer the smallest eligible
     /// file to limit the offset index and footer required for random row selection.
@@ -141,22 +174,16 @@ impl SiglakeStaticTableProvider {
                     if rows <= maximum
                         && decoded.saturating_mul(2).saturating_add(rows.div_ceil(8)) <= byte_limit
                     {
-                        let filtered = filter(&batch).map_err(|e| {
+                        let batches = filter_sample(&batch, take, &mut filter).map_err(|e| {
                             iceberg::Error::new(
                                 iceberg::ErrorKind::Unexpected,
                                 "sample predicate failed",
                             )
                             .with_source(e)
                         })?;
-                        let full = filtered.num_rows() >= take;
                         metrics::counter!("siglake_file_preview_samples_total",
-                            "outcome" => if full { "full" } else { "short" })
+                            "outcome" => if batches.is_empty() { "short" } else { "full" })
                         .increment(1);
-                        let batches = if full {
-                            vec![filtered.slice(0, take)]
-                        } else {
-                            Vec::new()
-                        };
                         return Ok((
                             planning,
                             Some(FilePreview {
@@ -240,6 +267,49 @@ impl SiglakeStaticTableProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sample_filter_stops_at_limit_and_discards_short_results() {
+        use arrow::array::{BooleanArray, Int32Array};
+        let sample = RecordBatch::try_from_iter([(
+            "row",
+            Arc::new(Int32Array::from_iter_values(0..4000)) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let mut examined = 0;
+        let mut apply = |batch: &RecordBatch| {
+            examined += batch.num_rows();
+            let rows = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let mask = BooleanArray::from_iter(rows.iter().map(|row| row.map(|r| r % 7 == 0)));
+            Ok(arrow::compute::filter_record_batch(batch, &mask)?)
+        };
+        let batches = filter_sample(&sample, 100, &mut apply).unwrap();
+        let result: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(result, (0..700).step_by(7).collect::<Vec<_>>());
+        assert!(examined < sample.num_rows());
+        assert!(filter_sample(&sample, 100, |b| Ok(b.slice(0, 0)))
+            .unwrap()
+            .is_empty());
+        assert!(filter_sample(&sample, 100, |b| Ok(b.slice(0, 1)))
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn density_guides_rare_conjunctions_under_the_scan_budget() {
         assert_eq!(
