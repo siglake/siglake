@@ -32,7 +32,7 @@ pub fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("SIGLAKE_RANK_SIGNATURES").is_ok_and(|v| v == "1"))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Builder {
     partitions: Option<equality::Builder>,
     words: Vec<String>,
@@ -41,7 +41,7 @@ pub(super) struct Builder {
     members: Vec<Members>,
     rows: u64,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 struct Members {
     count: u64,
     examples: Vec<u64>,
@@ -68,6 +68,46 @@ fn select_vocabulary<'a>(
     selected.extend(ranked.iter().take(limit).map(|entry| entry.0));
     ranked.sort_unstable_by_key(|&(word, _, distinct)| (std::cmp::Reverse(distinct), word));
     selected.extend(ranked.iter().take(limit).map(|entry| entry.0));
+}
+
+/// Preserve the original file summary if additional words consume a file budget.
+#[derive(Default)]
+pub(super) struct LateWords {
+    consumed: usize,
+    pub(super) expanded: Option<Builder>,
+}
+
+impl LateWords {
+    pub(super) fn add(
+        &mut self,
+        seed: &Builder,
+        source: &[String],
+        terms: &HashMap<String, Occurrences>,
+        classes: Option<&ClassBuilder>,
+        indexed: u32,
+        physical: u32,
+    ) -> Option<()> {
+        if let Some(new) = source.get(self.consumed..) {
+            self.consumed = source.len();
+            for word in new {
+                let current = self.expanded.as_ref().unwrap_or(seed);
+                if current.words.len() == WORDS || current.words.iter().any(|s| s == word) {
+                    continue;
+                }
+                self.expanded
+                    .get_or_insert_with(|| seed.clone())
+                    .words
+                    .push(word.clone());
+            }
+        }
+        if let Some(expanded) = &mut self.expanded {
+            expanded.add(terms, classes, indexed, physical)?;
+        }
+        Some(())
+    }
+    pub(super) fn finish(self, tokens: Option<u64>) -> Option<Vec<u8>> {
+        self.expanded?.finish(tokens)
+    }
 }
 
 impl Builder {
@@ -472,6 +512,67 @@ mod tests {
         let mut numbers = Vec::new();
         select_vocabulary(&mut ranked, 1, &mut numbers);
         assert_eq!(numbers, ["100", "200"]);
+    }
+
+    #[test]
+    fn late_vocabulary_keeps_the_seed_scores_and_prior_absence() {
+        let mut writer = PositionWriter::new(4096);
+        writer.signatures = Some(Builder::default());
+        writer.late_words = Some(LateWords::default());
+        writer.presence = Some(super::super::presence::Summary::default());
+        writer.push("blue red");
+        writer.push("blue blue");
+        writer.finish_group(2);
+        writer.push("rare blue");
+        writer.push("rare red");
+        writer.finish_group(2);
+        let bytes = writer.finish().unwrap().signatures.unwrap();
+        let summary = Signatures::decode(&bytes, &checksum(&bytes), 4).unwrap();
+        assert_eq!(
+            summary.word_statistics("blue").unwrap().document_frequency,
+            3
+        );
+        assert_eq!(
+            summary.word_statistics("rare").unwrap().document_frequency,
+            2
+        );
+        assert_eq!(summary.word_statistics("rare").unwrap().max_tf, 1);
+        assert_eq!(
+            summary.pair_count(&["rare".into(), "blue".into()], 0),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn late_words_keep_the_selected_category_across_later_groups() {
+        let mut writer = PositionWriter::new(4096);
+        writer.signatures = Some(Builder::default());
+        writer.presence = Some(super::super::presence::Summary::default());
+        writer.late_words = Some(LateWords::default());
+        writer.set_rank_equality(7);
+        for (text, categories) in [
+            ("early", ["a", "b"]),
+            ("late", ["a", "b"]),
+            ("late", ["b", "a"]),
+        ] {
+            writer.capture_rank_equality(categories.into_iter().map(Some));
+            writer.push(text);
+            writer.push(text);
+            writer.finish_group(2);
+        }
+        let bytes = writer.finish().unwrap().signatures.unwrap();
+        let summary = Signatures::decode(&bytes, &checksum(&bytes), 6).unwrap();
+        let query = RankQuery::Word("late".into());
+        let mut corpus = Corpus {
+            documents: 6,
+            tokens: 6,
+            ..Default::default()
+        };
+        corpus.document_frequency.insert("late".into(), 4);
+        let hits = summary
+            .equality_top_k(&query, &query.lookups(), &corpus, 0, 100, 7, "a")
+            .unwrap();
+        assert_eq!(hits.iter().map(|h| h.row).collect::<Vec<_>>(), [2, 5]);
     }
 
     #[test]

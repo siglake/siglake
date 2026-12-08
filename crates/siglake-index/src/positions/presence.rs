@@ -137,6 +137,11 @@ impl Summary {
         }
     }
 
+    /// Words whose first occurrence was proved to be after the initial group.
+    pub(super) fn late_words(&self) -> &[String] {
+        &self.words[self.seed_len..]
+    }
+
     pub fn encode(&self, field: i32) -> Option<String> {
         if field <= 0 || self.rows == 0 || self.words.is_empty() {
             return None;

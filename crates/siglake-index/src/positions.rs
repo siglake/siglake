@@ -85,6 +85,7 @@ impl Occurrences {
 }
 
 pub struct PositionWriter {
+    late_words: Option<signatures::LateWords>,
     signatures: Option<signatures::Builder>,
     segments: SegmentedWriter,
     groups: Vec<Group>,
@@ -109,6 +110,8 @@ impl PositionWriter {
 
     pub fn new(block_bytes: usize) -> Self {
         Self {
+            late_words: std::env::var("SIGLAKE_RANK_LATE_WORDS").is_ok_and(|v| v == "1")
+                .then(signatures::LateWords::default),
             signatures: signatures::enabled().then(signatures::Builder::default),
             segments: if std::env::var("SIGLAKE_POSITIONAL_SPLIT_STREAMS").is_ok_and(|v| v == "1") {
                 SegmentedWriter::new_position_streams(block_bytes)
@@ -138,8 +141,13 @@ impl PositionWriter {
     }
     /// Supply exactly one scalar category per physical input row.
     pub fn capture_rank_equality<'a>(&mut self, values: impl Iterator<Item = Option<&'a str>>) {
-        if let Some(summary) = &mut self.signatures {
-            summary.capture_equality(values);
+        let Some(seed) = &mut self.signatures else { return; };
+        if let Some(expanded) = self.late_words.as_mut().and_then(|late| late.expanded.as_mut()) {
+            let values: Vec<_> = values.collect();
+            expanded.capture_equality(values.iter().copied());
+            seed.capture_equality(values.into_iter());
+        } else {
+            seed.capture_equality(values);
         }
     }
 
@@ -302,6 +310,12 @@ impl PositionWriter {
                 self.phrase_builder = None;
             }
         }
+        if let (Some(late), Some(seed)) = (&mut self.late_words, &self.signatures) {
+            let words = self.presence.as_ref().map_or(&[][..], presence::Summary::late_words);
+            if late.add(seed, words, &self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
+                self.late_words = None;
+            }
+        }
         if let Some(summary) = self.signatures.as_mut() {
             if summary.add(&self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
                 self.signatures = None;
@@ -359,7 +373,7 @@ impl PositionWriter {
                 let tokens = self.groups.iter().try_fold(0u64, |total, group| {
                     total.checked_add(group.tokens?)
                 });
-                s.finish(tokens)
+                self.late_words.take().and_then(|late| late.finish(tokens)).or_else(|| s.finish(tokens))
             }),
             layout: self.groups,
             bytes: if self.attachments.is_empty() {

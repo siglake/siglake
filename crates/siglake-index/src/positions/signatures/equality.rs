@@ -7,19 +7,20 @@ const MAX_VALUES: usize = 128;
 const MAX_EXTRA: usize = 131072;
 const MAX_GROUP_ROWS: usize = 1048576;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Partition {
     field: i32,
     values: Vec<String>,
     patterns: Vec<Pattern>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Pattern {
     One(u8),
     Mixed(BTreeMap<u8, Members>),
 }
 
+#[derive(Clone)]
 pub(super) struct Builder {
     partition: Partition,
     codes: HashMap<String, u8>,
