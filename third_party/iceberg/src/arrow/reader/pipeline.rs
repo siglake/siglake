@@ -59,7 +59,7 @@ impl ArrowReader {
 
     /// Read a sorted, unique set of physical rows from a complete immutable
     /// file. Use the ordinary schema/field-ID, projection and page readers.
-    pub fn read_file_rows(self, task: FileScanTask, rows: Vec<u64>) -> Result<ScanResult> {
+    pub fn read_file_rows(mut self, task: FileScanTask, rows: Vec<u64>) -> Result<ScanResult> {
         if task.record_count.is_none()
             || task.start != 0
             || task.length != task.file_size_in_bytes
@@ -78,6 +78,9 @@ impl ArrowReader {
                 "invalid file row selection",
             ));
         }
+        // Physical row selections use page offsets. No column value predicate
+        // can consume page-level min/max values on this path.
+        self.parquet_read_options.preload_column_index = false;
         self.read_with_ordinals(
             Box::pin(futures::stream::iter([Ok(task)])),
             Some(rows.into()),
