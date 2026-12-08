@@ -1315,6 +1315,16 @@ impl ArrowReader {
         })
     }
 
+    /// Resolve an exact count from the bound file frequency property without any object reads.
+    pub fn catalog_frequency_count(
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+    ) -> Option<u64> {
+        let (property, field, rows) = Self::position_summary(task, column)?;
+        siglake_index::frequent::positional_count(property, field, rows, predicate)
+    }
+
     /// Count strict full-stream word matches for an entire immutable data file.
     pub async fn positional_count(
         file_io: &FileIO,
@@ -1323,9 +1333,7 @@ impl ArrowReader {
         predicate: &siglake_index::positions::Predicate,
         cache_bypass: bool,
     ) -> Result<Option<u64>> {
-        if let Some(n) = Self::position_summary(task, column).and_then(|(property, field, rows)| {
-            siglake_index::frequent::positional_count(property, field, rows, predicate)
-        }) {
+        if let Some(n) = Self::catalog_frequency_count(task, column, predicate) {
             return Ok(Some(n));
         }
         use siglake_index::positions::{phrases, presence};

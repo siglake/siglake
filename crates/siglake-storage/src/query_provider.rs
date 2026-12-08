@@ -55,6 +55,7 @@ use siglake_bloom::Tokenizer;
 mod preview;
 mod ranked;
 mod ranked_prefix;
+mod wildcard_count;
 use crate::index_manager::{loaded_table_index_config, text_field_tokenizers};
 pub use preview::FilePreview;
 
@@ -2449,6 +2450,7 @@ pub struct IndexedTermCount {
     pub files: u64,
     pub examined: u64,
     pub data_bytes: u64,
+    pub scan: iceberg::arrow::ScanMetrics,
     pub io: iceberg::io::read_observability::ScopedReads,
 }
 
@@ -2491,11 +2493,29 @@ impl SiglakeStaticTableProvider {
                 siglake_index::positions::BLOB_TYPE
             }
         };
-        let Some(tasks) = self.complete_index_tasks(column, blob_type).await? else {
+        // A leading wildcard may span the entire word dictionary. Preserve verified
+        // file counts when only a subset of immutable files needs a body scan.
+        let wide_pattern = match predicate {
+            FileTextPredicate::Positions(text @ siglake_index::positions::Predicate::Pattern(p))
+                if p.leading().is_empty() =>
+            {
+                Some((text, p))
+            }
+            _ => None,
+        };
+        let Some(tasks) = self.index_tasks(column, blob_type, wide_pattern.is_none()).await? else {
             return Ok(None);
         };
         let files = tasks.len() as u64;
         let file_io = self.table.file_io();
+        if let Some((text, pattern)) = wide_pattern {
+            if let Some(count) =
+                wildcard_count::count(file_io, &tasks, column, text, pattern, bypass_reader_caches)
+                    .await?
+            {
+                return Ok(Some(count));
+            }
+        }
         use crate::field_filter::{count_filtered_file, FilteredCount};
         let (result, mut io) = iceberg::io::read_observability::observe_reads(async {
             let mut counts = futures::stream::iter(tasks.into_iter().map(|task| async move {
@@ -2568,6 +2588,7 @@ impl SiglakeStaticTableProvider {
                 files,
                 examined: r.examined,
                 data_bytes: r.data,
+                scan: Default::default(),
                 io,
             }
         }))
@@ -2659,6 +2680,15 @@ impl SiglakeStaticTableProvider {
         column: &str,
         blob_type: &str,
     ) -> Result<Option<Vec<FileScanTask>>> {
+        self.index_tasks(column, blob_type, true).await
+    }
+
+    async fn index_tasks(
+        &self,
+        column: &str,
+        blob_type: &str,
+        require_every_index: bool,
+    ) -> Result<Option<Vec<FileScanTask>>> {
         let mut scan = self.table.scan().select([column]);
         if let Some(id) = self.snapshot_id {
             scan = scan.snapshot_id(id);
@@ -2671,10 +2701,11 @@ impl SiglakeStaticTableProvider {
             .await?;
         if tasks.iter().any(|task| {
             !task.deletes.is_empty()
-                || !task.statistics_blobs.iter().any(|r| {
-                    r.blob_type == blob_type
-                        && r.properties.get("column").is_some_and(|v| v == column)
-                })
+                || (require_every_index
+                    && !task.statistics_blobs.iter().any(|r| {
+                        r.blob_type == blob_type
+                            && r.properties.get("column").is_some_and(|v| v == column)
+                    }))
         }) {
             return Ok(None);
         }

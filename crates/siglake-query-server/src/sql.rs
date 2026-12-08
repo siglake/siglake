@@ -8402,7 +8402,10 @@ async fn try_indexed_count_records(
         .indexed_term_count(column, &predicate, bypass)
         .await
         .ok()??;
+    use std::sync::atomic::Ordering::Relaxed;
     let rows = i64::try_from(count.rows).ok()?;
+    let scan = count.scan.scan_counters();
+    let files_read = scan.files_read.load(Relaxed);
     let bytes = count.io.index + count.io.footer + count.io.other + count.data_bytes;
     Some(crate::format::RecordsResponse {
         columns: vec![output.clone()],
@@ -8413,7 +8416,9 @@ async fn try_indexed_count_records(
         cost: Some(cost),
         stats: Some(crate::format::ScanStats {
             served_by: Some(
-                if matches!(
+                if files_read > 0 {
+                    "indexed_wildcard_and_scan"
+                } else if matches!(
                     predicate,
                     siglake_storage::FileTextPredicate::FilteredPositions { .. }
                 ) {
@@ -8427,6 +8432,10 @@ async fn try_indexed_count_records(
             bytes_scanned: bytes,
             scan: Some(Box::new(crate::format::ScanDetail {
                 files_planned: count.files,
+                files_read,
+                row_groups_considered: scan.row_groups_considered.load(Relaxed),
+                row_groups_read: scan.row_groups_read.load(Relaxed),
+                bytes_data_requested: scan.bytes_data_requested.load(Relaxed),
                 bytes_index: count.io.index,
                 bytes_footer: count.io.footer,
                 bytes_other: count.io.other,
