@@ -380,6 +380,11 @@ impl<'a> SnapshotProducer<'a> {
                 builder.build()
             }
         });
+        let codec = if retained.is_empty() {
+            apache_avro::Codec::Null
+        } else {
+            apache_avro::Codec::Deflate(Default::default())
+        };
         let mut writer = self.new_manifest_writer(ManifestContentType::Data)?;
         for entry in retained {
             writer.add_existing_entry(entry.as_ref().clone())?;
@@ -387,7 +392,7 @@ impl<'a> SnapshotProducer<'a> {
         for entry in manifest_entries {
             writer.add_entry(entry)?;
         }
-        writer.write_manifest_file().await
+        writer.write_manifest_with_codec(codec).await
     }
 
     /// Fold a bounded set of small, live-only manifests into the new append
@@ -415,7 +420,12 @@ impl<'a> SnapshotProducer<'a> {
                         .is_some_and(|(a, e)| u64::from(a) + u64::from(e) <= 256)
             })
             .collect();
-        if candidates.len() < 8 {
+        // A small set of same-partition manifests is cheap to combine and can
+        // otherwise impose several cold object reads on every query.
+        let small_set = candidates.len() < 8;
+        if candidates.len() < 3
+            || (small_set && candidates.iter().map(|m| m.manifest_length).sum::<i64>() > 64 * 1024)
+        {
             return Vec::new();
         }
         candidates.sort_unstable_by_key(|m| (m.manifest_length, &m.manifest_path));
@@ -446,6 +456,19 @@ impl<'a> SnapshotProducer<'a> {
                 return Vec::new();
             }
             entries.extend(m.entries().iter().cloned());
+        }
+        if small_set {
+            let partition = self.added_data_files[0].partition();
+            if self
+                .added_data_files
+                .iter()
+                .any(|file| file.partition() != partition)
+                || entries
+                    .iter()
+                    .any(|entry| entry.data_file().partition() != partition)
+            {
+                return Vec::new();
+            }
         }
         manifests.retain(|m| !packed.contains(&m.manifest_path));
         entries

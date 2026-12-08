@@ -413,6 +413,13 @@ mod tests {
         for (snapshot, files) in history {
             let list = table.manifest_list_reader(&snapshot).load().await.unwrap();
             assert!(list.entries().iter().any(|m| m.manifest_path == tombstones));
+            if files.len() == 3 {
+                assert_eq!(
+                    list.entries().len(),
+                    2,
+                    "one packed data manifest and one tombstone"
+                );
+            }
             if files.len() == 10 {
                 assert!(list.entries().len() < 6);
             }

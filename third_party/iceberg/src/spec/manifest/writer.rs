@@ -19,7 +19,7 @@ use std::cmp::min;
 use std::future::Future;
 use std::pin::Pin;
 
-use apache_avro::{Writer as AvroWriter, to_value};
+use apache_avro::{Codec, Writer as AvroWriter, to_value};
 use bytes::Bytes;
 use itertools::Itertools;
 use serde_json::to_vec;
@@ -439,7 +439,11 @@ impl ManifestWriter {
     }
 
     /// Write manifest file and return it.
-    pub async fn write_manifest_file(mut self) -> Result<ManifestFile> {
+    pub async fn write_manifest_file(self) -> Result<ManifestFile> {
+        self.write_manifest_with_codec(Codec::Null).await
+    }
+
+    pub(crate) async fn write_manifest_with_codec(mut self, codec: Codec) -> Result<ManifestFile> {
         // Create the avro writer
         let partition_type = self
             .metadata
@@ -451,7 +455,7 @@ impl ManifestWriter {
             // Manifest schema did not change between V2 and V3
             FormatVersion::V2 | FormatVersion::V3 => manifest_schema_v2(&partition_type)?,
         };
-        let mut avro_writer = AvroWriter::new(&avro_schema, Vec::new());
+        let mut avro_writer = AvroWriter::with_codec(&avro_schema, Vec::new(), codec);
         avro_writer.add_user_metadata(
             "schema".to_string(),
             to_vec(table_schema).map_err(|err| {
