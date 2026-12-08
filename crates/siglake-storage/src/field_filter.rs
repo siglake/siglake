@@ -294,3 +294,77 @@ mod tests {
         );
     }
 }
+
+#[derive(Default)]
+pub(crate) struct FilteredCount {
+    pub count: u64,
+    pub examined: u64,
+    pub reads: u64,
+    pub index: u64,
+    pub footer: u64,
+    pub data: u64,
+    pub other: u64,
+}
+
+pub(crate) async fn count_filtered_file(
+    io: &FileIO,
+    task: &FileScanTask,
+    column: &str,
+    text: &siglake_index::positions::Predicate,
+    filters: &[FieldFilter],
+    bypass: bool,
+) -> Result<Option<FilteredCount>> {
+    use iceberg::arrow::ArrowReader;
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(scope) = coverage(task, filters) else {
+        return Ok(None);
+    };
+    let mut result = FilteredCount::default();
+    let FileCoverage::Residual(_) = scope else {
+        if matches!(scope, FileCoverage::All) {
+            let Some(count) = ArrowReader::positional_count(io, task, column, text, bypass).await?
+            else {
+                return Ok(None);
+            };
+            result.count = count;
+        }
+        return Ok(Some(result));
+    };
+    let Some(layout) = ArrowReader::position_layout(io, task, column, bypass).await? else {
+        return Ok(None);
+    };
+    for group in 0..layout.len() {
+        let Some(matched) =
+            ArrowReader::position_matching_rows(io, task, column, group, text, 4_194_304, bypass)
+                .await?
+        else {
+            return Ok(None);
+        };
+        let mut ordinals = Vec::new();
+        for (i, mut bits) in matched.words.into_iter().enumerate() {
+            while bits != 0 {
+                ordinals
+                    .push(matched.first_row + (i * 64) as u64 + u64::from(bits.trailing_zeros()));
+                bits &= bits - 1;
+            }
+        }
+        result.examined += ordinals.len() as u64;
+        // The independent Parquet scan reports all worker reads. Isolate the
+        // projection so its synchronous reads cannot also enter the caller's scope.
+        let (projected, _) = iceberg::io::read_observability::observe_reads(
+            filter_file_rows_with_metrics(io, task, &ordinals, filters, bypass),
+        )
+        .await;
+        let Some((survivors, metrics)) = projected? else {
+            return Ok(None);
+        };
+        let c = metrics.scan_counters();
+        result.count += survivors.len() as u64;
+        result.reads += c.object_store_reads.load(Relaxed);
+        result.index += c.bytes_index.load(Relaxed);
+        result.footer += c.bytes_footer.load(Relaxed);
+        result.data += c.bytes_data.load(Relaxed);
+        result.other += c.bytes_other.load(Relaxed);
+    }
+    Ok(Some(result))
+}

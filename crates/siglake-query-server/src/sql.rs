@@ -8168,8 +8168,92 @@ fn indexed_count_predicate(
     if scan.fetch.is_some() || !scan.filters.is_empty() {
         return None;
     }
-    let (column, predicate) = indexed_filter(&f.predicate)?;
+    let (column, predicate) = indexed_filter(&f.predicate)
+        .or_else(|| indexed_filtered_fields(&f.predicate, f.input.schema()))?;
     Some((scan, column, predicate))
+}
+
+fn indexed_filtered_fields<'a>(
+    expr: &'a Expr,
+    schema: &DFSchema,
+) -> Option<(&'a str, siglake_storage::FileTextPredicate)> {
+    use datafusion::common::ExprSchema;
+    use datafusion::logical_expr::Operator;
+    use datafusion::scalar::ScalarValue;
+    use siglake_storage::{FieldFilter, FileTextPredicate};
+    use std::ops::Bound;
+    fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        if let Expr::BinaryExpr(b) = expr {
+            if b.op == Operator::And {
+                conjuncts(&b.left, out);
+                conjuncts(&b.right, out);
+                return;
+            }
+        }
+        out.push(expr);
+    }
+    let mut parts = Vec::new();
+    conjuncts(expr, &mut parts);
+    let mut terms = None;
+    let mut filters = Vec::new();
+    for part in parts {
+        if let Some((column, FileTextPredicate::Positions(text))) = indexed_filter(part) {
+            if terms.replace((column, text)).is_some() {
+                return None;
+            }
+            continue;
+        }
+        if let Expr::BinaryExpr(b) = part {
+            if b.op == Operator::Eq {
+                let (column, value) = match (&*b.left, &*b.right) {
+                    (Expr::Column(c), Expr::Literal(ScalarValue::Utf8(Some(v)), _))
+                    | (Expr::Literal(ScalarValue::Utf8(Some(v)), _), Expr::Column(c)) => (c, v),
+                    _ => return None,
+                };
+                if schema.field_from_column(column).ok()?.data_type() != &DataType::Utf8 {
+                    return None;
+                }
+                filters.push(FieldFilter::Utf8Equals {
+                    column: column.name.clone(),
+                    value: value.clone(),
+                });
+                continue;
+            }
+        }
+        // This count path resolves fixed literals. A volatile or session-aware
+        // time expression belongs to the normal DataFusion evaluation.
+        use datafusion::common::tree_node::TreeNode;
+        if part
+            .exists(|e| Ok(matches!(e, Expr::ScalarFunction(_))))
+            .ok()?
+        {
+            return None;
+        }
+        let columns = part.column_refs();
+        if columns.len() != 1 {
+            return None;
+        }
+        let column = columns.into_iter().next()?;
+        let bounds = extract_exact_time_bounds_from_expr(part, schema)?;
+        let start = match bounds.start {
+            Some(t) => Bound::Included(t.timestamp_nanos_opt()?),
+            None => Bound::Unbounded,
+        };
+        let end = match bounds.end {
+            Some(t) => Bound::Excluded(t.timestamp_nanos_opt()?),
+            None => Bound::Unbounded,
+        };
+        filters.push(FieldFilter::TimestampRange {
+            column: column.name.clone(),
+            start,
+            end,
+        });
+    }
+    let (column, text) = terms?;
+    (!filters.is_empty()).then_some((
+        column,
+        FileTextPredicate::FilteredPositions { text, filters },
+    ))
 }
 
 fn indexed_filter(expr: &Expr) -> Option<(&str, siglake_storage::FileTextPredicate)> {
@@ -8307,7 +8391,7 @@ async fn try_indexed_count_records(
         .await
         .ok()??;
     let rows = i64::try_from(count.rows).ok()?;
-    let bytes = count.io.index + count.io.footer + count.io.other;
+    let bytes = count.io.index + count.io.footer + count.io.other + count.data_bytes;
     Some(crate::format::RecordsResponse {
         columns: vec![output.clone()],
         row_count: 1,
@@ -8316,13 +8400,25 @@ async fn try_indexed_count_records(
         max_rows: None,
         cost: Some(cost),
         stats: Some(crate::format::ScanStats {
-            served_by: Some("segmented_term_count".into()),
+            served_by: Some(
+                if matches!(
+                    predicate,
+                    siglake_storage::FileTextPredicate::FilteredPositions { .. }
+                ) {
+                    "filtered_position_count"
+                } else {
+                    "segmented_term_count"
+                }
+                .into(),
+            ),
+            rows_scanned: count.examined,
             bytes_scanned: bytes,
             scan: Some(Box::new(crate::format::ScanDetail {
                 files_planned: count.files,
                 bytes_index: count.io.index,
                 bytes_footer: count.io.footer,
                 bytes_other: count.io.other,
+                bytes_data: count.data_bytes,
                 object_store_reads: count.io.reads,
                 fetched_bytes: bytes,
                 ..Default::default()
@@ -16726,6 +16822,13 @@ mod tests {
                 ..
             }
         ));
+        let filtered=ctx.sql("SELECT count(*) FROM events WHERE word_any(raw,'red blue') AND host='a' AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'").await.unwrap();
+        let (_, _, siglake_storage::FileTextPredicate::FilteredPositions { filters, .. }) =
+            indexed_count_predicate(filtered.logical_plan()).unwrap()
+        else {
+            panic!("expected filtered positions")
+        };
+        assert_eq!(filters.len(), 2);
         let compound=ctx.sql("SELECT count(*) FROM events WHERE word_phrase(raw, 'a b') OR word_any(raw, 'error')").await.unwrap();
         assert!(matches!(
             indexed_count_predicate(compound.logical_plan()).unwrap().2,

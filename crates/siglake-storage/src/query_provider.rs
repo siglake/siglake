@@ -2434,12 +2434,18 @@ pub enum FileTextPredicate {
         require_all: bool,
     },
     Positions(siglake_index::positions::Predicate),
+    FilteredPositions {
+        text: siglake_index::positions::Predicate,
+        filters: Vec<crate::FieldFilter>,
+    },
 }
 
 /// Exact count and the sidecar IO observed while evaluating it.
 pub struct IndexedTermCount {
     pub rows: u64,
     pub files: u64,
+    pub examined: u64,
+    pub data_bytes: u64,
     pub io: iceberg::io::read_observability::ScopedReads,
 }
 
@@ -2478,16 +2484,19 @@ impl SiglakeStaticTableProvider {
                 }
                 siglake_index::segmented::SEGMENTED_V2_BLOB_TYPE
             }
-            FileTextPredicate::Positions(_) => siglake_index::positions::BLOB_TYPE,
+            FileTextPredicate::Positions(_) | FileTextPredicate::FilteredPositions { .. } => {
+                siglake_index::positions::BLOB_TYPE
+            }
         };
         let Some(tasks) = self.complete_index_tasks(column, blob_type).await? else {
             return Ok(None);
         };
         let files = tasks.len() as u64;
         let file_io = self.table.file_io();
-        let (rows, io) = iceberg::io::read_observability::observe_reads(async {
+        use crate::field_filter::{count_filtered_file, FilteredCount};
+        let (result, mut io) = iceberg::io::read_observability::observe_reads(async {
             let mut counts = futures::stream::iter(tasks.into_iter().map(|task| async move {
-                match predicate {
+                let count = match predicate {
                     FileTextPredicate::DefaultTerms { terms, require_all } => {
                         iceberg::arrow::ArrowReader::segmented_term_count(
                             file_io,
@@ -2497,32 +2506,68 @@ impl SiglakeStaticTableProvider {
                             *require_all,
                             bypass_reader_caches,
                         )
-                        .await
+                        .await?
                     }
-                    FileTextPredicate::Positions(predicate) => {
+                    FileTextPredicate::Positions(text) => {
                         iceberg::arrow::ArrowReader::positional_count(
                             file_io,
                             &task,
                             column,
-                            predicate,
+                            text,
+                            bypass_reader_caches,
+                        )
+                        .await?
+                    }
+                    FileTextPredicate::FilteredPositions { text, filters } => {
+                        return count_filtered_file(
+                            file_io,
+                            &task,
+                            column,
+                            text,
+                            filters,
                             bypass_reader_caches,
                         )
                         .await
                     }
-                }
+                };
+                Ok(count.map(|count| FilteredCount {
+                    count,
+                    ..Default::default()
+                }))
             }))
             .buffer_unordered(8);
-            let mut sum = 0u64;
-            while let Some(n) = counts.try_next().await? {
-                let Some(next) = n.and_then(|n| sum.checked_add(n)) else {
+            let mut sum = FilteredCount::default();
+            while let Some(part) = counts.try_next().await? {
+                let Some(p) = part else { return Ok(None) };
+                let Some(n) = sum.count.checked_add(p.count) else {
                     return Ok(None);
                 };
-                sum = next;
+                sum.count = n;
+                sum.examined += p.examined;
+                sum.reads += p.reads;
+                sum.index += p.index;
+                sum.footer += p.footer;
+                sum.other += p.other;
+                sum.data += p.data;
             }
-            Ok::<_, iceberg::Error>(Some(sum))
+            Ok::<_, anyhow::Error>(Some(sum))
         })
         .await;
-        Ok(rows?.map(|rows| IndexedTermCount { rows, files, io }))
+        let result = result
+            .map_err(|e| iceberg::Error::new(iceberg::ErrorKind::Unexpected, e.to_string()))?;
+        Ok(result.map(|r| {
+            io.reads += r.reads;
+            io.footer += r.footer;
+            io.index += r.index;
+            io.other += r.other;
+            IndexedTermCount {
+                rows: r.count,
+                files,
+                examined: r.examined,
+                data_bytes: r.data,
+                io,
+            }
+        }))
     }
 
     /// All immutable delete-free data files for this snapshot and word column,
