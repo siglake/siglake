@@ -122,6 +122,7 @@ pub struct ArrowFileReader {
     r: Box<dyn FileRead>,
     scan_metrics: ScanMetrics,
     current_phase: ObjectStoreReadPhase,
+    footer_suffix: Option<(u64, Bytes)>,
 }
 
 impl ArrowFileReader {
@@ -133,6 +134,7 @@ impl ArrowFileReader {
             r,
             scan_metrics: ScanMetrics::default(),
             current_phase: ObjectStoreReadPhase::Data,
+            footer_suffix: None,
         }
     }
 
@@ -201,6 +203,7 @@ impl ArrowFileReader {
             reader.load_page_index(&mut *self).await?;
         }
 
+        self.footer_suffix = None;
         self.current_phase = ObjectStoreReadPhase::Data;
         reader.finish().map(Arc::new)
     }
@@ -211,6 +214,17 @@ impl AsyncFileReader for ArrowFileReader {
         let phase = self.current_phase;
         let requested_bytes = range.end.saturating_sub(range.start);
         async move {
+            // A footer prefetch often contains the file's trailing page indexes.
+            // Reuse that immutable range within this metadata load even when
+            // cross-request caches are disabled.
+            if phase == ObjectStoreReadPhase::Index
+                && let Some((start, bytes)) = &self.footer_suffix
+                && range.start >= *start
+                && range.end >= range.start
+                && range.end - *start <= bytes.len() as u64
+            {
+                return Ok(bytes.slice((range.start - *start) as usize..(range.end - *start) as usize));
+            }
             let outcome = self
                 .r
                 .read_with_outcome(range.start..range.end)
@@ -219,6 +233,9 @@ impl AsyncFileReader for ArrowFileReader {
             self.record_requested_data_bytes(phase, requested_bytes);
             if outcome.fetched {
                 self.record_read(phase, outcome.bytes.len() as u64);
+            }
+            if phase == ObjectStoreReadPhase::Footer && range.end == self.meta.size {
+                self.footer_suffix = Some((range.start, outcome.bytes.clone()));
             }
             Ok(outcome.bytes)
         }
@@ -556,6 +573,24 @@ mod tests {
         );
         assert_eq!(counters.object_store_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(metrics.bytes_read(), 0);
+    }
+
+    #[tokio::test]
+    async fn indexes_covered_by_footer_prefetch_do_not_issue_another_read() {
+        let metrics = ScanMetrics::default();
+        let mock = MockFileRead::new(1024);
+        let expected = mock.data.clone();
+        let mut reader = ArrowFileReader::new(FileMetadata { size: 1024 }, Box::new(mock))
+            .with_scan_metrics(metrics.clone());
+        reader.current_phase = ObjectStoreReadPhase::Footer;
+        reader.get_bytes(512..1024).await.unwrap();
+        reader.current_phase = ObjectStoreReadPhase::Index;
+        assert_eq!(reader.get_bytes(600..700).await.unwrap(), expected.slice(600..700));
+        assert_eq!(reader.get_bytes(500..550).await.unwrap(), expected.slice(500..550));
+        let counters = metrics.scan_counters();
+        assert_eq!(counters.object_store_reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(counters.bytes_footer.load(std::sync::atomic::Ordering::Relaxed), 512);
+        assert_eq!(counters.bytes_index.load(std::sync::atomic::Ordering::Relaxed), 50);
     }
 
     #[tokio::test]
