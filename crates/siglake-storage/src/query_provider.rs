@@ -4443,16 +4443,38 @@ async fn scan_output_ordering(
         if singleton_fallback.is_none() && singleton_only {
             break 'arrange;
         }
-        let bounds = per_file_timestamp_bounds(table, snapshot_id, lead_field.id).await;
+        let retained = task_partitions
+            .iter()
+            .flatten()
+            .map(|task| {
+                task.field_bounds.iter().find_map(|bound| match bound {
+                    iceberg::scan::ScanFieldBounds::Time { id, min, max, .. }
+                        if *id == lead_field.id && min <= max =>
+                    {
+                        Some((*min, *max))
+                    }
+                    _ => None,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        // Task planning already read these immutable manifest entries. Older
+        // tasks can omit their bounds and still use the snapshot lookup.
+        let bounds = match retained {
+            Some(bounds) => Some(bounds),
+            None => {
+                let by_path = per_file_timestamp_bounds(table, snapshot_id, lead_field.id).await;
+                task_partitions
+                    .iter()
+                    .flatten()
+                    .map(|task| by_path.get(task.data_file_path()).copied())
+                    .collect()
+            }
+        };
         let n_parts_orig = task_partitions.len().max(1);
         // Any file with missing bounds refuses the whole advertisement (a
         // boundless file can't be placed in time) — checked BEFORE touching
         // the partitioning so the fallback scan keeps its balanced split.
-        if task_partitions
-            .iter()
-            .flatten()
-            .any(|t| !bounds.contains_key(t.data_file_path()))
-        {
+        let Some(bounds) = bounds else {
             if singleton_fallback.is_some() {
                 fell_back_to_singletons = Some("no_bounds");
                 break 'arrange;
@@ -4468,16 +4490,11 @@ async fn scan_output_ordering(
                 overlap_streams_total,
                 global_fan_in_budget,
             );
-        }
+        };
         let mut keyed: Vec<(FileScanTask, (i64, i64))> = std::mem::take(task_partitions)
             .into_iter()
             .flatten()
-            .map(|task| {
-                let b = *bounds
-                    .get(task.data_file_path())
-                    .expect("bounds presence checked above");
-                (task, b)
-            })
+            .zip(bounds)
             .collect();
         // Time-contiguous order in the requested direction.
         if requested_descending {
