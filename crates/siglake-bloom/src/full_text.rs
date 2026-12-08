@@ -162,3 +162,131 @@ mod tests {
         assert_eq!(words(&long).enumerate().last(), Some((71, "尾")));
     }
 }
+
+/// An anchored wildcard on one folded Unicode word. A question mark consumes
+/// one scalar and a star consumes any number. Token boundaries never match.
+#[derive(Clone, Debug)]
+pub struct WordPattern {
+    pattern: String,
+    leading: String,
+    shape: PatternShape,
+}
+#[derive(Clone, Debug)]
+enum PatternShape {
+    Exact(String),
+    Prefix(String),
+    Suffix(String),
+    Contains(String),
+    One(String, String),
+    General(Vec<char>),
+}
+
+impl WordPattern {
+    pub fn new(literal: &str) -> Option<Self> {
+        if literal.is_empty()
+            || literal.chars().count() > 128
+            || !literal
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '*' | '?'))
+        {
+            return None;
+        }
+        let pattern = fold(literal).into_owned();
+        let leading = pattern.split(['?', '*']).next().unwrap_or("").to_owned();
+        let inner = pattern.trim_matches('*');
+        let simple = !inner.contains(['?', '*']);
+        let shape = if simple {
+            match (pattern.starts_with('*'), pattern.ends_with('*')) {
+                (false, false) => PatternShape::Exact(inner.into()),
+                (false, true) => PatternShape::Prefix(inner.into()),
+                (true, false) => PatternShape::Suffix(inner.into()),
+                (true, true) => PatternShape::Contains(inner.into()),
+            }
+        } else if !pattern.contains('*') && pattern.matches('?').count() == 1 {
+            let (a, b) = pattern.split_once('?')?;
+            PatternShape::One(a.into(), b.into())
+        } else {
+            PatternShape::General(pattern.chars().collect())
+        };
+        Some(Self {
+            pattern,
+            leading,
+            shape,
+        })
+    }
+    pub fn literal(&self) -> &String {
+        &self.pattern
+    }
+    pub fn leading(&self) -> &str {
+        &self.leading
+    }
+    pub fn matches_folded(&self, word: &str) -> bool {
+        match &self.shape {
+            PatternShape::Exact(v) => word == v,
+            PatternShape::Prefix(v) => word.starts_with(v),
+            PatternShape::Suffix(v) => word.ends_with(v),
+            PatternShape::Contains(v) => word.contains(v),
+            PatternShape::One(a, b) => word
+                .strip_prefix(a)
+                .and_then(|v| v.strip_suffix(b))
+                .is_some_and(|v| v.chars().count() == 1),
+            PatternShape::General(tokens) => {
+                let mut offset = 0;
+                let mut t = 0;
+                let mut star = None;
+                let mut resume = 0;
+                while offset < word.len() {
+                    let c = word[offset..].chars().next().unwrap();
+                    match tokens.get(t) {
+                        Some('*') => {
+                            star = Some(t);
+                            t += 1;
+                            resume = offset;
+                        }
+                        Some(x) if *x == '?' || *x == c => {
+                            t += 1;
+                            offset += c.len_utf8();
+                        }
+                        _ => {
+                            let Some(previous) = star else { return false };
+                            let Some(next) = word[resume..].chars().next() else {
+                                return false;
+                            };
+                            resume += next.len_utf8();
+                            offset = resume;
+                            t = previous + 1;
+                        }
+                    }
+                }
+                tokens[t..].iter().all(|&c| c == '*')
+            }
+        }
+    }
+    pub fn matches_text(&self, text: &str) -> bool {
+        words(text).any(|w| self.matches_folded(&fold(w)))
+    }
+}
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+    #[test]
+    fn wildcard_preserves_full_word_anchors_and_unicode_scalar_width() {
+        for (p, text, yes) in [
+            ("c?che", "a CÉCHE!", true),
+            ("c?che", "ccachex", false),
+            ("*tion", "connection", true),
+            ("*nnec*", "reCONNECT", true),
+            ("a*b?c", "aXXbéc", true),
+            ("a*b?c", "aXXb-c", false),
+            ("**", "", false),
+            ("a?", "aK", true),
+            ("a?", "aİ", false),
+        ] {
+            assert_eq!(
+                WordPattern::new(p).unwrap().matches_text(text),
+                yes,
+                "{p} {text}"
+            );
+        }
+    }
+}

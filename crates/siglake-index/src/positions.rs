@@ -9,6 +9,7 @@ use siglake_bloom::full_text::{fold, words};
 use std::collections::HashMap;
 mod classes;
 mod prefixes;
+mod wildcards;
 pub use classes::{GroupClasses, PositionSource};
 
 pub const BLOB_TYPE: &str = "siglake.word-positions.v1";
@@ -189,6 +190,14 @@ impl PositionWriter {
                     classes.as_ref().map(|c| c.weights.as_slice()),
                 );
             }
+            if wildcards::enabled() {
+                wildcards::add(
+                    frequencies,
+                    terms,
+                    indexed_rows,
+                    classes.as_ref().map(|c| c.weights.as_slice()),
+                );
+            }
             frequencies.add_weighted(
                 rows,
                 classes.as_ref().map(|c| c.weights.as_slice()),
@@ -275,6 +284,7 @@ fn key(folded: &str) -> String {
 #[derive(Clone, Debug)]
 pub enum Predicate {
     Phrase(Vec<String>),
+    Pattern(siglake_bloom::full_text::WordPattern),
     All(Vec<String>),
     Any(Vec<String>),
     Prefix(Vec<String>),
@@ -314,6 +324,7 @@ impl Predicate {
         match self {
             Self::Phrase(t) | Self::All(t) | Self::Any(t) | Self::Prefix(t) => t,
             Self::Pair { terms, .. } => terms,
+            Self::Pattern(p) => std::slice::from_ref(p.literal()),
             Self::And(..) | Self::Or(..) | Self::AndNot(..) => &[],
         }
     }
@@ -602,6 +613,39 @@ fn matching_group_rows<S: RangeSource>(
             _ => unreachable!(),
         });
     }
+    if let Predicate::Pattern(p) = predicate {
+        // Encoded word keys share the w prefix even when the wildcard has no
+        // leading literal. Bound dictionary expansion and decline atomically.
+        let terms = reader.terms_with_prefix(group, &key(p.leading()), 65_536)?;
+        let mut matches = Vec::new();
+        for (dictionary_key, _) in terms {
+            if p.matches_folded(&decode_key(&dictionary_key)?) {
+                if matches.len() >= 512 {
+                    return None;
+                }
+                matches.push(dictionary_key);
+            }
+        }
+        let mut rows = vec![false; layout.indexed_rows() as usize];
+        let mut ready = true;
+        for key in matches {
+            match reader.postings_in_groups(&key, Some(&[group])) {
+                Lookup::Rows(points) => {
+                    for point in points {
+                        *rows.get_mut((point.checked_sub(offset)? / layout.stride) as usize)? =
+                            true;
+                    }
+                }
+                _ => ready = false,
+            }
+        }
+        return ready.then(|| {
+            rows.into_iter()
+                .enumerate()
+                .filter_map(|(i, hit)| hit.then_some(i as u32))
+                .collect()
+        });
+    }
     if predicate.terms().is_empty() {
         return None;
     }
@@ -692,6 +736,7 @@ fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Ve
                     || reverse.is_some_and(|gap| u64::from(gap) + 1 <= u64::from(*max_distance))
             }
             Predicate::Any(_)
+            | Predicate::Pattern(_)
             | Predicate::Prefix(_)
             | Predicate::And(..)
             | Predicate::Or(..)
@@ -711,6 +756,42 @@ fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Ve
 mod tests {
     use super::*;
     use crate::segmented::SliceSource;
+    #[test]
+    fn word_patterns_check_full_keys_then_restore_physical_membership() {
+        let mut w = PositionWriter::new(128);
+        w.class_builder = Some(Default::default());
+        let input = [
+            "cache connection",
+            "cécHe",
+            "xxcache",
+            "reconnected",
+            "cache connection",
+            "",
+            "other",
+        ];
+        for t in input {
+            w.push(t)
+        }
+        w.finish_group(input.len() as u32);
+        let b = w.finish().unwrap();
+        let r = SegmentedReader::open(
+            PositionSource::new(SliceSource::new(b.bytes), &b.layout).unwrap(),
+        )
+        .unwrap();
+        for (p, expected) in [
+            ("c?che", 3),
+            ("*tion", 2),
+            ("*nnec*", 3),
+            ("x*e", 1),
+            ("*absent*", 0),
+        ] {
+            let p = Predicate::Pattern(siglake_bloom::full_text::WordPattern::new(p).unwrap());
+            assert_eq!(count(&r, &b.layout, input.len() as u64, &p), Some(expected));
+            let bitmap = physical_rows(&r, &b.layout, input.len() as u64, 0, &p, 7).unwrap();
+            assert_eq!(u64::from(bitmap.words[0].count_ones()), expected);
+        }
+    }
+
     #[test]
     fn repeated_source_values_preserve_physical_lengths_scores_and_weighted_counts() {
         let mut w = PositionWriter::new(96);

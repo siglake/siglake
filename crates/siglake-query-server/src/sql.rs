@@ -8348,6 +8348,13 @@ fn indexed_filter(expr: &Expr) -> Option<(&str, siglake_storage::FileTextPredica
             FileTextPredicate::DefaultTerms { terms, require_all }
         } else {
             let mode = crate::udfs::strict_word_mode(&function.func)?;
+            if matches!(mode, crate::udfs::WordMode::Pattern) {
+                let pattern = siglake_core::full_text::WordPattern::new(query)?;
+                return Some((
+                    &column.name,
+                    FileTextPredicate::Positions(PositionPredicate::Pattern(pattern)),
+                ));
+            }
             let terms = siglake_core::full_text::Phrase::new(query)?
                 .terms()
                 .to_vec();
@@ -8357,6 +8364,7 @@ fn indexed_filter(expr: &Expr) -> Option<(&str, siglake_storage::FileTextPredica
                 WordMode::All => PositionPredicate::All(terms),
                 WordMode::Any => PositionPredicate::Any(terms),
                 WordMode::Prefix => PositionPredicate::Prefix(terms),
+                WordMode::Pattern => unreachable!(),
             })
         };
     Some((&column.name, predicate))

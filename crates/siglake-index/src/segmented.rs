@@ -1236,7 +1236,11 @@ impl<S: RangeSource> SegmentedReader<S> {
         limit: usize,
     ) -> Option<Vec<(String, u32)>> {
         let group = self.directory.groups.get(group)?;
-        let prefix = normalize_query_term(prefix)?;
+        let prefix = if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphanumeric() {
+            prefix.to_ascii_lowercase()
+        } else {
+            normalize_query_term(prefix)?
+        };
         let first = group
             .blocks
             .partition_point(|b| b.first_term.as_ref() <= prefix.as_str())

@@ -17,7 +17,7 @@ pub fn enabled() -> bool {
 }
 
 pub const PROPERTY: &str = "siglake.term-counts.v1";
-const MAX_BYTES: usize = 32 * 1024;
+const MAX_BYTES: usize = 64 * 1024;
 const MAX_TERMS: usize = 512;
 const MASK_TERMS: usize = 64;
 const MAX_MASKS: usize = 512;
@@ -30,6 +30,7 @@ pub struct FrequencyBuilder {
     masks: Option<BTreeMap<u64, u64>>,
     rows: u64,
     pub(crate) prefix_counts: Option<BTreeMap<String, u64>>,
+    pub(crate) pattern_counts: Option<BTreeMap<String, u64>>,
 }
 
 impl FrequencyBuilder {
@@ -124,16 +125,20 @@ impl FrequencyBuilder {
         if self.terms.is_empty() || field <= 0 {
             return None;
         }
-        let summary = FrequencySummary {
+        let mut summary = FrequencySummary {
             field,
             rows: self.rows,
             terms: self.terms,
             counts: self.counts,
             max_tf: self.max_tf,
             prefixes: self.prefix_counts,
+            patterns: self.pattern_counts,
             masks: self.masks.map(|m| m.into_iter().collect()),
         };
-        let bytes = serde_json::to_vec(&summary).ok()?;
+        let mut bytes = serde_json::to_vec(&summary).ok()?;
+        if bytes.len() > MAX_BYTES && summary.patterns.take().is_some() {
+            bytes = serde_json::to_vec(&summary).ok()?;
+        }
         if bytes.len() > MAX_BYTES {
             return None;
         }
@@ -156,6 +161,8 @@ struct FrequencySummary {
     max_tf: Option<Vec<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefixes: Option<BTreeMap<String, u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patterns: Option<BTreeMap<String, u64>>,
     masks: Option<Vec<(u64, u64)>>,
 }
 
@@ -316,6 +323,10 @@ pub fn positional_count(
     predicate: &crate::positions::Predicate,
 ) -> Option<u64> {
     use crate::positions::Predicate as P;
+    if let P::Pattern(p) = predicate {
+        let value = *decode(property, field, rows)?.patterns?.get(p.literal())?;
+        return (value <= rows).then_some(value);
+    }
     if let P::Prefix(terms) = predicate {
         let [prefix] = terms.as_slice() else {
             return None;

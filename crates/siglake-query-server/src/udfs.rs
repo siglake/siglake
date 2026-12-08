@@ -61,6 +61,7 @@ pub fn register_udfs(ctx: &SessionContext) {
         word_phrase::Mode::Any,
         word_phrase::Mode::Phrase,
         word_phrase::Mode::Prefix,
+        word_phrase::Mode::Pattern,
     ] {
         ctx.register_udf(ScalarUDF::from(word_phrase::Words::new(mode)));
     }
