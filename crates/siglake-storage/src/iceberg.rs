@@ -40,7 +40,8 @@ use iceberg::spec::{
 };
 use iceberg::table::Table;
 use iceberg::transaction::{
-    ActionCommit, AddColumn, ApplyTransactionAction, Transaction, TransactionAction,
+    ActionCommit, AddColumn, ApplyTransactionAction, RewriteManifestIndex, Transaction,
+    TransactionAction,
 };
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::location_generator::{
@@ -22931,6 +22932,18 @@ impl IcebergContext {
         bloom_columns: &[&str],
         merge: &ReclusterMergeOptions,
     ) -> Result<ReclusterStats> {
+        self.recluster_files_with_manifest_index(table_ident, files, bloom_columns, merge, None)
+            .await
+    }
+
+    async fn recluster_files_with_manifest_index(
+        &self,
+        table_ident: &TableIdent,
+        files: Vec<DataFile>,
+        bloom_columns: &[&str],
+        merge: &ReclusterMergeOptions,
+        manifest_index: Option<Arc<RewriteManifestIndex>>,
+    ) -> Result<ReclusterStats> {
         // A single file is worth rewriting only for the WS-7 promotion
         // backfill (the selector emits 1-file bins for converged files with
         // no merge partner); empty input is always a no-op.
@@ -23143,6 +23156,9 @@ impl IcebergContext {
                 REWRITE_COMMIT_PROP.to_string(),
                 "recluster".to_string(),
             )]));
+        if let Some(index) = manifest_index {
+            action = action.with_manifest_index(index);
+        }
         if let Some(reserved) = segmented_snapshot_id {
             action = action.with_snapshot_id(reserved);
         }
@@ -23231,7 +23247,12 @@ impl IcebergContext {
         bloom_columns: &[&str],
         policy: ReclusterPolicy,
     ) -> Result<Vec<ReclusterStats>> {
-        let files = self.live_data_files(table_ident).await?;
+        let pass_table = self
+            .catalog
+            .load_table(table_ident)
+            .await
+            .with_context(|| format!("load_table {table_ident}"))?;
+        let (files, manifest_index) = RewriteManifestIndex::plan(&pass_table).await?;
 
         // LIVE bytes, alongside the live count — because the obvious way to
         // measure a table's storage is to sum the warehouse prefix in object
@@ -23272,12 +23293,8 @@ impl IcebergContext {
         // event-time from its manifest upper bound — the per-partition age signal
         // that drives age-tiered output sizing. Absent (non-time table) ⇒ no
         // age-tiering, everything uses the recent target.
-        let ts_field_id = self
-            .catalog
-            .load_table(table_ident)
-            .await
-            .ok()
-            .and_then(|t| TimeBoundField::resolve(t.metadata().current_schema(), "timestamp"));
+        let ts_field_id =
+            TimeBoundField::resolve(pass_table.metadata().current_schema(), "timestamp");
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
 
         // Group ALL files by partition value (the undersized cut is applied
@@ -23418,7 +23435,13 @@ impl IcebergContext {
                     continue;
                 }
                 let stats = self
-                    .recluster_files(table_ident, slice, bloom_columns)
+                    .recluster_files_with_manifest_index(
+                        table_ident,
+                        slice,
+                        bloom_columns,
+                        &ReclusterMergeOptions::default(),
+                        Some(manifest_index.clone()),
+                    )
                     .await?;
                 all_stats.push(stats);
             }
@@ -23529,16 +23552,19 @@ impl IcebergContext {
         policy: ReclusterPolicy,
         opts: &LeveledPassOptions,
     ) -> Result<Vec<ReclusterStats>> {
-        let files = self.live_data_files(table_ident).await?;
+        let pass_table = self
+            .catalog
+            .load_table(table_ident)
+            .await
+            .with_context(|| format!("load_table {table_ident}"))?;
+        let (files, manifest_index) = RewriteManifestIndex::plan(&pass_table).await?;
         let table_label = table_ident.name().to_string();
         let file_count = files.len();
         metrics::gauge!("siglake_table_live_data_files", "table" => table_label.clone())
             .set(file_count as f64);
 
-        let pass_table = self.catalog.load_table(table_ident).await.ok();
-        let ts_field_id = pass_table
-            .as_ref()
-            .and_then(|t| TimeBoundField::resolve(t.metadata().current_schema(), "timestamp"));
+        let ts_field_id =
+            TimeBoundField::resolve(pass_table.metadata().current_schema(), "timestamp");
         // WS-7 backfill: the promoted columns' field ids resolved BY NAME from
         // the live schema (a migrated table's ids are catalog-assigned, not
         // the fresh-table 8+i). Files whose manifest entry lacks any of these
@@ -23546,16 +23572,12 @@ impl IcebergContext {
         // through `promote_attributes`, materializing the columns from the
         // residual JSON. Empty unless this is the events table with declared
         // promotions whose schema widening has landed.
-        let backfill_field_ids: Vec<i32> = pass_table
-            .as_ref()
-            .map(|t| {
-                let schema = t.metadata().current_schema();
-                self.promoted_for_table(t)
-                    .iter()
-                    .filter_map(|c| schema.field_id_by_name(&c.name))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let schema = pass_table.metadata().current_schema();
+        let backfill_field_ids: Vec<i32> = self
+            .promoted_for_table(&pass_table)
+            .iter()
+            .filter_map(|c| schema.field_id_by_name(&c.name))
+            .collect();
 
         let mut by_partition: std::collections::HashMap<String, Vec<DataFile>> =
             std::collections::HashMap::new();
@@ -24031,6 +24053,7 @@ impl IcebergContext {
             let table_label = table_label.clone();
             let preempted = preempted.clone();
             let permits = permits.clone();
+            let manifest_index = manifest_index.clone();
             let preempt_fn = opts.preempt.clone();
             let on_bin_fn = opts.on_bin.clone();
             tasks.spawn(async move {
@@ -24091,7 +24114,13 @@ impl IcebergContext {
                     attribution,
                     iceberg_storage_opendal::with_upload_class(
                         iceberg_storage_opendal::UploadClass::Compaction,
-                        ice.recluster_files(table_ident, bin.files, bloom_columns),
+                        ice.recluster_files_with_manifest_index(
+                            table_ident,
+                            bin.files,
+                            bloom_columns,
+                            &ReclusterMergeOptions::default(),
+                            Some(manifest_index),
+                        ),
                     ),
                 )
                 .await?;

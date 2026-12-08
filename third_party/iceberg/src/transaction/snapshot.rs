@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::RangeFrom;
+use std::sync::Arc;
 
 use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
@@ -31,7 +32,7 @@ use crate::spec::{
     TableProperties, update_snapshot_summaries,
 };
 use crate::table::Table;
-use crate::transaction::ActionCommit;
+use crate::transaction::{ActionCommit, RewriteManifestIndex};
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
 const META_ROOT_PATH: &str = "metadata";
@@ -121,6 +122,7 @@ pub(crate) struct SnapshotProducer<'a> {
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
     removed_data_files: Vec<DataFile>,
+    manifest_index: Option<Arc<RewriteManifestIndex>>,
     // A counter used to generate unique manifest file names.
     // It starts from 0 and increments for each new manifest file.
     // Note: This counter is limited to the range of (0..u64::MAX).
@@ -141,6 +143,7 @@ impl<'a> SnapshotProducer<'a> {
             snapshot_properties,
             added_data_files,
             removed_data_files: Vec::new(),
+            manifest_index: None,
             manifest_counter: (0..),
         }
     }
@@ -171,11 +174,17 @@ impl<'a> SnapshotProducer<'a> {
             snapshot_properties,
             added_data_files,
             removed_data_files: Vec::new(),
+            manifest_index: None,
             manifest_counter: (0..),
         })
     }
 
-    pub(crate) fn set_removed_data_files(&mut self, removed_data_files: Vec<DataFile>) {
+    pub(crate) fn set_removed_data_files(
+        &mut self,
+        removed_data_files: Vec<DataFile>,
+        manifest_index: Option<Arc<RewriteManifestIndex>>,
+    ) {
+        self.manifest_index = manifest_index;
         self.removed_data_files = removed_data_files;
     }
 
@@ -391,19 +400,42 @@ impl<'a> SnapshotProducer<'a> {
             .collect();
 
         let mut result = Vec::with_capacity(manifest_list.entries().len());
-        let mut matched = 0usize;
-
-        for manifest_file in manifest_list.entries() {
+        if removed_paths.len() != self.removed_data_files.len() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "Duplicate input file path in rewrite",
+            ));
+        }
+        let mut matched = HashSet::with_capacity(removed_paths.len());
+        let candidates = self
+            .manifest_index
+            .as_ref()
+            .map(|index| index.candidates(manifest_list.entries(), &removed_paths));
+        let mut reads = 0;
+        let mut pruned = 0;
+        for (i, manifest_file) in manifest_list.entries().iter().enumerate() {
+            if !(manifest_file.has_added_files() || manifest_file.has_existing_files()) {
+                continue;
+            }
+            if manifest_file.content != ManifestContentType::Data
+                || candidates.as_ref().is_some_and(|c| !c[i])
+            {
+                result.push(manifest_file.clone());
+                pruned += 1;
+                continue;
+            }
+            reads += 1;
             let manifest = manifest_file.load_manifest(self.table.file_io()).await?;
+            if let Some(index) = &self.manifest_index {
+                index.record(manifest_file, &manifest);
+            }
             let touches_removed = manifest
                 .entries()
                 .iter()
                 .any(|entry| entry.is_alive() && removed_paths.contains(entry.file_path()));
 
             if !touches_removed {
-                if manifest_file.has_added_files() || manifest_file.has_existing_files() {
-                    result.push(manifest_file.clone());
-                }
+                result.push(manifest_file.clone());
                 continue;
             }
 
@@ -423,7 +455,15 @@ impl<'a> SnapshotProducer<'a> {
                 let file_sequence_number = entry.file_sequence_number;
                 if removed_paths.contains(entry.file_path()) {
                     writer.add_delete_file(data_file, sequence_number, file_sequence_number)?;
-                    matched += 1;
+                    if !matched.insert(entry.file_path().to_owned()) {
+                        return Err(Error::new(
+                            ErrorKind::DataInvalid,
+                            format!(
+                                "Multiple live manifest entries for rewrite input {}",
+                                entry.file_path()
+                            ),
+                        ));
+                    }
                 } else {
                     let snapshot_id = entry.snapshot_id().ok_or_else(|| {
                         Error::new(
@@ -445,13 +485,17 @@ impl<'a> SnapshotProducer<'a> {
             }
         }
 
-        if matched != self.removed_data_files.len() {
+        metrics::counter!("siglake_iceberg_rewrite_manifests_total", "outcome" => "read")
+            .increment(reads);
+        metrics::counter!("siglake_iceberg_rewrite_manifests_total", "outcome" => "pruned")
+            .increment(pruned);
+        if matched.len() != self.removed_data_files.len() {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
                 format!(
                     "Rewrite expected to remove {} files but matched {} live manifest entries; refusing to commit a partial rewrite",
                     self.removed_data_files.len(),
-                    matched
+                    matched.len()
                 ),
             ));
         }

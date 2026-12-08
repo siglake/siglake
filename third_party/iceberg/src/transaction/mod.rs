@@ -57,7 +57,7 @@ mod append;
 mod expire_snapshots;
 pub use expire_snapshots::ExpireSnapshotsAction;
 mod rewrite;
-pub use rewrite::RewriteFilesAction;
+pub use rewrite::{RewriteFilesAction, RewriteManifestIndex};
 mod snapshot;
 pub use snapshot::reserve_snapshot_id;
 mod sort_order;

@@ -41,13 +41,15 @@
 //! from `Append` snapshots. New rows that a subscriber has to see therefore belong in a
 //! `fast_append`, not in an add-only rewrite.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use uuid::Uuid;
 
-use crate::spec::{DataFile, ManifestEntry, ManifestFile, Operation};
+use crate::spec::{
+    DataFile, Manifest, ManifestContentType, ManifestEntry, ManifestFile, Operation,
+};
 use crate::table::Table;
 use crate::transaction::snapshot::{
     DefaultManifestProcess, SnapshotProduceOperation, SnapshotProducer,
@@ -55,12 +57,113 @@ use crate::transaction::snapshot::{
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind, Result};
 
+/// Membership of immutable data manifests observed during one compaction pass.
+/// A commit always consults its current manifest list. A manifest absent from
+/// this index must be opened, including manifests introduced by a concurrent
+/// rewrite that moved an input file.
+pub struct RewriteManifestIndex {
+    table_uuid: Uuid,
+    membership: RwLock<ManifestMembership>,
+}
+
+#[derive(Default)]
+struct ManifestMembership {
+    manifests: HashMap<String, usize>,
+    owners: HashMap<String, Vec<usize>>,
+}
+
+impl ManifestMembership {
+    fn record(&mut self, descriptor: &ManifestFile, manifest: &Manifest) {
+        let next_id = self.manifests.len();
+        if self.manifests.contains_key(&descriptor.manifest_path) {
+            return;
+        }
+        self.manifests
+            .insert(descriptor.manifest_path.clone(), next_id);
+        for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
+            self.owners
+                .entry(entry.file_path().to_owned())
+                .or_default()
+                .push(next_id);
+        }
+    }
+}
+
+impl RewriteManifestIndex {
+    /// Enumerate live data files and remember their containing manifests in the
+    /// same scan. Drop the index once the planned rewrites finish.
+    pub async fn plan(table: &Table) -> Result<(Vec<DataFile>, Arc<Self>)> {
+        let mut membership = ManifestMembership::default();
+        let mut files = Vec::new();
+        if let Some(snapshot) = table.metadata().current_snapshot() {
+            let list = table.manifest_list_reader(snapshot).load().await?;
+            for descriptor in list.entries() {
+                if descriptor.content != ManifestContentType::Data
+                    || !(descriptor.has_added_files() || descriptor.has_existing_files())
+                {
+                    continue;
+                }
+                tokio::task::yield_now().await;
+                let manifest = descriptor.load_manifest(table.file_io()).await?;
+                membership.record(descriptor, &manifest);
+                files.extend(
+                    manifest
+                        .entries()
+                        .iter()
+                        .filter(|entry| entry.is_alive())
+                        .map(|entry| entry.data_file().clone()),
+                );
+            }
+        }
+        Ok((
+            files,
+            Arc::new(Self {
+                table_uuid: table.metadata().uuid(),
+                membership: RwLock::new(membership),
+            }),
+        ))
+    }
+
+    pub(super) fn candidates(
+        &self,
+        descriptors: &[ManifestFile],
+        paths: &HashSet<String>,
+    ) -> Vec<bool> {
+        let membership = self
+            .membership
+            .read()
+            .expect("rewrite manifest index poisoned");
+        let owners: HashSet<_> = paths
+            .iter()
+            .filter_map(|path| membership.owners.get(path))
+            .flatten()
+            .collect();
+        descriptors
+            .iter()
+            .map(|descriptor| {
+                membership
+                    .manifests
+                    .get(&descriptor.manifest_path)
+                    .is_none_or(|id| owners.contains(id))
+            })
+            .collect()
+    }
+
+    pub(super) fn record(&self, descriptor: &ManifestFile, manifest: &Manifest) {
+        self.membership
+            .write()
+            .expect("rewrite manifest index poisoned")
+            .record(descriptor, manifest);
+    }
+}
+
 /// RewriteFilesAction replaces `removed_data_files` with `added_data_files` in a single
 /// `Overwrite` snapshot. The removed files are matched by path against the current
 /// snapshot's live manifest entries; the commit fails if any of them is not currently
 /// live, so a re-clustering rewrite can never silently duplicate or drop rows.
 pub struct RewriteFilesAction {
     check_duplicate: bool,
+    manifest_index: Option<Arc<RewriteManifestIndex>>,
     snapshot_id: Option<i64>,
     commit_uuid: Option<Uuid>,
     snapshot_properties: HashMap<String, String>,
@@ -72,6 +175,7 @@ impl RewriteFilesAction {
     pub(crate) fn new() -> Self {
         Self {
             check_duplicate: true,
+            manifest_index: None,
             snapshot_id: None,
             commit_uuid: None,
             snapshot_properties: HashMap::default(),
@@ -83,6 +187,12 @@ impl RewriteFilesAction {
     /// Set whether to check that added files are not already referenced by the table.
     pub fn with_check_duplicate(mut self, v: bool) -> Self {
         self.check_duplicate = v;
+        self
+    }
+
+    /// Reuse manifest membership from the planner to prune unrelated reads.
+    pub fn with_manifest_index(mut self, index: Arc<RewriteManifestIndex>) -> Self {
+        self.manifest_index = Some(index);
         self
     }
 
@@ -135,6 +245,17 @@ impl TransactionAction for RewriteFilesAction {
             ));
         }
 
+        if self
+            .manifest_index
+            .as_ref()
+            .is_some_and(|index| index.table_uuid != table.metadata().uuid())
+        {
+            return Err(Error::new(
+                ErrorKind::CatalogCommitConflicts,
+                "Rewrite inputs were planned against a different table UUID",
+            )
+            .with_retryable(false));
+        }
         let commit_uuid = self.commit_uuid.unwrap_or_else(Uuid::now_v7);
         let mut snapshot_producer = match self.snapshot_id {
             Some(snapshot_id) => SnapshotProducer::new_with_snapshot_id(
@@ -151,7 +272,8 @@ impl TransactionAction for RewriteFilesAction {
                 self.added_data_files.clone(),
             ),
         };
-        snapshot_producer.set_removed_data_files(self.removed_data_files.clone());
+        snapshot_producer
+            .set_removed_data_files(self.removed_data_files.clone(), self.manifest_index.clone());
 
         // Validate the new files (partition spec, content type).
         snapshot_producer.validate_added_data_files()?;
@@ -336,6 +458,202 @@ mod tests {
                 .operation,
             Operation::Overwrite
         );
+    }
+
+    #[tokio::test]
+    async fn indexed_rewrite_reads_only_its_source_manifests() {
+        use crate::transaction::{RewriteManifestIndex, TransactionAction};
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let catalog = new_memory_catalog().await;
+        let mut table = make_v3_minimal_table_in_catalog(&catalog).await;
+        for n in 0..64 {
+            let tx = Transaction::new(&table);
+            let action = tx
+                .fast_append()
+                .with_check_duplicate(false)
+                .add_data_files([data_file(&n.to_string(), 1)]);
+            table = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        }
+        let (files, index) = RewriteManifestIndex::plan(&table).await.unwrap();
+        assert_eq!(files.len(), 64);
+
+        // Prepare both rewrites against identical metadata. Measure the actual
+        // manifest reads (also emitted on a warm byte-cache hit).
+        for indexed in [false, true] {
+            let mut action = Transaction::new(&table)
+                .rewrite_files()
+                .with_check_duplicate(false)
+                .delete_files([data_file("17", 1), data_file("42", 1)])
+                .add_data_files([data_file("combined", 2)]);
+            if indexed {
+                action = action.with_manifest_index(index.clone());
+            }
+            let recorder = DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let start = Instant::now();
+            Arc::new(action).commit(&table).await.unwrap();
+            let elapsed = start.elapsed();
+            let reads = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(key, _, _, value)| {
+                    if key.key().name() == "siglake_object_store_reads_total"
+                        && key
+                            .key()
+                            .labels()
+                            .any(|label| label.key() == "phase" && label.value() == "manifest")
+                    {
+                        if let DebugValue::Counter(count) = value {
+                            return Some(count);
+                        }
+                    }
+                    None
+                })
+                .unwrap();
+            // Includes one manifest-list read in each case.
+            assert_eq!(reads, if indexed { 3 } else { 65 });
+            eprintln!(
+                "indexed={indexed} manifest_reads_including_list={reads} prepare_us={}",
+                elapsed.as_micros()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn indexed_rewrite_rebases_across_moved_inputs_and_rejects_retired_inputs() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table = append(
+            &table,
+            &catalog,
+            vec![data_file("a", 10), data_file("b", 20)],
+        )
+        .await;
+        let (files, index) = super::RewriteManifestIndex::plan(&table).await.unwrap();
+        assert_eq!(files.len(), 2);
+        let old_id = table.metadata().current_snapshot_id().unwrap();
+
+        let tx = Transaction::new(&table);
+        let pending = tx
+            .rewrite_files()
+            .with_manifest_index(index.clone())
+            .delete_files([data_file("b", 20)])
+            .add_data_files([data_file("bb", 20)])
+            .apply(tx)
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let stale = tx
+            .rewrite_files()
+            .with_manifest_index(index)
+            .delete_files([data_file("a", 10)])
+            .apply(tx)
+            .unwrap();
+
+        let tx = Transaction::new(&table);
+        let moved = tx
+            .rewrite_files()
+            .delete_files([data_file("a", 10)])
+            .add_data_files([data_file("aa", 10)])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        append(&moved, &catalog, vec![data_file("c", 30)]).await;
+        let final_table = pending.commit(&catalog).await.unwrap();
+        assert_eq!(
+            scan(&final_table).await.unwrap(),
+            (
+                vec![
+                    "test/aa.parquet".into(),
+                    "test/bb.parquet".into(),
+                    "test/c.parquet".into()
+                ],
+                60
+            )
+        );
+        assert_eq!(total_records(&final_table), 60);
+        assert!(
+            stale
+                .commit(&catalog)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("matched 0")
+        );
+
+        let original: Vec<_> = final_table
+            .scan()
+            .snapshot_id(old_id)
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut paths: Vec<_> = original
+            .into_iter()
+            .map(|task| task.data_file_path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["test/a.parquet", "test/b.parquet"]);
+    }
+
+    #[tokio::test]
+    async fn indexed_rewrite_rejects_different_table_even_with_same_file_path() {
+        let catalog = new_memory_catalog().await;
+        let original = make_v3_minimal_table_in_catalog(&catalog).await;
+        let original = append(&original, &catalog, vec![data_file("same", 1)]).await;
+        let (_, index) = super::RewriteManifestIndex::plan(&original).await.unwrap();
+        let other = make_v3_minimal_table_in_catalog(&catalog).await;
+        let other = append(&other, &catalog, vec![data_file("same", 1)]).await;
+        let tx = Transaction::new(&other);
+        let err = tx
+            .rewrite_files()
+            .with_manifest_index(index)
+            .delete_files([data_file("same", 1)])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("different table UUID"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_live_path_cannot_mask_a_missing_rewrite_input() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v3_minimal_table_in_catalog(&catalog).await;
+        let table = append(&table, &catalog, vec![data_file("a", 10)]).await;
+        let tx = Transaction::new(&table);
+        let table = tx
+            .fast_append()
+            .with_check_duplicate(false)
+            .add_data_files([data_file("a", 10)])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let (_, index) = super::RewriteManifestIndex::plan(&table).await.unwrap();
+        let tx = Transaction::new(&table);
+        let err = tx
+            .rewrite_files()
+            .with_manifest_index(index)
+            .delete_files([data_file("a", 10), data_file("missing", 10)])
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Multiple live manifest entries"));
     }
 
     /// A delete-only rewrite carrying no snapshot properties used to be refused by
