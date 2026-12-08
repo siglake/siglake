@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use arrow::compute::{lexsort_to_indices, take_record_batch, SortColumn, SortOptions};
+use arrow::compute::{
+    lexsort_to_indices, take_record_batch, LexicographicalComparator, SortColumn, SortOptions,
+};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::{Buf, Bytes};
@@ -4273,6 +4275,14 @@ fn sort_batch_to_table_order(table: &Table, batch: RecordBatch) -> Result<Record
             }),
         })
         .collect();
+    // Ordered input is common in bulk imports. Verify the declared keys,
+    // including null ordering and secondary keys, before retaining the
+    // original payload buffers. On the first inversion use the normal sort.
+    if LexicographicalComparator::try_new(&sort_cols).is_ok_and(|comparator| {
+        (1..batch.num_rows()).all(|row| comparator.compare(row - 1, row).is_le())
+    }) {
+        return Ok(batch);
+    }
     let indices = lexsort_to_indices(&sort_cols, None).context("lexsort to table sort order")?;
     let sorted = take_record_batch(&batch, &indices).context("take rows into table sort order")?;
 
@@ -35372,6 +35382,76 @@ mod constrained_recluster_dispatch_tests {
         )
         .unwrap();
         in_memory_table_with_sort(schema, sort_order)
+    }
+
+    #[tokio::test]
+    async fn ordered_writes_honor_descending_nulls_first() {
+        use arrow_array::ArrayRef;
+
+        let schema = schema(PrimitiveType::Timestamptz, false);
+        let order = SortOrder::builder()
+            .with_sort_field(SortField {
+                source_id: 1,
+                transform: Transform::Identity,
+                direction: SortDirection::Descending,
+                null_order: NullOrder::First,
+            })
+            .build(&schema)
+            .unwrap();
+        let table = in_memory_table_with_sort(schema, order);
+        let make = |ts: Vec<Option<i64>>, payload: Vec<&str>| {
+            RecordBatch::try_from_iter([
+                (
+                    "timestamp",
+                    Arc::new(TimestampMicrosecondArray::from(ts)) as ArrayRef,
+                ),
+                ("raw", Arc::new(StringArray::from(payload))),
+            ])
+            .unwrap()
+        };
+        let ordered = make(vec![None, Some(19), Some(-2)], vec!["NULL", "19", "-2"]);
+        let output = sort_batch_to_table_order(&table, ordered.clone()).unwrap();
+        assert!(Arc::ptr_eq(ordered.column(1), output.column(1)));
+        let unordered = make(vec![Some(-2), None, Some(19)], vec!["-2", "NULL", "19"]);
+        assert_eq!(
+            sort_batch_to_table_order(&table, unordered).unwrap(),
+            ordered
+        );
+    }
+
+    #[tokio::test]
+    async fn ordered_writes_reuse_payload_buffers_and_sort_inverted_ties() {
+        use arrow_array::{ArrayRef, Int64Array};
+
+        let table = in_memory_table_with_exact_sibling();
+        let make = |ticks: &[i64]| {
+            RecordBatch::try_from_iter([
+                (
+                    "timestamp",
+                    Arc::new(TimestampMicrosecondArray::from(vec![7; ticks.len()])) as ArrayRef,
+                ),
+                (
+                    siglake_core::TIMESTAMP_NS_COLUMN,
+                    Arc::new(Int64Array::from(ticks.to_vec())),
+                ),
+                (
+                    "raw",
+                    Arc::new(StringArray::from_iter_values(
+                        ticks.iter().map(ToString::to_string),
+                    )),
+                ),
+            ])
+            .unwrap()
+        };
+
+        let ordered = make(&[7_000, 7_001, 7_001, 7_099]);
+        let result = sort_batch_to_table_order(&table, ordered.clone()).unwrap();
+        assert!(Arc::ptr_eq(result.column(2), ordered.column(2)));
+        let disordered = make(&[7_099, 7_001, 7_000, 7_001]);
+        assert_eq!(
+            sort_batch_to_table_order(&table, disordered).unwrap(),
+            ordered
+        );
     }
 
     fn manifest_file_with_bounds(
