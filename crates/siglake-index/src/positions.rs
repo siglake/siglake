@@ -357,6 +357,21 @@ pub struct PostingBlock {
     pub total_tokens: Option<u64>,
 }
 
+/// Occurrences for each distinct indexed text and its physical Parquet rows.
+/// Uncompressed groups address physical rows directly.
+#[derive(Debug)]
+pub struct RankPostingBlock {
+    pub positions: PostingBlock,
+    pub physical_classes: Option<Vec<u32>>,
+}
+impl RankPostingBlock {
+    pub fn physical_rows(&self) -> usize {
+        self.physical_classes
+            .as_ref()
+            .map_or(self.positions.rows as usize, Vec::len)
+    }
+}
+
 fn decode_key(key: &str) -> Option<String> {
     let bytes = key.strip_prefix('w')?.as_bytes();
     if bytes.is_empty() || bytes.len() % 2 != 0 {
@@ -407,6 +422,40 @@ pub fn read_group<S: RangeSource>(
     max_terms: usize,
     max_occurrences: usize,
 ) -> Option<PostingBlock> {
+    let mut ranked = read_rank_group(
+        reader,
+        groups,
+        records,
+        index,
+        lookups,
+        with_lengths,
+        max_terms,
+        max_occurrences,
+    )?;
+    let g = *groups.get(index)?;
+    if let Some(map) = ranked.physical_classes {
+        classes::expand(
+            &mut ranked.positions.terms,
+            &mut ranked.positions.lengths,
+            &map,
+            g,
+            max_occurrences,
+        )?;
+        ranked.positions.rows = g.rows;
+    }
+    Some(ranked.positions)
+}
+
+pub fn read_rank_group<S: RangeSource>(
+    reader: &SegmentedReader<S>,
+    groups: &[Group],
+    records: u64,
+    index: usize,
+    lookups: &[WordLookup],
+    with_lengths: bool,
+    max_terms: usize,
+    max_occurrences: usize,
+) -> Option<RankPostingBlock> {
     valid_domain(reader, groups, records)?;
     let g = *groups.get(index)?;
     let first_row = groups[..index].iter().map(|g| u64::from(g.rows)).sum();
@@ -463,7 +512,7 @@ pub fn read_group<S: RangeSource>(
             _ => ready = false,
         }
     }
-    let mut lengths = if with_lengths {
+    let lengths = if with_lengths {
         let mut lengths = vec![0u32; g.indexed_rows() as usize];
         match reader.postings_in_groups("len", Some(&[index])) {
             Lookup::Rows(points) => {
@@ -483,23 +532,29 @@ pub fn read_group<S: RangeSource>(
     } else {
         None
     };
-    if let Some(classes) = g.classes {
-        // Load the remap alongside the term ranges on staged stores.
-        let map = classes.read_map(reader.source(), g.rows)?;
-        if ready {
-            classes::expand(&mut postings, &mut lengths, &map, g, max_occurrences)?;
-        }
-    }
+    let map = match g.classes {
+        Some(classes) => Some(classes.read_map(reader.source(), g.rows)?),
+        None => None,
+    };
     if let Some(values) = &lengths {
-        ready &= Some(values.iter().map(|&n| u64::from(n)).sum()) == g.tokens;
+        let total = match map.as_deref() {
+            Some(classes) => classes.iter().try_fold(0u64, |n, &class| {
+                n.checked_add(u64::from(*values.get(class as usize)?))
+            })?,
+            None => values.iter().map(|&length| u64::from(length)).sum(),
+        };
+        ready &= Some(total) == g.tokens;
     }
-    ready.then_some(PostingBlock {
-        first_row,
-        rows: g.rows,
-        stride: g.stride,
-        terms: postings,
-        lengths,
-        total_tokens: g.tokens,
+    ready.then_some(RankPostingBlock {
+        positions: PostingBlock {
+            first_row,
+            rows: g.indexed_rows(),
+            stride: g.stride,
+            terms: postings,
+            lengths,
+            total_tokens: g.tokens,
+        },
+        physical_classes: map,
     })
 }
 

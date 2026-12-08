@@ -1,5 +1,5 @@
 //! Exact block-level BM25 and bounded top-k over immutable word positions.
-use crate::positions::{PostingBlock, WordLookup};
+use crate::positions::{PostingBlock, RankPostingBlock, WordLookup};
 use siglake_bloom::full_text::{fold, words};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -94,6 +94,29 @@ impl RankQuery {
                 .filter_map(|(hit, row)| hit.then_some(row))
                 .collect(),
         )
+    }
+
+    pub fn ranked_candidate_ordinals(&self, block: &RankPostingBlock) -> Option<Vec<u64>> {
+        let pos = &block.positions;
+        let Some(classes) = block.physical_classes.as_deref() else {
+            return self.candidate_ordinals(pos);
+        };
+        if self.matches_without_words() {
+            return Some(
+                (pos.first_row..pos.first_row.checked_add(classes.len() as u64)?).collect(),
+            );
+        }
+        let mut candidate = vec![false; pos.rows as usize];
+        for class in self.candidate_ordinals(pos)? {
+            *candidate.get_mut(usize::try_from(class.checked_sub(pos.first_row)?).ok()?)? = true;
+        }
+        let mut rows = Vec::new();
+        for (i, &class) in classes.iter().enumerate() {
+            if *candidate.get(class as usize)? {
+                rows.push(pos.first_row.checked_add(i as u64)?);
+            }
+        }
+        Some(rows)
     }
 
     /// Upper bound for any row in a file, using the same score expression
@@ -195,8 +218,33 @@ impl Corpus {
     /// Fallback when exact document statistics are absent from file metadata.
     /// Each physical group in the pinned snapshot must be observed exactly once.
     pub fn observe(&mut self, block: &PostingBlock, lookups: &[WordLookup]) -> Option<()> {
+        self.observe_weighted(block, lookups, u64::from(block.rows), None)
+    }
+    pub fn observe_rank_block(
+        &mut self,
+        group: &RankPostingBlock,
+        lookups: &[WordLookup],
+    ) -> Option<()> {
+        let block = &group.positions;
+        let Some(classes) = group.physical_classes.as_deref() else {
+            return self.observe(block, lookups);
+        };
+        let mut weights = vec![0u32; block.rows as usize];
+        for &class in classes {
+            let n = weights.get_mut(class as usize)?;
+            *n = n.checked_add(1)?;
+        }
+        self.observe_weighted(block, lookups, classes.len() as u64, Some(&weights))
+    }
+    fn observe_weighted(
+        &mut self,
+        block: &PostingBlock,
+        lookups: &[WordLookup],
+        rows: u64,
+        weights: Option<&[u32]>,
+    ) -> Option<()> {
         let terms = checked_terms(block)?;
-        let documents = self.documents.checked_add(u64::from(block.rows))?;
+        let documents = self.documents.checked_add(rows)?;
         let tokens = self.tokens.checked_add(block.total_tokens?)?;
         let mut additions = BTreeMap::new();
         for lookup in lookups.iter().filter(|l| !l.prefix) {
@@ -205,7 +253,7 @@ impl Corpus {
             for ordinal in terms.get(lookup.term.as_str()).copied().unwrap_or_default() {
                 let row = *ordinal / block.stride;
                 if previous != Some(row) {
-                    df += 1;
+                    df += weights.map_or(1, |w| u64::from(w[row as usize]));
                     previous = Some(row);
                 }
             }
@@ -500,12 +548,54 @@ pub fn collect_block(
     eligible: Option<&[bool]>,
     top: &mut TopK,
 ) -> Option<()> {
-    if eligible.is_some_and(|mask| mask.len() != positions.rows as usize)
-        || corpus.documents < u64::from(positions.rows)
-    {
+    collect_mapped_block(
+        query,
+        corpus,
+        positions,
+        None,
+        file,
+        use_lengths,
+        eligible,
+        top,
+    )
+}
+
+pub fn collect_rank_block(
+    query: &RankQuery,
+    corpus: &Corpus,
+    group: &RankPostingBlock,
+    file: usize,
+    use_lengths: bool,
+    eligible: Option<&[bool]>,
+    top: &mut TopK,
+) -> Option<()> {
+    collect_mapped_block(
+        query,
+        corpus,
+        &group.positions,
+        group.physical_classes.as_deref(),
+        file,
+        use_lengths,
+        eligible,
+        top,
+    )
+}
+
+fn collect_mapped_block(
+    query: &RankQuery,
+    corpus: &Corpus,
+    positions: &PostingBlock,
+    classes: Option<&[u32]>,
+    file: usize,
+    use_lengths: bool,
+    eligible: Option<&[bool]>,
+    top: &mut TopK,
+) -> Option<()> {
+    let rows = classes.map_or(positions.rows as usize, <[u32]>::len);
+    if eligible.is_some_and(|mask| mask.len() != rows) || corpus.documents < rows as u64 {
         return None;
     }
-    if positions.rows == 0 || top.limit == 0 {
+    if rows == 0 || top.limit == 0 {
         return Some(());
     }
     let block = Block {
@@ -515,11 +605,20 @@ pub fn collect_block(
         use_lengths,
     };
     let compiled = block.prepare(query)?;
-    for i in 0..positions.rows as usize {
+    let class_scores = classes.map(|_| {
+        (0..positions.rows as usize)
+            .map(|i| compiled.at(i))
+            .collect::<Vec<_>>()
+    });
+    for i in 0..rows {
         if eligible.is_some_and(|mask| !mask[i]) {
             continue;
         }
-        if let Some(score) = compiled.at(i) {
+        let score = match (classes, &class_scores) {
+            (Some(ids), Some(scores)) => *scores.get(ids[i] as usize)?,
+            _ => compiled.at(i),
+        };
+        if let Some(score) = score {
             top.offer(Hit {
                 score,
                 file,
@@ -559,6 +658,45 @@ mod tests {
             ],
         }
     }
+    #[test]
+    fn repeated_text_preserves_physical_df_scores_positions_and_field_masks() {
+        let mut positions = block();
+        positions.total_tokens = Some(12);
+        let group = RankPostingBlock {
+            positions,
+            physical_classes: Some(vec![0, 0, 2, 1, 3, 3]),
+        };
+        let q = RankQuery::phrase("a a").unwrap();
+        let mut corpus = Corpus::default();
+        corpus.observe_rank_block(&group, &q.lookups()).unwrap();
+        assert_eq!(
+            (
+                corpus.documents,
+                corpus.tokens,
+                corpus.document_frequency["a"]
+            ),
+            (6, 12, 3)
+        );
+        let mut top = TopK::new(3);
+        collect_rank_block(
+            &q,
+            &corpus,
+            &group,
+            7,
+            true,
+            Some(&[false, true, true, true, true, true]),
+            &mut top,
+        )
+        .unwrap();
+        let hits = top.into_sorted();
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].file, hits[0].row), (7, 101));
+        assert_eq!(
+            hits[0].score,
+            bm25(2, 3, 2.0, 2.0 * corpus.weight("a").unwrap()).unwrap()
+        );
+    }
+
     #[test]
     fn candidate_masks_and_file_ceilings_preserve_exclusions_and_ties() {
         let block = block();

@@ -1009,6 +1009,7 @@ impl ArrowReader {
             ..Default::default()
         };
         let domain = SegmentedDomain::PostingBlock {
+            compact: false,
             records: binding.records,
             layout: &binding.layout,
             group,
@@ -1296,6 +1297,7 @@ enum SegmentedOutcome {
     },
     Count(u64),
     PostingBlock(siglake_index::positions::PostingBlock),
+    RankedBlock(siglake_index::positions::RankPostingBlock),
     PhysicalRows(siglake_index::positions::PhysicalRowSet),
     Declined(&'static str),
 }
@@ -1334,6 +1336,7 @@ impl PositionIndexReader {
             ..Default::default()
         };
         let domain = SegmentedDomain::PostingBlock {
+            compact: false,
             records: self.binding.records,
             layout: self.groups(),
             group,
@@ -1344,6 +1347,35 @@ impl PositionIndexReader {
         };
         Ok(match self.read(domain, &spec).await? {
             SegmentedOutcome::PostingBlock(block) => Some(block),
+            _ => None,
+        })
+    }
+
+    /// Preserve shared classes so the scorer evaluates each distinct text only once.
+    pub async fn ranked_block(
+        &self,
+        group: usize,
+        lookups: &[siglake_index::positions::WordLookup],
+        lengths: bool,
+        max_terms: usize,
+        max_occurrences: usize,
+    ) -> Result<Option<siglake_index::positions::RankPostingBlock>> {
+        let spec = RawPruneSpec {
+            all_terms: lookups.iter().map(|w| w.term.clone()).collect(),
+            ..Default::default()
+        };
+        let domain = SegmentedDomain::PostingBlock {
+            compact: true,
+            records: self.binding.records,
+            layout: self.groups(),
+            group,
+            lookups,
+            with_lengths: lengths,
+            max_terms,
+            max_occurrences,
+        };
+        Ok(match self.read(domain, &spec).await? {
+            SegmentedOutcome::RankedBlock(block) => Some(block),
             _ => None,
         })
     }
@@ -1404,6 +1436,7 @@ enum SegmentedDomain<'a> {
         max_group_rows: usize,
     },
     PostingBlock {
+        compact: bool,
         records: u64,
         layout: &'a [siglake_index::positions::Group],
         group: usize,
@@ -1672,31 +1705,16 @@ fn segmented_lookup(
             );
         }
         SegmentedDomain::PostingBlock {
-            records,
-            layout,
-            group,
-            lookups,
-            with_lengths,
-            max_terms,
-            max_occurrences,
+            compact, records, layout, group, lookups, with_lengths, max_terms, max_occurrences,
         } => {
-            return (
-                siglake_index::positions::read_group(
-                    &index,
-                    layout,
-                    records,
-                    group,
-                    lookups,
-                    with_lengths,
-                    max_terms,
-                    max_occurrences,
-                )
-                .map_or(
-                    SegmentedOutcome::Declined("unanswerable"),
-                    SegmentedOutcome::PostingBlock,
-                ),
-                parsed,
-            );
+            let block = if compact {
+                siglake_index::positions::read_rank_group(&index, layout, records, group, lookups, with_lengths, max_terms, max_occurrences)
+                    .map(SegmentedOutcome::RankedBlock)
+            } else {
+                siglake_index::positions::read_group(&index, layout, records, group, lookups, with_lengths, max_terms, max_occurrences)
+                    .map(SegmentedOutcome::PostingBlock)
+            };
+            return (block.unwrap_or(SegmentedOutcome::Declined("unanswerable")),parsed);
         }
         SegmentedDomain::Positions(records, layout, predicate) => {
             return (

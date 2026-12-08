@@ -11,7 +11,7 @@ use iceberg::arrow::{ArrowReader, ArrowReaderBuilder, PositionIndexReader};
 use iceberg::io::FileIO;
 use iceberg::scan::FileScanTask;
 use siglake_index::positions::WordLookup;
-use siglake_index::ranking::{collect_block, Corpus, Hit, RankQuery, TopK};
+use siglake_index::ranking::{collect_rank_block, Corpus, Hit, RankQuery, TopK};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -61,12 +61,12 @@ async fn file_statistics(
                 .context("word count overflow")?;
         } else {
             let Some(block) = reader
-                .posting_block(i, &missing, false, MAX_EXPANSION, MAX_OCCURRENCES)
+                .ranked_block(i, &missing, false, MAX_EXPANSION, MAX_OCCURRENCES)
                 .await?
             else {
                 return Ok(None);
             };
-            if corpus.observe(&block, &missing).is_none() {
+            if corpus.observe_rank_block(&block, &missing).is_none() {
                 return Ok(None);
             }
         }
@@ -110,7 +110,7 @@ async fn score_file(
             .context("invalid group boundary")?;
 
         let Some(block) = reader
-            .posting_block(i, lookups, lengths, MAX_EXPANSION, MAX_OCCURRENCES)
+            .ranked_block(i, lookups, lengths, MAX_EXPANSION, MAX_OCCURRENCES)
             .await?
         else {
             return Ok(None);
@@ -118,7 +118,7 @@ async fn score_file(
         let mask = if filters.is_empty() {
             None
         } else {
-            let Some(rows) = query.candidate_ordinals(&block) else {
+            let Some(rows) = query.ranked_candidate_ordinals(&block) else {
                 return Ok(None);
             };
             let Some(eligible) = filter_file_rows(io, task, &rows, filters, bypass).await? else {
@@ -127,10 +127,10 @@ async fn score_file(
             if eligible.is_empty() {
                 continue;
             }
-            let mut mask = vec![false; block.rows as usize];
+            let mut mask = vec![false; block.physical_rows()];
             for ordinal in eligible {
                 let local = ordinal
-                    .checked_sub(block.first_row)
+                    .checked_sub(block.positions.first_row)
                     .and_then(|r| usize::try_from(r).ok())
                     .context("invalid document filter ordinal")?;
                 *mask
@@ -139,7 +139,7 @@ async fn score_file(
             }
             Some(mask)
         };
-        if collect_block(
+        if collect_rank_block(
             query,
             corpus,
             &block,
@@ -154,6 +154,29 @@ async fn score_file(
         }
     }
     Ok(Some(top.into_sorted()))
+}
+
+async fn read_winning_rows(
+    io: &FileIO,
+    task: FileScanTask,
+    mut rows: Vec<(u64, usize)>,
+    bypass: bool,
+) -> Result<(Vec<RecordBatch>, Vec<(u64, usize)>)> {
+    rows.sort_unstable();
+    let ordinals = rows.iter().map(|r| r.0).collect();
+    let reader = ArrowReaderBuilder::new(io.clone(), iceberg::Runtime::current())
+        .with_cache_bypass(bypass)
+        .build();
+    let batches = reader
+        .read_file_rows(task, ordinals)?
+        .stream()
+        .try_collect::<Vec<_>>()
+        .await?;
+    ensure!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>() == rows.len(),
+        "selected Parquet row count mismatch"
+    );
+    Ok((batches, rows))
 }
 
 impl SiglakeStaticTableProvider {
@@ -308,7 +331,8 @@ impl SiglakeStaticTableProvider {
         let mut chunks = Vec::new();
         let mut reorder = vec![0u32; hits.len()];
         let mut next = 0u32;
-        for (file, mut rows) in files {
+        let mut reads = Vec::with_capacity(files.len());
+        for (file, rows) in files {
             let mut task = tasks[file].clone();
             let Some(ids) = fields
                 .iter()
@@ -318,20 +342,10 @@ impl SiglakeStaticTableProvider {
                 return Ok(None);
             };
             task.project_field_ids = ids;
-            rows.sort_unstable();
-            let ordinals = rows.iter().map(|x| x.0).collect();
-            let reader = ArrowReaderBuilder::new(io.clone(), iceberg::Runtime::current())
-                .with_cache_bypass(bypass)
-                .build();
-            let batches = reader
-                .read_file_rows(task, ordinals)?
-                .stream()
-                .try_collect::<Vec<_>>()
-                .await?;
-            ensure!(
-                batches.iter().map(|b| b.num_rows()).sum::<usize>() == rows.len(),
-                "selected Parquet row count mismatch"
-            );
+            reads.push(read_winning_rows(&io, task, rows, bypass));
+        }
+        let mut ready = stream::iter(reads).buffer_unordered(PARALLEL_FILES);
+        while let Some((batches, rows)) = ready.try_next().await? {
             for batch in batches {
                 let Some(columns) = fields
                     .iter()
