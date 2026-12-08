@@ -195,6 +195,40 @@ struct HistogramRequest<'a> {
     bypass: bool,
 }
 
+/// A file count determines the entire histogram when every non-null timestamp
+/// lies in one bucket and the source schema or manifest excludes nulls.
+fn manifest_bucket(
+    bounds: &[iceberg::scan::ScanFieldBounds],
+    field: i32,
+    required: bool,
+    ns_per_unit: i64,
+    grid: Grid,
+) -> Option<i64> {
+    bounds.iter().find_map(|b| {
+        let iceberg::scan::ScanFieldBounds::Time {
+            id,
+            min,
+            max,
+            nanos_per_unit,
+            no_nulls,
+        } = b
+        else {
+            return None;
+        };
+        if *id != field
+            || (!required && !no_nulls)
+            || *min > *max
+            || i64::from(*nanos_per_unit) != ns_per_unit
+            || ns_per_unit <= 0
+        {
+            return None;
+        }
+        let low = grid.bucket(min.checked_mul(ns_per_unit)?)?;
+        let high = grid.bucket(max.checked_mul(ns_per_unit)?)?;
+        (low == high).then_some(low)
+    })
+}
+
 async fn file_histogram(
     io: &FileIO,
     mut task: FileScanTask,
@@ -215,6 +249,27 @@ async fn file_histogram(
             buckets,
             timestamps: 0,
         }));
+    }
+    if let Some(bucket) = manifest_bucket(
+        &task.field_bounds,
+        field_id,
+        task.schema
+            .field_by_id(field_id)
+            .is_some_and(|f| f.required),
+        req.ns_per_unit,
+        req.grid,
+    ) {
+        if let Some(rows) =
+            ArrowReader::positional_count(io, &task, req.word_column, req.predicate, req.bypass)
+                .await?
+        {
+            let mut out = Counts {
+                buckets: BTreeMap::new(),
+                timestamps: 0,
+            };
+            out.add(bucket, rows);
+            return Ok(Some(out));
+        }
     }
     let input = io.new_input(task.data_file_path())?;
     let meta =
@@ -430,6 +485,55 @@ mod tests {
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
     use std::{collections::HashMap, sync::Arc};
 
+    #[test]
+    fn only_complete_manifest_bounds_determine_one_bucket() {
+        use iceberg::scan::ScanFieldBounds::Time;
+        let grid = Grid {
+            width: 60_000,
+            origin: 0,
+        };
+        let bounds = |min, max, no_nulls| {
+            [Time {
+                id: 3,
+                min,
+                max,
+                nanos_per_unit: 1000,
+                no_nulls,
+            }]
+        };
+        assert_eq!(
+            manifest_bucket(&bounds(-59, -1, true), 3, false, 1000, grid),
+            Some(-60_000)
+        );
+        assert_eq!(
+            manifest_bucket(&bounds(0, 59, false), 3, true, 1000, grid),
+            Some(0)
+        );
+        assert_eq!(
+            manifest_bucket(&bounds(0, 59, false), 3, false, 1000, grid),
+            None
+        );
+        assert_eq!(
+            manifest_bucket(&bounds(0, 60, true), 3, true, 1000, grid),
+            None
+        );
+        assert_eq!(
+            manifest_bucket(&bounds(0, 59, true), 4, true, 1000, grid),
+            None
+        );
+        assert_eq!(
+            manifest_bucket(&bounds(0, 59, true), 3, true, 1, grid),
+            None
+        );
+        assert_eq!(
+            manifest_bucket(&bounds(8, 7, true), 3, true, 1000, grid),
+            None
+        );
+        assert_eq!(
+            manifest_bucket(&bounds(i64::MAX, i64::MAX, true), 3, true, 1000, grid),
+            None
+        );
+    }
     #[test]
     fn row_group_bounds_follow_timestamp_field_identity_precision_and_nulls() {
         let field = Field::new(
