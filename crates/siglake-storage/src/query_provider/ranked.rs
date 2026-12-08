@@ -19,13 +19,58 @@ const PARALLEL_FILES: usize = 8;
 const MAX_EXPANSION: usize = 512;
 const MAX_OCCURRENCES: usize = 2_000_000;
 
+struct FileStatistics {
+    reader: Option<PositionIndexReader>,
+    corpus: Corpus,
+    maxima: BTreeMap<String, u32>,
+}
+
 async fn file_statistics(
     io: &FileIO,
     task: &FileScanTask,
     column: &str,
     words: &[String],
     bypass: bool,
-) -> Result<Option<(PositionIndexReader, Corpus, BTreeMap<String, u32>)>> {
+) -> Result<Option<FileStatistics>> {
+    let Some(documents) = task.record_count else {
+        return Ok(None);
+    };
+    // Prefix scores are constant. For word scores a file summary must prove
+    // both the field length total and every requested document frequency.
+    if words.is_empty() {
+        return Ok(Some(FileStatistics {
+            reader: None,
+            corpus: Corpus {
+                documents,
+                ..Default::default()
+            },
+            maxima: BTreeMap::new(),
+        }));
+    }
+    if let Some((tokens, found)) = ArrowReader::position_corpus_statistics(task, column, words) {
+        if let Some(stats) = found.into_iter().collect::<Option<Vec<_>>>() {
+            let mut corpus = Corpus {
+                documents,
+                tokens,
+                ..Default::default()
+            };
+            let mut maxima = BTreeMap::new();
+            for (word, stat) in words.iter().zip(stats) {
+                if stat.document_frequency > documents {
+                    return Ok(None);
+                }
+                corpus
+                    .document_frequency
+                    .insert(word.clone(), stat.document_frequency);
+                maxima.insert(word.clone(), stat.max_tf);
+            }
+            return Ok(Some(FileStatistics {
+                reader: None,
+                corpus,
+                maxima,
+            }));
+        }
+    }
     let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {
         return Ok(None);
     };
@@ -77,12 +122,17 @@ async fn file_statistics(
         return Ok(None);
     }
     corpus.document_frequency.extend(known);
-    Ok(Some((reader, corpus, maxima)))
+    Ok(Some(FileStatistics {
+        reader: Some(reader),
+        corpus,
+        maxima,
+    }))
 }
 
 async fn score_file(
     io: &FileIO,
-    job: (usize, &FileScanTask, &PositionIndexReader),
+    job: (usize, &FileScanTask, Option<&PositionIndexReader>),
+    column: &str,
     query: &RankQuery,
     lookups: &[WordLookup],
     corpus: &Corpus,
@@ -93,7 +143,18 @@ async fn score_file(
     ceiling: f64,
     cutoff: Option<Hit>,
 ) -> Result<Option<Vec<Hit>>> {
-    let (file, task, reader) = job;
+    let (file, task, existing) = job;
+    let opened;
+    let reader = match existing {
+        Some(reader) => reader,
+        None => {
+            let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {
+                return Ok(None);
+            };
+            opened = reader;
+            &opened
+        }
+    };
     let mut top = TopK::new(k);
     let mut first_row = 0u64;
     for (i, group) in reader.groups().iter().enumerate() {
@@ -236,7 +297,12 @@ impl SiglakeStaticTableProvider {
         let mut maxima = Vec::with_capacity(results.len());
         let mut corpus = Corpus::default();
         for result in results {
-            let Some((layout, st, maximum)) = result else {
+            let Some(FileStatistics {
+                reader: layout,
+                corpus: st,
+                maxima: maximum,
+            }) = result
+            else {
                 return Ok(None);
             };
             layouts.push(layout);
@@ -259,7 +325,10 @@ impl SiglakeStaticTableProvider {
         let mut top = TopK::new(k);
         let mut priority = Vec::with_capacity(tasks.len());
         for (i, layout) in layouts.iter().enumerate() {
-            let longest = layout.groups().iter().map(|g| g.stride).max().unwrap_or(0);
+            let longest = layout
+                .as_ref()
+                .and_then(|r| r.groups().iter().map(|g| g.stride).max())
+                .unwrap_or(u32::MAX);
             let bound = query
                 .score_ceiling(&corpus, lengths, &|word| {
                     maxima[i].get(word).copied().unwrap_or(longest)
@@ -287,7 +356,8 @@ impl SiglakeStaticTableProvider {
                 let i = bound.file;
                 scoring.push(score_file(
                     &io,
-                    (i, &tasks[i], &layouts[i]),
+                    (i, &tasks[i], layouts[i].as_ref()),
+                    column,
                     query,
                     &lookups,
                     &corpus,
