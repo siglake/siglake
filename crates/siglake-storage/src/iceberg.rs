@@ -13057,6 +13057,29 @@ async fn write_segmented_puffin_sidecar(
                 )
                 .await?;
             let mut properties = properties;
+            if let Some(signatures) = &index.signatures {
+                use siglake_index::positions::signatures::{BLOB_TYPE, PROPERTY, checksum};
+                let crc = checksum(signatures);
+                let binding = HashMap::from([
+                    ("column".to_owned(), blob.column.clone()),
+                    ("data_file".to_owned(), blob.data_file_path.clone()),
+                    (PROPERTY.to_owned(), crc.clone()),
+                ]);
+                writer
+                    .add(
+                        PuffinBlob::builder()
+                            .r#type(BLOB_TYPE.to_owned())
+                            .fields(vec![field_id])
+                            .snapshot_id(snapshot_id)
+                            .sequence_number(sequence_number)
+                            .properties(binding)
+                            .data(signatures.clone())
+                            .build(),
+                        PuffinCompressionCodec::None,
+                    )
+                    .await?;
+                properties.insert(PROPERTY.to_owned(), crc);
+            }
             if let Some(encoded) = index
                 .frequencies
                 .clone()

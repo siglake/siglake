@@ -1,0 +1,420 @@
+//! Exact shared word sequences across a file, with bounded physical representatives.
+//! An untracked word separates runs so a phrase can never cross a missing word.
+use super::{classes::ClassBuilder, Occurrences, PostingBlock, TermPostings, WordLookup};
+use crate::ranking::{representative_scores, Corpus, Hit, RankQuery, TopK};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub const BLOB_TYPE: &str = "siglake.rank-signatures.v1";
+pub const PROPERTY: &str = "siglake.rank-signatures.crc32";
+const WORDS: usize = 512;
+const PATTERNS: usize = 8192;
+const EXAMPLES: usize = 128;
+const GAP_DEPTH: u32 = 4;
+fn legacy_depth() -> u32 {
+    1
+}
+const MAX_OCCURRENCES: usize = 8_000_000;
+const MAX_BYTES: usize = 12 * 1024 * 1024;
+
+pub fn checksum(bytes: &[u8]) -> String {
+    format!("{:08x}", crc32fast::hash(bytes))
+}
+pub fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SIGLAKE_RANK_SIGNATURES").is_ok_and(|v| v == "1"))
+}
+
+#[derive(Default)]
+pub(super) struct Builder {
+    words: Vec<String>,
+    indices: HashMap<Vec<u16>, usize>,
+    pattern_words: usize,
+    members: Vec<Members>,
+    rows: u64,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Members {
+    count: u64,
+    examples: Vec<u64>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Signatures {
+    #[serde(default = "legacy_depth")]
+    gap_depth: u32,
+    #[serde(default)]
+    pub token_total: Option<u64>,
+    words: Vec<String>,
+    rows: u64,
+    entries: Vec<(Vec<u16>, Members)>,
+}
+
+impl Builder {
+    pub(super) fn add(
+        &mut self,
+        terms: &HashMap<String, Occurrences>,
+        classes: Option<&ClassBuilder>,
+        indexed: u32,
+        physical: u32,
+    ) -> Option<()> {
+        if self.words.is_empty() && !terms.is_empty() {
+            // Alphabetic terms share stable sequences even in text containing
+            // identifiers, quantities and timestamps with high cardinality.
+            let mut ranked: Vec<_> = terms
+                .iter()
+                .filter(|(w, _)| w.len() <= 80 && w.chars().all(char::is_alphabetic))
+                .collect();
+            ranked.sort_unstable_by(|(a, x), (b, y)| y.documents.cmp(&x.documents).then(a.cmp(b)));
+            self.words = ranked
+                .into_iter()
+                .take(WORDS)
+                .map(|(s, _)| s.clone())
+                .collect();
+        }
+        if indexed as usize > 2_000_000 {
+            return None;
+        }
+        let mut points = vec![Vec::new(); indexed as usize];
+        let mut total = 0;
+        for (i, word) in self.words.iter().enumerate() {
+            let Some(term) = terms.get(word) else {
+                continue;
+            };
+            total += term.points.len();
+            if total > MAX_OCCURRENCES {
+                return None;
+            }
+            for &(row, pos) in &term.points {
+                points.get_mut(row as usize)?.push((pos, (i + 1) as u16));
+            }
+        }
+        let mut pattern_ids = Vec::with_capacity(points.len());
+        for mut values in points {
+            values.sort_unstable();
+            let mut key = Vec::with_capacity(values.len());
+            let mut previous = None;
+            for (pos, term) in values {
+                if let Some(last) = previous {
+                    let skipped = pos.checked_sub(last)?.checked_sub(1)?.min(GAP_DEPTH);
+                    key.extend(std::iter::repeat_n(0, skipped as usize));
+                }
+                key.push(term);
+                previous = Some(pos);
+            }
+            if key.len() > 4096 {
+                return None;
+            }
+            let next = self.members.len();
+            let words = key.len();
+            let id = *self.indices.entry(key).or_insert(next);
+            if id == next {
+                self.pattern_words = self.pattern_words.checked_add(words)?;
+                if next == PATTERNS || self.pattern_words > 524_288 {
+                    return None;
+                }
+                self.members.push(Members::default());
+            }
+            pattern_ids.push(id);
+        }
+        for row in 0..physical {
+            let class = classes.map_or(row, |c| c.map[row as usize]);
+            let members = &mut self.members[*pattern_ids.get(class as usize)?];
+            if members.examples.len() < EXAMPLES {
+                members
+                    .examples
+                    .push(self.rows.checked_add(u64::from(row))?);
+            }
+            members.count += 1;
+        }
+        self.rows = self.rows.checked_add(u64::from(physical))?;
+        Some(())
+    }
+
+    pub(super) fn finish(self, token_total: Option<u64>) -> Option<Vec<u8>> {
+        if self.rows == 0 || self.words.is_empty() {
+            return None;
+        }
+        let mut keys = vec![Vec::new(); self.members.len()];
+        for (key, id) in self.indices {
+            keys[id] = key;
+        }
+        let summary = Signatures {
+            gap_depth: GAP_DEPTH,
+            token_total,
+            words: self.words,
+            rows: self.rows,
+            entries: keys.into_iter().zip(self.members).collect(),
+        };
+        let data = serde_json::to_vec(&summary).ok()?;
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+        zstd::bulk::compress(&data, 1).ok()
+    }
+}
+
+impl Signatures {
+    pub fn decode(data: &[u8], crc: &str, rows: u64) -> Option<Self> {
+        if data.len() > MAX_BYTES || crc32fast::hash(data) != u32::from_str_radix(crc, 16).ok()? {
+            return None;
+        }
+        let raw = zstd::bulk::decompress(data, MAX_BYTES).ok()?;
+        let s: Self = serde_json::from_slice(&raw).ok()?;
+        if !(1..=GAP_DEPTH).contains(&s.gap_depth)
+            || s.rows != rows
+            || s.words.len() > WORDS
+            || s.entries.len() > PATTERNS
+            || s.words.iter().collect::<HashSet<_>>().len() != s.words.len()
+        {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut seen = HashSet::new();
+        for (key, m) in &s.entries {
+            if key.len() > 4096
+                || key.iter().any(|&w| usize::from(w) > s.words.len())
+                || m.count == 0
+                || m.examples.len() as u64 != m.count.min(EXAMPLES as u64)
+                || m.examples.windows(2).any(|w| w[0] >= w[1])
+                || m.examples.iter().any(|&r| r >= rows || !seen.insert(r))
+            {
+                return None;
+            }
+            total = total.checked_add(m.count)?;
+        }
+        (total == rows).then_some(s)
+    }
+
+    /// Exact physical document frequency and maximum term frequency for a tracked word.
+    pub fn word_statistics(&self, word: &str) -> Option<crate::frequent::WordStatistics> {
+        let id = (self.words.iter().position(|w| w == word)? + 1) as u16;
+        let mut document_frequency = 0u64;
+        let mut max_tf = 0;
+        for (seq, member) in &self.entries {
+            let tf = seq.iter().filter(|&&v| v == id).count() as u32;
+            if tf != 0 {
+                document_frequency = document_frequency.checked_add(member.count)?;
+                max_tf = max_tf.max(tf);
+            }
+        }
+        Some(crate::frequent::WordStatistics {
+            document_frequency,
+            max_tf,
+        })
+    }
+
+    /// Exact two-word proximity, including reverse distance and physical duplicates.
+    pub fn pair_count(&self, terms: &[String; 2], distance: u32) -> Option<u64> {
+        if distance >= self.gap_depth {
+            return None;
+        }
+        let left = (self.words.iter().position(|w| w == &terms[0])? + 1) as u16;
+        let right = (self.words.iter().position(|w| w == &terms[1])? + 1) as u16;
+        let mut count = 0u64;
+        for (seq, member) in &self.entries {
+            let hit = seq.iter().enumerate().any(|(i, &word)| {
+                if word != left {
+                    return false;
+                }
+                let reach = distance as usize + 1;
+                let forward = &seq[i + 1..(i + 1 + reach).min(seq.len())];
+                let reverse = &seq[i.saturating_sub(reach.saturating_sub(2))..i];
+                forward.contains(&right) || reverse.contains(&right)
+            });
+            if hit {
+                count = count.checked_add(member.count)?;
+            }
+        }
+        Some(count)
+    }
+
+    fn scores(
+        &self,
+        query: &RankQuery,
+        lookups: &[WordLookup],
+        corpus: &Corpus,
+    ) -> Option<Vec<Option<f64>>> {
+        if lookups.iter().any(|w| w.prefix) {
+            return None;
+        }
+        let stride = self.entries.iter().map(|(seq, _)| seq.len()).max()?.max(1) as u32;
+        let mut requested = BTreeMap::new();
+        for lookup in lookups {
+            let id = self.words.iter().position(|w| w == &lookup.term)? + 1;
+            requested.insert(
+                id as u16,
+                TermPostings {
+                    word: lookup.term.clone(),
+                    ordinals: Vec::new(),
+                },
+            );
+        }
+        for (i, (seq, _)) in self.entries.iter().enumerate() {
+            for (position, id) in seq.iter().enumerate() {
+                if let Some(term) = requested.get_mut(id) {
+                    term.ordinals.push(i as u32 * stride + position as u32);
+                }
+            }
+        }
+        let positions = PostingBlock {
+            first_row: 0,
+            rows: self.entries.len() as u32,
+            stride,
+            terms: requested.into_values().collect(),
+            lengths: None,
+            total_tokens: None,
+        };
+        representative_scores(query, corpus, &positions)
+    }
+
+    /// Sorted physical representatives and an upper bound for every omitted row.
+    /// Independent filters may reject any representative without invalidating the bound.
+    pub fn filter_probe(
+        &self,
+        query: &RankQuery,
+        lookups: &[WordLookup],
+        corpus: &Corpus,
+        file: usize,
+    ) -> Option<(Vec<Hit>, Option<Hit>)> {
+        let scores = self.scores(query, lookups, corpus)?;
+        let mut hits = Vec::new();
+        let mut remaining = None;
+        for ((_, member), score) in self.entries.iter().zip(scores) {
+            let Some(score) = score else { continue };
+            hits.extend(member.examples.iter().map(|&row| Hit { file, row, score }));
+            if member.count > member.examples.len() as u64 {
+                let row = member.examples.last()?.checked_add(1)?;
+                remaining = remaining.max(Some(Hit { file, row, score }));
+            }
+        }
+        hits.sort_unstable_by(|a, b| b.cmp(a));
+        Some((hits, remaining))
+    }
+
+    /// Every member of a signature has identical word and phrase frequencies.
+    /// Within a tied class only its earliest k physical rows can win globally.
+    pub fn top_k(
+        &self,
+        query: &RankQuery,
+        lookups: &[WordLookup],
+        corpus: &Corpus,
+        file: usize,
+        k: usize,
+    ) -> Option<Vec<Hit>> {
+        if k > EXAMPLES {
+            return None;
+        }
+        let scores = self.scores(query, lookups, corpus)?;
+        let mut top = TopK::new(k);
+        for ((_, m), score) in self.entries.iter().zip(scores) {
+            if let Some(score) = score {
+                for &row in m.examples.iter().take(k) {
+                    let hit = Hit { score, file, row };
+                    if top.cutoff().is_some_and(|cut| hit <= cut) {
+                        break;
+                    }
+                    top.offer(hit);
+                }
+            }
+        }
+        Some(top.into_sorted())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::positions::PositionWriter;
+
+    #[test]
+    fn saturated_gap_refuses_unproved_slop_and_preserves_reverse_cost() {
+        let mut w = PositionWriter::new(4096);
+        w.signatures = Some(Builder::default());
+        for text in [
+            "left 1 2 right",
+            "left 1 2 3 4 5 6 right",
+            "right left",
+            "right 1 left",
+            "left left",
+        ] {
+            w.push(text);
+        }
+        w.finish_group(5);
+        let bytes = w.finish().unwrap().signatures.unwrap();
+        let summary = Signatures::decode(&bytes, &checksum(&bytes), 5).unwrap();
+        let pair = ["left".into(), "right".into()];
+        assert_eq!(summary.pair_count(&pair, 0), Some(0));
+        assert_eq!(summary.pair_count(&pair, 1), Some(0));
+        assert_eq!(summary.pair_count(&pair, 2), Some(2));
+        assert_eq!(summary.pair_count(&pair, 3), Some(3));
+        assert_eq!(summary.pair_count(&pair, 4), None);
+        assert_eq!(
+            summary.pair_count(&["left".into(), "left".into()], 0),
+            Some(1)
+        );
+    }
+    #[test]
+    fn shared_signatures_preserve_gaps_multiplicity_and_first_tied_rows() {
+        let mut writer = PositionWriter::new(4096);
+        writer.signatures = Some(Builder::default());
+        writer.class_builder = Some(ClassBuilder::default());
+        for _ in 0..160 {
+            writer.push("alpha beta alpha");
+        }
+        writer.push("alpha 123 beta");
+        writer.push("beta");
+        writer.finish_group(162);
+        writer.push("alpha unfamiliar beta");
+        writer.push("beta alpha");
+        writer.finish_group(2);
+        let encoded = writer.finish().unwrap().signatures.unwrap();
+        let crc = checksum(&encoded);
+        assert!(Signatures::decode(&encoded, "00000000", 164).is_none());
+        assert!(Signatures::decode(&encoded, &crc, 163).is_none());
+        let s = Signatures::decode(&encoded, &crc, 164).unwrap();
+        let corpus = Corpus {
+            documents: 164,
+            tokens: 489,
+            document_frequency: [("alpha".to_owned(), 163), ("beta".to_owned(), 164)].into(),
+        };
+        assert_eq!(s.word_statistics("alpha").unwrap().document_frequency, 163);
+        assert_eq!(s.word_statistics("alpha").unwrap().max_tf, 2);
+        assert_eq!(s.token_total, Some(489));
+        assert_eq!(s.pair_count(&["alpha".into(), "beta".into()], 2), Some(163));
+        assert_eq!(s.pair_count(&["alpha".into(), "beta".into()], 0), Some(160));
+        assert_eq!(s.pair_count(&["alpha".into(), "beta".into()], 4), None);
+        let phrase = RankQuery::phrase("alpha beta").unwrap();
+        let hits = s
+            .top_k(&phrase, &phrase.lookups(), &corpus, 2, 128)
+            .unwrap();
+        let (probed, remaining) = s
+            .filter_probe(&phrase, &phrase.lookups(), &corpus, 2)
+            .unwrap();
+        assert_eq!(probed.len(), 128);
+        assert_eq!(remaining.unwrap().row, 128);
+        assert!(probed.iter().all(|h| *h > remaining.unwrap()));
+        assert_eq!(hits.len(), 128);
+        assert!(hits
+            .iter()
+            .enumerate()
+            .all(|(i, h)| h.file == 2 && h.row == i as u64));
+        assert!(s
+            .top_k(&phrase, &phrase.lookups(), &corpus, 2, 129)
+            .is_none());
+        let neg = RankQuery::Boolean {
+            required: vec![],
+            optional: vec![],
+            excluded: vec![phrase],
+            minimum_optional: 0,
+        };
+        let rows = s.top_k(&neg, &neg.lookups(), &corpus, 0, 10).unwrap();
+        assert_eq!(
+            rows.into_iter().map(|h| h.row).collect::<Vec<_>>(),
+            vec![160, 161, 162, 163]
+        );
+        let missing = RankQuery::Word("unfamiliar".into());
+        assert!(s
+            .top_k(&missing, &missing.lookups(), &corpus, 0, 1)
+            .is_none());
+    }
+}

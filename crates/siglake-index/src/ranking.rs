@@ -537,6 +537,25 @@ impl Block<'_> {
     }
 }
 
+pub(crate) fn representative_scores(
+    query: &RankQuery,
+    corpus: &Corpus,
+    positions: &PostingBlock,
+) -> Option<Vec<Option<f64>>> {
+    let compiled = Block {
+        postings: checked_terms(positions)?,
+        positions,
+        corpus,
+        use_lengths: false,
+    }
+    .prepare(query)?;
+    Some(
+        (0..positions.rows as usize)
+            .map(|i| compiled.at(i))
+            .collect(),
+    )
+}
+
 /// The reader must bind this block to every lookup requested by the query.
 /// A row mask restricts candidates after whole-snapshot statistics are fixed.
 pub fn collect_block(
@@ -591,11 +610,64 @@ fn collect_mapped_block(
     eligible: Option<&[bool]>,
     top: &mut TopK,
 ) -> Option<()> {
+    if top.limit == 0 {
+        return Some(());
+    }
+    visit_mapped_block(
+        query,
+        corpus,
+        positions,
+        classes,
+        file,
+        use_lengths,
+        eligible,
+        |hit| top.offer(hit),
+    )
+}
+
+/// Eligible rows in competitive order before applying independent field filters.
+pub fn competitive_rows(
+    query: &RankQuery,
+    corpus: &Corpus,
+    block: &RankPostingBlock,
+    file: usize,
+    use_lengths: bool,
+    cutoff: Option<Hit>,
+) -> Option<Vec<Hit>> {
+    let mut hits = Vec::new();
+    visit_mapped_block(
+        query,
+        corpus,
+        &block.positions,
+        block.physical_classes.as_deref(),
+        file,
+        use_lengths,
+        None,
+        |hit| {
+            if cutoff.is_none_or(|floor| hit > floor) {
+                hits.push(hit);
+            }
+        },
+    )?;
+    hits.sort_unstable_by(|a, b| b.cmp(a));
+    Some(hits)
+}
+
+fn visit_mapped_block(
+    query: &RankQuery,
+    corpus: &Corpus,
+    positions: &PostingBlock,
+    classes: Option<&[u32]>,
+    file: usize,
+    use_lengths: bool,
+    eligible: Option<&[bool]>,
+    mut emit: impl FnMut(Hit),
+) -> Option<()> {
     let rows = classes.map_or(positions.rows as usize, <[u32]>::len);
     if eligible.is_some_and(|mask| mask.len() != rows) || corpus.documents < rows as u64 {
         return None;
     }
-    if rows == 0 || top.limit == 0 {
+    if rows == 0 {
         return Some(());
     }
     let block = Block {
@@ -619,7 +691,7 @@ fn collect_mapped_block(
             _ => compiled.at(i),
         };
         if let Some(score) = score {
-            top.offer(Hit {
+            emit(Hit {
                 score,
                 file,
                 row: positions.first_row.checked_add(i as u64)?,

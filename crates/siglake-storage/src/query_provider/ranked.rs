@@ -1,5 +1,6 @@
 //! Rank an immutable snapshot before reading the selected Parquet projections.
 use super::SiglakeStaticTableProvider;
+use crate::field_filter::{coverage, FileCoverage};
 use crate::{filter_file_rows, FieldFilter};
 use anyhow::{ensure, Context, Result};
 use arrow::array::{Float64Array, UInt32Array};
@@ -11,7 +12,7 @@ use iceberg::arrow::{ArrowReader, ArrowReaderBuilder, PositionIndexReader};
 use iceberg::io::FileIO;
 use iceberg::scan::FileScanTask;
 use siglake_index::positions::WordLookup;
-use siglake_index::ranking::{collect_rank_block, Corpus, Hit, RankQuery, TopK};
+use siglake_index::ranking::{collect_rank_block, competitive_rows, Corpus, Hit, RankQuery, TopK};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ const MAX_OCCURRENCES: usize = 2_000_000;
 
 struct FileStatistics {
     reader: Option<PositionIndexReader>,
+    signatures: Option<siglake_index::positions::signatures::Signatures>,
     corpus: Corpus,
     maxima: BTreeMap<String, u32>,
 }
@@ -40,6 +42,7 @@ async fn file_statistics(
     if words.is_empty() {
         return Ok(Some(FileStatistics {
             reader: None,
+            signatures: None,
             corpus: Corpus {
                 documents,
                 ..Default::default()
@@ -47,35 +50,27 @@ async fn file_statistics(
             maxima: BTreeMap::new(),
         }));
     }
-    if let Some((tokens, found)) = ArrowReader::position_corpus_statistics(task, column, words) {
-        if let Some(stats) = found.into_iter().collect::<Option<Vec<_>>>() {
-            let mut corpus = Corpus {
-                documents,
-                tokens,
-                ..Default::default()
-            };
-            let mut maxima = BTreeMap::new();
-            for (word, stat) in words.iter().zip(stats) {
-                if stat.document_frequency > documents {
-                    return Ok(None);
+    let (mut tokens, mut summaries) =
+        match ArrowReader::position_corpus_statistics(task, column, words) {
+            Some((tokens, found)) => (Some(tokens), found),
+            None => (
+                None,
+                ArrowReader::position_word_statistics(task, column, words)
+                    .unwrap_or_else(|| vec![None; words.len()]),
+            ),
+        };
+    let mut signatures = None;
+    if tokens.is_none() || summaries.iter().any(Option::is_none) {
+        signatures = ArrowReader::rank_signatures(io, task, column, bypass).await?;
+        if let Some(summary) = &signatures {
+            tokens = tokens.or(summary.token_total);
+            for (word, stat) in words.iter().zip(&mut summaries) {
+                if stat.is_none() {
+                    *stat = summary.word_statistics(word);
                 }
-                corpus
-                    .document_frequency
-                    .insert(word.clone(), stat.document_frequency);
-                maxima.insert(word.clone(), stat.max_tf);
             }
-            return Ok(Some(FileStatistics {
-                reader: None,
-                corpus,
-                maxima,
-            }));
         }
     }
-    let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {
-        return Ok(None);
-    };
-    let summaries = ArrowReader::position_word_statistics(task, column, words)
-        .unwrap_or_else(|| vec![None; words.len()]);
     let mut known = BTreeMap::new();
     let mut missing = Vec::new();
     let mut maxima = BTreeMap::new();
@@ -90,6 +85,26 @@ async fn file_statistics(
             });
         }
     }
+    if let Some(tokens) = tokens {
+        if missing.is_empty() {
+            if known.values().any(|df| *df > documents) {
+                return Ok(None);
+            }
+            return Ok(Some(FileStatistics {
+                reader: None,
+                signatures,
+                corpus: Corpus {
+                    documents,
+                    tokens,
+                    document_frequency: known,
+                },
+                maxima,
+            }));
+        }
+    }
+    let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {
+        return Ok(None);
+    };
     let mut corpus = Corpus::default();
     for (i, group) in reader.groups().iter().enumerate() {
         if missing.is_empty() {
@@ -124,6 +139,7 @@ async fn file_statistics(
     corpus.document_frequency.extend(known);
     Ok(Some(FileStatistics {
         reader: Some(reader),
+        signatures,
         corpus,
         maxima,
     }))
@@ -131,7 +147,12 @@ async fn file_statistics(
 
 async fn score_file(
     io: &FileIO,
-    job: (usize, &FileScanTask, Option<&PositionIndexReader>),
+    job: (
+        usize,
+        &FileScanTask,
+        Option<&PositionIndexReader>,
+        Option<&siglake_index::positions::signatures::Signatures>,
+    ),
     column: &str,
     query: &RankQuery,
     lookups: &[WordLookup],
@@ -143,7 +164,40 @@ async fn score_file(
     ceiling: f64,
     cutoff: Option<Hit>,
 ) -> Result<Option<Vec<Hit>>> {
-    let (file, task, existing) = job;
+    let (file, task, existing, preloaded) = job;
+    let filters = match coverage(task, filters) {
+        Some(FileCoverage::Empty) => return Ok(Some(Vec::new())),
+        Some(FileCoverage::All) => &[][..],
+        Some(FileCoverage::Residual(_)) => filters,
+        None => return Ok(None),
+    };
+    if !lengths && k <= 128 && lookups.iter().all(|l| !l.prefix) {
+        let fetched;
+        let summary = if preloaded.is_some() {
+            preloaded
+        } else {
+            fetched = ArrowReader::rank_signatures(io, task, column, bypass).await?;
+            fetched.as_ref()
+        };
+        if let Some(summary) = summary {
+            if filters.is_empty() {
+                if let Some(hits) = summary.top_k(query, lookups, corpus, file, k) {
+                    return Ok(Some(hits));
+                }
+            } else if let Some((hits, unseen)) = summary.filter_probe(query, lookups, corpus, file)
+            {
+                let mut sampled = TopK::new(k);
+                if !filter_competitors(io, task, filters, bypass, &hits, cutoff, k, &mut sampled)
+                    .await?
+                {
+                    return Ok(None);
+                }
+                if unseen <= cutoff.max(sampled.cutoff()) {
+                    return Ok(Some(sampled.into_sorted()));
+                }
+            }
+        }
+    }
     let opened;
     let reader = match existing {
         Some(reader) => reader,
@@ -176,45 +230,70 @@ async fn score_file(
         else {
             return Ok(None);
         };
-        let mask = if filters.is_empty() {
-            None
-        } else {
-            let Some(rows) = query.ranked_candidate_ordinals(&block) else {
+        if filters.is_empty() {
+            if collect_rank_block(query, corpus, &block, file, lengths, None, &mut top).is_none() {
                 return Ok(None);
-            };
-            let Some(eligible) = filter_file_rows(io, task, &rows, filters, bypass).await? else {
-                return Ok(None);
-            };
-            if eligible.is_empty() {
-                continue;
             }
-            let mut mask = vec![false; block.physical_rows()];
-            for ordinal in eligible {
-                let local = ordinal
-                    .checked_sub(block.positions.first_row)
-                    .and_then(|r| usize::try_from(r).ok())
-                    .context("invalid document filter ordinal")?;
-                *mask
-                    .get_mut(local)
-                    .context("document filter ordinal outside posting group")? = true;
-            }
-            Some(mask)
-        };
-        if collect_rank_block(
+            continue;
+        }
+        let Some(hits) = competitive_rows(
             query,
             corpus,
             &block,
             file,
             lengths,
-            mask.as_deref(),
-            &mut top,
-        )
-        .is_none()
-        {
+            cutoff.max(top.cutoff()),
+        ) else {
+            return Ok(None);
+        };
+        if !filter_competitors(io, task, filters, bypass, &hits, cutoff, k, &mut top).await? {
             return Ok(None);
         }
     }
     Ok(Some(top.into_sorted()))
+}
+
+async fn filter_competitors(
+    io: &FileIO,
+    task: &FileScanTask,
+    filters: &[FieldFilter],
+    bypass: bool,
+    hits: &[Hit],
+    cutoff: Option<Hit>,
+    k: usize,
+    top: &mut TopK,
+) -> Result<bool> {
+    // Check the most competitive candidates first. Once the remaining
+    // scores and tie addresses cannot win, no further projection is needed.
+    let mut start = 0;
+    let mut width = k.max(128);
+    while start < hits.len() {
+        let floor = cutoff.max(top.cutoff());
+        let end = (start + width).min(hits.len());
+        let competitive = hits[start..end].partition_point(|hit| floor.is_none_or(|f| *hit > f));
+        if competitive == 0 {
+            break;
+        }
+        let mut batch = hits[start..start + competitive].to_vec();
+        batch.sort_unstable_by_key(|hit| hit.row);
+        let ordinals: Vec<_> = batch.iter().map(|hit| hit.row).collect();
+        let Some(survivors) = filter_file_rows(io, task, &ordinals, filters, bypass).await? else {
+            return Ok(false);
+        };
+        let mut accepted = survivors.into_iter().peekable();
+        for hit in batch {
+            if accepted.peek() == Some(&hit.row) {
+                top.offer(hit);
+                accepted.next();
+            }
+        }
+        if competitive < end - start {
+            break;
+        }
+        start = end;
+        width = (width * 2).min(16384);
+    }
+    Ok(true)
 }
 
 async fn read_winning_rows(
@@ -295,10 +374,12 @@ impl SiglakeStaticTableProvider {
             .await?;
         let mut layouts = Vec::with_capacity(results.len());
         let mut maxima = Vec::with_capacity(results.len());
+        let mut signatures = Vec::with_capacity(results.len());
         let mut corpus = Corpus::default();
         for result in results {
             let Some(FileStatistics {
                 reader: layout,
+                signatures: signature,
                 corpus: st,
                 maxima: maximum,
             }) = result
@@ -306,6 +387,7 @@ impl SiglakeStaticTableProvider {
                 return Ok(None);
             };
             layouts.push(layout);
+            signatures.push(signature);
             maxima.push(maximum);
             corpus.documents = corpus
                 .documents
@@ -356,7 +438,7 @@ impl SiglakeStaticTableProvider {
                 let i = bound.file;
                 scoring.push(score_file(
                     &io,
-                    (i, &tasks[i], layouts[i].as_ref()),
+                    (i, &tasks[i], layouts[i].as_ref(), signatures[i].as_ref()),
                     column,
                     query,
                     &lookups,

@@ -861,6 +861,60 @@ impl ArrowReader {
         siglake_index::frequent::corpus_statistics(property, field, rows, words)
     }
 
+    /// Read a bounded file-wide ranking summary bound to the same source and column.
+    pub async fn rank_signatures(
+        io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        bypass: bool,
+    ) -> Result<Option<siglake_index::positions::signatures::Signatures>> {
+        use siglake_index::positions::{self, signatures};
+        let Some(rows) = task.record_count else {
+            return Ok(None);
+        };
+        let Some(field) = task.schema.field_id_by_name(column) else {
+            return Ok(None);
+        };
+        if !task.deletes.is_empty()
+            || task.start != 0
+            || task.length != task.file_size_in_bytes
+            || task.predicate.is_some()
+        {
+            return Ok(None);
+        }
+        let bound = |props: &HashMap<String, String>| {
+            props.get("data_file").map(String::as_str) == Some(task.data_file_path())
+                && props.get("column").map(String::as_str) == Some(column)
+        };
+        for reference in &task.statistics_blobs {
+            if reference.blob_type != positions::BLOB_TYPE || !bound(&reference.properties) {
+                continue;
+            }
+            let Some(crc) = reference.properties.get(signatures::PROPERTY) else {
+                continue;
+            };
+            let reader = PuffinReader::new(io.new_input(&reference.statistics_path)?)
+                .with_cache_bypass(bypass);
+            let metadata = reader.file_metadata().await?;
+            let Some(blob) = metadata.blobs().iter().find(|b| {
+                b.blob_type() == signatures::BLOB_TYPE
+                    && b.fields() == [field]
+                    && bound(b.properties())
+                    && b.properties().get(signatures::PROPERTY) == Some(crc)
+            }) else {
+                continue;
+            };
+            if blob.length() > 12 * 1024 * 1024 {
+                continue;
+            }
+            let bytes = reader.blob(blob).await?;
+            if let Some(decoded) = signatures::Signatures::decode(bytes.data(), crc, rows) {
+                return Ok(Some(decoded));
+            }
+        }
+        Ok(None)
+    }
+
     async fn position_binding(
         file_io: &FileIO,
         task: &FileScanTask,
@@ -1117,6 +1171,13 @@ impl ArrowReader {
             })
         {
             return Ok(Some(count));
+        }
+        if let siglake_index::positions::Predicate::Pair { terms, max_distance } = predicate {
+            if let Some(summary) = Self::rank_signatures(file_io, task, column, cache_bypass).await? {
+                if let Some(matches) = summary.pair_count(terms, *max_distance) {
+                    return Ok(Some(matches));
+                }
+            }
         }
         let Some(binding) = Self::position_binding(file_io, task, column, cache_bypass).await?
         else {

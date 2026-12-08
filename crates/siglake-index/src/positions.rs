@@ -11,6 +11,7 @@ mod classes;
 pub mod phrases;
 mod prefixes;
 pub mod presence;
+pub mod signatures;
 mod wildcards;
 pub use classes::{GroupClasses, PositionSource};
 
@@ -55,6 +56,7 @@ impl Group {
 }
 #[derive(Clone, Debug)]
 pub struct PositionBlob {
+    pub signatures: Option<Vec<u8>>,
     pub layout: Vec<Group>,
     pub bytes: Vec<u8>,
     pub frequencies: Option<crate::frequent::FrequencyBuilder>,
@@ -83,6 +85,7 @@ impl Occurrences {
 }
 
 pub struct PositionWriter {
+    signatures: Option<signatures::Builder>,
     segments: SegmentedWriter,
     groups: Vec<Group>,
     terms: HashMap<String, Occurrences>,
@@ -106,6 +109,7 @@ impl PositionWriter {
 
     pub fn new(block_bytes: usize) -> Self {
         Self {
+            signatures: signatures::enabled().then(signatures::Builder::default),
             segments: if std::env::var("SIGLAKE_POSITIONAL_SPLIT_STREAMS").is_ok_and(|v| v == "1") {
                 SegmentedWriter::new_position_streams(block_bytes)
             } else {
@@ -257,6 +261,11 @@ impl PositionWriter {
                 self.phrase_builder = None;
             }
         }
+        if let Some(summary) = self.signatures.as_mut() {
+            if summary.add(&self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
+                self.signatures = None;
+            }
+        }
         let mut postings: std::collections::BTreeMap<_, _> = std::mem::take(&mut self.terms)
             .into_iter()
             .map(|(term, points)| {
@@ -305,6 +314,12 @@ impl PositionWriter {
     }
     pub fn finish(mut self) -> Option<PositionBlob> {
         (self.valid && self.rows == 0).then(|| PositionBlob {
+            signatures: self.signatures.and_then(|s| {
+                let tokens = self.groups.iter().try_fold(0u64, |total, group| {
+                    total.checked_add(group.tokens?)
+                });
+                s.finish(tokens)
+            }),
             layout: self.groups,
             bytes: if self.attachments.is_empty() {
                 self.segments.finish()
