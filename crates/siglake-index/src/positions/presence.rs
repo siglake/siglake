@@ -6,6 +6,7 @@ use super::{Occurrences, Predicate};
 use base64::Engine;
 use std::collections::{HashMap, HashSet};
 
+mod columns;
 pub mod sparse;
 
 pub const PROPERTY: &str = "siglake.word-presence.v1";
@@ -227,6 +228,14 @@ impl Summary {
         if bytes.len() > MAX_RAW {
             return None;
         }
+        if columns::enabled() {
+            if let Some(raw) = columns::transpose(&bytes).filter(|v| v.len() <= MAX_RAW) {
+                if let Some(compressed) = zstd::bulk::compress(&raw, 3).ok().filter(|v| v.len() <= MAX_COMPRESSED) {
+                    return Some(format!("c2.{:08x}.{}", crc32fast::hash(&raw),
+                        base64::engine::general_purpose::STANDARD.encode(compressed)));
+                }
+            }
+        }
         let compressed = zstd::bulk::compress(&bytes, 3).ok()?;
         if compressed.len() > MAX_COMPRESSED {
             return None;
@@ -314,11 +323,16 @@ pub fn match_count(property: &str, field: i32, rows: u64, predicate: &Predicate)
     {
         return None;
     }
+    let column_property = property.strip_prefix("c2.");
+    let property = column_property.unwrap_or(property);
     let (crc, b64) = property.split_once('.')?;
     let compressed = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
     let raw = zstd::bulk::decompress(&compressed, MAX_RAW).ok()?;
     if crc32fast::hash(&raw) != u32::from_str_radix(crc, 16).ok()? {
         return None;
+    }
+    if column_property.is_some() {
+        return columns::count(&raw, field, rows, predicate);
     }
     let mut c = crate::Cursor::new(&raw);
     if i32::from_le_bytes(c.take(4)?.try_into().ok()?) != field
