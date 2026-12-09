@@ -2138,6 +2138,10 @@ impl std::fmt::Debug for UnionEventsProvider {
 }
 
 impl UnionEventsProvider {
+    pub(crate) fn committed_table(&self) -> &dyn TableProvider {
+        self.base.as_ref()
+    }
+
     /// Build a unified provider over `base` (Iceberg) and the WAL buffer at
     /// `wal_dir`. Construction is cheap — the WAL is read in [`scan`](Self::scan).
     pub fn try_new(

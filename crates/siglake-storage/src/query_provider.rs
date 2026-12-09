@@ -2428,6 +2428,7 @@ async fn row_group_plan(
 #[derive(Debug, Clone)]
 pub struct SiglakeStaticTableProvider {
     table: Table,
+    schema_id: i32,
     snapshot_id: Option<i64>,
     schema: ArrowSchemaRef,
 }
@@ -2759,10 +2760,19 @@ impl SiglakeStaticTableProvider {
     pub async fn try_new_from_table(table: Table) -> Result<Self> {
         let schema = Arc::new(schema_with_text_tokenizers(&table)?);
         Ok(Self {
+            schema_id: table.metadata().current_schema_id(),
             table,
             snapshot_id: None,
             schema,
         })
+    }
+
+    /// Check that separately admitted WAL rows describe this exact table generation.
+    pub fn serves_generation(&self, generation: &crate::iceberg::TableGeneration) -> bool {
+        let metadata = self.table.metadata();
+        self.snapshot_id.or_else(|| metadata.current_snapshot_id()) == generation.snapshot_id
+            && self.schema_id == generation.schema_id
+            && metadata.uuid().to_string() == generation.table_uuid
     }
 
     /// #89: pin the provider to a specific snapshot (time-travel read) and,
@@ -2796,6 +2806,7 @@ impl SiglakeStaticTableProvider {
         Some(Self {
             table: self.table.clone(),
             snapshot_id: Some(snapshot_id),
+            schema_id: schema_id.unwrap_or(self.schema_id),
             schema: self.schema_for(schema_id)?,
         })
     }
@@ -2803,14 +2814,13 @@ impl SiglakeStaticTableProvider {
     /// The Arrow schema this provider serves for `schema_id`, or `None` when
     /// the table's metadata does not retain that schema.
     ///
-    /// The current generation reuses the memoized schema (the tokenizer walk is
-    /// paid once per cache entry); a historical one is built on demand, which a
-    /// pinned shard pays only while the caches disagree.
+    /// The provider's own schema is already memoized. Resolve any other
+    /// generation from the retained Iceberg schemas.
     pub fn schema_for(&self, schema_id: Option<i32>) -> Option<ArrowSchemaRef> {
         let Some(schema_id) = schema_id else {
             return Some(self.schema.clone());
         };
-        if schema_id == self.table.metadata().current_schema().schema_id() {
+        if schema_id == self.schema_id {
             return Some(self.schema.clone());
         }
         let iceberg_schema = self.table.metadata().schema_by_id(schema_id)?;

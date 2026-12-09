@@ -8464,6 +8464,35 @@ async fn try_indexed_count_records(
     })
 }
 
+/// Fold a finite SQL window over the same physical Arrow field as the pinned
+/// Parquet provider. Wider arithmetic preserves comparisons outside the i64
+/// nanosecond range, including timestamps on either side of the Unix epoch.
+fn mapped_window_rows(
+    batches: &[arrow_array::RecordBatch],
+    column: &str,
+    bounds: siglake_storage::iceberg::TimeBounds,
+) -> Option<i64> {
+    let lo = i128::from(bounds.start?.timestamp_nanos_opt()?);
+    let hi = i128::from(bounds.end?.timestamp_nanos_opt()?);
+    let mut count = 0i64;
+    for batch in batches {
+        let times = batch.column_by_name(column)?;
+        let DataType::Timestamp(_, _) = times.data_type() else {
+            return None;
+        };
+        let scale = i128::from(siglake_core::nanos_per_value(times.data_type())?);
+        let values = arrow::compute::cast(times, &DataType::Int64).ok()?;
+        let values = values.as_any().downcast_ref::<arrow_array::Int64Array>()?;
+        let n = values
+            .iter()
+            .flatten()
+            .filter(|&time| (lo..hi).contains(&(i128::from(time) * scale)))
+            .count();
+        count = count.checked_add(i64::try_from(n).ok()?)?;
+    }
+    Some(count)
+}
+
 fn legacy_time_rollups_match(table: &str, column: &str) -> bool {
     // Only the built-in event table owns the legacy nanosecond sibling.
     // A managed table may independently declare either column name.
@@ -8504,23 +8533,53 @@ async fn try_windowed_count_fast_path_records(
             })?;
         (count, crate::format::ScanStats::default())
     } else {
-        if delta.is_some_and(|d| d.rows(&fp.table_name, None) != 0) {
-            return Ok(None);
-        }
         let provider = datafusion::datasource::source_as_provider(&fp.scan.source)
             .map_err(ApiError::internal)?;
-        let Some(source) = provider
+        let table_delta = delta.and_then(|delta| delta.tables.get(&fp.table_name));
+        let committed = if let Some(union) = provider
+            .as_any()
+            .downcast_ref::<crate::wal_buffer::UnionEventsProvider>()
+        {
+            if table_delta.is_none() {
+                return Ok(None);
+            }
+            union.committed_table()
+        } else {
+            provider.as_ref()
+        };
+        let Some(source) = committed
             .as_any()
             .downcast_ref::<siglake_storage::SiglakeStaticTableProvider>()
         else {
             return Ok(None);
+        };
+        let buffered = if let Some(entry) = table_delta {
+            // A drain can publish between WAL admission and table registration.
+            if !source.serves_generation(&entry.generation) {
+                return Ok(None);
+            }
+            let Some(rows) =
+                mapped_window_rows(entry.decoded.batches(), fp.time_column, fp.time_bounds)
+            else {
+                return Ok(None);
+            };
+            rows
+        } else {
+            0
         };
         let Ok(Some(result)) =
             Box::pin(source.mapped_time_buckets(fp.time_column, Some(fp.time_bounds), None)).await
         else {
             return Ok(None);
         };
-        let count = result.buckets.first().map_or(0, |(_, count)| *count);
+        let count = result
+            .buckets
+            .first()
+            .map_or(0, |(_, count)| *count)
+            .checked_add(buffered)
+            .ok_or_else(|| {
+                ApiError::internal(anyhow::anyhow!("count result does not fit into i64"))
+            })?;
         (count, histogram_read_stats(&result, "mapped_time_count"))
     };
     Ok(Some(crate::format::RecordsResponse {
@@ -10745,7 +10804,12 @@ async fn override_events_with_wal_buffer(
 struct BufferDelta {
     /// table → buffered batches, aligned to the table schema (carrier-mapped
     /// for user indexes) with already-committed segments excluded.
-    batches: std::collections::HashMap<String, Arc<crate::wal_buffer::DecodedBuffer>>,
+    tables: HashMap<String, BufferedTableDelta>,
+}
+
+struct BufferedTableDelta {
+    decoded: Arc<crate::wal_buffer::DecodedBuffer>,
+    generation: siglake_storage::iceberg::TableGeneration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11031,9 +11095,9 @@ async fn resolve_buffer_delta_with_bindings(
 
 impl BufferDelta {
     fn table(&self, table: &str) -> &[arrow_array::RecordBatch] {
-        self.batches
+        self.tables
             .get(table)
-            .map(|decoded| decoded.batches())
+            .map(|entry| entry.decoded.batches())
             .unwrap_or(&[])
     }
 
@@ -11229,8 +11293,7 @@ async fn load_buffer_delta_with_max_and_bindings(
         });
     };
     let tenant = identity.tenant.as_deref().unwrap_or("default");
-    let mut batches: std::collections::HashMap<String, Arc<crate::wal_buffer::DecodedBuffer>> =
-        std::collections::HashMap::new();
+    let mut admitted = HashMap::new();
     let mut counts = std::collections::HashMap::new();
     let mut proof = BufferProof::default();
     for name in tables {
@@ -11367,14 +11430,20 @@ async fn load_buffer_delta_with_max_and_bindings(
             .sum();
         counts.insert(name.clone(), observation);
         if !loaded.batches().is_empty() {
-            batches.insert(name, loaded);
+            admitted.insert(
+                name,
+                BufferedTableDelta {
+                    generation: snapshot.generation(),
+                    decoded: loaded,
+                },
+            );
         }
     }
-    let delta = if batches.is_empty() {
+    let delta = if admitted.is_empty() {
         None
     } else {
         metrics::counter!("siglake_query_fast_path_buffer_delta_total").increment(1);
-        Some(BufferDelta { batches })
+        Some(BufferDelta { tables: admitted })
     };
     Ok(BufferDeltaLoad {
         delta,
@@ -17180,6 +17249,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mapped_window_wal_must_match_the_committed_generation() {
+        let (_tmp, ice, _ctx, _df) =
+            dataframe_for("SELECT count(*) FROM events", vec![smoke_event(0)]).await;
+        let table = ice.events_provider_with_consumed_snapshot().await.unwrap();
+        let committed = table
+            .provider
+            .as_any()
+            .downcast_ref::<siglake_storage::SiglakeStaticTableProvider>()
+            .unwrap();
+        let generation = table.generation();
+        assert!(committed.serves_generation(&generation));
+        let mut stale = generation.clone();
+        stale.snapshot_id = None;
+        assert!(!committed.serves_generation(&stale));
+        let mut changed = generation.clone();
+        changed.schema_id += 1;
+        assert!(!committed.serves_generation(&changed));
+        let mut recreated = generation;
+        recreated.table_uuid = "another-incarnation".into();
+        assert!(!committed.serves_generation(&recreated));
+    }
+
+    #[test]
+    fn mapped_wal_window_counts_the_physical_clock_and_excludes_nulls() {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch, TimestampMicrosecondArray};
+        let times =
+            TimestampMicrosecondArray::from(vec![Some(-1), None, Some(0), Some(1), Some(i64::MAX)]);
+        let unrelated = Int64Array::from(vec![0; 5]);
+        let batch = RecordBatch::try_from_iter([
+            ("Clock", Arc::new(times) as ArrayRef),
+            ("timestamp_ns", Arc::new(unrelated) as ArrayRef),
+        ])
+        .unwrap();
+        let window = siglake_storage::iceberg::TimeBounds {
+            start: Some(chrono::DateTime::from_timestamp_nanos(-1000)),
+            end: Some(chrono::DateTime::from_timestamp_nanos(1000)),
+        };
+        let batches = std::slice::from_ref(&batch);
+        assert_eq!(mapped_window_rows(batches, "Clock", window), Some(2));
+        assert_eq!(mapped_window_rows(batches, "timestamp_ns", window), None);
+        assert_eq!(mapped_window_rows(batches, "clock", window), None);
+    }
+
+    #[tokio::test]
     async fn managed_timestamp_uses_its_own_footer_when_a_numeric_sibling_disagrees() {
         use arrow_array::{
             ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
@@ -17937,11 +18050,18 @@ mod tests {
         let (_tmp, ice, _ctx, df) = dataframe_for(query, committed.clone()).await;
         let cost = estimate(&df, &ice).await.unwrap();
         let delta = BufferDelta {
-            batches: std::collections::HashMap::from([(
+            tables: HashMap::from([(
                 "events".to_string(),
-                crate::wal_buffer::decoded_buffer_for_test(vec![
-                    siglake_core::events_to_record_batch(&buffered).unwrap(),
-                ]),
+                BufferedTableDelta {
+                    generation: ice
+                        .events_provider_with_consumed_snapshot()
+                        .await
+                        .unwrap()
+                        .generation(),
+                    decoded: crate::wal_buffer::decoded_buffer_for_test(vec![
+                        siglake_core::events_to_record_batch(&buffered).unwrap(),
+                    ]),
+                },
             )]),
         };
         let fast = try_group_count_fast_path_records(
@@ -17993,11 +18113,18 @@ mod tests {
         let mut buffered = vec![smoke_event(0); 3];
         buffered.extend(std::iter::repeat_n(smoke_event(GROUPS), 5));
         let delta = BufferDelta {
-            batches: std::collections::HashMap::from([(
+            tables: HashMap::from([(
                 "events".to_string(),
-                crate::wal_buffer::decoded_buffer_for_test(vec![
-                    siglake_core::events_to_record_batch(&buffered).unwrap(),
-                ]),
+                BufferedTableDelta {
+                    generation: ice
+                        .events_provider_with_consumed_snapshot()
+                        .await
+                        .unwrap()
+                        .generation(),
+                    decoded: crate::wal_buffer::decoded_buffer_for_test(vec![
+                        siglake_core::events_to_record_batch(&buffered).unwrap(),
+                    ]),
+                },
             )]),
         };
         let fast = try_group_count_fast_path_records(
