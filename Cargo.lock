@@ -6329,7 +6329,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "siglake-bloom"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "proptest",
@@ -6338,7 +6338,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-cli"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -6375,7 +6375,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-compactor"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -6403,7 +6403,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -6442,7 +6442,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-index"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -6457,7 +6457,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-ingest"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -6498,7 +6498,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-loadgen"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6517,7 +6517,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-openapi"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -6530,7 +6530,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-operator"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6560,7 +6560,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-query-server"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -6619,7 +6619,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-storage"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -6669,7 +6669,7 @@ dependencies = [
 
 [[package]]
 name = "siglake-wal"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arrow",

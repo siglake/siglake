@@ -2,7 +2,19 @@
 
 ## Unreleased
 
-- **Full-text search diagnostics (0.5.0 development):**
+## 0.5.0
+
+- Managed tables can bind search, time and tag roles to their physical fields.
+  The bulk Parquet import path supports batched durable publication. Optional
+  positional and frequency indexes can answer covered predicates from
+  write-time summaries. Larger index profiles trade write work and retained
+  storage for fewer reads. The measured log profile enables these options
+  explicitly on a settled table and serves one query client at a time.
+- The stored integer timestamp preserves nanoseconds alongside the SQL
+  microsecond timestamp. The benchmark uses bulk imports. Sustained OTLP/WAL
+  throughput and agent-trace retrieval have separate qualification workloads.
+
+- **Full-text search diagnostics:**
   `search_analyze(text, analyzer)` returns the legacy analyzer's tokens and
   explicit truncation status for a bounded constant sample. The
   [search reference](docs/FULL_TEXT_SEARCH.md) documents token, phrase, prefix

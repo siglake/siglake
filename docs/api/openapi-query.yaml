@@ -7,7 +7,7 @@ info:
     Enable compressed Parquet range imports with SIGLAKE_BULK_HTTP_INGEST=1. Streaming ingest uses the separate ingest server (`openapi-ingest.yaml`).
   license:
     name: Apache-2.0
-  version: 0.4.1
+  version: 0.5.0
 servers:
 - url: http://localhost:8089
   description: Default `--bind` address
