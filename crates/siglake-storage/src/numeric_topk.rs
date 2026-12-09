@@ -1575,23 +1575,24 @@ mod tests {
         let paths = ["a", "b", "c"]
             .map(|n| write(dir.path(), &format!("{n}.parquet"), rows.clone(), true))
             .to_vec();
+        let query = async |k, ascending, metadata: &MetadataCache| {
+            read(
+                &io(),
+                &paths,
+                "value",
+                42,
+                k,
+                ascending,
+                &pool(RESERVATION_BYTES),
+                metadata,
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+        };
         let shared = cache();
-        // One cold attempt, so what a repeat saves is a measured difference
-        // rather than an absence.
-        let cold = read(
-            &io(),
-            &paths,
-            "value",
-            42,
-            1,
-            true,
-            &pool(RESERVATION_BYTES),
-            &shared,
-        )
-        .await
-        .unwrap();
-        let cold = cold.result.unwrap();
-        assert!(cold.footer_bytes > 0 && cold.reads >= 6);
+        assert!(query(1, true, &shared).await.footer_bytes > 0);
         for ascending in [true, false] {
             for k in [1, 4, 9, 40] {
                 let mut expected: Vec<i64> = std::iter::repeat_n(rows.iter().flatten(), 3)
@@ -1603,30 +1604,27 @@ mod tests {
                     expected.reverse();
                 }
                 expected.truncate(k);
+                // The limit and sort direction determine which data groups are read.
+                // Compare identical queries to isolate the cost of their footers.
+                let cold = query(k, ascending, &cache()).await;
+                assert_eq!(cold.values, expected, "cold k={k} ascending={ascending}");
+                assert!(cold.footer_bytes > 0 && cold.reads >= 6);
                 for _ in 0..3 {
-                    let got = read(
-                        &io(),
-                        &paths,
-                        "value",
-                        42,
-                        k,
-                        ascending,
-                        &pool(RESERVATION_BYTES),
-                        &shared,
-                    )
-                    .await
-                    .unwrap();
-                    let result = got.result.unwrap();
+                    let result = query(k, ascending, &shared).await;
                     assert_eq!(result.values, expected, "k={k} ascending={ascending}");
                     assert_eq!(result.files_read, 3);
                     assert_eq!(result.groups_considered, 9);
+                    assert_eq!(result.groups_read, cold.groups_read);
+                    assert_eq!(result.data_bytes, cold.data_bytes);
                     assert_eq!(
                         result.footer_bytes, 0,
                         "a reused footer must not claim footer bytes it never read"
                     );
                     assert!(
                         result.reads < cold.reads,
-                        "a reused footer must not re-open every file"
+                        "k={k} ascending={ascending} used {} warm reads and {} cold reads",
+                        result.reads,
+                        cold.reads
                     );
                 }
             }
