@@ -12797,11 +12797,17 @@ mod tests {
     fn compact_query_truncates_at_a_utf8_boundary() {
         let prefix = "x".repeat(159);
         for value in ["é", "界", "🦀"] {
-            assert_eq!(compact_query(&format!("{prefix}{value} tail")), format!("{prefix}..."));
+            assert_eq!(
+                compact_query(&format!("{prefix}{value} tail")),
+                format!("{prefix}...")
+            );
         }
         let exactly = format!("{}🦀", "x".repeat(156));
         assert_eq!(compact_query(&exactly), exactly);
-        assert_eq!(compact_query(&format!("{exactly} tail")), format!("{exactly}..."));
+        assert_eq!(
+            compact_query(&format!("{exactly} tail")),
+            format!("{exactly}...")
+        );
         assert_eq!(compact_query("SELECT   '🦀'"), "SELECT '🦀'");
     }
 
