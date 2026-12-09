@@ -66,6 +66,54 @@ fn prefix_for_population(rows: u64, matches: u64, take: usize, maximum: usize) -
     (bound <= maximum).then_some(bound)
 }
 
+const MIN_FILTER_ROWS: usize = 512;
+
+/// The IPC reader slices several arrays out of one message buffer. Keep one
+/// charge for each owner but budget copied output separately for every column,
+/// even when two projected columns are views of exactly the same bytes.
+fn sample_memory(batch: &RecordBatch) -> Option<(usize, usize)> {
+    use arrow::array::{ArrayData, ArrayRef};
+    use arrow::buffer::Buffer;
+
+    fn copies(data: &ArrayData, chunks: usize) -> Option<usize> {
+        let buffers = data
+            .buffers()
+            .iter()
+            .chain(data.nulls().map(|n| n.buffer()));
+        // In the decoded IPC each Buffer spans its own physical values. Its
+        // capacity can cover every other field in the message. Count the span
+        // once per occurrence when budgeting a materialized copy.
+        let mut bytes = 0usize;
+        let mut per_chunk = std::mem::size_of::<ArrayData>() + std::mem::size_of::<ArrayRef>();
+        for buffer in buffers {
+            bytes = bytes.checked_add(buffer.len())?;
+            // Buffer header, alignment padding, and a terminal string offset.
+            per_chunk = per_chunk.checked_add(std::mem::size_of::<Buffer>() + 128)?;
+        }
+        bytes = bytes.checked_add(per_chunk.checked_mul(chunks)?)?;
+        for child in data.child_data() {
+            bytes = bytes.checked_add(copies(child, chunks)?)?;
+        }
+        Some(bytes)
+    }
+
+    let rows = batch.num_rows();
+    let chunks = rows.div_ceil(MIN_FILTER_ROWS);
+    let retained = usize::try_from(batch_retained_bytes(batch)).ok()?;
+    // FilterBuilder may materialize selection indices or (start, end) runs,
+    // in addition to a predicate bitmap and its validity bits.
+    let selections = rows
+        .checked_mul(std::mem::size_of::<(usize, usize)>())?
+        .checked_add(rows.div_ceil(8).checked_mul(2)?)?;
+    let mut working = retained
+        .checked_add(selections)?
+        .checked_add(chunks.checked_mul(std::mem::size_of::<RecordBatch>())?)?;
+    for column in batch.columns() {
+        working = working.checked_add(copies(&column.to_data(), chunks)?)?;
+    }
+    Some((retained, working))
+}
+
 /// Stop evaluating the original row predicate once enough physical rows have matched.
 /// A short sample cannot satisfy the limit and leaves execution to the full scan.
 fn filter_sample(
@@ -76,7 +124,7 @@ fn filter_sample(
     let mut result = Vec::new();
     let mut offset = 0;
     let mut retained = 0;
-    let mut batch_size = take.max(512);
+    let mut batch_size = take.max(MIN_FILTER_ROWS);
     while offset < sample.num_rows() {
         let size = batch_size.min(sample.num_rows() - offset);
         let matches = filter(&sample.slice(offset, size))?;
@@ -93,7 +141,9 @@ fn filter_sample(
         batch_size = if retained == 0 {
             sample.num_rows() - offset
         } else {
-            (offset * (take - retained)).div_ceil(retained).max(512)
+            (offset * (take - retained))
+                .div_ceil(retained)
+                .max(MIN_FILTER_ROWS)
         };
     }
     Ok(Vec::new())
@@ -170,9 +220,8 @@ impl SiglakeStaticTableProvider {
                 planning.index += work.index;
                 if let Some(batch) = batch {
                     let rows = batch.num_rows();
-                    let decoded = batch.get_array_memory_size();
-                    if rows <= maximum
-                        && decoded.saturating_mul(2).saturating_add(rows.div_ceil(8)) <= byte_limit
+                    if let Some((decoded, _)) = sample_memory(&batch)
+                        .filter(|(_, working)| rows <= maximum && *working <= byte_limit)
                     {
                         let batches = filter_sample(&batch, take, &mut filter).map_err(|e| {
                             iceberg::Error::new(
@@ -267,6 +316,35 @@ impl SiglakeStaticTableProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sample_prices_shared_slices_and_nested_validity_but_budgets_each_copy() {
+        use arrow::array::{ArrayRef, Int32Array, StructArray};
+        use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
+        use arrow::datatypes::{DataType, Field, Fields};
+
+        let backing = Buffer::from_vec((0..32_768_i32).collect());
+        let validity_owner = Buffer::from_vec(vec![0x55_u8; 4096]);
+        let validity = NullBuffer::new(BooleanBuffer::new(validity_owner.clone(), 0, 8192));
+        let slice: ArrayRef = Arc::new(Int32Array::new(
+            ScalarBuffer::new(backing.clone(), 1024, 8192),
+            Some(validity.clone()),
+        ));
+        let fields = Fields::from(vec![Field::new("values", DataType::Int32, true)]);
+        let nested: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![slice.clone()],
+            Some(validity),
+        ));
+        let one = RecordBatch::try_from_iter([("a", slice.clone())]).unwrap();
+        let both = RecordBatch::try_from_iter([("a", slice), ("b", nested)]).unwrap();
+        let (retained, one_working) = sample_memory(&one.slice(123, 1024)).unwrap();
+        let (both_retained, both_working) = sample_memory(&both.slice(123, 1024)).unwrap();
+        assert_eq!(retained, backing.capacity() + validity_owner.capacity());
+        assert_eq!(both_retained, retained);
+        assert!(both_working >= one_working + 1024 * std::mem::size_of::<i32>());
+        assert!(both.get_array_memory_size() > both_retained);
+    }
+
     #[test]
     fn sample_filter_stops_at_limit_and_discards_short_results() {
         use arrow::array::{BooleanArray, Int32Array};
