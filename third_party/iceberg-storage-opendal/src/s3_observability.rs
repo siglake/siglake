@@ -2,7 +2,7 @@
 
 use futures::{StreamExt, stream};
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, RANGE};
-use http::{Method, Request, Response};
+use http::{Method, Request, Response, StatusCode};
 use opendal::layers::HttpClientLayer;
 use opendal::raw::{HttpBody, HttpClient, HttpFetch};
 use opendal::{Buffer, Operator};
@@ -40,6 +40,9 @@ impl HttpFetch for ObservedClient {
             metrics::counter!("siglake_s3_http_offered_bytes_total", "method" => read.method)
                 .increment(n);
         }
+        if parts.status != StatusCode::PARTIAL_CONTENT {
+            read.range_bound = None;
+        }
         read.received_headers = true;
         read.expected = expected;
         if expected == Some(0) {
@@ -63,6 +66,7 @@ struct Read {
     method: &'static str,
     received_headers: bool,
     expected: Option<u64>,
+    range_bound: Option<u64>,
     consumed: u64,
     complete: bool,
     failed: bool,
@@ -95,18 +99,19 @@ impl Read {
         }
         metrics::counter!("siglake_s3_http_attempts_total", "method" => method).increment(1);
         metrics::gauge!("siglake_s3_http_in_flight", "method" => method).increment(1.0);
-        if let Some(bytes) = request
+        let range_bound = request
             .headers()
             .get(RANGE)
-            .and_then(|h| closed_range_length(h.to_str().ok()?))
-        {
+            .and_then(|h| closed_range_length(h.to_str().ok()?));
+        if let Some(bytes) = range_bound {
             metrics::counter!("siglake_s3_http_requested_range_bytes_total", "method" => method)
                 .increment(bytes);
         }
         Some(Self {
             method,
             received_headers: false,
-            expected: None,
+            expected: (method == "HEAD").then_some(0),
+            range_bound,
             consumed: 0,
             complete: false,
             failed: false,
@@ -128,6 +133,21 @@ impl Drop for Read {
         metrics::counter!("siglake_s3_http_closed_total", "method" => self.method,
             "outcome" => outcome)
         .increment(1);
+        // Charge each response once. A finite signed range bounds a cancelled S3 GET
+        // even when its response headers never reach the client.
+        let bound = self
+            .expected
+            .or_else(|| self.complete.then_some(self.consumed))
+            .or(self.range_bound);
+        if let Some(bytes) = bound {
+            metrics::counter!("siglake_s3_http_bounded_responses_total", "method" => self.method)
+                .increment(1);
+            metrics::counter!("siglake_s3_http_upper_bytes_total", "method" => self.method)
+                .increment(bytes.max(self.consumed));
+        } else {
+            metrics::counter!("siglake_s3_http_unknown_bounds_total", "method" => self.method)
+                .increment(1);
+        }
         metrics::counter!("siglake_s3_http_consumed_bytes_total", "method" => self.method)
             .increment(self.consumed);
         metrics::gauge!("siglake_s3_http_in_flight", "method" => self.method).decrement(1.0);
@@ -179,6 +199,9 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
         let client = ObservedClient(HttpClient::with(Origin));
         assert!(client.fetch(signed("/pending")).now_or_never().is_none());
+        let mut unbounded = signed("/pending");
+        unbounded.headers_mut().remove(RANGE);
+        assert!(client.fetch(unbounded).now_or_never().is_none());
         let mut body = client.fetch(signed("/partial")).await.unwrap().into_body();
         assert_eq!(body.read().await.unwrap().len(), 4);
         drop(body);
@@ -205,7 +228,7 @@ mod tests {
                 None
             })
         };
-        assert_eq!(counter("siglake_s3_http_attempts_total", None), Some(3));
+        assert_eq!(counter("siglake_s3_http_attempts_total", None), Some(4));
         assert_eq!(
             counter("siglake_s3_http_requested_range_bytes_total", None),
             Some(24)
@@ -219,7 +242,20 @@ mod tests {
             counter("siglake_s3_http_consumed_bytes_total", None),
             Some(12)
         );
-        for outcome in ["before_headers", "body_unfinished", "complete"] {
+        assert_eq!(
+            counter("siglake_s3_http_bounded_responses_total", None),
+            Some(3)
+        );
+        assert_eq!(counter("siglake_s3_http_upper_bytes_total", None), Some(24));
+        assert_eq!(
+            counter("siglake_s3_http_unknown_bounds_total", None),
+            Some(1)
+        );
+        assert_eq!(
+            counter("siglake_s3_http_closed_total", Some("before_headers")),
+            Some(2)
+        );
+        for outcome in ["body_unfinished", "complete"] {
             assert_eq!(
                 counter("siglake_s3_http_closed_total", Some(outcome)),
                 Some(1)
