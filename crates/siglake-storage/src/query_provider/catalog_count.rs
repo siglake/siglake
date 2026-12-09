@@ -50,6 +50,7 @@ pub(super) async fn prepare(
         Predicate::Any(terms) if terms.len() > 1 => {
             &[presence::sparse::PROPERTY, presence::PROPERTY]
         }
+        Predicate::AndNot(..) => &[presence::PROPERTY, presence::sparse::PROPERTY],
         Predicate::Phrase(_) => &[phrases::PROPERTY],
         _ if phrase_with_terms => &[phrases::PROPERTY],
         _ => &[],
