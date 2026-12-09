@@ -85,7 +85,7 @@ impl RankQuery {
         let mut seen = vec![false; block.rows as usize];
         for postings in checked_terms(block)?.values() {
             for ordinal in *postings {
-                seen[(*ordinal / block.stride) as usize] = true;
+                seen[block.row_bounds(*ordinal)?.0 as usize] = true;
             }
         }
         Some(
@@ -251,7 +251,7 @@ impl Corpus {
             let mut previous = None;
             let mut df = 0;
             for ordinal in terms.get(lookup.term.as_str()).copied().unwrap_or_default() {
-                let row = *ordinal / block.stride;
+                let row = block.row_bounds(*ordinal)?.0;
                 if previous != Some(row) {
                     df += weights.map_or(1, |w| u64::from(w[row as usize]));
                     previous = Some(row);
@@ -304,7 +304,7 @@ fn checked_terms(block: &PostingBlock) -> Option<BTreeMap<&str, &[u32]>> {
     if block.stride == 0 {
         return None;
     }
-    let limit = block.rows.checked_mul(block.stride)?;
+    let limit = block.span()?;
     let mut terms = BTreeMap::new();
     for t in &block.terms {
         if t.ordinals.last().is_some_and(|v| *v >= limit)
@@ -437,7 +437,6 @@ struct Block<'a> {
 impl Block<'_> {
     fn prepare(&self, q: &RankQuery) -> Option<Prepared> {
         let size = self.positions.rows as usize;
-        let stride = self.positions.stride;
         match q {
             RankQuery::Boolean {
                 required,
@@ -468,7 +467,7 @@ impl Block<'_> {
                         break;
                     }
                     for ordinal in *ords {
-                        scores[(*ordinal / stride) as usize] = 1.0;
+                        scores[self.positions.row_bounds(*ordinal)?.0 as usize] = 1.0;
                     }
                 }
                 Some(Prepared::Leaf(scores))
@@ -482,7 +481,6 @@ impl Block<'_> {
         if terms.is_empty() {
             return None;
         }
-        let stride = self.positions.stride;
         let mut freq = vec![0u32; self.positions.rows as usize];
         let mut postings = Vec::with_capacity(terms.len());
         let mut weight = 0.0;
@@ -498,13 +496,13 @@ impl Block<'_> {
         let (anchor, ords) = postings.iter().enumerate().min_by_key(|(_, p)| p.len())?;
         let anchor = u32::try_from(anchor).ok()?;
         for &ordinal in *ords {
-            let row = ordinal / stride;
-            if ordinal % stride < anchor {
+            let (row, first, end) = self.positions.row_bounds(ordinal)?;
+            if ordinal - first < anchor {
                 continue;
             }
             let start = ordinal - anchor;
             let last = start.checked_add(u32::try_from(terms.len() - 1).ok()?)?;
-            if last / stride != row {
+            if last > end {
                 continue;
             }
             if postings
@@ -703,6 +701,7 @@ mod tests {
     fn block() -> PostingBlock {
         // Rows: "a a a", "a b a", "b", "c".
         PostingBlock {
+            ends: None,
             first_row: 100,
             rows: 4,
             stride: 3,

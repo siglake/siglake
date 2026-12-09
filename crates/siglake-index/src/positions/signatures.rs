@@ -457,6 +457,7 @@ impl Signatures {
             }
         }
         let positions = PostingBlock {
+            ends: None,
             first_row: 0,
             rows: self.entries.len() as u32,
             stride,

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use siglake_bloom::full_text::{fold, words};
 use std::collections::HashMap;
 mod classes;
+mod ordinals;
+use ordinals::{PackedRows, RowEnds};
 pub mod phrase_time;
 pub mod phrases;
 mod prefixes;
@@ -39,6 +41,9 @@ pub fn position_only() -> bool {
 pub struct Group {
     pub rows: u32,
     pub stride: u32,
+    /// For wide groups, each row owns exactly its number of tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    packed: Option<PackedRows>,
     /// Sum of full word counts. Older position blobs lack per-row lengths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens: Option<u64>,
@@ -51,6 +56,33 @@ pub struct Group {
 }
 
 impl Group {
+    fn stream_stride(&self) -> u32 {
+        if self.packed.is_some() {
+            1
+        } else {
+            self.stride
+        }
+    }
+
+    fn span(&self) -> Option<u32> {
+        if let Some(packed) = self.packed {
+            // Older readers ignore this optional field and must decline this
+            // group on its directory length before interpreting any postings.
+            (self.indexed_rows() <= classes::MAX_GROUP_ROWS
+                && u64::from(packed.span) < u64::from(self.indexed_rows()) * u64::from(self.stride))
+            .then_some(packed.span)
+        } else {
+            self.indexed_rows().checked_mul(self.stride)
+        }
+    }
+
+    fn read_ends<S: RangeSource>(&self, source: &S) -> Option<Option<RowEnds>> {
+        match self.packed {
+            Some(p) => Some(Some(p.read(source, self.indexed_rows(), self.stride)?)),
+            None => Some(None),
+        }
+    }
+
     fn indexed_rows(&self) -> u32 {
         self.classes.map_or(self.rows, |c| c.count)
     }
@@ -258,16 +290,13 @@ impl PositionWriter {
             .map(std::mem::take)
             .filter(|c| c.weights.len() < rows as usize);
         let indexed_rows = self.lengths.len() as u32;
-        let Some(virtual_rows) = indexed_rows.checked_mul(stride) else {
+        let Some((virtual_rows, ends)) =
+            ordinals::group_domain(&self.lengths, stride, self.segments.n_rows())
+        else {
             self.valid = false;
             self.terms.clear();
             return;
         };
-        if self.segments.n_rows().checked_add(virtual_rows).is_none() {
-            self.valid = false;
-            self.terms.clear();
-            return;
-        }
         let time = if self.phrase_builder.is_some() && phrase_time::enabled() {
             self.frequencies
                 .as_ref()
@@ -374,7 +403,10 @@ impl PositionWriter {
                 let ordinals = points
                     .points
                     .into_iter()
-                    .map(|(row, pos)| row * stride + pos)
+                    .map(|(row, pos)| match &ends {
+                        Some(e) => e.ordinal(row, pos),
+                        None => row * stride + pos,
+                    })
                     .collect();
                 (key(&term, self.compact), ordinals)
             })
@@ -388,27 +420,38 @@ impl PositionWriter {
         if let Some(summary) = self.frequencies.as_mut() {
             *summary.token_total.get_or_insert(0) += u128::from(tokens);
         }
-        let terminals: Vec<_> = self
-            .lengths
-            .drain(..)
-            .enumerate()
-            .filter_map(|(row, n)| n.checked_sub(1).map(|last| row as u32 * stride + last))
-            .collect();
-        if !terminals.is_empty() {
-            postings.insert("len".into(), terminals);
-        }
+        let classes = classes.map(|c| c.encode(&mut self.attachments, self.compact));
+        let packed = if ends.is_some() {
+            Some(PackedRows {
+                span: virtual_rows,
+                lengths: classes::Frame::append(&self.lengths, &mut self.attachments),
+            })
+        } else {
+            let terminals: Vec<_> = self
+                .lengths
+                .iter()
+                .enumerate()
+                .filter_map(|(row, n)| n.checked_sub(1).map(|last| row as u32 * stride + last))
+                .collect();
+            if !terminals.is_empty() {
+                postings.insert("len".into(), terminals);
+            }
+            None
+        };
+        self.lengths.clear();
         self.segments.push_group_with_stride(
             &InvertedIndex {
                 postings,
                 n_rows: virtual_rows,
             },
-            stride,
+            if packed.is_some() { 1 } else { stride },
         );
         self.groups.push(Group {
             rows,
             stride,
             tokens: Some(tokens),
-            classes: classes.map(|c| c.encode(&mut self.attachments, self.compact)),
+            classes,
+            packed,
             compact: self.compact,
         });
         self.rows = 0;
@@ -538,7 +581,7 @@ pub struct WordLookup {
 #[derive(Debug)]
 pub struct TermPostings {
     pub word: String,
-    /// Sorted group-relative word positions. Divide by stride for the row.
+    /// Sorted group-relative word positions; use `PostingBlock::row_bounds` to resolve a row.
     pub ordinals: Vec<u32>,
 }
 
@@ -546,10 +589,26 @@ pub struct TermPostings {
 pub struct PostingBlock {
     pub first_row: u64,
     pub rows: u32,
+    /// Longest row in words, with a minimum of one.
     pub stride: u32,
+    pub(crate) ends: Option<RowEnds>,
     pub terms: Vec<TermPostings>,
     pub lengths: Option<Vec<u32>>,
     pub total_tokens: Option<u64>,
+}
+
+impl PostingBlock {
+    /// Row ordinal and its inclusive group-relative posting bounds.
+    pub fn row_bounds(&self, point: u32) -> Option<(u32, u32, u32)> {
+        ordinals::bounds(point, self.stride, self.ends.as_ref())
+            .filter(|(row, _, _)| *row < self.rows)
+    }
+    pub(crate) fn span(&self) -> Option<u32> {
+        match self.ends.as_ref() {
+            Some(e) => Some(e.span()),
+            None => self.rows.checked_mul(self.stride),
+        }
+    }
 }
 
 /// Occurrences for each distinct indexed text and its physical Parquet rows.
@@ -613,7 +672,7 @@ pub fn valid_domain<S: RangeSource>(
 ) -> Option<()> {
     if !reader
         .directory()
-        .matches_position_strides(groups.iter().map(|g| g.stride))
+        .matches_position_strides(groups.iter().map(Group::stream_stride))
         || reader.n_groups() != groups.len()
     {
         return None;
@@ -628,7 +687,7 @@ pub fn valid_domain<S: RangeSource>(
             return None;
         }
         count = count.checked_add(u64::from(g.rows))?;
-        ranges.push(u64::from(g.indexed_rows().checked_mul(g.stride)?));
+        ranges.push(u64::from(g.span()?));
     }
     (records == count && reader.matches_row_groups(&ranges)).then_some(())
 }
@@ -662,6 +721,7 @@ pub fn read_group<S: RangeSource>(
             &map,
             g,
             max_occurrences,
+            &mut ranked.positions.ends,
         )?;
         ranked.positions.rows = g.rows;
     }
@@ -684,8 +744,7 @@ pub fn read_rank_group<S: RangeSource>(
     let first_row = groups[..index].iter().map(|g| u64::from(g.rows)).sum();
     let start: u32 = groups[..index]
         .iter()
-        .map(|g| g.indexed_rows() * g.stride)
-        .sum();
+        .try_fold(0u32, |n, g| n.checked_add(g.span()?))?;
     let mut dictionary = std::collections::BTreeMap::new();
     let mut ready = true;
     for lookup in lookups {
@@ -722,6 +781,7 @@ pub fn read_rank_group<S: RangeSource>(
     {
         return None;
     }
+    let ends = g.read_ends(reader.source());
     let mut postings = Vec::new();
     for key in dictionary.into_keys() {
         let word = decode_key(&key, g.compact)?;
@@ -735,7 +795,10 @@ pub fn read_rank_group<S: RangeSource>(
             _ => ready = false,
         }
     }
-    let lengths = if with_lengths {
+    let ends = ends?;
+    let lengths = if with_lengths && ends.is_some() {
+        ends.as_ref().map(RowEnds::lengths)
+    } else if with_lengths {
         let mut lengths = vec![0u32; g.indexed_rows() as usize];
         match reader.postings_in_groups("len", Some(&[index])) {
             Lookup::Rows(points) => {
@@ -773,6 +836,7 @@ pub fn read_rank_group<S: RangeSource>(
             first_row,
             rows: g.indexed_rows(),
             stride: g.stride,
+            ends,
             terms: postings,
             lengths,
             total_tokens: g.tokens,
@@ -804,9 +868,9 @@ pub fn physical_rows<S: RangeSource>(
     }
     let offset = groups[..index]
         .iter()
-        .map(|g| g.indexed_rows() * g.stride)
-        .sum();
-    let matching = matching_group_rows(reader, index, g, offset, predicate);
+        .try_fold(0u32, |n, g| n.checked_add(g.span()?))?;
+    let ends = g.read_ends(reader.source())?;
+    let matching = matching_group_rows(reader, index, g, offset, ends.as_ref(), predicate);
     let mut words = vec![0u64; (g.rows as usize).div_ceil(64)];
     let mut mark = |r: u32| {
         *words.get_mut(r as usize / 64)? |= 1u64 << (r % 64);
@@ -873,7 +937,9 @@ fn visit_group_counts<S: RangeSource>(
     let mut complete = true;
     let mut offset = 0u32;
     for (i, g) in groups.iter().enumerate() {
-        let rows = matching_group_rows(reader, i, *g, offset, predicate);
+        let rows = g
+            .read_ends(reader.source())
+            .and_then(|ends| matching_group_rows(reader, i, *g, offset, ends.as_ref(), predicate));
         let count = if let Some(classes) = g.classes {
             let weights = classes.read_weights(reader.source(), g.rows);
             rows.and_then(|rows| {
@@ -890,7 +956,7 @@ fn visit_group_counts<S: RangeSource>(
         } else {
             complete = false;
         }
-        offset = offset.checked_add(g.indexed_rows().checked_mul(g.stride)?)?;
+        offset = offset.checked_add(g.span()?)?;
     }
     complete.then_some(())
 }
@@ -900,13 +966,14 @@ fn matching_group_rows<S: RangeSource>(
     group: usize,
     layout: Group,
     offset: u32,
+    ends: Option<&RowEnds>,
     predicate: &Predicate,
 ) -> Option<Vec<u32>> {
     if let Predicate::And(a, b) | Predicate::Or(a, b) | Predicate::AndNot(a, b) = predicate {
         // Visit both children before returning a miss, to issue the whole
         // stage of independent dictionary/posting ranges together.
-        let left = matching_group_rows(reader, group, layout, offset, a);
-        let right = matching_group_rows(reader, group, layout, offset, b);
+        let left = matching_group_rows(reader, group, layout, offset, ends, a);
+        let right = matching_group_rows(reader, group, layout, offset, ends, b);
         let (left, right) = (left?, right?);
         return Some(match predicate {
             Predicate::And(..) => crate::intersect_sorted(&left, &right),
@@ -944,8 +1011,9 @@ fn matching_group_rows<S: RangeSource>(
             match reader.postings_in_groups(&key, Some(&[group])) {
                 Lookup::Rows(points) => {
                     for point in points {
-                        *rows.get_mut((point.checked_sub(offset)? / layout.stride) as usize)? =
-                            true;
+                        let (row, _, _) =
+                            ordinals::bounds(point.checked_sub(offset)?, layout.stride, ends)?;
+                        *rows.get_mut(row as usize)? = true;
                     }
                 }
                 _ => ready = false,
@@ -982,20 +1050,30 @@ fn matching_group_rows<S: RangeSource>(
             Lookup::Unanswerable => {}
         }
     }
-    (positions.len() == predicate.terms().len()).then(|| group_rows(&positions, layout, predicate))
+    if positions.len() != predicate.terms().len() {
+        return None;
+    }
+    group_rows(&positions, layout, ends, predicate)
 }
 
-fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Vec<u32> {
+fn group_rows(
+    positions: &[Vec<u32>],
+    group: Group,
+    ends: Option<&RowEnds>,
+    predicate: &Predicate,
+) -> Option<Vec<u32>> {
     if matches!(predicate, Predicate::Any(_) | Predicate::Prefix(_)) {
         let mut hits = vec![false; group.indexed_rows() as usize];
         for row in positions.iter().flatten() {
-            hits[(row / group.stride) as usize] = true
+            let (idx, _, _) = ordinals::bounds(*row, group.stride, ends)?;
+            *hits.get_mut(idx as usize)? = true
         }
-        return hits
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, hit)| hit.then_some(i as u32))
-            .collect();
+        return Some(
+            hits.into_iter()
+                .enumerate()
+                .filter_map(|(i, hit)| hit.then_some(i as u32))
+                .collect(),
+        );
     }
     let (k, anchor) = positions
         .iter()
@@ -1005,12 +1083,10 @@ fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Ve
     let mut last = None;
     let mut hits = Vec::new();
     for &point in anchor {
-        let row = point / group.stride;
+        let (row, start, end) = ordinals::bounds(point, group.stride, ends)?;
         if Some(row) == last {
             continue;
         }
-        let start = row * group.stride;
-        let end = start + group.stride - 1;
         let hit = match predicate {
             Predicate::Phrase(_) => point
                 .checked_sub(k as u32)
@@ -1061,13 +1137,173 @@ fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Ve
             last = Some(row)
         }
     }
-    hits
+    Some(hits)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::segmented::SliceSource;
+    #[test]
+    fn wide_rows_preserve_end_positions_without_padding_the_group_or_file() {
+        let mut writer = PositionWriter::new(8192);
+        writer.segments = SegmentedWriter::new_position_streams(8192);
+        writer.class_builder = Some(Default::default());
+        for text in ["before", ""] {
+            writer.push(text);
+        }
+        writer.finish_group(2);
+
+        let long = "word ".repeat(65_535) + "tailsentinel";
+        writer.push(&long);
+        for row in 1..65_536 {
+            writer.push(&format!("event {row} access"));
+        }
+        writer.finish_group(65_536);
+        for text in ["after", "after"] {
+            writer.push(text);
+        }
+        writer.finish_group(2);
+        let blob = writer
+            .finish()
+            .expect("the padded middle group exceeds u32");
+        assert_eq!(blob.layout[1].packed.unwrap().span, 65_536 + 3 * 65_535);
+        assert!(blob.layout[0].packed.is_none() && blob.layout[2].packed.is_none());
+        let groups = &blob.layout;
+        let reader = SegmentedReader::open(
+            PositionSource::new(SliceSource::new(blob.bytes.clone()), groups).unwrap(),
+        )
+        .unwrap();
+        for (text, expected) in [
+            ("word tailsentinel", 1),
+            ("tailsentinel event", 0),
+            ("access event", 0),
+            ("event 65535 access", 1),
+        ] {
+            let predicate = Predicate::Phrase(text.split_whitespace().map(str::to_owned).collect());
+            assert_eq!(
+                group_counts(&reader, groups, 65_540, &predicate),
+                Some(vec![(2, 0), (65_536, expected), (2, 0)])
+            );
+        }
+        let query = WordLookup {
+            term: "tailsentinel".into(),
+            prefix: false,
+        };
+        let block = read_rank_group(&reader, groups, 65_540, 1, &[query], true, 1, 65_536)
+            .unwrap()
+            .positions;
+        assert_eq!(
+            block.row_bounds(block.terms[0].ordinals[0]),
+            Some((0, 0, 65_535))
+        );
+        assert_eq!(block.lengths.as_ref().unwrap()[0], 65_536);
+        assert_eq!(block.lengths.as_ref().unwrap()[65_535], 3);
+        let mut corrupt = blob.bytes;
+        corrupt[0] ^= 1;
+        let reader =
+            SegmentedReader::open(PositionSource::new(SliceSource::new(corrupt), groups).unwrap())
+                .unwrap();
+        assert!(count(
+            &reader,
+            groups,
+            65_540,
+            &Predicate::All(vec!["word".into()])
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn packed_rows_restore_duplicate_and_empty_classes_and_fail_closed_for_old_layouts() {
+        let mut writer = PositionWriter::new(8192);
+        writer.class_builder = Some(Default::default());
+        let long = "prefix ".repeat(32_768) + "suffix";
+        for text in ["", &long, "", &long] {
+            writer.push(text);
+        }
+        for row in 0..65_535 {
+            writer.push(&format!("row {row} end"));
+        }
+        let records = 65_539;
+        writer.finish_group(records);
+        let blob = writer.finish().unwrap();
+        let groups = &blob.layout;
+        assert!(groups[0].packed.is_some() && groups[0].classes.is_some());
+        let source = blob.bytes;
+        let reader = SegmentedReader::open(
+            PositionSource::new(SliceSource::new(source.clone()), groups).unwrap(),
+        )
+        .unwrap();
+        let query = WordLookup {
+            term: "suffix".into(),
+            prefix: false,
+        };
+        let block = read_group(
+            &reader,
+            groups,
+            u64::from(records),
+            0,
+            &[query],
+            true,
+            1,
+            records as usize,
+        )
+        .unwrap();
+        assert_eq!(
+            &block.lengths.as_ref().unwrap()[..4],
+            &[0, 32_769, 0, 32_769]
+        );
+        assert_eq!(
+            block.terms[0]
+                .ordinals
+                .iter()
+                .map(|&p| block.row_bounds(p).unwrap().0)
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        let predicate = Predicate::Phrase(vec!["prefix".into(), "suffix".into()]);
+        assert_eq!(
+            count(&reader, groups, u64::from(records), &predicate),
+            Some(2)
+        );
+        assert_eq!(
+            physical_rows(
+                &reader,
+                groups,
+                u64::from(records),
+                0,
+                &predicate,
+                records as usize
+            )
+            .unwrap()
+            .words[0],
+            10
+        );
+        let mut legacy = groups.clone();
+        legacy[0].packed = None;
+        assert!(valid_domain(&reader, &legacy, u64::from(records)).is_none());
+        assert!(SegmentedReader::open(
+            PositionSource::new(SliceSource::new(source), &legacy).unwrap()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn packed_subsequent_group_uses_remaining_actual_ordinal_space() {
+        let (span, ends) = ordinals::group_domain(&[100, 1, 0, 1], 100, u32::MAX - 102).unwrap();
+        assert_eq!(span, 102);
+        assert_eq!(
+            ordinals::bounds(101, 100, ends.as_ref()),
+            Some((3, 101, 101))
+        );
+        assert!(ordinals::bounds(102, 100, ends.as_ref()).is_none());
+        assert!(ordinals::group_domain(&[100, 1, 0, 1], 100, u32::MAX - 101).is_none());
+        assert!(ordinals::group_domain(&[32, 3, 3], 32, 0)
+            .unwrap()
+            .1
+            .is_none());
+    }
+
     #[test]
     fn compact_keys_roundtrip_and_preserve_word_prefixes() {
         let words = [

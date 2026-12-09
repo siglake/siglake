@@ -78,7 +78,7 @@ impl ClassBuilder {
     }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-struct Frame {
+pub(super) struct Frame {
     offset: u64,
     bytes: u32,
     crc: u32,
@@ -86,7 +86,7 @@ struct Frame {
     first_use: bool,
 }
 impl Frame {
-    fn append(values: &[u32], output: &mut Vec<u8>) -> Self {
+    pub(super) fn append(values: &[u32], output: &mut Vec<u8>) -> Self {
         let raw: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         Self::append_bytes(&raw, output, false)
     }
@@ -115,7 +115,7 @@ impl Frame {
         output.extend(compressed);
         frame
     }
-    fn read<S: RangeSource>(&self, s: &S, n: u32) -> Option<Vec<u32>> {
+    pub(super) fn read<S: RangeSource>(&self, s: &S, n: u32) -> Option<Vec<u32>> {
         if n > MAX_GROUP_ROWS {
             return None;
         }
@@ -204,18 +204,30 @@ impl<S: RangeSource> PositionSource<S> {
                 {
                     return None;
                 }
-                for (f, entries) in [(c.weights, c.count), (c.map, g.rows)] {
-                    if f.offset != start
-                        || f.bytes == 0
-                        || f.bytes as usize
-                            > zstd::zstd_safe::compress_bound(
-                                entries as usize * if f.first_use { 5 } else { 4 },
-                            )
-                    {
-                        return None;
-                    }
-                    start = start.checked_add(u64::from(f.bytes))?;
+            }
+            let mut frame = |f: Frame, entries: u32| {
+                if entries > MAX_GROUP_ROWS
+                    || f.offset != start
+                    || f.bytes == 0
+                    || f.bytes as usize
+                        > zstd::zstd_safe::compress_bound(
+                            entries as usize * if f.first_use { 5 } else { 4 },
+                        )
+                {
+                    return None;
                 }
+                start = start.checked_add(u64::from(f.bytes))?;
+                Some(())
+            };
+            if let Some(c) = g.classes {
+                frame(c.weights, c.count)?;
+                frame(c.map, g.rows)?;
+            }
+            if let Some(packed) = g.packed {
+                if packed.lengths.first_use {
+                    return None;
+                }
+                frame(packed.lengths, g.indexed_rows())?;
             }
         }
         (start < inner.len()).then_some(Self { inner, start })
@@ -245,13 +257,19 @@ pub(super) fn expand(
     map: &[u32],
     g: Group,
     budget: usize,
+    ends: &mut Option<super::RowEnds>,
 ) -> Option<()> {
+    let expanded = match ends.as_ref() {
+        Some(e) => Some(e.expand(map)?),
+        None => None,
+    };
     let mut remaining = budget;
     for term in terms {
         let old = std::mem::take(&mut term.ordinals);
         let mut spans = vec![0usize; g.indexed_rows() as usize + 1];
         for point in &old {
-            *spans.get_mut((point / g.stride) as usize + 1)? += 1
+            let (class, _, _) = super::ordinals::bounds(*point, g.stride, ends.as_ref())?;
+            *spans.get_mut(class as usize + 1)? += 1
         }
         for i in 1..spans.len() {
             spans[i] += spans[i - 1]
@@ -261,14 +279,18 @@ pub(super) fn expand(
             let points = &old[spans[i]..spans[i + 1]];
             remaining = remaining.checked_sub(points.len())?;
             for point in points {
-                term.ordinals.push(
+                let ordinal = if let (Some(old), Some(new)) = (ends.as_ref(), expanded.as_ref()) {
+                    new.ordinal(row as u32, point.checked_sub(old.ordinal(class, 0))?)
+                } else {
                     (row as u32)
                         .checked_mul(g.stride)?
-                        .checked_add(point % g.stride)?,
-                );
+                        .checked_add(point % g.stride)?
+                };
+                term.ordinals.push(ordinal);
             }
         }
     }
+    *ends = expanded;
     if let Some(original) = lengths.take() {
         *lengths = Some(map.iter().map(|&c| original[c as usize]).collect());
     }
