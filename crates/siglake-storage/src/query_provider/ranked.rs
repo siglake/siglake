@@ -230,12 +230,23 @@ async fn score_file(
                 }
                 let words: Vec<_> = lookups.iter().map(|lookup| lookup.term.clone()).collect();
                 let bounds = ArrowReader::sparse_word_bounds(task, column, &words)?;
-                let bounds: BTreeMap<_, _> = words.iter().map(String::as_str)
-                    .zip(&bounds).filter_map(|(word, bound)| Some((word, bound.as_ref()?))).collect();
+                let bounds: BTreeMap<_, _> = words
+                    .iter()
+                    .map(String::as_str)
+                    .zip(&bounds)
+                    .filter_map(|(word, bound)| Some((word, bound.as_ref()?)))
+                    .collect();
                 let hits = summary.bounded_word_union(
-                    query, corpus, file, k,
+                    query,
+                    corpus,
+                    file,
+                    k,
                     |word| bounds.get(word).map(|bound| bound.max_tf),
-                    |anchor, word| bounds.get(anchor).is_none_or(|bound| bound.may_cooccur(word)),
+                    |anchor, word| {
+                        bounds
+                            .get(anchor)
+                            .is_none_or(|bound| bound.may_cooccur(word))
+                    },
                 )?;
                 Some(("signature_bounded", hits))
             });
@@ -253,13 +264,16 @@ async fn score_file(
                 }
                 return Ok(Some(hits));
             }
-            if filters.is_empty() && matches!(query, RankQuery::Phrase(_))
+            if filters.is_empty()
+                && matches!(query, RankQuery::Phrase(_))
                 && std::env::var("SIGLAKE_RANK_PHRASE_PROBE").as_deref() == Ok("1")
             {
                 if let Some(covered) = covered {
                     if let Some((hits, verified)) = verify_projected_phrase(
                         summary, covered, column, query, corpus, file, k, cutoff, fields,
-                    ).await {
+                    )
+                    .await
+                    {
                         metrics::counter!("siglake_rank_files_total", "method" => "phrase_projection").increment(1);
                         if let Some(verified) = verified {
                             let _ = projection.set(verified);
@@ -279,7 +293,8 @@ async fn score_file(
                     return Ok(None);
                 }
                 if unseen <= cutoff.max(sampled.cutoff()) {
-                    metrics::counter!("siglake_rank_files_total", "method" => "signature_filtered").increment(1);
+                    metrics::counter!("siglake_rank_files_total", "method" => "signature_filtered")
+                        .increment(1);
                     return Ok(Some(sampled.into_sorted()));
                 }
             }
@@ -394,13 +409,20 @@ async fn read_winning_rows(
 ) -> Result<(Vec<RecordBatch>, Vec<(u64, usize)>)> {
     rows.sort_unstable();
     if let Some(ProjectionRows::Verified(batch, indexed)) = projection {
-        let positions = rows.iter().map(|(ordinal, _)| indexed.get(ordinal).copied())
-            .collect::<Option<Vec<_>>>().context("verified winner missing from its source batch")?;
+        let positions = rows
+            .iter()
+            .map(|(ordinal, _)| indexed.get(ordinal).copied())
+            .collect::<Option<Vec<_>>>()
+            .context("verified winner missing from its source batch")?;
         let positions = UInt32Array::from(positions);
-        let arrays = batch.columns().iter().map(|column| take(column.as_ref(), &positions, None))
+        let arrays = batch
+            .columns()
+            .iter()
+            .map(|column| take(column.as_ref(), &positions, None))
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let batch = RecordBatch::try_new(fields.clone(), arrays)?;
-        metrics::counter!("siglake_rank_winner_rows_total", "source" => "projection").increment(batch.num_rows() as u64);
+        metrics::counter!("siglake_rank_winner_rows_total", "source" => "projection")
+            .increment(batch.num_rows() as u64);
         return Ok((vec![batch], rows));
     }
     if let Some(ProjectionRows::Stored(covered, indexed)) = projection {
@@ -538,14 +560,22 @@ impl SiglakeStaticTableProvider {
                 .and_then(|r| r.groups().iter().map(|g| g.stride).max())
                 .unwrap_or(u32::MAX);
             let conditional = filters.iter().find_map(|filter| match filter {
-                FieldFilter::Utf8Equals { column: category, value } =>
-                    ArrowReader::position_equality_maxima(&tasks[i], column, category, value, &words),
+                FieldFilter::Utf8Equals {
+                    column: category,
+                    value,
+                } => ArrowReader::position_equality_maxima(
+                    &tasks[i], column, category, value, &words,
+                ),
                 _ => None,
             });
             let bound = query
                 .score_ceiling(&corpus, lengths, &|word| {
-                    conditional.as_ref().and_then(|m| m.get(word))
-                        .or_else(|| maxima[i].get(word)).copied().unwrap_or(longest)
+                    conditional
+                        .as_ref()
+                        .and_then(|m| m.get(word))
+                        .or_else(|| maxima[i].get(word))
+                        .copied()
+                        .unwrap_or(longest)
                 })
                 .unwrap_or(f64::INFINITY);
             priority.push(Hit {

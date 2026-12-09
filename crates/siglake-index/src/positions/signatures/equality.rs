@@ -137,7 +137,9 @@ impl Partition {
         match self.patterns.get(pattern)? {
             Pattern::One(code) => take(*code),
             Pattern::Mixed(buckets) => {
-                for &code in buckets.keys() { take(code); }
+                for &code in buckets.keys() {
+                    take(code);
+                }
             }
         }
         Some(())

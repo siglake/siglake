@@ -10582,9 +10582,15 @@ async fn register_tables_for_rewritten_query(
     query: &RewrittenQuery,
 ) -> Result<usize, ApiError> {
     if let Some(tables) = query.table_references.as_deref() {
-        return register_selected_tables(ice, ctx, tables, &query.attr_rewrite_bindings, &query.sql)
-            .await
-            .map_err(registration_error_to_api);
+        return register_selected_tables(
+            ice,
+            ctx,
+            tables,
+            &query.attr_rewrite_bindings,
+            &query.sql,
+        )
+        .await
+        .map_err(registration_error_to_api);
     }
     register_tables_for_query_with_bindings(ice, ctx, &query.sql, &query.attr_rewrite_bindings)
         .await
@@ -10610,7 +10616,14 @@ async fn register_tables_for_rewritten_query_batch(
     query: &RewrittenQuery,
 ) -> anyhow::Result<usize> {
     if let Some(tables) = query.table_references.as_deref() {
-        return register_selected_tables(ice, ctx, tables, &query.attr_rewrite_bindings, &query.sql).await;
+        return register_selected_tables(
+            ice,
+            ctx,
+            tables,
+            &query.attr_rewrite_bindings,
+            &query.sql,
+        )
+        .await;
     }
     register_tables_for_query_batch(ice, ctx, &query.sql, &query.attr_rewrite_bindings).await
 }
@@ -10623,8 +10636,13 @@ async fn register_all_for_sql(
     let count = register_all_tables(ice, ctx).await?;
     if crate::ranked::is_requested(sql) {
         let catalog = ctx.state().config_options().catalog.clone();
-        if let Some(schema) = ctx.catalog(&catalog.default_catalog).and_then(|c| c.schema(&catalog.default_schema)) {
-            crate::ranked::register(ctx, &schema.table_names()).await.map_err(ApiError::internal)?;
+        if let Some(schema) = ctx
+            .catalog(&catalog.default_catalog)
+            .and_then(|c| c.schema(&catalog.default_schema))
+        {
+            crate::ranked::register(ctx, &schema.table_names())
+                .await
+                .map_err(ApiError::internal)?;
         }
     }
     Ok(count)
@@ -12042,8 +12060,14 @@ fn collect_tables_from_table_factor(
     out: &mut std::collections::BTreeSet<String>,
 ) {
     match factor {
-        TableFactor::Table { name, args: Some(args), .. } if name.to_string().eq_ignore_ascii_case("rank_text") => {
-            if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlAstExpr::Value(value)))) = args.args.first() {
+        TableFactor::Table {
+            name,
+            args: Some(args),
+            ..
+        } if name.to_string().eq_ignore_ascii_case("rank_text") => {
+            if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlAstExpr::Value(value)))) =
+                args.args.first()
+            {
                 if let SqlValue::SingleQuotedString(table) = &value.value {
                     out.insert(table.clone());
                 }
@@ -18399,8 +18423,12 @@ mod tests {
 
     #[test]
     fn ranked_search_registers_the_literal_source_table() {
-        assert_eq!(referenced_tables(r#"SELECT * FROM rank_text('logs','message','{"word":"a"}',10,false)"#),
-            Some(vec!["logs".into()]));
+        assert_eq!(
+            referenced_tables(
+                r#"SELECT * FROM rank_text('logs','message','{"word":"a"}',10,false)"#
+            ),
+            Some(vec!["logs".into()])
+        );
     }
 
     #[test]

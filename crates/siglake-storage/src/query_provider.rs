@@ -2513,16 +2513,15 @@ impl SiglakeStaticTableProvider {
             return Ok(None);
         };
         let files = tasks.len() as u64;
-        let (resolved, preparation) = iceberg::io::read_observability::observe_reads(
-            catalog_count::prepare(
+        let (resolved, preparation) =
+            iceberg::io::read_observability::observe_reads(catalog_count::prepare(
                 &self.table,
                 &mut tasks,
                 column,
                 predicate,
                 bypass_reader_caches,
-            ),
-        )
-        .await;
+            ))
+            .await;
         let Some(resolved) = resolved else {
             return Ok(None);
         };

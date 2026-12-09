@@ -15,8 +15,8 @@ mod catalog_families;
 pub mod consumed_proof;
 mod field_filter;
 pub use field_filter::{filter_file_rows, filter_file_rows_with_metrics, FieldFilter};
-pub mod iceberg;
 pub mod filtered_time;
+pub mod iceberg;
 pub mod index_manager;
 pub mod merge;
 pub mod numeric_topk;
@@ -39,8 +39,8 @@ pub use query_provider::{
     ScanSettle, ScanShard, SiglakeIcebergTableScan, SiglakeStaticTableProvider,
     CANONICAL_EVENT_TIME_FIELD, FILE_ATTRIBUTION_CAP, UNATTRIBUTED_QUERY_EXECUTION_ID,
 };
-pub use siglake_index::ranking;
 pub use siglake_index::positions::Predicate as PositionPredicate;
+pub use siglake_index::ranking;
 
 /// Arrow field-metadata key carrying the configured text tokenizer name for a
 /// queryable column. The storage/query path stamps it from the table mapping so

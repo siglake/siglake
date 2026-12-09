@@ -3,9 +3,9 @@
 pub mod bounds;
 mod codec;
 mod equality;
+pub mod pairs;
 mod partial;
 mod phrase_probe;
-pub mod pairs;
 
 use super::{classes::ClassBuilder, Occurrences, PostingBlock, TermPostings, WordLookup};
 use crate::ranking::{representative_scores, Corpus, Hit, RankQuery, TopK};

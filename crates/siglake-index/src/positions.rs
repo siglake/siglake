@@ -113,13 +113,18 @@ impl PositionWriter {
         if !self.rank_projection_consistent {
             return None;
         }
-        self.late_words.as_ref().and_then(|late| late.expanded.as_ref())
-            .or(self.signatures.as_ref())?.representatives_since(first)
+        self.late_words
+            .as_ref()
+            .and_then(|late| late.expanded.as_ref())
+            .or(self.signatures.as_ref())?
+            .representatives_since(first)
     }
 
     /// Encoded postings and class maps of completed physical groups.
     pub fn encoded_bytes(&self) -> usize {
-        self.segments.encoded_bytes().saturating_add(self.attachments.len())
+        self.segments
+            .encoded_bytes()
+            .saturating_add(self.attachments.len())
     }
 
     pub fn new(block_bytes: usize) -> Self {
@@ -141,7 +146,8 @@ impl PositionWriter {
             lengths: Vec::new(),
             class_builder: classes::enabled().then(classes::ClassBuilder::default),
             attachments: Vec::new(),
-            presence: (presence::enabled() || presence::sparse::enabled()).then(presence::Summary::default),
+            presence: (presence::enabled() || presence::sparse::enabled())
+                .then(presence::Summary::default),
             compact: std::env::var("SIGLAKE_POSITIONAL_COMPACT_ENCODING").is_ok_and(|v| v == "1"),
             phrase_builder: phrases::enabled().then(phrases::Builder::default),
             valid: true,
@@ -155,8 +161,14 @@ impl PositionWriter {
     }
     /// Supply exactly one scalar category per physical input row.
     pub fn capture_rank_equality<'a>(&mut self, values: impl Iterator<Item = Option<&'a str>>) {
-        let Some(seed) = &mut self.signatures else { return; };
-        if let Some(expanded) = self.late_words.as_mut().and_then(|late| late.expanded.as_mut()) {
+        let Some(seed) = &mut self.signatures else {
+            return;
+        };
+        if let Some(expanded) = self
+            .late_words
+            .as_mut()
+            .and_then(|late| late.expanded.as_mut())
+        {
             let values: Vec<_> = values.collect();
             expanded.capture_equality(values.iter().copied());
             seed.capture_equality(values.into_iter());
@@ -333,13 +345,26 @@ impl PositionWriter {
             }
         }
         if let (Some(late), Some(seed)) = (&mut self.late_words, &self.signatures) {
-            if late.add(seed, self.presence.as_ref(), &self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
+            if late
+                .add(
+                    seed,
+                    self.presence.as_ref(),
+                    &self.terms,
+                    classes.as_ref(),
+                    indexed_rows,
+                    rows,
+                )
+                .is_none()
+            {
                 self.rank_projection_consistent = false;
                 self.late_words = None;
             }
         }
         if let Some(summary) = self.signatures.as_mut() {
-            if summary.add(&self.terms, classes.as_ref(), indexed_rows, rows).is_none() {
+            if summary
+                .add(&self.terms, classes.as_ref(), indexed_rows, rows)
+                .is_none()
+            {
                 self.signatures = None;
             }
         }
@@ -394,9 +419,10 @@ impl PositionWriter {
             return None;
         }
         let signatures = self.signatures.and_then(|seed| {
-            let tokens = self.groups.iter().try_fold(0u64, |total, group| {
-                total.checked_add(group.tokens?)
-            });
+            let tokens = self
+                .groups
+                .iter()
+                .try_fold(0u64, |total, group| total.checked_add(group.tokens?));
             if let Some(expanded) = self.late_words.take().and_then(|late| late.expanded) {
                 if let Some(bytes) = expanded.finish(tokens) {
                     return Some(bytes);
@@ -1135,7 +1161,10 @@ mod tests {
             )
             .unwrap();
             let predicate = Predicate::All(vec!["é".into()]);
-            assert_eq!(group_counts(&r, &b.layout, 14, &predicate), Some(vec![(7, 3), (7, 3)]));
+            assert_eq!(
+                group_counts(&r, &b.layout, 14, &predicate),
+                Some(vec![(7, 3), (7, 3)])
+            );
             assert!(group_counts(&r, &b.layout, 13, &predicate).is_none());
             let block = read_group(&r, &b.layout, 14, index, &lookup, true, 1, 7).unwrap();
             assert_eq!(block.first_row, index as u64 * 7);

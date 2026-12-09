@@ -4725,10 +4725,7 @@ async fn live_data_files_within(
             return Ok(None);
         }
         tokio::task::yield_now().await;
-        let manifest = table
-            .load_manifest(mf)
-            .await
-            .context("load_manifest")?;
+        let manifest = table.load_manifest(mf).await.context("load_manifest")?;
         for entry in manifest.entries() {
             if entry.is_alive() {
                 files.push(entry.data_file().clone());
@@ -13129,17 +13126,36 @@ async fn write_segmented_puffin_sidecar(
             let kind = iceberg::arrow::preview_sample::BLOB_TYPE;
             let mut properties = HashMap::from([
                 ("data_file".to_owned(), blob.data_file_path.clone()),
-                ("crc32".to_owned(), siglake_index::positions::signatures::checksum(sample)),
+                (
+                    "crc32".to_owned(),
+                    siglake_index::positions::signatures::checksum(sample),
+                ),
             ]);
-            writer.add(PuffinBlob::builder().r#type(kind.to_owned()).fields(vec![])
-                .snapshot_id(snapshot_id).sequence_number(sequence_number)
-                .properties(properties.clone()).data(sample.clone()).build(),
-                PuffinCompressionCodec::None).await.context("write sampled Arrow rows")?;
-            let (start, length) = writer.last_blob_range().context("locate sampled Arrow rows")?;
+            writer
+                .add(
+                    PuffinBlob::builder()
+                        .r#type(kind.to_owned())
+                        .fields(vec![])
+                        .snapshot_id(snapshot_id)
+                        .sequence_number(sequence_number)
+                        .properties(properties.clone())
+                        .data(sample.clone())
+                        .build(),
+                    PuffinCompressionCodec::None,
+                )
+                .await
+                .context("write sampled Arrow rows")?;
+            let (start, length) = writer
+                .last_blob_range()
+                .context("locate sampled Arrow rows")?;
             properties.insert("offset".to_owned(), start.to_string());
             properties.insert("length".to_owned(), length.to_string());
             statistics_blob_metadata.push(StatisticsBlobMetadata {
-                r#type: kind.to_owned(), snapshot_id, sequence_number, fields: vec![], properties,
+                r#type: kind.to_owned(),
+                snapshot_id,
+                sequence_number,
+                fields: vec![],
+                properties,
             });
         }
         if !blob.bytes.is_empty() {
@@ -13172,7 +13188,10 @@ async fn write_segmented_puffin_sidecar(
             // This immutable binding lives in the same catalog transaction as its source file.
             let mut properties = properties;
             if let Some(tail) = blob.parquet_tail {
-                properties.insert(iceberg::arrow::parquet_tail::PROPERTY.to_owned(), tail.encode());
+                properties.insert(
+                    iceberg::arrow::parquet_tail::PROPERTY.to_owned(),
+                    tail.encode(),
+                );
             }
             if let Some(encoded) = blob
                 .frequencies
@@ -13224,10 +13243,13 @@ async fn write_segmented_puffin_sidecar(
                 .await?;
             let mut properties = properties;
             if let Some(tail) = blob.parquet_tail {
-                properties.insert(iceberg::arrow::parquet_tail::PROPERTY.to_owned(), tail.encode());
+                properties.insert(
+                    iceberg::arrow::parquet_tail::PROPERTY.to_owned(),
+                    tail.encode(),
+                );
             }
             if let Some(signatures) = &index.signatures {
-                use siglake_index::positions::signatures::{BLOB_TYPE, PROPERTY, checksum};
+                use siglake_index::positions::signatures::{checksum, BLOB_TYPE, PROPERTY};
                 let crc = checksum(signatures);
                 if let Some(projection) = &blob.rank_projection {
                     use iceberg::arrow::ranked_projection;
@@ -13237,15 +13259,28 @@ async fn write_segmented_puffin_sidecar(
                         ("data_file".to_owned(), blob.data_file_path.clone()),
                         ("schema-id".to_owned(), schema.schema_id().to_string()),
                         (PROPERTY.to_owned(), crc.clone()),
-                        (ranked_projection::PROPERTY.to_owned(), directory_crc.clone()),
+                        (
+                            ranked_projection::PROPERTY.to_owned(),
+                            directory_crc.clone(),
+                        ),
                     ]);
-                    binding.insert(ranked_projection::DIRECTORY.to_owned(), projection.directory.clone());
-                    writer.add(
-                        PuffinBlob::builder().r#type(ranked_projection::BLOB_TYPE.to_owned())
-                            .fields(vec![field_id]).snapshot_id(snapshot_id)
-                            .sequence_number(sequence_number).properties(binding)
-                            .data(projection.bytes.clone()).build(), PuffinCompressionCodec::None
-                    ).await?;
+                    binding.insert(
+                        ranked_projection::DIRECTORY.to_owned(),
+                        projection.directory.clone(),
+                    );
+                    writer
+                        .add(
+                            PuffinBlob::builder()
+                                .r#type(ranked_projection::BLOB_TYPE.to_owned())
+                                .fields(vec![field_id])
+                                .snapshot_id(snapshot_id)
+                                .sequence_number(sequence_number)
+                                .properties(binding)
+                                .data(projection.bytes.clone())
+                                .build(),
+                            PuffinCompressionCodec::None,
+                        )
+                        .await?;
                     properties.insert(ranked_projection::PROPERTY.to_owned(), directory_crc);
                 }
                 let binding = HashMap::from([
@@ -13268,9 +13303,10 @@ async fn write_segmented_puffin_sidecar(
                     .await?;
                 use siglake_index::positions::signatures::pairs;
                 if pairs::enabled() {
-                    let rows = index.layout.iter().try_fold(0u64, |n, g| {
-                        n.checked_add(u64::from(g.rows))
-                    });
+                    let rows = index
+                        .layout
+                        .iter()
+                        .try_fold(0u64, |n, g| n.checked_add(u64::from(g.rows)));
                     if let Some(encoded) =
                         rows.and_then(|n| pairs::encode(signatures, &crc, field_id, n))
                     {
@@ -13297,7 +13333,10 @@ async fn write_segmented_puffin_sidecar(
                 .as_ref()
                 .and_then(|counts| counts.facet_property(field_id))
             {
-                properties.insert(siglake_index::frequent::facets::PROPERTY.to_owned(), encoded);
+                properties.insert(
+                    siglake_index::frequent::facets::PROPERTY.to_owned(),
+                    encoded,
+                );
             }
             if let Some(encoded) = index
                 .frequencies
@@ -31273,17 +31312,36 @@ mod scan_cost_tests {
         let warehouse = tmp.path().join("warehouse");
         let writer = IcebergContext::open(&warehouse).await.unwrap();
         let timestamp = chrono::Utc::now().timestamp();
-        writer.append_events(&[ev_at(timestamp, "first")]).await.unwrap();
+        writer
+            .append_events(&[ev_at(timestamp, "first")])
+            .await
+            .unwrap();
         let reader = IcebergContext::open(&warehouse)
-            .await.unwrap()
+            .await
+            .unwrap()
             .with_table_cache_ttl(Duration::from_secs(300));
         let id = reader.events_table_ident();
         let first = reader.cached_table_entry(id).await.unwrap();
-        writer.append_events(&[ev_at(timestamp + 1, "second")]).await.unwrap();
-        assert_ne!(writer.catalog().load_table(id).await.unwrap().metadata().current_snapshot_id(), first.snapshot_id);
+        writer
+            .append_events(&[ev_at(timestamp + 1, "second")])
+            .await
+            .unwrap();
+        assert_ne!(
+            writer
+                .catalog()
+                .load_table(id)
+                .await
+                .unwrap()
+                .metadata()
+                .current_snapshot_id(),
+            first.snapshot_id
+        );
         let files = reader.live_data_files_cached(id).await.unwrap();
         assert_eq!(files.iter().map(DataFile::record_count).sum::<u64>(), 1);
-        assert_eq!(reader.cached_table_entry(id).await.unwrap().snapshot_id, first.snapshot_id);
+        assert_eq!(
+            reader.cached_table_entry(id).await.unwrap().snapshot_id,
+            first.snapshot_id
+        );
     }
 
     /// Phase 5 — the per-snapshot file-list cache must never change a

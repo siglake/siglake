@@ -160,7 +160,11 @@ impl Summary {
     /// The seed is exact from the first group. Each later word has a proven
     /// first occurrence after the seed, so its preceding positions are empty.
     pub(super) fn ranking_words(&self, include_seed: bool) -> &[String] {
-        if include_seed { &self.words } else { &self.words[self.seed_len..] }
+        if include_seed {
+            &self.words
+        } else {
+            &self.words[self.seed_len..]
+        }
     }
 
     pub fn sparse_property(&self, field: i32) -> Option<String> {
@@ -230,9 +234,15 @@ impl Summary {
         }
         if columns::enabled() {
             if let Some(raw) = columns::transpose(&bytes).filter(|v| v.len() <= MAX_RAW) {
-                if let Some(compressed) = zstd::bulk::compress(&raw, 3).ok().filter(|v| v.len() <= MAX_COMPRESSED) {
-                    return Some(format!("c2.{:08x}.{}", crc32fast::hash(&raw),
-                        base64::engine::general_purpose::STANDARD.encode(compressed)));
+                if let Some(compressed) = zstd::bulk::compress(&raw, 3)
+                    .ok()
+                    .filter(|v| v.len() <= MAX_COMPRESSED)
+                {
+                    return Some(format!(
+                        "c2.{:08x}.{}",
+                        crc32fast::hash(&raw),
+                        base64::engine::general_purpose::STANDARD.encode(compressed)
+                    ));
                 }
             }
         }

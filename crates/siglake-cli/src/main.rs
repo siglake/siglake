@@ -1387,15 +1387,28 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Command::PackTableStatistics {
-            index, table_uuid, warehouse, warehouse_url, catalog_uri, namespace,
+            index,
+            table_uuid,
+            warehouse,
+            warehouse_url,
+            catalog_uri,
+            namespace,
         } => {
             let ice = open_iceberg(
-                &cli.data_dir, &warehouse, warehouse_url.as_deref(), catalog_uri.as_deref(), namespace.as_deref(),
-            ).await?;
+                &cli.data_dir,
+                &warehouse,
+                warehouse_url.as_deref(),
+                catalog_uri.as_deref(),
+                namespace.as_deref(),
+            )
+            .await?;
             let snapshot = ice.pack_table_statistics(&index, table_uuid).await?;
-            println!("{}", serde_json::json!({
-                "index": index, "table_uuid": table_uuid, "snapshot_id": snapshot
-            }));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "index": index, "table_uuid": table_uuid, "snapshot_id": snapshot
+                })
+            );
             Ok(())
         }
         Command::IngestArrow(args) => bulk::run(&cli.data_dir, args).await,
