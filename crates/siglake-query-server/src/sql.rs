@@ -4517,7 +4517,7 @@ async fn handle_scoped(
     // Keep validation, tenant resolution, admission and the 202 outside that
     // caller-set budget; `handle_local_inner` owns this exceptional path.
     if req.priority == Priority::Batch && !req.dry_run {
-        return handle_local_inner(state, identity, req, None, None, None).await;
+        return Box::pin(handle_local_inner(state, identity, req, None, None, None)).await;
     }
 
     let mut clock = RequestClock::new(resolved.timeout);
@@ -4596,14 +4596,14 @@ async fn handle_scoped(
         )
         .await;
     }
-    handle_local_inner(
+    Box::pin(handle_local_inner(
         state,
         identity,
         req,
         Some(ice),
         Some(effective_query),
         Some(clock),
-    )
+    ))
     .await
 }
 
@@ -4799,7 +4799,9 @@ async fn handle_local_inner(
     // a fresh one for the collect.
     macro_rules! under_request_deadline {
         ($future:expr) => {
-            apply_timeout($future, &resolved, &unknown_cost, deadline, start).await?
+            // Each planning phase can hold a large future. Keep its state off the
+            // HTTP worker stack so nested manifest decoding still has room.
+            apply_timeout(Box::pin($future), &resolved, &unknown_cost, deadline, start).await?
         };
     }
 
