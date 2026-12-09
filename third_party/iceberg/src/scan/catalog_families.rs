@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use siglake_index::catalog_family::{self as codec, Value};
 
-use crate::io::object_cache::CatalogFamilyKey;
 use crate::io::read_observability::{ObjectStoreReadPhase, record_object_store_reads};
 use crate::puffin::{Blob, CompressionCodec, PuffinWriter};
 use crate::scan::FileScanTask;
@@ -191,35 +190,26 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
             }) {
                 continue;
             }
-            let key = CatalogFamilyKey {
-                path: stat.statistics_path.clone(),
-                offset,
-                end,
-                crc,
-                table: table.metadata().uuid(),
-                snapshot: stat.snapshot_id,
-                name: family.clone(),
-            };
-            let got = table
-                .object_cache()
-                .get_catalog_family(&key, bypass, async {
-                    let input = table.file_io().new_input(&stat.statistics_path)?;
-                    let result = input
-                        .reader_with_cache_bypass(bypass)
-                        .await?
-                        .read_with_outcome(offset..end)
-                        .await?;
-                    if result.fetched {
-                        record_object_store_reads(
-                            ObjectStoreReadPhase::Index,
-                            1,
-                            result.bytes.len() as u64,
-                        );
-                    }
-                    codec::decode(&result.bytes, crc, &uuid, stat.snapshot_id, family)
-                        .ok_or_else(|| invalid("invalid bound catalog family"))
-                })
-                .await;
+            // Decoded index payloads belong to this scan. Metadata retained by the
+            // table across scans is limited to the descriptors used to locate them.
+            let got = async {
+                let input = table.file_io().new_input(&stat.statistics_path)?;
+                let result = input
+                    .reader_with_cache_bypass(bypass)
+                    .await?
+                    .read_with_outcome(offset..end)
+                    .await?;
+                if result.fetched {
+                    record_object_store_reads(
+                        ObjectStoreReadPhase::Index,
+                        1,
+                        result.bytes.len() as u64,
+                    );
+                }
+                codec::decode(&result.bytes, crc, &uuid, stat.snapshot_id, family)
+                    .ok_or_else(|| invalid("invalid bound catalog family"))
+            }
+            .await;
             let Ok(values) = got else {
                 metrics::counter!("siglake_catalog_family_declines_total", "reason" => "invalid_or_unavailable").increment(1);
                 continue;
