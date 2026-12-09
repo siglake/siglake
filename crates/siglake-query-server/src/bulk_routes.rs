@@ -10,16 +10,34 @@ use siglake_storage::iceberg::bulk::{parquet_packet, BulkAck};
 use tokio::sync::Semaphore;
 use tokio_util::io::StreamReader;
 
-use crate::{auth::CallerIdentity, error::ApiError, AppState};
+use crate::{auth::CallerIdentity, error::ApiError, openapi_dto::ApiErrorBody, AppState};
 
 static UPLOADS: Semaphore = Semaphore::const_new(8);
 
+/// OpenAPI representation of the binary packet streamed from the HTTP body.
+#[derive(utoipa::ToSchema)]
+#[schema(value_type = String, format = Binary)]
+struct ParquetRangePacket(());
+
 /// Publish bounded original Parquet row groups with table and source receipt verification.
 #[utoipa::path(
-    post, path="/api/v1/indexes/{id}/bulk/parquet", tag="indexes",
-    params(("id"=String,Path,description="Mapped index name")),
-    request_body(content=Vec<u8>,content_type="application/vnd.siglake.parquet-range"),
-    responses((status=200,description="Durable source acknowledgements"),(status=400,description="Invalid source range"),(status=429,description="Import capacity unavailable"))
+    post,
+    path = "/api/v1/indexes/{id}/bulk/parquet",
+    tag = "indexes",
+    params(("id" = String, Path, description = "Mapped index name")),
+    request_body(content = inline(ParquetRangePacket), content_type = "application/vnd.siglake.parquet-range",
+        description = "A framed Parquet range with its source and publication settings."),
+    responses(
+        (status = 200, description = "Durable source acknowledgements. Replayed units have zero appended rows.", body = Vec<BulkAck>),
+        (status = 400, description = "Invalid source range or publication settings.", body = ApiErrorBody),
+        (status = 401, description = "Missing or invalid credentials.", body = ApiErrorBody),
+        (status = 403, description = "The required JWT tenant claim is missing, invalid, or outside the allowed tenants.", body = ApiErrorBody),
+        (status = 404, description = "Compressed source import is disabled.", body = ApiErrorBody),
+        (status = 408, description = "The source upload timed out.", body = ApiErrorBody),
+        (status = 429, description = "All source import slots are busy.", body = ApiErrorBody,
+            headers(("retry-after" = u64, description = "Seconds to wait before retrying."))),
+        (status = 500, description = "The catalog lookup or durable publication failed.", body = ApiErrorBody)
+    )
 )]
 pub async fn parquet(
     State(state): State<AppState>,

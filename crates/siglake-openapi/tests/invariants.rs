@@ -423,6 +423,19 @@ fn query_middleware_refusals_are_declared() {
     assert!(checked > 0, "query: no operations were checked");
 }
 
+#[test]
+fn bulk_parquet_upload_accepts_binary_and_returns_durable_acknowledgements() {
+    let spec = query();
+    let op = &spec["paths"]["/api/v1/indexes/{id}/bulk/parquet"]["post"];
+    let request = &op["requestBody"]["content"]["application/vnd.siglake.parquet-range"]["schema"];
+    assert_eq!(op["requestBody"]["required"], true);
+    assert_eq!(request["type"], "string");
+    assert_eq!(request["format"], "binary");
+    let response = &op["responses"]["200"]["content"]["application/json"]["schema"];
+    assert_eq!(response["type"], "array");
+    assert_eq!(response["items"]["$ref"], "#/components/schemas/BulkAck");
+}
+
 /// The ES read surface stays out of the ingest document, and the refusal stays
 /// in the `elasticsearch-compat` tag.
 ///
@@ -493,6 +506,7 @@ fn route_table_is_exact() {
         ("/debug/memory-pool", &["get"][..]),
         ("/api/v1/indexes", &["get", "post"][..]),
         ("/api/v1/indexes/{id}", &["delete", "get", "put"][..]),
+        ("/api/v1/indexes/{id}/bulk/parquet", &["post"][..]),
         ("/api/v1/index-templates", &["get"][..]),
         ("/api/v1/index-templates/{id}", &["delete", "put"][..]),
         ("/api/v1/delete-tasks", &["get", "post"][..]),

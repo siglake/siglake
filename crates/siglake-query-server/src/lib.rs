@@ -500,8 +500,8 @@ impl AppState {
         description = "DataFusion SQL over the Iceberg tables, index and \
                        index-template management, batch jobs, GDPR delete tasks, and a \
                        Jaeger-compatible trace read API.\n\n\
-                       Ingest lives on a separate server (`openapi-ingest.yaml`) — this \
-                       one only reads, apart from index management and delete tasks.",
+                       Enable compressed Parquet range imports with SIGLAKE_BULK_HTTP_INGEST=1. \
+                       Streaming ingest uses the separate ingest server (`openapi-ingest.yaml`).",
         license(name = "Apache-2.0"),
     ),
     servers((url = "http://localhost:8089", description = "Default `--bind` address")),

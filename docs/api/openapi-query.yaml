@@ -4,7 +4,7 @@ info:
   description: |-
     DataFusion SQL over the Iceberg tables, index and index-template management, batch jobs, GDPR delete tasks, and a Jaeger-compatible trace read API.
 
-    Ingest lives on a separate server (`openapi-ingest.yaml`) — this one only reads, apart from index management and delete tasks.
+    Enable compressed Parquet range imports with SIGLAKE_BULK_HTTP_INGEST=1. Streaming ingest uses the separate ingest server (`openapi-ingest.yaml`).
   license:
     name: Apache-2.0
   version: 0.4.1
@@ -635,6 +635,90 @@ paths:
                 $ref: "#/components/schemas/ApiErrorBody"
         "500":
           description: Internal error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorBody"
+  "/api/v1/indexes/{id}/bulk/parquet":
+    post:
+      tags:
+      - indexes
+      summary: >-
+        Publish bounded original Parquet row groups with table and source receipt
+        verification.
+      operationId: parquet
+      parameters:
+      - name: id
+        in: path
+        description: Mapped index name
+        required: true
+        schema:
+          type: string
+      requestBody:
+        description: A framed Parquet range with its source and publication settings.
+        content:
+          application/vnd.siglake.parquet-range:
+            schema:
+              type: string
+              format: binary
+              description: OpenAPI representation of the binary packet streamed from the HTTP body.
+        required: true
+      responses:
+        "200":
+          description: Durable source acknowledgements. Replayed units have zero appended rows.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/BulkAck"
+        "400":
+          description: Invalid source range or publication settings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorBody"
+        "401":
+          description: Missing or invalid credentials.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorBody"
+        "403":
+          description: >-
+            The required JWT tenant claim is missing, invalid, or outside the allowed
+            tenants.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorBody"
+        "404":
+          description: Compressed source import is disabled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorBody"
+        "408":
+          description: The source upload timed out.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorBody"
+        "429":
+          description: All source import slots are busy.
+          headers:
+            retry-after:
+              schema:
+                type: integer
+                format: int64
+                minimum: 0
+              description: Seconds to wait before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiErrorBody"
+        "500":
+          description: The catalog lookup or durable publication failed.
           content:
             application/json:
               schema:
@@ -1991,6 +2075,28 @@ components:
         status_url:
           type: string
           description: Path to poll for status — `GET /api/v1/jobs/{id}`.
+    BulkAck:
+      type: object
+      required:
+      - table_uuid
+      - units
+      - rows
+      - appended_rows
+      properties:
+        appended_rows:
+          type: integer
+          format: int64
+          minimum: 0
+        rows:
+          type: integer
+          format: int64
+          minimum: 0
+        table_uuid:
+          type: string
+          format: uuid
+        units:
+          type: integer
+          minimum: 0
     ComplexityClass:
       type: string
       enum:
@@ -2270,7 +2376,7 @@ components:
             type: string
           description: |-
             Text or JSON columns to store with plain Parquet encoding. An empty
-            list uses dictionaries. An omitted list inherits the deployment setting.
+            list uses dictionaries. Omit to use the deployment encoding policy.
         tag_fields:
           type: array
           items:

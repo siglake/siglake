@@ -51,7 +51,7 @@ pub struct BulkUnit {
     pub ipc: Vec<u8>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct BulkAck {
     pub table_uuid: Uuid,
     pub units: usize,
