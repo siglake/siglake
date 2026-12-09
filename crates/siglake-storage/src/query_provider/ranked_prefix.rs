@@ -18,8 +18,7 @@ pub(super) async fn probe(
     tasks: &[FileScanTask],
     column: &str,
     prefix: &str,
-    fields: &[String],
-    output: &SchemaRef,
+    (fields, output): (&[String], &SchemaRef),
     k: usize,
     bypass: bool,
 ) -> Result<Option<RecordBatch>> {

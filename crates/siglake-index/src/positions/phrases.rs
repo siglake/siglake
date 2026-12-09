@@ -48,12 +48,14 @@ struct GroupDictionary {
     vectors: Vec<Vec<u32>>,
 }
 
+type GroupPhraseCounts = (u32, Vec<u32>);
+
 impl GroupDictionary {
     fn build(
         field: i32,
         rows: u64,
         candidates_crc: u32,
-        groups: &[(u32, Vec<u32>)],
+        groups: &[GroupPhraseCounts],
         phrases: usize,
     ) -> Option<Self> {
         if phrases == 0
@@ -110,7 +112,7 @@ pub struct Summary {
     #[serde(skip)]
     times: Option<std::sync::Arc<super::phrase_time::Summary>>,
     #[serde(skip)]
-    groups: Option<std::sync::Arc<Vec<(u32, Vec<u32>)>>>,
+    groups: Option<std::sync::Arc<Vec<GroupPhraseCounts>>>,
     field: i32,
     rows: u64,
     anchors: Vec<String>,
@@ -243,7 +245,7 @@ impl Builder {
             {
                 *words.entry(w.to_owned()).or_default() += weight;
             }
-            for n in 2..=8.min(doc.len()) {
+            for (n, candidates) in sequences.iter_mut().enumerate().take(doc.len() + 1).skip(2) {
                 let unique: HashSet<_> = doc
                     .windows(n)
                     .filter(|w| {
@@ -251,7 +253,7 @@ impl Builder {
                     })
                     .collect();
                 for w in unique {
-                    *sequences[n].entry(w.join(" ")).or_default() += weight;
+                    *candidates.entry(w.join(" ")).or_default() += weight;
                 }
             }
         }
@@ -397,6 +399,7 @@ impl Builder {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "Preserve the public query API.")]
 pub fn time_counts(
     property: &str,
     times: &str,
@@ -420,9 +423,7 @@ pub fn time_counts(
         &s.sequences,
         term,
         s.counts[term],
-        time,
-        width,
-        origin,
+        (time, width, origin),
     )
 }
 
@@ -460,7 +461,7 @@ pub fn group_counts(
         }
         values.selected(s.sequences.len(), term)?
     } else {
-        let (id, n, hash, groups): (i32, u64, u32, Vec<(u32, Vec<u32>)>) =
+        let (id, n, hash, groups): (i32, u64, u32, Vec<GroupPhraseCounts>) =
             serde_json::from_slice(&raw).ok()?;
         if id != field
             || n != rows

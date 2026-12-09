@@ -6,14 +6,18 @@ use arrow::array::{Array, StringArray};
 pub(super) async fn verify_projected_phrase(
     summary: &siglake_index::positions::signatures::Signatures,
     covered: &BoundProjection,
-    column: &str,
-    query: &RankQuery,
-    corpus: &Corpus,
+    request: &RankingRequest<'_>,
     file: usize,
-    k: usize,
     cutoff: Option<Hit>,
-    fields: &Arc<Schema>,
 ) -> Option<(Vec<Hit>, Option<ProjectionRows>)> {
+    let RankingRequest {
+        column,
+        query,
+        corpus,
+        k,
+        fields,
+        ..
+    } = *request;
     let RankQuery::Phrase(words) = query else {
         return None;
     };

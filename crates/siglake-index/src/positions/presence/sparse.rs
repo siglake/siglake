@@ -360,8 +360,10 @@ mod tests {
 
     #[test]
     fn sparse_memberships_preserve_weighted_overlaps_and_late_candidates() {
-        let mut summary = Summary::default();
-        summary.census = Some(Census::new(true));
+        let mut summary = Summary {
+            census: Some(Census::new(true)),
+            ..Summary::default()
+        };
         let mut first = HashMap::<String, Occurrences>::new();
         first.entry("anchor".into()).or_default().push(0, 0);
         summary.add(&first, 3, 2, Some(&[1, 2])).unwrap();
@@ -431,8 +433,10 @@ mod tests {
 
     #[test]
     fn exceeded_word_budget_remains_unknown_on_later_rows() {
-        let mut summary = Summary::default();
-        summary.census = Some(Census::new(true));
+        let mut summary = Summary {
+            census: Some(Census::new(true)),
+            ..Summary::default()
+        };
         let mut initial = HashMap::<String, Occurrences>::new();
         initial.entry("anchor".into()).or_default().push(0, 0);
         summary.add(&initial, 1, 1, None).unwrap();

@@ -170,27 +170,43 @@ async fn file_statistics(
     }))
 }
 
+struct RankingRequest<'a> {
+    io: &'a FileIO,
+    column: &'a str,
+    query: &'a RankQuery,
+    lookups: &'a [WordLookup],
+    corpus: &'a Corpus,
+    k: usize,
+    lengths: bool,
+    bypass: bool,
+    filters: &'a [FieldFilter],
+    fields: &'a Arc<Schema>,
+}
+
 async fn score_file(
-    io: &FileIO,
+    request: &RankingRequest<'_>,
     job: (
         usize,
         &FileScanTask,
         Option<&PositionIndexReader>,
         Option<&BoundSignatures>,
     ),
-    column: &str,
-    query: &RankQuery,
-    lookups: &[WordLookup],
-    corpus: &Corpus,
-    k: usize,
-    lengths: bool,
-    bypass: bool,
-    filters: &[FieldFilter],
     ceiling: f64,
     cutoff: Option<Hit>,
     projection: &std::sync::OnceLock<ProjectionRows>,
-    fields: &Arc<Schema>,
 ) -> Result<Option<Vec<Hit>>> {
+    let RankingRequest {
+        io,
+        column,
+        query,
+        lookups,
+        corpus,
+        k,
+        lengths,
+        bypass,
+        filters,
+        ..
+    } = *request;
     let (file, task, existing, preloaded) = job;
     let coverage = coverage(task, filters);
     let filters = match &coverage {
@@ -269,10 +285,8 @@ async fn score_file(
                 && std::env::var("SIGLAKE_RANK_PHRASE_PROBE").as_deref() == Ok("1")
             {
                 if let Some(covered) = covered {
-                    if let Some((hits, verified)) = verify_projected_phrase(
-                        summary, covered, column, query, corpus, file, k, cutoff, fields,
-                    )
-                    .await
+                    if let Some((hits, verified)) =
+                        verify_projected_phrase(summary, covered, request, file, cutoff).await
                     {
                         metrics::counter!("siglake_rank_files_total", "method" => "phrase_projection").increment(1);
                         if let Some(verified) = verified {
@@ -287,9 +301,7 @@ async fn score_file(
                 .flatten()
             {
                 let mut sampled = TopK::new(k);
-                if !filter_competitors(io, task, filters, bypass, &hits, cutoff, k, &mut sampled)
-                    .await?
-                {
+                if !filter_competitors(request, task, filters, &hits, cutoff, &mut sampled).await? {
                     return Ok(None);
                 }
                 if unseen <= cutoff.max(sampled.cutoff()) {
@@ -348,7 +360,7 @@ async fn score_file(
         ) else {
             return Ok(None);
         };
-        if !filter_competitors(io, task, filters, bypass, &hits, cutoff, k, &mut top).await? {
+        if !filter_competitors(request, task, filters, &hits, cutoff, &mut top).await? {
             return Ok(None);
         }
     }
@@ -357,19 +369,17 @@ async fn score_file(
 }
 
 async fn filter_competitors(
-    io: &FileIO,
+    request: &RankingRequest<'_>,
     task: &FileScanTask,
     filters: &[FieldFilter],
-    bypass: bool,
     hits: &[Hit],
     cutoff: Option<Hit>,
-    k: usize,
     top: &mut TopK,
 ) -> Result<bool> {
     // Check the most competitive candidates first. Once the remaining
     // scores and tie addresses cannot win, no further projection is needed.
     let mut start = 0;
-    let mut width = k.max(128);
+    let mut width = request.k.max(128);
     while start < hits.len() {
         let floor = cutoff.max(top.cutoff());
         let end = (start + width).min(hits.len());
@@ -380,7 +390,9 @@ async fn filter_competitors(
         let mut batch = hits[start..start + competitive].to_vec();
         batch.sort_unstable_by_key(|hit| hit.row);
         let ordinals: Vec<_> = batch.iter().map(|hit| hit.row).collect();
-        let Some(survivors) = filter_file_rows(io, task, &ordinals, filters, bypass).await? else {
+        let Some(survivors) =
+            filter_file_rows(request.io, task, &ordinals, filters, request.bypass).await?
+        else {
             return Ok(false);
         };
         let mut accepted = survivors.into_iter().peekable();
@@ -460,6 +472,7 @@ impl SiglakeStaticTableProvider {
     /// Return the requested columns and `score`, in descending score order.
     /// Missing coverage, an unsupported projection, deletes or an oversized
     /// posting group defer to the full SQL evaluation on the same generation.
+    #[expect(clippy::too_many_arguments, reason = "Preserve the public query API.")]
     pub async fn indexed_top_k(
         &self,
         column: &str,
@@ -498,7 +511,13 @@ impl SiglakeStaticTableProvider {
         if let RankQuery::Prefix(prefix) = query {
             if filters.is_empty() {
                 if let Some(result) = super::ranked_prefix::probe(
-                    &io, &tasks, column, prefix, fields, &schema, k, bypass,
+                    &io,
+                    &tasks,
+                    column,
+                    prefix,
+                    (fields, &schema),
+                    k,
+                    bypass,
                 )
                 .await?
                 {
@@ -592,6 +611,18 @@ impl SiglakeStaticTableProvider {
             .collect();
         let mut next = 0;
         let projected = Arc::new(Schema::new(schema.fields()[..fields.len()].to_vec()));
+        let request = RankingRequest {
+            io: &io,
+            column,
+            query,
+            lookups: &lookups,
+            corpus: &corpus,
+            k,
+            lengths,
+            bypass,
+            filters,
+            fields: &projected,
+        };
         let mut scored_files = 0;
         while next < priority.len() {
             let width = if next == 0 { 1 } else { PARALLEL_FILES };
@@ -604,20 +635,11 @@ impl SiglakeStaticTableProvider {
                 }
                 let i = bound.file;
                 scoring.push(score_file(
-                    &io,
+                    &request,
                     (i, &tasks[i], layouts[i].as_ref(), signatures[i].as_ref()),
-                    column,
-                    query,
-                    &lookups,
-                    &corpus,
-                    k,
-                    lengths,
-                    bypass,
-                    filters,
                     bound.score,
                     cutoff,
                     &projections[i],
-                    &projected,
                 ));
             }
             if scoring.is_empty() {

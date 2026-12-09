@@ -570,8 +570,7 @@ pub fn collect_block(
     collect_mapped_block(
         query,
         corpus,
-        positions,
-        None,
+        (positions, None),
         file,
         use_lengths,
         eligible,
@@ -591,8 +590,7 @@ pub fn collect_rank_block(
     collect_mapped_block(
         query,
         corpus,
-        &group.positions,
-        group.physical_classes.as_deref(),
+        (&group.positions, group.physical_classes.as_deref()),
         file,
         use_lengths,
         eligible,
@@ -603,8 +601,7 @@ pub fn collect_rank_block(
 fn collect_mapped_block(
     query: &RankQuery,
     corpus: &Corpus,
-    positions: &PostingBlock,
-    classes: Option<&[u32]>,
+    (positions, classes): (&PostingBlock, Option<&[u32]>),
     file: usize,
     use_lengths: bool,
     eligible: Option<&[bool]>,
@@ -616,8 +613,7 @@ fn collect_mapped_block(
     visit_mapped_block(
         query,
         corpus,
-        positions,
-        classes,
+        (positions, classes),
         file,
         use_lengths,
         eligible,
@@ -638,8 +634,7 @@ pub fn competitive_rows(
     visit_mapped_block(
         query,
         corpus,
-        &block.positions,
-        block.physical_classes.as_deref(),
+        (&block.positions, block.physical_classes.as_deref()),
         file,
         use_lengths,
         None,
@@ -656,8 +651,7 @@ pub fn competitive_rows(
 fn visit_mapped_block(
     query: &RankQuery,
     corpus: &Corpus,
-    positions: &PostingBlock,
-    classes: Option<&[u32]>,
+    (positions, classes): (&PostingBlock, Option<&[u32]>),
     file: usize,
     use_lengths: bool,
     eligible: Option<&[bool]>,

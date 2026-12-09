@@ -633,6 +633,7 @@ pub fn valid_domain<S: RangeSource>(
     (records == count && reader.matches_row_groups(&ranges)).then_some(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "Preserve the public query API.")]
 pub fn read_group<S: RangeSource>(
     reader: &SegmentedReader<S>,
     groups: &[Group],
@@ -667,6 +668,7 @@ pub fn read_group<S: RangeSource>(
     Some(ranked.positions)
 }
 
+#[expect(clippy::too_many_arguments, reason = "Preserve the public query API.")]
 pub fn read_rank_group<S: RangeSource>(
     reader: &SegmentedReader<S>,
     groups: &[Group],
@@ -1043,7 +1045,7 @@ fn group_rows(positions: &[Vec<u32>], group: Group, predicate: &Predicate) -> Ve
                     (prev.map(|p| point - p), next.map(|p| p - point))
                 };
                 forward.is_some_and(|gap| gap - 1 <= *max_distance)
-                    || reverse.is_some_and(|gap| u64::from(gap) + 1 <= u64::from(*max_distance))
+                    || reverse.is_some_and(|gap| gap < *max_distance)
             }
             Predicate::Any(_)
             | Predicate::Pattern(_)

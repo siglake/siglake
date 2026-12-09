@@ -373,9 +373,10 @@ pub fn group_counts(
     groups: &[i32],
     equals: &[(i32, Vec<String>)],
 ) -> Option<BTreeMap<Vec<Option<String>>, u64>> {
-    evaluate(data, words, field, rows, predicate, groups, equals, None)
+    evaluate((data, words), field, rows, predicate, groups, equals, None)
 }
 
+#[expect(clippy::too_many_arguments, reason = "Preserve the public query API.")]
 pub fn time_counts(
     data: &str,
     words: &str,
@@ -387,8 +388,7 @@ pub fn time_counts(
     origin: i64,
 ) -> Option<BTreeMap<i64, u64>> {
     let values = evaluate(
-        data,
-        words,
+        (data, words),
         field,
         rows,
         predicate,
@@ -411,8 +411,7 @@ pub fn time_counts(
 }
 
 fn evaluate(
-    data: &str,
-    words: &str,
+    (data, words): (&str, &str),
     field: i32,
     rows: u64,
     predicate: &Predicate,
@@ -626,8 +625,10 @@ mod tests {
 
     #[test]
     fn bounded_facets_survive_scalar_mask_overflow_and_validate_prefixes() {
-        let mut f = FrequencyBuilder::default();
-        f.facets = Builder::new(&[4]);
+        let mut f = FrequencyBuilder {
+            facets: Builder::new(&[4]),
+            ..FrequencyBuilder::default()
+        };
         let words: Vec<_> = (0..10).map(|i| format!("word{i}")).collect();
         for rows in [1024u32, 8] {
             f.facets

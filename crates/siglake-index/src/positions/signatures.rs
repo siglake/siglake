@@ -492,6 +492,7 @@ impl Signatures {
     }
 
     /// Exact top rows after a scalar equality, using the full corpus for scoring.
+    #[expect(clippy::too_many_arguments, reason = "Preserve the public query API.")]
     pub fn equality_top_k(
         &self,
         query: &RankQuery,

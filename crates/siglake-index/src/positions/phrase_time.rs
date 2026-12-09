@@ -194,9 +194,7 @@ pub(super) fn counts(
     sequences: &[String],
     term: usize,
     total: u64,
-    time: i32,
-    width: i64,
-    origin: i64,
+    (time, width, origin): (i32, i64, i64),
 ) -> Option<BTreeMap<i64, u64>> {
     if property.len() > 2 * MAX_ENCODED || width <= 0 {
         return None;
@@ -260,16 +258,16 @@ mod tests {
         let names = vec!["x y".to_string(), "a b".to_string()];
         let encoded = summary.encode(8, 7, &names).unwrap();
         assert_eq!(
-            counts(&encoded, 8, 7, &names, 0, 4, 2, 60, 0),
+            counts(&encoded, 8, 7, &names, 0, 4, (2, 60, 0)),
             Some(BTreeMap::from([(-60, 2), (0, 2)]))
         );
         assert_eq!(
-            counts(&encoded, 8, 7, &names, 1, 3, 2, 120, 0),
+            counts(&encoded, 8, 7, &names, 1, 3, (2, 120, 0)),
             Some(BTreeMap::from([(-120, 1), (0, 2)]))
         );
-        assert!(counts(&encoded, 8, 7, &names, 1, 3, 2, 90, 0).is_none());
-        assert!(counts(&encoded, 8, 7, &names, 1, 3, 4, 60, 0).is_none());
-        assert!(counts(&encoded, 8, 7, &names, 0, 3, 2, 60, 0).is_none());
+        assert!(counts(&encoded, 8, 7, &names, 1, 3, (2, 90, 0)).is_none());
+        assert!(counts(&encoded, 8, 7, &names, 1, 3, (4, 60, 0)).is_none());
+        assert!(counts(&encoded, 8, 7, &names, 0, 3, (2, 60, 0)).is_none());
         let single = Group::new(
             Projection {
                 field: 2,
@@ -284,7 +282,7 @@ mod tests {
         summary.merge(single, Some(&[4, 3]), &[5, 5]).unwrap();
         let encoded = summary.encode(8, 9, &names).unwrap();
         assert_eq!(
-            counts(&encoded, 8, 9, &names, 0, 5, 2, 60, 0),
+            counts(&encoded, 8, 9, &names, 0, 5, (2, 60, 0)),
             Some(BTreeMap::from([(-60, 2), (0, 2), (60, 1)]))
         );
     }
@@ -309,7 +307,7 @@ mod tests {
         let names = vec!["a b".into()];
         let p = s.encode(2, 5, &names).unwrap();
         assert_eq!(
-            counts(&p, 2, 5, &names, 0, 4, 1, 10, 0),
+            counts(&p, 2, 5, &names, 0, 4, (1, 10, 0)),
             Some(BTreeMap::from([(0, 1), (10, 3)]))
         );
         assert!(Group::new(

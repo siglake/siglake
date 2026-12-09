@@ -89,7 +89,7 @@ impl Projection {
             residual,
             nanos,
             time_name: doc.timestamp_field.clone(),
-            mode: doc.mode.clone(),
+            mode: doc.mode,
         })
     }
     pub fn project(&self, batch: &RecordBatch) -> Result<RecordBatch> {

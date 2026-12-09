@@ -161,10 +161,8 @@ impl<'a> StreamWriter<'a> {
                 || target_row_group_rows_with_target(None, self.ice.target_row_group_bytes()),
                 |avg| row_group_rows_for_avg(avg, self.ice.target_row_group_bytes()),
             ),
-            None,
             table_sorting_columns(self.table, &self.schema),
-            None,
-            Vec::new(),
+            FileFooterMetadata::default(),
             self.ice.native_blooms_enabled(),
         );
         let mut builder =
@@ -257,9 +255,7 @@ impl<'a> StreamWriter<'a> {
         let cols = self.group_columns.clone();
         let declared = self.bloom.clone();
         let enabled = self.ice.group_count_deltas_enabled();
-        let cap = self.ice.table_group_count_cardinality();
-        let base = self.ice.base_group_count_cardinality();
-        let m = self.ice.group_count_sketch_counters();
+        let limits = self.ice.group_count_limits();
         let aggregates = tokio::task::spawn_blocking(move || {
             compute_append_deltas(
                 &aggregate_batch,
@@ -267,9 +263,7 @@ impl<'a> StreamWriter<'a> {
                 &declared,
                 canonical_time_rollups,
                 enabled,
-                cap,
-                base,
-                m,
+                limits,
             )
         });
         let parts = match &self.splitter {
@@ -299,21 +293,24 @@ impl<'a> StreamWriter<'a> {
             run.last_key = end;
         }
         let (inline, wide, tb, tg, sketches) = aggregates.await?;
-        self.aggregates.fold(inline, tb, tg, base);
+        self.aggregates
+            .fold(inline, tb, tg, limits.base_cardinality);
         if let Some(wide) = wide {
             self.exact.merge(&wide, usize::MAX);
         }
         if let Some(sk) = sketches {
             self.sketches.merge(&sk);
         }
-        reconcile_split_columns(&mut self.exact, &mut self.sketches, m);
+        reconcile_split_columns(&mut self.exact, &mut self.sketches, limits.sketch_counters);
         // Apply the same declared/inferred cap at cross-batch boundaries.
         let bloom = self.bloom.iter().map(String::as_str).collect::<Vec<_>>();
         let over = self
             .exact
             .columns
             .iter()
-            .filter(|(k, c)| c.values.len() > group_count_cap_for(k, &bloom, cap))
+            .filter(|(k, c)| {
+                c.values.len() > group_count_cap_for(k, &bloom, limits.table_cardinality)
+            })
             .map(|(k, _)| k.clone())
             .collect::<Vec<_>>();
         for k in over {
@@ -323,9 +320,10 @@ impl<'a> StreamWriter<'a> {
                 .remove(&k)
                 .expect("selected exact column");
             let non_null = c.values.values().sum();
-            self.sketches
-                .columns
-                .insert(k, ColumnSketch::from_exact(m, c.values, non_null));
+            self.sketches.columns.insert(
+                k,
+                ColumnSketch::from_exact(limits.sketch_counters, c.values, non_null),
+            );
         }
         self.rows += rows as u64;
         Ok(())

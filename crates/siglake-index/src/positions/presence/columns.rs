@@ -99,7 +99,7 @@ impl Columns<'_> {
         let stride = self.classes.div_ceil(8);
         if tag == 1 {
             if body.len() != stride
-                || (self.classes % 8 != 0 && body.last()? >> (self.classes % 8) != 0)
+                || (!self.classes.is_multiple_of(8) && body.last()? >> (self.classes % 8) != 0)
             {
                 return None;
             }

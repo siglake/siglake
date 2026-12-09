@@ -800,6 +800,8 @@ fn small_parquet_row_groups_share_a_bounded_upload() -> Result<()> {
         writer.flush()?;
     }
     writer.close()?;
-    assert_eq!(parquet_packet::requests(&path, 0, None)?, [0..130]);
+    let requests = parquet_packet::requests(&path, 0, None)?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0], 0..130);
     Ok(())
 }

@@ -152,6 +152,7 @@ fn filter_sample(
 impl SiglakeStaticTableProvider {
     /// Choose a complete Parquet task with no deletes. Prefer the smallest eligible
     /// file to limit the offset index and footer required for random row selection.
+    #[expect(clippy::too_many_arguments, reason = "Preserve the public query API.")]
     pub async fn preview_file_pages(
         &self,
         fields: &[String],

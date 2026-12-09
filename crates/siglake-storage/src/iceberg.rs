@@ -2451,15 +2451,20 @@ struct PuffinSidecarBlobSpec {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct GroupCountLimits {
+    table_cardinality: usize,
+    base_cardinality: usize,
+    sketch_counters: usize,
+}
+
 fn compute_append_deltas(
     gc_batch: &RecordBatch,
     gc_columns: &[String],
     gc_declared: &[String],
     canonical_time_rollups: bool,
     gc_deltas_enabled: bool,
-    gc_table_cap: usize,
-    gc_base_cap: usize,
-    gc_sketch_m: usize,
+    limits: GroupCountLimits,
 ) -> AppendAggregateDeltas {
     let cols: Vec<&str> = gc_columns.iter().map(String::as_str).collect();
     // The delta covers EVERY column, not just the ones the inline object
@@ -2471,16 +2476,25 @@ fn compute_append_deltas(
     // table-cap result restricted to columns that fit.
     let (delta_gc, wide_gc, sketches) = if gc_deltas_enabled {
         let declared: Vec<&str> = gc_declared.iter().map(String::as_str).collect();
-        let (wide, sketches) =
-            file_group_counts_and_sketches(gc_batch, &cols, &declared, gc_table_cap, gc_sketch_m);
+        let (wide, sketches) = file_group_counts_and_sketches(
+            gc_batch,
+            &cols,
+            &declared,
+            limits.table_cardinality,
+            limits.sketch_counters,
+        );
         (
             wide.as_ref()
-                .and_then(|wide| base_subset_of(wide, gc_base_cap)),
+                .and_then(|wide| base_subset_of(wide, limits.base_cardinality)),
             wide,
             sketches,
         )
     } else {
-        (file_group_counts(gc_batch, &cols, gc_base_cap), None, None)
+        (
+            file_group_counts(gc_batch, &cols, limits.base_cardinality),
+            None,
+            None,
+        )
     };
     // This historical snapshot format does not identify its time field. A
     // mapped clock uses the field-bound file footer and positional summaries.
@@ -4082,10 +4096,8 @@ mod attributes_compression_tests {
             &PlainStrings::Pinned(names.to_vec()),
             &[],
             1024,
-            None,
             vec![],
-            None,
-            vec![],
+            FileFooterMetadata::default(),
             false,
         );
         for name in ["large", "view", "text"] {
@@ -4107,10 +4119,8 @@ mod attributes_compression_tests {
             &PlainStrings::AfterDictionary(vec!["detail".into()]),
             &[],
             1024,
-            None,
             vec![],
-            None,
-            vec![],
+            FileFooterMetadata::default(),
             false,
         );
         let path = ColumnPath::from("detail");
@@ -4139,10 +4149,8 @@ mod attributes_compression_tests {
             &PlainStrings::Pinned(Vec::new()),
             &["host", "source"],
             1024,
-            None,
             Vec::new(),
-            None,
-            Vec::new(),
+            FileFooterMetadata::default(),
             false,
         );
         assert!(
@@ -5783,15 +5791,20 @@ fn plain_string_fields_for_table(
     Ok(PlainStrings::Pinned(fields))
 }
 
+#[derive(Default)]
+struct FileFooterMetadata {
+    raw_bloom_hex: Option<String>,
+    layout_meta_json: Option<String>,
+    inverted_index_hexes: Vec<(String, String)>,
+}
+
 fn siglake_writer_properties(
     schema: &arrow_schema::Schema,
     plain_strings: &PlainStrings,
     bloom_columns: &[&str],
     max_row_group_rows: usize,
-    raw_bloom_hex: Option<String>,
     sorting_columns: Vec<SortingColumn>,
-    layout_meta_json: Option<String>,
-    inverted_index_hexes: Vec<(String, String)>,
+    footer: FileFooterMetadata,
     native_blooms: bool,
 ) -> WriterProperties {
     // Compression choice (rounds 19-20 measurements):
@@ -5877,13 +5890,13 @@ fn siglake_writer_properties(
         attributes_column_compression(),
     );
     let mut kv = Vec::new();
-    if let Some(hex) = raw_bloom_hex {
+    if let Some(hex) = footer.raw_bloom_hex {
         kv.push(parquet::file::metadata::KeyValue::new(
             siglake_bloom::RAW_TRIGRAM_BLOOM_KV_KEY.to_string(),
             Some(hex),
         ));
     }
-    if let Some(json) = layout_meta_json {
+    if let Some(json) = footer.layout_meta_json {
         kv.push(parquet::file::metadata::KeyValue::new(
             FILE_LAYOUT_META_KV_KEY.to_string(),
             Some(json),
@@ -5893,7 +5906,7 @@ fn siglake_writer_properties(
     // the ParquetWriter computes it incrementally per OUTPUT file and stamps it at
     // close (correct under rolling, and works for the streaming merge). See
     // `ParquetWriterBuilder::with_group_count_columns`.
-    for (key, hex) in inverted_index_hexes {
+    for (key, hex) in footer.inverted_index_hexes {
         kv.push(parquet::file::metadata::KeyValue::new(key, Some(hex)));
     }
     if !kv.is_empty() {
@@ -15510,6 +15523,14 @@ impl IcebergContext {
             .unwrap_or_else(group_count_sketch_counters)
     }
 
+    fn group_count_limits(&self) -> GroupCountLimits {
+        GroupCountLimits {
+            table_cardinality: self.table_group_count_cardinality(),
+            base_cardinality: self.base_group_count_cardinality(),
+            sketch_counters: self.group_count_sketch_counters(),
+        }
+    }
+
     fn group_count_deltas_enabled(&self) -> bool {
         self.table_group_count_cardinality() > BASE_GROUP_COUNT_CARDINALITY
     }
@@ -19266,9 +19287,7 @@ impl IcebergContext {
         // aggregate. See `group_count_cap_for`.
         let gc_declared: Vec<String> = bloom_columns.iter().map(|c| c.to_string()).collect();
         let gc_deltas_enabled = self.group_count_deltas_enabled();
-        let gc_table_cap = self.table_group_count_cardinality();
-        let gc_base_cap = self.base_group_count_cardinality();
-        let gc_sketch_m = self.group_count_sketch_counters();
+        let gc_limits = self.group_count_limits();
         let aggregate_input = OwnedAppendWork {
             value: gc_batch,
             guard: work_guard,
@@ -19283,9 +19302,7 @@ impl IcebergContext {
                 &gc_declared,
                 canonical_time_rollups,
                 gc_deltas_enabled,
-                gc_table_cap,
-                gc_base_cap,
-                gc_sketch_m,
+                gc_limits,
             );
             aggregate_input.replace(result)
         });
@@ -20433,10 +20450,12 @@ impl IcebergContext {
                     plain_strings,
                     bloom_columns,
                     row_group_rows,
-                    raw_bloom,
                     sorting_columns.clone(),
-                    file_layout_meta_json(table, &batch, time_field),
-                    footer_indexes,
+                    FileFooterMetadata {
+                        raw_bloom_hex: raw_bloom,
+                        layout_meta_json: file_layout_meta_json(table, &batch, time_field),
+                        inverted_index_hexes: footer_indexes,
+                    },
                     self.native_blooms_enabled(),
                 ),
                 table.metadata().current_schema().clone(),
@@ -20550,10 +20569,12 @@ impl IcebergContext {
                             plain_strings,
                             bloom_columns,
                             row_group_rows,
-                            raw_bloom,
                             sorting_columns.clone(),
-                            layout_meta,
-                            footer_indexes,
+                            FileFooterMetadata {
+                                raw_bloom_hex: raw_bloom,
+                                layout_meta_json: layout_meta,
+                                inverted_index_hexes: footer_indexes,
+                            },
                             native_blooms,
                         ),
                         schema,
@@ -22974,10 +22995,8 @@ impl IcebergContext {
                 &plain_string_fields_for_table(table, sample)?,
                 bloom_columns,
                 row_group_rows,
-                None,
                 sorting_columns,
-                None,
-                Vec::new(),
+                FileFooterMetadata::default(),
                 self.native_blooms_enabled(),
             ),
             table.metadata().current_schema().clone(),

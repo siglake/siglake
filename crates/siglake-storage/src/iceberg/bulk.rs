@@ -753,7 +753,7 @@ mod tests {
             let ipc = Buffer::from_vec(owned).slice(offset);
             let address = ipc.as_ptr() as usize;
             let decoded = decode_unit(&ipc, &schema, &config)?;
-            assert_eq!(decoded, [batch.clone()]);
+            assert_eq!(decoded.as_slice(), std::slice::from_ref(&batch));
             let body = decoded[0]
                 .column(1)
                 .as_any()
