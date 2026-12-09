@@ -26,7 +26,6 @@ impl TransactionAction for PackCatalogFamilies {
         let has_sources = meta.statistics_iter().any(|s| {
             s.blob_metadata.iter().any(|b| {
                 b.r#type == siglake_index::positions::BLOB_TYPE
-                    && !b.properties.contains_key(codec::SOURCE)
                     && b.properties.keys().any(|k| codec::supported(k))
             })
         });

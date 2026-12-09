@@ -15,6 +15,33 @@ fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::DataInvalid, message)
 }
 
+const SOURCE_SNAPSHOT: &str = "source-snapshot";
+const FIRST: &str = "first-ordinal";
+const LAST: &str = "last-ordinal";
+
+fn source_id(value: &str) -> Option<(i64, u32)> {
+    let (snapshot, ordinal) = value.split_once(':')?;
+    Some((snapshot.parse().ok()?, ordinal.parse().ok()?))
+}
+
+fn source_snapshot(descriptor: &BlobMetadata) -> Option<i64> {
+    match descriptor.properties.get(SOURCE_SNAPSHOT) {
+        Some(v) => v.parse().ok(),
+        None => Some(descriptor.snapshot_id),
+    }
+}
+
+fn ordinal_range(p: &HashMap<String, String>) -> Option<(u32, u32)> {
+    match (p.get(FIRST), p.get(LAST)) {
+        (None, None) => Some((0, u32::MAX)),
+        (Some(a), Some(b)) => {
+            let (lo, hi) = (a.parse().ok()?, b.parse().ok()?);
+            (lo <= hi).then_some((lo, hi))
+        }
+        _ => None,
+    }
+}
+
 /// Prepare a registered Puffin plus amended existing registrations for one atomic commit.
 /// The caller supplies a new metadata-only snapshot whose statistics slot is vacant.
 pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<StatisticsFile>> {
@@ -31,13 +58,30 @@ pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<St
     let uuid = meta.uuid().to_string();
     let mut sources: Vec<_> = meta.statistics_iter().cloned().collect();
     sources.sort_by(|l, r| l.statistics_path.cmp(&r.statistics_path));
-    let mut frames = BTreeMap::<String, Vec<Value>>::new();
-    let mut positions = Vec::new();
+    // Existing frames take precedence over replacing any inline property in
+    // their ordinal range. This also preserves an inline repair over an
+    // earlier unreadable frame, even when its descriptor has damaged bounds.
+    let mut prior = HashMap::<(i64, String), Vec<(u32, u32)>>::new();
+    for s in &sources {
+        for b in &s.blob_metadata {
+            if b.r#type == codec::BLOB_TYPE && b.snapshot_id == s.snapshot_id {
+                if let (Some(source), Some(family)) =
+                    (source_snapshot(b), b.properties.get("family"))
+                {
+                    prior
+                        .entry((source, family.clone()))
+                        .or_default()
+                        .push(ordinal_range(&b.properties).unwrap_or((0, u32::MAX)));
+                }
+            }
+        }
+    }
+    let mut frames = BTreeMap::<(i64, String), Vec<Value>>::new();
+    let mut positions = HashMap::new();
+    let mut ordinal = 0u32;
     for (si, stat) in sources.iter().enumerate() {
         for (bi, blob) in stat.blob_metadata.iter().enumerate() {
-            if blob.r#type != siglake_index::positions::BLOB_TYPE
-                || blob.properties.contains_key(codec::SOURCE)
-            {
+            if blob.r#type != siglake_index::positions::BLOB_TYPE {
                 continue;
             }
             let ([field], Some(data_file), Some(column)) = (
@@ -47,12 +91,42 @@ pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<St
             ) else {
                 continue;
             };
-            let ordinal = u32::try_from(positions.len())?;
-            positions.push((si, bi));
+            if *field <= 0
+                || data_file.is_empty()
+                || column.is_empty()
+                || stat.statistics_path.is_empty()
+            {
+                continue;
+            }
+            let (source, id) = match blob.properties.get(codec::SOURCE) {
+                Some(reference) => {
+                    let Some(binding) = source_id(reference) else {
+                        continue;
+                    };
+                    binding
+                }
+                None => {
+                    let id = ordinal;
+                    ordinal = ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("source ordinal overflow"))?;
+                    (snapshot_id, id)
+                }
+            };
+            positions
+                .entry((source, id))
+                .and_modify(|p| *p = None)
+                .or_insert(Some((si, bi)));
             for (family, property) in &blob.properties {
                 if codec::supported(family) {
-                    frames.entry(family.clone()).or_default().push(Value {
-                        id: ordinal,
+                    let key = (source, family.clone());
+                    if prior.get(&key).is_some_and(|ranges| {
+                        ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&id))
+                    }) {
+                        continue;
+                    }
+                    frames.entry(key).or_default().push(Value {
+                        id,
                         data_file: data_file.clone(),
                         statistics_file: stat.statistics_path.clone(),
                         field: *field,
@@ -67,50 +141,61 @@ pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<St
     let mut writer = None;
     let mut packed = Vec::new();
     let mut changed = std::collections::BTreeSet::new();
-    for (family, values) in frames {
-        let ordinals: Vec<_> = values.iter().map(|v| v.id).collect();
-        let Some(bytes) = codec::encode(&uuid, snapshot_id, &family, values) else {
-            continue;
-        };
-        let writer = match &mut writer {
-            Some(writer) => writer,
-            slot @ None => slot.insert(PuffinWriter::new(&output, HashMap::new(), false).await?),
-        };
-        let mut properties = HashMap::from([
-            ("family".into(), family.clone()),
-            ("crc".into(), codec::checksum(&bytes).to_string()),
-        ]);
-        writer
-            .add(
-                Blob::builder()
-                    .r#type(codec::BLOB_TYPE.into())
-                    .fields(vec![])
-                    .snapshot_id(snapshot_id)
-                    .sequence_number(snapshot.sequence_number())
-                    .data(bytes)
-                    .properties(properties.clone())
-                    .build(),
-                CompressionCodec::None,
-            )
-            .await?;
-        let (offset, length) = writer
-            .last_blob_range()
-            .ok_or_else(|| invalid("family writer returned no range"))?;
-        properties.insert("offset".into(), offset.to_string());
-        properties.insert("length".into(), length.to_string());
-        packed.push(BlobMetadata {
-            r#type: codec::BLOB_TYPE.into(),
-            snapshot_id,
-            sequence_number: snapshot.sequence_number(),
-            fields: vec![],
-            properties,
-        });
-        for id in ordinals {
-            let (si, bi) = positions[id as usize];
-            let props = &mut sources[si].blob_metadata[bi].properties;
-            props.remove(&family);
-            props.insert(codec::SOURCE.into(), format!("{snapshot_id}:{id}"));
-            changed.insert(si);
+    for ((source, family), mut values) in frames {
+        // A duplicated or stale ordinal cannot displace an inline property.
+        values.retain(|v| positions[&(source, v.id)].is_some());
+        values.sort_unstable_by_key(|v| v.id);
+        for (chunk, bytes) in codec::chunks(&uuid, snapshot_id, source, &family, &values) {
+            let writer = match &mut writer {
+                Some(writer) => writer,
+                slot @ None => {
+                    slot.insert(PuffinWriter::new(&output, HashMap::new(), false).await?)
+                }
+            };
+            let mut properties = HashMap::from([
+                ("family".into(), family.clone()),
+                ("crc".into(), codec::checksum(&bytes).to_string()),
+            ]);
+            if source != snapshot_id {
+                properties.insert(SOURCE_SNAPSHOT.into(), source.to_string());
+            }
+            properties.insert(FIRST.into(), chunk.first().unwrap().id.to_string());
+            properties.insert(LAST.into(), chunk.last().unwrap().id.to_string());
+            writer
+                .add(
+                    Blob::builder()
+                        .r#type(codec::BLOB_TYPE.into())
+                        .fields(vec![])
+                        .snapshot_id(snapshot_id)
+                        .sequence_number(snapshot.sequence_number())
+                        .data(bytes)
+                        .properties(properties.clone())
+                        .build(),
+                    CompressionCodec::None,
+                )
+                .await?;
+            let (offset, length) = writer
+                .last_blob_range()
+                .ok_or_else(|| invalid("family writer returned no range"))?;
+            properties.insert("offset".into(), offset.to_string());
+            properties.insert("length".into(), length.to_string());
+            packed.push(BlobMetadata {
+                r#type: codec::BLOB_TYPE.into(),
+                snapshot_id,
+                sequence_number: snapshot.sequence_number(),
+                fields: vec![],
+                properties,
+            });
+            for value in chunk {
+                let id = value.id;
+                let (si, bi) = positions[&(source, id)].expect("unique source checked above");
+                let props = &mut sources[si].blob_metadata[bi].properties;
+                props.remove(&family);
+                props
+                    .entry(codec::SOURCE.into())
+                    .or_insert_with(|| format!("{source}:{id}"));
+                changed.insert(si);
+            }
         }
     }
     let Some(writer) = writer else {
@@ -137,6 +222,8 @@ const MAX_COMBINED_BYTES: u64 = 4 * 1024 * 1024;
 
 struct Frame<'a> {
     name: &'a str,
+    source: i64,
+    range: (u32, u32),
     offset: u64,
     end: u64,
     crc: u32,
@@ -145,7 +232,6 @@ struct Frame<'a> {
 async fn read_frames(
     table: &Table,
     stat: &StatisticsFile,
-    prefix: &str,
     uuid: &str,
     tasks: &mut [FileScanTask],
     frames: &[Frame<'_>],
@@ -168,10 +254,9 @@ async fn read_frames(
     for frame in frames {
         let name = frame.name;
         let range = (frame.offset - start) as usize..(frame.end - start) as usize;
-        let values = result
-            .bytes
-            .get(range)
-            .and_then(|part| codec::decode(part, frame.crc, uuid, stat.snapshot_id, name));
+        let values = result.bytes.get(range).and_then(|part| {
+            codec::decode_bound(part, frame.crc, uuid, stat.snapshot_id, frame.source, name)
+        });
         let Some(values) = values else {
             metrics::counter!("siglake_catalog_family_declines_total", "reason" => "invalid_or_unavailable").increment(1);
             continue;
@@ -186,8 +271,11 @@ async fn read_frames(
                 let Some(id) = blob
                     .properties
                     .get(codec::SOURCE)
-                    .and_then(|s| s.strip_prefix(prefix))
-                    .and_then(|v| v.parse::<u32>().ok())
+                    .and_then(|s| source_id(s))
+                    .filter(|(source, id)| {
+                        *source == frame.source && (frame.range.0..=frame.range.1).contains(id)
+                    })
+                    .map(|(_, id)| id)
                 else {
                     continue;
                 };
@@ -223,7 +311,6 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
     let uuid = meta.uuid().to_string();
     for stat in meta.statistics_iter() {
         let mut frames = Vec::new();
-        let prefix = format!("{}:", stat.snapshot_id);
         for descriptor in &stat.blob_metadata {
             if descriptor.r#type != codec::BLOB_TYPE || descriptor.snapshot_id != stat.snapshot_id {
                 continue;
@@ -257,18 +344,27 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
             if offset < 4 || length == 0 || length > codec::MAX_FRAME_BYTES as u64 {
                 continue;
             }
+            let (Some(source), Some(range)) = (source_snapshot(descriptor), ordinal_range(p))
+            else {
+                continue;
+            };
             if !tasks.iter().any(|t| {
                 t.statistics_blobs.iter().any(|b| {
                     !b.properties.contains_key(family)
                         && b.properties
                             .get(codec::SOURCE)
-                            .is_some_and(|s| s.starts_with(&prefix))
+                            .and_then(|s| source_id(s))
+                            .is_some_and(|(snap, id)| {
+                                snap == source && (range.0..=range.1).contains(&id)
+                            })
                 })
             }) {
                 continue;
             }
             frames.push(Frame {
                 name: family.as_str(),
+                source,
+                range,
                 offset,
                 end,
                 crc,
@@ -285,13 +381,12 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
                 n += 1;
             }
             let (group, rest) = remaining.split_at(n);
-            let result = read_frames(table, stat, &prefix, &uuid, tasks, group, bypass).await;
+            let result = read_frames(table, stat, &uuid, tasks, group, bypass).await;
             if result.is_err() && group.len() > 1 {
                 for frame in group {
                     let _ = read_frames(
                         table,
                         stat,
-                        &prefix,
                         &uuid,
                         tasks,
                         std::slice::from_ref(frame),
