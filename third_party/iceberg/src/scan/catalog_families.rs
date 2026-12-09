@@ -43,13 +43,17 @@ fn ordinal_range(p: &HashMap<String, String>) -> Option<(u32, u32)> {
 }
 
 /// Prepare a registered Puffin plus amended existing registrations for one atomic commit.
-/// The caller supplies a new metadata-only snapshot whose statistics slot is vacant.
-pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<StatisticsFile>> {
+/// The publisher supplies the reserved ID and sequence of its metadata-only snapshot.
+pub(crate) async fn write_families(
+    table: &Table,
+    snapshot_id: i64,
+    sequence: i64,
+    path: String,
+) -> Result<Vec<StatisticsFile>> {
     let meta = table.metadata();
-    let Some(snapshot) = meta.current_snapshot() else {
+    if meta.current_snapshot().is_none() {
         return Ok(Vec::new());
-    };
-    let snapshot_id = snapshot.snapshot_id();
+    }
     if meta.statistics_iter().any(|s| s.snapshot_id == snapshot_id) {
         return Err(invalid(
             "catalog family snapshot already owns a statistics file",
@@ -167,7 +171,7 @@ pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<St
                         .r#type(codec::BLOB_TYPE.into())
                         .fields(vec![])
                         .snapshot_id(snapshot_id)
-                        .sequence_number(snapshot.sequence_number())
+                        .sequence_number(sequence)
                         .data(bytes)
                         .properties(properties.clone())
                         .build(),
@@ -182,7 +186,7 @@ pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<St
             packed.push(BlobMetadata {
                 r#type: codec::BLOB_TYPE.into(),
                 snapshot_id,
-                sequence_number: snapshot.sequence_number(),
+                sequence_number: sequence,
                 fields: vec![],
                 properties,
             });
@@ -470,7 +474,15 @@ mod tests {
             }],
         );
         let path = format!("{}/metadata/packed.puffin", fixture.table_location);
-        let updated = write_families(&table, path).await.unwrap();
+        let current = table.metadata().current_snapshot().unwrap();
+        let updated = write_families(
+            &table,
+            current.snapshot_id(),
+            current.sequence_number(),
+            path,
+        )
+        .await
+        .unwrap();
         assert_eq!(updated.len(), 2);
         assert_eq!(updated[1].blob_metadata.len(), 2);
         let length = updated[1]
@@ -481,7 +493,12 @@ mod tests {
             .properties["length"]
             .parse::<u64>()
             .unwrap();
-        let packed = register(&table, updated.clone());
+        let mut legacy = updated.clone();
+        for descriptor in &mut legacy[1].blob_metadata {
+            descriptor.properties.remove(FIRST);
+            descriptor.properties.remove(LAST);
+        }
+        let packed = register(&table, legacy);
         let tasks = tasks(&packed).await;
         let file_index = tasks
             .iter()
@@ -539,5 +556,142 @@ mod tests {
             prop(&unresolved[file_index], other).as_deref(),
             Some("other values")
         );
+    }
+    #[tokio::test]
+    async fn split_family_ranges_select_live_source_files_independently() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let files = tasks(&fixture.table).await;
+        assert_eq!(files.len(), 2);
+        let old = fixture
+            .table
+            .metadata()
+            .current_snapshot()
+            .unwrap()
+            .parent_snapshot_id()
+            .unwrap();
+        let family = siglake_index::positions::phrases::PROPERTY;
+        let mut blobs = Vec::new();
+        for (i, task) in files.iter().enumerate() {
+            // Each payload fits; the pair exceeds the production compressed frame limit.
+            let mut state = 1u32 + i as u32;
+            let property: String = (0..(11 * 1024 * 1024))
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    char::from(b'!' + (state % 92) as u8)
+                })
+                .collect();
+            blobs.push(BlobMetadata {
+                snapshot_id: old,
+                sequence_number: 1,
+                fields: vec![4],
+                r#type: siglake_index::positions::BLOB_TYPE.into(),
+                properties: HashMap::from([
+                    ("column".into(), "a".into()),
+                    ("data_file".into(), task.data_file_path().into()),
+                    (family.into(), property),
+                ]),
+            });
+        }
+        let mut removed = blobs[0].clone();
+        removed.properties.insert(
+            "data_file".into(),
+            format!("{}/2.parquet", fixture.table_location),
+        );
+        removed
+            .properties
+            .insert(family.into(), "deleted rows".into());
+        blobs.push(removed);
+        let table = register(
+            &fixture.table,
+            vec![StatisticsFile {
+                snapshot_id: old,
+                statistics_path: "index".into(),
+                file_size_in_bytes: 300,
+                file_footer_size_in_bytes: 64,
+                key_metadata: None,
+                blob_metadata: blobs,
+            }],
+        );
+        let original = table
+            .metadata()
+            .statistics_iter()
+            .find(|s| s.snapshot_id == old)
+            .unwrap();
+        let expected: HashMap<_, _> = original
+            .blob_metadata
+            .iter()
+            .map(|b| {
+                (
+                    b.properties["data_file"].clone(),
+                    codec::checksum(b.properties[family].as_bytes()),
+                )
+            })
+            .collect();
+        let path = format!("{}/metadata/chunks.puffin", fixture.table_location);
+        let current = table.metadata().current_snapshot().unwrap();
+        let mut updated = write_families(
+            &table,
+            current.snapshot_id(),
+            current.sequence_number(),
+            path,
+        )
+        .await
+        .unwrap();
+        let descriptors = &updated.last().unwrap().blob_metadata;
+        assert_eq!(descriptors.len(), 2);
+        assert!(descriptors.iter().all(|d| d.properties["family"] == family));
+        assert!(
+            updated[0]
+                .blob_metadata
+                .iter()
+                .all(|b| !b.properties.contains_key(family))
+        );
+        let packed = register(&table, updated.clone());
+        let planned = tasks(&packed).await;
+        assert_eq!(planned.len(), 2);
+        for task in &planned {
+            assert!(!task.data_file_path().ends_with("/2.parquet"));
+            let (_, id) = source_id(&task.statistics_blobs[0].properties[codec::SOURCE]).unwrap();
+            let target = descriptors
+                .iter()
+                .find(|d| {
+                    let (lo, hi) = ordinal_range(&d.properties).unwrap();
+                    (lo..=hi).contains(&id)
+                })
+                .unwrap();
+            let mut one = vec![task.clone()];
+            let (_, reads) = observe_reads(attach(&packed, &mut one, &[family], true)).await;
+            assert_eq!(
+                (reads.reads, reads.index),
+                (1, target.properties["length"].parse().unwrap())
+            );
+            assert_eq!(
+                codec::checksum(one[0].statistics_blobs[0].properties[family].as_bytes()),
+                expected[task.data_file_path()]
+            );
+        }
+        let mut replaced = vec![planned[0].clone()];
+        replaced[0].data_file_path = "replacement.parquet".into();
+        attach(&packed, &mut replaced, &[family], true).await;
+        assert!(
+            !replaced[0].statistics_blobs[0]
+                .properties
+                .contains_key(family)
+        );
+
+        let damaged = &mut updated.last_mut().unwrap().blob_metadata[0];
+        let (lo, hi) = ordinal_range(&damaged.properties).unwrap();
+        damaged.properties.insert("crc".into(), "0".into());
+        let broken = register(&table, updated);
+        let mut all = planned;
+        attach(&broken, &mut all, &[family], true).await;
+        for t in all {
+            let r = &t.statistics_blobs[0];
+            let (_, id) = source_id(&r.properties[codec::SOURCE]).unwrap();
+            assert_eq!(r.properties.contains_key(family), !(lo..=hi).contains(&id));
+        }
     }
 }
