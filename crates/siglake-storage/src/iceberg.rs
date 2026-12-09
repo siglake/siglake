@@ -2458,6 +2458,35 @@ struct GroupCountLimits {
     sketch_counters: usize,
 }
 
+/// The legacy snapshot has no field identity. A mapped input may contribute
+/// only if it represents the same clock as the legacy reader, including the
+/// optional nanosecond sibling used by older repair and boundary scans.
+fn supports_legacy_time_rollups(mapped_clock: Option<&str>, batch: &RecordBatch) -> bool {
+    let Some(clock) = mapped_clock else {
+        return true;
+    };
+    if clock != crate::CANONICAL_EVENT_TIME_FIELD {
+        return false;
+    }
+    let Some(sibling) = batch.column_by_name(siglake_core::TIMESTAMP_NS_COLUMN) else {
+        return true;
+    };
+    let Some(times) = batch.column_by_name(clock).and_then(|column| {
+        column
+            .as_any()
+            .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+    }) else {
+        return false;
+    };
+    let Some(nanos) = sibling.as_any().downcast_ref::<arrow_array::Int64Array>() else {
+        return false;
+    };
+    times
+        .iter()
+        .zip(nanos)
+        .all(|(time, ns)| time == ns.map(siglake_core::micros_from_nanos))
+}
+
 fn compute_append_deltas(
     gc_batch: &RecordBatch,
     gc_columns: &[String],
@@ -11788,6 +11817,36 @@ mod time_bucket_tests {
     }
 
     #[test]
+    fn mapped_time_rollups_require_compatible_clock_values() {
+        use arrow_array::{ArrayRef, Int64Array, TimestampMicrosecondArray};
+        let make = |ns: Vec<Option<i64>>| {
+            RecordBatch::try_from_iter([
+                (
+                    "timestamp",
+                    Arc::new(TimestampMicrosecondArray::from(vec![
+                        Some(-1),
+                        None,
+                        Some(1),
+                    ])) as ArrayRef,
+                ),
+                ("timestamp_ns", Arc::new(Int64Array::from(ns)) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        let matched = make(vec![Some(-1), None, Some(1999)]);
+        assert!(supports_legacy_time_rollups(Some("timestamp"), &matched));
+        assert!(!supports_legacy_time_rollups(Some("Clock"), &matched));
+        assert!(!supports_legacy_time_rollups(
+            Some("timestamp"),
+            &make(vec![Some(0), None, Some(1999)])
+        ));
+        assert!(!supports_legacy_time_rollups(
+            Some("timestamp"),
+            &make(vec![Some(-1), Some(0), Some(1999)])
+        ));
+    }
+
+    #[test]
     fn file_time_buckets_counts_rows_per_bucket() {
         use arrow_array::{RecordBatch, TimestampNanosecondArray};
         use arrow_schema::{DataType, Field, Schema, TimeUnit};
@@ -19281,7 +19340,11 @@ impl IcebergContext {
         let gc_batch = batch.clone();
         // The SAME column set the per-file footers use — see `group_count_utf8`.
         let gc_columns: Vec<String> = group_count_columns_for(&batch.schema(), bloom_columns);
-        let canonical_time_rollups = !table_has_stored_mapping(&table);
+        let mapped_clock = if table_has_stored_mapping(&table) {
+            loaded_table_index_config(&table)?.map(|config| config.doc_mapping.timestamp_field)
+        } else {
+            None
+        };
         // Which of those were DECLARED dimensions, as opposed to inferred from an
         // Arrow type: the two get different cardinality caps in the wide
         // aggregate. See `group_count_cap_for`.
@@ -19300,7 +19363,7 @@ impl IcebergContext {
                 &aggregate_input.value,
                 &gc_columns,
                 &gc_declared,
-                canonical_time_rollups,
+                supports_legacy_time_rollups(mapped_clock.as_deref(), &aggregate_input.value),
                 gc_deltas_enabled,
                 gc_limits,
             );

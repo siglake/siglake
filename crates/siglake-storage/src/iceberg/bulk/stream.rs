@@ -250,7 +250,11 @@ impl<'a> StreamWriter<'a> {
         let batch =
             sort_batch_to_table_order(self.table, align_batch_to_table_schema(self.table, batch)?)?;
         let rows = batch.num_rows();
-        let canonical_time_rollups = self.search_fields.is_none();
+        let mapped_clock = self
+            .search_fields
+            .as_ref()
+            .map(|fields| fields.time_field.as_str());
+        let canonical_time_rollups = supports_legacy_time_rollups(mapped_clock, &batch);
         let aggregate_batch = batch.clone();
         let cols = self.group_columns.clone();
         let declared = self.bloom.clone();
