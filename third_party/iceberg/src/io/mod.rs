@@ -58,6 +58,7 @@ pub use file_io::*;
 pub use storage::*;
 
 pub(crate) mod object_cache;
+pub(crate) mod snapshot_manifests;
 
 pub(crate) fn is_truthy(value: &str) -> bool {
     ["true", "t", "1", "on"].contains(&value.to_lowercase().as_str())

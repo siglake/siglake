@@ -190,6 +190,21 @@ impl ObjectCache {
         snapshot: &SnapshotRef,
         table_metadata: &TableMetadataRef,
     ) -> Result<CachedItem> {
+        if self.encryption_manager.is_none()
+            && let Some(property) = table_metadata
+                .properties()
+                .get(super::snapshot_manifests::PROPERTY)
+            && let Some((list, path, manifest)) =
+                super::snapshot_manifests::decode(table_metadata, snapshot, property)
+        {
+            self.cache
+                .insert(
+                    CachedObjectKey::Manifest(path),
+                    CachedItem::Manifest(Arc::new(manifest)),
+                )
+                .await;
+            return Ok(CachedItem::ManifestList(Arc::new(list)));
+        }
         let manifest_list = ManifestListReader::new(
             snapshot.clone(),
             self.file_io.clone(),

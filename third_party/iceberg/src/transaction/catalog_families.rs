@@ -54,6 +54,14 @@ impl TransactionAction for PackCatalogFamilies {
         if files.is_empty() {
             return Ok(ActionCommit::new(vec![], vec![]));
         }
+        if let Ok(Some(bundle)) = crate::io::snapshot_manifests::prepare(&proposed).await {
+            updates.push(TableUpdate::SetProperties {
+                updates: HashMap::from([(
+                    crate::io::snapshot_manifests::PROPERTY.to_owned(),
+                    bundle,
+                )]),
+            });
+        }
         updates.extend(
             files
                 .into_iter()
@@ -117,6 +125,24 @@ mod tests {
             .get_manifest(&after.entries()[0])
             .await
             .unwrap();
+        let bundle = crate::io::snapshot_manifests::prepare(&table)
+            .await
+            .unwrap()
+            .unwrap();
+        let (bound_list, path, bound) =
+            crate::io::snapshot_manifests::decode(table.metadata(), packed, &bundle).unwrap();
+        assert_eq!(bound_list, after);
+        assert_eq!(path, after.entries()[0].manifest_path);
+        assert_eq!(bound.entries(), entries.entries());
+        assert!(
+            crate::io::snapshot_manifests::decode(table.metadata(), &original, &bundle).is_none()
+        );
+        let mut corrupt: serde_json::Value = serde_json::from_str(&bundle).unwrap();
+        corrupt["checksum"] = serde_json::json!(u64::MAX);
+        assert!(
+            crate::io::snapshot_manifests::decode(table.metadata(), packed, &corrupt.to_string())
+                .is_none()
+        );
         assert_eq!(entries.entries().len(), expected.len());
         for entry in entries.entries() {
             let (id, seq) = expected[entry.data_file().file_path()];
