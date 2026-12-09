@@ -53,6 +53,7 @@ use iceberg::Result;
 use siglake_bloom::Tokenizer;
 
 mod catalog_count;
+mod mapped_time;
 mod preview;
 mod ranked;
 mod ranked_prefix;

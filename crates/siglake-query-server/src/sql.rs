@@ -8091,7 +8091,9 @@ async fn try_negation_count_fast_path_records_with_bindings(
 }
 
 #[derive(Debug, Clone)]
-struct WindowedCountFastPath {
+struct WindowedCountFastPath<'a> {
+    scan: &'a datafusion::logical_expr::TableScan,
+    time_column: &'a str,
     table_name: String,
     output_column: String,
     time_bounds: siglake_storage::iceberg::TimeBounds,
@@ -8101,7 +8103,7 @@ struct WindowedCountFastPath {
 /// PURE time range. The plain count fast path can't serve it (the cost estimate
 /// over-counts boundary files, so `cost.exact` is false → full scan); this routes
 /// it to the per-snapshot time-bucket aggregate (`IcebergContext::windowed_count`).
-fn detect_windowed_count_fast_path(plan: &LogicalPlan) -> Option<WindowedCountFastPath> {
+fn detect_windowed_count_fast_path(plan: &LogicalPlan) -> Option<WindowedCountFastPath<'_>> {
     let output_column = single_output_name(plan.schema().as_ref())?;
     let plan = match plan {
         LogicalPlan::Projection(Projection { expr, input, .. })
@@ -8132,9 +8134,19 @@ fn detect_windowed_count_fast_path(plan: &LogicalPlan) -> Option<WindowedCountFa
     if !is_count_fast_path_table(scan.table_name.table()) {
         return None;
     }
+    if scan.fetch.is_some() || !scan.filters.is_empty() {
+        return None;
+    }
+    let columns = filter.predicate.column_refs();
+    if columns.len() != 1 {
+        return None;
+    }
+    let time_column = columns.into_iter().next()?.name.as_str();
     let time_bounds =
-        extract_exact_time_bounds_from_expr(&filter.predicate, filter.input.schema())?;
+        extract_exact_time_bounds_from_expr(&filter.predicate, filter.input.schema(), time_column)?;
     Some(WindowedCountFastPath {
+        scan,
+        time_column,
         table_name: scan.table_name.table().to_string(),
         output_column,
         time_bounds,
@@ -8238,7 +8250,7 @@ fn indexed_filtered_fields<'a>(
             return None;
         }
         let column = columns.into_iter().next()?;
-        let bounds = extract_exact_time_bounds_from_expr(part, schema)?;
+        let bounds = extract_exact_time_bounds_from_expr(part, schema, &column.name)?;
         let start = match bounds.start {
             Some(t) => Bound::Included(t.timestamp_nanos_opt()?),
             None => Bound::Unbounded,
@@ -8450,6 +8462,12 @@ async fn try_indexed_count_records(
     })
 }
 
+fn legacy_time_rollups_match(table: &str, column: &str) -> bool {
+    // Only the built-in event table owns the legacy nanosecond sibling.
+    // A managed table may independently declare either column name.
+    table == siglake_storage::iceberg::TABLE_NAME && column == CANONICAL_EVENT_TIME
+}
+
 /// Serve a windowed `count(*)` from the per-snapshot time-bucket aggregate (core
 /// from warm metadata + ≤2 small boundary ranges). Coordinator-local only.
 /// Returns `None` (fall through to the planner/scan) for an open-ended window or
@@ -8467,16 +8485,42 @@ async fn try_windowed_count_fast_path_records(
     let Some(fp) = detect_windowed_count_fast_path(df.logical_plan()) else {
         return Ok(try_indexed_count_records(df, cost, delta).await);
     };
-    let buffered = delta.map_or(0, |d| d.rows(&fp.table_name, Some(&fp.time_bounds)));
-    let Some(count) = ice
-        .windowed_count(&fp.table_name, fp.time_bounds, shard)
-        .await
-        .map_err(ApiError::internal)?
-    else {
-        return Ok(None);
+    let (count, stats) = if legacy_time_rollups_match(&fp.table_name, fp.time_column) {
+        let buffered = delta.map_or(0, |d| d.rows(&fp.table_name, Some(&fp.time_bounds)));
+        let Some(count) = ice
+            .windowed_count(&fp.table_name, fp.time_bounds, shard)
+            .await
+            .map_err(ApiError::internal)?
+        else {
+            return Ok(None);
+        };
+        let count = count
+            .checked_add(buffered)
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or_else(|| {
+                ApiError::internal(anyhow::anyhow!("count result does not fit into i64"))
+            })?;
+        (count, crate::format::ScanStats::default())
+    } else {
+        if delta.is_some_and(|d| d.rows(&fp.table_name, None) != 0) {
+            return Ok(None);
+        }
+        let provider = datafusion::datasource::source_as_provider(&fp.scan.source)
+            .map_err(ApiError::internal)?;
+        let Some(source) = provider
+            .as_any()
+            .downcast_ref::<siglake_storage::SiglakeStaticTableProvider>()
+        else {
+            return Ok(None);
+        };
+        let Ok(Some(result)) =
+            Box::pin(source.mapped_time_buckets(fp.time_column, Some(fp.time_bounds), None)).await
+        else {
+            return Ok(None);
+        };
+        let count = result.buckets.first().map_or(0, |(_, count)| *count);
+        (count, histogram_read_stats(&result, "mapped_time_count"))
     };
-    let count = i64::try_from(count + buffered)
-        .map_err(|_| ApiError::internal(anyhow::anyhow!("count result does not fit into i64")))?;
     Ok(Some(crate::format::RecordsResponse {
         columns: vec![fp.output_column.clone()],
         row_count: 1,
@@ -8485,7 +8529,7 @@ async fn try_windowed_count_fast_path_records(
         max_rows: None,
         cost: Some(cost),
         // Core from the snapshot aggregate; only ≤2 small boundary ranges touch files.
-        stats: Some(crate::format::ScanStats::default()),
+        stats: Some(stats),
         approximation: None,
     }))
 }
@@ -9163,7 +9207,9 @@ async fn try_group_count_fast_path_records_with_bindings(
         return Ok(None);
     };
     let qualified = bindings.get(&fp.table_name);
-    if qualified.is_some() && fp.time_bounds.is_some() {
+    if fp.time_bounds.is_some()
+        && (qualified.is_some() || !legacy_time_rollups_match(&fp.table_name, CANONICAL_EVENT_TIME))
+    {
         // Windowed helpers still resolve by table name. The bound provider is
         // exact, so let DataFusion execute this narrower promoted shape.
         return Ok(None);
@@ -9423,6 +9469,30 @@ async fn try_group_count_fast_path_records_with_bindings(
     }))
 }
 
+fn histogram_read_stats(
+    result: &siglake_storage::filtered_time::IndexedHistogram,
+    served_by: &str,
+) -> crate::format::ScanStats {
+    let read = &result.io;
+    let bytes = read.index + read.footer + read.other;
+    crate::format::ScanStats {
+        rows_scanned: result.timestamp_rows,
+        bytes_scanned: bytes,
+        served_by: Some(served_by.into()),
+        scan: Some(Box::new(crate::format::ScanDetail {
+            files_planned: result.files as u64,
+            files_read: result.files_read as u64,
+            object_store_reads: read.reads,
+            bytes_index: read.index,
+            bytes_footer: read.footer,
+            bytes_other: read.other,
+            fetched_bytes: bytes,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
 /// Build the date-histogram result as an Arrow batch matching the plan's exact
 /// output schema, then serialize it through the normal `batches_to_records` path
 /// so the JSON (timestamp formatting, column names, order) is byte-identical to
@@ -9473,24 +9543,30 @@ async fn try_date_histogram_fast_path_records(
         else {
             return Ok(None);
         };
-        let read = result.io;
-        let bytes = read.index + read.footer + read.other;
-        indexed_stats = Some(crate::format::ScanStats {
-            rows_scanned: result.timestamp_rows,
-            bytes_scanned: bytes,
-            served_by: Some("indexed_time_histogram".into()),
-            scan: Some(Box::new(crate::format::ScanDetail {
-                files_planned: result.files as u64,
-                files_read: result.files as u64,
-                object_store_reads: read.reads,
-                bytes_index: read.index,
-                bytes_footer: read.footer,
-                bytes_other: read.other,
-                fetched_bytes: bytes,
-                ..Default::default()
-            })),
-            ..Default::default()
-        });
+        indexed_stats = Some(histogram_read_stats(&result, "indexed_time_histogram"));
+        result.buckets
+    } else if !legacy_time_rollups_match(&fp.table_name, fp.time_column) {
+        if shard.is_some() || delta.is_some_and(|d| d.rows(&fp.table_name, None) != 0) {
+            return Ok(None);
+        }
+        let provider = datafusion::datasource::source_as_provider(&fp.scan.source)
+            .map_err(ApiError::internal)?;
+        let Some(source) = provider
+            .as_any()
+            .downcast_ref::<siglake_storage::SiglakeStaticTableProvider>()
+        else {
+            return Ok(None);
+        };
+        let Ok(Some(result)) = Box::pin(source.mapped_time_buckets(
+            fp.time_column,
+            fp.time_bounds,
+            Some((fp.interval_ns, fp.origin_ns)),
+        ))
+        .await
+        else {
+            return Ok(None);
+        };
+        indexed_stats = Some(histogram_read_stats(&result, "mapped_time_histogram"));
         result.buckets
     } else {
         let Some(mut rows) = ice
@@ -9908,8 +9984,11 @@ fn detect_group_count_fast_path(plan: &LogicalPlan) -> Option<GroupCountFastPath
         }
         LogicalPlan::Filter(filter) => match filter.input.as_ref() {
             LogicalPlan::TableScan(scan) if is_count_fast_path_table(scan.table_name.table()) => {
-                let bounds =
-                    extract_exact_time_bounds_from_expr(&filter.predicate, filter.input.schema())?;
+                let bounds = extract_exact_time_bounds_from_expr(
+                    &filter.predicate,
+                    filter.input.schema(),
+                    CANONICAL_EVENT_TIME,
+                )?;
                 (scan.table_name.table().to_string(), Some(bounds))
             }
             _ => return None,
@@ -9979,6 +10058,8 @@ fn detect_group_count_fast_path(plan: &LogicalPlan) -> Option<GroupCountFastPath
 
 #[derive(Debug, Clone)]
 struct DateHistogramFastPath<'a> {
+    scan: &'a datafusion::logical_expr::TableScan,
+    time_column: &'a str,
     indexed: Option<(
         &'a datafusion::logical_expr::logical_plan::TableScan,
         &'a str,
@@ -10087,35 +10168,37 @@ fn detect_date_histogram_fast_path(plan: &LogicalPlan) -> Option<DateHistogramFa
         return None;
     }
     let table_name = scan.table_name.table().to_string();
+    let (interval_ns, origin_ns, time) = histogram_grid(&aggregate.group_expr[0])?;
+    let time = histogram_time_column(time, scan.source.schema().as_ref())?;
     let indexed = filter.and_then(|f| {
         let (word, siglake_storage::FileTextPredicate::Positions(predicate)) =
             indexed_filter(&f.predicate)?
         else {
             return None;
         };
-        let (_, time) = date_trunc_fixed_grid(&aggregate.group_expr[0])?;
-        Some((scan, word, predicate, time.try_as_col()?.name.as_str()))
+        Some((scan, word, predicate, time))
     });
-    let ((interval_ns, origin_ns), time_bounds) = if indexed.is_some() {
-        (
-            (date_trunc_fixed_grid(&aggregate.group_expr[0])?.0, 0),
-            None,
-        )
+    let time_bounds = if indexed.is_some() {
+        None
     } else {
-        let grid = parse_date_bin_over_timestamp(&aggregate.group_expr[0])
-            .or_else(|| parse_date_trunc_over_timestamp(&aggregate.group_expr[0]))?;
-        let bounds = match filter {
+        match filter {
             Some(filter) => Some(extract_exact_time_bounds_from_expr(
                 &filter.predicate,
                 filter.input.schema(),
+                time,
             )?),
             None => None,
-        };
-        (grid, bounds)
+        }
     };
 
     let aggregate_fields = aggregate.schema.fields();
     if aggregate_fields.len() != 2 {
+        return None;
+    }
+    // DataFusion returns buckets at the timestamp expression's precision.
+    // A sub-unit origin or stride can collapse distinct keys during conversion.
+    let step = siglake_core::nanos_per_value(aggregate_fields[0].data_type())?;
+    if interval_ns % step != 0 || origin_ns.rem_euclid(step) != 0 {
         return None;
     }
     let group_internal = aggregate_fields[0].name().to_string();
@@ -10151,6 +10234,8 @@ fn detect_date_histogram_fast_path(plan: &LogicalPlan) -> Option<DateHistogramFa
     let _ = count_output_column;
 
     Some(DateHistogramFastPath {
+        scan,
+        time_column: time,
         indexed,
         table_name,
         interval_ns,
@@ -10161,11 +10246,11 @@ fn detect_date_histogram_fast_path(plan: &LogicalPlan) -> Option<DateHistogramFa
     })
 }
 
-/// Parse `date_bin(<interval>, timestamp, [<origin>])` → `(interval_ns,
-/// origin_ns)`. Returns `None` unless arg 2 is the bare `timestamp` column, the
-/// stride is a month-free time interval, and the origin (default epoch) is a
-/// timestamp literal.
-fn parse_date_bin_over_timestamp(expr: &Expr) -> Option<(i64, i64)> {
+/// Resolve the SQL bucket grid and its input before selecting an index.
+fn histogram_grid(expr: &Expr) -> Option<(i64, i64, &Expr)> {
+    if let Some((width, time)) = date_trunc_fixed_grid(expr) {
+        return Some((width, 0, time));
+    }
     let mut expr = expr;
     while let Expr::Alias(alias) = expr {
         expr = alias.expr.as_ref();
@@ -10173,33 +10258,15 @@ fn parse_date_bin_over_timestamp(expr: &Expr) -> Option<(i64, i64)> {
     let Expr::ScalarFunction(call) = expr else {
         return None;
     };
-    if call.func.name() != "date_bin" {
+    if call.func.name() != "date_bin" || !(2..=3).contains(&call.args.len()) {
         return None;
     }
-    if call.args.len() != 2 && call.args.len() != 3 {
-        return None;
-    }
-    let interval_ns = interval_literal_ns(&call.args[0])?;
-    if !expr_is_timestamp_column(&call.args[1]) {
-        return None;
-    }
-    let origin_ns = match call.args.get(2) {
+    let width = interval_literal_ns(&call.args[0])?;
+    let origin = match call.args.get(2) {
         Some(origin) => timestamp_literal_ns(origin)?,
-        None => 0, // date_bin's default origin is the Unix epoch (1970-01-01Z).
+        None => 0,
     };
-    Some((interval_ns, origin_ns))
-}
-
-/// Parse `date_trunc(<unit>, timestamp)` → `(interval_ns, origin_ns = 0)` for the
-/// FIXED-width, epoch-aligned units. `second`/`minute`/`hour`/`day` truncate to
-/// multiples of their width from the Unix epoch (top-of-hour / midnight-UTC
-/// aligned), so each is exactly `date_bin(width, ts, epoch)` and the existing
-/// bucket machinery (`origin = 0`) is correct. `week` (Monday-aligned, not an
-/// epoch multiple) and the calendar units (`month`/`quarter`/`year`, variable
-/// width) are NOT fixed buckets → `None`, so they fall back to full SQL.
-fn parse_date_trunc_over_timestamp(expr: &Expr) -> Option<(i64, i64)> {
-    let (interval_ns, time_column) = date_trunc_fixed_grid(expr)?;
-    expr_is_timestamp_column(time_column).then_some((interval_ns, 0))
+    (width > 0).then_some((width, origin, &call.args[1]))
 }
 
 fn date_trunc_fixed_grid(expr: &Expr) -> Option<(i64, &Expr)> {
@@ -10238,15 +10305,44 @@ fn date_trunc_fixed_grid(expr: &Expr) -> Option<(i64, &Expr)> {
     Some((interval_ns, &call.args[1]))
 }
 
-fn expr_is_timestamp_column(expr: &Expr) -> bool {
+/// Return the physical column only for UTC, lossless timestamp coercions.
+fn histogram_time_column<'a>(expr: &'a Expr, schema: &arrow_schema::Schema) -> Option<&'a str> {
     let mut expr = expr;
+    let mut minimum_step = 0;
     loop {
-        match expr {
-            Expr::Alias(alias) => expr = alias.expr.as_ref(),
-            Expr::Cast(cast) => expr = cast.expr.as_ref(),
-            Expr::Column(column) => return column.name == "timestamp",
-            _ => return false,
+        let ty = match expr {
+            Expr::Alias(alias) => {
+                expr = &alias.expr;
+                continue;
+            }
+            Expr::Cast(cast) => &cast.data_type,
+            Expr::Column(column) => schema.field_with_name(&column.name).ok()?.data_type(),
+            _ => return None,
+        };
+        let DataType::Timestamp(unit, tz) = ty else {
+            return None;
+        };
+        if tz
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "UTC" | "+00:00"))
+        {
+            return None;
         }
+        let step = match unit {
+            arrow_schema::TimeUnit::Nanosecond => 1,
+            arrow_schema::TimeUnit::Microsecond => 1_000,
+            arrow_schema::TimeUnit::Millisecond => 1_000_000,
+            arrow_schema::TimeUnit::Second => 1_000_000_000,
+        };
+        if step < minimum_step {
+            return None;
+        }
+        if let Expr::Column(column) = expr {
+            return Some(&column.name);
+        }
+        let Expr::Cast(cast) = expr else { return None };
+        minimum_step = step;
+        expr = &cast.expr;
     }
 }
 
@@ -10281,29 +10377,17 @@ fn interval_literal_ns(expr: &Expr) -> Option<i64> {
 /// Nanoseconds of a timestamp literal (any precision), scaled to ns.
 fn timestamp_literal_ns(expr: &Expr) -> Option<i64> {
     use datafusion::scalar::ScalarValue;
-    let mut expr = expr;
-    loop {
-        match expr {
-            Expr::Alias(alias) => expr = alias.expr.as_ref(),
-            Expr::Cast(cast) => expr = cast.expr.as_ref(),
-            Expr::Literal(value, _) => {
-                return match value {
-                    ScalarValue::TimestampNanosecond(Some(v), _) => Some(*v),
-                    ScalarValue::TimestampMicrosecond(Some(v), _) => v.checked_mul(1_000),
-                    ScalarValue::TimestampMillisecond(Some(v), _) => v.checked_mul(1_000_000),
-                    ScalarValue::TimestampSecond(Some(v), _) => v.checked_mul(1_000_000_000),
-                    // date_bin accepts a string origin (e.g. '1970-01-01T00:00:00Z')
-                    // and coerces it; parse RFC3339 to nanoseconds ourselves.
-                    ScalarValue::Utf8(Some(s))
-                    | ScalarValue::LargeUtf8(Some(s))
-                    | ScalarValue::Utf8View(Some(s)) => chrono::DateTime::parse_from_rfc3339(s)
-                        .ok()
-                        .and_then(|dt| dt.timestamp_nanos_opt()),
-                    _ => None,
-                };
-            }
-            _ => return None,
-        }
+    match crate::cost::literal_scalar_value(expr)? {
+        ScalarValue::TimestampNanosecond(Some(v), _) => Some(v),
+        ScalarValue::TimestampMicrosecond(Some(v), _) => v.checked_mul(1_000),
+        ScalarValue::TimestampMillisecond(Some(v), _) => v.checked_mul(1_000_000),
+        ScalarValue::TimestampSecond(Some(v), _) => v.checked_mul(1_000_000_000),
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::LargeUtf8(Some(s))
+        | ScalarValue::Utf8View(Some(s)) => chrono::DateTime::parse_from_rfc3339(&s)
+            .ok()?
+            .timestamp_nanos_opt(),
+        _ => None,
     }
 }
 
@@ -11542,7 +11626,10 @@ async fn compute_buffer_partials(
     // window (extracted from the plan's predicates, same as the cost model).
     // Computed BEFORE the backlog guard so the guard prices only what this
     // query would decode — see `buffer_within_budget`.
-    let time_bound = crate::cost::extract_time_bounds(plan).and_then(|b| {
+    let time_field = carrier.map_or(CANONICAL_EVENT_TIME, |c| {
+        c.doc_mapping.timestamp_field.as_str()
+    });
+    let time_bound = crate::cost::extract_time_bounds(plan, &table, time_field).and_then(|b| {
         let lo = b
             .start
             .and_then(|d| d.timestamp_nanos_opt())
@@ -16958,6 +17045,184 @@ mod tests {
             .logical_plan()
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn mapped_aggregate_predicates_bind_exact_clock_and_text_fields() {
+        use arrow_array::{RecordBatch, StringArray, TimestampMicrosecondArray};
+        use arrow_schema::{Field, Schema, TimeUnit};
+        use siglake_storage::{FieldFilter, FileTextPredicate};
+        let ctx = SessionContext::new();
+        crate::udfs::register_udfs(&ctx);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "Clock",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new(
+                "started_at",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                false,
+            ),
+            Field::new("Text", DataType::Utf8, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let times = |v| Arc::new(TimestampMicrosecondArray::from(v)) as arrow_array::ArrayRef;
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                times(vec![0, 120_000_000, 180_000_000]),
+                times(vec![0, 0, 0]),
+                times(vec![0, 0, 0]),
+                Arc::new(StringArray::from(vec!["needle", "needle", "other"])),
+                Arc::new(StringArray::from(vec!["other", "other", "needle"])),
+            ],
+        )
+        .unwrap();
+        ctx.register_batch("mapped", batch).unwrap();
+        let window = r#""Clock" >= TIMESTAMP '1970-01-01 00:01:00'"#;
+        let df = ctx
+            .sql(&format!(
+                r#"SELECT count(*) FROM mapped WHERE word_terms("Text",'needle') AND {window}"#
+            ))
+            .await
+            .unwrap();
+        let (_, name, FileTextPredicate::FilteredPositions { filters, .. }) =
+            indexed_count_predicate(df.logical_plan()).unwrap()
+        else {
+            panic!("missing mapped filter")
+        };
+        assert_eq!(name, "Text");
+        assert!(
+            matches!(filters.as_slice(),[FieldFilter::TimestampRange{column,..}] if column=="Clock")
+        );
+        let rows = df.collect().await.unwrap();
+        assert_eq!(
+            rows[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap()
+                .value(0),
+            1
+        );
+        let mixed = ctx.sql(r#"SELECT count(*) FROM mapped WHERE word_terms("Text",'needle') OR word_terms(text,'needle')"#).await.unwrap();
+        assert!(indexed_count_predicate(mixed.logical_plan()).is_none());
+        for grid in [
+            r#"date_trunc('minute',"Clock")"#,
+            r#"date_bin(interval '1 minute',"Clock")"#,
+        ] {
+            let df = ctx.sql(&format!(r#"SELECT {grid} AS b, count(*) FROM mapped WHERE word_terms("Text",'needle') GROUP BY b"#)).await.unwrap();
+            let f =
+                detect_date_histogram_fast_path(df.logical_plan()).expect("bound text histogram");
+            assert_eq!(f.time_column, "Clock");
+            assert!(matches!(f.indexed, Some((_, "Text", _, "Clock"))));
+        }
+        let submicro = ctx
+            .sql(r#"SELECT date_bin(interval '1500 nanoseconds', "Clock"), count(*) FROM mapped GROUP BY 1"#)
+            .await
+            .unwrap();
+        assert!(detect_date_histogram_fast_path(submicro.logical_plan()).is_none());
+        let df = ctx.sql(&format!("SELECT count(*) FROM mapped WHERE {window} AND started_at < TIMESTAMP '1970-01-02'")).await.unwrap();
+        assert!(detect_windowed_count_fast_path(df.logical_plan()).is_none());
+        let df = ctx
+            .sql(&format!("SELECT count(*) FROM mapped WHERE {window}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            detect_windowed_count_fast_path(df.logical_plan())
+                .unwrap()
+                .time_column,
+            "Clock"
+        );
+        assert!(crate::cost::extract_time_bounds(df.logical_plan(), "mapped", "Clock").is_some());
+        for other in ["clock", "timestamp", "started_at"] {
+            assert!(crate::cost::extract_time_bounds(df.logical_plan(), "mapped", other).is_none());
+        }
+        let df=ctx.sql("SELECT count(*) FROM (SELECT started_at AS timestamp FROM mapped) t WHERE timestamp > TIMESTAMP '1970-01-02'").await.unwrap();
+        assert!(
+            crate::cost::extract_time_bounds(df.logical_plan(), "mapped", "timestamp").is_none()
+        );
+        let df=ctx.sql("SELECT date_trunc('minute',timestamp) AS b,count(*) FROM mapped WHERE started_at > TIMESTAMP '1970-01-02' GROUP BY b").await.unwrap();
+        assert!(detect_date_histogram_fast_path(df.logical_plan()).is_none());
+    }
+
+    #[tokio::test]
+    async fn managed_timestamp_uses_its_own_footer_when_a_numeric_sibling_disagrees() {
+        use arrow_array::{
+            ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ice = Arc::new(
+            IcebergContext::open(&tmp.path().join("warehouse"))
+                .await
+                .unwrap(),
+        );
+        let mut config = bench_like_config();
+        config
+            .doc_mapping
+            .field_mappings
+            .push(field("timestamp_ns", FieldType::Long, false));
+        ice.create_index(&config).await.unwrap();
+        let times = TimestampMicrosecondArray::from(vec![0, 60_000_000, 75_000_000])
+            .with_timezone(siglake_core::TIMESTAMP_TZ);
+        let values: Vec<ArrayRef> = vec![
+            Arc::new(times),
+            Arc::new(StringArray::from(vec!["a", "a", "b"])),
+            Arc::new(Int64Array::from(vec![0, 1, 2])),
+            Arc::new(StringArray::new_null(3)),
+        ];
+        let batch = RecordBatch::try_new(config.to_arrow_schema(), values).unwrap();
+        ice.append_to_table(&ice.index_table_ident(&config.index_id), batch, &[])
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        register_all_tables(&ice, &ctx).await.unwrap();
+        let df = ctx
+            .sql(
+                r#"SELECT date_trunc('minute', timestamp) AS bucket, count(*) AS n
+            FROM "logs-bench" GROUP BY bucket ORDER BY bucket"#,
+            )
+            .await
+            .unwrap();
+        let cost = estimate(&df, &ice).await.unwrap();
+        let histogram = try_date_histogram_fast_path_records(&df, &ice, None, cost, None)
+            .await
+            .unwrap()
+            .expect("managed timestamp histogram");
+        let expected =
+            crate::format::batches_to_records(&df.collect().await.unwrap(), None).unwrap();
+        assert_eq!(histogram.rows, expected.rows);
+        assert_eq!(histogram.row_count, 2);
+        assert_eq!(
+            histogram.stats.unwrap().served_by.as_deref(),
+            Some("mapped_time_histogram")
+        );
+
+        let df = ctx
+            .sql(
+                r#"SELECT count(*) AS n FROM "logs-bench"
+            WHERE timestamp >= TIMESTAMP '1970-01-01 00:01:00'"#,
+            )
+            .await
+            .unwrap();
+        let cost = estimate(&df, &ice).await.unwrap();
+        let count = try_windowed_count_fast_path_records(&df, &ice, None, cost, None)
+            .await
+            .unwrap()
+            .expect("managed timestamp window count");
+        assert_eq!(count.rows, serde_json::json!([{"n": 2}]));
+        assert_eq!(
+            count.stats.unwrap().served_by.as_deref(),
+            Some("mapped_time_count")
+        );
     }
 
     #[tokio::test]

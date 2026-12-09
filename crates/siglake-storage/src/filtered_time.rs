@@ -20,6 +20,7 @@ pub struct IndexedHistogram {
     pub buckets: Vec<(i64, i64)>,
     pub io: ScopedReads,
     pub files: usize,
+    pub files_read: usize,
     pub timestamp_rows: u64,
 }
 
@@ -51,12 +52,12 @@ pub struct GroupTimestampBounds {
     pub max_ns: i64,
 }
 
-fn physical_bounds(
+pub(crate) fn timestamp_column_index(
     meta: &ParquetMetaData,
     field_id: i32,
     ns_per_unit: i64,
     adjusted: bool,
-) -> Option<Vec<GroupTimestampBounds>> {
+) -> Option<usize> {
     let schema = meta.file_metadata().schema_descr();
     let (index, col) = schema.columns().iter().enumerate().find(|(_, c)| {
         let info = c.self_type().get_basic_info();
@@ -80,6 +81,17 @@ fn physical_bounds(
     if unit != ns_per_unit || col.max_rep_level() != 0 || col.path().parts().len() != 1 {
         return None;
     }
+    Some(index)
+}
+
+fn physical_bounds(
+    meta: &ParquetMetaData,
+    field_id: i32,
+    ns_per_unit: i64,
+    adjusted: bool,
+) -> Option<Vec<GroupTimestampBounds>> {
+    let index = timestamp_column_index(meta, field_id, ns_per_unit, adjusted)?;
+    let col = meta.file_metadata().schema_descr().column(index);
     let mut first = 0u64;
     meta.row_groups()
         .iter()
@@ -91,8 +103,8 @@ fn physical_bounds(
             let Statistics::Int64(values) = stats else {
                 return None;
             };
-            let min_ns = values.min_opt()?.checked_mul(unit)?;
-            let max_ns = values.max_opt()?.checked_mul(unit)?;
+            let min_ns = values.min_opt()?.checked_mul(ns_per_unit)?;
+            let max_ns = values.max_opt()?.checked_mul(ns_per_unit)?;
             let rows = u32::try_from(g.num_rows()).ok()?;
             let first_row = first;
             first = first.checked_add(u64::from(rows))?;
@@ -487,6 +499,7 @@ impl SiglakeStaticTableProvider {
         Ok(Some(IndexedHistogram {
             buckets,
             files,
+            files_read: files,
             io: reads,
             timestamp_rows: total.timestamps,
         }))

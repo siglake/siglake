@@ -2247,12 +2247,13 @@ impl UnionEventsProvider {
 fn time_bound_from_filters(
     filters: &[Expr],
     schema: &datafusion::common::DFSchema,
+    time_column: &str,
 ) -> Option<(i64, i64)> {
     let mut lo = i64::MIN;
     let mut hi = i64::MAX;
     let mut found = false;
     for f in filters {
-        if let Some(b) = crate::cost::extract_exact_time_bounds_from_expr(f, schema) {
+        if let Some(b) = crate::cost::extract_exact_time_bounds_from_expr(f, schema, time_column) {
             if let Some(s) = b.start.and_then(|d| d.timestamp_nanos_opt()) {
                 lo = lo.max(s);
                 found = true;
@@ -2493,7 +2494,13 @@ impl TableProvider for UnionEventsProvider {
         // here while that gate refuses. The delta's refusal therefore proves
         // NOTHING about what this scan unions — see `BufferDeltaState`.
         let df_schema = datafusion::common::DFSchema::try_from(self.schema.as_ref().clone())?;
-        let bound = time_bound_from_filters(filters, &df_schema);
+        let time_column = self
+            .carrier
+            .as_ref()
+            .map_or(siglake_storage::CANONICAL_EVENT_TIME_FIELD, |c| {
+                c.doc_mapping.timestamp_field.as_str()
+            });
+        let bound = time_bound_from_filters(filters, &df_schema, time_column);
         // The cache takes one listing, prices that exact owner/consumed/window
         // generation, and holds its reservation through every shallow reader.
         // Capacity and corrupt/listing failures are explicit committed-only

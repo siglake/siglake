@@ -36,7 +36,7 @@ use arrow_array::types::{IntervalDayTimeType, IntervalMonthDayNanoType, Interval
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{DateTime, Days, Months, TimeDelta, TimeZone, Utc};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{scalar::ScalarValue, DFSchema};
+use datafusion::common::{scalar::ScalarValue, DFSchema, ExprSchema};
 use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::type_coercion::binary::comparison_coercion;
 use datafusion::logical_expr::{ExprSchemable, JoinType, LogicalPlan, Operator};
@@ -140,7 +140,6 @@ pub async fn estimate(df: &DataFrame, ice: &Arc<IcebergContext>) -> anyhow::Resu
     let logical = df.logical_plan().clone();
 
     let scanned = scanned_tables(&logical);
-    let time_bounds = extract_time_bounds(&logical);
     let warnings = collect_warnings(&logical);
 
     let mut total = ScanCost {
@@ -185,6 +184,7 @@ pub async fn estimate(df: &DataFrame, ice: &Arc<IcebergContext>) -> anyhow::Resu
         };
         let Some(time_col) = time_col else { continue };
         had_known_scan = true;
+        let time_bounds = extract_time_bounds(&logical, table, &time_col);
         match ice.scan_cost(table, &time_col, time_bounds).await {
             Ok(c) => total = total.add(&c),
             Err(e) => {
@@ -292,16 +292,31 @@ fn scanned_tables(plan: &LogicalPlan) -> Vec<String> {
 /// Best-effort extraction of a `(start, end)` time window from
 /// `WHERE timestamp >= X AND timestamp < Y` (or equivalent) clauses
 /// in the plan. Open ranges + non-AND combinations are skipped.
-pub(crate) fn extract_time_bounds(plan: &LogicalPlan) -> Option<TimeBounds> {
+pub(crate) fn extract_time_bounds(
+    plan: &LogicalPlan,
+    table: &str,
+    time_column: &str,
+) -> Option<TimeBounds> {
     let now = Utc::now();
     let mut bounds = TimeBounds::default();
+    let mut scans = 0;
     plan.apply(|node| {
+        if matches!(node, LogicalPlan::TableScan(_)) {
+            scans += 1;
+        }
         if let LogicalPlan::Filter(filter) = node {
-            walk_predicate(&filter.predicate, filter.input.schema(), now, &mut bounds);
+            // A projection can rename another clock to the event-time name. Only
+            // use predicates directly over the physical source they constrain.
+            if matches!(filter.input.as_ref(), LogicalPlan::TableScan(scan) if scan.table_name.table() == table) {
+                walk_predicate(&filter.predicate, filter.input.schema(), time_column, now, &mut bounds);
+            }
         }
         Ok(TreeNodeRecursion::Continue)
-    })
-    .ok();
+    }).ok()?;
+    // A self-join or UNION may have a second, unrestricted scan of this table.
+    if scans != 1 {
+        return None;
+    }
     match (bounds.start, bounds.end) {
         (Some(s), Some(e)) if s >= e => None,
         (Some(_), _) | (_, Some(_)) => Some(bounds),
@@ -312,10 +327,11 @@ pub(crate) fn extract_time_bounds(plan: &LogicalPlan) -> Option<TimeBounds> {
 pub(crate) fn extract_exact_time_bounds_from_expr(
     expr: &Expr,
     schema: &DFSchema,
+    time_column: &str,
 ) -> Option<TimeBounds> {
     let now = Utc::now();
     let mut bounds = TimeBounds::default();
-    if !walk_exact_time_predicate(expr, schema, now, &mut bounds) {
+    if !walk_exact_time_predicate(expr, schema, time_column, now, &mut bounds) {
         return None;
     }
     match (bounds.start, bounds.end) {
@@ -328,14 +344,15 @@ pub(crate) fn extract_exact_time_bounds_from_expr(
 fn walk_exact_time_predicate(
     expr: &Expr,
     schema: &DFSchema,
+    time_column: &str,
     now: DateTime<Utc>,
     bounds: &mut TimeBounds,
 ) -> bool {
     match expr {
         Expr::BinaryExpr(b) => match b.op {
             Operator::And => {
-                walk_exact_time_predicate(&b.left, schema, now, bounds)
-                    && walk_exact_time_predicate(&b.right, schema, now, bounds)
+                walk_exact_time_predicate(&b.left, schema, time_column, now, bounds)
+                    && walk_exact_time_predicate(&b.right, schema, time_column, now, bounds)
             }
             Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {
                 let (col, step_ns, op, lit) =
@@ -346,15 +363,18 @@ fn walk_exact_time_predicate(
                             None => return constant_true_expr(expr).unwrap_or(false),
                         },
                     };
-                if !is_time_column(&col) {
+                if col != time_column {
                     return false;
                 }
+                let Some(bound) =
+                    quantize_bound(lit, step_ns, matches!(op, Operator::GtEq | Operator::Lt))
+                else {
+                    return false;
+                };
                 match op {
-                    Operator::Gt => update_start(bounds, quantize_bound(lit, step_ns, false)),
-                    Operator::GtEq => update_start(bounds, quantize_bound(lit, step_ns, true)),
-                    Operator::Lt => update_end(bounds, quantize_bound(lit, step_ns, true)),
-                    Operator::LtEq => update_end(bounds, quantize_bound(lit, step_ns, false)),
-                    _ => {}
+                    Operator::Gt | Operator::GtEq => update_start(bounds, Some(bound)),
+                    Operator::Lt | Operator::LtEq => update_end(bounds, Some(bound)),
+                    _ => return false,
                 }
                 true
             }
@@ -363,7 +383,7 @@ fn walk_exact_time_predicate(
         Expr::Between(between) if !between.negated => {
             let (col, step_ns, low) =
                 match timestamp_comparison(&between.expr, &between.low, schema, now) {
-                    Some(value) if is_time_column(&value.0) => value,
+                    Some(value) if value.0 == time_column => value,
                     _ => return false,
                 };
             let Some((high_col, high_step_ns, high)) =
@@ -374,8 +394,14 @@ fn walk_exact_time_predicate(
             if high_col != col || high_step_ns != step_ns {
                 return false;
             }
-            update_start(bounds, quantize_bound(low, step_ns, true));
-            update_end(bounds, quantize_bound(high, step_ns, false));
+            let (Some(start), Some(end)) = (
+                quantize_bound(low, step_ns, true),
+                quantize_bound(high, step_ns, false),
+            ) else {
+                return false;
+            };
+            update_start(bounds, Some(start));
+            update_end(bounds, Some(end));
             true
         }
         _ => constant_true_expr(expr).unwrap_or(false),
@@ -384,37 +410,55 @@ fn walk_exact_time_predicate(
 
 fn constant_true_expr(expr: &Expr) -> Option<bool> {
     match expr {
-        Expr::Literal(ScalarValue::Boolean(v), _) => Some(v.unwrap_or(false)),
-        Expr::Cast(cast) => constant_true_expr(&cast.expr),
         Expr::Alias(alias) => constant_true_expr(&alias.expr),
         Expr::BinaryExpr(b) => {
             let left = literal_scalar_value(&b.left)?;
             let right = literal_scalar_value(&b.right)?;
+            if left.is_null() || right.is_null() || left.data_type() != right.data_type() {
+                return None;
+            }
+            if !matches!(
+                left,
+                ScalarValue::Boolean(_) | ScalarValue::Int64(_) | ScalarValue::Utf8(_)
+            ) {
+                return None;
+            }
             match b.op {
                 Operator::Eq => Some(left == right),
                 Operator::NotEq => Some(left != right),
                 _ => None,
             }
         }
-        _ => None,
+        _ => match literal_scalar_value(expr)? {
+            ScalarValue::Boolean(value) => value,
+            _ => None,
+        },
     }
 }
 
-fn literal_scalar_value(expr: &Expr) -> Option<ScalarValue> {
+pub(crate) fn literal_scalar_value(expr: &Expr) -> Option<ScalarValue> {
     match expr {
         Expr::Literal(value, _) => Some(value.clone()),
-        Expr::Cast(cast) => literal_scalar_value(&cast.expr),
+        Expr::Cast(cast) => literal_scalar_value(&cast.expr)?
+            .cast_to(&cast.data_type)
+            .ok(),
         Expr::Alias(alias) => literal_scalar_value(&alias.expr),
         _ => None,
     }
 }
 
-fn walk_predicate(expr: &Expr, schema: &DFSchema, now: DateTime<Utc>, bounds: &mut TimeBounds) {
+fn walk_predicate(
+    expr: &Expr,
+    schema: &DFSchema,
+    time_column: &str,
+    now: DateTime<Utc>,
+    bounds: &mut TimeBounds,
+) {
     match expr {
         Expr::BinaryExpr(b) => match b.op {
             Operator::And => {
-                walk_predicate(&b.left, schema, now, bounds);
-                walk_predicate(&b.right, schema, now, bounds);
+                walk_predicate(&b.left, schema, time_column, now, bounds);
+                walk_predicate(&b.right, schema, time_column, now, bounds);
             }
             Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {
                 let (col, step_ns, op, lit) =
@@ -425,7 +469,7 @@ fn walk_predicate(expr: &Expr, schema: &DFSchema, now: DateTime<Utc>, bounds: &m
                             None => return,
                         },
                     };
-                if !is_time_column(&col) {
+                if col != time_column {
                     return;
                 }
                 match op {
@@ -441,7 +485,7 @@ fn walk_predicate(expr: &Expr, schema: &DFSchema, now: DateTime<Utc>, bounds: &m
         Expr::Between(between) if !between.negated => {
             let (col, step_ns, low) =
                 match timestamp_comparison(&between.expr, &between.low, schema, now) {
-                    Some(value) if is_time_column(&value.0) => value,
+                    Some(value) if value.0 == time_column => value,
                     _ => return,
                 };
             let Some((high_col, high_step_ns, high)) =
@@ -457,17 +501,6 @@ fn walk_predicate(expr: &Expr, schema: &DFSchema, now: DateTime<Utc>, bounds: &m
         }
         _ => {}
     }
-}
-
-fn is_time_column(col: &str) -> bool {
-    const TIME_COLS: &[&str] = &[
-        "timestamp",
-        "started_at",
-        "ended_at",
-        "bucket_start",
-        "added_at",
-    ];
-    TIME_COLS.iter().any(|t| t.eq_ignore_ascii_case(col))
 }
 
 fn update_start(bounds: &mut TimeBounds, candidate: Option<DateTime<Utc>>) {
@@ -892,7 +925,9 @@ fn collect_warnings(plan: &LogicalPlan) -> Vec<String> {
     plan.apply(|node| {
         match node {
             LogicalPlan::TableScan(_) => has_table_scan = true,
-            LogicalPlan::Filter(filter) if filter_touches_time_column(&filter.predicate) => {
+            LogicalPlan::Filter(filter)
+                if filter_touches_time_column(&filter.predicate, filter.input.schema()) =>
+            {
                 has_time_predicate = true;
             }
             // No equi-keys + no residual predicate = cartesian product.
@@ -922,45 +957,18 @@ fn collect_warnings(plan: &LogicalPlan) -> Vec<String> {
     warnings
 }
 
-fn filter_touches_time_column(expr: &Expr) -> bool {
-    let mut found = false;
-    expr.apply(|e| {
-        if let Expr::Column(col) = e {
-            // The known time columns across siglake tables. Cheap
-            // pattern check — if you rename these, update both.
-            const TIME_COLS: &[&str] = &[
-                "timestamp",
-                "started_at",
-                "ended_at",
-                "bucket_start",
-                "added_at",
-                TIMESTAMP_NS_COLUMN,
-            ];
-            if TIME_COLS.iter().any(|t| col.name.eq_ignore_ascii_case(t)) {
-                found = true;
-                return Ok(TreeNodeRecursion::Stop);
-            }
-        }
-        if let Expr::BinaryExpr(b) = e {
-            // Only equality / range comparisons count as time predicates.
-            if !matches!(
-                b.op,
-                Operator::Eq
-                    | Operator::NotEq
-                    | Operator::Lt
-                    | Operator::LtEq
-                    | Operator::Gt
-                    | Operator::GtEq
-                    | Operator::And
-                    | Operator::Or
-            ) {
-                return Ok(TreeNodeRecursion::Continue);
-            }
-        }
-        Ok(TreeNodeRecursion::Continue)
+fn filter_touches_time_column(expr: &Expr, schema: &DFSchema) -> bool {
+    expr.column_refs().into_iter().any(|column| {
+        schema.field_from_column(column).is_ok_and(|field| {
+            matches!(field.data_type(), DataType::Timestamp(..))
+                || (column.name == TIMESTAMP_NS_COLUMN
+                    && column
+                        .relation
+                        .as_ref()
+                        .is_some_and(|t| is_siglake_table(t.table()))
+                    && field.data_type() == &DataType::Int64)
+        })
     })
-    .ok();
-    found
 }
 
 #[cfg(test)]
@@ -1007,7 +1015,8 @@ mod tests {
             Vec::new(),
         )
         .await;
-        let bounds = extract_time_bounds(df.logical_plan()).expect("time bounds");
+        let bounds =
+            extract_time_bounds(df.logical_plan(), "events", "timestamp").expect("time bounds");
         let start = bounds.start.expect("start");
         let end = bounds.end.expect("end");
         let secs = (end - start).num_seconds();
@@ -1026,7 +1035,8 @@ mod tests {
             Vec::new(),
         )
         .await;
-        let bounds = extract_time_bounds(df.logical_plan()).expect("time bounds");
+        let bounds =
+            extract_time_bounds(df.logical_plan(), "events", "timestamp").expect("time bounds");
         let start = bounds.start.expect("start");
         let end = bounds.end.expect("end");
         assert_eq!(start.timestamp(), 1_767_312_000);
@@ -1041,7 +1051,8 @@ mod tests {
             Vec::new(),
         )
         .await;
-        let bounds = extract_time_bounds(df.logical_plan()).expect("time bounds");
+        let bounds =
+            extract_time_bounds(df.logical_plan(), "events", "timestamp").expect("time bounds");
         assert!(bounds.start.is_some(), "missing lower bound: {bounds:?}");
         assert!(bounds.end.is_none(), "unexpected upper bound: {bounds:?}");
     }
@@ -1054,7 +1065,8 @@ mod tests {
             Vec::new(),
         )
         .await;
-        let bounds = extract_time_bounds(df.logical_plan()).expect("time bounds");
+        let bounds =
+            extract_time_bounds(df.logical_plan(), "events", "timestamp").expect("time bounds");
         assert_eq!(bounds.start.expect("start").timestamp(), 1_767_312_000);
         assert_eq!(bounds.end.expect("end").timestamp(), 1_767_484_799);
     }
@@ -1070,10 +1082,29 @@ mod tests {
         )
         .await;
         let filter = find_filter(df.logical_plan()).expect("filter plan");
-        let bounds = extract_exact_time_bounds_from_expr(&filter.predicate, filter.input.schema())
-            .expect("exact time bounds");
+        let bounds = extract_exact_time_bounds_from_expr(
+            &filter.predicate,
+            filter.input.schema(),
+            "timestamp",
+        )
+        .expect("exact time bounds");
         assert_eq!(bounds.start.expect("start").timestamp(), 1_767_312_000);
         assert_eq!(bounds.end.expect("end").timestamp(), 1_767_398_400);
+    }
+
+    #[test]
+    fn exact_constant_filters_follow_null_and_cast_semantics() {
+        use datafusion::prelude::lit;
+        let null = lit(ScalarValue::Int64(None));
+        assert_ne!(constant_true_expr(&null.clone().eq(null)), Some(true));
+        let text = lit("01")
+            .cast_to(&DataType::Int64, &DFSchema::empty())
+            .unwrap();
+        assert_eq!(constant_true_expr(&text.eq(lit(1_i64))), Some(true));
+        assert_eq!(
+            constant_true_expr(&lit(1_i64).not_eq(lit(1_i64))),
+            Some(false)
+        );
     }
 
     #[tokio::test]
@@ -1087,9 +1118,12 @@ mod tests {
         )
         .await;
         let filter = find_filter(df.logical_plan()).expect("filter plan");
-        assert!(
-            extract_exact_time_bounds_from_expr(&filter.predicate, filter.input.schema()).is_none()
-        );
+        assert!(extract_exact_time_bounds_from_expr(
+            &filter.predicate,
+            filter.input.schema(),
+            "timestamp"
+        )
+        .is_none());
     }
 
     #[tokio::test]
@@ -1123,9 +1157,12 @@ mod tests {
             )
             .await;
             let filter = find_filter(df.logical_plan()).expect("filter plan");
-            let bounds =
-                extract_exact_time_bounds_from_expr(&filter.predicate, filter.input.schema())
-                    .unwrap_or_else(|| panic!("bounds for {predicate}: {:?}", filter.predicate));
+            let bounds = extract_exact_time_bounds_from_expr(
+                &filter.predicate,
+                filter.input.schema(),
+                "timestamp",
+            )
+            .unwrap_or_else(|| panic!("bounds for {predicate}: {:?}", filter.predicate));
             assert_eq!(
                 bounds.start.and_then(|v| v.timestamp_nanos_opt()),
                 Some(expected_lo),
