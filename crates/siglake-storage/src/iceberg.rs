@@ -15050,24 +15050,29 @@ fn statistics_disposition(
     }
 }
 
-/// A packed frame serves every retained statistics entry that names its snapshot.
+/// A shared Puffin stays live while any of its frames serves a retained source.
 fn catalog_family_disposition(
     statistics: &StatisticsFile,
     anchors: &HashSet<i64>,
 ) -> Option<StatisticsDisposition> {
-    let blobs = &statistics.blob_metadata;
-    if blobs.is_empty()
-        || !blobs.iter().all(|b| {
-            b.r#type == siglake_index::catalog_family::BLOB_TYPE
-                && b.snapshot_id == statistics.snapshot_id
-                && b.properties
-                    .get("family")
-                    .is_some_and(|s| siglake_index::catalog_family::supported(s))
-        })
-    {
+    use siglake_index::catalog_family;
+    if statistics.blob_metadata.is_empty() {
         return None;
     }
-    Some(if anchors.contains(&statistics.snapshot_id) {
+    let mut live = false;
+    for b in &statistics.blob_metadata {
+        if b.snapshot_id != statistics.snapshot_id
+            || !b
+                .properties
+                .get("family")
+                .is_some_and(|s| catalog_family::supported(s))
+        {
+            return None;
+        }
+        let source = catalog_family::source_namespace(&b.r#type, b.snapshot_id, &b.properties)?;
+        live |= anchors.contains(&source);
+    }
+    Some(if live {
         StatisticsDisposition::KeepLive
     } else {
         StatisticsDisposition::Retire
@@ -15244,6 +15249,56 @@ fn record_statistics_retirement(report: StatisticsRetirementReport) {
 #[cfg(test)]
 mod statistics_retirement_tests {
     use super::*;
+
+    #[test]
+    fn mixed_catalog_frames_keep_either_source_namespace_and_decline_unknown_types() {
+        use siglake_index::catalog_family as codec;
+        let mut fresh = blob(codec::BLOB_TYPE, None);
+        fresh
+            .properties
+            .insert("family".into(), siglake_index::frequent::PROPERTY.into());
+        let mut migrated = fresh.clone();
+        migrated.r#type = codec::MIGRATED_BLOB_TYPE.into();
+        migrated
+            .properties
+            .insert(codec::SOURCE_SNAPSHOT.into(), "2".into());
+        let mixed = statistics(vec![fresh, migrated.clone()]);
+        for source in [2, 7] {
+            assert_eq!(
+                catalog_family_disposition(&mixed, &HashSet::from([source])),
+                Some(StatisticsDisposition::KeepLive)
+            );
+        }
+        let historical = statistics(vec![migrated.clone()]);
+        assert_eq!(
+            catalog_family_disposition(&historical, &HashSet::from([7])),
+            Some(StatisticsDisposition::Retire)
+        );
+        assert_eq!(
+            catalog_family_disposition(&historical, &HashSet::from([2])),
+            Some(StatisticsDisposition::KeepLive)
+        );
+        // The previous release routes a Puffin containing any non-v1 blob to
+        // the generic policy. Unknown types stay registered.
+        assert!(mixed
+            .blob_metadata
+            .iter()
+            .any(|b| b.r#type != codec::BLOB_TYPE));
+        assert_eq!(
+            statistics_disposition(&mixed, &HashSet::new()),
+            StatisticsDisposition::SkipUnowned
+        );
+        migrated.properties.remove(codec::SOURCE_SNAPSHOT);
+        let malformed = statistics(vec![migrated]);
+        assert_eq!(
+            catalog_family_disposition(&malformed, &HashSet::new()),
+            None
+        );
+        assert_eq!(
+            statistics_disposition(&malformed, &HashSet::new()),
+            StatisticsDisposition::SkipUnowned
+        );
+    }
 
     fn blob(blob_type: &str, data_file: Option<&str>) -> StatisticsBlobMetadata {
         StatisticsBlobMetadata {

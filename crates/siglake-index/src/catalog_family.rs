@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 
 pub const BLOB_TYPE: &str = "siglake.catalog-family.v1";
+/// Migrated namespaces must be opaque to older garbage collectors, which keep
+/// files containing an unknown blob type.
+pub const MIGRATED_BLOB_TYPE: &str = "siglake.catalog-family.v2";
+pub const SOURCE_SNAPSHOT: &str = "source-snapshot";
 pub const SOURCE: &str = "siglake.catalog-source.v1";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
@@ -29,6 +33,20 @@ struct Family<'a, V> {
     publisher_snapshot: Option<i64>,
     name: &'a str,
     values: V,
+}
+
+/// Resolve the original source ordinal namespace. Unknown or inconsistent
+/// descriptors must be ignored by readers and retained by garbage collection.
+pub fn source_namespace(
+    kind: &str,
+    publisher: i64,
+    properties: &HashMap<String, String>,
+) -> Option<i64> {
+    match (kind, properties.get(SOURCE_SNAPSHOT)) {
+        (BLOB_TYPE, None) => Some(publisher),
+        (MIGRATED_BLOB_TYPE, Some(id)) => id.parse::<i64>().ok().filter(|id| *id != publisher),
+        _ => None,
+    }
 }
 
 pub fn checksum(bytes: &[u8]) -> u32 {

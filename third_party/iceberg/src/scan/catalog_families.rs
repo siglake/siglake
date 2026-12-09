@@ -15,7 +15,6 @@ fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::DataInvalid, message)
 }
 
-const SOURCE_SNAPSHOT: &str = "source-snapshot";
 const FIRST: &str = "first-ordinal";
 const LAST: &str = "last-ordinal";
 
@@ -25,10 +24,11 @@ fn source_id(value: &str) -> Option<(i64, u32)> {
 }
 
 fn source_snapshot(descriptor: &BlobMetadata) -> Option<i64> {
-    match descriptor.properties.get(SOURCE_SNAPSHOT) {
-        Some(v) => v.parse().ok(),
-        None => Some(descriptor.snapshot_id),
-    }
+    codec::source_namespace(
+        &descriptor.r#type,
+        descriptor.snapshot_id,
+        &descriptor.properties,
+    )
 }
 
 fn ordinal_range(p: &HashMap<String, String>) -> Option<(u32, u32)> {
@@ -68,7 +68,7 @@ pub(crate) async fn write_families(
     let mut prior = HashMap::<(i64, String), Vec<(u32, u32)>>::new();
     for s in &sources {
         for b in &s.blob_metadata {
-            if b.r#type == codec::BLOB_TYPE && b.snapshot_id == s.snapshot_id {
+            if b.snapshot_id == s.snapshot_id {
                 if let (Some(source), Some(family)) =
                     (source_snapshot(b), b.properties.get("family"))
                 {
@@ -160,15 +160,18 @@ pub(crate) async fn write_families(
                 ("family".into(), family.clone()),
                 ("crc".into(), codec::checksum(&bytes).to_string()),
             ]);
-            if source != snapshot_id {
-                properties.insert(SOURCE_SNAPSHOT.into(), source.to_string());
-            }
+            let blob_type = if source == snapshot_id {
+                codec::BLOB_TYPE
+            } else {
+                properties.insert(codec::SOURCE_SNAPSHOT.into(), source.to_string());
+                codec::MIGRATED_BLOB_TYPE
+            };
             properties.insert(FIRST.into(), chunk.first().unwrap().id.to_string());
             properties.insert(LAST.into(), chunk.last().unwrap().id.to_string());
             writer
                 .add(
                     Blob::builder()
-                        .r#type(codec::BLOB_TYPE.into())
+                        .r#type(blob_type.into())
                         .fields(vec![])
                         .snapshot_id(snapshot_id)
                         .sequence_number(sequence)
@@ -184,7 +187,7 @@ pub(crate) async fn write_families(
             properties.insert("offset".into(), offset.to_string());
             properties.insert("length".into(), length.to_string());
             packed.push(BlobMetadata {
-                r#type: codec::BLOB_TYPE.into(),
+                r#type: blob_type.into(),
                 snapshot_id,
                 sequence_number: sequence,
                 fields: vec![],
@@ -316,7 +319,7 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
     for stat in meta.statistics_iter() {
         let mut frames = Vec::new();
         for descriptor in &stat.blob_metadata {
-            if descriptor.r#type != codec::BLOB_TYPE || descriptor.snapshot_id != stat.snapshot_id {
+            if descriptor.snapshot_id != stat.snapshot_id {
                 continue;
             }
             let p = &descriptor.properties;
