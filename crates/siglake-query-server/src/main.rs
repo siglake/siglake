@@ -459,6 +459,14 @@ async fn run() -> Result<()> {
     );
     siglake_storage::configure_text_index_caches(text_index_caches);
 
+    if cli
+        .warehouse_url
+        .as_deref()
+        .is_some_and(|url| url.starts_with("s3://") || url.starts_with("s3a://"))
+    {
+        initialize_s3_transport()?;
+    }
+
     let ice = open_iceberg(
         &cli.data_dir,
         &cli.warehouse,
@@ -659,6 +667,22 @@ async fn run() -> Result<()> {
         }
         (None, None) => serve(cli.bind, state).await,
     }
+}
+
+/// Initialize the process-wide HTTP client, certificate verifier and secure random
+/// source before accepting requests. This is local initialization only. The first
+/// warehouse request still resolves the address, obtains credentials and opens
+/// its own connection.
+fn initialize_s3_transport() -> Result<()> {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    provider
+        .secure_random
+        .fill(&mut [0; 32])
+        .map_err(|_| anyhow::anyhow!("initializing the S3 TLS random source"))?;
+    drop(opendal::raw::HttpClient::default());
+    Ok(())
 }
 
 /// Open an [`IcebergContext`] from CLI flag/env-var inputs. Same logic

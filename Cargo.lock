@@ -6582,6 +6582,7 @@ dependencies = [
  "libc",
  "metrics",
  "metrics-util",
+ "opendal",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-proto",
