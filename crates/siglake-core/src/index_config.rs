@@ -285,7 +285,7 @@ pub struct DocMapping {
     /// Required event-time field.
     pub timestamp_field: String,
     /// Text or JSON columns to store with plain Parquet encoding. An empty
-    /// list uses dictionaries. An omitted list inherits the deployment setting.
+    /// list uses dictionaries. Omit to use the deployment encoding policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parquet_plain_string_fields: Option<Vec<String>>,
     /// Fields treated as low-cardinality tags for pruning.
@@ -316,6 +316,20 @@ pub struct IndexConfig {
     /// the deployment default (`SIGLAKE_INDEX_AT_FLUSH`, inline unless `0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_at_flush: Option<bool>,
+}
+
+/// Fields used by bounded search summaries and row samples for this mapping.
+/// The physical writer resolves these exact names against its Iceberg schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchIndexFields {
+    /// Text dimensions eligible for grouped term counts.
+    pub facet_fields: Vec<String>,
+    /// Declared event-time clock.
+    pub time_field: String,
+    /// Stored columns of each sampled physical row, in priority order.
+    pub preview_fields: Vec<String>,
+    /// Dimensions used to retain rows from different tag values.
+    pub preview_group_fields: Vec<String>,
 }
 
 /// Validation failures for [`IndexConfig`].
@@ -450,6 +464,81 @@ impl IndexConfig {
         }
 
         Ok(())
+    }
+
+    /// Resolve physical search roles from the same declaration used by ingestion.
+    /// Tag order prioritizes dimensions when the bounded writer runs out of slots.
+    /// Fields outside these bounds remain accessible in the underlying data.
+    pub fn search_index_fields(&self) -> SearchIndexFields {
+        // The fourth joint-summary dimension is reserved for event time.
+        const MAX_FACETS: usize = 3;
+        const MAX_PREVIEW_FIELDS: usize = 8;
+        const MAX_PREVIEW_GROUPS: usize = 3;
+        let mapping = &self.doc_mapping;
+        let fields: HashMap<&str, &FieldType> = mapping
+            .field_mappings
+            .iter()
+            .map(|field| (field.name.as_str(), &field.field_type))
+            .collect();
+        let mut layout = SearchIndexFields {
+            facet_fields: Vec::new(),
+            time_field: mapping.timestamp_field.clone(),
+            preview_fields: Vec::new(),
+            preview_group_fields: Vec::new(),
+        };
+
+        fn include(names: &mut Vec<String>, name: &str, max: usize) {
+            if names.len() < max && !names.iter().any(|existing| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+        // The preview format stores the physical row ordinal under this name.
+        let can_project = |name: &str| name != "__siglake_sample_ordinal";
+        if can_project(&layout.time_field) {
+            include(
+                &mut layout.preview_fields,
+                &layout.time_field,
+                MAX_PREVIEW_FIELDS,
+            );
+        }
+        for name in &mapping.default_search_fields {
+            if can_project(name) {
+                include(&mut layout.preview_fields, name, MAX_PREVIEW_FIELDS);
+            }
+        }
+        for tag in &mapping.tag_fields {
+            let Some(&kind) = fields.get(tag.as_str()) else {
+                continue;
+            };
+            if matches!(kind, FieldType::Text { .. }) {
+                include(&mut layout.facet_fields, tag, MAX_FACETS);
+            }
+            if can_project(tag)
+                && matches!(
+                    kind,
+                    FieldType::Text { .. }
+                        | FieldType::Long
+                        | FieldType::Bool
+                        | FieldType::Datetime
+                )
+            {
+                include(&mut layout.preview_fields, tag, MAX_PREVIEW_FIELDS);
+                if matches!(kind, FieldType::Text { .. } | FieldType::Long)
+                    && layout.preview_fields.contains(tag)
+                {
+                    include(&mut layout.preview_group_fields, tag, MAX_PREVIEW_GROUPS);
+                }
+            }
+        }
+        // Tokenized fields can be searched explicitly even without a default.
+        for field in &mapping.field_mappings {
+            if let FieldType::Text { tokenizer } = &field.field_type {
+                if tokenizer.as_deref() != Some("raw") && can_project(&field.name) {
+                    include(&mut layout.preview_fields, &field.name, MAX_PREVIEW_FIELDS);
+                }
+            }
+        }
+        layout
     }
 
     /// Compile this mapping into the Arrow schema stored in Iceberg.
@@ -656,6 +745,98 @@ mod tests {
             retention: None,
             index_at_flush: None,
         }
+    }
+
+    #[test]
+    fn mapped_search_roles_follow_declarations_across_column_orders() {
+        let raw = FieldType::Text {
+            tokenizer: Some("raw".into()),
+        };
+        let text = FieldType::Text {
+            tokenizer: Some("default".into()),
+        };
+        for (clock, body, tag) in [
+            ("Observed", "Detail", "Zone"),
+            ("At", "Description", "Pool"),
+        ] {
+            let mut config = valid_config();
+            let mapping = &mut config.doc_mapping;
+            mapping.timestamp_field = clock.into();
+            mapping.default_search_fields = vec![body.into(), body.into()];
+            mapping.tag_fields = [
+                tag, "Sequence", tag, "Live", "Later", "Cost", "Other", "Data",
+            ]
+            .map(String::from)
+            .to_vec();
+            mapping.field_mappings = vec![
+                field("timestamp", raw.clone(), false),
+                field("Later", FieldType::Datetime, false),
+                field("Cost", FieldType::Double, false),
+                field("Other", FieldType::Json, false),
+                field("Data", FieldType::Bytes, false),
+                field("Sequence", FieldType::Long, false),
+                field("Live", FieldType::Bool, false),
+                field(body, text.clone(), false),
+                field(tag, raw.clone(), false),
+                field(clock, FieldType::Datetime, true),
+                field("Extra", text.clone(), false),
+            ];
+            if clock == "At" {
+                mapping.field_mappings.reverse();
+            }
+            config.validate().unwrap();
+            let layout = config.search_index_fields();
+            assert_eq!(layout.time_field, clock);
+            assert_eq!(layout.facet_fields, [tag]);
+            assert_eq!(
+                layout.preview_fields,
+                [clock, body, tag, "Sequence", "Live", "Later", "Extra"]
+            );
+            assert_eq!(layout.preview_group_fields, [tag, "Sequence"]);
+        }
+    }
+
+    #[test]
+    fn wide_mappings_prioritize_declared_roles_within_format_bounds() {
+        let mut config = valid_config();
+        let mapping = &mut config.doc_mapping;
+        mapping.tag_fields.clear();
+        for i in 0..12 {
+            let name = format!("label_{i}");
+            mapping.field_mappings.push(field(
+                &name,
+                FieldType::Text {
+                    tokenizer: Some("raw".into()),
+                },
+                false,
+            ));
+            mapping.tag_fields.push(name);
+        }
+        let reserved = "__siglake_sample_ordinal";
+        mapping
+            .field_mappings
+            .push(field(reserved, FieldType::Long, false));
+        mapping.tag_fields.insert(0, reserved.into());
+        config.validate().unwrap();
+        let layout = config.search_index_fields();
+        assert_eq!(layout.facet_fields, ["label_0", "label_1", "label_2"]);
+        assert_eq!(
+            layout.preview_group_fields,
+            ["label_0", "label_1", "label_2"]
+        );
+        assert_eq!(
+            layout.preview_fields,
+            [
+                "timestamp",
+                "message",
+                "label_0",
+                "label_1",
+                "label_2",
+                "label_3",
+                "label_4",
+                "label_5"
+            ]
+        );
     }
 
     #[test]

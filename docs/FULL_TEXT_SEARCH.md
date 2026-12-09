@@ -158,3 +158,50 @@ does not query storage and cannot certify that a particular row is searchable.
 
 The [0.5.0 implementation plan](PLAN_full_text_search_0.5.0.md) tracks the
 versioned complete analyzer, bounded WAL matching and storage qualification.
+
+## Configuring a mapped index
+
+Declare the event clock, searchable text, and dimensions on each index. The
+same writer and query server can serve indexes with different field names
+and column orders. For example, a manufacturing log index can use this mapping.
+
+```json
+{
+  "index_id": "plant-log",
+  "doc_mapping": {
+    "timestamp_field": "ObservedAt",
+    "default_search_fields": ["Detail"],
+    "tag_fields": ["Cell", "Priority"],
+    "field_mappings": [
+      {"name": "Cell", "type": "text", "tokenizer": "raw"},
+      {"name": "Detail", "type": "text", "tokenizer": "default"},
+      {"name": "Priority", "type": "long"},
+      {"name": "ObservedAt", "type": "datetime", "required": true}
+    ]
+  }
+}
+```
+
+On indexed files, positional postings belong to each tokenized field. Joint
+term summaries use up to three declared text tags, in tag order, plus the
+event clock. An exact histogram or window count must prove which clock it
+covers. A second datetime column can have a different distribution. When
+metadata cannot prove the answer, the query reads the underlying data.
+
+For unordered result pages, the writer can store samples of physical rows.
+Enable `SIGLAKE_PREVIEW_READS=1` for readers and for writers that should
+build the samples, or set `SIGLAKE_PREVIEW_WRITES` explicitly on writers.
+The projection takes the event clock first, then default search fields,
+eligible tags, and remaining tokenized text, up to eight fields. Up to three
+projected string or integer tags provide sample diversity. Extra fields and
+selective predicates can require reading data pages. New samples and
+summaries appear as files are written or compacted.
+
+With `SIGLAKE_PARQUET_AUTO_STRING_ENCODING=1` on a writer, text and JSON
+columns can use plain Parquet encoding when it produces a smaller compressed
+sample. The trial covers at most 4,096 rows and 128 KiB of input per column,
+with 1 MiB of input shared across the writer's trials. Plain encoding must
+save at least 128 bytes and 5 percent. The first batch can differ from later
+rows, so the estimate can vary across files. To pin the physical choice,
+set `doc_mapping.parquet_plain_string_fields` on that index. An explicit
+empty list retains dictionary encoding across its strings.
