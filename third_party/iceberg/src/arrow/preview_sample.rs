@@ -64,20 +64,36 @@ impl<'a> GroupColumn<'a> {
 
 impl Builder {
     pub(crate) fn from_environment(schema_id: i32) -> Option<Self> {
-        fn fields(setting: &str, maximum: usize) -> Option<Vec<String>> {
-            let fields: Vec<String> = std::env::var(setting)
-                .ok()?
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .collect();
-            ((1..=maximum).contains(&fields.len())
-                && fields.iter().all(|s| !s.is_empty() && s != ORDINAL)
-                && fields.iter().collect::<HashSet<_>>().len() == fields.len())
-            .then_some(fields)
+        fn fields(setting: &str) -> Option<Vec<String>> {
+            Some(
+                std::env::var(setting)
+                    .ok()?
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .collect(),
+            )
+        }
+        let fields_to_show = fields("SIGLAKE_PREVIEW_FIELDS")?;
+        let groups = fields("SIGLAKE_PREVIEW_GROUP_FIELDS")?;
+        Self::with_fields(schema_id, &fields_to_show, &groups)
+    }
+
+    pub(crate) fn with_fields(
+        schema_id: i32,
+        fields: &[String],
+        group_fields: &[String],
+    ) -> Option<Self> {
+        fn valid(names: &[String], maximum: usize) -> bool {
+            names.len() <= maximum
+                && names.iter().all(|s| !s.is_empty() && s != ORDINAL)
+                && names.iter().collect::<HashSet<_>>().len() == names.len()
+        }
+        if fields.is_empty() || !valid(fields, 8) || !valid(group_fields, 3) {
+            return None;
         }
         Some(Self {
-            fields: fields("SIGLAKE_PREVIEW_FIELDS", 8)?,
-            group_fields: fields("SIGLAKE_PREVIEW_GROUP_FIELDS", 3)?,
+            fields: fields.to_vec(),
+            group_fields: group_fields.to_vec(),
             schema_id,
             groups: HashMap::new(),
             chunks: Vec::new(),
@@ -88,7 +104,13 @@ impl Builder {
     }
 
     pub(crate) fn push(&mut self, batch: &RecordBatch) -> Option<()> {
-        let rows = batch.num_rows().min(INPUT_LIMIT - self.examined);
+        // With no grouping dimensions the prefix alone supplies the sample.
+        let input_limit = if self.group_fields.is_empty() {
+            PREFIX
+        } else {
+            INPUT_LIMIT
+        };
+        let rows = batch.num_rows().min(input_limit - self.examined);
         if rows == 0 || self.kept == MAX_ROWS {
             return Some(());
         }
@@ -294,6 +316,31 @@ pub async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_preview_without_tags_is_a_bounded_prefix() {
+        let projection = vec!["record".into()];
+        let mut builder = Builder::with_fields(4, &projection, &[]).unwrap();
+        let fields = Arc::new(Schema::new(vec![Field::new(
+            "record",
+            DataType::UInt32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            fields.clone(),
+            vec![Arc::new(UInt32Array::from_iter_values(0..12_000))],
+        )
+        .unwrap();
+        builder.push(&batch).unwrap();
+        builder.push(&batch).unwrap();
+        assert_eq!(builder.examined, PREFIX);
+        let path = "file:///sample.parquet";
+        let bytes = builder.finish(path, 24_000).unwrap();
+        let sample = decode(&bytes, path, 24_000, 4, &fields, MAX_RAW).unwrap();
+        assert_eq!(sample, batch.slice(0, PREFIX));
+        assert!(Builder::with_fields(4, &[ORDINAL.into()], &[]).is_none());
+        assert!(Builder::with_fields(4, &projection, &["tag".into(), "tag".into()]).is_none());
+    }
 
     #[test]
     fn sampling_preserves_multiplicity_and_finds_a_late_category() {

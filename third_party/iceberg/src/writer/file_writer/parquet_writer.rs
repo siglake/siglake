@@ -180,6 +180,15 @@ struct SegmentedIndexState {
     rows: u64,
 }
 
+/// Physical field names selected from one table's mapping.
+#[derive(Clone, Debug)]
+struct SearchFields {
+    facets: Vec<String>,
+    time: String,
+    preview: Vec<String>,
+    preview_groups: Vec<String>,
+}
+
 /// ParquetWriterBuilder is used to builder a [`ParquetWriter`]
 #[derive(Clone, Debug)]
 pub struct ParquetWriterBuilder {
@@ -197,6 +206,7 @@ pub struct ParquetWriterBuilder {
     /// finished blobs in the shared sink. `None` = no segmented sidecar, which
     /// is every caller that has not opted in.
     segmented_index: Option<SegmentedIndexRequest>,
+    search_fields: Option<SearchFields>,
 }
 
 impl ParquetWriterBuilder {
@@ -227,6 +237,7 @@ impl ParquetWriterBuilder {
             time_bucket_column: None,
             sort_order_id: None,
             segmented_index: None,
+            search_fields: None,
         }
     }
 
@@ -296,6 +307,23 @@ impl ParquetWriterBuilder {
         self
     }
 
+    /// Bind sidecar dimensions and samples to this table's top-level fields.
+    pub fn with_search_fields(
+        mut self,
+        facets: Vec<String>,
+        time: String,
+        preview: Vec<String>,
+        preview_groups: Vec<String>,
+    ) -> Self {
+        self.search_fields = Some(SearchFields {
+            facets,
+            time,
+            preview,
+            preview_groups,
+        });
+        self
+    }
+
     /// siglake extension (#4377): build a segmented (`seg2`) inverted-index
     /// sidecar for `columns` while the file is written, one sidecar group per
     /// Parquet row group, and leave the finished blobs in `sink`.
@@ -358,6 +386,27 @@ impl FileWriterBuilder for ParquetWriterBuilder {
         });
         let grouped_numeric_disabled =
             self.grouped_numeric_pair.is_some() && grouped_numeric.is_none();
+        // A renamed clock must never publish a legacy, unbound histogram.
+        let clock = self.time_bucket_column.as_deref();
+        let field_bound = self.search_fields.is_some() || clock.is_some_and(|name| name != "timestamp");
+        let mapped_bucket_field = clock.filter(|_| field_bound).and_then(|name| {
+            let field = self
+                .schema
+                .as_struct()
+                .fields()
+                .iter()
+                .find(|field| field.name == name)?;
+            matches!(
+                field.field_type.as_ref(),
+                Type::Primitive(
+                    PrimitiveType::Timestamp
+                        | PrimitiveType::Timestamptz
+                        | PrimitiveType::TimestampNs
+                        | PrimitiveType::TimestamptzNs
+                )
+            )
+            .then_some(field.id)
+        });
         Ok(ParquetWriter {
             schema: self.schema.clone(),
             inner_writer: None,
@@ -377,56 +426,69 @@ impl FileWriterBuilder for ParquetWriterBuilder {
             grouped_numeric,
             grouped_numeric_disabled,
             time_bucket_column: self.time_bucket_column.clone(),
+            mapped_bucket_field,
             time_buckets: std::collections::BTreeMap::new(),
             time_bucket_nulls: 0,
-            time_bucket_disabled: false,
+            time_bucket_disabled: field_bound && mapped_bucket_field.is_none(),
             sort_order_id: self.sort_order_id,
             segmented: self.segmented_index.as_ref().map(|request| {
-                let fields = std::env::var("SIGLAKE_POSITIONAL_FACET_FIELDS")
-                    .ok()
-                    .and_then(|names| {
-                        let names: Vec<_> = names.split(',').map(str::trim).collect();
-                        if !(1..=4).contains(&names.len()) {
-                            return None;
-                        }
-                        names
-                            .into_iter()
-                            .map(|name| {
-                                let field = self
-                                    .schema
-                                    .as_struct()
-                                    .fields()
-                                    .iter()
-                                    .find(|f| f.name == name)?;
-                                matches!(
-                                    field.field_type.as_ref(),
-                                    Type::Primitive(PrimitiveType::String)
-                                )
-                                .then_some((name.to_string(), field.id))
-                            })
-                            .collect::<Option<Vec<_>>>()
-                    })
-                    .unwrap_or_default();
-                let time = std::env::var("SIGLAKE_POSITIONAL_FACET_TIME")
-                    .ok()
-                    .and_then(|name| {
-                        let field = self
-                            .schema
-                            .as_struct()
-                            .fields()
-                            .iter()
-                            .find(|f| f.name == name)?;
-                        matches!(
-                            field.field_type.as_ref(),
-                            Type::Primitive(
-                                PrimitiveType::Timestamp
-                                    | PrimitiveType::Timestamptz
-                                    | PrimitiveType::TimestampNs
-                                    | PrimitiveType::TimestamptzNs
+                let (facet_names, time_name, preview) = match &self.search_fields {
+                    Some(fields) => {
+                        let preview = crate::arrow::preview_sample::Builder::with_fields(
+                            self.schema.schema_id(),
+                            &fields.preview,
+                            &fields.preview_groups,
+                        );
+                        (fields.facets.clone(), Some(fields.time.clone()), preview)
+                    }
+                    None => {
+                        let facets = std::env::var("SIGLAKE_POSITIONAL_FACET_FIELDS")
+                            .ok()
+                            .map(|s| s.split(',').map(|f| f.trim().to_owned()).collect())
+                            .unwrap_or_default();
+                        let time = std::env::var("SIGLAKE_POSITIONAL_FACET_TIME").ok();
+                        let preview = crate::arrow::preview_sample::Builder::from_environment(
+                            self.schema.schema_id(),
+                        );
+                        (facets, time, preview)
+                    }
+                };
+                let resolve = |name: &str| {
+                    self.schema
+                        .as_struct()
+                        .fields()
+                        .iter()
+                        .find(|f| f.name == name)
+                };
+                let fields = if facet_names.len() <= 4 {
+                    facet_names
+                        .into_iter()
+                        .map(|name| {
+                            let field = resolve(&name)?;
+                            matches!(
+                                field.field_type.as_ref(),
+                                Type::Primitive(PrimitiveType::String)
                             )
+                            .then_some((name, field.id))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let time = time_name.and_then(|name| {
+                    let field = resolve(&name)?;
+                    matches!(
+                        field.field_type.as_ref(),
+                        Type::Primitive(
+                            PrimitiveType::Timestamp
+                                | PrimitiveType::Timestamptz
+                                | PrimitiveType::TimestampNs
+                                | PrimitiveType::TimestamptzNs
                         )
-                        .then_some((name, field.id))
-                    });
+                    )
+                    .then_some((name, field.id))
+                });
                 let equality = std::env::var("SIGLAKE_RANK_EQUALITY_FIELD").ok().and_then(|name| {
                     let field = self.schema.as_struct().fields().iter().find(|f| f.name == name)?;
                     matches!(field.field_type.as_ref(), Type::Primitive(PrimitiveType::String)).then_some((name, field.id))
@@ -438,7 +500,7 @@ impl FileWriterBuilder for ParquetWriterBuilder {
                 }
 
                 SegmentedIndexState {
-                    preview: crate::arrow::preview_sample::Builder::from_environment(self.schema.schema_id()),
+                    preview,
                     rank_equality: equality.as_ref().map(|(name, _)| name.clone()),
                     facet_time: time.map(|(name, _)| name),
                     facet_fields: fields.into_iter().map(|(name, _)| name).collect(),
@@ -631,6 +693,7 @@ pub struct ParquetWriter {
     grouped_numeric: Option<siglake_bloom::GroupedNumericSummary>,
     grouped_numeric_disabled: bool,
     time_bucket_column: Option<String>,
+    mapped_bucket_field: Option<i32>,
     time_buckets: std::collections::BTreeMap<i64, u64>,
     time_bucket_nulls: u64,
     time_bucket_disabled: bool,
@@ -1085,46 +1148,47 @@ impl ParquetWriter {
             self.time_buckets.clear();
             return;
         };
-        // `(values as nanoseconds, nulls)` for whichever unit the column is in.
-        let any = batch.column(idx).as_any();
-        fn scaled<T: ArrowPrimitiveType<Native = i64>>(
-            a: &PrimitiveArray<T>,
-            factor: i64,
-        ) -> Vec<Option<i64>> {
-            (0..a.len())
-                .map(|i| {
-                    if a.is_null(i) {
-                        None
-                    } else {
-                        Some(a.value(i).saturating_mul(factor))
-                    }
-                })
-                .collect()
+        fn add<T: ArrowPrimitiveType<Native = i64>>(
+            values: &PrimitiveArray<T>,
+            scale: i64,
+            buckets: &mut std::collections::BTreeMap<i64, u64>,
+            nulls: &mut u64,
+        ) -> Option<()> {
+            // Bound the per-file footer on sparse or very long time series.
+            const MAX_BUCKETS: usize = 8192;
+            let width = siglake_bloom::TIME_BUCKET_BASE_NS;
+            *nulls += values.null_count() as u64;
+            for value in values.iter().flatten() {
+                let bucket = value
+                    .checked_mul(scale)?
+                    .div_euclid(width)
+                    .checked_mul(width)?;
+                *buckets.entry(bucket).or_default() += 1;
+                if buckets.len() > MAX_BUCKETS {
+                    return None;
+                }
+            }
+            Some(())
         }
-        let nanos = if let Some(a) = any.downcast_ref::<TimestampNanosecondArray>() {
-            scaled(a, 1)
-        } else if let Some(a) = any.downcast_ref::<TimestampMicrosecondArray>() {
-            scaled(a, 1_000)
-        } else if let Some(a) = any.downcast_ref::<TimestampMillisecondArray>() {
-            scaled(a, 1_000_000)
-        } else if let Some(a) = any.downcast_ref::<TimestampSecondArray>() {
-            scaled(a, 1_000_000_000)
-        } else if let Some(a) = any.downcast_ref::<Int64Array>() {
-            scaled(a, 1)
+        let column = batch.column(idx).as_any();
+        let buckets = &mut self.time_buckets;
+        let nulls = &mut self.time_bucket_nulls;
+        let exact = if let Some(a) = column.downcast_ref::<TimestampNanosecondArray>() {
+            add(a, 1, buckets, nulls)
+        } else if let Some(a) = column.downcast_ref::<TimestampMicrosecondArray>() {
+            add(a, 1_000, buckets, nulls)
+        } else if let Some(a) = column.downcast_ref::<TimestampMillisecondArray>() {
+            add(a, 1_000_000, buckets, nulls)
+        } else if let Some(a) = column.downcast_ref::<TimestampSecondArray>() {
+            add(a, 1_000_000_000, buckets, nulls)
+        } else if let Some(a) = column.downcast_ref::<Int64Array>() {
+            add(a, 1, buckets, nulls)
         } else {
+            None
+        };
+        if exact.is_none() {
             self.time_bucket_disabled = true;
             self.time_buckets.clear();
-            return;
-        };
-        let base = siglake_bloom::TIME_BUCKET_BASE_NS;
-        for value in nanos {
-            let Some(ts) = value else {
-                self.time_bucket_nulls += 1;
-                continue;
-            };
-            // Epoch-aligned floor (handles negative timestamps via div_euclid).
-            let bucket = ts.div_euclid(base) * base;
-            *self.time_buckets.entry(bucket).or_insert(0) += 1;
         }
     }
 
@@ -1140,12 +1204,17 @@ impl ParquetWriter {
             .iter()
             .map(|(start, count)| (start.to_string(), serde_json::Value::from(*count)))
             .collect();
-        serde_json::to_string(&serde_json::json!({
+        let name = self.time_bucket_column.as_deref()?;
+        let mut footer = serde_json::json!({
             "base_ns": siglake_bloom::TIME_BUCKET_BASE_NS,
             "buckets": buckets,
             "nulls": self.time_bucket_nulls,
-        }))
-        .ok()
+        });
+        if let Some(field_id) = self.mapped_bucket_field {
+            footer["field_id"] = field_id.into();
+            footer["field"] = name.into();
+        }
+        serde_json::to_string(&footer).ok()
     }
 
     /// Ensure the inner `AsyncArrowWriter` exists (lazily created on first write).
@@ -1621,10 +1690,14 @@ impl FileWriter for ParquetWriter {
         }
 
         if let Some(json) = self.time_buckets_footer_json() {
-            writer.append_key_value_metadata(KeyValue::new(
-                siglake_bloom::TIME_BUCKETS_KV_KEY.to_string(),
-                Some(json),
-            ));
+            let mapped_name = self.mapped_bucket_field.is_some()
+                && self.time_bucket_column.as_deref() != Some("timestamp");
+            let key = if mapped_name {
+                siglake_bloom::MAPPED_TIME_BUCKETS_KV_KEY
+            } else {
+                siglake_bloom::TIME_BUCKETS_KV_KEY
+            };
+            writer.append_key_value_metadata(KeyValue::new(key.to_string(), Some(json)));
         }
 
         let metadata = writer.finish().await.map_err(|err| {
@@ -4016,6 +4089,111 @@ mod tests {
                 .build()?
                 .collect::<std::result::Result<_, _>>()?;
         assert_eq!(concat_batches(&batch.schema(), &rewrite_decoded)?, batch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mapped_clock_footer_records_field_identity_and_ignores_a_decoy() -> Result<()> {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        for (clock, decoy) in [("CapturedAt", "timestamp"), ("timestamp", "CapturedAt")] {
+            let schema = Arc::new(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(31, decoy, Type::Primitive(PrimitiveType::Timestamp))
+                            .into(),
+                        NestedField::optional(17, clock, Type::Primitive(PrimitiveType::Timestamp))
+                            .into(),
+                    ])
+                    .build()?,
+            );
+            let batch = RecordBatch::try_new(
+                Arc::new(schema_to_arrow_schema(&schema)?),
+                vec![
+                    Arc::new(TimestampMicrosecondArray::from(vec![900_000_000; 4])),
+                    Arc::new(TimestampMicrosecondArray::from(vec![
+                        Some(-1),
+                        Some(0),
+                        Some(60_000_000),
+                        None,
+                    ])),
+                ],
+            )?;
+            let tmp = TempDir::new()?;
+            let path = tmp.path().join("clock.parquet");
+            let output = FileIO::new_with_fs().new_output(path.to_string_lossy())?;
+            let mut writer = ParquetWriterBuilder::new(WriterProperties::builder().build(), schema)
+                .with_time_bucket_column(clock)
+                .with_search_fields(Vec::new(), clock.into(), Vec::new(), Vec::new())
+                .build(output)
+                .await?;
+            writer.write(&batch.slice(0, 2)).await?;
+            writer.write(&batch.slice(2, 2)).await?;
+            writer.close().await?;
+            let reader = SerializedFileReader::new(std::fs::File::open(path)?)?;
+            let kvs = reader
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap();
+            let (wanted, absent) = if clock == "timestamp" {
+                (
+                    siglake_bloom::TIME_BUCKETS_KV_KEY,
+                    siglake_bloom::MAPPED_TIME_BUCKETS_KV_KEY,
+                )
+            } else {
+                (
+                    siglake_bloom::MAPPED_TIME_BUCKETS_KV_KEY,
+                    siglake_bloom::TIME_BUCKETS_KV_KEY,
+                )
+            };
+            assert!(!kvs.iter().any(|kv| kv.key == absent));
+            let raw = kvs
+                .iter()
+                .find(|kv| kv.key == wanted)
+                .unwrap()
+                .value
+                .as_ref()
+                .unwrap();
+            let bucket: serde_json::Value = serde_json::from_str(raw)?;
+            assert_eq!(
+                bucket,
+                serde_json::json!({
+                    "field":clock, "field_id":17, "base_ns":60_000_000_000i64, "nulls":1,
+                    "buckets":{"-60000000000":1, "0":1, "60000000000":1}
+                })
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn time_footer_omits_inexact_and_unbounded_histograms() -> Result<()> {
+        let values = [
+            TimestampMicrosecondArray::from(vec![0, i64::MAX]),
+            TimestampMicrosecondArray::from(vec![0, i64::MIN / 1_000]),
+            TimestampMicrosecondArray::from_iter_values((0..8193).map(|i| i * 60_000_000)),
+        ];
+        for times in values {
+            let tmp = TempDir::new()?;
+            let output = FileIO::new_with_fs()
+                .new_output(tmp.path().join("unindexed.parquet").to_string_lossy())?;
+            let mut writer = ParquetWriterBuilder::new(
+                WriterProperties::builder().build(),
+                footer_extension_schema(),
+            )
+            .with_time_bucket_column("timestamp")
+            .build(output)
+            .await?;
+            let schema = arrow_schema::Schema::new(vec![Field::new(
+                "timestamp",
+                times.data_type().clone(),
+                true,
+            )]);
+            let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(times)])?;
+            writer.accumulate_time_buckets(&batch);
+            assert!(writer.time_buckets_footer_json().is_none());
+            assert!(writer.time_buckets.is_empty());
+        }
         Ok(())
     }
 

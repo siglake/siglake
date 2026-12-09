@@ -46,6 +46,8 @@ pub use grouped_numeric::{
 /// scanning the timestamp column of boundary-straddling files. JSON shape:
 /// `{"base_ns":<n>,"buckets":{"<bucket_start_ns>":<count>,…},"nulls":<n>}`.
 pub const TIME_BUCKETS_KV_KEY: &str = "siglake.time_buckets.v1";
+/// Time histogram for a mapped event clock, bound to its Iceberg field identity.
+pub const MAPPED_TIME_BUCKETS_KV_KEY: &str = "siglake.time_buckets_by_field.v1";
 
 /// Base granularity of the per-file time-bucket footer (1 minute). A
 /// `date_histogram` whose interval is a whole multiple of this — minute, hour,
