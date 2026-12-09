@@ -1,6 +1,6 @@
 //! Read the smallest complete set of snapshot-wide file summaries for a count.
 use super::FileTextPredicate;
-use crate::field_filter::{coverage, FileCoverage};
+use crate::field_filter::{catalog_filtered_count, coverage, FileCoverage};
 use iceberg::arrow::ArrowReader;
 use iceberg::scan::{catalog_families, FileScanTask};
 use iceberg::table::Table;
@@ -8,6 +8,22 @@ use siglake_index::{
     frequent,
     positions::{phrases, presence, Predicate},
 };
+
+fn take_proven(
+    tasks: &mut Vec<FileScanTask>,
+    mut count_file: impl FnMut(&FileScanTask) -> Option<u64>,
+) -> Option<u64> {
+    let mut unresolved = Vec::new();
+    let mut sum = 0u64;
+    for task in tasks.drain(..) {
+        match count_file(&task) {
+            Some(n) => sum = sum.checked_add(n)?,
+            None => unresolved.push(task),
+        }
+    }
+    *tasks = unresolved;
+    Some(sum)
+}
 
 /// Consume proved file counts before requesting another family for the remaining files.
 pub(super) async fn prepare(
@@ -67,22 +83,12 @@ pub(super) async fn prepare(
             continue;
         }
         catalog_families::attach(table, tasks, &[family], bypass).await;
-        let mut unresolved = Vec::new();
-        for task in tasks.drain(..) {
-            let count = match coverage(&task, filters) {
-                Some(FileCoverage::All) => {
-                    ArrowReader::catalog_position_count(&task, column, text, family)
-                }
-                Some(FileCoverage::Empty) => Some(0),
-                _ => None,
-            };
-            if let Some(n) = count {
-                total = total.checked_add(n)?
-            } else {
-                unresolved.push(task)
-            }
-        }
-        *tasks = unresolved;
+        let count = take_proven(tasks, |task| match coverage(task, filters)? {
+            FileCoverage::All => ArrowReader::catalog_position_count(task, column, text, family),
+            FileCoverage::Empty => Some(0),
+            FileCoverage::Residual(_) => None,
+        })?;
+        total = total.checked_add(count)?;
         if tasks.is_empty() {
             return Some(total);
         }
@@ -111,5 +117,14 @@ pub(super) async fn prepare(
         }
     }
     catalog_families::attach(table, tasks, &families, bypass).await;
+    // Broad wildcard counts have their own bounded column-scan strategy.
+    if !matches!(text, Predicate::Pattern(pattern) if pattern.leading().is_empty()) {
+        let count = take_proven(tasks, |task| match coverage(task, filters)? {
+            FileCoverage::All => ArrowReader::catalog_positional_count(task, column, text),
+            FileCoverage::Empty => Some(0),
+            FileCoverage::Residual(filters) => catalog_filtered_count(task, column, text, &filters),
+        })?;
+        total = total.checked_add(count)?;
+    }
     Some(total)
 }

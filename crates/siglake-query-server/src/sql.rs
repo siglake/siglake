@@ -8163,6 +8163,7 @@ fn indexed_count_predicate(
     &datafusion::logical_expr::TableScan,
     &str,
     siglake_storage::FileTextPredicate,
+    &Expr,
 )> {
     let plan = match plan {
         LogicalPlan::Projection(p) if projection_is_passthrough(&p.expr) => p.input.as_ref(),
@@ -8188,7 +8189,7 @@ fn indexed_count_predicate(
     }
     let (column, predicate) = indexed_filter(&f.predicate)
         .or_else(|| indexed_filtered_fields(&f.predicate, f.input.schema()))?;
-    Some((scan, column, predicate))
+    Some((scan, column, predicate, &f.predicate))
 }
 
 fn indexed_filtered_fields<'a>(
@@ -8399,7 +8400,7 @@ async fn try_indexed_count_records(
     }
     let plan = df.logical_plan();
     let output = single_output_name(plan.schema().as_ref())?;
-    let (scan, column, predicate) = indexed_count_predicate(plan)?;
+    let (scan, column, predicate, source_filter) = indexed_count_predicate(plan)?;
     if delta.is_some_and(|d| d.rows(scan.table_name.table(), None) != 0) {
         return None;
     }
@@ -8412,8 +8413,16 @@ async fn try_indexed_count_records(
         .session_config()
         .get_extension::<siglake_storage::OrderedScanTuning>()
         .is_some_and(|config| config.bypass_reader_caches);
+    let compile = |schema: &arrow_schema::Schema| {
+        let schema = DFSchema::try_from_qualified_schema(scan.table_name.clone(), schema).ok()?;
+        df.clone()
+            .into_parts()
+            .0
+            .create_physical_expr(source_filter.clone(), &schema)
+            .ok()
+    };
     let count = source
-        .indexed_term_count(column, &predicate, bypass)
+        .indexed_term_count_with_residual(column, &predicate, bypass, Some(&compile))
         .await
         .ok()??;
     use std::sync::atomic::Ordering::Relaxed;
@@ -8431,7 +8440,16 @@ async fn try_indexed_count_records(
         stats: Some(crate::format::ScanStats {
             served_by: Some(
                 if files_read > 0 {
-                    "indexed_wildcard_and_scan"
+                    if matches!(
+                        &predicate,
+                        siglake_storage::FileTextPredicate::Positions(
+                            siglake_storage::PositionPredicate::Pattern(_)
+                        )
+                    ) {
+                        "indexed_wildcard_and_scan"
+                    } else {
+                        "indexed_count_and_scan"
+                    }
                 } else if matches!(
                     predicate,
                     siglake_storage::FileTextPredicate::FilteredPositions { .. }
@@ -17188,7 +17206,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let (_, name, FileTextPredicate::FilteredPositions { filters, .. }) =
+        let (_, name, FileTextPredicate::FilteredPositions { filters, .. }, _) =
             indexed_count_predicate(df.logical_plan()).unwrap()
         else {
             panic!("missing mapped filter")
@@ -17379,6 +17397,7 @@ mod tests {
                 terms,
                 require_all: all,
             },
+            _,
         ) = indexed_count_predicate(df.logical_plan()).unwrap()
         else {
             panic!("term count")
@@ -17398,7 +17417,7 @@ mod tests {
             }
         ));
         let filtered=ctx.sql("SELECT count(*) FROM events WHERE word_any(raw,'red blue') AND host='a' AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'").await.unwrap();
-        let (_, _, siglake_storage::FileTextPredicate::FilteredPositions { filters, .. }) =
+        let (_, _, siglake_storage::FileTextPredicate::FilteredPositions { filters, .. }, _) =
             indexed_count_predicate(filtered.logical_plan()).unwrap()
         else {
             panic!("expected filtered positions")

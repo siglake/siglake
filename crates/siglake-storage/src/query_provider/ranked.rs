@@ -525,6 +525,15 @@ impl SiglakeStaticTableProvider {
                 }
             }
         }
+        self.attach_catalog_families(
+            &mut tasks,
+            &[
+                siglake_index::frequent::PROPERTY,
+                siglake_index::positions::LAYOUT,
+            ],
+            bypass,
+        )
+        .await;
         let lookups = query.lookups();
         let words: Vec<_> = lookups
             .iter()

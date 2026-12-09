@@ -307,6 +307,32 @@ pub(crate) struct FilteredCount {
     pub other: u64,
 }
 
+/// Intersect exact word masks with equalities not already established by file bounds.
+pub(crate) fn catalog_filtered_count(
+    task: &FileScanTask,
+    column: &str,
+    text: &siglake_index::positions::Predicate,
+    residual: &[&FieldFilter],
+) -> Option<u64> {
+    let checks = residual
+        .iter()
+        .map(|filter| {
+            let FieldFilter::Utf8Equals { column, value } = filter else {
+                return None;
+            };
+            let field = task.schema.field_by_name(column)?;
+            matches!(
+                field.field_type.as_ref(),
+                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String)
+            )
+            .then(|| (field.id, vec![value.clone()]))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let counts =
+        iceberg::arrow::ArrowReader::position_facet_counts(task, column, text, &[], &checks)?;
+    Some(counts.values().next().copied().unwrap_or(0))
+}
+
 pub(crate) async fn count_filtered_file(
     io: &FileIO,
     task: &FileScanTask,
@@ -331,26 +357,8 @@ pub(crate) async fn count_filtered_file(
         }
         return Ok(Some(result));
     };
-    // A timestamp range proven to cover the complete file leaves only its
-    // remaining equalities to intersect with this file's exact word masks.
-    let equals = residual
-        .iter()
-        .map(|filter| {
-            let FieldFilter::Utf8Equals { column, value } = filter else {
-                return None;
-            };
-            let field = task.schema.field_by_name(column)?;
-            matches!(
-                field.field_type.as_ref(),
-                iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String)
-            )
-            .then(|| (field.id, vec![value.clone()]))
-        })
-        .collect::<Option<Vec<_>>>();
-    if let Some(counts) = equals
-        .and_then(|checks| ArrowReader::position_facet_counts(task, column, text, &[], &checks))
-    {
-        result.count = counts.values().next().copied().unwrap_or(0);
+    if let Some(count) = catalog_filtered_count(task, column, text, &residual) {
+        result.count = count;
         return Ok(Some(result));
     }
     let Some(reader) = ArrowReader::position_reader(io, task, column, bypass).await? else {

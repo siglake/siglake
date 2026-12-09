@@ -190,6 +190,13 @@ struct Counts {
 }
 
 impl Counts {
+    fn merge(&mut self, buckets: BTreeMap<i64, u64>) -> Option<()> {
+        for (bucket, count) in buckets {
+            let slot = self.buckets.entry(bucket).or_default();
+            *slot = slot.checked_add(count)?;
+        }
+        (self.buckets.len() <= 65_536).then_some(())
+    }
     fn add(&mut self, bucket: i64, count: u64) {
         if count != 0 {
             *self.buckets.entry(bucket).or_default() += count;
@@ -249,19 +256,6 @@ async fn file_histogram(
     let Some(field_id) = task.schema.field_id_by_name(req.time_column) else {
         return Ok(None);
     };
-    if let Some(buckets) = ArrowReader::position_time_counts(
-        &task,
-        req.word_column,
-        req.predicate,
-        field_id,
-        req.grid.width,
-        req.grid.origin,
-    ) {
-        return Ok(Some(Counts {
-            buckets,
-            timestamps: 0,
-        }));
-    }
     if let Some(bucket) = manifest_bucket(
         &task.field_bounds,
         field_id,
@@ -460,28 +454,47 @@ impl SiglakeStaticTableProvider {
             self.attach_catalog_families(&mut tasks, families, req.bypass)
                 .await;
             let files = tasks.len();
-            let (io, req) = (&io, &req);
-            let mut pending =
-                futures::stream::iter(tasks.into_iter().map(|t| file_histogram(io, t, req)))
-                    .buffer_unordered(8);
             let mut total = Counts {
                 buckets: BTreeMap::new(),
                 timestamps: 0,
             };
+            let mut unresolved = Vec::new();
+            for task in tasks {
+                let counts = task.schema.field_id_by_name(time_column).and_then(|field| {
+                    ArrowReader::position_time_counts(
+                        &task,
+                        word_column,
+                        predicate,
+                        field,
+                        req.grid.width,
+                        req.grid.origin,
+                    )
+                });
+                if let Some(buckets) = counts {
+                    if total.merge(buckets).is_none() {
+                        return Ok(None);
+                    }
+                } else {
+                    unresolved.push(task);
+                }
+            }
+            self.attach_catalog_families(
+                &mut unresolved,
+                &[siglake_index::positions::LAYOUT],
+                bypass,
+            )
+            .await;
+            let (io, req) = (&io, &req);
+            let mut pending =
+                futures::stream::iter(unresolved.into_iter().map(|t| file_histogram(io, t, req)))
+                    .buffer_unordered(8);
             while let Some(value) = pending.try_next().await? {
                 let Some(result) = value else { return Ok(None) };
                 let Some(timestamps) = total.timestamps.checked_add(result.timestamps) else {
                     return Ok(None);
                 };
                 total.timestamps = timestamps;
-                for (bucket, count) in result.buckets {
-                    let slot = total.buckets.entry(bucket).or_default();
-                    let Some(sum) = slot.checked_add(count) else {
-                        return Ok(None);
-                    };
-                    *slot = sum;
-                }
-                if total.buckets.len() > 65536 {
+                if total.merge(result.buckets).is_none() {
                     return Ok(None);
                 }
             }

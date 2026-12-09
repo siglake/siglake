@@ -57,6 +57,7 @@ mod mapped_time;
 mod preview;
 mod ranked;
 mod ranked_prefix;
+mod residual_count;
 mod wildcard_count;
 use crate::index_manager::{loaded_table_index_config, text_field_tokenizers};
 pub use preview::FilePreview;
@@ -2466,6 +2467,19 @@ impl SiglakeStaticTableProvider {
         predicate: &FileTextPredicate,
         bypass_reader_caches: bool,
     ) -> Result<Option<IndexedTermCount>> {
+        self.indexed_term_count_with_residual(column, predicate, bypass_reader_caches, None)
+            .await
+    }
+
+    /// Retain proven file counts when only a subset needs the original SQL filter.
+    /// The filter is compiled against the projected source schema only on that path.
+    pub async fn indexed_term_count_with_residual(
+        &self,
+        column: &str,
+        predicate: &FileTextPredicate,
+        bypass_reader_caches: bool,
+        compile: Option<&residual_count::CompileFilter<'_>>,
+    ) -> Result<Option<IndexedTermCount>> {
         if !iceberg::arrow::ArrowReader::segmented_reads_enabled() {
             return Ok(None);
         }
@@ -2507,7 +2521,9 @@ impl SiglakeStaticTableProvider {
         let (planned, planning) = iceberg::io::read_observability::observe_reads(self.index_tasks(
             column,
             blob_type,
-            wide_pattern.is_none(),
+            wide_pattern.is_none()
+                && (compile.is_none()
+                    || matches!(predicate, FileTextPredicate::DefaultTerms { .. })),
         ))
         .await;
         let Some(mut tasks) = planned? else {
@@ -2532,16 +2548,32 @@ impl SiglakeStaticTableProvider {
                 wildcard_count::count(file_io, &tasks, column, text, pattern, bypass_reader_caches)
                     .await?
             {
+                let Some(rows) = count.rows.checked_add(resolved) else {
+                    return Ok(None);
+                };
+                count.rows = rows;
+                count.files = files;
                 count.io.reads += planning.reads + preparation.reads;
                 count.io.other += planning.other;
                 count.io.index += preparation.index;
                 return Ok(Some(count));
             }
         }
+        let (_, layout_io) = iceberg::io::read_observability::observe_reads(async {
+            if !matches!(predicate, FileTextPredicate::DefaultTerms { .. }) {
+                self.attach_catalog_families(
+                    &mut tasks,
+                    &[siglake_index::positions::LAYOUT],
+                    bypass_reader_caches,
+                )
+                .await;
+            }
+        })
+        .await;
         use crate::field_filter::{count_filtered_file, FilteredCount};
         let (result, mut io) = iceberg::io::read_observability::observe_reads(async {
             let mut counts = futures::stream::iter(tasks.into_iter().map(|task| async move {
-                let count = match predicate {
+                let indexed = match predicate {
                     FileTextPredicate::DefaultTerms { terms, require_all } => {
                         iceberg::arrow::ArrowReader::segmented_term_count(
                             file_io,
@@ -2551,7 +2583,14 @@ impl SiglakeStaticTableProvider {
                             *require_all,
                             bypass_reader_caches,
                         )
-                        .await?
+                        .await
+                        .map(|n| {
+                            n.map(|count| FilteredCount {
+                                count,
+                                ..Default::default()
+                            })
+                        })
+                        .map_err(anyhow::Error::from)
                     }
                     FileTextPredicate::Positions(text) => {
                         iceberg::arrow::ArrowReader::positional_count(
@@ -2561,10 +2600,17 @@ impl SiglakeStaticTableProvider {
                             text,
                             bypass_reader_caches,
                         )
-                        .await?
+                        .await
+                        .map(|n| {
+                            n.map(|count| FilteredCount {
+                                count,
+                                ..Default::default()
+                            })
+                        })
+                        .map_err(anyhow::Error::from)
                     }
                     FileTextPredicate::FilteredPositions { text, filters } => {
-                        return count_filtered_file(
+                        count_filtered_file(
                             file_io,
                             &task,
                             column,
@@ -2575,18 +2621,27 @@ impl SiglakeStaticTableProvider {
                         .await
                     }
                 };
-                Ok(count.map(|count| FilteredCount {
-                    count,
-                    ..Default::default()
-                }))
+                let count = match indexed {
+                    Ok(part) => part,
+                    Err(_) if compile.is_some() => None,
+                    Err(error) => return Err(error),
+                };
+                Ok::<_, anyhow::Error>((task, count))
             }))
             .buffer_unordered(8);
             let mut sum = FilteredCount {
                 count: resolved,
                 ..Default::default()
             };
-            while let Some(part) = counts.try_next().await? {
-                let Some(p) = part else { return Ok(None) };
+            let mut missing = Vec::new();
+            while let Some((task, part)) = counts.try_next().await? {
+                let Some(p) = part else {
+                    if compile.is_none() {
+                        return Ok(None);
+                    }
+                    missing.push(task);
+                    continue;
+                };
                 let Some(n) = sum.count.checked_add(p.count) else {
                     return Ok(None);
                 };
@@ -2598,24 +2653,57 @@ impl SiglakeStaticTableProvider {
                 sum.other += p.other;
                 sum.data += p.data;
             }
-            Ok::<_, anyhow::Error>(Some(sum))
+            Ok::<_, anyhow::Error>(Some((sum, missing)))
         })
         .await;
         let result = result
             .map_err(|e| iceberg::Error::new(iceberg::ErrorKind::Unexpected, e.to_string()))?;
-        Ok(result.map(|r| {
-            io.reads += r.reads + preparation.reads + planning.reads;
-            io.footer += r.footer;
-            io.index += r.index + preparation.index;
-            io.other += r.other + planning.other;
-            IndexedTermCount {
-                rows: r.count,
-                files,
-                examined: r.examined,
-                data_bytes: r.data,
-                scan: Default::default(),
-                io,
+        let Some((mut r, missing)) = result else {
+            return Ok(None);
+        };
+        let mut scan = Default::default();
+        if !missing.is_empty() {
+            if missing.len() as u64 == files {
+                return Ok(None);
             }
+            let Some(compile) = compile else {
+                return Ok(None);
+            };
+            let Some(partial) = residual_count::scan(
+                file_io,
+                missing,
+                column,
+                predicate,
+                bypass_reader_caches,
+                compile,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let Some(rows) = r.count.checked_add(partial.rows) else {
+                return Ok(None);
+            };
+            r.count = rows;
+            r.examined += partial.examined;
+            r.data += partial.data_bytes;
+            io.reads += partial.io.reads;
+            io.index += partial.io.index;
+            io.footer += partial.io.footer;
+            io.other += partial.io.other;
+            scan = partial.scan;
+        }
+        io.reads += r.reads + preparation.reads + planning.reads + layout_io.reads;
+        io.footer += r.footer;
+        io.index += r.index + preparation.index + layout_io.index;
+        io.other += r.other + planning.other;
+        Ok(Some(IndexedTermCount {
+            rows: r.count,
+            files,
+            examined: r.examined,
+            data_bytes: r.data,
+            scan,
+            io,
         }))
     }
 

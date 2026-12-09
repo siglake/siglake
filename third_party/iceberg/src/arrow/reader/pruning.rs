@@ -1362,14 +1362,12 @@ impl ArrowReader {
         presence::match_count(property, field, rows, predicate)
     }
 
-    /// Count strict full-stream word matches for an entire immutable data file.
-    pub async fn positional_count(
-        file_io: &FileIO,
+    /// Resolve a complete count from the summaries already bound to this file.
+    pub fn catalog_positional_count(
         task: &FileScanTask,
         column: &str,
         predicate: &siglake_index::positions::Predicate,
-        cache_bypass: bool,
-    ) -> Result<Option<u64>> {
+    ) -> Option<u64> {
         use siglake_index::positions::{Predicate, phrases, presence};
         let frequency = || Self::catalog_frequency_count(task, column, predicate);
         let common = || Self::catalog_position_count(task, column, predicate, presence::PROPERTY);
@@ -1381,10 +1379,18 @@ impl ArrowReader {
         } else {
             frequency().or_else(common).or_else(sparse)
         };
-        if let Some(count) = count {
-            return Ok(Some(count));
-        }
-        if let Some(count) = Self::catalog_position_count(task, column, predicate, phrases::PROPERTY) {
+        count.or_else(|| Self::catalog_position_count(task, column, predicate, phrases::PROPERTY))
+    }
+
+    /// Count strict full-stream word matches for an entire immutable data file.
+    pub async fn positional_count(
+        file_io: &FileIO,
+        task: &FileScanTask,
+        column: &str,
+        predicate: &siglake_index::positions::Predicate,
+        cache_bypass: bool,
+    ) -> Result<Option<u64>> {
+        if let Some(count) = Self::catalog_positional_count(task, column, predicate) {
             return Ok(Some(count));
         }
         if let siglake_index::positions::Predicate::Pair { terms, max_distance } = predicate {
