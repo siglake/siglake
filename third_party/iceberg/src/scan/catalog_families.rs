@@ -133,6 +133,82 @@ pub(crate) async fn write_families(table: &Table, path: String) -> Result<Vec<St
     Ok(updated)
 }
 
+const MAX_COMBINED_BYTES: u64 = 4 * 1024 * 1024;
+
+struct Frame<'a> {
+    name: &'a str,
+    offset: u64,
+    end: u64,
+    crc: u32,
+}
+
+async fn read_frames(
+    table: &Table,
+    stat: &StatisticsFile,
+    prefix: &str,
+    uuid: &str,
+    tasks: &mut [FileScanTask],
+    frames: &[Frame<'_>],
+    bypass: bool,
+) -> crate::Result<()> {
+    let start = frames[0].offset;
+    let end = frames.last().expect("nonempty frame group").end;
+    let result = async {
+        table.file_io().new_input(&stat.statistics_path)?
+            .reader_with_cache_bypass(bypass).await?
+            .read_with_outcome(start..end).await
+    }.await.inspect_err(|_| {
+        if frames.len() == 1 {
+            metrics::counter!("siglake_catalog_family_declines_total", "reason" => "invalid_or_unavailable").increment(1);
+        }
+    })?;
+    if result.fetched {
+        record_object_store_reads(ObjectStoreReadPhase::Index, 1, result.bytes.len() as u64);
+    }
+    for frame in frames {
+        let name = frame.name;
+        let range = (frame.offset - start) as usize..(frame.end - start) as usize;
+        let values = result
+            .bytes
+            .get(range)
+            .and_then(|part| codec::decode(part, frame.crc, uuid, stat.snapshot_id, name));
+        let Some(values) = values else {
+            metrics::counter!("siglake_catalog_family_declines_total", "reason" => "invalid_or_unavailable").increment(1);
+            continue;
+        };
+        for task in tasks.iter_mut() {
+            for blob in &mut task.statistics_blobs {
+                if blob.blob_type != siglake_index::positions::BLOB_TYPE
+                    || blob.properties.contains_key(name)
+                {
+                    continue;
+                }
+                let Some(id) = blob
+                    .properties
+                    .get(codec::SOURCE)
+                    .and_then(|s| s.strip_prefix(prefix))
+                    .and_then(|v| v.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let Some(value) = values.get(&id) else {
+                    continue;
+                };
+                if value.data_file != task.data_file_path
+                    || value.statistics_file != blob.statistics_path
+                    || blob.properties.get("data_file") != Some(&value.data_file)
+                    || blob.properties.get("column") != Some(&value.column)
+                    || task.schema.field_by_name(&value.column).map(|f| f.id) != Some(value.field)
+                {
+                    continue;
+                }
+                Arc::make_mut(&mut blob.properties).insert(name.to_owned(), value.property.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Restore only requested properties, after validating the frame and original source identity.
 /// Missing or damaged summaries leave the ordinary positional/column path available.
 pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], bypass: bool) {
@@ -146,6 +222,8 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
     let meta = table.metadata();
     let uuid = meta.uuid().to_string();
     for stat in meta.statistics_iter() {
+        let mut frames = Vec::new();
+        let prefix = format!("{}:", stat.snapshot_id);
         for descriptor in &stat.blob_metadata {
             if descriptor.r#type != codec::BLOB_TYPE || descriptor.snapshot_id != stat.snapshot_id {
                 continue;
@@ -179,7 +257,6 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
             if offset < 4 || length == 0 || length > codec::MAX_FRAME_BYTES as u64 {
                 continue;
             }
-            let prefix = format!("{}:", stat.snapshot_id);
             if !tasks.iter().any(|t| {
                 t.statistics_blobs.iter().any(|b| {
                     !b.properties.contains_key(family)
@@ -190,61 +267,40 @@ pub async fn attach(table: &Table, tasks: &mut [FileScanTask], wanted: &[&str], 
             }) {
                 continue;
             }
-            // Decoded index payloads belong to this scan. Metadata retained by the
-            // table across scans is limited to the descriptors used to locate them.
-            let got = async {
-                let input = table.file_io().new_input(&stat.statistics_path)?;
-                let result = input
-                    .reader_with_cache_bypass(bypass)
-                    .await?
-                    .read_with_outcome(offset..end)
-                    .await?;
-                if result.fetched {
-                    record_object_store_reads(
-                        ObjectStoreReadPhase::Index,
-                        1,
-                        result.bytes.len() as u64,
-                    );
-                }
-                codec::decode(&result.bytes, crc, &uuid, stat.snapshot_id, family)
-                    .ok_or_else(|| invalid("invalid bound catalog family"))
+            frames.push(Frame {
+                name: family.as_str(),
+                offset,
+                end,
+                crc,
+            });
+        }
+        frames.sort_unstable_by_key(|frame| frame.offset);
+        let mut remaining = frames.as_slice();
+        while let Some(first) = remaining.first() {
+            let mut n = 1;
+            while n < remaining.len()
+                && remaining[n].offset == remaining[n - 1].end
+                && remaining[n].end - first.offset <= MAX_COMBINED_BYTES
+            {
+                n += 1;
             }
-            .await;
-            let Ok(values) = got else {
-                metrics::counter!("siglake_catalog_family_declines_total", "reason" => "invalid_or_unavailable").increment(1);
-                continue;
-            };
-            for task in tasks.iter_mut() {
-                for blob in &mut task.statistics_blobs {
-                    if blob.blob_type != siglake_index::positions::BLOB_TYPE
-                        || blob.properties.contains_key(family)
-                    {
-                        continue;
-                    }
-                    let Some(id) = blob
-                        .properties
-                        .get(codec::SOURCE)
-                        .and_then(|s| s.strip_prefix(&prefix))
-                        .and_then(|v| v.parse::<u32>().ok())
-                    else {
-                        continue;
-                    };
-                    let Some(value) = values.get(&id) else {
-                        continue;
-                    };
-                    if value.data_file != task.data_file_path
-                        || value.statistics_file != blob.statistics_path
-                        || blob.properties.get("data_file") != Some(&value.data_file)
-                        || blob.properties.get("column") != Some(&value.column)
-                        || task.schema.field_by_name(&value.column).map(|f| f.id)
-                            != Some(value.field)
-                    {
-                        continue;
-                    }
-                    Arc::make_mut(&mut blob.properties)
-                        .insert(family.clone(), value.property.clone());
+            let (group, rest) = remaining.split_at(n);
+            let result = read_frames(table, stat, &prefix, &uuid, tasks, group, bypass).await;
+            if result.is_err() && group.len() > 1 {
+                for frame in group {
+                    let _ = read_frames(
+                        table,
+                        stat,
+                        &prefix,
+                        &uuid,
+                        tasks,
+                        std::slice::from_ref(frame),
+                        bypass,
+                    )
+                    .await;
                 }
             }
+            remaining = rest;
         }
     }
 }
@@ -347,6 +403,23 @@ mod tests {
             Some("counts")
         );
         assert_eq!(prop(&selected[file_index], other), None);
+        let both_bytes: u64 = updated[1]
+            .blob_metadata
+            .iter()
+            .map(|b| b.properties["length"].parse::<u64>().unwrap())
+            .sum();
+        let mut together = tasks.clone();
+        let (_, reads) =
+            observe_reads(attach(&packed, &mut together, &[family, other], true)).await;
+        assert_eq!((reads.reads, reads.index), (1, both_bytes));
+        assert_eq!(
+            prop(&together[file_index], family).as_deref(),
+            Some("counts")
+        );
+        assert_eq!(
+            prop(&together[file_index], other).as_deref(),
+            Some("other values")
+        );
         let mut warm = tasks.clone();
         let (_, reads) = observe_reads(attach(&packed, &mut warm, &[family], false)).await;
         assert_eq!((reads.reads, reads.index), (0, 0));
@@ -359,11 +432,17 @@ mod tests {
         assert_eq!(prop(&wrong[file_index], family), None);
         let mut damaged = updated;
         for descriptor in &mut damaged[1].blob_metadata {
-            descriptor.properties.insert("crc".into(), "0".into());
+            if descriptor.properties["family"] == family {
+                descriptor.properties.insert("crc".into(), "0".into());
+            }
         }
         let broken = register(&table, damaged);
         let mut unresolved = tasks.clone();
-        attach(&broken, &mut unresolved, &[family], false).await;
+        attach(&broken, &mut unresolved, &[family, other], true).await;
         assert_eq!(prop(&unresolved[file_index], family), None);
+        assert_eq!(
+            prop(&unresolved[file_index], other).as_deref(),
+            Some("other values")
+        );
     }
 }
