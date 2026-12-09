@@ -1,20 +1,25 @@
 //! A packed index can cover different files with summaries, positions and source rows.
-use std::sync::{atomic::Ordering::Relaxed, Arc};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use arrow::ipc::writer::FileWriter;
 use arrow_array::{ArrayRef, RecordBatch, StringArray, TimestampMicrosecondArray};
-use datafusion::common::DFSchema;
-use datafusion::logical_expr::ident;
-use datafusion::prelude::{lit, SessionContext};
+use axum::{
+    body::{to_bytes, Body},
+    http::{Request, StatusCode},
+    Router,
+};
 use iceberg::arrow::ArrowReader;
 use iceberg::scan::FileScanTaskDeleteFile;
 use iceberg::spec::DataContentType;
 use iceberg::table::Table;
+use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use siglake_core::index_config::IndexConfig;
-use siglake_query_server::udfs::register_udfs;
+use siglake_query_server::{router, AppState, AuthConfig};
 use siglake_storage::iceberg::{bulk::BulkUnit, IcebergContext, IcebergTuning};
 use siglake_storage::{FileTextPredicate, PositionPredicate, SiglakeStaticTableProvider};
+use tower::ServiceExt;
 
 const TEXT: &str = "DispatchNote";
 const PHRASE: &str = "siglake.phrase-counts.v1";
@@ -34,7 +39,16 @@ fn unit(config: &IndexConfig, name: &str, hits: usize) -> Result<BulkUnit> {
         }
     });
     let columns: Vec<ArrayRef> = vec![
-        Arc::new(TimestampMicrosecondArray::from(vec![123456; rows]).with_timezone("+00:00")),
+        Arc::new(
+            TimestampMicrosecondArray::from_iter_values((0..rows).map(|i| {
+                if i % 2 == 0 {
+                    123456
+                } else {
+                    246912
+                }
+            }))
+            .with_timezone("+00:00"),
+        ),
         Arc::new(StringArray::from_iter(text)),
         Arc::new(StringArray::from(vec![None::<&str>; rows])),
     ];
@@ -85,6 +99,7 @@ fn packed_residuals_keep_proven_counts() -> Result<()> {
                 "--nocapture",
             ])
             .env("SIGLAKE_TEST_PACKED_RESIDUAL_CHILD", "1")
+            .env("SIGLAKE_INDEX_ONLY_COUNTS", "1")
             .env("SIGLAKE_SEGMENTED_INDEX_READS", "1")
             .env("SIGLAKE_POSITIONAL_INDEX_WRITES", "1")
             .env("SIGLAKE_INDEX_FREQUENCY_SUMMARIES", "1")
@@ -99,10 +114,29 @@ fn packed_residuals_keep_proven_counts() -> Result<()> {
         .block_on(exercise())
 }
 
+async fn sql(app: &Router, query: &str) -> Result<serde_json::Value> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/v1/sql/local")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"query":query,"default_order":false}).to_string(),
+                ))?,
+        )
+        .await?;
+    let status = response.status();
+    let value: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    Ok(value)
+}
+
 async fn exercise() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let ctx = IcebergContext::open(temp.path())
         .await?
+        .with_table_cache_ttl(Duration::ZERO)
         .with_inverted_index(true)
         .with_tuning(IcebergTuning {
             index_at_flush: Some(true),
@@ -171,30 +205,39 @@ async fn exercise() -> Result<()> {
     let stale = alter_reference(&packed, &name, |p| {
         p.insert(SOURCE.into(), wrong.clone());
     })?;
-    let source = SiglakeStaticTableProvider::try_new_from_table(stale).await?;
-    let session = SessionContext::new();
-    register_udfs(&session);
-    let expr = session.state().scalar_functions()["word_phrase"]
-        .call(vec![ident(TEXT), lit("Raven cobalt")]);
-    let compile = |schema: &arrow_schema::Schema| {
-        let schema = DFSchema::try_from(schema.clone()).ok()?;
-        session
-            .state()
-            .create_physical_expr(expr.clone(), &schema)
-            .ok()
-    };
+    let source = SiglakeStaticTableProvider::try_new_from_table(stale.clone()).await?;
     let pred = FileTextPredicate::Positions(predicate());
     assert!(source
         .indexed_term_count(TEXT, &pred, true)
         .await?
         .is_none());
-    let count = source
-        .indexed_term_count_with_residual(TEXT, &pred, true, Some(&compile))
-        .await?
-        .expect("only the unbound file needs source evaluation");
-    assert_eq!((count.rows, count.files, count.examined), (92, 2, 256));
-    assert_eq!(count.scan.scan_counters().files_read.load(Relaxed), 1);
-    assert!(count.data_bytes > 0);
+
+    // Persist the altered metadata in the test catalog and use the same qualified
+    // SQL predicate and projection that a client submits to the HTTP endpoint.
+    let tx = Transaction::new(&packed);
+    let mut update = tx.update_statistics();
+    for stat in stale.metadata().statistics_iter() {
+        update = update.set_statistics(stat.clone());
+    }
+    update.apply(tx)?.commit(ctx.catalog().as_ref()).await?;
+    let app = router(AppState::new(Arc::new(ctx), AuthConfig::open()));
+    let query = r#"SELECT count(*) AS n FROM dispatch WHERE word_phrase(dispatch."DispatchNote", 'Raven cobalt')"#;
+    let response = sql(&app, query).await?;
+    assert_eq!(response["rows"][0]["n"], 92, "{response}");
+    let stats = &response["stats"];
+    assert_eq!(stats["served_by"], "indexed_count_and_scan", "{response}");
+    assert_eq!(stats["rows_scanned"], 256);
+    assert_eq!(stats["scan"]["files_planned"], 2);
+    assert_eq!(stats["scan"]["files_read"], 1);
+    assert!(stats["scan"]["bytes_data"].as_u64().unwrap() > 0);
+    let filtered =
+        format!(r#"{query} AND dispatch."SentAt" < TIMESTAMP '1970-01-01 00:00:00.200000'"#);
+    let response = sql(&app, &filtered).await?;
+    assert_eq!(response["rows"][0]["n"], 47, "{response}");
+    assert_eq!(
+        response["stats"]["served_by"], "indexed_count_and_scan",
+        "{response}"
+    );
 
     iceberg::scan::catalog_families::attach(&packed, &mut tasks, &[PHRASE, LAYOUT], true).await;
     tasks[0].deletes.push(FileScanTaskDeleteFile {
