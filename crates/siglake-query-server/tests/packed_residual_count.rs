@@ -239,6 +239,21 @@ async fn exercise() -> Result<()> {
         "{response}"
     );
 
+    // A projected scan goes through pushdown even when no aggregate shortcut
+    // applies. Strict words retain short prefixes on a default-tokenized field.
+    for (function, literal, hits) in [
+        ("word_prefix", "b", 211),
+        ("word_prefix", "ra", 303),
+        ("word_pattern", "r*", 303),
+        ("word_pattern", "be*", 211),
+        ("word_pattern", "z*", 0),
+    ] {
+        let query =
+            format!(r#"SELECT "{TEXT}" FROM dispatch WHERE {function}("{TEXT}", '{literal}')"#);
+        let response = sql(&app, &query).await?;
+        assert_eq!(response["row_count"], hits, "{query}");
+    }
+
     iceberg::scan::catalog_families::attach(&packed, &mut tasks, &[PHRASE, LAYOUT], true).await;
     tasks[0].deletes.push(FileScanTaskDeleteFile {
         file_path: "delete".into(),

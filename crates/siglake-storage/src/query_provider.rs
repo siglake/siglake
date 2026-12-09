@@ -8263,13 +8263,11 @@ fn normalize_raw_prune_spec(mut spec: RawPruneSpec) -> Option<RawPruneSpec> {
     (!spec.is_empty()).then_some(spec)
 }
 
-fn spec_accepts_column(spec: &mut RawPruneSpec, column: &str) -> bool {
-    if spec.column.is_empty() {
-        spec.column = column.to_string();
-        true
-    } else {
-        spec.column == column
+fn bind_prune_column(bound: &mut String, column: &str) -> bool {
+    if bound.is_empty() {
+        *bound = column.to_owned();
     }
+    bound == column
 }
 
 fn tokenizer_for_column<'a>(
@@ -8306,20 +8304,20 @@ fn extract_match_udf_prune(
     let Some(&tokenizer) = tokenizer_for_column(text_tokenizers, column) else {
         return Ok(false);
     };
-    if !spec_accepts_column(spec, column) {
-        return Ok(false);
-    }
     let Some(query) = lit_str(&func.args[1]) else {
         return Ok(false);
     };
-    let tokens = tokenize_match_query(func.func.name(), tokenizer, query)?;
-    match func.func.name().to_ascii_lowercase().as_str() {
-        "match_terms" | "match" => spec.all_terms.extend(tokens),
-        "match_any" => spec.any_terms.extend(tokens),
-        "match_phrase" => spec.all_terms.extend(tokens),
-        "match_prefix" => spec.substrings.extend(tokens),
+    // Only these functions share the mapped tokenizer's pruning contract.
+    let terms = match func.func.name().to_ascii_lowercase().as_str() {
+        "match_terms" | "match" | "match_phrase" => &mut spec.all_terms,
+        "match_any" => &mut spec.any_terms,
+        "match_prefix" => &mut spec.substrings,
         _ => return Ok(false),
+    };
+    if !bind_prune_column(&mut spec.column, column) {
+        return Ok(false);
     }
+    terms.extend(tokenize_match_query(func.func.name(), tokenizer, query)?);
     spec.fts_udf = true;
     Ok(true)
 }
@@ -8486,7 +8484,7 @@ fn extract_raw_prune_spec(
         let Some(&tokenizer) = tokenizer_for_column(text_tokenizers, column) else {
             continue;
         };
-        if tokenizer != Tokenizer::Default || !spec_accepts_column(&mut spec, column) {
+        if tokenizer != Tokenizer::Default || !bind_prune_column(&mut spec.column, column) {
             continue;
         }
         let Some(pattern) = lit_str(pattern) else {
