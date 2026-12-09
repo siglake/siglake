@@ -10,6 +10,11 @@
   write-time summaries. Larger index profiles trade write work and retained
   storage for fewer reads. The measured log profile enables these options
   explicitly on a settled table and serves one query client at a time.
+- Exact text counts use packed positional layouts for uncovered files and can
+  scan just the files that lack an exact index answer. Long sparse documents
+  can use a compact row-position layout. Short strict word prefixes and
+  patterns keep their own tokenizer semantics. SQL diagnostics handle UTF-8
+  safely at the preview boundary.
 - The stored integer timestamp preserves nanoseconds alongside the SQL
   microsecond timestamp. The benchmark uses bulk imports. Sustained OTLP/WAL
   throughput and agent-trace retrieval have separate qualification workloads.

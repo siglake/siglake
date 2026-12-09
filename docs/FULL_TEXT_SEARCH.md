@@ -27,7 +27,7 @@ CTEs, joins and subqueries are outside that rewrite's supported domain.
 There is no phrase slop parameter or relevance score. Use explicit ordering
 when order matters.
 
-## Measure proximity between two words (0.5.0 development)
+## Measure proximity between two words (0.5.0)
 
 `word_pair_distance(text, first, second)` returns the minimum positional
 displacement from an adjacent, ordered pair of literal words. Adjacent words
@@ -73,7 +73,7 @@ ORDER BY score DESC, id
 LIMIT 100;
 ```
 
-## Inspect an analyzer (0.5.0 development)
+## Inspect an analyzer (0.5.0)
 
 `search_analyze(text, analyzer)` returns a UTF-8 JSON string describing the
 existing analyzer's output. Both arguments must be non-null constant strings;
@@ -206,3 +206,31 @@ save at least 128 bytes and 5 percent. The first batch can differ from later
 rows, so the estimate can vary across files. To pin the physical choice,
 set `doc_mapping.parquet_plain_string_fields` on that index. An explicit
 empty list retains dictionary encoding across its strings.
+
+
+## Physical coverage and cold reads
+
+The managed table mapping identifies the search, timestamp and tag fields.
+The positional writer and frequent phrase summaries are separate opt-in features.
+Enable positional writes with `SIGLAKE_POSITIONAL_INDEX_WRITES=1` and phrase
+summaries with `SIGLAKE_POSITIONAL_PHRASE_SUMMARIES=1` on writers configured
+for segmented indexing. Readers use `SIGLAKE_POSITIONAL_INDEX_ONLY=1` for the
+positional count path. Capture writer and reader settings with the workload.
+
+For an eligible exact count the reader combines file-level answers. When a
+file has a stored count for the phrase, it contributes that count. Remaining
+files can use positions and their snapshot-bound layout descriptor, including
+descriptors stored in packed statistics. Files without a usable index may need
+a projected Parquet scan of the original predicate. Queries with unsupported
+predicates or delete coverage can take the ordinary SQL path. An explain plan
+and query statistics provide execution context. Origin reads distinguish
+Parquet data, manifests and index metadata.
+
+The phrase writer samples up to 4,096 rows from the first populated group and
+chooses repeated sequences two to eight words long. Its per-length entry
+limits differ. A stable, repeated template can yield exact counts from a few
+metadata reads. New vocabulary later in a file, free-form prompts and many
+small files can require considerably more reads. Enable the profile after
+measuring its write cost, retained metadata and cold queries on representative
+data. Its latency on a settled single-client log table does not predict
+concurrent OTLP ingest or arbitrary text search.
