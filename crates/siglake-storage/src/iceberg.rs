@@ -11,6 +11,7 @@
 
 pub mod bulk;
 mod string_encoding;
+use string_encoding::PlainStrings;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -4078,7 +4079,7 @@ mod attributes_compression_tests {
         let names = ["large", "view", "text", "number", "missing"].map(str::to_owned);
         let props = siglake_writer_properties(
             &schema,
-            &names,
+            &PlainStrings::Pinned(names.to_vec()),
             &[],
             1024,
             None,
@@ -4095,6 +4096,26 @@ mod attributes_compression_tests {
         for name in ["tag", "number", "missing"] {
             assert!(props.dictionary_enabled(&ColumnPath::from(name)));
         }
+    }
+
+    #[test]
+    fn sampled_string_fallback_preserves_dictionary_pages() {
+        use arrow_schema::{DataType, Field, Schema};
+        let schema = Schema::new(vec![Field::new("detail", DataType::Utf8, true)]);
+        let props = siglake_writer_properties(
+            &schema,
+            &PlainStrings::AfterDictionary(vec!["detail".into()]),
+            &[],
+            1024,
+            None,
+            vec![],
+            None,
+            vec![],
+            false,
+        );
+        let path = ColumnPath::from("detail");
+        assert!(props.dictionary_enabled(&path));
+        assert_eq!(props.encoding(&path), Some(Encoding::PLAIN));
     }
 
     /// `attributes` must compress at level 1 while everything else stays at 3.
@@ -4115,7 +4136,7 @@ mod attributes_compression_tests {
     fn attributes_compresses_at_level_one_and_nothing_else_does() {
         let props = siglake_writer_properties(
             &arrow_schema::Schema::empty(),
-            &[],
+            &PlainStrings::Pinned(Vec::new()),
             &["host", "source"],
             1024,
             None,
@@ -5742,30 +5763,32 @@ mod sorted_time_encoding_tests {
 fn plain_string_fields_for_table(
     table: &Table,
     sample: Option<&RecordBatch>,
-) -> Result<Vec<String>> {
+) -> Result<PlainStrings> {
     if let Some(config) = loaded_table_index_config(table)? {
         let mapping = &config.doc_mapping;
         if let Some(fields) = &mapping.parquet_plain_string_fields {
-            return Ok(fields.clone());
+            return Ok(PlainStrings::Pinned(fields.clone()));
         }
         if std::env::var("SIGLAKE_PARQUET_AUTO_STRING_ENCODING").is_ok_and(|v| v == "1") {
-            return Ok(sample.map_or_else(Vec::new, |batch| {
+            let fields = sample.map_or_else(Vec::new, |batch| {
                 string_encoding::sample_plain_fields(mapping, batch)
-            }));
+            });
+            return Ok(PlainStrings::AfterDictionary(fields));
         }
     }
-    Ok(std::env::var("SIGLAKE_PARQUET_PLAIN_STRING_FIELDS")
+    let fields = std::env::var("SIGLAKE_PARQUET_PLAIN_STRING_FIELDS")
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
-        .collect())
+        .collect();
+    Ok(PlainStrings::Pinned(fields))
 }
 
 fn siglake_writer_properties(
     schema: &arrow_schema::Schema,
-    plain_string_fields: &[String],
+    plain_strings: &PlainStrings,
     bloom_columns: &[&str],
     max_row_group_rows: usize,
     raw_bloom_hex: Option<String>,
@@ -5803,14 +5826,18 @@ fn siglake_writer_properties(
         .set_max_row_group_row_count(Some(max_row_group_rows));
     // Long, varied strings can compress more tightly as plain values. Apply
     // this choice only to named top-level strings in the current schema.
-    for name in plain_string_fields {
+    let (names, keep_dictionary) = match plain_strings {
+        PlainStrings::Pinned(names) => (names, false),
+        PlainStrings::AfterDictionary(names) => (names, true),
+    };
+    for name in names {
         if schema
             .field_with_name(name)
             .is_ok_and(|field| field.data_type().is_string())
         {
             let path = ColumnPath::new(vec![name.clone()]);
             builder = builder
-                .set_column_dictionary_enabled(path.clone(), false)
+                .set_column_dictionary_enabled(path.clone(), keep_dictionary)
                 .set_column_encoding(path, Encoding::PLAIN);
         }
     }
@@ -20270,7 +20297,7 @@ impl IcebergContext {
         let batch = align_batch_to_table_schema(table, batch)?;
         let batch = sort_batch_to_table_order(table, batch)?;
         let plain_strings = plain_string_fields_for_table(table, Some(&batch))?;
-        let plain_strings = plain_strings.as_slice();
+        let plain_strings = &plain_strings;
         let sorting_columns = table_sorting_columns(table, batch.schema().as_ref());
         let location_gen = DefaultLocationGenerator::new(table.metadata())
             .context("default location generator")?;

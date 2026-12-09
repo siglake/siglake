@@ -11,6 +11,13 @@ const TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_COLUMN_BYTES: usize = 128 * 1024;
 const MAX_ROWS: usize = 4096;
 
+/// A pinned per-index choice applies to every page. Sampling only selects the
+/// fallback used when a column's normal Parquet dictionary fills up.
+pub(super) enum PlainStrings {
+    Pinned(Vec<String>),
+    AfterDictionary(Vec<String>),
+}
+
 pub(super) fn sample_plain_fields(mapping: &DocMapping, batch: &RecordBatch) -> Vec<String> {
     let schema = batch.schema();
     let columns: Vec<_> = mapping
@@ -34,11 +41,13 @@ pub(super) fn sample_plain_fields(mapping: &DocMapping, batch: &RecordBatch) -> 
                 return None;
             }
             let sample = batch.project(&[index]).ok()?.slice(0, rows);
-            let dictionary = compressed_bytes(&sample, false)?;
-            let plain = compressed_bytes(&sample, true)?;
-            // Short dictionary headers dominate tiny samples. Keep the default
+            // A bounded prefix generally fits in its own dictionary, even when
+            // the full row group will exceed the dictionary page limit.
+            let delta = compressed_bytes(&sample, Encoding::DELTA_BYTE_ARRAY)?;
+            let plain = compressed_bytes(&sample, Encoding::PLAIN)?;
+            // Page headers dominate tiny samples. Keep the default
             // unless savings are material both in bytes and in proportion.
-            (dictionary - plain >= 128 && plain * 100 <= dictionary * 95).then(|| name.clone())
+            (delta - plain >= 128 && plain * 100 <= delta * 95).then(|| name.clone())
         })
         .collect()
 }
@@ -54,14 +63,12 @@ fn bounded_rows(values: &StringArray, budget: usize) -> usize {
         .count()
 }
 
-fn compressed_bytes(sample: &RecordBatch, plain: bool) -> Option<i64> {
-    let mut props = WriterProperties::builder()
+fn compressed_bytes(sample: &RecordBatch, encoding: Encoding) -> Option<i64> {
+    let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_2_0)
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).ok()?))
-        .set_dictionary_enabled(!plain);
-    if plain {
-        props = props.set_encoding(Encoding::PLAIN);
-    }
+        .set_dictionary_enabled(false)
+        .set_encoding(encoding);
     let mut writer = ArrowWriter::try_new(Vec::new(), sample.schema(), Some(props.build())).ok()?;
     writer.write(sample).ok()?;
     let footer = writer.finish().ok()?;
@@ -78,9 +85,21 @@ mod tests {
     #[test]
     fn encoding_depends_on_values_across_names_and_column_orders() {
         let repeated = StringArray::from_iter_values((0..4096).map(|i| ["us", "gb", "in"][i % 3]));
-        let unique = StringArray::from_iter_values(
-            (0..4096).map(|i| format!("event {i:08} in the same subsystem")),
-        );
+        let messages = [
+            "out of stock",
+            "transport not ready",
+            "waiting for storage",
+            "cache hit",
+        ];
+        let unique = StringArray::from_iter_values((0..4096_u32).map(|i| {
+            let shuffled = i.wrapping_mul(2654435761);
+            format!(
+                "{} from worker {} on queue {}",
+                messages[(shuffled >> 30) as usize],
+                shuffled % 53,
+                shuffled % 941
+            )
+        }));
         for (name, other) in [("detail", "region"), ("Label", "Payload")] {
             let mut config = IndexConfig::builtin_events();
             config.doc_mapping.field_mappings = [other, name]

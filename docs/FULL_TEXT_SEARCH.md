@@ -198,8 +198,9 @@ selective predicates can require reading data pages. New samples and
 summaries appear as files are written or compacted.
 
 With `SIGLAKE_PARQUET_AUTO_STRING_ENCODING=1` on a writer, text and JSON
-columns can use plain Parquet encoding when it produces a smaller compressed
-sample. The trial covers at most 4,096 rows and 128 KiB of input per column,
+columns keep their dictionaries. For row groups whose dictionary fills, the
+writer compares compressed samples using the two fallback encodings, plain
+and delta byte array. The trial covers at most 4,096 rows and 128 KiB of input per column,
 with 1 MiB of input shared across the writer's trials. Plain encoding must
 save at least 128 bytes and 5 percent. The first batch can differ from later
 rows, so the estimate can vary across files. To pin the physical choice,
