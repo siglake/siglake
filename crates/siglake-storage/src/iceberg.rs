@@ -10,6 +10,7 @@
 //! Postgres URI; the `IcebergContext` API stays the same.
 
 pub mod bulk;
+mod string_encoding;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -75,7 +76,9 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use siglake_core::audit_schema::{query_audit_schema, QUERY_AUDIT_BLOOM_COLUMNS};
-use siglake_core::index_config::{FieldType, IndexConfig};
+use siglake_core::index_config::{
+    FieldType, IndexConfig, SearchIndexFields, DOC_MAPPING_PROPERTY_KEY,
+};
 use siglake_core::{events_schema, events_to_record_batch, Event};
 
 use crate::consumed_proof::{
@@ -2451,6 +2454,7 @@ fn compute_append_deltas(
     gc_batch: &RecordBatch,
     gc_columns: &[String],
     gc_declared: &[String],
+    canonical_time_rollups: bool,
     gc_deltas_enabled: bool,
     gc_table_cap: usize,
     gc_base_cap: usize,
@@ -2477,8 +2481,16 @@ fn compute_append_deltas(
     } else {
         (file_group_counts(gc_batch, &cols, gc_base_cap), None, None)
     };
-    let delta_tb = file_time_buckets(gc_batch, "timestamp", SNAPSHOT_TIME_BUCKET_BASE_NS);
-    let delta_tg = file_time_group_counts(gc_batch, &cols, SNAPSHOT_TIME_BUCKET_BASE_NS);
+    // This historical snapshot format does not identify its time field. A
+    // mapped clock uses the field-bound file footer and positional summaries.
+    let (delta_tb, delta_tg) = if canonical_time_rollups {
+        (
+            file_time_buckets(gc_batch, "timestamp", SNAPSHOT_TIME_BUCKET_BASE_NS),
+            file_time_group_counts(gc_batch, &cols, SNAPSHOT_TIME_BUCKET_BASE_NS),
+        )
+    } else {
+        (None, None)
+    };
     (delta_gc, wide_gc, delta_tb, delta_tg, sketches)
 }
 
@@ -5574,6 +5586,49 @@ fn inverted_index_spec_for_table(
         .unwrap_or_default())
 }
 
+fn table_has_stored_mapping(table: &Table) -> bool {
+    table
+        .metadata()
+        .properties()
+        .contains_key(DOC_MAPPING_PROPERTY_KEY)
+}
+
+fn mapped_writer_fields(table: &Table) -> Result<Option<SearchIndexFields>> {
+    // The catalog synthesizes a mapping for the built-in events table on reads.
+    // Only an actual stored declaration supersedes its historical writer settings.
+    if !table_has_stored_mapping(table) {
+        return Ok(None);
+    }
+    Ok(loaded_table_index_config(table)?.map(|config| config.search_index_fields()))
+}
+
+fn writer_time_field(fields: Option<&SearchIndexFields>) -> &str {
+    fields.map_or("timestamp", |fields| fields.time_field.as_str())
+}
+
+fn configure_search_writer(
+    builder: ParquetWriterBuilder,
+    mapping: Option<&SearchIndexFields>,
+) -> ParquetWriterBuilder {
+    let builder = builder.with_time_bucket_column(writer_time_field(mapping));
+    let Some(fields) = mapping else {
+        return builder;
+    };
+    let previews_enabled = std::env::var("SIGLAKE_PREVIEW_WRITES")
+        .or_else(|_| std::env::var("SIGLAKE_PREVIEW_READS"))
+        .is_ok_and(|v| v == "1");
+    builder.with_search_fields(
+        fields.facet_fields.clone(),
+        fields.time_field.clone(),
+        if previews_enabled {
+            fields.preview_fields.clone()
+        } else {
+            Vec::new()
+        },
+        fields.preview_group_fields.clone(),
+    )
+}
+
 /// Whether ingest-time writes to `table` build the raw-text search indexes
 /// (inverted index, trigram + row-group token blooms, Puffin sidecar) inline,
 /// or defer them to compaction (files gain indexes when they consolidate at
@@ -5642,8 +5697,9 @@ fn native_blooms_enabled() -> bool {
 
 fn mapped_sort_time_encoding() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("SIGLAKE_PARQUET_SORTED_TIME_ENCODING").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| {
+        std::env::var("SIGLAKE_PARQUET_SORTED_TIME_ENCODING").map_or(true, |v| v == "1")
+    })
 }
 
 fn sorted_time_path(schema: &arrow_schema::Schema, order: &[SortingColumn]) -> Option<ColumnPath> {
@@ -5683,11 +5739,20 @@ mod sorted_time_encoding_tests {
     }
 }
 
-fn plain_string_fields_for_table(table: &Table) -> Result<Vec<String>> {
-    if let Some(fields) = loaded_table_index_config(table)?
-        .and_then(|config| config.doc_mapping.parquet_plain_string_fields)
-    {
-        return Ok(fields);
+fn plain_string_fields_for_table(
+    table: &Table,
+    sample: Option<&RecordBatch>,
+) -> Result<Vec<String>> {
+    if let Some(config) = loaded_table_index_config(table)? {
+        let mapping = &config.doc_mapping;
+        if let Some(fields) = &mapping.parquet_plain_string_fields {
+            return Ok(fields.clone());
+        }
+        if std::env::var("SIGLAKE_PARQUET_AUTO_STRING_ENCODING").is_ok_and(|v| v == "1") {
+            return Ok(sample.map_or_else(Vec::new, |batch| {
+                string_encoding::sample_plain_fields(mapping, batch)
+            }));
+        }
     }
     Ok(std::env::var("SIGLAKE_PARQUET_PLAIN_STRING_FIELDS")
         .unwrap_or_default()
@@ -5735,16 +5800,7 @@ fn siglake_writer_properties(
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
         .set_dictionary_enabled(true)
         .set_data_page_row_count_limit(20_000)
-        .set_max_row_group_row_count(Some(max_row_group_rows))
-        // Datatype-driven encoding for the `timestamp` column (every siglake table
-        // is time-ordered, so it's the leading sort column). A dictionary on a
-        // near-unique nanosecond INT64 is wasted; DELTA_BINARY_PACKED encodes the
-        // small inter-row deltas of a sorted timestamp run far tighter. Dictionary
-        // must be disabled for the column or it takes precedence over the explicit
-        // encoding. Setting properties for a column a table lacks is a harmless
-        // no-op, so this is safe to apply uniformly across tables.
-        .set_column_dictionary_enabled(ColumnPath::from("timestamp"), false)
-        .set_column_encoding(ColumnPath::from("timestamp"), Encoding::DELTA_BINARY_PACKED);
+        .set_max_row_group_row_count(Some(max_row_group_rows));
     // Long, varied strings can compress more tightly as plain values. Apply
     // this choice only to named top-level strings in the current schema.
     for name in plain_string_fields {
@@ -5758,8 +5814,8 @@ fn siglake_writer_properties(
                 .set_column_encoding(path, Encoding::PLAIN);
         }
     }
-    if mapped_sort_time_encoding() {
-        if let Some(path) = sorted_time_path(schema, &sorting_columns) {
+    if let Some(path) = sorted_time_path(schema, &sorting_columns) {
+        if path.parts() == ["timestamp"] || mapped_sort_time_encoding() {
             builder = builder
                 .set_column_dictionary_enabled(path.clone(), false)
                 .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
@@ -5839,8 +5895,7 @@ pub struct FileLayoutMeta {
     pub sort_fields: Vec<String>,
     /// Row count in the file.
     pub row_count: usize,
-    /// Min/max of the `timestamp` column in epoch nanoseconds, when present —
-    /// the file's time window, for catalog-free time pruning.
+    /// Min/max of the leading event-time field in epoch nanoseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ts_min_nanos: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5854,28 +5909,29 @@ impl FileLayoutMeta {
     }
 }
 
-/// Compute the self-describing [`FileLayoutMeta`] JSON for a batch about to be
-/// written to `table`. The batch is already sorted into the table's declared
-/// order at this point, so the `timestamp` window is simply its first/last value
-/// (the required, non-null lead sort column). Returns `None` only if JSON
-/// serialization fails.
-fn file_layout_meta_json(table: &Table, batch: &RecordBatch) -> Option<String> {
+/// Record the declared order and the actual event-time range of a data file.
+/// A nullable clock or descending order still yields the same range.
+fn file_layout_meta_json(table: &Table, batch: &RecordBatch, clock: &str) -> Option<String> {
     let sort_order = table.metadata().default_sort_order();
-    let sort_fields: Vec<String> = table_sort_columns(table, batch.schema().as_ref())
+    let schema = batch.schema();
+    let sort_fields: Vec<String> = table_sort_columns(table, &schema)
         .into_iter()
-        .filter_map(|(idx, _, _)| batch.schema().field(idx).name().clone().into())
+        .map(|(idx, _, _)| schema.field(idx).name().to_owned())
         .collect();
-
-    // Event-time window from the sorted batch's endpoints (ascending, non-null),
-    // read from the exact `timestamp_ns` sibling when the batch carries one so
-    // the recorded window stays nanosecond-exact even though `timestamp` is
-    // microsecond-precise.
-    let time_column = siglake_core::nanos_source_column(batch.schema().as_ref(), "timestamp");
-    let (ts_min_nanos, ts_max_nanos) = match batch.schema().column_with_name(time_column) {
-        Some((idx, _)) if batch.num_rows() > 0 => siglake_core::column_nanos(batch.column(idx))
-            .map(|a| (Some(a.value(0)), Some(a.value(a.len() - 1))))
-            .unwrap_or((None, None)),
-        _ => (None, None),
+    let (ts_min_nanos, ts_max_nanos) = if sort_fields.first().is_some_and(|name| name == clock) {
+        let source = siglake_core::nanos_source_column(&schema, clock);
+        let range = batch.column_by_name(source).and_then(|column| {
+            let scale = siglake_core::nanos_per_value(column.data_type())?;
+            let ticks =
+                arrow::compute::cast(column.as_ref(), &arrow_schema::DataType::Int64).ok()?;
+            let ticks = ticks.as_any().downcast_ref::<arrow_array::Int64Array>()?;
+            let min = arrow::compute::min(ticks)?.checked_mul(scale)?;
+            let max = arrow::compute::max(ticks)?.checked_mul(scale)?;
+            Some((Some(min), Some(max)))
+        });
+        range.unwrap_or_default()
+    } else {
+        (None, None)
     };
 
     let meta = FileLayoutMeta {
@@ -19138,6 +19194,7 @@ impl IcebergContext {
         let gc_batch = batch.clone();
         // The SAME column set the per-file footers use — see `group_count_utf8`.
         let gc_columns: Vec<String> = group_count_columns_for(&batch.schema(), bloom_columns);
+        let canonical_time_rollups = !table_has_stored_mapping(&table);
         // Which of those were DECLARED dimensions, as opposed to inferred from an
         // Arrow type: the two get different cardinality caps in the wide
         // aggregate. See `group_count_cap_for`.
@@ -19158,6 +19215,7 @@ impl IcebergContext {
                 &aggregate_input.value,
                 &gc_columns,
                 &gc_declared,
+                canonical_time_rollups,
                 gc_deltas_enabled,
                 gc_table_cap,
                 gc_base_cap,
@@ -20211,7 +20269,7 @@ impl IcebergContext {
         }
         let batch = align_batch_to_table_schema(table, batch)?;
         let batch = sort_batch_to_table_order(table, batch)?;
-        let plain_strings = plain_string_fields_for_table(table)?;
+        let plain_strings = plain_string_fields_for_table(table, Some(&batch))?;
         let plain_strings = plain_strings.as_slice();
         let sorting_columns = table_sorting_columns(table, batch.schema().as_ref());
         let location_gen = DefaultLocationGenerator::new(table.metadata())
@@ -20256,13 +20314,18 @@ impl IcebergContext {
         } else {
             (Vec::new(), index_spec)
         };
-        let configure_writer = |builder: ParquetWriterBuilder| match &segmented_sink {
-            Some(sink) => builder.with_segmented_index(
-                segmented_columns.clone(),
-                self.segmented_index_block_bytes(),
-                Arc::clone(sink),
-            ),
-            None => builder,
+        let mapped_fields = mapped_writer_fields(table)?;
+        let time_field = writer_time_field(mapped_fields.as_ref());
+        let configure_writer = |builder: ParquetWriterBuilder| {
+            let builder = configure_search_writer(builder, mapped_fields.as_ref());
+            match &segmented_sink {
+                Some(sink) => builder.with_segmented_index(
+                    segmented_columns.clone(),
+                    self.segmented_index_block_bytes(),
+                    Arc::clone(sink),
+                ),
+                None => builder,
+            }
         };
         let footer_only_limit = (rewrite_gen > 0 && !self.index_rebuild_enabled())
             .then(|| self.index_footer_max_bytes());
@@ -20306,7 +20369,7 @@ impl IcebergContext {
                     row_group_rows,
                     raw_bloom,
                     sorting_columns.clone(),
-                    file_layout_meta_json(table, &batch),
+                    file_layout_meta_json(table, &batch, time_field),
                     footer_indexes,
                     self.native_blooms_enabled(),
                 ),
@@ -20319,8 +20382,7 @@ impl IcebergContext {
             .with_group_count_columns(
                 group_count_columns_for(&batch.schema(), bloom_columns),
                 MAX_GROUP_COUNT_CARDINALITY,
-            )
-            .with_time_bucket_column("timestamp");
+            );
             if let Some((group, value)) = grouped_numeric_pair_for(batch.schema().as_ref()) {
                 parquet_builder = parquet_builder.with_grouped_numeric_pair(group, value);
             }
@@ -20405,7 +20467,7 @@ impl IcebergContext {
                         .record(inv_start.elapsed().as_secs_f64());
                     metrics::histogram!("siglake_write_index_build_seconds", "stage" => "inline")
                         .record(idx_start.elapsed().as_secs_f64());
-                    let layout_meta = file_layout_meta_json(table, &sub);
+                    let layout_meta = file_layout_meta_json(table, &sub, time_field);
                     let rg_start = std::time::Instant::now();
                     let rowgroup_col = if defer_indexes {
                         None
@@ -20434,8 +20496,7 @@ impl IcebergContext {
                     .with_group_count_columns(
                         group_count_columns_for(&sub.schema(), bloom_columns),
                         MAX_GROUP_COUNT_CARDINALITY,
-                    )
-                    .with_time_bucket_column("timestamp");
+                    );
                     if let Some((group, value)) = grouped_numeric_pair_for(sub.schema().as_ref()) {
                         parquet_builder = parquet_builder.with_grouped_numeric_pair(group, value);
                     }
@@ -22659,14 +22720,13 @@ impl IcebergContext {
         let arrow_schema =
             iceberg::arrow::schema_to_arrow_schema(table.metadata().current_schema())
                 .context("current schema to arrow")?;
-        let ts_col = arrow_schema
-            .index_of("timestamp")
-            .map_err(|_| anyhow::anyhow!("recluster streaming requires a `timestamp` column"))?;
+        let mapped_fields = mapped_writer_fields(table)?;
+        let time_name = writer_time_field(mapped_fields.as_ref());
+        let ts_col = arrow_schema.index_of(time_name).with_context(|| {
+            format!("recluster streaming requires the event-time field {time_name}")
+        })?;
         let merge_col = arrow_schema
-            .index_of(siglake_core::nanos_source_column(
-                &arrow_schema,
-                "timestamp",
-            ))
+            .index_of(siglake_core::nanos_source_column(&arrow_schema, time_name))
             .unwrap_or(ts_col);
         let lead = table
             .metadata()
@@ -22681,7 +22741,7 @@ impl IcebergContext {
                     .current_schema()
                     .field_by_id(f.source_id)
                     .map(|sf| sf.name.as_str());
-                if lead_name != Some("timestamp") {
+                if lead_name != Some(time_name) {
                     anyhow::bail!(
                         "recluster streaming requires a timestamp-led sort order, got {lead_name:?}"
                     );
@@ -22845,7 +22905,7 @@ impl IcebergContext {
         let mut parquet_builder = ParquetWriterBuilder::new(
             siglake_writer_properties(
                 arrow_schema.as_ref(),
-                &plain_string_fields_for_table(table)?,
+                &plain_string_fields_for_table(table, sample)?,
                 bloom_columns,
                 row_group_rows,
                 None,
@@ -22857,12 +22917,13 @@ impl IcebergContext {
             table.metadata().current_schema().clone(),
         );
         if with_footers {
-            parquet_builder = parquet_builder
-                .with_group_count_columns(
+            parquet_builder = configure_search_writer(
+                parquet_builder.with_group_count_columns(
                     group_count_columns_for(&arrow_schema, bloom_columns),
                     MAX_GROUP_COUNT_CARDINALITY,
-                )
-                .with_time_bucket_column("timestamp");
+                ),
+                mapped_writer_fields(table)?.as_ref(),
+            );
             if let Some((group, value)) = grouped_numeric_pair_for(arrow_schema.as_ref()) {
                 parquet_builder = parquet_builder.with_grouped_numeric_pair(group, value);
             }
@@ -24003,8 +24064,10 @@ impl IcebergContext {
         // event-time from its manifest upper bound — the per-partition age signal
         // that drives age-tiered output sizing. Absent (non-time table) ⇒ no
         // age-tiering, everything uses the recent target.
-        let ts_field_id =
-            TimeBoundField::resolve(pass_table.metadata().current_schema(), "timestamp");
+        let ts_field_id = TimeBoundField::resolve(
+            pass_table.metadata().current_schema(),
+            writer_time_field(mapped_writer_fields(&pass_table)?.as_ref()),
+        );
         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
 
         // Group ALL files by partition value (the undersized cut is applied
@@ -24273,8 +24336,10 @@ impl IcebergContext {
         metrics::gauge!("siglake_table_live_data_files", "table" => table_label.clone())
             .set(file_count as f64);
 
-        let ts_field_id =
-            TimeBoundField::resolve(pass_table.metadata().current_schema(), "timestamp");
+        let ts_field_id = TimeBoundField::resolve(
+            pass_table.metadata().current_schema(),
+            writer_time_field(mapped_writer_fields(&pass_table)?.as_ref()),
+        );
         // WS-7 backfill: the promoted columns' field ids resolved BY NAME from
         // the live schema (a migrated table's ids are catalog-assigned, not
         // the fresh-table 8+i). Files whose manifest entry lacks any of these
@@ -25248,8 +25313,10 @@ impl IcebergContext {
 
             // Leading-edge small-file SLI: needs each file's newest event time
             // from the manifest upper bound. Same loaded table as the walk.
-            let ts_field_id =
-                TimeBoundField::resolve(table.metadata().current_schema(), "timestamp");
+            let ts_field_id = TimeBoundField::resolve(
+                table.metadata().current_schema(),
+                writer_time_field(mapped_writer_fields(&table)?.as_ref()),
+            );
             if let Some(fid) = ts_field_id {
                 let (mut le_files, mut le_bytes) = (0u64, 0u64);
                 for f in &files {
@@ -36634,6 +36701,110 @@ mod streaming_recluster_tests {
             ts, expected,
             "merged output is globally time-sorted, no loss/dupe"
         );
+    }
+
+    #[tokio::test]
+    async fn mapped_clock_survives_append_and_streaming_recluster() -> Result<()> {
+        use arrow_array::{Int64Array, StringArray, TimestampMicrosecondArray};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let tmp = tempfile::tempdir()?;
+        let ice = IcebergContext::open(tmp.path()).await?;
+        let config: IndexConfig = serde_json::from_value(serde_json::json!({
+            "index_id": "mapped-clock",
+            "doc_mapping": {
+                "timestamp_field": "CapturedAt",
+                "field_mappings": [
+                    {"name":"timestamp_ns","type":"long"},
+                    {"name":"timestamp","type":"text","tokenizer":"raw"},
+                    {"name":"CapturedAt","type":"datetime","required":true}
+                ]
+            }
+        }))?;
+        let ident = ice.create_index(&config).await?;
+        for times in [[240_000_000, 60_000_000], [180_000_000, 120_000_000]] {
+            let batch = RecordBatch::try_new(
+                config.to_arrow_schema(),
+                vec![
+                    Arc::new(Int64Array::from(vec![99, -77])),
+                    Arc::new(StringArray::from(vec!["decoy", "same"])),
+                    Arc::new(
+                        TimestampMicrosecondArray::from(times.to_vec())
+                            .with_timezone(siglake_core::TIMESTAMP_TZ),
+                    ),
+                    Arc::new(StringArray::new_null(2)),
+                ],
+            )?;
+            ice.append_to_table(&ident, batch, &[]).await?;
+        }
+        let table = ice.catalog().load_table(&ident).await?;
+        let inputs = ice.live_data_files(&ident).await?;
+        assert_eq!(inputs.len(), 2);
+        let (outputs, count, _) = ice
+            .merge_files_streaming(
+                &table,
+                &inputs,
+                &[],
+                1,
+                IcebergContext::recluster_merge_fanin(),
+                &ReclusterMergeOptions::default(),
+                None,
+            )
+            .await?;
+        assert_eq!(count, 4);
+        for (files, merged) in [(&inputs, false), (&outputs, true)] {
+            let mut values = Vec::new();
+            for data in files {
+                let bytes = table.file_io().new_input(data.file_path())?.read().await?;
+                let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+                let kvs = reader
+                    .metadata()
+                    .file_metadata()
+                    .key_value_metadata()
+                    .unwrap();
+                assert!(!kvs
+                    .iter()
+                    .any(|kv| kv.key == siglake_bloom::TIME_BUCKETS_KV_KEY));
+                let raw = kvs
+                    .iter()
+                    .find(|kv| kv.key == siglake_bloom::MAPPED_TIME_BUCKETS_KV_KEY)
+                    .and_then(|kv| kv.value.as_deref())
+                    .expect("mapped time footer");
+                let footer: serde_json::Value = serde_json::from_str(raw)?;
+                let id = table
+                    .metadata()
+                    .current_schema()
+                    .field_id_by_name("CapturedAt")
+                    .unwrap();
+                assert_eq!(footer["field_id"], id);
+                assert_eq!(footer["field"], "CapturedAt");
+                let mut physical = BTreeMap::new();
+                for batch in reader.build()? {
+                    let batch = batch?;
+                    let times =
+                        siglake_core::column_nanos(batch.column_by_name("CapturedAt").unwrap())
+                            .unwrap();
+                    for &time in times.values() {
+                        *physical.entry(time.to_string()).or_insert(0u64) += 1;
+                        values.push(time);
+                    }
+                }
+                assert_eq!(footer["buckets"], serde_json::to_value(physical)?);
+            }
+            if !merged {
+                values.sort_unstable();
+            }
+            assert_eq!(
+                values,
+                [
+                    60_000_000_000i64,
+                    120_000_000_000,
+                    180_000_000_000,
+                    240_000_000_000
+                ]
+            );
+        }
+        Ok(())
     }
 
     /// Read `(timestamp, raw)` rows back from data files, in file+row order —

@@ -43,6 +43,7 @@ struct StreamWriter<'a> {
     schema: SchemaRef,
     bloom: Vec<String>,
     group_columns: Vec<String>,
+    search_fields: Option<SearchIndexFields>,
     indexed: bool,
     index_columns: Vec<SegmentedIndexColumn>,
     sink: Arc<SegmentedIndexSink>,
@@ -112,6 +113,7 @@ impl<'a> StreamWriter<'a> {
             schema,
             bloom,
             group_columns,
+            search_fields: table_has_stored_mapping(table).then(|| config.search_index_fields()),
             indexed,
             index_columns,
             sink: Default::default(),
@@ -153,7 +155,7 @@ impl<'a> StreamWriter<'a> {
         let bloom = self.bloom.iter().map(String::as_str).collect::<Vec<_>>();
         let props = siglake_writer_properties(
             self.schema.as_ref(),
-            &plain_string_fields_for_table(self.table)?,
+            &plain_string_fields_for_table(self.table, Some(sample))?,
             &bloom,
             sampled_row_bytes(sample).map_or_else(
                 || target_row_group_rows_with_target(None, self.ice.target_row_group_bytes()),
@@ -168,8 +170,8 @@ impl<'a> StreamWriter<'a> {
         let mut builder =
             ParquetWriterBuilder::new(props, self.table.metadata().current_schema().clone())
                 .with_sort_order_id(self.table.metadata().default_sort_order().order_id as i32)
-                .with_group_count_columns(self.group_columns.clone(), MAX_GROUP_COUNT_CARDINALITY)
-                .with_time_bucket_column("timestamp");
+                .with_group_count_columns(self.group_columns.clone(), MAX_GROUP_COUNT_CARDINALITY);
+        builder = configure_search_writer(builder, self.search_fields.as_ref());
         if let Some((group, value)) = grouped_numeric_pair_for(&self.schema) {
             builder = builder.with_grouped_numeric_pair(group, value);
         }
@@ -250,6 +252,7 @@ impl<'a> StreamWriter<'a> {
         let batch =
             sort_batch_to_table_order(self.table, align_batch_to_table_schema(self.table, batch)?)?;
         let rows = batch.num_rows();
+        let canonical_time_rollups = self.search_fields.is_none();
         let aggregate_batch = batch.clone();
         let cols = self.group_columns.clone();
         let declared = self.bloom.clone();
@@ -258,7 +261,16 @@ impl<'a> StreamWriter<'a> {
         let base = self.ice.base_group_count_cardinality();
         let m = self.ice.group_count_sketch_counters();
         let aggregates = tokio::task::spawn_blocking(move || {
-            compute_append_deltas(&aggregate_batch, &cols, &declared, enabled, cap, base, m)
+            compute_append_deltas(
+                &aggregate_batch,
+                &cols,
+                &declared,
+                canonical_time_rollups,
+                enabled,
+                cap,
+                base,
+                m,
+            )
         });
         let parts = match &self.splitter {
             Some(splitter) => split_sorted_write_batch(self.table, splitter, &batch)?
