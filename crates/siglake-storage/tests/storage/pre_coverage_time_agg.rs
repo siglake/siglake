@@ -105,6 +105,47 @@ async fn seed(dir: &std::path::Path, appends: i64, per_append: i64) -> Arc<Icebe
     ice
 }
 
+#[tokio::test]
+async fn incompatible_clock_append_invalidates_prior_legacy_coverage() {
+    use arrow_array::{Int64Array, RecordBatch};
+    let tmp = tempfile::tempdir().unwrap();
+    let ice = open(tmp.path()).await;
+    let config = index_config();
+    let ident = ice.create_index(&config).await.unwrap();
+    append(&ice, &config, 0, 2, 1).await;
+    let window = TimeBounds {
+        start: Some(base_time()),
+        end: Some(base_time() + Duration::hours(1)),
+    };
+    assert_eq!(
+        ice.windowed_count(INDEX, window, None).await.unwrap(),
+        Some(2)
+    );
+    let mut event = Event::now("incompatible");
+    event.timestamp = base_time() + Duration::seconds(2);
+    let carrier = siglake_core::events_to_record_batch(&[event]).unwrap();
+    let batch = siglake_core::mapping::map_carrier_batch(&carrier, &config).unwrap();
+    let mut values = batch.columns().to_vec();
+    values[batch
+        .schema()
+        .index_of(siglake_core::TIMESTAMP_NS_COLUMN)
+        .unwrap()] = Arc::new(Int64Array::from(vec![0]));
+    ice.append_to_table(
+        &ident,
+        RecordBatch::try_new(batch.schema(), values).unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+    let side = read_side(tmp.path());
+    assert_eq!(side.time_buckets.unwrap().total(), 2);
+    assert_eq!(
+        side.time_group_counts.unwrap().column_total("sourcetype"),
+        Some(2)
+    );
+    assert_eq!(ice.windowed_count(INDEX, window, None).await.unwrap(), None);
+}
+
 /// The one incarnation directory holding this table's aggregate artifacts,
 /// found rather than hardcoded (the layout is `aggregate_prefix_rel_path`).
 fn aggregate_dir(root: &std::path::Path) -> std::path::PathBuf {
