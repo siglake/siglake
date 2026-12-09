@@ -92,6 +92,7 @@ cfg_if! {
 cfg_if! {
     if #[cfg(feature = "opendal-s3")] {
         mod s3;
+        mod s3_observability;
         pub use s3::*;
     }
 }

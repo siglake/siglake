@@ -204,7 +204,11 @@ fn s3_config_build(
         builder = builder.credential_provider_chain(chain);
     }
 
-    Ok(Operator::new(builder).map_err(from_opendal_error)?.finish())
+    let operator = Operator::new(builder).map_err(from_opendal_error)?.finish();
+    if std::env::var("SIGLAKE_S3_HTTP_METRICS").is_ok_and(|value| is_truthy(&value)) {
+        return Ok(crate::s3_observability::observe(operator));
+    }
+    Ok(operator)
 }
 
 /// Custom AWS credential loader.

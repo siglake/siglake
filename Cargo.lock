@@ -3358,6 +3358,7 @@ dependencies = [
  "bytes",
  "cfg-if",
  "futures",
+ "http",
  "iceberg",
  "metrics",
  "opendal",
