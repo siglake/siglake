@@ -18,6 +18,11 @@
 - The stored integer timestamp preserves nanoseconds alongside the SQL
   microsecond timestamp. The benchmark uses bulk imports. Sustained OTLP/WAL
   throughput and agent-trace retrieval have separate qualification workloads.
+- Statistics packing now splits large per-file index summaries into bounded
+  Puffin blocks. Upgrade every query reader before running
+  `pack-table-statistics` on an existing, partially packed table. Older readers
+  can still return exact results after this maintenance, but may fetch many
+  more index blocks. Reverting a reader after maintenance has the same cost.
 
 - **Full-text search diagnostics:**
   `search_analyze(text, analyzer)` returns the legacy analyzer's tokens and
