@@ -14,8 +14,18 @@ use tower::ServiceExt;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn authenticated_compressed_groups_are_durable_and_replayable() -> Result<()> {
-    // This integration binary only contains this single environment-configured server.
-    std::env::set_var("SIGLAKE_BULK_HTTP_INGEST", "1");
+    if std::env::var("SIGLAKE_BULK_HTTP_INGEST").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "authenticated_compressed_groups_are_durable_and_replayable",
+                "--nocapture",
+            ])
+            .env("SIGLAKE_BULK_HTTP_INGEST", "1")
+            .status()?;
+        assert!(status.success(), "bulk import integration test failed");
+        return Ok(());
+    }
     let tmp = tempfile::tempdir()?;
     let ice = Arc::new(
         IcebergContext::open(&tmp.path().join("warehouse"))
