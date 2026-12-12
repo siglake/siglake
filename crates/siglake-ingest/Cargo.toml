@@ -23,7 +23,7 @@ axum = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
 metrics = { workspace = true }
-opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "gen-tonic-messages", "logs", "trace", "with-serde"] }
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic", "gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 prost = "0.14"
 serde = { workspace = true }
 serde_json = { workspace = true }
