@@ -20,6 +20,9 @@ use siglake_core::index_config::{
     DocMapping, FieldMapping, FieldType, IndexConfig, MappingMode, RetentionPolicy,
     DOC_MAPPING_PROPERTY_KEY,
 };
+use siglake_core::metric_samples::{
+    METRIC_EXEMPLARS_TABLE, METRIC_HISTOGRAMS_TABLE, METRIC_POINTS_TABLE,
+};
 use thiserror::Error;
 
 use crate::iceberg::{
@@ -956,7 +959,10 @@ fn reject_reserved_index_id(index_id: &str) -> Result<()> {
 /// consumer that writes them, so reserving their names would prevent that
 /// consumer from creating its own tables. Only siglake's own remain.
 fn is_reserved_index_id(index_id: &str) -> bool {
-    matches!(index_id, QUERY_AUDIT_TABLE)
+    matches!(
+        index_id,
+        QUERY_AUDIT_TABLE | METRIC_POINTS_TABLE | METRIC_HISTOGRAMS_TABLE | METRIC_EXEMPLARS_TABLE
+    )
 }
 
 pub(crate) fn index_config_from_table(
@@ -1326,6 +1332,18 @@ mod tests {
     use crate::iceberg::test_catalog::TestCatalog;
     use arrow_array::{RecordBatch, StringArray, TimestampMicrosecondArray};
     use siglake_core::index_config::{DocMapping, FieldMapping, FieldType, MappingMode};
+
+    #[test]
+    fn metric_table_names_are_reserved_index_ids() {
+        for name in [
+            QUERY_AUDIT_TABLE,
+            METRIC_POINTS_TABLE,
+            METRIC_HISTOGRAMS_TABLE,
+            METRIC_EXEMPLARS_TABLE,
+        ] {
+            assert!(is_reserved_index_id(name), "{name}");
+        }
+    }
 
     fn parquet_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut files = Vec::new();

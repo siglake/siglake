@@ -4,6 +4,8 @@
 
 - **OTLP metrics decoding:** metric exports decode into typed points while the
   HTTP and gRPC metric ingest methods remain unavailable.
+- **Metric sample layout:** reserve `metric_points`, `metric_histograms`, and
+  `metric_exemplars` for the code-declared metric storage schemas.
 - **OTLP log attributes:** a non-string `sourcetype` or `index` record
   attribute is kept in `attributes` instead of being dropped.
 

@@ -10,6 +10,7 @@ pub mod audit_schema;
 mod build_info;
 pub mod index_config;
 pub mod mapping;
+pub mod metric_samples;
 pub mod metric_series;
 pub mod metrics;
 pub mod oidc;
