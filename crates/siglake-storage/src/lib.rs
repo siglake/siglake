@@ -15,6 +15,9 @@ pub mod consumed_proof;
 pub mod iceberg;
 pub mod index_manager;
 pub mod merge;
+// Declared ahead of the table-creation slice; this task's tests are its first caller.
+#[allow(dead_code)]
+mod metric_layout;
 pub mod numeric_topk;
 mod query_provider;
 mod rebuild_spool;
