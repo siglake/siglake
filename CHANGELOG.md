@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **OTLP metrics decoding:** metric exports decode into typed points while the
+  HTTP and gRPC metric ingest methods remain unavailable.
+- **Metric sample layout:** reserve `metric_points`, `metric_histograms`, and
+  `metric_exemplars` for the code-declared metric storage schemas.
+
 ## 0.5.0
 
 - Managed tables can bind search, time and tag roles to their physical fields.

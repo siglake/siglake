@@ -4241,7 +4241,7 @@ mod attributes_compression_tests {
 /// both the physical row sort ([`sort_batch_to_table_order`]) and the Parquet
 /// `SortingColumn` footer metadata — so "declared order == on-disk order" holds
 /// for every write path by construction.
-fn table_sort_columns(
+pub(crate) fn table_sort_columns(
     table: &Table,
     arrow_schema: &arrow_schema::Schema,
 ) -> Vec<(usize, bool, bool)> {
@@ -4411,7 +4411,7 @@ fn align_batch_to_table_schema(table: &Table, batch: RecordBatch) -> Result<Reco
 /// [`IcebergContext::write_batch_to_data_files`]) so data is physically
 /// time-ordered on disk regardless of which path wrote it. No declared sort (or
 /// an empty/transform-only one) returns the batch untouched.
-fn sort_batch_to_table_order(table: &Table, batch: RecordBatch) -> Result<RecordBatch> {
+pub(crate) fn sort_batch_to_table_order(table: &Table, batch: RecordBatch) -> Result<RecordBatch> {
     let cols = table_sort_columns(table, batch.schema().as_ref());
     if cols.is_empty() {
         return Ok(batch);

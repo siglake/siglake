@@ -53,11 +53,13 @@ each microsecond and truncating to any coarser unit is visible.
 engines: every arm there answers the nanosecond triple correctly and fails only
 on the timestamp.
 
-## Order: event time ascending, plus the exact-nanosecond tiebreak
+## Order: event time ascending, with a declared metric exception
 
-Every table sorts by its event-time column **ascending**, with no *dimensional*
-secondary key. Tables that carry the exact-nanosecond sibling `timestamp_ns`
-(the 2026-09-06 timestamp contract) add it as a second ascending key:
+Event tables sort by their event-time column **ascending**, with no
+*dimensional* secondary key. Tables that carry the exact-nanosecond sibling
+`timestamp_ns` (the 2026-09-06 timestamp contract) add it as a second ascending
+key. The three metric sample tables are the declared exception: series leads
+their order so a series range stays clustered.
 
 | table | sort columns |
 |---|---|
@@ -67,6 +69,13 @@ secondary key. Tables that carry the exact-nanosecond sibling `timestamp_ns`
 | `episodes` | `started_at` |
 | `episode_events` | `added_at` |
 | `query_audit` | `timestamp` |
+| `metric_points` | `series_key`, `timestamp`, `timestamp_ns` |
+| `metric_histograms` | `series_key`, `timestamp`, `timestamp_ns` |
+| `metric_exemplars` | `series_key`, `timestamp`, `timestamp_ns` |
+
+The metric partition, order, pruning behavior, and the paths that refuse a
+series-led order are specified in
+[`DESIGN_metric_sample_layout.md`](DESIGN_metric_sample_layout.md).
 
 **Why ASC:** matches the WAL append order (so the write-time sort is near-identity
 on the common in-order case), matches external-tool / TSDB convention

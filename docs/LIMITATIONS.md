@@ -7,6 +7,12 @@ moved here from the README on 2026-09-15; the docs site's
 user-facing summary of the same list. The mechanisms named below are described
 in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
+- **Customer metric exports are refused at the protocol boundary.** The typed
+  OTLP metrics decoder preserves point kinds, values, attributes and exemplars,
+  but `POST /v1/metrics` returns `404` and `MetricsService.Export` remains
+  `UNIMPLEMENTED`. The following #8468 slices add the route, per-tenant budgets,
+  acknowledgement boundary and replay evidence before metrics ingest is
+  admitted.
 - **Some OTLP context remains outside the log compatibility representation.**
   Log resource entity references are not stored. A scope name by itself keeps
   its previous behavior — it supplies `source` only when `service.name` is

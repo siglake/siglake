@@ -11,6 +11,8 @@ mod build_info;
 pub use siglake_bloom::full_text;
 pub mod index_config;
 pub mod mapping;
+pub mod metric_samples;
+pub mod metric_series;
 pub mod metrics;
 pub mod oidc;
 /// On-demand CPU/heap/runtime profiling routes. Compiled only under the

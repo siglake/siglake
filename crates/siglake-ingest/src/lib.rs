@@ -88,6 +88,7 @@ pub mod backpressure;
 pub mod mem_guard;
 pub mod openapi_dto;
 pub mod otlp;
+pub mod otlp_metrics;
 pub mod otlp_traces;
 pub mod rate_limit;
 
