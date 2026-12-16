@@ -1457,7 +1457,26 @@ fn field_type_matches(actual: &FieldType, expected: ExpectedFieldType) -> bool {
     )
 }
 
+/// Parses the `tags` query parameter: a JSON object (starts with `{`) or
+/// Jaeger's comma-separated `key:value` form. Each pair splits on the first
+/// `:`, so values may contain colons; empty segments are skipped.
 fn parse_tags(raw: &str) -> Result<Vec<(String, String)>, ApiError> {
+    let raw = raw.trim();
+    if !raw.starts_with('{') {
+        return raw
+            .split(',')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| match pair.split_once(':') {
+                Some((key, value)) if !key.trim().is_empty() => {
+                    Ok((key.trim().to_string(), value.trim().to_string()))
+                }
+                _ => Err(ApiError::bad_request(format!(
+                    "invalid tags: expected `key:value`, got `{pair}`"
+                ))),
+            })
+            .collect();
+    }
     let value: Value = serde_json::from_str(raw)
         .map_err(|e| ApiError::bad_request(format!("invalid tags JSON: {e}")))?;
     let object = value.as_object().ok_or_else(|| {
@@ -3348,5 +3367,50 @@ mod tests {
             .await
             .expect("300 spans against a 300-row budget");
         assert_eq!(rows.len(), 300, "the trace came back short");
+    }
+
+    #[test]
+    fn parse_tags_accepts_jaeger_comma_separated_form() {
+        let tags = parse_tags("http.status_code:500,region:eu").unwrap();
+        assert_eq!(
+            tags,
+            vec![
+                ("http.status_code".to_string(), "500".to_string()),
+                ("region".to_string(), "eu".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_tags_keeps_colons_in_value_and_trims_whitespace() {
+        let tags = parse_tags(" url:https://example.com:8443/v1 , region : eu ").unwrap();
+        assert_eq!(
+            tags,
+            vec![
+                ("url".to_string(), "https://example.com:8443/v1".to_string()),
+                ("region".to_string(), "eu".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_tags_still_accepts_json_object() {
+        let mut tags = parse_tags(r#"{"http.status_code":"500","error":true}"#).unwrap();
+        tags.sort();
+        assert_eq!(
+            tags,
+            vec![
+                ("error".to_string(), "true".to_string()),
+                ("http.status_code".to_string(), "500".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_tags_rejects_malformed_pairs() {
+        for raw in ["region", ":eu", "a:b,region", "[1,2]", "{not json"] {
+            let err = parse_tags(raw).expect_err(raw);
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{raw}: {}", err.msg);
+        }
     }
 }
