@@ -8899,6 +8899,24 @@ struct ColumnRef {
     data_type: DataType,
 }
 
+/// Result of converting a DataFusion filter expression to an Iceberg predicate.
+enum ConvertedPredicate {
+    /// Matches the same rows as the DataFusion expression; safe to negate.
+    Exact(Predicate),
+    /// Implied by the DataFusion expression (e.g. an unconvertible `AND`
+    /// operand was dropped, or `LIKE` semantics differ); safe to push down,
+    /// unsound to negate under `NOT`.
+    Implied(Predicate),
+}
+
+impl ConvertedPredicate {
+    fn into_predicate(self) -> Predicate {
+        match self {
+            Self::Exact(predicate) | Self::Implied(predicate) => predicate,
+        }
+    }
+}
+
 struct PredicateConverter<'a> {
     schema: &'a ArrowSchemaRef,
     now: DateTime<Utc>,
@@ -8920,33 +8938,36 @@ impl<'a> PredicateConverter<'a> {
     }
 
     fn convert_filter(&self, expr: &Expr) -> Option<Predicate> {
+        self.convert_expr(expr)
+            .map(ConvertedPredicate::into_predicate)
+    }
+
+    fn convert_expr(&self, expr: &Expr) -> Option<ConvertedPredicate> {
         match expr {
             Expr::BinaryExpr(binary) => match binary.op {
                 Operator::And => combine_and(
-                    self.convert_filter(&binary.left),
-                    self.convert_filter(&binary.right),
+                    self.convert_expr(&binary.left),
+                    self.convert_expr(&binary.right),
                 ),
                 Operator::Or => combine_or(
-                    self.convert_filter(&binary.left),
-                    self.convert_filter(&binary.right),
+                    self.convert_expr(&binary.left),
+                    self.convert_expr(&binary.right),
                 ),
                 Operator::Eq
                 | Operator::NotEq
                 | Operator::Lt
                 | Operator::LtEq
                 | Operator::Gt
-                | Operator::GtEq => self.convert_comparison(
-                    &binary.left,
-                    &binary.right,
-                    to_predicate_op(binary.op)?,
-                ),
+                | Operator::GtEq => self
+                    .convert_comparison(&binary.left, &binary.right, to_predicate_op(binary.op)?)
+                    .map(ConvertedPredicate::Exact),
                 _ => None,
             },
             Expr::Between(between) if !between.negated => {
                 let col = self.extract_column(&between.expr)?;
                 let low = self.const_datum_for_expr(&between.low, &col.data_type)?;
                 let high = self.const_datum_for_expr(&between.high, &col.data_type)?;
-                Some(
+                Some(ConvertedPredicate::Exact(
                     Predicate::Binary(BinaryExpression::new(
                         PredicateOperator::GreaterThanOrEq,
                         col.reference.clone(),
@@ -8957,20 +8978,25 @@ impl<'a> PredicateConverter<'a> {
                         col.reference,
                         high,
                     ))),
-                )
+                ))
             }
-            Expr::Not(inner) => self.convert_filter(inner).map(|p| !p),
+            Expr::Not(inner) => match self.convert_expr(inner)? {
+                ConvertedPredicate::Exact(predicate) => Some(ConvertedPredicate::Exact(!predicate)),
+                // Negating an over-approximation narrows it, which would
+                // silently drop matching rows during Iceberg pruning/filtering.
+                ConvertedPredicate::Implied(_) => None,
+            },
             Expr::IsNull(expr) => self.extract_column(expr).map(|col| {
-                Predicate::Unary(UnaryExpression::new(
+                ConvertedPredicate::Exact(Predicate::Unary(UnaryExpression::new(
                     PredicateOperator::IsNull,
                     col.reference,
-                ))
+                )))
             }),
             Expr::IsNotNull(expr) => self.extract_column(expr).map(|col| {
-                Predicate::Unary(UnaryExpression::new(
+                ConvertedPredicate::Exact(Predicate::Unary(UnaryExpression::new(
                     PredicateOperator::NotNull,
                     col.reference,
-                ))
+                )))
             }),
             Expr::InList(inlist) if !inlist.negated => {
                 let col = self.extract_column(&inlist.expr)?;
@@ -8979,7 +9005,7 @@ impl<'a> PredicateConverter<'a> {
                     .iter()
                     .map(|expr| self.const_datum_for_expr(expr, &col.data_type))
                     .collect::<Option<Vec<_>>>()?;
-                Some(col.reference.is_in(datums))
+                Some(ConvertedPredicate::Exact(col.reference.is_in(datums)))
             }
             Expr::Like(Like {
                 negated,
@@ -8995,11 +9021,12 @@ impl<'a> PredicateConverter<'a> {
                 };
                 if pattern.ends_with('%') && !pattern[..pattern.len() - 1].contains(['%', '_']) {
                     let prefix = Datum::string(pattern[..pattern.len() - 1].to_string());
-                    Some(if *negated {
+                    let predicate = if *negated {
                         col.reference.not_starts_with(prefix)
                     } else {
                         col.reference.starts_with(prefix)
-                    })
+                    };
+                    Some(ConvertedPredicate::Implied(predicate))
                 } else {
                     None
                 }
@@ -9070,18 +9097,36 @@ impl<'a> PredicateConverter<'a> {
     }
 }
 
-fn combine_and(left: Option<Predicate>, right: Option<Predicate>) -> Option<Predicate> {
+fn combine_and(
+    left: Option<ConvertedPredicate>,
+    right: Option<ConvertedPredicate>,
+) -> Option<ConvertedPredicate> {
     match (left, right) {
-        (Some(left), Some(right)) => Some(left.and(right)),
-        (Some(left), None) => Some(left),
-        (None, Some(right)) => Some(right),
+        (Some(ConvertedPredicate::Exact(left)), Some(ConvertedPredicate::Exact(right))) => {
+            Some(ConvertedPredicate::Exact(left.and(right)))
+        }
+        (Some(left), Some(right)) => Some(ConvertedPredicate::Implied(
+            left.into_predicate().and(right.into_predicate()),
+        )),
+        // Dropping an unconvertible conjunct widens `A AND B` to `A`.
+        (Some(kept), None) | (None, Some(kept)) => {
+            Some(ConvertedPredicate::Implied(kept.into_predicate()))
+        }
         (None, None) => None,
     }
 }
 
-fn combine_or(left: Option<Predicate>, right: Option<Predicate>) -> Option<Predicate> {
+fn combine_or(
+    left: Option<ConvertedPredicate>,
+    right: Option<ConvertedPredicate>,
+) -> Option<ConvertedPredicate> {
     match (left, right) {
-        (Some(left), Some(right)) => Some(left.or(right)),
+        (Some(ConvertedPredicate::Exact(left)), Some(ConvertedPredicate::Exact(right))) => {
+            Some(ConvertedPredicate::Exact(left.or(right)))
+        }
+        (Some(left), Some(right)) => Some(ConvertedPredicate::Implied(
+            left.into_predicate().or(right.into_predicate()),
+        )),
         _ => None,
     }
 }
@@ -10499,6 +10544,102 @@ mod tests {
         assert_eq!(
             pushdown_kind(&mixed_and, &schema, &tokenizers, &HashMap::new()).unwrap(),
             TableProviderFilterPushDown::Inexact
+        );
+    }
+
+    #[test]
+    fn predicate_converter_never_negates_implied_predicates() {
+        let schema = pushdown_test_schema();
+        let tokenizers = HashMap::new();
+        let converter = PredicateConverter::new(&schema);
+
+        let eq_host = col("host").eq(lit("us-east-2"));
+        let eq_status = col("status").eq(lit(200_i64));
+        let unconvertible_missing = col("missing").eq(lit("x"));
+        let unconvertible_like = Expr::Like(Like {
+            negated: false,
+            expr: Box::new(col("raw")),
+            pattern: Box::new(lit("%bad%")),
+            escape_char: None,
+            case_insensitive: false,
+        });
+
+        // `A AND <unconvertible>` drops `<unconvertible>`, leaving an implied predicate;
+        // negating that under `NOT` would narrow the filter and drop matching rows.
+        for unconvertible in [&unconvertible_missing, &unconvertible_like] {
+            let not_partial_and = eq_host.clone().and(unconvertible.clone()).not();
+            assert_eq!(
+                converter.convert_filter(&not_partial_and),
+                None,
+                "NOT over a partially converted AND must not push down a narrowed negation"
+            );
+            assert_eq!(
+                pushdown_kind(&not_partial_and, &schema, &tokenizers, &HashMap::new()).unwrap(),
+                TableProviderFilterPushDown::Unsupported
+            );
+        }
+
+        // `OR` with an unconvertible operand returns `None`, which makes the enclosing `AND`
+        // implied and therefore also unsafe to negate.
+        let not_nested_or = eq_host
+            .clone()
+            .and(eq_status.clone().or(unconvertible_missing.clone()))
+            .not();
+        assert_eq!(converter.convert_filter(&not_nested_or), None);
+        assert_eq!(
+            pushdown_kind(&not_nested_or, &schema, &tokenizers, &HashMap::new()).unwrap(),
+            TableProviderFilterPushDown::Unsupported
+        );
+
+        // `LIKE` is `Implied`, so `Expr::Not(Like)` must not negate `starts_with`
+        // (unlike `Expr::Like { negated: true }`, which directly produces `NotStartsWith`).
+        let prefix_like = Expr::Like(Like {
+            negated: false,
+            expr: Box::new(col("host")),
+            pattern: Box::new(lit("us-%")),
+            escape_char: None,
+            case_insensitive: false,
+        });
+        assert_eq!(
+            converter.convert_filter(&Expr::Not(Box::new(prefix_like.clone()))),
+            None
+        );
+        assert_eq!(
+            converter.convert_filter(&prefix_like.not()),
+            Some(Reference::new("host").not_starts_with(Datum::string("us-")))
+        );
+
+        // An outer `AND` can still keep the safe sibling (`status = 200`), marked `Inexact`,
+        // while dropping the unsafe `NOT (...)` subtree.
+        let safe_outer_and = eq_status
+            .clone()
+            .and(eq_host.clone().and(unconvertible_missing).not());
+        assert_eq!(
+            converter.convert_filter(&safe_outer_and),
+            Some(Reference::new("status").equal_to(Datum::long(200)))
+        );
+        assert_eq!(
+            pushdown_kind(&safe_outer_and, &schema, &tokenizers, &HashMap::new()).unwrap(),
+            TableProviderFilterPushDown::Inexact
+        );
+
+        // Because `safe_outer_and` dropped a conjunct, it is itself `Implied` and must not
+        // be negated by an enclosing `NOT`.
+        assert_eq!(converter.convert_filter(&safe_outer_and.not()), None);
+
+        // Both operands exact -> `NOT (A AND B)` stays exact and still negates.
+        let not_exact_and = eq_host.and(eq_status).not();
+        assert_eq!(
+            converter.convert_filter(&not_exact_and),
+            Some(
+                !(Reference::new("host")
+                    .equal_to(Datum::string("us-east-2"))
+                    .and(Reference::new("status").equal_to(Datum::long(200))))
+            )
+        );
+        assert_eq!(
+            pushdown_kind(&not_exact_and, &schema, &tokenizers, &HashMap::new()).unwrap(),
+            TableProviderFilterPushDown::Exact
         );
     }
 

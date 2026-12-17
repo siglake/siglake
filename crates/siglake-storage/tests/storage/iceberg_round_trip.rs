@@ -692,6 +692,109 @@ async fn like_and_match_terms_filters_stay_inexact() {
 }
 
 #[tokio::test]
+async fn not_over_partial_conjunction_does_not_drop_matching_rows() {
+    use chrono::{Duration, NaiveTime, TimeZone, Utc};
+    use datafusion::logical_expr::TableProviderFilterPushDown;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{col, lit, not};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let warehouse = warehouse_dir(&tmp);
+    let ice = IcebergContext::open(&warehouse).await.unwrap();
+
+    let base = Utc.from_utc_datetime(
+        &Utc::now()
+            .date_naive()
+            .and_time(NaiveTime::from_hms_opt(12, 0, 0).unwrap()),
+    );
+    let make_event = |offset_secs: i64, host: &str, raw: &str| {
+        let mut event = Event::now(raw);
+        event.timestamp = base + Duration::seconds(offset_secs);
+        event.host = host.to_string();
+        event
+    };
+
+    // File 1 holds only `host = 'us-east-2'`, so pushing `!(host = 'us-east-2')`
+    // would skip the entire file at manifest pruning AND drop its rows in ArrowReader.
+    ice.append_events(&[make_event(0, "us-east-2", "ok")])
+        .await
+        .unwrap();
+    ice.append_events(&[
+        make_event(1, "us-east-2", "bad payload"),
+        make_event(2, "us-west-1", "ok"),
+    ])
+    .await
+    .unwrap();
+
+    let ctx = SessionContext::new();
+    ctx.register_udf(ScalarUDF::from(MatchTermsUdf::new()));
+    ice.register_with_datafusion(&ctx).await.unwrap();
+
+    for sql in [
+        "SELECT host, raw FROM events \
+         WHERE NOT (host = 'us-east-2' AND match_terms(raw, 'bad')) \
+         ORDER BY \"timestamp\"",
+        "SELECT host, raw FROM events \
+         WHERE NOT (host = 'us-east-2' AND raw LIKE '%bad%') \
+         ORDER BY \"timestamp\"",
+    ] {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let rows: Vec<(String, String)> = batches
+            .iter()
+            .flat_map(|batch| {
+                let host = batch
+                    .column_by_name("host")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let raw = batch
+                    .column_by_name("raw")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..batch.num_rows())
+                    .map(|i| (host.value(i).to_string(), raw.value(i).to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("us-east-2".to_string(), "ok".to_string()),
+                ("us-west-1".to_string(), "ok".to_string()),
+            ],
+            "query `{sql}` must retain rows where host matches but the unconvertible conjunct does not"
+        );
+    }
+
+    // Exercise `SiglakeStaticTableProvider::scan` directly with an un-rewritten
+    // `Expr::Not(And(Eq, Like))` so DataFusion's optimizer cannot rewrite it away.
+    let table_provider = ctx.table_provider("events").await.unwrap();
+    let not_partial = not(col("host")
+        .eq(lit("us-east-2"))
+        .and(col("raw").like(lit("%bad%"))));
+    assert_eq!(
+        table_provider
+            .supports_filters_pushdown(&[&not_partial])
+            .unwrap(),
+        vec![TableProviderFilterPushDown::Unsupported]
+    );
+    let session = ctx.state();
+    let plan = table_provider
+        .scan(&session, None, &[not_partial], None)
+        .await
+        .unwrap();
+    let batches = collect(plan, session.task_ctx()).await.unwrap();
+    let scanned_rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+    assert_eq!(
+        scanned_rows, 3,
+        "scan must not push a narrowed negation of a partial conjunction into Iceberg"
+    );
+}
+
+#[tokio::test]
 async fn filtered_count_star_stays_correct_for_exact_and_inexact_shapes() {
     let tmp = tempfile::tempdir().unwrap();
     let warehouse = warehouse_dir(&tmp);
