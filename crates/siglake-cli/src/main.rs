@@ -70,7 +70,8 @@ enum Command {
     /// Interactive SQL client for a RUNNING siglake query server
     /// (`/api/v1/sql`): one-shot with a query argument, or a REPL without.
     /// Table output includes the per-query scan stats + server time; use
-    /// `--dry-run` for the cost estimate without executing.
+    /// `--dry-run` for the cost estimate without executing. Table and JSON
+    /// print row-capped results but still exit nonzero on HTTP 413.
     Sql {
         /// SQL to run once; omit for an interactive session.
         query: Option<String>,
@@ -90,7 +91,7 @@ enum Command {
         /// Cost estimate only — plan the query without executing it.
         #[arg(long)]
         dry_run: bool,
-        /// Suppress the stats footer.
+        /// Suppress the stats footer, not truncation or approximation warnings.
         #[arg(long)]
         quiet: bool,
     },

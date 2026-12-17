@@ -161,7 +161,13 @@ async fn run_one(client: &reqwest::Client, opts: &SqlClientOpts, query: &str) ->
     let text = resp.text().await.context("read response body")?;
     let payload: Value = serde_json::from_str(&text)
         .with_context(|| format!("non-JSON response ({status}): {}", truncate(&text, 400)))?;
-    if !status.is_success() {
+    // The server uses 413 both for capped records and for a scan breaker.
+    // Only the former has a result that belongs on stdout.
+    let capped = status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        && !opts.dry_run
+        && opts.format != SqlOutput::Ndjson
+        && is_truncated_records(&payload);
+    if !status.is_success() && !capped {
         bail!("{status}: {}", serde_json::to_string_pretty(&payload)?);
     }
     let wall_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -175,13 +181,36 @@ async fn run_one(client: &reqwest::Client, opts: &SqlClientOpts, query: &str) ->
                 render_cost(&payload);
             } else {
                 render_table(&payload);
+                // --quiet suppresses timing and scan stats, not correctness warnings.
+                if let Some(approx) = payload.get("approximation").filter(|v| !v.is_null()) {
+                    eprintln!(
+                        "warning: approximate counts (error_upper_bound={}, not_counted={})",
+                        approx["error_upper_bound"], approx["not_counted"]
+                    );
+                }
                 if !opts.quiet {
                     render_footer(&payload, wall_ms, server_micros);
                 }
             }
         }
     }
+    // Preserve a nonzero exit for scripts that require a complete result.
+    if capped {
+        bail!("{status}: result truncated at the row limit; narrow the query");
+    }
     Ok(())
+}
+
+fn is_truncated_records(payload: &Value) -> bool {
+    payload.get("error").is_none()
+        && payload["truncated"] == true
+        && payload["columns"]
+            .as_array()
+            .is_some_and(|cols| cols.iter().all(Value::is_string))
+        && payload["rows"].as_array().is_some_and(|rows| {
+            payload["row_count"].as_u64() == Some(rows.len() as u64)
+                && rows.iter().all(Value::is_object)
+        })
 }
 
 fn truncate(s: &str, n: usize) -> &str {

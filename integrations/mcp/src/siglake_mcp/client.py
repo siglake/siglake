@@ -65,6 +65,14 @@ def validate_sql(query: str) -> str:
     return query
 
 
+def _truncated_records(data: Any) -> bool:
+    """A row cap carries records; a rows-scanned breaker also uses 413 but has no result."""
+    return (isinstance(data, dict) and "error" not in data and data.get("truncated") is True
+            and isinstance(data.get("columns"), list) and all(isinstance(c, str) for c in data["columns"])
+            and isinstance(data.get("rows"), list) and all(isinstance(r, dict) for r in data["rows"])
+            and type(data.get("row_count")) is int and data["row_count"] == len(data["rows"]))
+
+
 class SiglakeClient:
     def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
         self.settings = settings
@@ -87,7 +95,10 @@ class SiglakeClient:
                     async with client.stream(method, self.settings.endpoint.rstrip("/") + path, json=body) as response:
                         if response.is_redirect:
                             raise SiglakeError("Siglake returned a redirect; configure its final API base URL")
-                        if not response.is_success:
+                        # Only executed records queries can return usable data on HTTP 413.
+                        capped = (response.status_code == 413 and method == "POST" and path == "/api/v1/sql"
+                                  and body is not None and body.get("format") == "records" and not body.get("dry_run"))
+                        if not response.is_success and not capped:
                             # Never reflect an arbitrary upstream error page, SQL text, or credentials.
                             hints = {401: "check SIGLAKE_TOKEN", 403: "check token permissions and SIGLAKE_TENANT",
                                      404: "check the endpoint and table name", 422: "check compatibility with the query API request format", 400: "check DataFusion SQL syntax and schema",
@@ -100,9 +111,14 @@ class SiglakeClient:
                                 raise SiglakeError("Response exceeds the MCP byte limit; select fewer columns, smaller fields or fewer rows")
                             data.extend(chunk)
                         try:
-                            return json.loads(data)
+                            payload = json.loads(data)
                         except (ValueError, UnicodeError):
-                            raise SiglakeError("Siglake returned an invalid JSON response") from None
+                            if not capped:
+                                raise SiglakeError("Siglake returned an invalid JSON response") from None
+                            payload = None
+                        if capped and not _truncated_records(payload):
+                            raise SiglakeError("Siglake HTTP 413: narrow the time range or returned columns")
+                        return payload
         except (TimeoutError, httpx.TimeoutException):
             raise SiglakeError("Siglake request timed out; check connectivity or narrow the query. No automatic retry was made") from None
         except httpx.RequestError:
@@ -153,5 +169,5 @@ class SiglakeClient:
         truncated = bool(data.get("truncated")) or len(data["rows"]) > max_rows
         return {"query": query, "columns": data["columns"], "rows": rows,
                 "row_count": len(rows), "server_row_count": data.get("row_count"),
-                "truncated": truncated, "max_rows": max_rows,
+                "truncated": truncated, "max_rows": max_rows, "server_max_rows": data.get("max_rows"),
                 "execution": {k: v for k, v in data.items() if k not in {"columns", "rows", "row_count", "truncated", "max_rows"}}}
