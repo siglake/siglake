@@ -109,3 +109,15 @@ async def test_legacy_client_handshake_and_tool_call(protocol, backend):
         except TimeoutError:
             process.kill()
             await process.wait()
+
+
+async def test_query_tool_returns_capped_records_instead_of_a_tool_error():
+    settings = Settings()
+    records = {"columns": ["n"], "rows": [{"n": 1}, {"n": 2}], "row_count": 2,
+               "truncated": True, "max_rows": 2}
+    api = SiglakeClient(settings, httpx.MockTransport(lambda r: httpx.Response(413, json=records)))
+    async with Client(create_server(settings, api)) as client:
+        result = await client.call_tool("query_sql", {"query": "SELECT n FROM events", "max_rows": 1})
+        assert not result.is_error
+        assert result.structured_content["rows"] == [{"n": 1}]
+        assert result.structured_content["truncated"] is True

@@ -107,8 +107,11 @@ synthetic demo data, ask the client to label it as synthetic.
 - `--timeout-seconds`: 25 by default, maximum 120. Each query asks Siglake for
   this deadline, and the adapter also applies an overall HTTP deadline.
 - `--max-rows`: maximum tool-request row cap, default 1,000. Each query defaults
-  to 100 rows. Truncated results are explicitly marked. Row caps do not bound
-  scanned data; include a time predicate and use `explain_query` when useful.
+  to 100 rows. When Siglake returns capped records (HTTP 413), `query_sql`
+  returns the available rows with `truncated: true`. `max_rows` is the requested
+  cap and `server_max_rows` is the server's effective cap when reported. A scan
+  breaker (also HTTP 413) remains a tool error. Row caps do not bound scanned
+  data; include a time predicate and use `explain_query` when useful.
 - `--max-response-bytes`: bounded decoded HTTP response, default 2 MiB. A larger
   response is refused with an instruction to narrow the query, never partially
   parsed or silently treated as complete.

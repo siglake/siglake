@@ -143,3 +143,44 @@ async def test_dry_run_is_requested():
     api = SiglakeClient(Settings(), httpx.MockTransport(handler))
     result = await api.query("SELECT * FROM events", dry_run=True)
     assert result["dry_run"] is True and result["result"]["estimated_bytes_scanned"] == 1024
+
+
+async def test_row_cap_413_preserves_rows_and_effective_limit():
+    # A server can clamp the requested cap to a lower tier ceiling.
+    records = {"columns": ["n"], "rows": [{"n": 1}], "row_count": 1,
+               "truncated": True, "max_rows": 1, "stats": {"rows_scanned": 2}}
+    api = SiglakeClient(Settings(), httpx.MockTransport(lambda r: httpx.Response(413, json=records)))
+    result = await api.query("SELECT n FROM events", max_rows=10)
+    assert result["rows"] == records["rows"]
+    assert result["truncated"] is True
+    assert result["row_count"] == result["server_row_count"] == 1
+    assert result["max_rows"] == 10 and result["server_max_rows"] == 1
+    assert result["execution"]["stats"] == records["stats"]
+
+
+@pytest.mark.parametrize("body", [
+    {"error": "private scan failure", "code": 413, "cost": {}, "stats": {}},
+    {"truncated": True, "error": "private error", "rows": [], "columns": [], "row_count": 0},
+    {"truncated": "true", "columns": [], "rows": [], "row_count": 0},
+    {"truncated": True, "columns": ["n"], "rows": [{"n": 1}], "row_count": 2},
+    {"truncated": True, "columns": ["n"], "rows": ["private"], "row_count": 1},
+    {"columns": [], "rows": [], "row_count": 0},
+])
+async def test_other_413s_are_still_redacted_errors(body):
+    api = SiglakeClient(Settings(), httpx.MockTransport(lambda r: httpx.Response(413, json=body)))
+    with pytest.raises(SiglakeError, match="HTTP 413") as exc:
+        await api.query("SELECT n FROM events")
+    assert "private" not in str(exc.value)
+
+
+async def test_row_cap_handling_is_bounded_and_only_for_executed_sql():
+    records = {"columns": ["n"], "rows": [{"n": "x" * 2048}], "row_count": 1,
+               "truncated": True, "max_rows": 1}
+    api = SiglakeClient(Settings(max_response_bytes=1024),
+                        httpx.MockTransport(lambda r: httpx.Response(413, json=records)))
+    with pytest.raises(SiglakeError, match="HTTP 413"):
+        await api.query("SELECT n FROM events", dry_run=True)
+    with pytest.raises(SiglakeError, match="HTTP 413"):
+        await api.list_tables()
+    with pytest.raises(SiglakeError, match="byte limit"):
+        await api.query("SELECT n FROM events")
