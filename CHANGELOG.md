@@ -144,9 +144,8 @@
   3.5 to 3.7 million rows a second and 1,000 million at 3.1 million, on
   16 of Google's Axion processors. The store takes about one write a
   second to a name, so the two names every commit writes again are not
-  waited for there: two writers' commits, at a version a second each,
-  took 0.4 to 0.8 s at the 99th in a hundred where 1.0 to 1.7 s. Deletes
-  go one object a request. Not run: credentials from a key file, and
+  waited for there and are sent no oftener than it takes them, the
+  newest always the one that lands. Deletes go one object a request. Not run: credentials from a key file, and
   anything in GKE. See "Google Cloud Storage" in docs/running.md.
 - **An answer as an Arrow stream, as CSV or as a Parquet file**, asked for
   with `Accept` (`application/vnd.apache.arrow.stream`, `text/csv`,

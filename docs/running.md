@@ -1315,19 +1315,19 @@ What the store does otherwise than S3, and what is done about it:
   version's own metadata file, and nothing needs either at once: a
   reader that finds them a version behind reads that version whole and
   looks for the next before it replies, and a writer goes on from the
-  hint to the newest. So a write of one that fails is not waited for: it
-  is sent again 1.2 seconds later unless a newer one has been asked for
-  since, and a program that ends waits for those first.
-  Two writers of one table with no catalog, each making a version a
-  second for 40 seconds, three times each way turn about: with the
-  writes waited for, as the store's client does by itself, 75 to 79
-  versions were made and a commit took 0.33 to 0.34 s at the middle, 0.57
-  to 0.82 s at the ninth in ten and 1.0 to 1.7 s at the 99th in a hundred;
-  not waited for, 87 to 90 versions, 0.26 to 0.28 s, 0.30 to 0.46 s and
-  0.41 to 0.76 s, with 39 to 45 such writes put off of some 180. One
-  writer at that pace took 0.20 s at the middle either way, and at a
-  server's own pace, a commit every five seconds with its merges between,
-  no such write was refused.
+  hint to the newest. So neither holds a commit: a program sends one
+  write of such a name at a time and no two within 1.2 seconds, and a
+  write asked for sooner, or one the store did not take, is put off and
+  sent a little later with nobody waiting, always the newest asked. A
+  program that ends waits for those first.
+  What a commit waits where such writes are waited for, as the store's
+  client does by itself: two writers of one table with no catalog, each
+  making a version a second for 40 seconds, three times, made 75 to 79
+  versions, and a commit took 0.33 to 0.34 s at the middle, 0.57 to
+  0.82 s at the ninth in ten and 1.0 to 1.7 s at the 99th in a hundred.
+  One writer at that pace took 0.20 s at the middle, and at a server's
+  own pace, a commit every five seconds with its merges between, no such
+  write was refused.
 - **The version itself** is made as in S3, by a write that is refused when
   the name is there already. In every one of those runs each version was
   one writer's and no version was made twice: 2 to 14 times in a run a

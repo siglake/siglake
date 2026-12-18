@@ -215,32 +215,114 @@ pub struct Store {
 /// refuses the rest (429). Its client sends a refused request again, later
 /// each time, and a commit waited so for the names every commit writes
 /// again, where versions came faster than one a second. Nothing needs such
-/// a write at once, since a reader looks past what those names say. So it
-/// is sent once, by a client that does not send again; one that fails is
-/// put off: left for 1.2 s and then sent by the store's own client, with
-/// nobody waiting, unless this handle has been asked to write the name
-/// again since, which is the newer writing.
+/// a write at once, since a reader looks past what those names say. So a
+/// handle sends one write of such a name at a time, and no two within
+/// 1.2 s. A write that may go at once is sent once, by a client that does
+/// not send again. One asked for sooner, or while another is on its way,
+/// or that the store did not take, is put off: a task sends what the name
+/// is to hold, the newest asked, by the store's own client when the name's
+/// time has come, with nobody waiting. So a name is never left holding an
+/// older writing of this handle over a newer one, and while versions keep
+/// coming it is behind the newest by little more than a second.
 #[derive(Debug)]
 pub struct Rewrites {
     /// The same bucket through a client that sends a request once.
     once: Arc<dyn ObjectStore>,
-    /// How many times each name has been asked to be written.
-    asked: Mutex<HashMap<StorePath, u64>>,
+    /// The names written so, each as it stands.
+    names: Mutex<HashMap<StorePath, Name>>,
 }
 
-/// How long a write of such a name that failed waits before it is sent again.
-const REWRITE_LATER: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1200 });
+/// One name that every commit writes again.
+#[derive(Debug, Default)]
+struct Name {
+    /// Held by whoever is sending a write of the name, and saying when the
+    /// last one ended.
+    gate: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    /// What the name is to hold next, where a write of it was put off: the
+    /// newest asked.
+    waiting: Option<Bytes>,
+    /// Whether a task is there to send what waits.
+    writer: bool,
+}
 
-/// Writes put off so far by this process, and those still waiting.
+/// How far apart two writes of such a name are kept.
+const REWRITES_APART: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 1200 });
+
+/// Writes put off so far by this process, and the tasks still sending some.
 static REWRITES_PUT_OFF: AtomicU64 = AtomicU64::new(0);
 static REWRITES_WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// One write put off, until it has been sent or its task is gone.
-struct PutOff;
+/// The task that sends what waits for one name, until nothing does.
+struct Writer {
+    of: Arc<Rewrites>,
+    key: StorePath,
+    /// Until it has said, with the names held, that it is done.
+    there: bool,
+}
 
-impl Drop for PutOff {
+impl Drop for Writer {
     fn drop(&mut self) {
         REWRITES_WAITING.fetch_sub(1, Relaxed);
+        // Gone before it was done, its runtime ending under it: the name is
+        // another's to send, and what waited goes with the next one asked.
+        if self.there {
+            if let Ok(mut names) = self.of.names.lock() {
+                if let Some(name) = names.get_mut(&self.key) {
+                    name.writer = false;
+                }
+            }
+        }
+    }
+}
+
+impl Rewrites {
+    fn new(once: Arc<dyn ObjectStore>) -> Rewrites {
+        Rewrites { once, names: Mutex::new(HashMap::new()) }
+    }
+
+    /// `body` is what `key` is to hold, sent by a task when the name's time
+    /// has come. `newest`: it was asked after whatever waits already, and
+    /// takes its place; else it is a write the store did not take, and one
+    /// asked since stays.
+    fn put_off(self: &Arc<Self>, store: &Arc<dyn ObjectStore>, key: &StorePath, body: Bytes, newest: bool) {
+        REWRITES_PUT_OFF.fetch_add(1, Relaxed);
+        let mut names = self.names.lock().expect("the names written again");
+        let name = names.entry(key.clone()).or_default();
+        if newest || name.waiting.is_none() {
+            name.waiting = Some(body);
+        }
+        if std::mem::replace(&mut name.writer, true) {
+            return;
+        }
+        REWRITES_WAITING.fetch_add(1, Relaxed);
+        let (gate, store) = (name.gate.clone(), store.clone());
+        let mut writer = Writer { of: self.clone(), key: key.clone(), there: true };
+        tokio::spawn(async move {
+            loop {
+                // One write of the name at a time, and this one no sooner
+                // after the last than the store takes them.
+                let mut last = gate.lock().await;
+                let wait = (*last).map_or(Duration::ZERO, |at| REWRITES_APART.saturating_sub(at.elapsed()));
+                if !wait.is_zero() {
+                    drop(last);
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                let body = {
+                    let mut names = writer.of.names.lock().expect("the names written again");
+                    let name = names.get_mut(&writer.key).expect("a name with a writer");
+                    let body = name.waiting.take();
+                    if body.is_none() {
+                        name.writer = false;
+                        writer.there = false;
+                    }
+                    body
+                };
+                let Some(body) = body else { break };
+                let _ = store.put(&writer.key, PutPayload::from(body)).await;
+                *last = Some(Instant::now());
+            }
+        });
     }
 }
 
@@ -365,7 +447,7 @@ impl Store {
                     Ok("wait") => None,
                     _ => {
                         let once = build(RetryConfig { max_retries: 0, ..retry() }, Some(shared))?;
-                        Some(Arc::new(Rewrites { once: crate::faults::wrap(Arc::new(once))?, asked: Mutex::new(HashMap::new()) }))
+                        Some(Arc::new(Rewrites::new(crate::faults::wrap(Arc::new(once))?)))
                     }
                 };
                 Store { store: crate::faults::wrap(Arc::new(store))?, prefix: prefix.clone(), url: format!("gs://{bucket}/{prefix}"), pointer: None, again }.cataloged().map(Some)
@@ -408,30 +490,28 @@ impl Store {
     /// newest writing nothing waits for: the version hint, and the newest
     /// file list under its fixed name. In S3 and in a directory it is
     /// written as any object is. In Google Cloud Storage it is sent once,
-    /// and one that fails is put off and not waited for, see [`Rewrites`].
-    /// That the store refused it for there being too many is no failure;
-    /// any other is told, though the write is put off all the same.
+    /// if no write of the name is on its way and the last was long enough
+    /// ago; else it is put off and not waited for, as one the store does
+    /// not take is: see [`Rewrites`]. That the store refused it for there
+    /// being too many is no failure; any other is told, though the write
+    /// is put off all the same.
     pub async fn rewrite(&self, key: &StorePath, body: Bytes) -> object_store::Result<()> {
         let Some(again) = &self.again else { return self.store.put(key, PutPayload::from(body)).await.map(|_| ()) };
-        let asked = {
-            let mut asked = again.asked.lock().expect("the names written again");
-            let n = asked.entry(key.clone()).or_insert(0);
-            *n += 1;
-            *n
+        let gate = again.names.lock().expect("the names written again").entry(key.clone()).or_default().gate.clone();
+        let free = gate.try_lock().ok().filter(|last| (**last).is_none_or(|at| at.elapsed() >= REWRITES_APART));
+        let Some(mut last) = free else {
+            again.put_off(&self.store, key, body, true);
+            return Ok(());
         };
-        let Err(err) = again.once.put(key, PutPayload::from(body.clone())).await else { return Ok(()) };
-        REWRITES_PUT_OFF.fetch_add(1, Relaxed);
-        REWRITES_WAITING.fetch_add(1, Relaxed);
-        let (again, store, key, put_off) = (again.clone(), self.store.clone(), key.clone(), PutOff);
-        tokio::spawn(async move {
-            let _put_off = put_off;
-            tokio::time::sleep(REWRITE_LATER).await;
-            // Asked again since: that writing is the newer, and this one is left.
-            let newest = again.asked.lock().expect("the names written again").get(&key) == Some(&asked);
-            if newest {
-                let _ = store.put(&key, PutPayload::from(body)).await;
-            }
-        });
+        // Sent now, and newer than whatever waited.
+        if let Some(name) = again.names.lock().expect("the names written again").get_mut(key) {
+            name.waiting = None;
+        }
+        let sent = again.once.put(key, PutPayload::from(body.clone())).await;
+        *last = Some(Instant::now());
+        drop(last);
+        let Err(err) = sent else { return Ok(()) };
+        again.put_off(&self.store, key, body, false);
         match too_many(&err) {
             true => Ok(()),
             false => Err(err),
@@ -843,22 +923,82 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A write of such a name that the store refuses is not waited for, and
-    /// is there a little later: the last one asked for.
+    /// The tests of names put off share one count of them, and go one at a
+    /// time.
+    fn one_at_a_time() -> &'static tokio::sync::Mutex<()> {
+        static ONE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        ONE.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// A write of such a name that the store does not take is not waited
+    /// for, and is there a little later: the last one asked for.
     #[tokio::test]
     async fn a_name_the_store_would_not_write_is_written_a_little_later() {
+        let _one = one_at_a_time().lock().await;
         let dir = std::env::temp_dir().join(format!("siglake-rewrite-later-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let plain = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
-        let refusing = Rewrites { once: crate::faults::failing(plain.store.clone(), "put=1"), asked: Mutex::new(HashMap::new()) };
+        let refusing = Rewrites::new(crate::faults::failing(plain.store.clone(), "put=1"));
         let store = Store { again: Some(Arc::new(refusing)), ..plain };
         let key = store.key("metadata/version-hint.text");
         let before = rewrites_put_off();
         // Not for there being too many: the caller is told.
         assert!(store.rewrite(&key, Bytes::from_static(b"1")).await.is_err());
-        assert!(store.rewrite(&key, Bytes::from_static(b"2")).await.is_err());
+        // The next comes too soon to be sent, and waits in the first one's place.
+        store.rewrite(&key, Bytes::from_static(b"2")).await.unwrap();
         assert!(!dir.join("metadata/version-hint.text").exists());
         assert_eq!(rewrites_put_off() - before, 2);
+        settling(async {}).await;
+        assert_eq!(std::fs::read(dir.join("metadata/version-hint.text")).unwrap(), b"2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two writes of such a name are kept apart, the store taking both: the
+    /// first is there at once, the second a little later.
+    #[tokio::test]
+    async fn two_writes_of_a_name_are_kept_apart() {
+        let _one = one_at_a_time().lock().await;
+        let dir = std::env::temp_dir().join(format!("siglake-rewrite-apart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plain = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let store = Store { again: Some(Arc::new(Rewrites::new(plain.store.clone()))), ..plain };
+        let key = store.key("metadata/version-hint.text");
+        let before = rewrites_put_off();
+        store.rewrite(&key, Bytes::from_static(b"1")).await.unwrap();
+        store.rewrite(&key, Bytes::from_static(b"2")).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("metadata/version-hint.text")).unwrap(), b"1");
+        assert_eq!(rewrites_put_off() - before, 1);
+        settling(async {}).await;
+        assert_eq!(std::fs::read(dir.join("metadata/version-hint.text")).unwrap(), b"2");
+        // Long enough after, the next is sent at once again.
+        tokio::time::sleep(REWRITES_APART + Duration::from_millis(50)).await;
+        store.rewrite(&key, Bytes::from_static(b"3")).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("metadata/version-hint.text")).unwrap(), b"3");
+        assert_eq!(rewrites_put_off() - before, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A write put off that is slow on its way does not land over a newer
+    /// one: the newer waits for it, and is what the name holds in the end.
+    #[tokio::test]
+    async fn a_slow_write_put_off_does_not_land_over_a_newer_one() {
+        let _one = one_at_a_time().lock().await;
+        let dir = std::env::temp_dir().join(format!("siglake-rewrite-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plain = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        // Sent once, the store refuses for a fifth of a second and takes
+        // everything after; what is put off takes 0.4 s on its way.
+        let once = Rewrites::new(crate::faults::failing(plain.store.clone(), "put=1,for-secs=0.2"));
+        let slow = crate::faults::failing(plain.store.clone(), "stall=1,stall-ms=400");
+        let store = Store { store: slow, again: Some(Arc::new(once)), ..plain };
+        let key = store.key("metadata/version-hint.text");
+        assert!(store.rewrite(&key, Bytes::from_static(b"1")).await.is_err());
+        // While the first is on its way, slowly, and the store would take
+        // the second at once.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!dir.join("metadata/version-hint.text").exists());
+        store.rewrite(&key, Bytes::from_static(b"2")).await.unwrap();
+        assert!(!dir.join("metadata/version-hint.text").exists());
         settling(async {}).await;
         assert_eq!(std::fs::read(dir.join("metadata/version-hint.text")).unwrap(), b"2");
         std::fs::remove_dir_all(&dir).unwrap();
