@@ -1,0 +1,813 @@
+//! The commands: what is asked of a reader from a command line.
+//!
+//! An answer goes to standard output and nothing else does. Failures and
+//! notices go to standard error, as words for a person or as one line of
+//! JSON each for a program.
+
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use clap::{Args, Subcommand, ValueEnum};
+
+use crate::ask::{self, Asked, Form, Rows};
+use crate::config::{self, parse_time, Connection, Environment, Profile, Profiles};
+use crate::failure::{report, Errors, Failure, Kind, Saying};
+use crate::http::{Client, Target};
+use crate::mcp::McpArgs;
+use crate::out::Sink;
+use crate::render::{cell_of, counted, Expanded, Table};
+
+/// The rows of an answer whose most nobody said.
+pub const DEFAULT_ROWS: u64 = 1000;
+/// How long past a question's own time the client waits to be told.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// What the client does. The one program takes these in beside its servers.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Ask a question in SQL
+    #[command(after_help = "Examples:\n  siglake sql \"select service_name, count(*) from acme.logs group by 1 order by 2 desc\"\n  siglake sql -f question.sql --format parquet -o answer.parquet\n  echo \"select count(*) from acme.traces\" | siglake sql --format json\n\nThe answer goes to standard output and nothing else does. An answer cut at its most rows\nsays so on standard error, and a failure says its kind there and in the exit code.")]
+    Sql(SqlArgs),
+    /// The tables a question may name
+    Tables(TablesArgs),
+    /// A table's columns and their types
+    Describe(DescribeArgs),
+    /// A question's plan, without reading a row
+    Explain(ExplainArgs),
+    /// Whether the reader is there, is ready, and takes the token
+    Status(StatusArgs),
+    /// An MCP server on standard input and output, for an agent's host to start
+    #[command(after_help = "Four tools that only read: list_tables, describe_table, query_sql, explain_query; and a guide\nto the tables and the SQL as the resource siglake://query-guide. The token is SIGLAKE_TOKEN's,\na --token-file's or a profile's. docs/mcp.md says how a host is told of it.")]
+    Mcp(McpArgs),
+    /// The addresses and tokens kept for later
+    #[command(subcommand)]
+    Profile(ProfileCommand),
+}
+
+/// The forms of an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Format {
+    /// Columns in line, for a person
+    Table,
+    /// RFC 4180, the first line the columns' names
+    Csv,
+    /// One JSON object, which the reader sends whole
+    Json,
+    /// Lines of JSON, as the reader writes them
+    Ndjson,
+    /// An Arrow IPC stream
+    Arrow,
+    /// A Parquet file
+    Parquet,
+}
+
+impl Format {
+    fn form(self) -> Option<Form> {
+        match self {
+            Format::Table => None,
+            Format::Csv => Some(Form::Csv),
+            Format::Json => Some(Form::Json),
+            Format::Ndjson => Some(Form::Ndjson),
+            Format::Arrow => Some(Form::Arrow),
+            Format::Parquet => Some(Form::Parquet),
+        }
+    }
+
+    /// The form a file's name says.
+    fn of_name(path: &Path) -> Option<Format> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "csv" => Some(Format::Csv),
+            "json" => Some(Format::Json),
+            "ndjson" | "jsonl" => Some(Format::Ndjson),
+            "arrow" | "arrows" => Some(Format::Arrow),
+            "parquet" => Some(Format::Parquet),
+            "txt" => Some(Format::Table),
+            _ => None,
+        }
+    }
+}
+
+/// The most rows of an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Most {
+    All,
+    Rows(u64),
+}
+
+fn parse_most(text: &str) -> Result<Most, String> {
+    match text.trim() {
+        "all" => Ok(Most::All),
+        number => number.replace([',', '_'], "").parse().map(Most::Rows).map_err(|_| format!("{text:?} is neither a number of rows nor all")),
+    }
+}
+
+/// How an answer is taken, for the commands that have rows for an answer.
+#[derive(Debug, Clone, Args)]
+pub struct AnswerArgs {
+    /// The answer's form. Unless said: a table on a terminal, CSV anywhere
+    /// else, and with --output what the file's name says
+    #[arg(long, value_enum, value_name = "FORM", help_heading = "The answer")]
+    pub format: Option<Format>,
+    /// Write the answer to a file in place of standard output. The file is
+    /// there only if the answer is whole
+    #[arg(short, long, value_name = "FILE", help_heading = "The answer")]
+    pub output: Option<PathBuf>,
+    /// The most rows of the answer, or all. Unless said: 1000, and all with
+    /// --output. An answer that was cut says so on standard error
+    #[arg(long, value_name = "N|all", value_parser = parse_most, help_heading = "The answer")]
+    pub max_rows: Option<Most>,
+    /// Give the question up after this long: 30s, 500ms, 2m
+    #[arg(long, value_name = "TIME", value_parser = parse_time, help_heading = "The answer")]
+    pub timeout: Option<Duration>,
+    /// Times to ask again when the reader says to: it is busy, or its
+    /// catalog or its store is away
+    #[arg(long, value_name = "N", default_value_t = 2, help_heading = "The answer")]
+    pub retry: u32,
+    /// A table with a line for each column of each row. Done unasked when a
+    /// table is wider than the terminal
+    #[arg(short = 'x', long, help_heading = "The answer")]
+    pub expanded: bool,
+    /// The widest a table's cell is shown, in characters, 0 for no most.
+    /// Unless said: 64 in a table of columns
+    #[arg(long, value_name = "N", help_heading = "The answer")]
+    pub max_cell_width: Option<usize>,
+    /// Say on standard error how many rows there were and what answering took
+    #[arg(long, help_heading = "The answer")]
+    pub stats: bool,
+    /// Say nothing on standard error but failures
+    #[arg(short, long, help_heading = "The answer")]
+    pub quiet: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SqlArgs {
+    /// The question: one SQL statement. Without it, and without --file, it
+    /// is read from standard input
+    pub question: Option<String>,
+    /// Read the question from a file
+    #[arg(short = 'f', long, value_name = "FILE", conflicts_with = "question")]
+    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub answer: AnswerArgs,
+    #[command(flatten)]
+    pub connection: Connection,
+    #[command(flatten)]
+    pub say: Saying,
+}
+
+#[derive(Debug, Args)]
+pub struct TablesArgs {
+    /// The reader's own list, as JSON, in place of a name a line
+    #[arg(long)]
+    pub json: bool,
+    /// Times to ask again when the reader says to
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    pub retry: u32,
+    #[command(flatten)]
+    pub connection: Connection,
+    #[command(flatten)]
+    pub say: Saying,
+}
+
+#[derive(Debug, Args)]
+pub struct DescribeArgs {
+    /// The table, as `siglake tables` names it: workspace.table
+    pub table: String,
+    #[command(flatten)]
+    pub answer: AnswerArgs,
+    #[command(flatten)]
+    pub connection: Connection,
+    #[command(flatten)]
+    pub say: Saying,
+}
+
+#[derive(Debug, Args)]
+pub struct ExplainArgs {
+    /// The question: one SQL statement. Without it, and without --file, it
+    /// is read from standard input
+    pub question: Option<String>,
+    /// Read the question from a file
+    #[arg(short = 'f', long, value_name = "FILE", conflicts_with = "question")]
+    pub file: Option<PathBuf>,
+    /// Give the plan up after this long: 30s, 500ms, 2m
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    pub timeout: Option<Duration>,
+    /// Times to ask again when the reader says to
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    pub retry: u32,
+    #[command(flatten)]
+    pub connection: Connection,
+    #[command(flatten)]
+    pub say: Saying,
+}
+
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// As one JSON object
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub connection: Connection,
+    #[command(flatten)]
+    pub say: Saying,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// Keep an address under a name, and a token for it; or change what is kept
+    Set {
+        /// The profile's name
+        name: String,
+        /// The reader's address. Needed for a new profile
+        #[arg(long, value_name = "URL")]
+        endpoint: Option<String>,
+        /// Read the token from standard input and keep it in the profiles file
+        #[arg(long, conflicts_with_all = ["token_file", "no_token"])]
+        token_stdin: bool,
+        /// Keep the path of a file that holds the token, read anew each time
+        #[arg(long, value_name = "FILE", conflicts_with = "no_token")]
+        token_file: Option<PathBuf>,
+        /// Take the profile's token away
+        #[arg(long)]
+        no_token: bool,
+        /// Certificates to trust for this address in place of the system's, as a PEM file
+        #[arg(long, value_name = "FILE", conflicts_with = "no_ca_file")]
+        ca_file: Option<PathBuf>,
+        /// Go back to the system's certificates
+        #[arg(long)]
+        no_ca_file: bool,
+        #[command(flatten)]
+        say: Saying,
+    },
+    /// The profiles kept, and which is in use. A token is never shown
+    List {
+        /// As one JSON object
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        say: Saying,
+    },
+    /// Use a profile from now on
+    Use {
+        name: String,
+        #[command(flatten)]
+        say: Saying,
+    },
+    /// Take a profile away, its token with it
+    Remove {
+        name: String,
+        #[command(flatten)]
+        say: Saying,
+    },
+}
+
+impl Command {
+    fn errors(&self) -> Errors {
+        match self {
+            Command::Sql(args) => args.say.errors,
+            Command::Tables(args) => args.say.errors,
+            Command::Describe(args) => args.say.errors,
+            Command::Explain(args) => args.say.errors,
+            Command::Status(args) => args.say.errors,
+            Command::Mcp(args) => args.say.errors,
+            Command::Profile(ProfileCommand::Set { say, .. } | ProfileCommand::List { say, .. } | ProfileCommand::Use { say, .. } | ProfileCommand::Remove { say, .. }) => say.errors,
+        }
+    }
+}
+
+/// Say what the command line's own parser refused, and give the exit code:
+/// 2, the code of the kind `usage`. Help and the version are not refusals.
+///
+/// The parser's words are for a person. Where failures are said as JSON
+/// (`--errors json`, `SIGLAKE_ERRORS=json`, or standard error not a
+/// terminal) the refusal is one line of JSON as every other failure is.
+pub fn refuse(refused: clap::Error) -> std::process::ExitCode {
+    use clap::error::ErrorKind;
+    if matches!(refused.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) {
+        let _ = refused.print();
+        return std::process::ExitCode::from(if refused.use_stderr() { Kind::Usage.code() } else { 0 });
+    }
+    let said: Vec<String> = std::env::args().collect();
+    let how = said.iter().position(|argument| argument == "--errors").and_then(|at| said.get(at + 1).cloned()).or_else(|| said.iter().find_map(|argument| argument.strip_prefix("--errors=").map(str::to_string))).or_else(|| std::env::var("SIGLAKE_ERRORS").ok());
+    let errors = match how.as_deref() {
+        Some("json") => Errors::Json,
+        Some("text") => Errors::Text,
+        _ => Errors::Auto,
+    };
+    if !errors.json() {
+        let _ = refused.print();
+        return std::process::ExitCode::from(Kind::Usage.code());
+    }
+    let words = refused.render().to_string();
+    let mut lines = words.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or("the command line was refused");
+    let usage = lines.find(|line| line.starts_with("Usage:")).map(str::to_string);
+    let mut failure = Failure::usage(first.strip_prefix("error: ").unwrap_or(first));
+    failure.hint = Some(match usage {
+        Some(usage) => format!("{usage} (--help says more)"),
+        None => "--help says more".to_string(),
+    });
+    std::process::ExitCode::from(report(&failure, Errors::Json))
+}
+
+/// Run a command to its end and give the process's exit code: 0, or the
+/// failure's own (`failure::Kind::code`).
+pub fn run(command: Command) -> std::process::ExitCode {
+    let errors = command.errors();
+    let ended = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime.block_on(dispatch(command)),
+        Err(err) => Err(Failure::new(Kind::Failed, format!("could not start: {err}"))),
+    };
+    match ended {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(failure) => std::process::ExitCode::from(report(&failure, errors)),
+    }
+}
+
+async fn dispatch(command: Command) -> Result<(), Failure> {
+    match command {
+        Command::Sql(args) => sql(args).await,
+        Command::Tables(args) => tables(args).await,
+        Command::Describe(args) => describe(args).await,
+        Command::Explain(args) => explain(args).await,
+        Command::Status(args) => status(args).await,
+        Command::Mcp(args) => crate::mcp::serve(args).await,
+        Command::Profile(command) => profile(command),
+    }
+}
+
+/// The client for a command's connection arguments.
+pub(crate) fn client_for(connection: &Connection, stdin_token: Option<String>) -> Result<(Client, config::Resolved), Failure> {
+    let environment = Environment::read()?;
+    let resolved = connection.resolve(&environment, stdin_token)?;
+    Ok((Client::new(&resolved)?, resolved))
+}
+
+/// What is said on standard error beside failures.
+struct Says {
+    errors: Errors,
+    quiet: bool,
+}
+
+impl Says {
+    fn note(&self, json: serde_json::Value, words: &str) {
+        if self.quiet {
+            return;
+        }
+        if self.errors.json() {
+            eprintln!("{json}");
+        } else {
+            eprintln!("siglake: {words}");
+        }
+    }
+}
+
+/// The question a command was given: its argument, its file, or standard input.
+fn question(argument: Option<&str>, file: Option<&Path>, connection: &Connection) -> Result<(String, Option<String>), Failure> {
+    let from_stdin = file.is_none() && matches!(argument, None | Some("-"));
+    if from_stdin && connection.token_stdin {
+        return Err(Failure::usage("the question and the token cannot both come from standard input: give the question as an argument or with --file, or the token with --token-file or SIGLAKE_TOKEN"));
+    }
+    let token = if connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
+    let text = if let Some(file) = file {
+        std::fs::read_to_string(file).map_err(|err| Failure::usage(format!("could not read the question from {}: {err}", file.display())))?
+    } else if from_stdin {
+        if std::io::stdin().is_terminal() {
+            return Err(Failure::usage("no question: give one as an argument (siglake sql \"select ...\"), with --file, or on standard input"));
+        }
+        let mut text = String::new();
+        std::io::stdin().lock().read_to_string(&mut text).map_err(|err| Failure::usage(format!("could not read the question from standard input: {err}")))?;
+        text
+    } else {
+        argument.unwrap_or_default().to_string()
+    };
+    if text.trim().is_empty() {
+        return Err(Failure::usage("the question is empty"));
+    }
+    Ok((text, token))
+}
+
+/// How an answer ended, whatever its form.
+#[derive(Debug, Default)]
+struct Outcome {
+    rows: Option<u64>,
+    /// `None` where it could not be told.
+    truncated: Option<bool>,
+    stats: Option<String>,
+}
+
+async fn sql(args: SqlArgs) -> Result<(), Failure> {
+    let (query, token) = question(args.question.as_deref(), args.file.as_deref(), &args.connection)?;
+    let (client, _) = client_for(&args.connection, token)?;
+    answer(&client, query, &args.answer, args.say.errors, Some(DEFAULT_ROWS)).await
+}
+
+async fn describe(args: DescribeArgs) -> Result<(), Failure> {
+    let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
+    let (client, _) = client_for(&args.connection, token)?;
+    match answer(&client, format!("DESCRIBE {}", ask::quoted(&args.table)), &args.answer, args.say.errors, None).await {
+        Err(failure) if failure.kind == Kind::Question => Err(no_such_table(&client, &args.table, failure, "siglake tables").await),
+        ended => ended,
+    }
+}
+
+/// A question about one table was refused as a question: when the reader's
+/// own list has no such table, that is what is said, with the tables there
+/// are. `all` is where the whole list is to be had, as the asker would ask
+/// for it.
+pub(crate) async fn no_such_table(client: &Client, table: &str, failure: Failure, all: &str) -> Failure {
+    let Ok((tables, _)) = ask::tables(client, 0).await else { return failure };
+    if tables.iter().any(|there| there.name == table) {
+        return failure;
+    }
+    let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
+    Failure { reader_kind: failure.reader_kind, status: failure.status, ..Failure::new(Kind::Table, format!("no table named {table:?}")).hint(tables_near(table, &names, all)) }
+}
+
+/// The tables there are, said to one who asked for a table that is not
+/// among them: those of the workspace asked of first, as the likeliest
+/// meant, and twenty at the most.
+fn tables_near(table: &str, names: &[&str], all: &str) -> String {
+    const MOST: usize = 20;
+    if names.is_empty() {
+        return "no table is there for this token to ask of".to_string();
+    }
+    let workspace_of = |name: &str| name.split_once('.').map(|(workspace, _)| workspace.to_string());
+    let asked = workspace_of(table);
+    let mut near: Vec<&str> = names.to_vec();
+    // A stable sort: within each half the reader's own order is kept.
+    near.sort_by_key(|name| asked.is_none() || workspace_of(name) != asked);
+    let own = near.iter().filter(|name| asked.is_some() && workspace_of(name) == asked).count();
+    let shown = &near[..near.len().min(MOST)];
+    let more = if near.len() > shown.len() { format!(", and {} more ({all})", near.len() - shown.len()) } else { String::new() };
+    match (&asked, own) {
+        (Some(workspace), 0) if names.iter().any(|name| name.contains('.')) => format!("no table of a workspace {workspace:?} is there for this token to ask of. The tables are: {}{more}", shown.join(", ")),
+        _ => format!("the tables are: {}{more}", shown.join(", ")),
+    }
+}
+
+/// Ask, and write the answer where and how the arguments say.
+async fn answer(client: &Client, query: String, args: &AnswerArgs, errors: Errors, default_rows: Option<u64>) -> Result<(), Failure> {
+    let says = Says { errors, quiet: args.quiet };
+    let stdout_is_terminal = std::io::stdout().is_terminal();
+    let file = args.output.as_deref().filter(|path| path.as_os_str() != "-");
+    let format = match (args.format, file) {
+        (Some(format), _) => format,
+        (None, Some(path)) => Format::of_name(path).ok_or_else(|| Failure::usage(format!("the name of {} does not say a form (.csv, .json, .ndjson, .arrow, .parquet): say one with --format", path.display())))?,
+        (None, None) if stdout_is_terminal || args.expanded => Format::Table,
+        (None, None) => Format::Csv,
+    };
+    if matches!(format, Format::Arrow | Format::Parquet) && file.is_none() && stdout_is_terminal {
+        return Err(Failure::usage("an Arrow stream or a Parquet file is not text for a terminal: name a file with --output, or send standard output somewhere"));
+    }
+    let (max_rows, unsaid) = match args.max_rows {
+        Some(Most::All) => (None, false),
+        Some(Most::Rows(rows)) => (Some(rows), false),
+        None if file.is_some() => (None, false),
+        None => (default_rows, default_rows.is_some()),
+    };
+    let asked = Asked { query, max_rows, timeout: args.timeout };
+    let mut sink = match file {
+        Some(path) => Sink::file(path)?,
+        None => Sink::stdout(),
+    };
+    let work = async {
+        match format.form() {
+            None => table(client, &asked, args, &mut sink, stdout_is_terminal).await,
+            Some(form) => passed(client, &asked, form, args.retry, &mut sink, &says).await,
+        }
+    };
+    let outcome = match args.timeout {
+        Some(timeout) => match tokio::time::timeout(timeout + GRACE, work).await {
+            Ok(ended) => ended?,
+            Err(_) => return Err(Failure::new(Kind::Time, format!("no answer within {timeout:?}, and the reader did not say it had given the question up"))),
+        },
+        None => work.await?,
+    };
+    sink.finish()?;
+
+    if outcome.truncated == Some(true) {
+        let rows = outcome.rows.map(counted).unwrap_or_else(|| "its most".into());
+        let why = if unsaid {
+            format!("{} is the most unless told: --max-rows <n>, or --max-rows all", counted(DEFAULT_ROWS))
+        } else if max_rows.is_some_and(|most| outcome.rows.is_none_or(|rows| rows >= most)) {
+            "--max-rows said so".to_string()
+        } else {
+            "the reader sends no more rows in an answer sent whole (its --max-rows): another --format has no such most".to_string()
+        };
+        says.note(serde_json::json!({"notice": "truncated", "row_count": outcome.rows, "max_rows": max_rows, "message": format!("the answer was cut at {rows} rows and there are more: {why}")}), &format!("the answer was cut at {rows} rows and there are more: {why}"));
+    }
+    if args.stats {
+        let stats = outcome.stats.as_deref().and_then(|stats| serde_json::from_str::<serde_json::Value>(stats).ok());
+        let mut words = match outcome.rows {
+            Some(rows) => format!("{} rows", counted(rows)),
+            None => "the reader's count of the rows did not arrive".to_string(),
+        };
+        if let Some(stats) = &stats {
+            if let Some(elapsed) = stats.get("elapsed_ms").and_then(serde_json::Value::as_f64) {
+                words.push_str(&format!(" in {elapsed} ms"));
+            }
+            if let (Some(gets), Some(bytes)) = (stats.get("gets").and_then(serde_json::Value::as_u64), stats.get("bytes").and_then(serde_json::Value::as_u64)) {
+                words.push_str(&format!(", {} reads of the store, {} bytes", counted(gets), counted(bytes)));
+            }
+        }
+        says.note(serde_json::json!({"notice": "stats", "row_count": outcome.rows, "truncated": outcome.truncated, "stats": stats}), &words);
+    } else if format == Format::Table && !says.errors.json() && std::io::stderr().is_terminal() {
+        if let Some(rows) = outcome.rows {
+            says.note(serde_json::Value::Null, &format!("{} row{}", counted(rows), if rows == 1 { "" } else { "s" }));
+        }
+    }
+    Ok(())
+}
+
+async fn table(client: &Client, asked: &Asked, args: &AnswerArgs, sink: &mut Sink, stdout_is_terminal: bool) -> Result<Outcome, Failure> {
+    let mut rows = Rows::open(client, asked, args.retry).await?;
+    let width = if stdout_is_terminal && !sink.is_file() { terminal_size::terminal_size().map(|(width, _)| width.0 as usize) } else { None };
+    let (most_aligned, most_expanded) = match args.max_cell_width {
+        Some(most) => (most, most),
+        None => (64, 0),
+    };
+    let expanded = if args.expanded { Expanded::Always } else { Expanded::Auto };
+    let columns = rows.columns.clone();
+    let mut table = Table::new(columns.clone(), most_aligned, most_expanded, expanded, width);
+    let mut out = String::new();
+    while let Some(batch) = rows.next().await? {
+        for row in &batch {
+            table.push(columns.iter().map(|column| cell_of(row.get(column).map(|value| &**value))).collect(), &mut out);
+        }
+        if !out.is_empty() {
+            sink.write(out.as_bytes())?;
+            sink.flush()?;
+            out.clear();
+        }
+    }
+    table.finish(&mut out);
+    sink.write(out.as_bytes())?;
+    let end = rows.end().cloned().unwrap_or_default();
+    Ok(Outcome { rows: Some(end.row_count), truncated: Some(end.truncated), stats: end.stats })
+}
+
+async fn passed(client: &Client, asked: &Asked, form: Form, retries: u32, sink: &mut Sink, says: &Says) -> Result<Outcome, Failure> {
+    let passed = ask::pass(client, asked, form, retries, sink).await?;
+    if form == Form::Json && sink.wrote > 0 {
+        // The reader ends its JSON without a line end; a terminal and `wc` want one.
+        sink.write(b"\n")?;
+    }
+    let mut outcome = Outcome { rows: passed.row_count, truncated: passed.truncated, stats: passed.stats };
+    if !form.says_its_own_end() && outcome.truncated.is_none() {
+        // What the reader says after the reply did not arrive: something on
+        // the way takes no trailers. What can still be known is said, and
+        // nothing is guessed.
+        outcome.rows = passed.counted;
+        outcome.truncated = match (asked.max_rows, passed.counted) {
+            (None, _) => Some(false),
+            (Some(most), Some(counted)) if counted < most => Some(false),
+            _ => None,
+        };
+        if outcome.truncated.is_none() {
+            let most = asked.max_rows.map(counted).unwrap_or_default();
+            let words = format!("whether the answer was cut at {most} rows is not known: the reader says it after the reply, and that did not arrive (something between here and the reader drops HTTP trailers). --format ndjson says it in its last line");
+            says.note(serde_json::json!({"notice": "truncation_unknown", "row_count": passed.counted, "max_rows": asked.max_rows, "message": words}), &words);
+        }
+    }
+    Ok(outcome)
+}
+
+async fn tables(args: TablesArgs) -> Result<(), Failure> {
+    let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
+    let (client, _) = client_for(&args.connection, token)?;
+    let (tables, body) = ask::tables(&client, args.retry).await?;
+    let mut sink = Sink::stdout();
+    if args.json {
+        sink.write(&body)?;
+        if body.last() != Some(&b'\n') {
+            sink.write(b"\n")?;
+        }
+    } else {
+        for table in &tables {
+            sink.write(format!("{}\n", crate::render::plain(&table.name)).as_bytes())?;
+        }
+    }
+    sink.finish()?;
+    if tables.is_empty() && !args.json {
+        Says { errors: args.say.errors, quiet: false }.note(serde_json::json!({"notice": "no_tables", "message": "no table is there for this token to ask of"}), "no table is there for this token to ask of");
+    }
+    Ok(())
+}
+
+async fn explain(args: ExplainArgs) -> Result<(), Failure> {
+    let (query, token) = question(args.question.as_deref(), args.file.as_deref(), &args.connection)?;
+    let (client, _) = client_for(&args.connection, token)?;
+    let asked = Asked { query, max_rows: None, timeout: args.timeout };
+    let plan = match args.timeout {
+        Some(timeout) => tokio::time::timeout(timeout + GRACE, ask::explain(&client, &asked, args.retry)).await.map_err(|_| Failure::new(Kind::Time, format!("no plan within {timeout:?}")))??,
+        None => ask::explain(&client, &asked, args.retry).await?,
+    };
+    let mut sink = Sink::stdout();
+    sink.write(plan.as_bytes())?;
+    if !plan.ends_with('\n') {
+        sink.write(b"\n")?;
+    }
+    sink.finish()
+}
+
+async fn status(args: StatusArgs) -> Result<(), Failure> {
+    let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
+    let (client, resolved) = client_for(&args.connection, token)?;
+    let ready = ask::ready(&client).await?;
+    let release = ask::release(&client).await;
+    let asking = ask::tables(&client, 0).await.map(|(tables, _)| tables.len());
+    // Only where a question may be asked at all: one is asked to see.
+    let trailers = if asking.is_ok() { ask::trailers_arrive(&client).await } else { None };
+    let mut sink = Sink::stdout();
+    if args.json {
+        let asking_json = match &asking {
+            Ok(count) => serde_json::json!({"allowed": true, "tables": count}),
+            Err(failure) => serde_json::json!({"allowed": false, "kind": failure.kind.name(), "error": failure.message}),
+        };
+        let report = serde_json::json!({
+            "endpoint": client.target.url(),
+            "said_by": resolved.said_by,
+            "ready": ready.is_ok(),
+            "not_ready": ready.as_ref().err(),
+            "reader": release.as_ref().map(|(version, commit)| serde_json::json!({"version": version, "commit": commit})),
+            "token_sent": client.has_token(),
+            "asking": asking_json,
+            "trailers": trailers,
+            "client": env!("CARGO_PKG_VERSION"),
+        });
+        sink.write(format!("{report}\n").as_bytes())?;
+    } else {
+        let mut lines = vec![format!("endpoint  {}  ({})", client.target.url(), resolved.said_by)];
+        lines.push(match &release {
+            Some((version, Some(commit))) => format!("reader    {version} ({commit})"),
+            Some((version, None)) => format!("reader    {version}"),
+            None => "reader    its release is not said at /metrics".to_string(),
+        });
+        lines.push(match &ready {
+            Ok(()) => "ready     yes".to_string(),
+            Err(words) => format!("ready     no: {}", crate::render::plain(words)),
+        });
+        let token = if client.has_token() { "with a token" } else { "without a token" };
+        lines.push(match &asking {
+            Ok(count) => format!("asking    allowed {token}, of {count} table{}", if *count == 1 { "" } else { "s" }),
+            Err(failure) => format!("asking    refused {token}: {}", failure.message),
+        });
+        match trailers {
+            Some(true) => lines.push("trailers  arrive: the count of an answer's rows, and whether it was cut, in every form".to_string()),
+            Some(false) => lines.push("trailers  do not arrive: something between here and the reader drops what it says after a reply, so the count of rows and whether an answer was cut are not said for CSV, Arrow and Parquet (--format ndjson says them in its last line)".to_string()),
+            None => {}
+        }
+        lines.push(format!("client    {}", env!("CARGO_PKG_VERSION")));
+        sink.write(format!("{}\n", lines.join("\n")).as_bytes())?;
+    }
+    sink.finish()?;
+    if let Err(words) = ready {
+        return Err(Failure::new(Kind::NotReady, format!("the reader at {} is not ready: {words}", client.target.url())).status(503));
+    }
+    asking.map(|_| ())
+}
+
+fn profile(command: ProfileCommand) -> Result<(), Failure> {
+    let path = config::path()?;
+    let mut profiles = Profiles::read(&path)?;
+    let unknown = |name: &str, profiles: &Profiles| {
+        let there: Vec<&str> = profiles.profiles.keys().map(String::as_str).collect();
+        Failure::config(format!("no profile named {name:?} in {}", path.display())).hint(if there.is_empty() { "none is kept there".to_string() } else { format!("the profiles there are: {}", there.join(", ")) })
+    };
+    match command {
+        ProfileCommand::Set { name, endpoint, token_stdin, token_file, no_token, ca_file, no_ca_file, say: _ } => {
+            if name.trim().is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(Failure::usage("a profile's name is letters, digits and marks, without spaces"));
+            }
+            let is_new = !profiles.profiles.contains_key(&name);
+            let mut profile = match profiles.profiles.get(&name) {
+                Some(profile) => profile.clone(),
+                None => Profile { endpoint: endpoint.clone().ok_or_else(|| Failure::usage(format!("profile {name:?} is new: say its address with --endpoint")))?, ..Profile::default() },
+            };
+            if let Some(endpoint) = endpoint {
+                profile.endpoint = endpoint.trim().to_string();
+            }
+            Target::parse(&profile.endpoint)?;
+            if token_stdin {
+                profile.token = Some(config::token_from_stdin()?);
+                profile.token_file = None;
+            } else if let Some(file) = token_file {
+                let file = std::path::absolute(&file).unwrap_or(file);
+                let text = std::fs::read_to_string(&file).map_err(|err| Failure::config(format!("could not read the token file {}: {err}", file.display())))?;
+                config::token_of(&text, &format!("the token file {}", file.display()))?;
+                profile.token = None;
+                profile.token_file = Some(file);
+            } else if no_token {
+                profile.token = None;
+                profile.token_file = None;
+            }
+            if let Some(file) = ca_file {
+                profile.ca_file = Some(std::path::absolute(&file).unwrap_or(file));
+            } else if no_ca_file {
+                profile.ca_file = None;
+            }
+            let token = match (&profile.token, &profile.token_file) {
+                (Some(_), _) => "with a token".to_string(),
+                (None, Some(file)) => format!("with the token of {}", file.display()),
+                (None, None) => "without a token".to_string(),
+            };
+            let endpoint = profile.endpoint.clone();
+            profiles.profiles.insert(name.clone(), profile);
+            let in_use = if profiles.current.is_none() || profiles.current.as_ref().is_some_and(|current| !profiles.profiles.contains_key(current)) {
+                profiles.current = Some(name.clone());
+                true
+            } else {
+                profiles.current.as_deref() == Some(name.as_str())
+            };
+            profiles.write(&path)?;
+            println!("profile {name} {}: {endpoint}, {token}{}", if is_new { "kept" } else { "changed" }, if in_use { ", in use" } else { "" });
+            Ok(())
+        }
+        ProfileCommand::List { json, say: _ } => {
+            let token_of = |profile: &Profile| match (&profile.token, &profile.token_file) {
+                (Some(_), _) => "kept",
+                (None, Some(_)) => "file",
+                (None, None) => "none",
+            };
+            if json {
+                let list: Vec<serde_json::Value> = profiles.profiles.iter().map(|(name, profile)| serde_json::json!({"name": name, "endpoint": profile.endpoint, "token": token_of(profile), "token_file": profile.token_file, "ca_file": profile.ca_file, "in_use": profiles.current.as_deref() == Some(name.as_str())})).collect();
+                println!("{}", serde_json::json!({"file": path, "current": profiles.current, "profiles": list}));
+            } else {
+                for (name, profile) in &profiles.profiles {
+                    let mark = if profiles.current.as_deref() == Some(name.as_str()) { "*" } else { " " };
+                    let token = match (&profile.token, &profile.token_file) {
+                        (Some(_), _) => "a token kept".to_string(),
+                        (None, Some(file)) => format!("the token of {}", file.display()),
+                        (None, None) => "no token".to_string(),
+                    };
+                    println!("{mark} {name}  {}  {token}", profile.endpoint);
+                }
+                if profiles.profiles.is_empty() {
+                    eprintln!("siglake: no profile is kept in {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        ProfileCommand::Use { name, say: _ } => {
+            if !profiles.profiles.contains_key(&name) {
+                return Err(unknown(&name, &profiles));
+            }
+            profiles.current = Some(name.clone());
+            profiles.write(&path)?;
+            println!("profile {name} in use: {}", profiles.profiles[&name].endpoint);
+            Ok(())
+        }
+        ProfileCommand::Remove { name, say: _ } => {
+            if profiles.profiles.remove(&name).is_none() {
+                return Err(unknown(&name, &profiles));
+            }
+            let was_in_use = profiles.current.as_deref() == Some(name.as_str());
+            if was_in_use {
+                profiles.current = None;
+            }
+            profiles.write(&path)?;
+            println!("profile {name} taken away{}", if was_in_use { ": no profile is in use now (siglake profile use <name>)" } else { "" });
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tables_said_to_one_who_asked_for_none_of_them() {
+        let names: Vec<String> = (0..30).map(|n| format!("other{n:02}.logs")).chain(["acme.logs".to_string(), "acme.traces".to_string()]).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let hint = tables_near("acme.nope", &names, "siglake tables");
+        assert!(hint.starts_with("the tables are: acme.logs, acme.traces, other00.logs, "), "{hint}");
+        assert!(hint.ends_with("other17.logs, and 12 more (siglake tables)"), "{hint}");
+        let hint = tables_near("nobody.logs", &names[..3], "list_tables");
+        assert_eq!(hint, "no table of a workspace \"nobody\" is there for this token to ask of. The tables are: other00.logs, other01.logs, other02.logs");
+        assert_eq!(tables_near("logs", &["logs", "spans"], "siglake tables"), "the tables are: logs, spans");
+        assert_eq!(tables_near("acme.logs", &[], "siglake tables"), "no table is there for this token to ask of");
+    }
+
+    #[test]
+    fn a_most_is_a_number_or_all() {
+        assert_eq!(parse_most("all").unwrap(), Most::All);
+        assert_eq!(parse_most("0").unwrap(), Most::Rows(0));
+        assert_eq!(parse_most("10,000").unwrap(), Most::Rows(10_000));
+        assert_eq!(parse_most("1_000_000").unwrap(), Most::Rows(1_000_000));
+        for wrong in ["", "-1", "many", "1.5", "ALL"] {
+            assert!(parse_most(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_files_name_says_its_form() {
+        for (name, format) in [("a.csv", Format::Csv), ("b.PARQUET", Format::Parquet), ("c.arrow", Format::Arrow), ("d.arrows", Format::Arrow), ("e.json", Format::Json), ("f.ndjson", Format::Ndjson), ("g.jsonl", Format::Ndjson), ("h.txt", Format::Table)] {
+            assert_eq!(Format::of_name(Path::new(name)), Some(format), "{name}");
+        }
+        assert_eq!(Format::of_name(Path::new("answer")), None);
+        assert_eq!(Format::of_name(Path::new("answer.xlsx")), None);
+    }
+}

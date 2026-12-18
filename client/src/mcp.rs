@@ -1,0 +1,1135 @@
+//! `siglake mcp`: a Model Context Protocol server on standard input and
+//! output, for an agent's host to start. It asks one reader and only reads.
+//!
+//! The protocol is written here by hand: JSON-RPC, a line a message. Two
+//! eras of it are served by the one process, as the specification of
+//! 2026-07-28 has a server of both do: a request that bears its protocol
+//! version in `_meta` is answered by that revision, with nothing kept
+//! between requests; an `initialize` request is answered as the revisions
+//! before it have it. Nothing is kept between requests in either.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::{BufRead, IsTerminal, Write};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::Args;
+use serde_json::{json, Map, Value};
+
+use crate::ask::{self, Asked, Row, Rows};
+use crate::config::Connection;
+use crate::failure::{Failure, Kind, Saying};
+use crate::http::Client;
+
+/// The revision whose requests bear their version themselves.
+pub const MODERN: &str = "2026-07-28";
+/// The revisions that begin with `initialize`, the newest first.
+pub const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
+
+pub const GUIDE_URI: &str = "siglake://query-guide";
+pub const GUIDE: &str = include_str!("guide.md");
+
+const INSTRUCTIONS: &str = "Siglake keeps logs, traces and metrics as tables, and this server asks them in SQL (DataFusion's), read-only. \
+Start with list_tables, then describe_table for the columns, then query_sql. explain_query reads no row and tells whether a question is sound. \
+Answers are cut at max_rows rows and max_bytes bytes and say so in `truncated`: count, aggregate and narrow a question rather than fetch many rows. \
+A failure says its kind: `question` is the SQL's own and its words say what to mend; `busy`, `catalog` and `store` mean ask again. \
+The resource siglake://query-guide tells how tables are named, the attribute maps and their types, and the functions that search text by its words.";
+
+/// How long past a question's own time a call waits to be told.
+const GRACE: Duration = Duration::from_secs(5);
+/// How long the lists are good for, as a request of the modern era is told.
+const FRESH_MS: u64 = 3_600_000;
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// The most rows a call may ask for
+    #[arg(long, value_name = "N", default_value_t = 10_000, help_heading = "What a call may take")]
+    pub max_rows: u64,
+    /// The most bytes of rows a call may ask for
+    #[arg(long, value_name = "BYTES", default_value_t = 1_048_576, help_heading = "What a call may take")]
+    pub max_bytes: u64,
+    /// The longest a call may let a question run, in seconds
+    #[arg(long, value_name = "SECONDS", default_value_t = 300, help_heading = "What a call may take")]
+    pub max_seconds: u64,
+    /// The rows of an answer when a call says no most
+    #[arg(long, value_name = "N", default_value_t = 100, help_heading = "What a call may take")]
+    pub default_rows: u64,
+    /// The bytes of rows in an answer when a call says no most
+    #[arg(long, value_name = "BYTES", default_value_t = 32_768, help_heading = "What a call may take")]
+    pub default_bytes: u64,
+    /// The seconds a question may run when a call says no most
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, help_heading = "What a call may take")]
+    pub default_seconds: u64,
+    /// Times to ask again when the reader says to: it is busy, or its
+    /// catalog or its store is away
+    #[arg(long, value_name = "N", default_value_t = 2)]
+    pub retry: u32,
+    #[command(flatten)]
+    pub connection: Connection,
+    #[command(flatten)]
+    pub say: Saying,
+}
+
+/// What a call takes unless it says, and the most it may say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub rows: u64,
+    pub bytes: u64,
+    pub seconds: u64,
+    pub most_rows: u64,
+    pub most_bytes: u64,
+    pub most_seconds: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { rows: 100, bytes: 32_768, seconds: 30, most_rows: 10_000, most_bytes: 1_048_576, most_seconds: 300 }
+    }
+}
+
+impl Limits {
+    fn of(args: &McpArgs) -> Result<Limits, Failure> {
+        if args.max_bytes == 0 || args.default_bytes == 0 || args.max_seconds == 0 || args.default_seconds == 0 {
+            return Err(Failure::usage("the bytes and the seconds a call may take are 1 or more"));
+        }
+        // The most an operator sets is the most: a default above it is it.
+        Ok(Limits {
+            rows: args.default_rows.min(args.max_rows),
+            bytes: args.default_bytes.min(args.max_bytes),
+            seconds: args.default_seconds.min(args.max_seconds),
+            most_rows: args.max_rows,
+            most_bytes: args.max_bytes,
+            most_seconds: args.max_seconds,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Era {
+    Modern,
+    Legacy,
+}
+
+/// A request refused as JSON-RPC refuses one.
+#[derive(Debug)]
+struct Refusal {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl Refusal {
+    fn params(message: impl Into<String>) -> Refusal {
+        Refusal { code: -32602, message: message.into(), data: None }
+    }
+
+    fn request(message: impl Into<String>) -> Refusal {
+        Refusal { code: -32600, message: message.into(), data: None }
+    }
+}
+
+/// A request answered: the result's keys, and for a tool its structured
+/// content as the JSON it is.
+struct Answered {
+    fields: Value,
+    structured: Option<String>,
+    /// The result is one a request of the modern era is told the age of.
+    kept: bool,
+}
+
+impl Answered {
+    fn once(fields: Value) -> Answered {
+        Answered { fields, structured: None, kept: false }
+    }
+
+    fn kept(fields: Value) -> Answered {
+        Answered { fields, structured: None, kept: true }
+    }
+}
+
+/// What a tool tells: text for a model to read, and the same as JSON on one line.
+#[derive(Debug)]
+struct Told {
+    text: String,
+    structured: String,
+}
+
+fn supported() -> Vec<&'static str> {
+    std::iter::once(MODERN).chain(LEGACY).collect()
+}
+
+fn server_info() -> Value {
+    json!({"name": "siglake", "title": "Siglake", "version": env!("CARGO_PKG_VERSION")})
+}
+
+fn capabilities() -> Value {
+    json!({"tools": {"listChanged": false}, "resources": {"subscribe": false, "listChanged": false}})
+}
+
+/// Which era a request is of, by how it is written.
+fn era_of(method: &str, params: Option<&Value>) -> Result<Era, Refusal> {
+    if method == "initialize" {
+        return Ok(Era::Legacy);
+    }
+    let meta = params.and_then(|params| params.get("_meta")).and_then(Value::as_object);
+    let version = meta.and_then(|meta| meta.get(VERSION_KEY));
+    let capabilities = meta.and_then(|meta| meta.get(CAPABILITIES_KEY));
+    if version.is_none() && capabilities.is_none() {
+        if method == "server/discover" {
+            return Err(Refusal::params(format!("server/discover is a request of protocol {MODERN}, which bears its version in params._meta[\"{VERSION_KEY}\"]")));
+        }
+        return Ok(Era::Legacy);
+    }
+    let Some(version) = version.and_then(Value::as_str) else {
+        return Err(Refusal::params(format!("params._meta[\"{VERSION_KEY}\"] is required, as text")));
+    };
+    if version != MODERN {
+        return Err(Refusal { code: -32022, message: "Unsupported protocol version".into(), data: Some(json!({"supported": supported(), "requested": version})) });
+    }
+    if !capabilities.is_some_and(Value::is_object) {
+        return Err(Refusal::params(format!("params._meta[\"{CAPABILITIES_KEY}\"] is required, as an object")));
+    }
+    Ok(Era::Modern)
+}
+
+fn refusal_line(id: &Value, refusal: Refusal) -> String {
+    let mut error = json!({"code": refusal.code, "message": refusal.message});
+    if let Some(data) = refusal.data {
+        error["data"] = data;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": error}).to_string()
+}
+
+fn result_line(id: &Value, answered: Answered, era: Era) -> String {
+    let mut fields = match answered.fields {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    };
+    if era == Era::Modern {
+        fields.insert("resultType".into(), "complete".into());
+        fields.insert("_meta".into(), json!({SERVER_KEY: server_info()}));
+        if answered.kept {
+            fields.insert("ttlMs".into(), FRESH_MS.into());
+            fields.insert("cacheScope".into(), "public".into());
+        }
+    }
+    let mut result = Value::Object(fields).to_string();
+    if let Some(structured) = answered.structured {
+        result.pop();
+        result.push_str(",\"structuredContent\":");
+        result.push_str(&structured);
+        result.push('}');
+    }
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}")
+}
+
+/// A number written so that a program which reads JSON numbers as doubles
+/// reads it right: a whole number within ±2^53, or a decimal of no more
+/// digits than a double gives back.
+fn a_double_holds(number: &str) -> bool {
+    let digits = number.strip_prefix('-').unwrap_or(number);
+    if digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return digits.len() < 16 || (digits.len() == 16 && digits <= "9007199254740992");
+    }
+    let mantissa = digits.split(['e', 'E']).next().unwrap_or(digits);
+    mantissa.bytes().filter(u8::is_ascii_digit).skip_while(|digit| *digit == b'0').count() <= 17
+}
+
+/// A value's JSON with every number a double does not hold made a string of
+/// its digits, in maps and lists too. Most values come back as they are.
+fn careful(raw: &str) -> Cow<'_, str> {
+    let bytes = raw.as_bytes();
+    let mut out: Option<String> = None;
+    let mut at = 0;
+    let mut copied = 0;
+    let mut in_string = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if in_string {
+            match byte {
+                b'\\' => at += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            at += 1;
+        } else if byte == b'"' {
+            in_string = true;
+            at += 1;
+        } else if byte == b'-' || byte.is_ascii_digit() {
+            let from = at;
+            while at < bytes.len() && matches!(bytes[at], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                at += 1;
+            }
+            if !a_double_holds(&raw[from..at]) {
+                let out = out.get_or_insert_with(|| String::with_capacity(raw.len() + 2));
+                out.push_str(&raw[copied..from]);
+                out.push('"');
+                out.push_str(&raw[from..at]);
+                out.push('"');
+                copied = at;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    match out {
+        Some(mut out) => {
+            out.push_str(&raw[copied..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(raw),
+    }
+}
+
+/// A row as a list of its values in the columns' order: `null` where the
+/// row has none.
+fn row_of(columns: &[String], row: &Row) -> String {
+    let mut line = String::from("[");
+    for (at, column) in columns.iter().enumerate() {
+        if at > 0 {
+            line.push(',');
+        }
+        match row.get(column) {
+            Some(value) => line.push_str(&careful(value.get())),
+            None => line.push_str("null"),
+        }
+    }
+    line.push(']');
+    line
+}
+
+/// The parts of a listing put together twice: a line each for a model to
+/// read, and all on one line as a message must be.
+fn told(head: &str, lines: &[String], tail: &str) -> Told {
+    let text = if lines.is_empty() { format!("{head}[]{tail}") } else { format!("{head}[\n{}\n]{tail}", lines.join(",\n")) };
+    Told { text, structured: format!("{head}[{}]{tail}", lines.join(",")) }
+}
+
+/// The end of a listing: whether it was cut, and the words about it.
+fn tail_of(count_key: &str, count: usize, notice: Option<(&str, String)>, stats: Option<&str>) -> String {
+    let mut tail = format!(",\"{count_key}\":{count},\"truncated\":{}", notice.is_some());
+    if let Some((by, notice)) = notice {
+        tail.push_str(&format!(",\"truncated_by\":{},\"notice\":{}", Value::from(by), Value::from(notice)));
+    }
+    if let Some(stats) = stats.filter(|stats| stats.starts_with('{')) {
+        tail.push_str(",\"stats\":");
+        tail.push_str(stats);
+    }
+    tail.push('}');
+    tail
+}
+
+/// The arguments of one call.
+struct Arguments<'a> {
+    tool: &'static str,
+    given: &'a Map<String, Value>,
+}
+
+impl Arguments<'_> {
+    fn wrong(&self, message: String) -> Failure {
+        Failure::usage(format!("{}: {message}", self.tool))
+    }
+
+    fn only(&self, known: &[&str]) -> Result<(), Failure> {
+        match self.given.keys().find(|key| !known.contains(&key.as_str())) {
+            Some(key) if known.is_empty() => Err(self.wrong(format!("it takes no argument, and was given {key:?}"))),
+            Some(key) => Err(self.wrong(format!("no argument is named {key:?}: its arguments are {}", known.join(", ")))),
+            None => Ok(()),
+        }
+    }
+
+    fn text(&self, key: &str) -> Result<&str, Failure> {
+        match self.given.get(key) {
+            Some(Value::String(text)) if !text.trim().is_empty() => Ok(text),
+            Some(Value::String(_)) => Err(self.wrong(format!("{key} is empty"))),
+            Some(_) => Err(self.wrong(format!("{key} is text"))),
+            None => Err(self.wrong(format!("{key} is required"))),
+        }
+    }
+
+    /// A count: a whole number, or text that is one, as some models send it.
+    fn count(&self, key: &str) -> Result<Option<u64>, Failure> {
+        let number = match self.given.get(key) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Number(number)) => number.as_u64().or_else(|| number.as_f64().filter(|float| *float >= 0.0 && float.fract() == 0.0 && *float < 1e18).map(|float| float as u64)),
+            Some(Value::String(text)) => text.trim().parse().ok(),
+            Some(_) => None,
+        };
+        number.map(Some).ok_or_else(|| self.wrong(format!("{key} is a whole number, 0 or more")))
+    }
+}
+
+pub struct Server {
+    client: Client,
+    limits: Limits,
+    retries: u32,
+}
+
+impl Server {
+    pub fn new(client: Client, limits: Limits, retries: u32) -> Server {
+        Server { client, limits, retries }
+    }
+
+    /// Answer one message. A notification has no answer, and neither has a
+    /// response: this server asks its client nothing.
+    pub async fn answer(&self, message: &Value) -> Option<String> {
+        let Some(object) = message.as_object() else {
+            return Some(refusal_line(&Value::Null, Refusal::request("a message is a JSON object")));
+        };
+        let id = match object.get("id") {
+            Some(id) if id.is_string() || id.is_number() => Some(id),
+            Some(Value::Null) | None => None,
+            Some(_) => return Some(refusal_line(&Value::Null, Refusal::request("an id is text or a number"))),
+        };
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(refusal_line(id.unwrap_or(&Value::Null), Refusal::request("a message says \"jsonrpc\": \"2.0\"")));
+        }
+        let Some(method) = object.get("method").and_then(Value::as_str) else {
+            if object.contains_key("result") || object.contains_key("error") {
+                return None;
+            }
+            return Some(refusal_line(id.unwrap_or(&Value::Null), Refusal::request("a message has a method")));
+        };
+        // Without an id it is a notification: nothing is answered, whatever it says.
+        let id = id?;
+        let params = object.get("params").filter(|params| !params.is_null());
+        if params.is_some_and(|params| !params.is_object()) {
+            return Some(refusal_line(id, Refusal::params("params is an object")));
+        }
+        let era = match era_of(method, params) {
+            Ok(era) => era,
+            Err(refusal) => return Some(refusal_line(id, refusal)),
+        };
+        Some(match self.request(method, params, era).await {
+            Ok(answered) => result_line(id, answered, era),
+            Err(refusal) => refusal_line(id, refusal),
+        })
+    }
+
+    async fn request(&self, method: &str, params: Option<&Value>, era: Era) -> Result<Answered, Refusal> {
+        let one_page = || match params.and_then(|params| params.get("cursor")).filter(|cursor| !cursor.is_null()) {
+            Some(_) => Err(Refusal::params("Invalid cursor: the list is one page")),
+            None => Ok(()),
+        };
+        match method {
+            "server/discover" => Ok(Answered::kept(json!({"supportedVersions": supported(), "capabilities": capabilities(), "instructions": INSTRUCTIONS}))),
+            "initialize" => {
+                let asked = params.and_then(|params| params.get("protocolVersion")).and_then(Value::as_str).unwrap_or_default();
+                let version = LEGACY.iter().find(|version| **version == asked).unwrap_or(&LEGACY[0]);
+                Ok(Answered::once(json!({"protocolVersion": version, "capabilities": capabilities(), "serverInfo": server_info(), "instructions": INSTRUCTIONS})))
+            }
+            "ping" if era == Era::Legacy => Ok(Answered::once(json!({}))),
+            "tools/list" => {
+                one_page()?;
+                Ok(Answered::kept(json!({"tools": self.tools()})))
+            }
+            "tools/call" => self.call(params).await,
+            "resources/list" => {
+                one_page()?;
+                Ok(Answered::kept(json!({"resources": [{
+                    "uri": GUIDE_URI,
+                    "name": "query-guide",
+                    "title": "Asking siglake in SQL",
+                    "description": "How tables are named, what a question may say, the attribute maps and their types, the functions that search text by its words, how values are written, and what each kind of failure means.",
+                    "mimeType": "text/markdown",
+                    "size": GUIDE.len(),
+                }]})))
+            }
+            "resources/templates/list" => {
+                one_page()?;
+                Ok(Answered::kept(json!({"resourceTemplates": []})))
+            }
+            "resources/read" => match params.and_then(|params| params.get("uri")).and_then(Value::as_str) {
+                Some(GUIDE_URI) => Ok(Answered::kept(json!({"contents": [{"uri": GUIDE_URI, "mimeType": "text/markdown", "text": GUIDE}]}))),
+                Some(uri) => Err(Refusal {
+                    // The revisions before 2026-07-28 have a code of their own for it.
+                    code: if era == Era::Modern { -32602 } else { -32002 },
+                    message: "Resource not found".into(),
+                    data: Some(json!({"uri": uri})),
+                }),
+                None => Err(Refusal::params("resources/read takes the resource's uri in params.uri")),
+            },
+            other => Err(Refusal { code: -32601, message: format!("Method not found: {other}"), data: None }),
+        }
+    }
+
+    /// The tools, in the one order always.
+    fn tools(&self) -> Value {
+        let limits = &self.limits;
+        let only_reads = |title: &str| json!({"title": title, "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+        let cut = json!({"type": "boolean", "description": "true when there was more than is here; `notice` then says what to do."});
+        json!([
+            {
+                "name": "list_tables",
+                "title": "List tables",
+                "description": "The tables a question may name, each as SQL says it (workspace.table). Call it first: only these can be asked of.",
+                "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tables": {"type": "array", "items": {"type": "string"}, "description": "Each table's name, as a question says it."},
+                        "count": {"type": "integer", "description": "The tables in `tables`."},
+                        "truncated": cut,
+                        "truncated_by": {"type": "string", "enum": ["bytes"]},
+                        "notice": {"type": "string"},
+                    },
+                    "required": ["tables", "count", "truncated"],
+                },
+                "annotations": only_reads("List tables"),
+            },
+            {
+                "name": "describe_table",
+                "title": "Describe a table",
+                "description": "A table's columns: each one's name, its type, and whether a row may be without a value for it. Call it before asking of a table: the names of columns are not guessed.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"table": {"type": "string", "description": "The table's name, as list_tables gives it: acme.logs"}},
+                    "required": ["table"],
+                    "additionalProperties": false,
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "table": {"type": "string"},
+                        "columns": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}, "type": {"type": "string", "description": "The column's type, as Arrow names it."}, "nullable": {"type": "boolean"}},
+                                "required": ["name", "type", "nullable"],
+                            },
+                        },
+                        "count": {"type": "integer", "description": "The columns in `columns`."},
+                        "truncated": cut,
+                        "truncated_by": {"type": "string", "enum": ["bytes"]},
+                        "notice": {"type": "string"},
+                    },
+                    "required": ["table", "columns", "count", "truncated"],
+                },
+                "annotations": only_reads("Describe a table"),
+            },
+            {
+                "name": "query_sql",
+                "title": "Ask in SQL",
+                "description": format!(
+                    "Ask one question in SQL (DataFusion's: SELECT, WITH, EXPLAIN, DESCRIBE; nothing that changes anything) and get its rows. \
+                     The answer is cut at max_rows rows ({} unless said) and at max_bytes bytes ({} unless said), and `truncated` says when it was: \
+                     count, aggregate or narrow the question rather than fetch many rows, and name the columns wanted rather than `*`. \
+                     Without ORDER BY the rows of a cut answer are any of the question's. \
+                     A failure says its kind and the reader's own words: for `question`, mend the SQL by them.",
+                    limits.rows, limits.bytes
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sql": {"type": "string", "description": "One SQL statement. Tables are named as list_tables names them."},
+                        "max_rows": {"type": "integer", "minimum": 0, "maximum": limits.most_rows, "default": limits.rows, "description": "The most rows of the answer."},
+                        "max_bytes": {"type": "integer", "minimum": 1, "maximum": limits.most_bytes, "default": limits.bytes, "description": "The most bytes of rows in the answer."},
+                        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": limits.most_seconds, "default": limits.seconds, "description": "Give the question up after this long."},
+                    },
+                    "required": ["sql"],
+                    "additionalProperties": false,
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "columns": {"type": "array", "items": {"type": "string"}, "description": "The answer's columns, in order."},
+                        "rows": {
+                            "type": "array",
+                            "items": {"type": "array"},
+                            "description": "Each row as its values in the order of `columns`; null where it has none. Text is a string, a time a string as 2025-12-21T03:14:49.111324Z, bytes a string of hex, a map an object. A number a double does not hold exactly (a whole number past 2^53, a decimal of more than 17 digits) is a string of its digits.",
+                        },
+                        "row_count": {"type": "integer", "description": "The rows in `rows`."},
+                        "truncated": cut,
+                        "truncated_by": {"type": "string", "enum": ["rows", "bytes"]},
+                        "notice": {"type": "string"},
+                        "stats": {"type": "object", "properties": {"elapsed_ms": {"type": "number"}}, "description": "How long the reader took to answer. Not there for an answer cut by bytes."},
+                    },
+                    "required": ["columns", "rows", "row_count", "truncated"],
+                },
+                "annotations": only_reads("Ask in SQL"),
+            },
+            {
+                "name": "explain_query",
+                "title": "Explain a question",
+                "description": "A question's plan, as text, without reading a row: whether the SQL is sound and names what is there, and how it would be answered. A failure of kind `question` says what is wrong with the SQL.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"sql": {"type": "string", "description": "One SQL statement, as query_sql takes it."}},
+                    "required": ["sql"],
+                    "additionalProperties": false,
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {"plan": {"type": "string"}, "truncated": cut, "truncated_by": {"type": "string", "enum": ["bytes"]}, "notice": {"type": "string"}},
+                    "required": ["plan", "truncated"],
+                },
+                "annotations": only_reads("Explain a question"),
+            },
+        ])
+    }
+
+    async fn call(&self, params: Option<&Value>) -> Result<Answered, Refusal> {
+        let name = params.and_then(|params| params.get("name")).and_then(Value::as_str).ok_or_else(|| Refusal::params("tools/call takes the tool's name in params.name"))?;
+        let none = Map::new();
+        let given = match params.and_then(|params| params.get("arguments")) {
+            None | Some(Value::Null) => &none,
+            Some(Value::Object(given)) => given,
+            Some(_) => return Err(Refusal::params("params.arguments is an object")),
+        };
+        let told = match name {
+            "list_tables" => self.list_tables(Arguments { tool: "list_tables", given }).await,
+            "describe_table" => self.describe_table(Arguments { tool: "describe_table", given }).await,
+            "query_sql" => self.query_sql(Arguments { tool: "query_sql", given }).await,
+            "explain_query" => self.explain_query(Arguments { tool: "explain_query", given }).await,
+            other => return Err(Refusal::params(format!("Unknown tool: {other}"))),
+        };
+        Ok(match told {
+            Ok(told) => Answered { fields: json!({"content": [{"type": "text", "text": told.text}], "isError": false}), structured: Some(told.structured), kept: false },
+            // What went wrong is the tool's result, for the model to mend its
+            // call by. It has no structured content: that is an answer's.
+            Err(failure) => Answered::once(json!({"content": [{"type": "text", "text": self.wrong(failure)}], "isError": true})),
+        })
+    }
+
+    /// A failure as a model is told it: one JSON object, its kind a word.
+    fn wrong(&self, failure: Failure) -> String {
+        let hint = failure.hint.clone().or_else(|| match failure.kind {
+            Kind::Token => Some("the token is given where this server is started (SIGLAKE_TOKEN, --token-file or a profile), not in a call".to_string()),
+            Kind::Time => Some(format!("narrow the question (fewer rows to read, an aggregate), or let it run longer with timeout_seconds, {} at the most", self.limits.most_seconds)),
+            Kind::Memory => Some("the question holds too much at once: fewer groups, a narrower WHERE, or no sort of many rows".to_string()),
+            _ => None,
+        });
+        let mut line = Map::new();
+        line.insert("error".into(), failure.message.into());
+        line.insert("kind".into(), failure.kind.name().into());
+        if let Some(word) = failure.reader_kind.filter(|word| word != failure.kind.name()) {
+            line.insert("reader_kind".into(), word.into());
+        }
+        if let Some(seconds) = failure.retry_after {
+            line.insert("retry_after_s".into(), seconds.into());
+        }
+        if let Some(hint) = hint {
+            line.insert("hint".into(), hint.into());
+        }
+        Value::Object(line).to_string()
+    }
+
+    async fn within<T>(&self, time: Duration, work: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+        match tokio::time::timeout(time + GRACE, work).await {
+            Ok(ended) => ended,
+            Err(_) => Err(Failure::new(Kind::Time, format!("no answer within {} s, and the reader did not say it had given the question up", time.as_secs_f64()))),
+        }
+    }
+
+    fn own_time(&self) -> Duration {
+        Duration::from_secs(self.limits.seconds)
+    }
+
+    async fn list_tables(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
+        arguments.only(&[])?;
+        let (tables, _) = self.within(self.own_time(), ask::tables(&self.client, self.retries)).await?;
+        let mut lines = Vec::with_capacity(tables.len());
+        let mut bytes = 0;
+        for table in &tables {
+            let line = Value::from(table.name.as_str()).to_string();
+            bytes += line.len() as u64 + 2;
+            if bytes > self.limits.most_bytes {
+                break;
+            }
+            lines.push(line);
+        }
+        let notice = (lines.len() < tables.len()).then(|| ("bytes", format!("{} of the {} tables are here, cut at {} bytes", lines.len(), tables.len(), self.limits.most_bytes)));
+        Ok(told("{\"tables\":", &lines, &tail_of("count", lines.len(), notice, None)))
+    }
+
+    async fn describe_table(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
+        arguments.only(&["table"])?;
+        let table = arguments.text("table")?.trim();
+        let asked = Asked { query: format!("DESCRIBE {}", ask::quoted(table)), max_rows: None, timeout: Some(self.own_time()) };
+        let described = self.within(self.own_time(), async {
+            let mut rows = Rows::open(&self.client, &asked, self.retries).await?;
+            let mut columns: Vec<(String, String, bool)> = Vec::new();
+            while let Some(batch) = rows.next().await? {
+                for row in &batch {
+                    let text = |key: &str| row.get(key).and_then(|value| serde_json::from_str::<String>(value.get()).ok());
+                    match (text("column_name"), text("data_type"), text("is_nullable")) {
+                        (Some(name), Some(kind), Some(nullable)) => columns.push((name, kind, nullable != "NO")),
+                        _ => return Err(Failure::new(Kind::Reply, "the reader described the table in columns this release does not know (column_name, data_type, is_nullable)")),
+                    }
+                }
+            }
+            Ok(columns)
+        });
+        let columns = match described.await {
+            Ok(columns) => columns,
+            Err(failure) if failure.kind == Kind::Question => return Err(crate::cli::no_such_table(&self.client, table, failure, "list_tables has them all").await),
+            Err(failure) => return Err(failure),
+        };
+        let mut lines = Vec::with_capacity(columns.len());
+        let mut bytes = 0;
+        for (name, kind, nullable) in &columns {
+            let line = format!("{{\"name\":{},\"type\":{},\"nullable\":{nullable}}}", Value::from(name.as_str()), Value::from(kind.as_str()));
+            bytes += line.len() as u64 + 2;
+            if bytes > self.limits.most_bytes {
+                break;
+            }
+            lines.push(line);
+        }
+        let notice = (lines.len() < columns.len()).then(|| ("bytes", format!("{} of the {} columns are here, cut at {} bytes", lines.len(), columns.len(), self.limits.most_bytes)));
+        Ok(told(&format!("{{\"table\":{},\"columns\":", Value::from(table)), &lines, &tail_of("count", lines.len(), notice, None)))
+    }
+
+    async fn query_sql(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
+        arguments.only(&["sql", "max_rows", "max_bytes", "timeout_seconds"])?;
+        let limits = &self.limits;
+        let sql = arguments.text("sql")?;
+        let said_rows = arguments.count("max_rows")?;
+        let most_rows = said_rows.unwrap_or(limits.rows).min(limits.most_rows);
+        let most_bytes = arguments.count("max_bytes")?.unwrap_or(limits.bytes).min(limits.most_bytes);
+        let seconds = match arguments.given.get("timeout_seconds") {
+            Some(Value::Number(number)) if number.as_f64().is_some_and(|seconds| seconds > 0.0) => number.as_f64().unwrap_or_default().min(limits.most_seconds as f64),
+            None | Some(Value::Null) => limits.seconds as f64,
+            _ => arguments.count("timeout_seconds")?.filter(|seconds| *seconds > 0).ok_or_else(|| arguments.wrong("timeout_seconds is a number of seconds above 0".into()))?.min(limits.most_seconds) as f64,
+        };
+        let time = Duration::from_secs_f64(seconds.max(0.001));
+        let asked = Asked { query: sql.to_string(), max_rows: Some(most_rows), timeout: Some(time) };
+
+        let answered = self.within(time, async {
+            let mut rows = Rows::open(&self.client, &asked, self.retries).await?;
+            let columns = rows.columns.clone();
+            let mut lines: Vec<String> = Vec::new();
+            let mut bytes = 0;
+            let mut did_not_fit = None;
+            'answer: while let Some(batch) = rows.next().await? {
+                for row in &batch {
+                    let line = row_of(&columns, row);
+                    if bytes + line.len() as u64 + 2 > most_bytes {
+                        // Enough: the reader is told by the connection's end, which leaving here is.
+                        did_not_fit = Some(line.len());
+                        break 'answer;
+                    }
+                    bytes += line.len() as u64 + 2;
+                    lines.push(line);
+                }
+            }
+            Ok((columns, lines, did_not_fit, rows.end().cloned()))
+        });
+        let (columns, lines, did_not_fit, end) = answered.await?;
+
+        let raise = |name: &str, used: u64, most: u64| if used < most { format!("or ask with {name} up to {most}") } else { format!("{name} is at the most this server gives, {most}") };
+        let notice = match (did_not_fit, &end) {
+            (Some(size), _) if lines.is_empty() => Some(("bytes", format!("the first row alone is {size} bytes, more than max_bytes {most_bytes}: select fewer columns, {}", raise("max_bytes", most_bytes, limits.most_bytes)))),
+            (Some(_), _) => Some(("bytes", format!("cut at {} rows by max_bytes {most_bytes}, and the question has more: select fewer columns, count or aggregate, narrow the WHERE, {}", lines.len(), raise("max_bytes", most_bytes, limits.most_bytes)))),
+            (None, Some(end)) if end.truncated => {
+                let over = said_rows.filter(|said| *said > limits.most_rows).map(|said| format!(" (max_rows {said} was asked for, more than this server gives)")).unwrap_or_default();
+                Some(("rows", format!("cut at {} rows by max_rows{over}, and the question has more: count or aggregate, narrow the WHERE, {}", lines.len(), raise("max_rows", most_rows, limits.most_rows))))
+            }
+            _ => None,
+        };
+        // Of what the reader says answering took, how long: the rest is the
+        // store's own business and long.
+        let stats = end.as_ref().and_then(|end| end.stats.as_deref()).and_then(|stats| serde_json::from_str::<Value>(stats).ok()).and_then(|stats| stats.get("elapsed_ms").filter(|elapsed| elapsed.is_number()).map(|elapsed| format!("{{\"elapsed_ms\":{elapsed}}}")));
+        let head = format!("{{\"columns\":{},\"rows\":", json!(columns));
+        Ok(told(&head, &lines, &tail_of("row_count", lines.len(), notice, stats.as_deref())))
+    }
+
+    async fn explain_query(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
+        arguments.only(&["sql"])?;
+        let asked = Asked { query: arguments.text("sql")?.to_string(), max_rows: None, timeout: Some(self.own_time()) };
+        let mut plan = self.within(self.own_time(), ask::explain(&self.client, &asked, self.retries)).await?;
+        let whole = plan.len();
+        let most = self.limits.most_bytes as usize;
+        let mut notice = None;
+        if whole > most {
+            let mut at = most;
+            while !plan.is_char_boundary(at) {
+                at -= 1;
+            }
+            plan.truncate(at);
+            notice = Some(format!("the plan's first {at} bytes of {whole}"));
+        }
+        let mut structured = json!({"plan": plan, "truncated": notice.is_some()});
+        let mut text = plan;
+        if let Some(notice) = notice {
+            text.push_str(&format!("\n... ({notice})"));
+            structured["truncated_by"] = "bytes".into();
+            structured["notice"] = notice.into();
+        }
+        // The plan is given as the text it is, which a model reads better
+        // than the same inside a JSON string; the structured content has it too.
+        Ok(Told { text, structured: structured.to_string() })
+    }
+}
+
+const PARSE_ERROR: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: a message is one line of JSON"}}"#;
+
+/// Serve until standard input ends, then until the calls under way have ended.
+pub async fn serve(args: McpArgs) -> Result<(), Failure> {
+    if args.connection.token_stdin {
+        return Err(Failure::usage("siglake mcp speaks the protocol on standard input: give the token with SIGLAKE_TOKEN, --token-file or a profile"));
+    }
+    let limits = Limits::of(&args)?;
+    let (client, resolved) = crate::cli::client_for(&args.connection, None)?;
+    if std::io::stdin().is_terminal() {
+        eprintln!("siglake: an MCP server on standard input and output, asking {} ({}). It is for an agent's host to start: see docs/mcp.md. Ctrl-D ends it.", client.target.url(), resolved.said_by);
+    }
+    let server = Arc::new(Server::new(client, limits, args.retry));
+
+    // Standard input is read by a thread of its own: a line a message.
+    // `None` is a line that is not text.
+    let (lines, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let line = match line {
+                Ok(line) => Some(line),
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
+                Err(_) => break,
+            };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    // And standard output is written by one, a whole line at a time. When
+    // nobody reads it any more there is nobody to serve.
+    let (out, written) = std::sync::mpsc::channel::<String>();
+    let writer = std::thread::spawn(move || {
+        let stdout = std::io::stdout();
+        for line in written {
+            let mut stdout = stdout.lock();
+            if stdout.write_all(line.as_bytes()).and_then(|()| stdout.write_all(b"\n")).and_then(|()| stdout.flush()).is_err() {
+                std::process::exit(0);
+            }
+        }
+    });
+
+    let under_way: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        let line = tokio::select! {
+            line = incoming.recv() => line,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+        };
+        let Some(line) = line else { break };
+        let message = match line.as_deref().map(str::trim) {
+            Some("") => continue,
+            Some(line) => serde_json::from_str::<Value>(line).ok(),
+            None => None,
+        };
+        let Some(message) = message else {
+            let _ = out.send(PARSE_ERROR.to_string());
+            continue;
+        };
+        match message {
+            // Revision 2025-03-26 has messages sent several together.
+            Value::Array(batch) => {
+                if batch.is_empty() {
+                    let _ = out.send(refusal_line(&Value::Null, Refusal::request("a batch holds a message")));
+                    continue;
+                }
+                let (server, out) = (server.clone(), out.clone());
+                tasks.spawn(async move {
+                    let mut answers = Vec::new();
+                    for message in &batch {
+                        answers.extend(server.answer(message).await);
+                    }
+                    if !answers.is_empty() {
+                        let _ = out.send(format!("[{}]", answers.join(",")));
+                    }
+                });
+            }
+            message => {
+                let method = message.get("method").and_then(Value::as_str);
+                let id = message.get("id").filter(|id| id.is_string() || id.is_number());
+                if method == Some("notifications/cancelled") && id.is_none() {
+                    // The call is dropped where it stands, and with it its
+                    // connection, which ends the question at the reader.
+                    // Nothing more is said of it.
+                    if let Some(asked) = message.get("params").and_then(|params| params.get("requestId")) {
+                        if let Some(task) = under_way.lock().unwrap_or_else(|held| held.into_inner()).remove(&asked.to_string()) {
+                            task.abort();
+                        }
+                    }
+                    continue;
+                }
+                let Some(key) = id.filter(|_| method.is_some()).map(Value::to_string) else {
+                    if let Some(answer) = server.answer(&message).await {
+                        let _ = out.send(answer);
+                    }
+                    continue;
+                };
+                let (server, out, ended) = (server.clone(), out.clone(), under_way.clone());
+                let mine = key.clone();
+                let task = tasks.spawn(async move {
+                    let answer = server.answer(&message).await;
+                    ended.lock().unwrap_or_else(|held| held.into_inner()).remove(&mine);
+                    if let Some(answer) = answer {
+                        let _ = out.send(answer);
+                    }
+                });
+                under_way.lock().unwrap_or_else(|held| held.into_inner()).insert(key, task);
+            }
+        }
+    }
+    while tasks.join_next().await.is_some() {}
+    drop(out);
+    let _ = writer.join();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Resolved;
+
+    /// A server whose reader is at an address nothing listens on.
+    fn server() -> Server {
+        let resolved = Resolved { endpoint: "http://127.0.0.1:1".into(), token: None, ca_file: None, said_by: "a test".into(), token_withheld: None, connect_timeout: Duration::from_secs(2) };
+        Server::new(Client::new(&resolved).unwrap(), Limits::default(), 0)
+    }
+
+    fn ask(message: Value) -> Option<Value> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let line = runtime.block_on(server().answer(&message))?;
+        assert!(!line.contains('\n'), "a message is one line: {line}");
+        Some(serde_json::from_str(&line).unwrap())
+    }
+
+    fn modern(method: &str, mut params: Value) -> Value {
+        params["_meta"] = json!({VERSION_KEY: MODERN, CAPABILITIES_KEY: {}, "io.modelcontextprotocol/clientInfo": {"name": "a test", "version": "0"}});
+        json!({"jsonrpc": "2.0", "id": 7, "method": method, "params": params})
+    }
+
+    fn legacy(method: &str, params: Value) -> Value {
+        json!({"jsonrpc": "2.0", "id": "a", "method": method, "params": params})
+    }
+
+    #[test]
+    fn a_request_that_bears_its_version_is_answered_by_it() {
+        let found = ask(modern("server/discover", json!({}))).unwrap();
+        assert_eq!(found["id"], 7);
+        let result = &found["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["supportedVersions"], json!(["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]));
+        assert_eq!(result["capabilities"]["tools"], json!({"listChanged": false}));
+        assert_eq!(result["_meta"][SERVER_KEY]["name"], "siglake");
+        assert_eq!(result["_meta"][SERVER_KEY]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!((result["ttlMs"].as_u64(), result["cacheScope"].as_str()), (Some(3_600_000), Some("public")));
+        assert!(result["instructions"].as_str().unwrap().contains("list_tables"));
+
+        let tools = ask(modern("tools/list", json!({}))).unwrap();
+        assert_eq!(tools["result"]["resultType"], "complete");
+        assert!(tools["result"]["ttlMs"].is_u64() && tools["result"]["cacheScope"] == "public");
+        // A tool's result is not one to keep, and says so by saying no age.
+        let called = ask(modern("tools/call", json!({"name": "query_sql", "arguments": {}}))).unwrap();
+        assert_eq!(called["result"]["resultType"], "complete");
+        assert!(called["result"].get("ttlMs").is_none());
+        assert_eq!(called["result"]["_meta"][SERVER_KEY]["name"], "siglake");
+        // The revision took ping away.
+        assert_eq!(ask(modern("ping", json!({}))).unwrap()["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn a_version_not_served_and_a_request_without_its_fields_are_refused_as_the_revision_says() {
+        let mut other = modern("tools/list", json!({}));
+        other["params"]["_meta"][VERSION_KEY] = "2030-01-01".into();
+        let refused = ask(other).unwrap();
+        assert_eq!(refused["error"]["code"], -32022);
+        assert_eq!(refused["error"]["data"]["requested"], "2030-01-01");
+        assert_eq!(refused["error"]["data"]["supported"][0], MODERN);
+        assert!(refused.get("result").is_none());
+
+        let mut bare = modern("tools/list", json!({}));
+        bare["params"]["_meta"].as_object_mut().unwrap().remove(CAPABILITIES_KEY);
+        assert_eq!(ask(bare).unwrap()["error"]["code"], -32602);
+        let mut unversioned = modern("tools/list", json!({}));
+        unversioned["params"]["_meta"].as_object_mut().unwrap().remove(VERSION_KEY);
+        assert_eq!(ask(unversioned).unwrap()["error"]["code"], -32602);
+        assert_eq!(ask(legacy("server/discover", json!({}))).unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn initialize_is_answered_as_the_earlier_revisions_have_it() {
+        for version in LEGACY {
+            let found = ask(legacy("initialize", json!({"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "a test", "version": "0"}}))).unwrap();
+            let result = &found["result"];
+            assert_eq!(result["protocolVersion"], version);
+            assert_eq!(result["serverInfo"]["name"], "siglake");
+            assert_eq!(result["capabilities"]["resources"], json!({"subscribe": false, "listChanged": false}));
+            assert!(result.get("resultType").is_none() && result.get("_meta").is_none(), "nothing of the later revision: {result}");
+        }
+        // A revision this server does not know is answered with the newest it has of that era.
+        for version in ["2026-07-28", "1999-01-01"] {
+            assert_eq!(ask(legacy("initialize", json!({"protocolVersion": version}))).unwrap()["result"]["protocolVersion"], "2025-11-25");
+        }
+        assert_eq!(ask(legacy("ping", json!({}))).unwrap()["result"], json!({}));
+        let tools = ask(legacy("tools/list", json!({}))).unwrap();
+        assert!(tools["result"].get("ttlMs").is_none() && tools["result"].get("resultType").is_none());
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn four_tools_that_only_read_in_one_order() {
+        let tools = ask(legacy("tools/list", json!({}))).unwrap()["result"]["tools"].clone();
+        let names: Vec<&str> = tools.as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["list_tables", "describe_table", "query_sql", "explain_query"]);
+        for tool in tools.as_array().unwrap() {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+            assert_eq!(tool["annotations"]["destructiveHint"], false);
+            assert_eq!(tool["annotations"]["idempotentHint"], true);
+            assert_eq!(tool["annotations"]["openWorldHint"], false);
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert_eq!(tool["outputSchema"]["type"], "object");
+            assert!(tool["title"].is_string() && tool["description"].as_str().unwrap().len() > 40);
+        }
+        let ask_sql = &tools[2]["inputSchema"]["properties"];
+        assert_eq!((ask_sql["max_rows"]["default"].as_u64(), ask_sql["max_rows"]["maximum"].as_u64()), (Some(100), Some(10_000)));
+        assert_eq!((ask_sql["max_bytes"]["default"].as_u64(), ask_sql["max_bytes"]["maximum"].as_u64()), (Some(32_768), Some(1_048_576)));
+        assert_eq!((ask_sql["timeout_seconds"]["default"].as_u64(), ask_sql["timeout_seconds"]["maximum"].as_u64()), (Some(30), Some(300)));
+        assert_eq!(ask(legacy("tools/list", json!({"cursor": "x"}))).unwrap()["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_call_is_its_result_and_what_is_wrong_with_a_request_is_an_error() {
+        // No such tool, and a request not as the protocol has it: errors of the protocol.
+        assert_eq!(ask(legacy("tools/call", json!({"name": "drop_table", "arguments": {}}))).unwrap()["error"]["code"], -32602);
+        assert_eq!(ask(legacy("tools/call", json!({"arguments": {}}))).unwrap()["error"]["code"], -32602);
+        assert_eq!(ask(legacy("tools/call", json!({"name": "query_sql", "arguments": "select 1"}))).unwrap()["error"]["code"], -32602);
+        assert_eq!(ask(legacy("prompts/list", json!({}))).unwrap()["error"]["code"], -32601);
+
+        // Arguments a model can mend: the tool's own result.
+        for (arguments, word) in [
+            (json!({}), "sql is required"),
+            (json!({"sql": "  "}), "sql is empty"),
+            (json!({"sql": 5}), "sql is text"),
+            (json!({"sql": "select 1", "limit": 5}), "no argument is named \\\"limit\\\""),
+            (json!({"sql": "select 1", "max_rows": -1}), "max_rows is a whole number"),
+            (json!({"sql": "select 1", "max_rows": "many"}), "max_rows is a whole number"),
+            (json!({"sql": "select 1", "timeout_seconds": 0}), "timeout_seconds is a number of seconds above 0"),
+        ] {
+            let found = ask(legacy("tools/call", json!({"name": "query_sql", "arguments": arguments}))).unwrap();
+            let result = &found["result"];
+            assert_eq!(result["isError"], true, "{found}");
+            assert!(result.get("structuredContent").is_none(), "a failure has no structured content: {found}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(word), "{text}");
+            let said: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(said["kind"], "usage");
+        }
+        let found = ask(legacy("tools/call", json!({"name": "list_tables", "arguments": {"workspace": "acme"}}))).unwrap();
+        assert!(found["result"]["content"][0]["text"].as_str().unwrap().contains("it takes no argument"));
+
+        // A reader that is not there: the result says so, by its kind.
+        let found = ask(legacy("tools/call", json!({"name": "list_tables"}))).unwrap();
+        assert_eq!(found["result"]["isError"], true);
+        let said: Value = serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(said["kind"], "connect", "{said}");
+    }
+
+    #[test]
+    fn the_guide_is_a_resource() {
+        let list = ask(legacy("resources/list", json!({}))).unwrap();
+        let resource = &list["result"]["resources"][0];
+        assert_eq!((resource["uri"].as_str(), resource["mimeType"].as_str()), (Some(GUIDE_URI), Some("text/markdown")));
+        assert_eq!(resource["size"].as_u64(), Some(GUIDE.len() as u64));
+        let read = ask(modern("resources/read", json!({"uri": GUIDE_URI}))).unwrap();
+        let contents = &read["result"]["contents"][0];
+        assert_eq!(contents["text"].as_str(), Some(GUIDE));
+        assert_eq!(read["result"]["cacheScope"], "public");
+        assert!(GUIDE.contains("word_terms") && GUIDE.contains("resource_attributes"));
+        assert_eq!(ask(modern("resources/templates/list", json!({}))).unwrap()["result"]["resourceTemplates"], json!([]));
+        // A resource that is not there: each era's own code.
+        assert_eq!(ask(modern("resources/read", json!({"uri": "siglake://nothing"}))).unwrap()["error"]["code"], -32602);
+        assert_eq!(ask(legacy("resources/read", json!({"uri": "siglake://nothing"}))).unwrap()["error"]["code"], -32002);
+    }
+
+    #[test]
+    fn what_is_not_a_request_is_not_answered_or_is_refused() {
+        assert!(ask(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
+        assert!(ask(json!({"jsonrpc": "2.0", "method": "notifications/unknown", "params": {}})).is_none());
+        assert!(ask(json!({"jsonrpc": "2.0", "id": 3, "result": {}})).is_none(), "an answer to a request never made");
+        assert_eq!(ask(json!("tools/list")).unwrap()["error"]["code"], -32600);
+        assert_eq!(ask(json!({"id": 1, "method": "tools/list"})).unwrap()["error"]["code"], -32600);
+        assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 1})).unwrap()["error"]["code"], -32600);
+        assert_eq!(ask(json!({"jsonrpc": "2.0", "id": [1], "method": "ping"})).unwrap()["error"]["code"], -32600);
+        assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [1]})).unwrap()["error"]["code"], -32602);
+        assert!(serde_json::from_str::<Value>(PARSE_ERROR).unwrap()["id"].is_null());
+    }
+
+    #[test]
+    fn numbers_a_double_does_not_hold_are_given_as_their_digits() {
+        for (number, held) in [
+            ("0", true),
+            ("-17", true),
+            ("9007199254740992", true),
+            ("9007199254740993", false),
+            ("-9007199254740993", false),
+            ("1766286889111324000", false),
+            ("12345678901234567890123", false),
+            ("0.1", true),
+            ("12.5e-3", true),
+            ("0.000012345678901234567", true),
+            ("3.14159265358979323846", false),
+            ("1e300", true),
+        ] {
+            assert_eq!(a_double_holds(number), held, "{number}");
+        }
+        assert_eq!(careful("1766286889111324000"), "\"1766286889111324000\"");
+        assert_eq!(careful("41"), "41");
+        assert!(matches!(careful("{\"a\":1,\"b\":\"9007199254740993\"}"), Cow::Borrowed(_)), "digits inside text are text");
+        assert_eq!(careful("{\"pid\":4711,\"t\":1766286889111324000,\"s\":\"a \\\" 99999999999999999999\",\"l\":[1,-9007199254740993]}"), "{\"pid\":4711,\"t\":\"1766286889111324000\",\"s\":\"a \\\" 99999999999999999999\",\"l\":[1,\"-9007199254740993\"]}");
+    }
+
+    #[test]
+    fn a_listing_is_the_same_json_twice() {
+        let raw = |json: &str| serde_json::value::RawValue::from_string(json.to_string()).unwrap();
+        let columns = vec!["service_name".to_string(), "n".to_string(), "at".to_string()];
+        let mut row = Row::new();
+        row.insert("service_name".into(), raw("\"cart\""));
+        row.insert("at".into(), raw("1766286889111324000"));
+        let mut other = Row::new();
+        other.insert("n".into(), raw("7"));
+        other.insert("service_name".into(), raw("\"two\\nlines\""));
+        let lines = vec![row_of(&columns, &row), row_of(&columns, &other)];
+        assert_eq!(lines[0], "[\"cart\",null,\"1766286889111324000\"]");
+        let notice = Some(("rows", "cut at 2 rows".to_string()));
+        let told = told(&format!("{{\"columns\":{},\"rows\":", json!(columns)), &lines, &tail_of("row_count", 2, notice, Some("{\"elapsed_ms\":1.5}")));
+        assert!(!told.structured.contains('\n'));
+        assert_eq!(told.text.lines().count(), 4, "a line a row, between the head and the end: {}", told.text);
+        let structured: Value = serde_json::from_str(&told.structured).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&told.text).unwrap(), structured);
+        assert_eq!(structured, json!({"columns": ["service_name", "n", "at"], "rows": [["cart", null, "1766286889111324000"], ["two\nlines", 7, null]], "row_count": 2, "truncated": true, "truncated_by": "rows", "notice": "cut at 2 rows", "stats": {"elapsed_ms": 1.5}}));
+
+        let none = super::told("{\"tables\":", &[], &tail_of("count", 0, None, None));
+        assert_eq!(none.text, "{\"tables\":[],\"count\":0,\"truncated\":false}");
+        assert_eq!(none.text, none.structured);
+    }
+
+    #[test]
+    fn the_most_an_operator_sets_is_the_most() {
+        let args = |rows, bytes, seconds| McpArgs {
+            max_rows: rows,
+            max_bytes: bytes,
+            max_seconds: seconds,
+            default_rows: 100,
+            default_bytes: 32_768,
+            default_seconds: 30,
+            retry: 0,
+            connection: Connection { endpoint: None, profile: None, token_file: None, token_stdin: false, ca_file: None, connect_timeout: Duration::from_secs(1) },
+            say: Saying { errors: crate::failure::Errors::Text },
+        };
+        assert_eq!(Limits::of(&args(10_000, 1_048_576, 300)).unwrap(), Limits::default());
+        let low = Limits::of(&args(50, 4096, 10)).unwrap();
+        assert_eq!((low.rows, low.bytes, low.seconds), (50, 4096, 10), "a default above the most is the most");
+        assert_eq!(Limits::of(&args(50, 0, 10)).unwrap_err().kind, Kind::Usage);
+        assert_eq!(Limits::of(&args(50, 4096, 0)).unwrap_err().kind, Kind::Usage);
+    }
+}
