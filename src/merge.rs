@@ -852,7 +852,8 @@ pub struct FileListArgs {
 /// commit writes after itself: for a table committed to before there was one.
 pub fn run_file_list(args: FileListArgs) -> Result<()> {
     let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
-    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+    // Whichever way this ends, the list's write under its fixed name is waited for first, where it was put off.
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(async {
         let started = Instant::now();
         let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
         let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
@@ -868,7 +869,7 @@ pub fn run_file_list(args: FileListArgs) -> Result<()> {
             "file_list_bytes": bytes,
             "seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
         }))
-    })?;
+    }))?;
     println!("{report}");
     Ok(())
 }

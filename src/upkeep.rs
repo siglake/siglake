@@ -505,7 +505,8 @@ pub struct UpkeepArgs {
 /// started with --upkeep does as it runs.
 pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
     let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
-    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+    // Whichever way this ends, with an error after a commit too, the names a commit writes again are waited for first.
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(async {
         let started = Instant::now();
         let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
         let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
@@ -542,7 +543,7 @@ pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
             json["error"] = format!("{err:#}").into();
         }
         Ok(json)
-    })?;
+    }))?;
     println!("{report}");
     Ok(())
 }
