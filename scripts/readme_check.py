@@ -235,7 +235,7 @@ status, reply = sql("select nothing_there from logs")
 expect("7: SQL that is wrong is 400 of the kind question, and names the column",
        status == 400 and reply.get("kind") == "question" and "nothing_there" in reply.get("error", ""), [status, reply])
 status, reply = sql("select count(*) from not_a_table")
-expect("7: and names the table", status == 400 and reply.get("kind") == "question" and "not_a_table" in reply.get("error", ""), [status, reply])
+expect("7: and a table that is not there is 404 of the kind table, and is named", status == 404 and reply.get("kind") == "table" and "not_a_table" in reply.get("error", ""), [status, reply])
 status, reply = sql(f"select trace_id, span_id, timestamp_ns from logs where trace_id = X'{TRACE}'")
 row = (reply.get("rows") or [{}])[0]
 expect("ids come back as lowercase hex and are compared as X'...'",
