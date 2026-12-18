@@ -29,7 +29,7 @@ itoa = "1"
 libdeflater = "1"
 memmap2 = "0.9"
 mimalloc = { version = "0.1", default-features = false }
-object_store = { version = "0.14", features = ["aws"] }
+object_store = { version = "0.14", features = ["aws", "gcp"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap", "lz4"] }
 ryu = "1"
 serde = { version = "1", features = ["derive"] }

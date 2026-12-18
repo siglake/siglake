@@ -627,8 +627,8 @@ impl Engine {
         self.registry.all()
     }
 
-    /// An engine over `tables`, each a name and a location (`s3://bucket/prefix`
-    /// or `file:///dir`) or the name a catalog keeps it under. No table is
+    /// An engine over `tables`, each a name and a location (`s3://bucket/prefix`,
+    /// `gs://bucket/prefix` or `file:///dir`) or the name a catalog keeps it under. No table is
     /// read until the first query.
     pub fn new(tables: &[(String, String)], options: &Options) -> Result<Engine> {
         Engine::with_catalog(tables, options, siglake::catalog::Catalog::from_env()?)

@@ -94,7 +94,7 @@ pub enum Take {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct CompactArgs {
-    /// The table: file:///dir or s3://bucket/prefix.
+    /// The table: file:///dir, s3://bucket/prefix or gs://bucket/prefix.
     #[arg(long, required_unless_present_any = ["namespaces", "all_namespaces"])]
     pub table: Option<SinkSpec>,
     /// In place of one table: every table the catalog (SIGLAKE_CATALOG)
@@ -261,7 +261,7 @@ pub fn run_compact(args: CompactArgs) -> Result<()> {
             }
         })?;
     }
-    let report = runtime.block_on(async {
+    let report = runtime.block_on(crate::sink::settling(async {
         if let Some(addr) = args.listen {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tokio::spawn(answer(listener, metrics.clone()));
@@ -276,7 +276,7 @@ pub fn run_compact(args: CompactArgs) -> Result<()> {
                 compact_namespaces(catalog, &args, metrics).await
             }
         }
-    })?;
+    }))?;
     println!("{report}");
     Ok(())
 }

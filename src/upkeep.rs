@@ -474,7 +474,7 @@ pub async fn run_counted(store: &Store, shape: Shape, cfg: &UpkeepConfig, metric
 
 #[derive(Args, Debug, Clone)]
 pub struct UpkeepArgs {
-    /// The table: file:///dir or s3://bucket/prefix.
+    /// The table: file:///dir, s3://bucket/prefix or gs://bucket/prefix.
     #[arg(long)]
     pub table: SinkSpec,
     #[arg(long, default_value = "us-west-2")]
@@ -536,6 +536,7 @@ pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
         json["expire_commit"] = expired.map(|outcome| outcome.version).into();
         json["file_list_rewritten"] = republished.into();
         json["versions_left"] = iceberg::versions(&store).await?.len().into();
+        crate::sink::rewrites_settled().await;
         json["seconds"] = ((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0).into();
         if let Err(err) = outcome {
             json["error"] = format!("{err:#}").into();

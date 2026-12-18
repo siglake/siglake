@@ -965,7 +965,7 @@ async fn fetch_source(store: &Store, file: &IndexFile) -> Result<Option<PackSour
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct PackArgs {
-    /// The table: file:///dir or s3://bucket/prefix.
+    /// The table: file:///dir, s3://bucket/prefix or gs://bucket/prefix.
     #[arg(long)]
     pub table: SinkSpec,
     #[arg(long, default_value = "us-west-2")]
@@ -1006,7 +1006,7 @@ pub struct PackArgs {
 
 pub fn run_pack(args: PackArgs) -> Result<()> {
     let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
-    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(pack_table(store, &args))?;
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(pack_table(store, &args)))?;
     println!("{report}");
     Ok(())
 }

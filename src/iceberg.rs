@@ -2426,7 +2426,7 @@ impl Table {
         let size = body.len() as u64;
         // Under its version's name, and under the name a first read asks for.
         let (versioned, current) = (file_list_key(store, self.state.version), current_list_key(store));
-        let (versioned, current) = tokio::join!(store.store.put(&versioned, PutPayload::from(body.clone())), store.store.put(&current, PutPayload::from(body.clone())));
+        let (versioned, current) = tokio::join!(store.store.put(&versioned, PutPayload::from(body.clone())), store.rewrite(&current, body.clone()));
         versioned.context("put the file list")?;
         if let Err(err) = current {
             eprintln!("the file list of version {} was not written under its fixed name: {err:#}", self.state.version);
@@ -3618,7 +3618,7 @@ async fn write_hint(store: &Store, version: u64) {
         return;
     }
     let key = store.key("metadata/version-hint.text");
-    let _ = store.store.put(&key, PutPayload::from(version.to_string().into_bytes())).await;
+    let _ = store.rewrite(&key, Bytes::from(version.to_string().into_bytes())).await;
 }
 
 #[cfg(test)]

@@ -182,7 +182,7 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 4.0)]
     pub max_wait_secs: f64,
     /// The location under which the tables that requests name are kept,
-    /// s3://bucket/prefix or file:///dir. A request with the header
+    /// s3://bucket/prefix, gs://bucket/prefix or file:///dir. A request with the header
     /// `siglake-table: [namespace.]name` goes to the table at
     /// <root>/<namespace>/<name> (the namespace `default` when none is
     /// given), and one with the header `siglake-workspace: namespace` to that

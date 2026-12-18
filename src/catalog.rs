@@ -886,7 +886,7 @@ pub enum CatalogAction {
     /// the catalog, all of them: one left going by the directory would make
     /// versions that no reader of the catalog sees.
     Register {
-        /// The table's location, s3://bucket/prefix or file:///dir.
+        /// The table's location, s3://bucket/prefix, gs://bucket/prefix or file:///dir.
         #[arg(long)]
         sink: SinkSpec,
         #[arg(long, default_value = "us-west-2")]

@@ -54,7 +54,7 @@ use crate::sink::{put_multipart, SinkSpec, Store};
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct MergeArgs {
-    /// The table: file:///dir or s3://bucket/prefix.
+    /// The table: file:///dir, s3://bucket/prefix or gs://bucket/prefix.
     #[arg(long)]
     pub table: SinkSpec,
     #[arg(long, default_value = "us-west-2")]
@@ -709,7 +709,7 @@ pub fn run_merge(args: MergeArgs) -> Result<()> {
     if let Some(threads) = args.threads {
         runtime.worker_threads(threads.max(1));
     }
-    let report = runtime.enable_all().build()?.block_on(merge_table(store, &args))?;
+    let report = runtime.enable_all().build()?.block_on(crate::sink::settling(merge_table(store, &args)))?;
     println!("{report}");
     Ok(())
 }
@@ -837,7 +837,7 @@ pub async fn merge_table(store: Store, args: &MergeArgs) -> Result<serde_json::V
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct FileListArgs {
-    /// The table: file:///dir or s3://bucket/prefix.
+    /// The table: file:///dir, s3://bucket/prefix or gs://bucket/prefix.
     #[arg(long)]
     pub table: SinkSpec,
     #[arg(long, default_value = "us-west-2")]
@@ -858,6 +858,7 @@ pub fn run_file_list(args: FileListArgs) -> Result<()> {
         let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
         let files: usize = table.list_files().await?.iter().map(|files| files.len()).sum();
         let bytes = table.put_file_list().await?;
+        crate::sink::rewrites_settled().await;
         Ok(json!({
             "table": store.url,
             "version": table.version(),

@@ -117,7 +117,7 @@ pub struct EngineArgs {
     /// How far workers take each batch: decode, encode or full.
     #[arg(long, default_value = "full")]
     pub stage: Stage,
-    /// Where files go: null, file:///dir or s3://bucket/prefix.
+    /// Where files go: null, file:///dir, s3://bucket/prefix or gs://bucket/prefix.
     #[arg(long, default_value = "null")]
     pub sink: SinkSpec,
     #[arg(long, default_value = "us-west-2")]
@@ -635,7 +635,7 @@ impl Engine {
         // Workers flush and exit; that drops the last uploader handle once
         // in-flight uploads finish, which ends the committer's input.
         self.pipeline.shutdown();
-        let done = self.io.runtime().block_on(self.committer.join());
+        let done = self.io.runtime().block_on(crate::sink::settling(self.committer.join()));
         // Every merge has ended by now.
         if let Some(merge_rt) = self.merge_rt {
             merge_rt.end();

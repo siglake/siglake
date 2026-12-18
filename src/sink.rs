@@ -1,4 +1,5 @@
-//! Where finished Parquet files go: nowhere, a local directory, or S3.
+//! Where finished Parquet files go: nowhere, a local directory, S3, or
+//! Google Cloud Storage.
 //!
 //! Workers hand encoded files to the [`Uploader`] and move on. Uploads run on
 //! a small shared I/O runtime; a semaphore bounds how many are in flight, and
@@ -8,13 +9,14 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
+use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::client::{DnsFuture, DnsResolver, SpawnedReqwestConnector};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
@@ -36,6 +38,8 @@ pub enum SinkSpec {
     Local(PathBuf),
     /// `s3://bucket/prefix`.
     S3 { bucket: String, prefix: String },
+    /// `gs://bucket/prefix`: a bucket of Google Cloud Storage.
+    Gcs { bucket: String, prefix: String },
 }
 
 impl SinkSpec {
@@ -45,6 +49,7 @@ impl SinkSpec {
             SinkSpec::Null => SinkSpec::Null,
             SinkSpec::Local(dir) => SinkSpec::Local(dir.join(relative)),
             SinkSpec::S3 { bucket, prefix } => SinkSpec::S3 { bucket: bucket.clone(), prefix: format!("{prefix}/{relative}").trim_matches('/').to_string() },
+            SinkSpec::Gcs { bucket, prefix } => SinkSpec::Gcs { bucket: bucket.clone(), prefix: format!("{prefix}/{relative}").trim_matches('/').to_string() },
         }
     }
 }
@@ -56,17 +61,19 @@ impl std::str::FromStr for SinkSpec {
         if s == "null" {
             return Ok(SinkSpec::Null);
         }
-        if let Some(rest) = s.strip_prefix("s3://") {
+        for (scheme, google) in [("s3://", false), ("gs://", true)] {
+            let Some(rest) = s.strip_prefix(scheme) else { continue };
             let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
             if bucket.is_empty() {
                 bail!("missing bucket in {s:?}");
             }
-            return Ok(SinkSpec::S3 { bucket: bucket.to_string(), prefix: prefix.trim_matches('/').to_string() });
+            let (bucket, prefix) = (bucket.to_string(), prefix.trim_matches('/').to_string());
+            return Ok(if google { SinkSpec::Gcs { bucket, prefix } } else { SinkSpec::S3 { bucket, prefix } });
         }
         if let Some(path) = s.strip_prefix("file://") {
             return Ok(SinkSpec::Local(PathBuf::from(path)));
         }
-        bail!("unknown sink {s:?}: use null, file:///dir or s3://bucket/prefix")
+        bail!("unknown sink {s:?}: use null, file:///dir, s3://bucket/prefix or gs://bucket/prefix")
     }
 }
 
@@ -157,7 +164,8 @@ impl DnsResolver for KeptAddresses {
     }
 }
 
-/// How the S3 client is built, where [`Store::open`]'s way does not suit.
+/// How the store's client is built, for S3 or Google Cloud Storage, where
+/// [`Store::open`]'s way does not suit.
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
     /// Times a failed request is sent again. The client waits 100 ms or
@@ -190,12 +198,83 @@ pub struct Store {
     pub store: Arc<dyn ObjectStore>,
     /// Key prefix inside the store ("" for a local directory).
     pub prefix: String,
-    /// Fully qualified location, e.g. `s3://bucket/prefix`.
+    /// Fully qualified location, e.g. `s3://bucket/prefix` or
+    /// `gs://bucket/prefix`.
     pub url: String,
     /// The table's place in a catalog, when its current metadata is kept
     /// there and not by the names in its own directory: see
     /// [`crate::catalog`].
     pub pointer: Option<Arc<crate::catalog::Pointer>>,
+    /// How an object is written whose name every commit writes again, where
+    /// the store's own client is not the one to do it: see
+    /// [`Store::rewrite`]. `None` for S3 and for a directory.
+    pub again: Option<Arc<Rewrites>>,
+}
+
+/// Google Cloud Storage takes about one write a second to one name and
+/// refuses the rest (429). Its client sends a refused request again, later
+/// each time, and a commit waited so for the names every commit writes
+/// again, where versions came faster than one a second. Nothing needs such
+/// a write at once, since a reader looks past what those names say. So it
+/// is sent once, by a client that does not send again; one that fails is
+/// put off: left for 1.2 s and then sent by the store's own client, with
+/// nobody waiting, unless this handle has been asked to write the name
+/// again since, which is the newer writing.
+#[derive(Debug)]
+pub struct Rewrites {
+    /// The same bucket through a client that sends a request once.
+    once: Arc<dyn ObjectStore>,
+    /// How many times each name has been asked to be written.
+    asked: Mutex<HashMap<StorePath, u64>>,
+}
+
+/// How long a write of such a name that failed waits before it is sent again.
+const REWRITE_LATER: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 1200 });
+
+/// Writes put off so far by this process, and those still waiting.
+static REWRITES_PUT_OFF: AtomicU64 = AtomicU64::new(0);
+static REWRITES_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// One write put off, until it has been sent or its task is gone.
+struct PutOff;
+
+impl Drop for PutOff {
+    fn drop(&mut self) {
+        REWRITES_WAITING.fetch_sub(1, Relaxed);
+    }
+}
+
+/// How many writes [`Store::rewrite`] has put off in this process.
+pub fn rewrites_put_off() -> u64 {
+    REWRITES_PUT_OFF.load(Relaxed)
+}
+
+/// Wait for the writes [`Store::rewrite`] has put off, five seconds at the
+/// most: for a process that has committed and is about to end, which would
+/// else leave such a name saying the version before its last.
+pub async fn rewrites_settled() {
+    let until = Instant::now() + Duration::from_secs(5);
+    while REWRITES_WAITING.load(Relaxed) > 0 && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `work`, and then [`rewrites_settled`].
+pub async fn settling<T>(work: impl std::future::Future<Output = T>) -> T {
+    let done = work.await;
+    rewrites_settled().await;
+    done
+}
+
+/// Whether the store refused a request for there being too many.
+fn too_many(err: &object_store::Error) -> bool {
+    let mut said = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(under) = source {
+        said.push_str(&under.to_string());
+        source = under.source();
+    }
+    said.contains("429 Too Many Requests")
 }
 
 /// The credentials every S3 client of the process signs its requests with:
@@ -209,33 +288,42 @@ pub struct Store {
 /// from, and it is the same for every client of a process.
 static CREDENTIALS: std::sync::Mutex<Option<object_store::aws::AwsCredentialProvider>> = std::sync::Mutex::new(None);
 
+/// The same for Google Cloud Storage: the token the first client built
+/// fetches, from the machine's metadata server or by the key file the
+/// environment names, is the one every client built after it sends, and
+/// it is fetched again by whichever of them first finds it near its end.
+static GOOGLE_CREDENTIALS: std::sync::Mutex<Option<object_store::gcp::GcpCredentialProvider>> = std::sync::Mutex::new(None);
+
 impl Store {
     pub fn open(spec: &SinkSpec, region: &str) -> Result<Option<Store>> {
         Store::open_with(spec, region, &StoreOptions::default())
     }
 
+    /// `region` is S3's: Google Cloud Storage finds a bucket by its name
+    /// alone, and a local directory has none.
     pub fn open_with(spec: &SinkSpec, region: &str, options: &StoreOptions) -> Result<Option<Store>> {
+        // What both cloud stores' clients are built with.
+        let client = || {
+            let client = ClientOptions::new()
+                .with_timeout(Duration::from_secs(120))
+                .with_connect_timeout(Duration::from_secs(5))
+                .with_pool_max_idle_per_host(options.idle_connections);
+            match options.addresses_kept {
+                Some(kept) => client.with_dns_resolver(Arc::new(KeptAddresses::new(kept))),
+                None => client,
+            }
+        };
+        let retry = || RetryConfig { max_retries: options.retries, retry_timeout: Duration::from_secs(120), ..Default::default() };
         match spec {
             SinkSpec::Null => Ok(None),
             SinkSpec::Local(dir) => {
                 std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
                 let dir = dir.canonicalize()?;
                 let store = LocalFileSystem::new_with_prefix(&dir)?;
-                Store { store: crate::faults::wrap(Arc::new(store))?, prefix: String::new(), url: format!("file://{}", dir.display()), pointer: None }.cataloged().map(Some)
+                Store { store: crate::faults::wrap(Arc::new(store))?, prefix: String::new(), url: format!("file://{}", dir.display()), pointer: None, again: None }.cataloged().map(Some)
             }
             SinkSpec::S3 { bucket, prefix } => {
-                let mut client = ClientOptions::new()
-                    .with_timeout(Duration::from_secs(120))
-                    .with_connect_timeout(Duration::from_secs(5))
-                    .with_pool_max_idle_per_host(options.idle_connections);
-                if let Some(kept) = options.addresses_kept {
-                    client = client.with_dns_resolver(Arc::new(KeptAddresses::new(kept)));
-                }
-                let mut builder = AmazonS3Builder::from_env()
-                    .with_bucket_name(bucket)
-                    .with_region(region)
-                    .with_retry(RetryConfig { max_retries: options.retries, retry_timeout: Duration::from_secs(120), ..Default::default() })
-                    .with_client_options(client);
+                let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket).with_region(region).with_retry(retry()).with_client_options(client());
                 if let Some(io) = &options.io {
                     builder = builder.with_http_connector(SpawnedReqwestConnector::new(io.clone()));
                 }
@@ -248,7 +336,39 @@ impl Store {
                 let store = builder.build().context("build S3 client")?;
                 credentials.get_or_insert_with(|| store.credentials().clone());
                 drop(credentials);
-                Store { store: crate::faults::wrap(Arc::new(store))?, prefix: prefix.clone(), url: format!("s3://{bucket}/{prefix}"), pointer: None }.cataloged().map(Some)
+                Store { store: crate::faults::wrap(Arc::new(store))?, prefix: prefix.clone(), url: format!("s3://{bucket}/{prefix}"), pointer: None, again: None }.cataloged().map(Some)
+            }
+            SinkSpec::Gcs { bucket, prefix } => {
+                // Whose requests these are is for the environment to say, in
+                // the order the client's builder looks: a service account's
+                // key file named by GOOGLE_SERVICE_ACCOUNT, the file
+                // GOOGLE_APPLICATION_CREDENTIALS names or gcloud's own under
+                // the home directory, and with none of those the identity
+                // of the machine or pod, asked of its metadata server.
+                let build = |retry: RetryConfig, credentials: Option<object_store::gcp::GcpCredentialProvider>| {
+                    let mut builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket).with_retry(retry).with_client_options(google_client(client()));
+                    if let Some(io) = &options.io {
+                        builder = builder.with_http_connector(SpawnedReqwestConnector::new(io.clone()));
+                    }
+                    if let Some(credentials) = credentials {
+                        builder = builder.with_credentials(credentials);
+                    }
+                    builder.build().context("build Google Cloud Storage client")
+                };
+                let mut credentials = GOOGLE_CREDENTIALS.lock().expect("the stores' credentials");
+                let store = build(retry(), credentials.clone())?;
+                let shared = credentials.get_or_insert_with(|| store.credentials().clone()).clone();
+                drop(credentials);
+                // For the names every commit writes again: see [`Rewrites`].
+                // SIGLAKE_GCS_REWRITES=wait: as any object is written, for measuring the one way beside the other.
+                let again = match std::env::var("SIGLAKE_GCS_REWRITES").as_deref() {
+                    Ok("wait") => None,
+                    _ => {
+                        let once = build(RetryConfig { max_retries: 0, ..retry() }, Some(shared))?;
+                        Some(Arc::new(Rewrites { once: crate::faults::wrap(Arc::new(once))?, asked: Mutex::new(HashMap::new()) }))
+                    }
+                };
+                Store { store: crate::faults::wrap(Arc::new(store))?, prefix: prefix.clone(), url: format!("gs://{bucket}/{prefix}"), pointer: None, again }.cataloged().map(Some)
             }
         }
     }
@@ -282,6 +402,53 @@ impl Store {
     /// The fully qualified URL for a path relative to the table location.
     pub fn url_for(&self, relative: &str) -> String {
         format!("{}/{}", self.url.trim_end_matches('/'), relative)
+    }
+
+    /// Write an object whose name every commit writes again and whose
+    /// newest writing nothing waits for: the version hint, and the newest
+    /// file list under its fixed name. In S3 and in a directory it is
+    /// written as any object is. In Google Cloud Storage it is sent once,
+    /// and one that fails is put off and not waited for, see [`Rewrites`].
+    /// That the store refused it for there being too many is no failure;
+    /// any other is told, though the write is put off all the same.
+    pub async fn rewrite(&self, key: &StorePath, body: Bytes) -> object_store::Result<()> {
+        let Some(again) = &self.again else { return self.store.put(key, PutPayload::from(body)).await.map(|_| ()) };
+        let asked = {
+            let mut asked = again.asked.lock().expect("the names written again");
+            let n = asked.entry(key.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let Err(err) = again.once.put(key, PutPayload::from(body.clone())).await else { return Ok(()) };
+        REWRITES_PUT_OFF.fetch_add(1, Relaxed);
+        REWRITES_WAITING.fetch_add(1, Relaxed);
+        let (again, store, key, put_off) = (again.clone(), self.store.clone(), key.clone(), PutOff);
+        tokio::spawn(async move {
+            let _put_off = put_off;
+            tokio::time::sleep(REWRITE_LATER).await;
+            // Asked again since: that writing is the newer, and this one is left.
+            let newest = again.asked.lock().expect("the names written again").get(&key) == Some(&asked);
+            if newest {
+                let _ = store.put(&key, PutPayload::from(body)).await;
+            }
+        });
+        match too_many(&err) {
+            true => Ok(()),
+            false => Err(err),
+        }
+    }
+}
+
+/// The client's options for Google Cloud Storage. Its requests are made
+/// with HTTP/1.1, a connection a request at a time, as S3's are and as the
+/// client does unless told otherwise. Google's endpoint also speaks HTTP/2,
+/// where the requests to one address share a connection, and
+/// `SIGLAKE_GCS_HTTP=2` lets the client use it: for measuring the one
+/// against the other, and not a setting the documentation offers.
+fn google_client(client: ClientOptions) -> ClientOptions {
+    match std::env::var("SIGLAKE_GCS_HTTP").as_deref().map(str::trim) {
+        Ok("2") => client.with_allow_http2(),
+        _ => client,
     }
 }
 
@@ -628,6 +795,83 @@ pub(crate) async fn put_multipart(store: &Store, key: &StorePath, bytes: Bytes, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_in_a_bucket_is_told_by_its_scheme() {
+        let s3: SinkSpec = "s3://bucket/a/b/".parse().unwrap();
+        assert!(matches!(&s3, SinkSpec::S3 { bucket, prefix } if bucket == "bucket" && prefix == "a/b"));
+        let gcs: SinkSpec = "gs://bucket/a/b/".parse().unwrap();
+        assert!(matches!(&gcs, SinkSpec::Gcs { bucket, prefix } if bucket == "bucket" && prefix == "a/b"));
+        assert!(matches!("gs://bucket".parse::<SinkSpec>().unwrap(), SinkSpec::Gcs { bucket, prefix } if bucket == "bucket" && prefix.is_empty()));
+        assert!(matches!(gcs.child("acme/logs"), SinkSpec::Gcs { bucket, prefix } if bucket == "bucket" && prefix == "a/b/acme/logs"));
+        assert!(matches!(s3.child("acme/logs"), SinkSpec::S3 { bucket, prefix } if bucket == "bucket" && prefix == "a/b/acme/logs"));
+        for wrong in ["gs://", "gs:///a", "s3://", "gcs://bucket/a", "bucket/a"] {
+            assert!(wrong.parse::<SinkSpec>().is_err(), "{wrong}");
+        }
+    }
+
+    /// A client for a bucket of Google Cloud Storage is built without a
+    /// request made: whose requests they are is asked when the first is
+    /// sent. A bearer token stands for the credentials here, so that the
+    /// test reads no file of the machine it runs on.
+    #[test]
+    fn a_table_in_google_cloud_storage_is_opened_by_its_place() {
+        let spec: SinkSpec = "gs://bucket/runs/t1".parse().unwrap();
+        let given: object_store::gcp::GcpCredentialProvider =
+            Arc::new(object_store::StaticCredentialProvider::new(object_store::gcp::GcpCredential { bearer: "none".to_string() }));
+        GOOGLE_CREDENTIALS.lock().unwrap().get_or_insert(given);
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        assert_eq!(store.url, "gs://bucket/runs/t1");
+        assert_eq!(store.key("metadata/v1.metadata.json").as_ref(), "runs/t1/metadata/v1.metadata.json");
+        assert_eq!(store.url_for("data/a.parquet"), "gs://bucket/runs/t1/data/a.parquet");
+        assert!(store.store.to_string().contains("bucket"), "{}", store.store);
+        assert!(store.again.is_some());
+    }
+
+    /// A name that every commit writes again is written as any object is,
+    /// where the store has no say about how often.
+    #[tokio::test]
+    async fn a_name_written_again_is_written_where_the_store_does_not_mind() {
+        let dir = std::env::temp_dir().join(format!("siglake-rewrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        assert!(store.again.is_none());
+        let key = store.key("metadata/version-hint.text");
+        store.rewrite(&key, Bytes::from_static(b"1")).await.unwrap();
+        store.rewrite(&key, Bytes::from_static(b"2")).await.unwrap();
+        assert_eq!(std::fs::read(dir.join("metadata/version-hint.text")).unwrap(), b"2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A write of such a name that the store refuses is not waited for, and
+    /// is there a little later: the last one asked for.
+    #[tokio::test]
+    async fn a_name_the_store_would_not_write_is_written_a_little_later() {
+        let dir = std::env::temp_dir().join(format!("siglake-rewrite-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plain = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let refusing = Rewrites { once: crate::faults::failing(plain.store.clone(), "put=1"), asked: Mutex::new(HashMap::new()) };
+        let store = Store { again: Some(Arc::new(refusing)), ..plain };
+        let key = store.key("metadata/version-hint.text");
+        let before = rewrites_put_off();
+        // Not for there being too many: the caller is told.
+        assert!(store.rewrite(&key, Bytes::from_static(b"1")).await.is_err());
+        assert!(store.rewrite(&key, Bytes::from_static(b"2")).await.is_err());
+        assert!(!dir.join("metadata/version-hint.text").exists());
+        assert_eq!(rewrites_put_off() - before, 2);
+        settling(async {}).await;
+        assert_eq!(std::fs::read(dir.join("metadata/version-hint.text")).unwrap(), b"2");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refusal_for_too_many_requests_is_told_from_another() {
+        let refused = object_store::Error::Generic { store: "GCS", source: "Error performing PUT https://storage.googleapis.com/b/k in 31ms - Server returned non-2xx status code: 429 Too Many Requests: rate".into() };
+        assert!(too_many(&refused));
+        let other = object_store::Error::Generic { store: "GCS", source: "Server returned non-2xx status code: 503 Service Unavailable".into() };
+        assert!(!too_many(&other));
+        assert!(!too_many(&object_store::Error::NotFound { path: "a/429".into(), source: "gone".into() }));
+    }
 
     #[test]
     fn what_waits_for_a_commit_is_held_within_bounds() {
