@@ -40,6 +40,12 @@
 //! that is not for them. The other paths are open either way: they are what
 //! Kubernetes and Prometheus read.
 //!
+//! Requests are taken, refused and answered on threads of their own
+//! ([`HTTP_THREADS`], named `siglake-http`), and what a question needs
+//! worked out is worked out on the threads the server was started on. So a
+//! question that has every one of those does not keep the reader from
+//! saying that it is ready, what its figures are, or that it is busy.
+//!
 //! Told to end (SIGTERM), the server takes no more connections, sends the
 //! answers that are under way, and ends: a reader holds nothing that is not
 //! in the store, so one can be taken away at any time.
@@ -47,7 +53,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -399,13 +405,14 @@ const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 /// is the last line, and an answer is whole only if its last line counts
 /// its rows. The other forms have no place for it: the reply ends short,
 /// and an answer is whole only if its reply ended as HTTP ends a body.
-async fn streamed(engine: Arc<Engine>, served: Arc<Served>, mut question: Question, asked: Asked, form: Form, after: bool) -> Response<Body> {
+async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool) -> Response<Body> {
+    let (engine, served) = (endpoint.engine.clone(), endpoint.served.clone());
     let (head, begun) = tokio::sync::oneshot::channel::<Result<(), Unanswered>>();
     // The parts wait in the reader for the asker to take them: no more
     // than two of them, and the reading waits with them.
     let (parts, taken) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Cut>>(2);
     let counted = served.clone();
-    tokio::spawn(async move {
+    endpoint.begin(async move {
         let mut rows = match engine.rows_within(&asked.query, asked.within).await {
             Ok(rows) => rows,
             Err(why) => return drop(head.send(Err(why))),
@@ -488,11 +495,30 @@ pub struct Endpoint {
     pub tokens: Option<Arc<Tokens>>,
     pub ready_unread: bool,
     pub limits: Limits,
+    /// The threads questions are answered on, once the endpoint is served
+    /// ([`serve`]): the ones it was started on.
+    questions: OnceLock<tokio::runtime::Handle>,
 }
 
 impl Endpoint {
     pub fn new(engine: Arc<Engine>, tokens: Option<Arc<Tokens>>, ready_unread: bool, limits: Limits) -> Arc<Endpoint> {
-        Arc::new(Endpoint { engine, served: Arc::new(Served::default()), tokens, ready_unread, limits })
+        Arc::new(Endpoint { engine, served: Arc::new(Served::default()), tokens, ready_unread, limits, questions: OnceLock::new() })
+    }
+
+    /// Begin `work` on the threads questions are answered on, which are not
+    /// the ones a request is taken on: the request waits for it there. On
+    /// its own task besides, so that work that panics takes its task and
+    /// not the connection.
+    fn begin<W>(&self, work: W) -> tokio::task::JoinHandle<W::Output>
+    where
+        W: std::future::Future + Send + 'static,
+        W::Output: Send + 'static,
+    {
+        match self.questions.get() {
+            Some(questions) => questions.spawn(work),
+            // Not served: asked as it is, on the threads of whoever asks.
+            None => tokio::spawn(work),
+        }
     }
 }
 
@@ -501,7 +527,7 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let Endpoint { engine, served, tokens, ready_unread, limits } = endpoint.as_ref();
+    let Endpoint { engine, served, tokens, ready_unread, limits, .. } = endpoint.as_ref();
     let (engine, served) = (engine.clone(), served.clone());
     let path = request.uri().path().to_string();
     Ok(match (request.method(), path.as_str()) {
@@ -522,12 +548,13 @@ where
                 Some(Ok(of)) if !of.iter().any(|workspace| workspace == "*") => Some(of),
                 _ => None,
             };
-            match engine.listed(of.as_deref()).await {
-                Ok(tables) => {
+            match endpoint.begin(async move { engine.listed(of.as_deref()).await }).await {
+                Err(err) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
+                Ok(Ok(tables)) => {
                     let tables: Vec<_> = tables.iter().map(|table| json!({"name": table.name, "workspace": table.workspace, "table": table.table})).collect();
                     reply(StatusCode::OK, "application/json", json!({"tables": tables}).to_string())
                 }
-                Err(why) => not_answered(why),
+                Ok(Err(why)) => not_answered(why),
             }
         }
         (&Method::POST, "/api/v1/sql") | (&Method::POST, "/api/v1/explain") => {
@@ -576,7 +603,7 @@ where
             if explain {
                 // A plan is made of the tables' versions and lists of files, and reads no row.
                 let plan = async move { engine.explain(&asked.query).await };
-                return Ok(match tokio::time::timeout(asked.within.time.unwrap_or(Duration::MAX), tokio::spawn(plan)).await {
+                return Ok(match tokio::time::timeout(asked.within.time.unwrap_or(Duration::MAX), endpoint.begin(plan)).await {
                     Ok(Ok(Ok(plan))) => reply(StatusCode::OK, "text/plain", plan),
                     Ok(Ok(Err(err))) => unanswered(StatusCode::BAD_REQUEST, "question", format!("{err:#}")),
                     Ok(Err(err)) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
@@ -589,19 +616,19 @@ where
                 return Ok(response);
             };
             if form != Form::Whole {
-                return Ok(streamed(engine, served, question, asked, form, after).await);
+                return Ok(streamed(&endpoint, question, asked, form, after).await);
             }
-            // On its own task: a query that panics takes its task, not the
-            // connection, and one whose asker has gone is under way until it
-            // ends or has run as long as it may.
-            let ran = tokio::spawn(async move {
-                let answer = engine.run_within(&asked.query, asked.within).await.and_then(|answer| answer.to_json().map_err(Unanswered::Failed));
-                if answer.is_ok() {
-                    question.answered();
-                }
-                answer
-            })
-            .await;
+            // One whose asker has gone is under way until it ends or has
+            // run as long as it may.
+            let ran = endpoint
+                .begin(async move {
+                    let answer = engine.run_within(&asked.query, asked.within).await.and_then(|answer| answer.to_json().map_err(Unanswered::Failed));
+                    if answer.is_ok() {
+                        question.answered();
+                    }
+                    answer
+                })
+                .await;
             match ran {
                 Ok(Ok(body)) => reply(StatusCode::OK, "application/json", body),
                 Ok(Err(why)) => {
@@ -615,11 +642,38 @@ where
     })
 }
 
+/// How many threads requests are taken and answered on. What they do is
+/// small: a request read, a question handed to the threads that answer it,
+/// a reply's bytes sent. Two, so that one long reply is not in the way of
+/// the next request.
+pub const HTTP_THREADS: usize = 2;
+
+/// The threads requests are taken on, let go of without waiting for them
+/// wherever the serving ends.
+struct HttpSide(Option<tokio::runtime::Runtime>);
+
+impl Drop for HttpSide {
+    fn drop(&mut self) {
+        if let Some(threads) = self.0.take() {
+            threads.shutdown_background();
+        }
+    }
+}
+
 /// Answer on `listen`. Unless `ready_unread`, the tables' versions and lists
 /// of files are read at once and the server says it is ready when they are:
 /// a question may come before, and reads them itself. Returns when the
 /// process is told to end and the answers under way have been sent.
+///
+/// The threads this is asked on are the ones questions are answered on.
+/// Requests are taken on [`HTTP_THREADS`] others, started here.
 pub async fn serve(endpoint: Arc<Endpoint>, listen: SocketAddr) -> Result<()> {
+    serve_and_say(endpoint, listen, None).await
+}
+
+/// [`serve`], and where it listens said to `bound` once it does.
+async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::sync::oneshot::Sender<SocketAddr>>) -> Result<()> {
+    let _ = endpoint.questions.set(tokio::runtime::Handle::current());
     if !endpoint.ready_unread {
         let engine = endpoint.engine.clone();
         tokio::spawn(async move {
@@ -634,8 +688,19 @@ pub async fn serve(endpoint: Arc<Endpoint>, listen: SocketAddr) -> Result<()> {
             }
         });
     }
+    let http = HttpSide(Some(tokio::runtime::Builder::new_multi_thread().worker_threads(HTTP_THREADS).thread_name("siglake-http").enable_all().build()?));
+    let taking = http.0.as_ref().expect("the threads").spawn(take(endpoint, listen, bound));
+    taking.await?
+}
+
+/// Take connections on `listen` and answer what is asked on them, on the
+/// threads this is begun on, until the process is told to end.
+async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::sync::oneshot::Sender<SocketAddr>>) -> Result<()> {
     let listener = TcpListener::bind(listen).await?;
     eprintln!("siglake-query listening on {}", listener.local_addr()?);
+    if let Some(bound) = bound {
+        let _ = bound.send(listener.local_addr()?);
+    }
     let served = endpoint.served.clone();
     let open = GracefulShutdown::new();
     let mut told = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -1166,5 +1231,92 @@ mod tests {
         }
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
         assert_eq!(text.lines().count(), 7 + WITHIN_SECS.len() + 3);
+    }
+
+    /// An endpoint served, with `threads` threads for its questions: where
+    /// it listens, and the threads.
+    fn served_on(threads: usize, limits: Limits) -> (SocketAddr, tokio::runtime::Runtime) {
+        let questions = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().unwrap();
+        let (bound, at) = tokio::sync::oneshot::channel();
+        questions.spawn(serve_and_say(endpoint(limits), "127.0.0.1:0".parse().unwrap(), Some(bound)));
+        (at.blocking_recv().unwrap(), questions)
+    }
+
+    /// The threads taken by [`every_thread_taken`], given back when this is
+    /// let go of: also by a test that ends early, whose threads would not
+    /// end otherwise.
+    struct Taken(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Taken {
+        fn drop(&mut self) {
+            self.0.store(false, Relaxed);
+        }
+    }
+
+    /// Every one of `threads` threads taken by work that does not give it
+    /// up until what is returned is let go of.
+    fn every_thread_taken(questions: &tokio::runtime::Runtime, threads: usize) -> Taken {
+        let taken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let begun = Arc::new(AtomicU64::new(0));
+        for _ in 0..threads {
+            let (taken, begun) = (taken.clone(), begun.clone());
+            questions.spawn(async move {
+                begun.fetch_add(1, Relaxed);
+                while taken.load(Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        while begun.load(Relaxed) < threads as u64 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Taken(taken)
+    }
+
+    /// What is sent back to `request` on a connection of its own, to its end.
+    fn over_the_wire(at: SocketAddr, request: String) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(at).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        let _ = stream.read_to_end(&mut reply);
+        String::from_utf8_lossy(&reply).into_owned()
+    }
+
+    fn get(path: &str) -> String {
+        format!("GET {path} HTTP/1.1\r\nhost: reader\r\nconnection: close\r\n\r\n")
+    }
+
+    fn post(accept: &str, body: &str) -> String {
+        format!("POST /api/v1/sql HTTP/1.1\r\nhost: reader\r\nconnection: close\r\naccept: {accept}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[test]
+    fn requests_are_taken_and_refused_while_questions_have_every_thread() {
+        let (at, questions) = served_on(2, Limits { at_once: Some(1), ..Limits::default() });
+        let taken = every_thread_taken(&questions, 2);
+        let began = Instant::now();
+        for path in ["/readyz", "/metrics", "/stats", "/held"] {
+            let reply = over_the_wire(at, get(path));
+            assert!(reply.starts_with("HTTP/1.1 200"), "{path}: {reply}");
+        }
+        assert!(over_the_wire(at, get("/nowhere")).starts_with("HTTP/1.1 404"));
+        assert!(over_the_wire(at, post("application/json", "not a question")).starts_with("HTTP/1.1 400"));
+        // A question is taken, and waits for a thread. One more is told to come back, at once.
+        let first = std::thread::spawn(move || over_the_wire(at, post("application/json", r#"{"query": "select 7 as seven"}"#)));
+        let under_way = || over_the_wire(at, get("/metrics")).contains("siglake_query_questions_under_way 1\n");
+        while !under_way() {
+            assert!(began.elapsed() < Duration::from_secs(5), "the question was not taken");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = over_the_wire(at, post("application/json", r#"{"query": "select 8 as eight"}"#));
+        assert!(second.starts_with("HTTP/1.1 503") && second.contains(r#""kind":"busy""#), "{second}");
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        // With a thread to be answered on, the first is.
+        drop(taken);
+        let first = first.join().unwrap();
+        assert!(first.starts_with("HTTP/1.1 200") && first.contains(r#""seven":7"#), "{first}");
+        questions.shutdown_timeout(Duration::from_secs(2));
     }
 }
