@@ -172,10 +172,14 @@ pub(crate) struct Paced {
     input: SendableRecordBatchStream,
     /// What is left of the batch being handed on.
     left: Option<RecordBatch>,
-    /// How many rows are handed on next.
+    /// How many rows are handed on next: never more than `most`.
     rows: usize,
-    /// When rows were last handed on, until they are asked for again.
-    handed: Option<Instant>,
+    /// The rows of the largest batch that has come in. More than that are
+    /// never handed on at once, so more than that is never learnt.
+    most: usize,
+    /// When rows were last handed on and how many, until they are asked
+    /// for again.
+    handed: Option<(Instant, usize)>,
     /// When this turn began, as far as is known here.
     turn: Instant,
     /// The task has been away since the stream was last asked: a turn begins.
@@ -185,20 +189,39 @@ pub(crate) struct Paced {
 impl Paced {
     pub(crate) fn new(input: SendableRecordBatchStream) -> Paced {
         // A row at first: nothing is known of the join's other side yet.
-        Paced { input, left: None, rows: 1, handed: None, turn: Instant::now(), away: true }
+        Paced { input, left: None, rows: 1, most: 0, handed: None, turn: Instant::now(), away: true }
     }
 
-    /// How many rows are handed on next, after `rows` took `took`: twice as
-    /// many after a short time, and after a long one as many as would have
-    /// taken [`AIM`].
-    fn learnt(rows: usize, took: Duration) -> usize {
-        if took < AIM / 2 {
-            rows.saturating_mul(2)
-        } else if took > AIM * 2 {
-            ((rows as f64 * AIM.as_secs_f64() / took.as_secs_f64()) as usize).max(1)
-        } else {
-            rows
+    /// How many rows are handed on next, when `rows` were to be, `handed`
+    /// were, and they took `took`. Fewer are handed than were to be where a
+    /// batch, or what was left of one, held fewer; and what is learnt is of
+    /// the rows handed, since it is they that took the time:
+    ///
+    /// - after a short time, twice as many as were handed, and no fewer
+    ///   than were to be: a few rows taken at once say nothing against the
+    ///   many that had been earned, and nothing for more than twice
+    ///   themselves;
+    /// - after a long time, as many as would have taken [`AIM`];
+    /// - after about [`AIM`], as many again as were handed.
+    ///
+    /// Never more than `most`, the largest batch that has come in. Without
+    /// that, and counting from `rows`, the number doubled each time a whole
+    /// batch was taken at once, past any batch there is: when the rows
+    /// then turned slow, six whole batches went by before it was back
+    /// under the size of one. Now the first of them is the only one.
+    fn learnt(rows: usize, handed: usize, took: Duration, most: usize) -> usize {
+        if handed == 0 {
+            // A batch of no rows took no time of the join's.
+            return rows;
         }
+        let next = if took < AIM / 2 {
+            rows.max(handed.saturating_mul(2))
+        } else if took > AIM * 2 {
+            (handed as u128 * AIM.as_nanos() / took.as_nanos()) as usize
+        } else {
+            handed
+        };
+        next.clamp(1, most.max(1))
     }
 }
 
@@ -208,8 +231,8 @@ impl Stream for Paced {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         let now = Instant::now();
-        if let Some(handed) = this.handed.take() {
-            this.rows = Paced::learnt(this.rows, now.duration_since(handed));
+        if let Some((at, handed)) = this.handed.take() {
+            this.rows = Paced::learnt(this.rows, handed, now.duration_since(at), this.most);
         }
         if std::mem::take(&mut this.away) {
             this.turn = now;
@@ -222,7 +245,10 @@ impl Stream for Paced {
         let batch = match this.left.take() {
             Some(batch) => batch,
             None => match this.input.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(batch))) => batch,
+                Poll::Ready(Some(Ok(batch))) => {
+                    this.most = this.most.max(batch.num_rows());
+                    batch
+                }
                 Poll::Ready(other) => return Poll::Ready(other),
                 Poll::Pending => {
                     this.away = true;
@@ -237,7 +263,7 @@ impl Stream for Paced {
             }
             false => batch,
         };
-        this.handed = Some(Instant::now());
+        this.handed = Some((Instant::now(), batch.num_rows()));
         Poll::Ready(Some(Ok(batch)))
     }
 }
@@ -263,13 +289,27 @@ mod tests {
 
     #[test]
     fn how_many_rows_are_handed_on_is_learnt_from_how_long_the_last_took() {
-        assert_eq!(Paced::learnt(1, Duration::from_micros(10)), 2);
-        assert_eq!(Paced::learnt(4096, AIM / 3), 8192);
-        assert_eq!(Paced::learnt(4096, AIM), 4096);
-        assert_eq!(Paced::learnt(8192, AIM * 8), 1024);
-        assert_eq!(Paced::learnt(3, Duration::from_secs(5)), 1);
-        assert_eq!(Paced::learnt(1, Duration::from_secs(5)), 1);
-        assert_eq!(Paced::learnt(usize::MAX, Duration::ZERO), usize::MAX);
+        // As many handed as were to be, of batches of 8192 rows.
+        let most = 8192;
+        assert_eq!(Paced::learnt(1, 1, Duration::from_micros(10), most), 2);
+        assert_eq!(Paced::learnt(2048, 2048, AIM / 3, most), 4096);
+        assert_eq!(Paced::learnt(4096, 4096, AIM, most), 4096);
+        assert_eq!(Paced::learnt(8192, 8192, AIM * 8, most), 1024);
+        assert_eq!(Paced::learnt(3, 3, Duration::from_secs(5), most), 1);
+        assert_eq!(Paced::learnt(1, 1, Duration::from_secs(5), most), 1);
+        // Never more than the largest batch that has come in, however often rows are taken at once.
+        assert_eq!(Paced::learnt(8192, 8192, Duration::ZERO, most), 8192);
+        assert_eq!(Paced::learnt(6000, 6000, Duration::ZERO, most), 8192);
+        assert_eq!(Paced::learnt(usize::MAX, usize::MAX, Duration::ZERO, most), 8192);
+        assert_eq!(Paced::learnt(1, 1, Duration::ZERO, 0), 1);
+        // Fewer handed than were to be, as where a batch ends. A few taken at once say nothing of more;
+        assert_eq!(Paced::learnt(4096, 10, Duration::ZERO, most), 4096);
+        assert_eq!(Paced::learnt(4096, 3000, Duration::ZERO, most), 6000);
+        // a few that took long say how few, which is counted from them and not from what was to be handed;
+        assert_eq!(Paced::learnt(8192, 100, AIM * 10, most), 10);
+        assert_eq!(Paced::learnt(8192, 100, AIM, most), 100);
+        // and a batch of no rows says nothing.
+        assert_eq!(Paced::learnt(4096, 0, AIM * 10, most), 4096);
     }
 
     #[tokio::test]
@@ -324,6 +364,44 @@ mod tests {
         assert!(sizes.iter().filter(|rows| **rows >= 32).count() > sizes.len() / 2, "{sizes:?}");
         // 32,768 rows at 20 microseconds are 650 ms: a turn each millisecond or so, and none without rows handed on.
         assert!((100..=sizes.len()).contains(&given_up), "{given_up} in {sizes:?}");
+    }
+
+    #[test]
+    fn rows_that_turn_slow_after_many_were_taken_at_once_go_by_whole_no_more_than_once() {
+        // Eighty batches taken as fast as they come, then three of which each row costs 20 microseconds.
+        let (quick, slow, each) = (80i64, 3i64, 8192i64);
+        let schema = numbers(0, 1).schema();
+        let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter((0..quick + slow).map(move |batch| Ok(numbers(batch * each, each)))));
+        let mut paced = Paced::new(Box::pin(input));
+        let nobody = futures::task::noop_waker();
+        let mut asked = Context::from_waker(&nobody);
+        let (mut rows, mut whole_and_quick, mut whole_and_slow) = (0, 0, 0);
+        loop {
+            match Pin::new(&mut paced).poll_next(&mut asked) {
+                Poll::Ready(Some(batch)) => {
+                    let batch = batch.unwrap();
+                    // What is handed on next is never more than a batch has held, however many were taken at once.
+                    assert!(paced.rows <= each as usize, "{} rows are to be handed on next", paced.rows);
+                    let first = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+                    let whole = usize::from(batch.num_rows() == each as usize);
+                    rows += batch.num_rows();
+                    match first < quick * each {
+                        true => whole_and_quick += whole,
+                        false => {
+                            whole_and_slow += whole;
+                            std::thread::sleep(Duration::from_micros(20) * batch.num_rows() as u32);
+                        }
+                    }
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => {}
+            }
+        }
+        assert_eq!(rows as i64, (quick + slow) * each);
+        // Taken at once, batches went by whole: what was to be handed on had grown to a batch.
+        assert!(whole_and_quick > 40, "{whole_and_quick} of {quick} went by whole while they were taken at once");
+        // The first slow one is the last that does: its 164 ms say how few to hand on next.
+        assert!(whole_and_slow <= 1, "{whole_and_slow} batches went by whole after the rows turned slow");
     }
 
     fn engine() -> Engine {
