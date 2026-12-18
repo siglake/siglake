@@ -1,10 +1,12 @@
 //! A file of pre-encoded OTLP requests, for replaying load without paying to
 //! build the requests while measuring.
 //!
-//! Layout: a 16-byte header (`SIGLAKE2`, one encoding byte, seven reserved),
-//! then frames of `[u32 length][u32 rows][u32 raw length][payload]`, all
-//! little-endian. Payloads are complete `ExportLogsServiceRequest` bodies,
-//! compressed as the header says; `raw length` is the size before compression.
+//! Layout: a 16-byte header (`SIGLAKE2`, one encoding byte, one byte for the
+//! form, six reserved), then frames of
+//! `[u32 length][u32 rows][u32 raw length][payload]`, all little-endian.
+//! Payloads are complete export requests, as protobuf or as OTLP's JSON as
+//! the form says, compressed as the header says; `raw length` is the size
+//! before compression.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -52,6 +54,47 @@ impl Encoding {
     }
 }
 
+/// What a file's requests are written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Protobuf,
+    /// OTLP's JSON, for measuring what a server does with it
+    /// (`siglake payload-json`).
+    Json,
+}
+
+impl Form {
+    fn to_byte(self) -> u8 {
+        match self {
+            Form::Protobuf => 0,
+            Form::Json => 1,
+        }
+    }
+
+    fn from_byte(b: u8) -> Result<Self> {
+        Ok(match b {
+            0 => Form::Protobuf,
+            1 => Form::Json,
+            other => bail!("unknown payload form {other}"),
+        })
+    }
+
+    /// The `Content-Type` a request of the form is sent with.
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Form::Protobuf => "application/x-protobuf",
+            Form::Json => "application/json",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Form::Protobuf => "protobuf",
+            Form::Json => "json",
+        }
+    }
+}
+
 impl std::str::FromStr for Encoding {
     type Err = anyhow::Error;
 
@@ -72,12 +115,18 @@ pub struct PayloadWriter {
 }
 
 impl PayloadWriter {
+    /// A file of protobuf requests.
     pub fn create(path: &Path, encoding: Encoding) -> Result<Self> {
+        Self::create_as(path, encoding, Form::Protobuf)
+    }
+
+    pub fn create_as(path: &Path, encoding: Encoding, form: Form) -> Result<Self> {
         let file = File::create(path).with_context(|| format!("create {}", path.display()))?;
         let mut out = BufWriter::with_capacity(8 << 20, file);
         let mut header = [0u8; HEADER_LEN];
         header[..8].copy_from_slice(MAGIC);
         header[8] = encoding.to_byte();
+        header[9] = form.to_byte();
         out.write_all(&header)?;
         Ok(PayloadWriter { out, frames: 0, bytes: 0 })
     }
@@ -102,6 +151,7 @@ impl PayloadWriter {
 /// borrow the mapping, so replaying copies nothing.
 pub struct PayloadFile {
     pub encoding: Encoding,
+    pub form: Form,
     data: &'static [u8],
     frames: Vec<FrameRef>,
 }
@@ -124,7 +174,18 @@ pub struct Frame {
 }
 
 impl PayloadFile {
+    /// A file of protobuf requests, which is what everything but the load
+    /// generator reads.
     pub fn open(path: &Path) -> Result<Self> {
+        let file = Self::open_any(path)?;
+        if file.form != Form::Protobuf {
+            bail!("{} holds its requests as {}: only the load generator sends those", path.display(), file.form.name());
+        }
+        Ok(file)
+    }
+
+    /// A file of requests in either form.
+    pub fn open_any(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         // SAFETY: the file is opened read-only and is not modified while this
         // process runs; the mapping is leaked so the slices live for the
@@ -135,6 +196,7 @@ impl PayloadFile {
             bail!("{} is not a siglake payload file", path.display());
         }
         let encoding = Encoding::from_byte(data[8])?;
+        let form = Form::from_byte(data[9])?;
         let mut frames = Vec::new();
         let mut pos = HEADER_LEN;
         while pos + FRAME_HEADER <= data.len() {
@@ -148,7 +210,7 @@ impl PayloadFile {
             frames.push(FrameRef { start: start as u64, len, rows, raw_len });
             pos = end;
         }
-        Ok(PayloadFile { encoding, data, frames })
+        Ok(PayloadFile { encoding, form, data, frames })
     }
 
     pub fn len(&self) -> usize {

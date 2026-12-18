@@ -28,7 +28,7 @@
 //! protobuf encoder does it.
 
 use crate::batch::Signal;
-use crate::pb::{put_bytes, put_fixed32, put_fixed64, put_varint, put_varint_field};
+use crate::pb::{put_bytes, put_fixed32, put_fixed64, put_varint, put_varint_field, Reader, Value};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::fmt;
 
@@ -736,6 +736,196 @@ fn write(field: &Field, element: bool, out: &mut Vec<u8>, token: Token<'_>) -> R
     Ok(())
 }
 
+/// An export request of one kind of telemetry, given as protobuf, as the
+/// JSON the OTLP specification lays down for it: keys in lowerCamelCase, a
+/// 64-bit whole number as a string of digits, the ids of traces and spans
+/// in hexadecimal and other bytes in base64, an enum as its number, and a
+/// decimal that is no number as one of the three strings. A field the
+/// protobuf does not hold is left out, and one this does not know is
+/// passed over.
+///
+/// A server has no use for this. The load generator's JSON payload files
+/// are made with it (`siglake payload-json`), so that what a server does
+/// with JSON is measured on the requests its protobuf is measured on.
+pub fn to_json(signal: Signal, protobuf: &[u8]) -> Result<Vec<u8>, String> {
+    let request: &'static Message = match signal {
+        Signal::Logs => &LOGS_REQUEST,
+        Signal::Traces => &TRACES_REQUEST,
+        Signal::Metrics => &METRICS_REQUEST,
+    };
+    // The JSON of a request is some three times its protobuf.
+    let mut out = Vec::with_capacity(protobuf.len() * 3);
+    object(request, protobuf, &mut out)?;
+    Ok(out)
+}
+
+/// A message as an object: each field it holds once, under its name, in
+/// the order of the fields' numbers, and a repeated field as a list.
+fn object(message: &'static Message, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    let mut held: Vec<(&'static Field, Value<'_>)> = Vec::new();
+    let mut reader = Reader::new(bytes);
+    while let Some((number, value)) = reader.next().map_err(|err| err.0.to_string())? {
+        if let Some(field) = message.fields.iter().find(|field| field.number == number) {
+            held.push((field, value));
+        }
+    }
+    // An encoder writes a message's fields in order. What is not is put in
+    // order, the values of a field kept as they came.
+    if held.windows(2).any(|pair| pair[0].0.number > pair[1].0.number) {
+        held.sort_by_key(|(field, _)| field.number);
+    }
+    out.push(b'{');
+    let mut rest = held.as_slice();
+    let mut first = true;
+    while let Some(&(field, _)) = rest.first() {
+        let run = rest.iter().take_while(|(other, _)| other.number == field.number).count();
+        let (values, after) = rest.split_at(run);
+        rest = after;
+        if !std::mem::replace(&mut first, false) {
+            out.push(b',');
+        }
+        key(field.name, out);
+        if field.rep.many() {
+            out.push(b'[');
+            let mut any = false;
+            for &(_, value) in values {
+                elements(field, value, &mut any, out)?;
+            }
+            out.push(b']');
+        } else {
+            // Of a field written more than once the last stands.
+            one(field, values[run - 1].1, out)?;
+        }
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+/// A field's name as a key: lowerCamelCase, and the colon after it.
+fn key(name: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    let mut upper = false;
+    for c in name.bytes() {
+        match c {
+            b'_' => upper = true,
+            c if std::mem::replace(&mut upper, false) => out.push(c.to_ascii_uppercase()),
+            c => out.push(c),
+        }
+    }
+    out.extend_from_slice(b"\":");
+}
+
+/// What one field of a repeated one holds, as values of a list: one value,
+/// or for numbers written together each of them.
+fn elements(field: &'static Field, value: Value<'_>, any: &mut bool, out: &mut Vec<u8>) -> Result<(), String> {
+    let mut element = |value: Value<'_>, out: &mut Vec<u8>| {
+        if std::mem::replace(any, true) {
+            out.push(b',');
+        }
+        one(field, value, out)
+    };
+    let (Rep::Packed, Value::Bytes(mut together)) = (field.rep, value) else {
+        return element(value, out);
+    };
+    let cut = || format!("the numbers of {} are cut short", field.name);
+    match field.kind {
+        Kind::Fixed64 | Kind::Sfixed64 | Kind::Double => {
+            if together.len() % 8 != 0 {
+                return Err(cut());
+            }
+            for eight in together.chunks_exact(8) {
+                element(Value::Fixed64(u64::from_le_bytes(eight.try_into().expect("eight bytes"))), out)?;
+            }
+        }
+        Kind::Fixed32 => {
+            if together.len() % 4 != 0 {
+                return Err(cut());
+            }
+            for four in together.chunks_exact(4) {
+                element(Value::Fixed32(u32::from_le_bytes(four.try_into().expect("four bytes"))), out)?;
+            }
+        }
+        _ => {
+            while !together.is_empty() {
+                let (mut v, mut used) = (0u64, 0usize);
+                loop {
+                    let Some(&byte) = together.get(used) else { return Err(cut()) };
+                    v |= u64::from(byte & 0x7f) << (7 * used);
+                    used += 1;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                    if used == 10 {
+                        return Err(cut());
+                    }
+                }
+                together = &together[used..];
+                element(Value::Varint(v), out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One value of a field, as JSON.
+fn one(field: &'static Field, value: Value<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+    use std::io::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    match (field.kind, value) {
+        (Kind::Str, Value::Bytes(text)) => {
+            let text = std::str::from_utf8(text).map_err(|_| format!("{} is not UTF-8", field.name))?;
+            serde_json::to_writer(&mut *out, text).map_err(|err| err.to_string())?;
+        }
+        (Kind::Bool, Value::Varint(v)) => out.extend_from_slice(if v != 0 { b"true" } else { b"false" }),
+        (Kind::Uint32, Value::Varint(v)) => {
+            let _ = write!(out, "{}", v as u32);
+        }
+        // An enum is a whole number of 32 bits, which below zero fills ten bytes.
+        (Kind::Enum(_), Value::Varint(v)) => {
+            let _ = write!(out, "{}", v as i32);
+        }
+        // Zigzag: the sign in the lowest bit.
+        (Kind::Sint32, Value::Varint(v)) => {
+            let v = v as u32;
+            let _ = write!(out, "{}", ((v >> 1) as i32) ^ -((v & 1) as i32));
+        }
+        (Kind::Uint64, Value::Varint(v)) | (Kind::Fixed64, Value::Fixed64(v)) => {
+            let _ = write!(out, "\"{v}\"");
+        }
+        (Kind::Int64, Value::Varint(v)) | (Kind::Sfixed64, Value::Fixed64(v)) => {
+            let _ = write!(out, "\"{}\"", v as i64);
+        }
+        (Kind::Fixed32, Value::Fixed32(v)) => {
+            let _ = write!(out, "{v}");
+        }
+        (Kind::Double, Value::Fixed64(bits)) => match f64::from_bits(bits) {
+            v if v.is_nan() => out.extend_from_slice(b"\"NaN\""),
+            v if v.is_infinite() => out.extend_from_slice(if v > 0.0 { &b"\"Infinity\""[..] } else { &b"\"-Infinity\""[..] }),
+            v => serde_json::to_writer(&mut *out, &v).map_err(|err| err.to_string())?,
+        },
+        (Kind::Hex, Value::Bytes(bytes)) => {
+            out.push(b'"');
+            for byte in bytes {
+                out.extend_from_slice(&[HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]);
+            }
+            out.push(b'"');
+        }
+        (Kind::Base64, Value::Bytes(bytes)) => {
+            out.push(b'"');
+            for three in bytes.chunks(3) {
+                let n = u32::from(three[0]) << 16 | u32::from(*three.get(1).unwrap_or(&0)) << 8 | u32::from(*three.get(2).unwrap_or(&0));
+                let six = |shift: u32| BASE64[(n >> shift) as usize & 63];
+                out.extend_from_slice(&[six(18), six(12), if three.len() > 1 { six(6) } else { b'=' }, if three.len() > 2 { six(0) } else { b'=' }]);
+            }
+            out.push(b'"');
+        }
+        (Kind::Message(inner), Value::Bytes(bytes)) => object(inner, bytes, out)?,
+        _ => return Err(format!("{} is not written as protobuf writes {}", field.name, field.kind.wants())),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -997,6 +1187,95 @@ mod tests {
         let request = logs();
         let bytes = to_protobuf(Signal::Logs, &serde_json::to_vec(&request).unwrap()).unwrap();
         assert_eq!(bytes, request.encode_to_vec());
+    }
+
+    /// A request's protobuf written as JSON is, rewritten here, the protobuf
+    /// again, and the reference decoder reads the JSON as the request:
+    /// every field of every message of the three kinds.
+    #[test]
+    fn protobuf_written_as_json_comes_back_as_the_request() {
+        let request = logs();
+        let protobuf = request.encode_to_vec();
+        let json = to_json(Signal::Logs, &protobuf).unwrap();
+        assert_eq!(to_protobuf(Signal::Logs, &json).unwrap(), protobuf, "{}", String::from_utf8_lossy(&json));
+        assert_eq!(serde_json::from_slice::<ExportLogsServiceRequest>(&json).unwrap(), request, "{}", String::from_utf8_lossy(&json));
+
+        let request = traces();
+        let protobuf = request.encode_to_vec();
+        let json = to_json(Signal::Traces, &protobuf).unwrap();
+        assert_eq!(to_protobuf(Signal::Traces, &json).unwrap(), protobuf, "{}", String::from_utf8_lossy(&json));
+        assert_eq!(serde_json::from_slice::<ExportTraceServiceRequest>(&json).unwrap(), request, "{}", String::from_utf8_lossy(&json));
+
+        // Metrics as messages: the reference encoder does not write every
+        // message of theirs in the order of its fields' numbers.
+        let request = metrics();
+        let json = to_json(Signal::Metrics, &request.encode_to_vec()).unwrap();
+        let again = to_protobuf(Signal::Metrics, &json).unwrap();
+        assert_eq!(ExportMetricsServiceRequest::decode(again.as_slice()).unwrap(), request, "{}", String::from_utf8_lossy(&json));
+        assert_eq!(serde_json::from_slice::<ExportMetricsServiceRequest>(&json).unwrap(), request, "{}", String::from_utf8_lossy(&json));
+        // And written twice it is the same JSON: nothing is lost on the way.
+        assert_eq!(to_json(Signal::Metrics, &again).unwrap(), json);
+    }
+
+    /// Protobuf as another encoder may write it: a message's fields out of
+    /// their order, one this does not know, a repeated number's values each
+    /// by itself or together; and what the JSON has as strings.
+    #[test]
+    fn protobuf_written_another_way_is_the_same_json() {
+        let mut record = Vec::new();
+        put_bytes(&mut record, 99, b"not known");
+        put_bytes(&mut record, 9, &[0x4b, 0xf9, 0x2f, 0x00]);
+        put_varint_field(&mut record, 2, 9);
+        put_fixed64(&mut record, 1, 1_766_000_000_000_000_000);
+        let (mut scope_logs, mut resource_logs, mut request) = (Vec::new(), Vec::new(), Vec::new());
+        put_bytes(&mut scope_logs, 2, &record);
+        put_bytes(&mut resource_logs, 2, &scope_logs);
+        put_bytes(&mut request, 1, &resource_logs);
+        let json = to_json(Signal::Logs, &request).unwrap();
+        assert_eq!(
+            String::from_utf8(json).unwrap(),
+            r#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1766000000000000000","severityNumber":9,"traceId":"4bf92f00"}]}]}]}"#
+        );
+
+        let mut point = Vec::new();
+        let mut bounds = Vec::new();
+        for bound in [0.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            bounds.extend_from_slice(&bound.to_bits().to_le_bytes());
+        }
+        put_bytes(&mut point, 7, &bounds);
+        put_fixed64(&mut point, 6, 1);
+        put_fixed64(&mut point, 6, u64::MAX);
+        put_fixed64(&mut point, 5, 0f64.to_bits());
+        let mut out = Vec::new();
+        object(&HISTOGRAM_POINT, &point, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"sum":0.0,"bucketCounts":["1","18446744073709551615"],"explicitBounds":[0.5,"Infinity","-Infinity","NaN"]}"#);
+
+        let mut buckets = Vec::new();
+        put_varint_field(&mut buckets, 1, 5); // zigzag of -3
+        let mut counts = Vec::new();
+        for count in [0u64, 300, u64::MAX] {
+            put_varint(&mut counts, count);
+        }
+        put_bytes(&mut buckets, 2, &counts);
+        let mut out = Vec::new();
+        object(&BUCKETS, &buckets, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"offset":-3,"bucketCounts":["0","300","18446744073709551615"]}"#);
+
+        // Bytes that are no id are base64, padded.
+        for (bytes, written) in [(&b"a"[..], "YQ=="), (b"ab", "YWI="), (b"abc", "YWJj"), (&[0xfb, 0xff, 0xfe][..], "+//+")] {
+            let mut value = Vec::new();
+            put_bytes(&mut value, 7, bytes);
+            let mut out = Vec::new();
+            object(&ANY_VALUE, &value, &mut out).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), format!(r#"{{"bytesValue":"{written}"}}"#));
+            assert_eq!(base64(written).as_deref(), Some(bytes));
+        }
+
+        // What is no protobuf, or not the protobuf of the kind, is said.
+        assert!(to_json(Signal::Logs, &[0x0a, 0x05, 0x01]).is_err());
+        let mut wrong = Vec::new();
+        put_varint_field(&mut wrong, 1, 7);
+        assert_eq!(to_json(Signal::Logs, &wrong).unwrap_err(), "resource_logs is not written as protobuf writes an object");
     }
 
     /// JSON as a person or another encoder may write it: keys in any order,

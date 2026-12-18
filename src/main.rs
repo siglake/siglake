@@ -55,6 +55,8 @@ enum Command {
     Loadgen(siglake::loadgen::LoadgenArgs),
     /// Rewrite a payload file so that its records' times span many days.
     StretchTime(siglake::stretch::StretchArgs),
+    /// Write a payload file's requests again as OTLP's JSON.
+    PayloadJson(siglake::payload_json::PayloadJsonArgs),
     /// Measure how fast this machine can put objects into the store.
     S3Bench(siglake::s3bench::S3BenchArgs),
     /// Many writers committing to one table, and nothing else.
@@ -105,6 +107,7 @@ fn main() -> Result<()> {
         Command::Serve(args) => siglake::server::run_serve(args),
         Command::Loadgen(args) => siglake::loadgen::run_loadgen(args),
         Command::StretchTime(args) => siglake::stretch::run_stretch(args),
+        Command::PayloadJson(args) => siglake::payload_json::run_payload_json(args),
         Command::S3Bench(args) => siglake::s3bench::run_s3_bench(args),
         Command::CommitBench(args) => siglake::commitbench::run_commit_bench(args),
         Command::Merge(args) => siglake::merge::run_merge(args),

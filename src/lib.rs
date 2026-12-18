@@ -48,6 +48,7 @@ pub mod server;
 pub mod sink;
 pub mod spangen;
 pub mod spans;
+pub mod payload_json;
 pub mod stretch;
 pub mod tally;
 pub mod tokens;

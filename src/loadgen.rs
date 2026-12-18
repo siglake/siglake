@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 use crate::bench::{append_result, compress};
 use crate::convert::{Converter, SourceFile};
 use crate::metrics::{cpu_seconds, Snapshot};
-use crate::payload_file::{Encoding, Frame, PayloadFile};
+use crate::payload_file::{Encoding, Form, Frame, PayloadFile};
 
 #[derive(Args, Debug)]
 pub struct LoadgenArgs {
@@ -165,6 +165,8 @@ struct LoadResult {
     server_config: String,
     mode: &'static str,
     protocol: &'static str,
+    /// What the requests were written as: protobuf, or OTLP's JSON.
+    form: &'static str,
     encoding: String,
     connections: usize,
     /// The rows a second the sender was held to, where it was.
@@ -353,10 +355,10 @@ enum Outcome {
     Refused(String),
 }
 
-async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&'static str, String)], frame: &Frame, encoding: Encoding) -> Result<Outcome> {
+async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&'static str, String)], frame: &Frame, (encoding, form): (Encoding, Form)) -> Result<Outcome> {
     match conn {
         Conn::Http1(sender) => {
-            let mut req = Request::post(routes.0).header(HOST, target).header(CONTENT_TYPE, "application/x-protobuf");
+            let mut req = Request::post(routes.0).header(HOST, target).header(CONTENT_TYPE, form.content_type());
             for (header, value) in headers {
                 req = req.header(*header, value.as_str());
             }
@@ -432,14 +434,20 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
     let (tx, rx) = flume::bounded::<Frame>(args.connections * 2);
     let mut producers = Vec::new();
     let encoding;
+    let form;
     let mode;
 
     if let Some(path) = &args.payloads {
-        let file = Arc::new(PayloadFile::open(path)?);
+        let file = Arc::new(PayloadFile::open_any(path)?);
         if file.is_empty() {
             bail!("payload file has no frames");
         }
         encoding = file.encoding;
+        form = file.form;
+        // gRPC carries protobuf, and the times of a request are moved in its protobuf.
+        if form != Form::Protobuf && (args.grpc || args.times_now) {
+            bail!("{} holds its requests as {}, which are sent over HTTP and as they are: not with --grpc or --times-now", path.display(), form.name());
+        }
         if args.times_within_secs.is_some() && !args.times_now {
             bail!("--times-within-secs says how near --times-now leaves a request's times: give --times-now");
         }
@@ -485,6 +493,7 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
             bail!("--times-now moves the times of a payload file's requests: give --payloads");
         }
         encoding = args.encoding;
+        form = Form::Protobuf;
         mode = "convert";
         let next = Arc::new(AtomicUsize::new(args.first_row_group));
         let budget = Arc::new(AtomicU64::new(0));
@@ -615,14 +624,14 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                         }
                         let t = Instant::now();
                         let answer = match limit {
-                            Some(limit) => match tokio::time::timeout(limit, send(&mut conn, &target, routes, &headers, &frame, encoding)).await {
+                            Some(limit) => match tokio::time::timeout(limit, send(&mut conn, &target, routes, &headers, &frame, (encoding, form))).await {
                                 Ok(answer) => answer,
                                 Err(_) => {
                                     counters.timed_out.fetch_add(1, Relaxed);
                                     Err(anyhow!("no answer in {} s", limit.as_secs_f64()))
                                 }
                             },
-                            None => send(&mut conn, &target, routes, &headers, &frame, encoding).await,
+                            None => send(&mut conn, &target, routes, &headers, &frame, (encoding, form)).await,
                         };
                         match answer {
                             Ok(Outcome::Accepted) => {
@@ -771,6 +780,7 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         server_config: args.server_config.clone(),
         mode,
         protocol: if args.grpc { "grpc" } else { "http" },
+        form: form.name(),
         encoding: format!("{encoding:?}").to_lowercase(),
         connections: args.connections,
         paced_rows_per_s: args.rows_per_second.filter(|rate| *rate > 0.0),
