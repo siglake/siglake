@@ -271,6 +271,7 @@ if INSPECTOR and os.path.exists(INSPECTOR):
     figures["inspector"] = json.load(open(os.path.join(os.path.dirname(os.path.realpath(INSPECTOR)), "../../../package.json")))["version"]
 else:
     figures["inspector"] = "not run: it is not on this machine"
+    skipped.append("the MCP inspector's command line: it is not on this machine (INSPECTOR)")
 # ---------------------------------------------------------------- a host: Claude Code, as its documentation adds a server
 CLAUDE_CODE = os.environ.get("CLAUDE_CODE", "")
 if CLAUDE_CODE and os.path.exists(CLAUDE_CODE):
@@ -289,6 +290,7 @@ if CLAUDE_CODE and os.path.exists(CLAUDE_CODE):
     figures["claude_code"] = claude("--version")[1].strip()[:40] + ": added and connected; no tool was called through it"
 else:
     figures["claude_code"] = "not run: it is not on this machine"
+    skipped.append("Claude Code as a host: it is not on this machine (CLAUDE_CODE)")
 import importlib.metadata
 figures["mcp_python_sdk"] = importlib.metadata.version("mcp")
 figures["pyarrow"] = pyarrow.__version__

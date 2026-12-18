@@ -345,7 +345,33 @@ mod tests {
             let refused = Profiles::read(&path).unwrap_err();
             assert_eq!(refused.kind, Kind::Config);
             assert!(refused.message.contains("by others") && refused.hint.as_deref().unwrap().starts_with("chmod 600 "), "{refused:?}");
-            assert!(!refused.to_json().contains("prod-token"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_profiles_file_that_cannot_be_read_is_refused_without_a_word_of_its_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("unsound");
+        let path = dir.join("config.toml");
+        // Each is wrong on the very line that holds the token, or about the
+        // token itself: what a parser says of a file it cannot read is the
+        // line it stopped at.
+        for (unsound, why) in [
+            ("[profiles.prod]\nendpoint = \"https://ask.example.com\"\ntoken = \"prod-token\n", "a text that does not end"),
+            ("[profiles.prod]\nendpoint = \"https://ask.example.com\"\ntoken = \"prod-token\" token_file = 5\n", "two keys on a line"),
+            ("[profiles.prod]\nendpoint = \"https://ask.example.com\"\ntoken = [\"prod-token\"]\n", "a token that is a list"),
+            ("[profiles.prod]\nendpoint = \"https://ask.example.com\"\ntoken = \"prod-token\"\ntoken = \"prod-token-2\"\n", "a token said twice"),
+            ("[profiles.prod]\nendpoint = \"https://ask.example.com\"\ntoken = \"prod-token\"\ntoken_file = \"/prod-token-file\"\n", "a token and a file of one"),
+            ("[profiles.prod]\ntoken = \"prod-token\"\n", "no endpoint"),
+        ] {
+            std::fs::write(&path, unsound).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let refused = Profiles::read(&path).expect_err(why);
+            assert_eq!(refused.kind, Kind::Config, "{why}");
+            let said = format!("{} {} {refused:?}", refused.to_json(), refused.to_text());
+            assert!(!said.contains("prod-token"), "{why}: {said}");
+            assert!(!said.contains('\n') || said.matches('\n').count() <= 1, "{why}: no line of the file is said back: {said}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -19,6 +19,9 @@
 # writes one line of $R/cli-check.jsonl and each check's own line in
 # $R/cli-check.<label>.checks.jsonl. With the catalog whose URL is in
 # /data/pg/url. SPANS and POINTS say how much is sent.
+# The exit status is the checks': 0 only when every check that ran is true
+# and they came to their end. The line names the parts that were not run
+# for want of a tool (`skipped`).
 # CLIENT is the client's program (/data/target-client/release/siglake), PY a
 # Python with pyarrow, jsonschema and the MCP SDK (/data/venv-mcp/bin/python),
 # INSPECTOR the MCP inspector's launcher, if it is to be run.
@@ -91,8 +94,10 @@ for port in 7290 7291 7292 7293; do
 done
 
 CLIENT="$B" WORK="$W" INSPECTOR="${INSPECTOR:-/data/mcp-tools/node_modules/.bin/mcp-inspector}" CLAUDE_CODE="${CLAUDE_CODE:-/data/cc/node_modules/.bin/claude}" "$PY" scripts/cli_check.py check "$L" "$T" | tee -a $R/cli-check.jsonl | cut -c1-6000
+STATUS="${PIPESTATUS[0]}"
 cp -f "$W/checks.jsonl" "$R/cli-check.$L.checks.jsonl" 2>/dev/null
 
 kill "${READERS[@]}" 2>/dev/null
 wait "${READERS[@]}" 2>/dev/null
-echo "CLI-CHECK-DONE $L $(date -u +%H:%M:%S)"
+echo "CLI-CHECK-DONE $L $(date -u +%H:%M:%S) status=$STATUS"
+exit "$STATUS"

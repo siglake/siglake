@@ -6,8 +6,13 @@ node by scripts/cli_check.sh, which says what stands around them.
   cli_check.py check <label> <root>      every check; one line of JSON
 
 Each check has a name and is true or not; the line counts them and names
-those that are not. No token is written anywhere: what is written is
+those that are not, and names the parts that were not run for want of the
+tool they run with. No token is written anywhere: what is written is
 searched for them before it is.
+
+The exit status is 0 only when every check that ran is true: 1 when one is
+not, and 1 with a line that says `"finished": false` when the checks did
+not come to their end.
 """
 import asyncio, csv, datetime, fcntl, io, json, os, pty, re, select, shlex, shutil, socket, socketserver, ssl, stat, struct, subprocess, sys, termios, threading, time, urllib.error, urllib.request
 
@@ -58,6 +63,24 @@ os.makedirs(HOME)
 LOGS_SENT = json.load(open(f"{W}/logs.sent.json"))["rows"]
 
 checks = []
+# The parts not run, each by its name: a tool they run with is not on this machine.
+skipped = []
+
+
+def unfinished(kind, error, trace):
+    """The checks stopped before their end: a line that says so, where the line of a whole run goes."""
+    import traceback
+    traceback.print_exception(kind, error, trace)
+    failed = [one["check"] for one in checks if not one["ok"]]
+    line = {"label": L, "root": ROOT, "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "finished": False, "stopped_by": f"{kind.__name__}: {error}"[:300],
+            "checks": len(checks), "passed": len(checks) - len(failed), "failed": failed, "skipped": skipped}
+    text = json.dumps(line)
+    for token in TOKENS.values():
+        text = text.replace(token, "<token>")
+    print(text, flush=True)
+
+
+sys.excepthook = unfinished
 
 
 def check(name, ok, detail=""):
@@ -606,12 +629,13 @@ after = ended(holder, ONE)
 figures["killed"] = {"while_rows_were_sent_s": after}
 check("a client killed while its answer is sent ends its question at the reader", holding and after is not None and after < 2, (holding, after))
 # One killed before the reader has sent a row: how long the reader keeps the question is measured and not judged here.
+quiet = wait_for(lambda: under_way(OPEN) == 0, 30)
 waiting = subprocess.Popen([B, "sql", slow(10_000_000_000), "--timeout", "40s"], env=env_of(OPEN), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 asking = wait_for(lambda: under_way(OPEN) >= 1)
 time.sleep(1)
-figures["killed"]["before_any_row_s"] = ended(waiting, OPEN, 45)
+figures["killed"]["before_any_row_s"] = kept = ended(waiting, OPEN, 45)
 figures["killed"]["the_question_alone_takes_about_s"] = 20
-check("a client killed before any row: the reader is asked how long it kept the question (a figure)", asking, asking)
+check("a client killed before any row: the reader had no question, then this one, and is rid of it no later than the question's own time (how long it kept it is a figure)", quiet and asking and kept is not None, (quiet, asking, kept))
 with open("/dev/full", "wb") as full:
     done = subprocess.run([B, "sql", f"select * from {L}.traces", "--max-rows", "all"], stdout=full, stderr=subprocess.PIPE, env=env_of(OPEN))
 check("output: standard output that takes no more: exit 17", done.returncode == 17 and (said(done.stderr.decode())[0] or {}).get("kind") == "output", (done.returncode, done.stderr[:300]))
@@ -874,6 +898,8 @@ if OTHER:
     answers = {answer["id"]: answer for answer in map(json.loads, done.stdout.decode().splitlines())}
     check(f"{tag}: the MCP server: four tools, a question answered, a wrong one its own failure with its kind", done.returncode == 0 and [tool["name"] for tool in answers[1]["result"]["tools"]] == TOOLS and answers[2]["result"]["structuredContent"]["rows"] == [[want_count]] and answers[3]["result"]["isError"] is True and json.loads(answers[3]["result"]["content"][0]["text"])["kind"] == "question", (done.returncode, done.stdout[:300], done.stderr[:300]))
     figures["other_client"] = {"name": tag, "command": " ".join(os.path.basename(part) if n == 0 else part for n, part in enumerate(OTHER)), "bytes": os.path.getsize(OTHER[-1]), "file": subprocess.run(["file", "-b", OTHER[-1]], capture_output=True).stdout.decode().strip()[:120]}
+else:
+    skipped.append("another build of the client: none was named (OTHER_CLIENT)")
 
 # ---------------------------------------------------------------- the reader, measured and not judged
 # A question that computes on every processor: how long the reader takes to say it is ready meanwhile,
@@ -900,7 +926,7 @@ wait_for(lambda: under_way(OPEN) == 0, 60)
 # ---------------------------------------------------------------- the line
 failed = [one["check"] for one in checks if not one["ok"]]
 line = {"label": L, "root": ROOT, "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "client": client_version, "binary": {"path": B, "bytes": os.path.getsize(B), "static": b"statically linked" in subprocess.run(["file", "-b", B], capture_output=True).stdout}, "reader": reader_version, "machine": os.uname().machine,
-        "rows": {"logs": want_count, "spans": spans, "forms_compared": forms_rows}, "checks": len(checks), "passed": len(checks) - len(failed), "failed": failed, "figures": figures}
+        "rows": {"logs": want_count, "spans": spans, "forms_compared": forms_rows}, "finished": True, "checks": len(checks), "passed": len(checks) - len(failed), "failed": failed, "skipped": skipped, "figures": figures}
 text = json.dumps(line)
 details = "\n".join(json.dumps(one) for one in checks) + "\n"
 for token in TOKENS.values():
@@ -910,4 +936,5 @@ for token in TOKENS.values():
         text = json.dumps(line).replace(token, "<token>")
 with open(f"{W}/checks.jsonl", "w") as out_file:
     out_file.write(details)
-print(text)
+print(text, flush=True)
+sys.exit(1 if line["failed"] else 0)
