@@ -572,20 +572,27 @@ impl Rewrites {
     /// gives way to any of its version or a later one asked since.
     fn put_off(self: &Arc<Self>, store: &Store, key: &StorePath, asked: Asked, since: Option<Moment>) {
         COUNTED.put_off.fetch_add(1, Relaxed);
-        let mut names = self.names.lock().expect("the names written again");
-        let name = names.entry(key.clone()).or_default();
-        let stays = name.waiting.as_ref().is_some_and(|waiting| match since {
-            None => waiting.asked.version.of > asked.version.of,
-            Some(_) => waiting.asked.version.of >= asked.version.of,
-        });
-        if !stays {
-            name.waiting = Some(Owed { asked, since });
-        }
-        if std::mem::replace(&mut name.writer, true) {
-            return;
-        }
+        let gate = {
+            let mut names = self.names.lock().expect("the names written again");
+            let name = names.entry(key.clone()).or_default();
+            let stays = name.waiting.as_ref().is_some_and(|waiting| match since {
+                None => waiting.asked.version.of > asked.version.of,
+                Some(_) => waiting.asked.version.of >= asked.version.of,
+            });
+            if !stays {
+                name.waiting = Some(Owed { asked, since });
+            }
+            if std::mem::replace(&mut name.writer, true) {
+                return;
+            }
+            name.gate.clone()
+        };
+        // The names are let go of before the task is made. A runtime that
+        // is ending drops a task where it is made, on this thread, and the
+        // task's going says so under the names: with them held here, this
+        // thread would wait for itself.
         REWRITES_WAITING.fetch_add(1, Relaxed);
-        let (gate, store) = (name.gate.clone(), store.clone());
+        let store = store.clone();
         let mut writer = Writer { of: self.clone(), key: key.clone(), there: true };
         tokio::spawn(async move {
             loop {
@@ -1760,6 +1767,33 @@ mod tests {
         assert_eq!(held(&over, &key).await, Some(90));
         let counted = rewrites_counted();
         assert_eq!((counted.put_off - before.put_off, counted.skipped - before.skipped, counted.refused_for_anothers - before.refused_for_anothers), (0, 1, 1));
+    }
+
+    /// A write put off on a runtime that is ending: the runtime drops the
+    /// task where it is made, and the task's going is said under the names,
+    /// which whoever asked for the write must not be holding. The name is
+    /// another task's to send from then on.
+    #[test]
+    fn a_write_put_off_on_a_runtime_that_is_ending_does_not_wait_for_itself() {
+        use futures_util::FutureExt;
+        let _one = one_at_a_time().blocking_lock();
+        let over = memory();
+        let (store, key) = (handle(&told(&over)), hint());
+        let ended = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let on = ended.handle().clone();
+        drop(ended);
+        let waiting = REWRITES_WAITING.load(Relaxed);
+        {
+            let _on = on.enter();
+            // A handle's first write of a name is put off, and nothing is awaited before it is.
+            assert!(matches!(write(&store, &key, 1).now_or_never(), Some(Ok(()))));
+        }
+        assert_eq!(REWRITES_WAITING.load(Relaxed), waiting);
+        assert!(!store.again.as_ref().unwrap().names.lock().unwrap()[&key].writer);
+        // On a runtime that goes on, what waited is sent with the next asked.
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(settling(async { write(&store, &key, 2).await.unwrap() }));
+        assert_eq!(runtime.block_on(held(&over, &key)), Some(2));
     }
 
     #[test]
