@@ -258,8 +258,8 @@ pub struct Answer {
     pub stats: Value,
 }
 
-/// What a question may take.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a question may take, and of which workspaces it may read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Within {
     /// It is given up once it has run this long.
     pub time: Option<Duration>,
@@ -267,7 +267,29 @@ pub struct Within {
     /// says so. The rows are not read: the question ends at the last it
     /// may have.
     pub rows: Option<usize>,
+    /// The workspaces whose tables it may read, as its asker's token names
+    /// them: none said, every one's. Its plan is held to them once it is
+    /// made and before anything is read for it, whatever its words were
+    /// taken to name ([`Engine::workspaces_asked`]): a plan that reads a
+    /// table of another workspace is [`Unanswered::NotFor`].
+    pub workspaces: Option<Arc<[String]>>,
 }
+
+/// What is said of a question its asker's token is not for.
+pub const NOT_FOR: &str = "the token is not for asking of every workspace the question names";
+
+/// A plan reads a table of a workspace its asker may not ask of: what
+/// [`Engine::asked`] says of it, known again by [`Unanswered::of`].
+#[derive(Debug)]
+struct NotFor;
+
+impl std::fmt::Display for NotFor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NOT_FOR)
+    }
+}
+
+impl std::error::Error for NotFor {}
 
 /// Why a question was not answered.
 #[derive(Debug)]
@@ -294,6 +316,9 @@ pub enum Unanswered {
     /// question names. Nothing is wrong with the question, and it may be
     /// answered in a moment.
     Away(anyhow::Error),
+    /// Its plan reads a table of a workspace its asker may not ask of
+    /// ([`Within::workspaces`]). Nothing was read for it.
+    NotFor,
 }
 
 impl std::fmt::Display for Unanswered {
@@ -301,6 +326,7 @@ impl std::fmt::Display for Unanswered {
         match self {
             Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) => write!(f, "{why:#}"),
             Unanswered::Time(limit) => write!(f, "the question was given up after {} ms, as long as it might take", limit.as_millis()),
+            Unanswered::NotFor => f.write_str(NOT_FOR),
         }
     }
 }
@@ -308,40 +334,93 @@ impl std::fmt::Display for Unanswered {
 impl std::error::Error for Unanswered {}
 
 /// The names a question calls for rows and nowhere names as a table:
-/// `generate_series` in `from generate_series(1, 10)`. A name with what it
-/// is called with is planned as a function that makes rows, never as a
-/// table, and the functions there are read nothing of any table. A name
-/// written in quotes or with a namespace is not among them: it is taken for
-/// a table, as it was.
-fn called_for_rows(statement: &datafusion::sql::parser::Statement) -> std::collections::HashSet<String> {
-    use datafusion::sql::sqlparser::ast::{TableFactor, Visit, Visitor};
+/// `generate_series` in `from generate_series(1, 10)`. A name is one of
+/// them only if all of this is so:
+///
+/// - where it is called it is one word, unquoted, and names a function
+///   that makes rows which the reader has (`functions`), by the very text
+///   the planner looks the function up by;
+/// - every place in the statement where a relation is named by it is such
+///   a call. A relation is what DataFusion's own
+///   `resolve_table_references` takes for one (the same hook of the same
+///   visitor), and names are compared as the planner normalises them (its
+///   own function): `"logs"`, `LOGS` and `logs` are one name here because
+///   they are one table there.
+///
+/// So a table of the name beside the call (`from "range" a, range(1) b`),
+/// or in a part of the statement that is read but never planned, keeps the
+/// name a table's. A statement that is not a question or its `EXPLAIN` has
+/// no such name. This reads the question's words: what its plan reads is
+/// checked again once the plan is made, see [`Engine::asked`].
+fn called_for_rows(statement: &datafusion::sql::parser::Statement, normalize: bool, functions: &dyn Fn(&str) -> bool) -> datafusion::error::Result<std::collections::HashSet<datafusion::common::TableReference>> {
+    use datafusion::common::TableReference;
+    use datafusion::sql::parser::Statement;
+    use datafusion::sql::planner::object_name_to_table_reference;
+    use datafusion::sql::sqlparser::ast::{ObjectName, ShowCreateObject, Statement as Sql, TableFactor, Visit, Visitor};
+    use std::collections::HashMap;
     use std::ops::ControlFlow;
-    #[derive(Default)]
-    struct Named {
-        called: std::collections::HashSet<String>,
-        tables: std::collections::HashSet<String>,
+    struct Named<'a> {
+        /// How often each name stands where a relation is named.
+        relations: HashMap<TableReference, usize>,
+        /// And how often of those it is a call of a function there is.
+        calls: HashMap<TableReference, usize>,
+        normalize: bool,
+        functions: &'a dyn Fn(&str) -> bool,
     }
-    impl Visitor for Named {
-        type Break = ();
-
-        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
-            if let TableFactor::Table { name, args, .. } = factor {
-                let named = name.to_string().to_lowercase();
-                match args {
-                    Some(_) => self.called.insert(named),
-                    None => self.tables.insert(named),
-                };
+    impl Named<'_> {
+        fn counted(counts: &mut HashMap<TableReference, usize>, name: &ObjectName, normalize: bool) -> ControlFlow<datafusion::error::DataFusionError> {
+            match object_name_to_table_reference(name.clone(), normalize) {
+                Ok(named) => {
+                    *counts.entry(named).or_default() += 1;
+                    ControlFlow::Continue(())
+                }
+                Err(err) => ControlFlow::Break(err),
             }
-            ControlFlow::Continue(())
         }
     }
-    let mut named = Named::default();
-    if let datafusion::sql::parser::Statement::Statement(statement) = statement {
-        let _ = statement.visit(&mut named);
+    impl Visitor for Named<'_> {
+        type Break = datafusion::error::DataFusionError;
+
+        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+            Named::counted(&mut self.relations, relation, self.normalize)
+        }
+
+        // The name of a table in FROM is visited as a relation as well,
+        // after this: a call is counted in both.
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
+            let TableFactor::Table { name, args: Some(_), .. } = factor else { return ControlFlow::Continue(()) };
+            let [part] = name.0.as_slice() else { return ControlFlow::Continue(()) };
+            let Some(word) = part.as_ident() else { return ControlFlow::Continue(()) };
+            // As the planner looks the function up: by the word as written.
+            if word.quote_style.is_some() || !(self.functions)(&word.to_string()) {
+                return ControlFlow::Continue(());
+            }
+            Named::counted(&mut self.calls, name, self.normalize)
+        }
+
+        // The one relation `resolve_table_references` takes from a
+        // statement itself.
+        fn pre_visit_statement(&mut self, statement: &Sql) -> ControlFlow<Self::Break> {
+            match statement {
+                Sql::ShowCreate { obj_type: ShowCreateObject::Table | ShowCreateObject::View, obj_name } => Named::counted(&mut self.relations, obj_name, self.normalize),
+                _ => ControlFlow::Continue(()),
+            }
+        }
     }
-    let Named { mut called, tables } = named;
-    called.retain(|name| !tables.contains(name));
-    called
+    let mut named = Named { relations: HashMap::new(), calls: HashMap::new(), normalize, functions };
+    let mut statement = statement;
+    let visited = loop {
+        match statement {
+            Statement::Statement(statement) => break statement.as_ref().visit(&mut named),
+            Statement::Explain(explain) => statement = explain.statement.as_ref(),
+            _ => return Ok(Default::default()),
+        }
+    };
+    if let ControlFlow::Break(err) = visited {
+        return Err(err);
+    }
+    let Named { relations, calls, .. } = named;
+    Ok(calls.into_iter().filter(|(name, calls)| relations.get(name) == Some(calls)).map(|(name, _)| name).collect())
 }
 
 /// Whether `cause` is the store's: what its client says when a request
@@ -381,6 +460,9 @@ impl Unanswered {
         // the chain of causes would say it again.
         let said = anyhow::Error::msg(err.to_string());
         let causes = || std::iter::successors(Some(&err as &(dyn std::error::Error + 'static)), |cause| cause.source());
+        if causes().any(|cause| cause.is::<NotFor>()) {
+            return Unanswered::NotFor;
+        }
         if causes().any(|cause| cause.is::<siglake::catalog::Away>()) {
             return Unanswered::Away(said);
         }
@@ -405,7 +487,7 @@ impl Unanswered {
     fn said(self) -> anyhow::Error {
         match self {
             Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) => err,
-            time => anyhow::anyhow!("{time}"),
+            why @ (Unanswered::Time(_) | Unanswered::NotFor) => anyhow::anyhow!("{why}"),
         }
     }
 
@@ -781,7 +863,7 @@ impl Engine {
             };
             let table = maker.make(store, shape)?;
             ctx.register_table(name.as_str(), table.clone())?;
-            registry.add(name.clone(), table);
+            registry.add(name.clone(), siglake::server::DEFAULT_WORKSPACE.to_string(), table);
         }
         let started_with = tables.iter().map(|(name, _)| name.clone()).collect();
         let listed_in = catalog.clone();
@@ -1138,13 +1220,20 @@ impl Engine {
     /// named alone, which is a table the reader was started with. What a
     /// token has to be for, for the question to be asked with it. Rows a
     /// function makes (`from generate_series(1, 10)`) are of no workspace,
-    /// as a question that names no table is of none.
+    /// as a question that names no table is of none: see
+    /// [`called_for_rows`] for when a name is taken for such a function.
+    ///
+    /// These are the question's words. A token is checked against them
+    /// before the question is planned, so that nothing of another
+    /// workspace's tables is looked for or said, and against what the plan
+    /// reads once it is made ([`Within::workspaces`]).
     pub fn workspaces_asked(&self, sql: &str) -> Result<Vec<String>> {
         let state = self.ctx.state();
         let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
-        let made = called_for_rows(&statement);
+        let functions = |name: &str| state.table_functions().contains_key(name);
+        let made = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions)?;
         let named = state.resolve_table_references(&statement)?;
-        let of_a_workspace = named.iter().filter(|table| table.schema().is_some() || !made.contains(table.table()));
+        let of_a_workspace = named.iter().filter(|table| !made.contains(*table));
         let mut workspaces: Vec<String> = of_a_workspace.map(|table| table.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE).to_string()).collect();
         workspaces.sort();
         workspaces.dedup();
@@ -1169,11 +1258,65 @@ impl Engine {
         }
     }
 
+    /// Whether `plan`, made of `sql`, reads only of the workspaces `may`
+    /// names: every table of the reader's in it, wherever in it and in a
+    /// subquery of it as well, is of one of them. The reader's tables are
+    /// the ones it was started with and the ones it found in the catalog
+    /// ([`Registry`]), and each is of the workspace it was added as, which
+    /// is not read from the name the question gave it: `public.logs` is the
+    /// reader's own `logs`, of the default workspace, by DataFusion's name
+    /// for where such tables are. What is no table of the reader's is rows
+    /// a function makes, and of no workspace.
+    async fn reads_within(&self, sql: &str, plan: &datafusion::logical_expr::LogicalPlan, may: &[String]) -> datafusion::error::Result<bool> {
+        use datafusion::catalog::TableProvider;
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::logical_expr::{LogicalPlan, Show, ShowKind};
+        use datafusion::sql::parser::Statement;
+        use datafusion::sql::sqlparser::ast::Statement as Sql;
+        let allowed = |provider: &Arc<dyn TableProvider>| match provider.downcast_ref::<LogsTable>() {
+            None => true,
+            // One the reader does not know as its own is of no workspace
+            // that may be asked of.
+            Some(table) => self.registry.workspace_of(table).is_some_and(|workspace| may.iter().any(|named| named == "*" || *named == workspace)),
+        };
+        let scans_allowed = |plan: &LogicalPlan| -> datafusion::error::Result<bool> {
+            let mut within = true;
+            plan.apply_with_subqueries(|node| {
+                if let LogicalPlan::TableScan(scan) = node {
+                    within &= datafusion::datasource::source_as_provider(&scan.source).is_ok_and(|provider| allowed(&provider));
+                }
+                Ok(if within { TreeNodeRecursion::Continue } else { TreeNodeRecursion::Stop })
+            })?;
+            Ok(within)
+        };
+        match plan {
+            // A table's columns: the table is named, and not scanned.
+            LogicalPlan::Show(Show { kind: ShowKind::Columns { table_ref, .. } | ShowKind::CreateTable { table_ref }, .. }) => Ok(allowed(&self.ctx.table_provider(table_ref.clone()).await?)),
+            // A question's columns: DataFusion keeps them and not the plan
+            // they are of, which is made once more here.
+            LogicalPlan::Show(Show { kind: ShowKind::Describe { .. }, .. }) => {
+                let state = self.ctx.state();
+                let Statement::Statement(statement) = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)? else { return Ok(false) };
+                let Sql::Explain { statement: described, .. } = *statement else { return Ok(false) };
+                scans_allowed(&state.statement_to_plan(Statement::Statement(described)).await?)
+            }
+            plan => scans_allowed(plan),
+        }
+    }
+
     /// A question as DataFusion holds it. A question reads: one that would
-    /// make, change or set anything is refused.
-    async fn asked(&self, sql: &str) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+    /// make, change or set anything is refused. So is one whose plan reads
+    /// a table of a workspace that is not among `may`, when that is given:
+    /// the plan decides what is read, and not the words it was made of.
+    /// Nothing has been read of a table's rows or indexes by then.
+    async fn asked(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let frame = self.ctx.sql_with_options(sql, reads).await?;
+        if let Some(may) = may {
+            if !self.reads_within(sql, frame.logical_plan(), may).await? {
+                return Err(datafusion::error::DataFusionError::External(Box::new(NotFor)));
+            }
+        }
         // DESCRIBE, of a table or of a question, says a column's type as
         // a question meets it. Nothing else of SHOW's kind is answered:
         // SHOW TABLES would say the tables of every workspace this reader
@@ -1267,16 +1410,18 @@ impl Engine {
 
     /// The plan DataFusion would run for `sql`.
     pub async fn explain(&self, sql: &str) -> Result<String> {
-        self.explained(sql).await.map_err(Unanswered::said)
+        self.explained(sql, None).await.map_err(Unanswered::said)
     }
 
     /// The plan DataFusion would run for `sql`, or why there is none: told
     /// as it is told of the question itself, so that a statement that does
     /// not read is refused for that whatever it names, and what is not the
-    /// asker's doing is not said to be.
-    pub async fn explained(&self, sql: &str) -> Result<String, Unanswered> {
+    /// asker's doing is not said to be. Given `may`, a plan that reads of
+    /// a workspace not among them is refused as the question would be
+    /// ([`Within::workspaces`]).
+    pub async fn explained(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
         self.load_named(sql).await.map_err(Unanswered::failed)?;
-        let frame = self.asked(sql).await.map_err(|err| self.unasked(sql, err))?;
+        let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
         let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
         let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         Ok(text)
@@ -1292,8 +1437,8 @@ impl Engine {
         match within.time {
             // Letting the question go ends the reading for it; what it has
             // asked of a file's index by then is answered and kept or let go.
-            Some(limit) => tokio::time::timeout(limit, self.answer(sql, within.rows)).await.unwrap_or(Err(Unanswered::Time(limit))),
-            None => self.answer(sql, within.rows).await,
+            Some(limit) => tokio::time::timeout(limit, self.answer(sql, &within)).await.unwrap_or(Err(Unanswered::Time(limit))),
+            None => self.answer(sql, &within).await,
         }
     }
 
@@ -1316,14 +1461,15 @@ impl Engine {
         Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0 }
     }
 
-    async fn answer(&self, sql: &str, rows: Option<usize>) -> Result<Answer, Unanswered> {
+    async fn answer(&self, sql: &str, within: &Within) -> Result<Answer, Unanswered> {
+        let (rows, may) = (within.rows, within.workspaces.as_deref());
         let mut begun = self.begin();
         let started = begun.started;
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         begun.loaded = started.elapsed();
         let (columns, batches, truncated) = loop {
             let answer = async {
-                let frame = self.asked(sql).await.map_err(|err| self.unasked(sql, err))?;
+                let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
@@ -1362,7 +1508,7 @@ impl Engine {
             self.load_named(sql).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
             let (columns, plan) = loop {
-                let frame = self.asked(sql).await.map_err(|err| self.unasked(sql, err))?;
+                let frame = self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?;
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;

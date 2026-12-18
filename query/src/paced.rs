@@ -386,7 +386,7 @@ mod tests {
             let began = Instant::now();
             let asked = {
                 let (engine, sql) = (engine.clone(), sql.to_string());
-                tokio::spawn(async move { engine.run_within(&sql, Within { time: Some(Duration::from_millis(400)), rows: None }).await })
+                tokio::spawn(async move { engine.run_within(&sql, Within { time: Some(Duration::from_millis(400)), ..Within::default() }).await })
             };
             let told = tokio::time::timeout(Duration::from_secs(20), asked).await.expect("told within 20 s").unwrap();
             assert!(matches!(told, Err(Unanswered::Time(_))), "{sql}: {:?}", told.map(|_| ()));

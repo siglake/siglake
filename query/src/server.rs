@@ -110,7 +110,8 @@ pub struct Served {
     /// And those that needed more than questions may hold together.
     out_of_memory: AtomicU64,
     /// Questions told to come back, for as many being answered as may be
-    /// at once: none of them is counted as ended.
+    /// at once, and those whose plan read of a workspace their token was
+    /// not for: none of them is counted as ended.
     refused: AtomicU64,
     nanos: AtomicU64,
     /// Those that took no longer than each of [`WITHIN_SECS`].
@@ -126,7 +127,7 @@ impl Served {
             self.refused.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Question { served: self.clone(), began: Instant::now(), failed: true })
+        Some(Question { served: self.clone(), began: Instant::now(), failed: true, refused: false })
     }
 
     /// Count why a question had no answer, where that is counted apart.
@@ -134,17 +135,19 @@ impl Served {
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
             Unanswered::Memory(_) => self.out_of_memory.fetch_add(1, Relaxed),
-            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) => 0,
+            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor => 0,
         };
     }
 }
 
 /// A question under way: counted as ended when it is let go, however that
 /// comes about, and as failed unless it was said to have been answered.
+/// One that was refused is counted as that and as nothing else.
 struct Question {
     served: Arc<Served>,
     began: Instant,
     failed: bool,
+    refused: bool,
 }
 
 impl Question {
@@ -153,12 +156,30 @@ impl Question {
     fn answered(&mut self) {
         self.failed = false;
     }
+
+    /// The question may not be asked with its token, which its plan told
+    /// ([`Unanswered::NotFor`]): refused, as it would have been before it
+    /// began had its words told as much.
+    fn refused(&mut self) {
+        self.refused = true;
+    }
+
+    /// Says of what a question came to whether it was refused.
+    fn came_to<T>(&mut self, came_to: &Result<T, Unanswered>) {
+        if matches!(came_to, Err(Unanswered::NotFor)) {
+            self.refused();
+        }
+    }
 }
 
 impl Drop for Question {
     fn drop(&mut self) {
         let (served, took) = (&self.served, self.began.elapsed());
         served.under_way.fetch_sub(1, Relaxed);
+        if self.refused {
+            served.refused.fetch_add(1, Relaxed);
+            return;
+        }
         served.ended.fetch_add(1, Relaxed);
         if self.failed {
             served.failed.fetch_add(1, Relaxed);
@@ -275,6 +296,7 @@ fn told(why: &Unanswered) -> (StatusCode, &'static str) {
         Unanswered::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed"),
         Unanswered::Store(_) => (StatusCode::SERVICE_UNAVAILABLE, "store"),
         Unanswered::Away(_) => (StatusCode::SERVICE_UNAVAILABLE, "catalog"),
+        Unanswered::NotFor => (StatusCode::FORBIDDEN, "token"),
     }
 }
 
@@ -297,7 +319,7 @@ fn denied(denied: Denied) -> Response<Body> {
             response.headers_mut().insert("www-authenticate", hyper::header::HeaderValue::from_static("Bearer"));
             response
         }
-        Denied::NotFor => unanswered(StatusCode::FORBIDDEN, "token", "the token is not for asking of every workspace the question names"),
+        Denied::NotFor => unanswered(StatusCode::FORBIDDEN, "token", crate::NOT_FOR),
     }
 }
 
@@ -355,7 +377,7 @@ fn asked(body: &[u8], limits: &Limits, streamed: bool) -> Result<Asked, String> 
         (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
         (one, other) => one.or(other),
     };
-    Ok(Asked { query, within: Within { time, rows: least(if streamed { None } else { limits.rows }, rows) } })
+    Ok(Asked { query, within: Within { time, rows: least(if streamed { None } else { limits.rows }, rows), workspaces: None } })
 }
 
 /// The most that is taken of a refused body to throw it away, and how long
@@ -495,7 +517,9 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     let said_so = Arc::new(AtomicBool::new(false));
     let saying = said_so.clone();
     let work = endpoint.begin(async move {
-        let mut rows = match engine.rows_within(&asked.query, asked.within).await {
+        let rows = engine.rows_within(&asked.query, asked.within).await;
+        question.came_to(&rows);
+        let mut rows = match rows {
             Ok(rows) => rows,
             Err(why) => return drop(head.send(Err(why))),
         };
@@ -656,11 +680,15 @@ where
             // Nor with one that may ask of no workspace, as one that may only send: whatever the
             // question names, and if it names no table at all.
             let bearer = request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes().to_vec());
-            match tokens.as_ref().map(|tokens| tokens.workspaces(bearer.as_deref(), Right::Ask)) {
+            // What the token may ask of is held to twice: the workspaces the question's words
+            // name before it is planned, below, and the tables its plan reads once it is made
+            // ([`Within::workspaces`]). One for every workspace is held to nothing.
+            let may_ask_of: Option<Arc<[String]>> = match tokens.as_ref().map(|tokens| tokens.workspaces(bearer.as_deref(), Right::Ask)) {
                 Some(Err(why)) => return Ok(denied(why)),
                 Some(Ok(may_ask_of)) if may_ask_of.is_empty() => return Ok(unanswered(StatusCode::FORBIDDEN, "token", "the token is not for asking: it may ask of no workspace")),
-                _ => {}
-            }
+                Some(Ok(may_ask_of)) if !may_ask_of.iter().any(|workspace| workspace == "*") => Some(may_ask_of.into()),
+                _ => None,
+            };
             let form = Form::accepted(request.headers().get_all(hyper::header::ACCEPT).iter().filter_map(|accept| accept.to_str().ok()));
             // Lines of JSON count their own rows in their last line. What the
             // other forms have no place for is said after them, to an asker
@@ -685,10 +713,11 @@ where
                 Err(err) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", err)),
             };
             let explain = path.ends_with("explain");
-            let asked = match asked(&body, limits, form != Form::Whole && !explain) {
+            let mut asked = match asked(&body, limits, form != Form::Whole && !explain) {
                 Ok(asked) => asked,
                 Err(why) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", why)),
             };
+            asked.within.workspaces = may_ask_of;
             if let Some(tokens) = tokens {
                 let workspaces = match engine.workspaces_asked(&asked.query) {
                     Ok(workspaces) => workspaces,
@@ -700,12 +729,19 @@ where
             }
             if explain {
                 // A plan is made of the tables' versions and lists of files, and reads no row.
-                let plan = async move { engine.explained(&asked.query).await };
-                return Ok(match tokio::time::timeout(asked.within.time.unwrap_or(Duration::MAX), endpoint.begin(plan)).await {
+                let within = asked.within.time.unwrap_or(Duration::MAX);
+                let plan = async move { engine.explained(&asked.query, asked.within.workspaces.as_deref()).await };
+                return Ok(match tokio::time::timeout(within, endpoint.begin(plan)).await {
                     Ok(Ok(Ok(plan))) => reply(StatusCode::OK, "text/plain", plan),
                     // A plan is of a question: why there is none is said as it is of the question,
-                    // with the same status and the same kind.
-                    Ok(Ok(Err(why))) => not_answered(why),
+                    // with the same status and the same kind. A plan is not counted as a question
+                    // is, but one refused for its token is counted as a question so refused.
+                    Ok(Ok(Err(why))) => {
+                        if matches!(why, Unanswered::NotFor) {
+                            served.refused.fetch_add(1, Relaxed);
+                        }
+                        not_answered(why)
+                    }
                     Ok(Err(err)) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
                     Err(_) => unanswered(StatusCode::GATEWAY_TIMEOUT, "time", "the plan was given up, as long as it might take"),
                 });
@@ -724,6 +760,7 @@ where
             let limit = asked.within.time;
             let ran = endpoint.begin(async move {
                 let answer = engine.run_within(&asked.query, asked.within).await.and_then(|answer| answer.to_json().map_err(Unanswered::Failed));
+                question.came_to(&answer);
                 if answer.is_ok() {
                     question.answered();
                 }
@@ -1541,6 +1578,108 @@ mod tests {
         assert_eq!(sent(&closed, Request::post("/api/v1/sql"), r#"{"query": "select 1 as one"}"#).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(sent(&closed, asked("nobodys", "/api/v1/sql"), r#"{"query": "select 1 as one"}"#).await.0, StatusCode::UNAUTHORIZED);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Ask `query` with `token`, of `path` and in the form `accept` asks for.
+    async fn asked_with(endpoint: &Arc<Endpoint>, token: &str, path: &str, accept: Option<&str>, query: &str) -> (StatusCode, String) {
+        let request = Request::post(path).header("authorization", format!("Bearer {token}"));
+        let request = match accept {
+            Some(accept) => request.header("accept", accept),
+            None => request,
+        };
+        sent(endpoint, request, &json!({"query": query}).to_string()).await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_is_held_to_its_workspaces_by_a_questions_words_and_by_its_plan() {
+        use crate::kept::tests::{made, scratch, READS_THE_DEFAULT_WORKSPACE};
+        let dir = scratch("tokens");
+        let catalog = siglake::catalog::Catalog::memory();
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let range = made(None, &dir, "plain.range", siglake::batch::Shape::Otel).await;
+        let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), logs), ("range".to_string(), range)], &crate::Options::default(), Some(catalog)).unwrap());
+        let path = std::env::temp_dir().join(format!("siglake-query-held-to-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"tokens": [
+                {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]},
+                {"name": "a workspace named as DataFusion names its own", "token": "ask-public", "ask": ["public"]},
+                {"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]}
+            ]}"#,
+        )
+        .unwrap();
+        let closed = Endpoint::new(engine, Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default());
+        // Every way a question is asked, and its plan.
+        let ways = [("/api/v1/sql", None), ("/api/v1/sql", Some("application/x-ndjson")), ("/api/v1/sql", Some("text/csv")), ("/api/v1/explain", None)];
+        let refused = |status: StatusCode, reply: &str| status == StatusCode::FORBIDDEN && reply.contains(r#""kind":"token""#) && reply.contains(crate::NOT_FOR);
+
+        // A question that reads a table of the default workspace, written so that the name is
+        // also called for rows: the operators' token is answered, and a token for `acme` is not.
+        for sql in READS_THE_DEFAULT_WORKSPACE {
+            let (status, reply) = asked_with(&closed, "all of it", "/api/v1/sql", None, sql).await;
+            assert_eq!(status, StatusCode::OK, "{sql}: {reply}");
+            for (path, accept) in ways {
+                let (status, reply) = asked_with(&closed, "ask-acme", path, accept, sql).await;
+                assert!(refused(status, &reply), "{path} {accept:?} {sql}: {status} {reply}");
+                let (status, reply) = asked_with(&closed, "ask-acme", path, accept, &format!("explain {sql}")).await;
+                assert!(refused(status, &reply), "{path} {accept:?} explain {sql}: {status} {reply}");
+            }
+            let (status, reply) = asked_with(&closed, "ask-acme", "/api/v1/sql", None, &format!("describe {sql}")).await;
+            assert!(refused(status, &reply), "describe {sql}: {status} {reply}");
+        }
+
+        // What reads of its own workspace or of no table is answered: a name the question
+        // gives itself though a table has it, rows a function makes though a table has its
+        // name, and the plan of such rows asked for as a question.
+        let its_own = [
+            "select count(*) from acme.logs",
+            "with logs as (select 1 as one) select * from logs",
+            "with range as (select 1 as one) select * from range",
+            "select count(*) from generate_series(1, 3)",
+            "select count(*) from range(1) a, range(2) b",
+            "explain select * from generate_series(1, 2)",
+            "explain analyze select count(*) from range(1, 5)",
+            "describe acme.logs",
+            "describe select * from range(1)",
+        ];
+        for sql in its_own {
+            for (path, accept) in ways {
+                let (status, reply) = asked_with(&closed, "ask-acme", path, accept, sql).await;
+                assert_eq!(status, StatusCode::OK, "{path} {accept:?} {sql}: {reply}");
+            }
+        }
+
+        // The plan alone: a token for a workspace named `public`, which is DataFusion's name
+        // for where the reader's own tables are. The words name the workspace the token is
+        // for, and the plan reads a table of the default workspace.
+        settled(&closed).await;
+        let counted = |endpoint: &Endpoint| ["siglake_query_questions_refused", "siglake_query_questions", "siglake_query_questions_failed"].map(|name| metric(endpoint, name));
+        let before = counted(&closed);
+        let by_another_name = [
+            "select count(*) from public.logs",
+            "select count(*) from datafusion.public.logs",
+            "select 1 where exists (select 1 from public.logs)",
+            "select (select count(*) from public.range) as n",
+            "describe public.logs",
+            "describe select * from public.logs",
+            "explain select count(*) from public.logs",
+        ];
+        for sql in by_another_name {
+            assert_eq!(closed.engine.workspaces_asked(sql).unwrap(), ["public"], "{sql}");
+            for (path, accept) in ways {
+                let (status, reply) = asked_with(&closed, "ask-public", path, accept, sql).await;
+                assert!(refused(status, &reply), "{path} {accept:?} {sql}: {status} {reply}");
+            }
+            let (status, reply) = asked_with(&closed, "all of it", "/api/v1/sql", None, sql).await;
+            assert_eq!(status, StatusCode::OK, "{sql}: {reply}");
+        }
+        // Each was refused, and counted as that: not as a question that ended, nor as one that failed.
+        settled(&closed).await;
+        let (after, asked) = (counted(&closed), (by_another_name.len() * ways.len()) as u64);
+        assert_eq!(after, [before[0] + asked, before[1] + by_another_name.len() as u64, before[2]]);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]

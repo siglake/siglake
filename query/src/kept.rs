@@ -10,7 +10,10 @@
 //! again, and a reader need not be told a workspace's tables one by one.
 //!
 //! Nothing here says who may ask which table: a reader answers for every
-//! table of the catalog it is given.
+//! table of the catalog it is given. What is kept here is which workspace
+//! each table is of, which is what a token is checked against once a
+//! question's plan is made ([`crate::Engine::workspaces_asked`] reads the
+//! question's words before that).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -28,16 +31,33 @@ use crate::Maker;
 #[derive(Default)]
 pub struct Registry {
     tables: RwLock<Vec<(String, Arc<LogsTable>)>>,
+    /// The workspace each is of, in the same order: said when the table
+    /// is added, by what adds it, and not read out of its name.
+    workspaces: RwLock<Vec<String>>,
 }
 
 impl Registry {
     /// A registry of `tables`, for a rule that is given its tables at once.
     pub fn of(tables: Vec<Arc<LogsTable>>) -> Registry {
-        Registry { tables: RwLock::new(tables.into_iter().map(|table| (String::new(), table)).collect()) }
+        let workspaces = vec![siglake::server::DEFAULT_WORKSPACE.to_string(); tables.len()];
+        Registry { tables: RwLock::new(tables.into_iter().map(|table| (String::new(), table)).collect()), workspaces: RwLock::new(workspaces) }
     }
 
-    pub(crate) fn add(&self, name: String, table: Arc<LogsTable>) {
-        self.tables.write().expect("the tables").push((name, table));
+    /// Add `table` under `name`, a table of `workspace`: the default one
+    /// for a table the reader was started with, wherever it is kept, and
+    /// its namespace for one found in the catalog.
+    pub(crate) fn add(&self, name: String, workspace: String, table: Arc<LogsTable>) {
+        let mut tables = self.tables.write().expect("the tables");
+        self.workspaces.write().expect("the tables' workspaces").push(workspace);
+        tables.push((name, table));
+    }
+
+    /// The workspace `table` is of, if it is one of these: the very table,
+    /// not one of the same name or place.
+    pub(crate) fn workspace_of(&self, table: &LogsTable) -> Option<String> {
+        let tables = self.tables.read().expect("the tables");
+        let at = tables.iter().position(|(_, kept)| std::ptr::eq(Arc::as_ptr(kept), table))?;
+        self.workspaces.read().expect("the tables' workspaces").get(at).cloned()
     }
 
     /// The tables as they are now, each with its name.
@@ -139,7 +159,7 @@ impl Namespace {
         let Some(shape) = siglake::iceberg::shape_kept(&store).await? else { return Ok(None) };
         let made = maker.make(store, shape)?;
         self.found.lock().expect("the namespace's tables").insert(table.to_string(), made.clone());
-        registry.add(name.to_string(), made.clone());
+        registry.add(name.to_string(), self.name.clone(), made.clone());
         eprintln!("found the {shape} table {name} at {location}");
         Ok(Some(made))
     }
@@ -188,7 +208,7 @@ impl SchemaProvider for Namespace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use siglake::iceberg::{Table, TableOptions};
     use siglake::sink::{SinkSpec, Store};
 
@@ -227,7 +247,7 @@ mod tests {
         assert!(matches!(Unanswered::of(DataFusionError::IoError(std::io::Error::other("the disk"))), Unanswered::Failed(_)));
     }
 
-    fn scratch(what: &str) -> std::path::PathBuf {
+    pub(crate) fn scratch(what: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("siglake-kept-{what}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
@@ -235,7 +255,7 @@ mod tests {
 
     /// Make an empty table of `shape` under `dir`, kept in `catalog` as
     /// `name` when one is given. Returns where it is.
-    async fn made(catalog: Option<&Arc<Catalog>>, dir: &std::path::Path, name: &str, shape: siglake::batch::Shape) -> String {
+    pub(crate) async fn made(catalog: Option<&Arc<Catalog>>, dir: &std::path::Path, name: &str, shape: siglake::batch::Shape) -> String {
         let location = format!("file://{}", dir.join(name.replace('.', "/")).display());
         let spec: SinkSpec = location.parse().unwrap();
         let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
@@ -276,7 +296,7 @@ mod tests {
         // A table is read when a question first names it, before any plan
         // is made with it: here the question is no more than framed.
         made(Some(&catalog), &dir, "acme.fresh", siglake::batch::Shape::Otel).await;
-        engine.asked("select count(*) from acme.fresh where word_terms(body, 'failed')").await.unwrap();
+        engine.asked("select count(*) from acme.fresh where word_terms(body, 'failed')", None).await.unwrap();
         let fresh = engine.tables().into_iter().find(|(name, _)| name == "acme.fresh").expect("found").1;
         assert!(fresh.listed().is_some(), "a table found is read before it is planned with");
         assert_eq!(engine.tables().len(), 4);
@@ -384,6 +404,142 @@ mod tests {
             assert!(said.contains(r#""column_name":"trace_id","data_type":"FixedSizeBinary(16)","is_nullable":"YES""#), "{table}: {said}");
             assert!(!said.contains("PARQUET") && !said.contains("key_value"), "{table}: {said}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Questions that read a table of the default workspace, `logs` or
+    /// `range`, each written so that the name is also called for rows
+    /// somewhere, or is said in a way of its own.
+    pub(crate) const READS_THE_DEFAULT_WORKSPACE: [&str; 9] = [
+        // In a part of the statement that is read and never planned: a window no column is over, and a table's hint.
+        r#"select * from "logs" window w as (order by (select 1 from logs(1)))"#,
+        r#"select * from "range" with ((select 1 from range(1)))"#,
+        // Beside the call, as a table of the same name.
+        r#"select * from "range" a, range(1) b"#,
+        "select count(*) from RANGE a, range(1) b",
+        r#"select a.value from range(1) a where exists (select 1 from "range")"#,
+        r#"with made as (select * from range(1)) select count(*) from made, "range""#,
+        "select value from range(1) union all select timestamp_ns from range",
+        r#"select (select count(*) from "range") as n from range(1)"#,
+        // By DataFusion's own name for where a reader's tables are.
+        r#"select count(*) from range(1) a, "datafusion"."public"."range" b"#,
+    ];
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_called_for_rows_is_a_tables_wherever_the_question_names_it_as_one() {
+        let dir = scratch("called");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let range = made(None, &dir, "plain.range", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), logs), ("range".to_string(), range)], &Options::default(), Some(catalog.clone())).unwrap();
+        let asked = |sql: &str| engine.workspaces_asked(sql).unwrap();
+        let none = Vec::<String>::new();
+        // Each is answered: DataFusion plans it, and reads the table for it.
+        for sql in READS_THE_DEFAULT_WORKSPACE {
+            engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
+            // And its words name the default workspace, or DataFusion's name for it.
+            let named = asked(sql);
+            assert!(named == ["default"] || named == ["public"], "{sql}: {named:?}");
+        }
+        // A name in quotes is a name of its own where its letters differ, and no function's.
+        assert_eq!(asked(r#"select * from "Range"(1)"#), ["default"]);
+        assert_eq!(asked(r#"select * from "range"(1)"#), ["default"]);
+        assert_eq!(asked(r#"select * from "Logs" a, range(1) b"#), ["default"]);
+        assert_eq!(asked(r#"select * from "Acme".logs, range(1)"#), ["Acme"]);
+        assert_eq!(asked(r#"select * from "acme"."logs", range(1)"#), ["acme"]);
+        // A name the reader has no function by is a table's, called or not.
+        assert_eq!(asked("select * from logs(1)"), ["default"]);
+        assert_eq!(asked("select * from nothing(1), range(1)"), ["default"]);
+        // Where every mention is a call, it is of no workspace, though a table has the name;
+        assert_eq!(asked("select * from range(1) a, range(2) b where exists (select 1 from range(3))"), none);
+        // and so it is in the plan asked for, where it was taken for a table.
+        assert_eq!(asked("explain select * from generate_series(1, 2)"), none);
+        assert_eq!(asked("explain analyze select * from generate_series(1, 2)"), none);
+        assert_eq!(asked("explain verbose select * from range(1) a, acme.logs"), ["acme"]);
+        assert_eq!(asked("explain select * from generate_series(1, 2), logs"), ["default"]);
+        assert_eq!(asked("explain select * from range(1), range"), ["default"]);
+        assert_eq!(asked("describe select * from generate_series(1, 2)"), none);
+        // A name the question gives itself is no table, as it was.
+        assert_eq!(asked("with logs as (select 1 as one) select * from logs"), none);
+        assert_eq!(asked("with range as (select 1 as one) select * from range"), none);
+        assert_eq!(asked("with range as (select * from acme.logs) select * from range(1)"), ["acme"]);
+        // A statement that is no question has no name that is a function's.
+        assert_eq!(asked("copy (select * from range(1)) to 'file:///tmp/nowhere.csv'"), ["default"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_reads_only_of_the_workspaces_it_may_whatever_its_words_named() {
+        let dir = scratch("within");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        made(Some(&catalog), &dir, "other.logs", siglake::batch::Shape::Otel).await;
+        let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let range = made(None, &dir, "plain.range", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), logs), ("range".to_string(), range)], &Options::default(), Some(catalog.clone())).unwrap();
+        let within = |of: &[&str]| Within { workspaces: Some(of.iter().map(|workspace| workspace.to_string()).collect()), ..Within::default() };
+        // Asked with what a token for `acme` alone may read: the words are not looked at here.
+        let reads_another = [
+            "select count(*) from logs",
+            "select count(*) from other.logs",
+            "select count(*) from public.logs",
+            "select count(*) from datafusion.public.logs",
+            "select 1 where exists (select 1 from logs)",
+            "select (select count(*) from logs) as n",
+            "select 1 where 1 in (select 1 from logs)",
+            "select 1 where 1 > all (select 1 from logs)",
+            "with held as (select * from logs) select count(*) from held",
+            "select count(*) from acme.logs a join logs b on a.body = b.body",
+            "select count(*) from acme.logs a where exists (select 1 from acme.logs b where b.body = a.body and exists (select 1 from other.logs c where c.body = b.body))",
+            "select 1 union all select count(*) from logs",
+            "select count(*) from acme.logs group by body having count(*) > (select count(*) from logs)",
+            "select body from acme.logs order by (select count(*) from logs)",
+            "explain select count(*) from logs",
+            "explain analyze select count(*) from logs",
+            "describe logs",
+            "describe other.logs",
+            "describe select * from logs",
+            "describe select 1 where exists (select 1 from logs)",
+        ];
+        for sql in reads_another.iter().chain(&READS_THE_DEFAULT_WORKSPACE) {
+            let why = engine.run_within(sql, within(&["acme"])).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+            assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
+            assert_eq!(why.to_string(), crate::NOT_FOR);
+            let why = engine.rows_within(sql, within(&["acme"])).await.err().unwrap_or_else(|| panic!("{sql} was begun"));
+            assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
+            let why = engine.explained(sql, within(&["acme"]).workspaces.as_deref()).await.err().unwrap_or_else(|| panic!("{sql} was planned"));
+            assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
+            // With every workspace it reads, and with none said, it is answered.
+            engine.run_within(sql, within(&["acme", "default", "other"])).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            engine.run_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+        }
+        // What reads of `acme` alone, or of no table, is answered.
+        let reads_its_own = [
+            "select count(*) from acme.logs",
+            "select count(*) from generate_series(1, 3)",
+            "select count(*) from range(1) a, range(2) b",
+            "with logs as (select 1 as one) select * from logs",
+            "select 1 where exists (select 1 from acme.logs)",
+            "describe acme.logs",
+            "describe select * from acme.logs",
+            "explain select count(*) from acme.logs",
+            "select 1",
+        ];
+        for sql in reads_its_own {
+            engine.run_within(sql, within(&["acme"])).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            assert!(engine.rows_within(sql, within(&["acme"])).await.is_ok(), "{sql}");
+            engine.explained(sql, within(&["acme"]).workspaces.as_deref()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+        }
+        // A table that is not there is still told so, and a statement that does not read is still refused for that.
+        let why = engine.run_within("select count(*) from acme.nowhere", within(&["acme"])).await.err().unwrap();
+        assert!(matches!(why, Unanswered::Table(_)), "{why}");
+        let why = engine.run_within("insert into logs select * from logs", within(&["acme"])).await.err().unwrap();
+        assert!(matches!(why, Unanswered::Question(_)), "{why}");
+        // The workspace is the one a table was added as, and no other table's of the same place.
+        let tables = engine.tables();
+        let of = |name: &str| engine.registry.workspace_of(&tables.iter().find(|(named, _)| named == name).unwrap().1);
+        assert_eq!((of("logs"), of("range"), of("acme.logs"), of("other.logs")), (Some("default".to_string()), Some("default".to_string()), Some("acme".to_string()), Some("other".to_string())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
