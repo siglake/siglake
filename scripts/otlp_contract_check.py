@@ -11,7 +11,8 @@ contract  every row of the page: what is taken, over HTTP and gRPC, plain and
           status. <server> writes the workspace <label> and has tokens
           (send-<label> for the workspace, other-<label> for another,
           all-<label> for all); <one-table server> writes one table of logs,
-          takes 1 MiB a body, 2 MiB decompressed and 1 MiB a gRPC message.
+          takes 1 MiB a body, 2 MiB decompressed, 1 MiB a gRPC message and
+          3,000 rows a request.
 burst     requests one after another on one connection, and ends the moment
           the last is acknowledged: the script then kills the server.
 count     waits until the readers count in each table what was acknowledged
@@ -325,6 +326,12 @@ def contract(state_path, label, server, one):
     larger = logs(4000, pad=300)
     item("a body over the most once decompressed: 413", (True, 413), (len(larger) > 2 << 20, http(one, "logs", gzip.compress(larger), "content-encoding: gzip")[0]))
     item("a gRPC message over the most: RESOURCE_EXHAUSTED", 8, grpc(one, "logs", large))
+    # Rows are held to a number as bytes are: one more than a request may hold, in a body a fifth of what one may be.
+    many = logs(3001)
+    item("a request of more rows than one may hold, well under the most in bytes: 413", (True, 413), (len(many) < 1 << 18, http(one, "logs", many)[0]))
+    item("and over gRPC: RESOURCE_EXHAUSTED", 8, grpc(one, "logs", many))
+    if item("as many rows as one may hold are taken", 200, http(one, "logs", logs(3000))[0]):
+        took("one", 3000)
     keep(state_path, state)
 
 

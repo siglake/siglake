@@ -100,6 +100,13 @@ pub struct ServeArgs {
     /// Largest OTLP/gRPC message, as it arrives and after decompression, in MiB.
     #[arg(long, default_value_t = 20)]
     pub max_grpc_message_mb: usize,
+    /// Most rows (log records, spans or data points) in one request. A row
+    /// takes a server memory whatever it says, some hundred bytes of every
+    /// column's, where a record that says nothing is two bytes of a request:
+    /// the bytes a request may be do not bound what its rows take, and this
+    /// does. A shard's segment is handed to the workers at as many rows too.
+    #[arg(long, default_value_t = 1 << 20, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_request_rows: u64,
     /// Memory for requests held as they arrived (in segments that are open,
     /// queued or being decoded) before requests wait, as this many segments
     /// of the full size. Zero picks twice the thread count and one for each
@@ -1257,6 +1264,9 @@ struct Limits {
     decompressed: usize,
     /// A gRPC message, as it arrives and after decompression.
     grpc_message: usize,
+    /// The rows of one request, which are not bytes: see
+    /// [`ServeArgs::max_request_rows`].
+    rows: u64,
 }
 
 impl Shard {
@@ -1400,7 +1410,10 @@ impl Shard {
             seg.bytes += payload.len();
             seg.records += records;
             seg.payloads.push(payload);
-            if seg.bytes >= self.segment_bytes {
+            // At its bytes, or at as many rows as one request may hold: rows
+            // that say little are many to the byte, and a worker decodes a
+            // whole segment into the batch it writes a file from.
+            if seg.bytes >= self.segment_bytes || seg.records >= self.limits.rows {
                 // The request is taken: past its time it goes on to be
                 // answered, and the segment is on its way without it.
                 let _ = within(until, lane.seal(&mut st)).await;
@@ -1669,6 +1682,9 @@ async fn take_sent(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Enco
 /// the request found the lane.
 async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes, arrived: u64) -> Result<bool, Refusal> {
     let records = lane.shape.count_rows(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request"))?;
+    if records > shard.limits.rows {
+        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold"));
+    }
     let m = &shard.metrics;
     let len = payload.len() as u64;
     if records > 0 {
@@ -1989,6 +2005,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
                 body: args.max_body_mb << 20,
                 decompressed: args.max_decompressed_mb << 20,
                 grpc_message: args.max_grpc_message_mb << 20,
+                rows: args.max_request_rows,
             },
             metrics: metrics.clone(),
             tokens: tokens.clone(),
@@ -2804,6 +2821,45 @@ mod tests {
         drop(shard);
         engine.shutdown().unwrap();
         assert_eq!(metrics.segments.load(Relaxed), 3);
+    }
+
+    /// A request is held to a number of rows as it is to a number of bytes,
+    /// and so is what a worker decodes at once: rows that say nothing are
+    /// two bytes each of a request and a row of every column of a batch.
+    #[test]
+    fn a_request_of_more_rows_than_one_may_hold_is_refused_whole() {
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--max-request-rows", "1000"]);
+        // A thousand and one records of no bytes, in a request of some two thousand.
+        let nothing = |rows: usize| {
+            let mut records = Vec::new();
+            for _ in 0..rows {
+                crate::pb::put_bytes(&mut records, 2, &[]);
+            }
+            let (mut resource, mut request) = (Vec::new(), Vec::new());
+            crate::pb::put_bytes(&mut resource, 2, &records);
+            crate::pb::put_bytes(&mut request, 1, &resource);
+            Bytes::from(request)
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |body: Bytes| rt.block_on(take(&shard, Addressed::logs(None), body.clone(), Encoding::Identity, body)).map_err(|Refusal(status, said)| (status, said));
+        assert_eq!(send(nothing(1001)), Err((StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold")));
+        assert_eq!((metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed)), (0, 0));
+        // As many as one may hold are taken, though they say nothing.
+        assert_eq!(send(nothing(1000)), Ok(()));
+        // And a segment goes to the workers at as many rows, whatever its
+        // bytes: each of these three fills one, where all three are a
+        // thousandth of the bytes a segment waits for.
+        assert_eq!(send(nothing(1000)), Ok(()));
+        assert_eq!(send(logs(1000)), Ok(()));
+        // Fewer wait for more, or for the segment's age.
+        assert_eq!((send(logs(400)), send(logs(400))), (Ok(()), Ok(())));
+        rt.block_on(shard.seal_now());
+        assert_eq!(metrics.records_in.load(Relaxed), 3800);
+        drop(send);
+        drop(shard);
+        engine.shutdown().unwrap();
+        assert_eq!(metrics.segments.load(Relaxed), 4);
+        assert_eq!(metrics.rows_decoded.load(Relaxed), 3800);
     }
 
     /// Whether `closed` comes true within a second.

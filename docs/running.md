@@ -266,7 +266,7 @@ again.
 | 400 | the body is not an export request or does not decompress, a header's name is not a name, or the table named holds another kind |
 | 401, 403 | with tokens: no token, or one that may not send to the workspace |
 | 404 | no table of that name (make it, or start the server with `--new-tables`) |
-| 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`) |
+| 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`) |
 | 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none |
 | 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`) |
 | 503 | send again: the server has as many tables open as it may, cannot open the table now, or is stopping |
@@ -521,6 +521,7 @@ For `siglake serve`:
 | `--max-batch-age-secs`, `--commit-interval-secs` | 5, 5 | How soon rows can be asked. A server holds rows for as many seconds as the first before it writes their file, unless the file is full sooner, and commits what it has written every so many seconds as the second. A record sent by itself can be asked ten seconds after its acknowledgement: four sent in turn took 9.9 to 10.1 s, with a reader that looks for a new version every second (`scripts/readme_check.py`). Less of either is sooner, and where rows come few at a time it is more files and more commits for the same rows. |
 | `--max-tables` | 16 | Named tables open at once. One more is refused with 503 until a table has been idle for `--table-evict-secs` (10). What each costs is under "Many small tables on one server". |
 | `--max-body-mb`, `--max-decompressed-mb`, `--max-grpc-message-mb` | 10, 256, 20 | The largest request. |
+| `--max-request-rows` | 1,048,576 | The most rows in one request, and the rows at which a shard's segment goes to the workers whatever its bytes: a row takes memory whatever it says, see [the limits of a request](otlp-endpoint.md#the-body). |
 | `--upkeep-keep-secs` | 1920 | How long a version of the table that has been replaced is kept for the questions still reading it. |
 
 For `siglake compact`: `--namespace` or `--all-namespaces` (or `--table`),

@@ -115,16 +115,32 @@ asked of one gave the truth's answers.
 | an HTTP body as it arrives | 10 MiB | `--max-body-mb` |
 | an HTTP body decompressed | 256 MiB | `--max-decompressed-mb` |
 | a gRPC message, as it arrives and decompressed | 20 MiB | `--max-grpc-message-mb` |
+| the rows of a request: log records, spans or data points | 1,048,576 | `--max-request-rows` |
 
 A body said to be longer than it may be (`content-length`) is refused before
 it is read.
+
+Rows are held to a number because bytes do not bound what they cost. A row
+takes a server memory whatever it says, where a record that says nothing is
+two bytes of a request: 256 MiB of such records are a body of 25 kB under
+zstd, and would be 134 million rows, 18 GiB of a server's memory as log
+records and 34 as data points, asked of it after the request was
+acknowledged and again each time it read its log back. With the limit a
+million rows that say nothing take 144 MiB as log records, 192 as spans and
+270 as data points. What is left is bounded by the bytes: inside one row
+the most a request takes of a server's memory is 32 times its decompressed
+length, which a row of nothing but empty attributes, events, links or
+exemplars comes to (`what_rows_of_nothing_cost` in `src/malformed.rs`). A
+server whose senders are not all trusted can be given a smaller
+`--max-decompressed-mb` than the default, which is Quickwit's.
 
 ## What is checked, and what is mended
 
 Before a request is acknowledged, and all of it or none of it:
 
 - its kind, by the path; its content type and its encoding (415); its
-  length as it arrives and decompressed (413); that it decompresses (400);
+  length as it arrives and decompressed, and the number of its rows (413);
+  that it decompresses (400);
 - the workspace or the table it names (400, 404), and its token (401, 403);
 - as protobuf, its framing from the request down to each record, every tag
   and every length (400). The door reads no value of a record, which is
@@ -218,7 +234,7 @@ A request with no records in it is answered 200 and nothing is written.
 | 401 | `UNAUTHENTICATED` | the server has tokens and the request bears none it knows (with `WWW-Authenticate: Bearer`) | no |
 | 403 | `PERMISSION_DENIED` | its token may not send to the request's workspace | no |
 | 404 | `NOT_FOUND` | no table of that name; a server of one table asked for a named one; any other path | no |
-| 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed | no |
+| 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold | no |
 | 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd | no |
 | 429 | `UNAVAILABLE` | the server is well and has had no room for the request for as long as one may wait (`--max-wait-secs`); over HTTP with `Retry-After: 1` | yes |
 | 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1` | yes |

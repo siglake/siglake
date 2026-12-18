@@ -27,6 +27,23 @@
   at 5.2 to 5.4 million where 2.9 to 3.0 million, data points at 5.4 million
   where 4.1 million, with the log written at 150 to 230 MB a second. The
   load generator sends a payload file's requests so with `--plain`.
+- **A request is held to a number of rows**, 1,048,576 unless
+  `--max-request-rows` says another; one of more is refused whole (413, over
+  gRPC `RESOURCE_EXHAUSTED`). A row takes a server memory whatever it says,
+  144 bytes as a log record, 192 as a span and 270 as a data point, where a
+  record that says nothing is two bytes of a request: 256 MiB of them
+  arrive as 25 kB under zstd and were 18 to 34 GiB of memory to a server
+  that had acknowledged them, again each time it read its log back. A
+  shard's segment goes to the workers at as many rows too, whatever its
+  bytes. Found by the tests below.
+- **Requests made wrong on purpose, by the hundred thousand**
+  (`src/malformed.rs`). A request with every field of its kind is cut at
+  every length, has every byte changed a dozen ways and is changed sixty
+  thousand ways drawn from a fixed seed, for logs, spans and data points,
+  as protobuf and as JSON, every value of the JSON another value besides:
+  what the door acknowledges is decoded to as many rows as it counted,
+  every column of them valid, and nothing stops the decoder. A value nested
+  300,000 deep is a row; as JSON it is refused.
 - **The Collector's OTel-Arrow exporter is among the senders checked**
   (`scripts/senders_check.sh`): told there is no Arrow here, it sends OTLP
   over gRPC by itself, and its rows are the other exporters' rows.

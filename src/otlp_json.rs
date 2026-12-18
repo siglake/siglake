@@ -1086,7 +1086,7 @@ fn one(field: &'static Field, value: Value<'_>, out: &mut Vec<u8>) -> Result<(),
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -1147,7 +1147,8 @@ mod tests {
         Some(InstrumentationScope { name: "lib".into(), version: "1.2".into(), attributes: vec![text("build", "abc")], dropped_attributes_count: 1, ..Default::default() })
     }
 
-    fn logs() -> ExportLogsServiceRequest {
+    /// A request with every field of every message of logs, which [`crate::malformed`] makes wrong.
+    pub(crate) fn logs() -> ExportLogsServiceRequest {
         let record = LogRecord {
             time_unix_nano: 1_797_524_338_159_618_965,
             observed_time_unix_nano: u64::MAX,
@@ -1177,7 +1178,7 @@ mod tests {
         }
     }
 
-    fn traces() -> ExportTraceServiceRequest {
+    pub(crate) fn traces() -> ExportTraceServiceRequest {
         let root = Span {
             trace_id: vec![7; 16],
             span_id: vec![1; 8],
@@ -1216,7 +1217,7 @@ mod tests {
         }
     }
 
-    fn metrics() -> ExportMetricsServiceRequest {
+    pub(crate) fn metrics() -> ExportMetricsServiceRequest {
         let metric = |name: &str, data: Data| Metric { name: name.into(), description: format!("what {name} is"), unit: "By".into(), data: Some(data), metadata: vec![text("origin", "test")] };
         let exemplar = Exemplar {
             filtered_attributes: vec![text("user", "u-9")],

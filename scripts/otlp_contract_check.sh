@@ -7,7 +7,7 @@
 #   a server of the workspace <label> and the table <label>.audit, with
 #     tokens, on its defaults
 #   a server of one table of logs with no catalog, held to 1 MiB a body,
-#     2 MiB decompressed and 1 MiB a gRPC message
+#     2 MiB decompressed, 1 MiB a gRPC message and 3,000 rows a request
 #   a reader of the catalog's tables and one of the one table, to count
 #     what the tables hold
 #
@@ -47,7 +47,7 @@ JSON
 serve() { "$S" serve --listen "$A" --sink null --tables-root "$T" --tokens "$F" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch >> "$R/otlpc.$L.server.log" 2>&1 & }
 serve; PA=$!
 env -u SIGLAKE_CATALOG "$S" serve --listen "$B" --sink "$ONE" --wal-dir "/data/wal-$L-one" --scratch-dir /data/scratch \
-  --max-body-mb 1 --max-decompressed-mb 2 --max-grpc-message-mb 1 > "$R/otlpc.$L.one.log" 2>&1 &
+  --max-body-mb 1 --max-decompressed-mb 2 --max-grpc-message-mb 1 --max-request-rows 3000 > "$R/otlpc.$L.one.log" 2>&1 &
 PB=$!
 for _ in $(seq 300); do
   if curl -sf -o /dev/null "http://$A/healthz" && curl -sf -o /dev/null "http://$B/healthz"; then break; fi

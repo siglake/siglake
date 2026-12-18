@@ -25,6 +25,8 @@ pub mod index;
 pub mod keys;
 pub mod indexbench;
 pub mod loadgen;
+#[cfg(test)]
+mod malformed;
 pub mod merge;
 pub mod merger;
 pub mod metrics;
