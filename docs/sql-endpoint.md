@@ -473,11 +473,16 @@ the names in its words. And once it is planned, by the tables its plan
 reads, in a subquery as well and whatever the words said: a plan that
 reads a table of a workspace the token is not for is 403 with the kind
 `token`, asked, explained or described, and is counted with the questions
-refused. `public.logs` is the `logs` the reader was started with, which is
-the default workspace's (DataFusion's name for where a session's own
-tables are): it is refused a token that is not for the default workspace,
-and a workspace of the catalog that is itself named `public` cannot be
-asked of by that name.
+refused.
+
+The tables a reader is started with are the default workspace's, and a
+table of that workspace is the same one named alone and as
+`default.<table>`: the one the reader was started with if it has one of
+that name, and else the catalog's. `public` is a workspace's name like any
+other: `public.logs` is the `logs` of a workspace named `public`, or a
+table that is not there. (In 1.0.0 `public.logs` was the `logs` the reader
+was started with, by DataFusion's own name for where a session's tables
+are, and `default.logs` only ever the catalog's.)
 
 ## Values in rows
 

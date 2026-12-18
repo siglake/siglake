@@ -2175,6 +2175,7 @@ mod tests {
         let dir = scratch("tokens");
         let catalog = siglake::catalog::Catalog::memory();
         made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        made(Some(&catalog), &dir, "public.logs", siglake::batch::Shape::Otel).await;
         let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
         let range = made(None, &dir, "plain.range", siglake::batch::Shape::Otel).await;
         let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), logs), ("range".to_string(), range)], &crate::Options::default(), Some(catalog)).unwrap());
@@ -2183,7 +2184,7 @@ mod tests {
             &path,
             r#"{"tokens": [
                 {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]},
-                {"name": "a workspace named as DataFusion names its own", "token": "ask-public", "ask": ["public"]},
+                {"name": "a workspace named as DataFusion names its own schema", "token": "ask-public", "ask": ["public"]},
                 {"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]}
             ]}"#,
         )
@@ -2229,34 +2230,53 @@ mod tests {
             }
         }
 
-        // The plan alone: a token for a workspace named `public`, which is DataFusion's name
-        // for where the reader's own tables are. The words name the workspace the token is
-        // for, and the plan reads a table of the default workspace.
+        // A workspace named `public`, which is DataFusion's own name for a schema: its token
+        // is answered its own table by that name, and nothing of the reader's own tables,
+        // which 1.0.0 gave it under that name.
+        for sql in ["select count(*) from public.logs", "select count(*) from datafusion.public.logs", "describe public.logs"] {
+            for token in ["ask-public", "all of it"] {
+                let (status, reply) = asked_with(&closed, token, "/api/v1/sql", None, sql).await;
+                assert_eq!(status, StatusCode::OK, "{token} {sql}: {reply}");
+            }
+            let (status, reply) = asked_with(&closed, "ask-acme", "/api/v1/sql", None, sql).await;
+            assert!(refused(status, &reply), "{sql}: {status} {reply}");
+        }
+        for sql in ["select count(*) from logs", "select count(*) from default.logs", "select (select count(*) from default.range) as n", "describe default.logs"] {
+            for (path, accept) in ways {
+                let (status, reply) = asked_with(&closed, "ask-public", path, accept, sql).await;
+                assert!(refused(status, &reply), "{path} {accept:?} {sql}: {status} {reply}");
+            }
+        }
+
+        // The plan alone, with the words taken to name nothing: the plan reads a table of
+        // the default workspace, and a token for another is refused by that.
         settled(&closed).await;
         let counted = |endpoint: &Endpoint| ["siglake_query_questions_refused", "siglake_query_questions", "siglake_query_questions_failed"].map(|name| metric(endpoint, name));
         let before = counted(&closed);
-        let by_another_name = [
-            "select count(*) from public.logs",
-            "select count(*) from datafusion.public.logs",
-            "select 1 where exists (select 1 from public.logs)",
-            "select (select count(*) from public.range) as n",
-            "describe public.logs",
-            "describe select * from public.logs",
-            "explain select count(*) from public.logs",
+        let by_its_plan = [
+            "select count(*) from logs",
+            "select count(*) from datafusion.default.logs",
+            "select 1 where exists (select 1 from default.logs)",
+            "select (select count(*) from range) as n",
+            "describe default.logs",
+            "describe select * from logs",
+            "explain select count(*) from logs",
         ];
-        for sql in by_another_name {
-            assert_eq!(closed.engine.workspaces_asked(sql).unwrap(), ["public"], "{sql}");
+        closed.engine.words_unread.store(true, Relaxed);
+        for sql in by_its_plan {
+            assert!(closed.engine.workspaces_asked(sql).unwrap().is_empty(), "{sql}");
             for (path, accept) in ways {
-                let (status, reply) = asked_with(&closed, "ask-public", path, accept, sql).await;
+                let (status, reply) = asked_with(&closed, "ask-acme", path, accept, sql).await;
                 assert!(refused(status, &reply), "{path} {accept:?} {sql}: {status} {reply}");
             }
             let (status, reply) = asked_with(&closed, "all of it", "/api/v1/sql", None, sql).await;
             assert_eq!(status, StatusCode::OK, "{sql}: {reply}");
         }
+        closed.engine.words_unread.store(false, Relaxed);
         // Each was refused, and counted as that: not as a question that ended, nor as one that failed.
         settled(&closed).await;
-        let (after, asked) = (counted(&closed), (by_another_name.len() * ways.len()) as u64);
-        assert_eq!(after, [before[0] + asked, before[1] + by_another_name.len() as u64, before[2]]);
+        let (after, asked) = (counted(&closed), (by_its_plan.len() * ways.len()) as u64);
+        assert_eq!(after, [before[0] + asked, before[1] + by_its_plan.len() as u64, before[2]]);
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

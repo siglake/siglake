@@ -698,6 +698,10 @@ pub struct Engine {
     /// The room the scans have for the row groups they are reading, where
     /// it is bounded.
     scan_room: Option<Arc<parquet_io::ScanRoom>>,
+    /// For a test of the plan's check by itself: a question's words are
+    /// taken to name no workspace.
+    #[cfg(test)]
+    pub(crate) words_unread: std::sync::atomic::AtomicBool,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -798,6 +802,13 @@ impl Engine {
     pub fn with_catalog(tables: &[(String, String)], options: &Options, catalog: Option<Arc<siglake::catalog::Catalog>>) -> Result<Engine> {
         let reads = Arc::new(Reads::default());
         let mut config = SessionConfig::new().with_target_partitions(options.target_partitions.max(1)).with_information_schema(false);
+        // The tables a reader is started with are of the default workspace,
+        // and the schema they are in is named as it is: `default.logs` is
+        // the `logs` a question names alone. DataFusion's own name for that
+        // schema, `public`, is then a workspace's name like any other, and
+        // `public.logs` is that workspace's table or none.
+        let own = config.options().catalog.default_catalog.clone();
+        config = config.with_default_catalog_and_schema(own, siglake::server::DEFAULT_WORKSPACE);
         config.options_mut().execution.parquet.pushdown_filters = true;
         // The table deals its row groups to the streams itself, more streams
         // than cores: DataFusion would gather them into one stream a core.
@@ -894,7 +905,7 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held })
+        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, #[cfg(test)] words_unread: Default::default() })
     }
 
     /// Let go of what is held of index files and footers until it is within
@@ -1241,6 +1252,10 @@ impl Engine {
     /// workspace's tables is looked for or said, and against what the plan
     /// reads once it is made ([`Within::workspaces`]).
     pub fn workspaces_asked(&self, sql: &str) -> Result<Vec<String>> {
+        #[cfg(test)]
+        if self.words_unread.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
         let state = self.ctx.state();
         let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
         let functions = |name: &str| state.table_functions().contains_key(name);
@@ -1276,10 +1291,12 @@ impl Engine {
     /// subquery of it as well, is of one of them. The reader's tables are
     /// the ones it was started with and the ones it found in the catalog
     /// ([`Registry`]), and each is of the workspace it was added as, which
-    /// is not read from the name the question gave it: `public.logs` is the
-    /// reader's own `logs`, of the default workspace, by DataFusion's name
-    /// for where such tables are. What is no table of the reader's is rows
-    /// a function makes, and of no workspace.
+    /// is not read from the name the question gave it. The two agree as far
+    /// as is known (`default.logs` is the reader's own `logs`, and
+    /// `public.logs` a table of the workspace `public`, where 1.0.0 took
+    /// DataFusion's `public` for the reader's own tables); the plan is
+    /// looked at so that it does not rest on that. What is no table of the
+    /// reader's is rows a function makes, and of no workspace.
     async fn reads_within(&self, sql: &str, plan: &datafusion::logical_expr::LogicalPlan, may: &[String]) -> datafusion::error::Result<bool> {
         use datafusion::catalog::TableProvider;
         use datafusion::common::tree_node::TreeNodeRecursion;
@@ -1408,9 +1425,12 @@ impl Engine {
         // `namespace.table` for one found in a catalog.
         let named: Vec<String> = named
             .iter()
-            .map(|table| match table.schema() {
-                Some(namespace) => format!("{namespace}.{}", table.table()),
-                None => table.table().to_string(),
+            .flat_map(|table| match table.schema() {
+                // Named with the default workspace, it is the table the
+                // reader was started with if there is one of the name.
+                Some(namespace) if namespace == siglake::server::DEFAULT_WORKSPACE => vec![format!("{namespace}.{}", table.table()), table.table().to_string()],
+                Some(namespace) => vec![format!("{namespace}.{}", table.table())],
+                None => vec![table.table().to_string()],
             })
             .collect();
         for (name, table) in &self.tables() {

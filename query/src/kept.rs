@@ -109,18 +109,64 @@ impl CatalogProvider for Namespaces {
     fn schema_names(&self) -> Vec<String> {
         let mut names = self.own.schema_names();
         names.extend(self.asked.lock().expect("the namespaces").keys().cloned());
+        names.sort();
+        names.dedup();
         names
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-        if let Some(own) = self.own.schema(name) {
-            return Some(own);
-        }
         // Whether the catalog has anything under the name is asked when a
         // table of it is: a namespace is there by having tables.
-        let mut asked = self.asked.lock().expect("the namespaces");
-        let namespace = asked.entry(name.to_string()).or_insert_with(|| Arc::new(Namespace { name: name.to_string(), finder: self.finder.clone(), found: Mutex::new(HashMap::new()), finding: tokio::sync::Mutex::new(()) }));
-        Some(namespace.clone())
+        let namespace = {
+            let mut asked = self.asked.lock().expect("the namespaces");
+            asked.entry(name.to_string()).or_insert_with(|| Arc::new(Namespace { name: name.to_string(), finder: self.finder.clone(), found: Mutex::new(HashMap::new()), finding: tokio::sync::Mutex::new(()) })).clone()
+        };
+        Some(match self.own.schema(name) {
+            // The reader's own schema is the default workspace's: the
+            // tables it was started with, and then the catalog's of that
+            // workspace.
+            Some(own) => Arc::new(Both { own, kept: namespace }),
+            None => namespace,
+        })
+    }
+}
+
+/// The default workspace's tables: the ones the reader was started with,
+/// which a name finds first, and the catalog's of that workspace. A table
+/// is the same one named alone and as `default.<table>`.
+#[derive(Debug)]
+struct Both {
+    own: Arc<dyn SchemaProvider>,
+    kept: Arc<Namespace>,
+}
+
+#[async_trait]
+impl SchemaProvider for Both {
+    fn table_names(&self) -> Vec<String> {
+        let mut names = self.own.table_names();
+        names.extend(self.kept.table_names());
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        match self.own.table(name).await? {
+            Some(table) => Ok(Some(table)),
+            None => self.kept.table(name).await,
+        }
+    }
+
+    fn register_table(&self, name: String, table: Arc<dyn TableProvider>) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        self.own.register_table(name, table)
+    }
+
+    fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        self.own.deregister_table(name)
+    }
+
+    fn table_exist(&self, name: &str) -> bool {
+        self.own.table_exist(name) || self.kept.table_exist(name)
     }
 }
 
@@ -421,8 +467,8 @@ pub(crate) mod tests {
         r#"with made as (select * from range(1)) select count(*) from made, "range""#,
         "select value from range(1) union all select timestamp_ns from range",
         r#"select (select count(*) from "range") as n from range(1)"#,
-        // By DataFusion's own name for where a reader's tables are.
-        r#"select count(*) from range(1) a, "datafusion"."public"."range" b"#,
+        // By the name of the schema a reader's own tables are in, said in full.
+        r#"select count(*) from range(1) a, "datafusion"."default"."range" b"#,
     ];
 
     #[tokio::test(flavor = "multi_thread")]
@@ -438,9 +484,8 @@ pub(crate) mod tests {
         // Each is answered: DataFusion plans it, and reads the table for it.
         for sql in READS_THE_DEFAULT_WORKSPACE {
             engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
-            // And its words name the default workspace, or DataFusion's name for it.
-            let named = asked(sql);
-            assert!(named == ["default"] || named == ["public"], "{sql}: {named:?}");
+            // And its words name the default workspace.
+            assert_eq!(asked(sql), ["default"], "{sql}");
         }
         // A name in quotes is a name of its own where its letters differ, and no function's.
         assert_eq!(asked(r#"select * from "Range"(1)"#), ["default"]);
@@ -470,6 +515,62 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn public_is_a_workspaces_name_and_default_the_readers_own() {
+        let dir = scratch("public");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "public.logs", siglake::batch::Shape::Otel).await;
+        made(Some(&catalog), &dir, "default.traces", siglake::batch::Shape::Traces).await;
+        let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), logs.clone())], &Options::default(), Some(catalog.clone())).unwrap();
+        let within = |of: &[&str]| Within { workspaces: Some(of.iter().map(|workspace| workspace.to_string()).collect()), ..Within::default() };
+        let named = |engine: &Engine| engine.tables().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        // `public.logs` is the table of the workspace `public`, to whoever may ask of it, and to no one else.
+        for sql in ["select count(*) from public.logs", "select count(*) from datafusion.public.logs", "describe public.logs", "explain select count(*) from public.logs"] {
+            assert_eq!(engine.workspaces_asked(sql).unwrap(), ["public"], "{sql}");
+            engine.run_within(sql, within(&["public"])).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            let why = engine.run_within(sql, within(&["default"])).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+            assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
+        }
+        assert_eq!(named(&engine), ["logs", "public.logs"]);
+        let tables = engine.tables();
+        let of = |name: &str| engine.registry.workspace_of(&tables.iter().find(|(named, _)| named == name).unwrap().1);
+        assert_eq!((of("logs"), of("public.logs")), (Some("default".to_string()), Some("public".to_string())));
+        // The reader's own `logs` is of the default workspace by either name, and not `public`'s to ask.
+        for sql in ["select count(*) from logs", "select count(*) from default.logs", "select count(*) from datafusion.default.logs", "describe default.logs"] {
+            assert_eq!(engine.workspaces_asked(sql).unwrap(), ["default"], "{sql}");
+            engine.run_within(sql, within(&["default"])).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            let why = engine.run_within(sql, within(&["public"])).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+            assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
+        }
+        // Named either way it is the one table: none was looked for in the catalog under the name.
+        assert_eq!(named(&engine), ["logs", "public.logs"]);
+        // A table of the default workspace that the reader was not started with is the catalog's, by either name.
+        engine.run_within("select count(*) from traces", within(&["default"])).await.unwrap();
+        engine.run_within("select count(*) from default.traces", within(&["default"])).await.unwrap();
+        assert_eq!(named(&engine), ["logs", "public.logs", "default.traces"]);
+        let why = engine.run_within("select count(*) from traces", within(&["public"])).await.err().unwrap();
+        assert!(matches!(why, Unanswered::NotFor), "{why}");
+        // Named with its workspace, the reader's own table is read before a plan is made of it, as it is when named alone.
+        let fresh = Engine::with_catalog(&[("logs".to_string(), logs.clone())], &Options::default(), None).unwrap();
+        assert!(fresh.tables()[0].1.snapshot().is_none());
+        fresh.run("describe default.logs").await.unwrap();
+        assert!(fresh.tables()[0].1.snapshot().is_some());
+        // Without a workspace of that name, and without a catalog at all, `public.logs` is a table that is not there.
+        let without = Engine::with_catalog(&[("logs".to_string(), logs.clone())], &Options::default(), Some(Catalog::memory())).unwrap();
+        let alone = Engine::with_catalog(&[("logs".to_string(), logs)], &Options::default(), None).unwrap();
+        for engine in [&without, &alone] {
+            for sql in ["select count(*) from public.logs", "select count(*) from datafusion.public.logs", "describe public.logs"] {
+                let why = engine.run_within(sql, Within::default()).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+                assert!(matches!(why, Unanswered::Table(_)), "{sql}: {why}");
+            }
+            engine.run("select count(*) from default.logs").await.unwrap();
+            engine.run("select count(*) from logs").await.unwrap();
+            assert_eq!(named(engine), ["logs"]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_plan_reads_only_of_the_workspaces_it_may_whatever_its_words_named() {
         let dir = scratch("within");
         let catalog = Catalog::memory();
@@ -483,8 +584,8 @@ pub(crate) mod tests {
         let reads_another = [
             "select count(*) from logs",
             "select count(*) from other.logs",
-            "select count(*) from public.logs",
-            "select count(*) from datafusion.public.logs",
+            "select count(*) from default.logs",
+            "select count(*) from datafusion.default.logs",
             "select 1 where exists (select 1 from logs)",
             "select (select count(*) from logs) as n",
             "select 1 where 1 in (select 1 from logs)",

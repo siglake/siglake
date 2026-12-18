@@ -312,9 +312,17 @@
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the
   question is 403 with the kind `token`: asked, explained or described.
-  1.0.0 read only the words, and `public.logs` names the `logs` a reader
-  was started with, which is the default workspace's: a token for a
-  workspace named `public` was answered it.
+  1.0.0 read only the words, and in 1.0.0 `public.logs` named the `logs`
+  a reader was started with, which is the default workspace's, by
+  DataFusion's own name for where a session's tables are: a token for a
+  workspace named `public` was answered it, and nobody could ask of a
+  workspace of that name. **`public` is now a workspace's name like any
+  other**, and the reader's own tables are in a schema named as their
+  workspace is: a table of the default workspace is the same one named
+  alone and as `default.<table>`, the one the reader was started with if
+  it has one of that name and else the catalog's (in 1.0.0 `default.logs`
+  was only ever the catalog's, and a table of the default workspace that
+  the reader was not started with could not be named alone).
 - **What a reader says of itself at length is for a token for every
   workspace**, on a reader that has tokens: `/stats`, `/held`, `/heap`
   and `/heap/allocator` name every workspace's tables, and are 401 or 403
