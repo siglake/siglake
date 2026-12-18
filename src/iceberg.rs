@@ -3954,6 +3954,36 @@ mod tests {
         assert!(decode_manifest(&encode_manifest_list(5, None, 1, &[]), Shape::Otel).is_err());
     }
 
+    /// A program that makes a table, or commits to one, and ends: where the
+    /// names every commit writes again are put off, as in Google Cloud
+    /// Storage, they say the table's last version when the program is done.
+    #[test]
+    fn a_program_that_commits_and_ends_leaves_the_names_saying_its_last_version() {
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let over: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let named = |over: &Arc<dyn object_store::ObjectStore>| {
+            let store = Store::putting_off(over.clone());
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+                let hint = read_hint(&store).await.unwrap();
+                let list = get(&store, &current_list_key(&store)).await.unwrap().as_deref().and_then(list_version);
+                (hint, list)
+            })
+        };
+        let store = Store::putting_off(over.clone());
+        crate::sink::one_shot(async { Table::open_or_create(store, TableOptions::default()).await.unwrap().version() }).unwrap();
+        assert_eq!(named(&over), (Some(1), Some(1)));
+        // Another program, on the table as it is.
+        let store = Store::putting_off(over.clone());
+        let version = crate::sink::one_shot(async {
+            let mut table = Table::open_or_create(store, TableOptions::default()).await.unwrap();
+            table.append(&[file(1), file(2)], None).await.unwrap();
+            table.append(&[file(3)], None).await.unwrap();
+            table.version()
+        })
+        .unwrap();
+        assert_eq!(named(&over), (Some(version), Some(version)));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_table_names_its_term_packs_and_a_reader_is_told() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));

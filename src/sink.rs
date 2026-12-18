@@ -279,6 +279,8 @@ struct Name {
     waiting: Option<Owed>,
     /// Whether a task is there to send what waits.
     writer: bool,
+    /// The version of the writing that task is sending now.
+    in_hand: Option<u64>,
 }
 
 /// What a handle knows of such a name.
@@ -366,6 +368,10 @@ pub struct RewriteCounts {
     /// Writes given up: the store took none of their sends for as long as
     /// one is owed.
     pub given_up: u64,
+    /// Names left behind the table at a program's end: a write of the
+    /// name was put off, and the program's runtime ended before it was
+    /// sent.
+    pub left: u64,
 }
 
 #[derive(Debug)]
@@ -381,6 +387,7 @@ struct Counted {
     sent_again: AtomicU64,
     late: AtomicU64,
     given_up: AtomicU64,
+    left: AtomicU64,
 }
 
 static COUNTED: Counted = Counted {
@@ -395,6 +402,7 @@ static COUNTED: Counted = Counted {
     sent_again: AtomicU64::new(0),
     late: AtomicU64::new(0),
     given_up: AtomicU64::new(0),
+    left: AtomicU64::new(0),
 };
 
 /// The tasks still sending writes that were put off.
@@ -420,10 +428,19 @@ impl Drop for Writer {
         REWRITES_WAITING.fetch_sub(1, Relaxed);
         // Gone before it was done, its runtime ending under it: the name is
         // another's to send, and what waited goes with the next one asked.
+        // A program that ends so leaves the name behind the table, and
+        // that is said: every program that commits and ends is to wait for
+        // these writes first ([`settling`]), and one that does not is told
+        // of here.
         if self.there {
             if let Ok(mut names) = self.of.names.lock() {
                 if let Some(name) = names.get_mut(&self.key) {
                     name.writer = false;
+                    let left = name.in_hand.take().into_iter().chain(name.waiting.as_ref().map(|owed| owed.asked.version.of)).max();
+                    if let Some(version) = left {
+                        COUNTED.left.fetch_add(1, Relaxed);
+                        eprintln!("{} was not written as of version {version}: the program ended before the write, which had been put off, was sent, and the name is behind until the next commit", self.key);
+                    }
                 }
             }
         }
@@ -609,7 +626,11 @@ impl Rewrites {
                             name.writer = false;
                             (true, None)
                         }
-                        false if wait.is_zero() => (false, name.waiting.take()),
+                        false if wait.is_zero() => {
+                            let owed = name.waiting.take();
+                            name.in_hand = owed.as_ref().map(|owed| owed.asked.version.of);
+                            (false, owed)
+                        }
                         false => (false, None),
                     }
                 };
@@ -625,16 +646,19 @@ impl Rewrites {
                 if owed.since.is_some_and(|since| since.elapsed() >= REWRITE_OWED_FOR) {
                     COUNTED.given_up.fetch_add(1, Relaxed);
                     eprintln!("{} was not written as of version {}: the store took no write of it for {:?}, and it is behind until the next commit", writer.key, owed.asked.version.of, REWRITE_OWED_FOR);
+                    writer.of.names.lock().expect("the names written again").get_mut(&writer.key).expect("a name with a writer").in_hand = None;
                     continue;
                 }
                 if owed.since.is_some() {
                     COUNTED.sent_again.fetch_add(1, Relaxed);
                 }
-                if writer.of.send(&store, &writer.key, &owed.asked, &mut known, Some(REWRITE_ANSWER)).await.is_err() {
+                let sent = writer.of.send(&store, &writer.key, &owed.asked, &mut known, Some(REWRITE_ANSWER)).await;
+                let mut names = writer.of.names.lock().expect("the names written again");
+                let name = names.get_mut(&writer.key).expect("a name with a writer");
+                name.in_hand = None;
+                if sent.is_err() {
                     // Owed still, unless one as new was asked meanwhile.
                     let since = owed.since.or(Some(Moment::now()));
-                    let mut names = writer.of.names.lock().expect("the names written again");
-                    let name = names.get_mut(&writer.key).expect("a name with a writer");
                     if name.waiting.as_ref().is_none_or(|waiting| waiting.asked.version.of < owed.asked.version.of) {
                         name.waiting = Some(Owed { asked: owed.asked, since });
                     }
@@ -664,6 +688,7 @@ pub fn rewrites_counted() -> RewriteCounts {
         sent_again: COUNTED.sent_again.load(Relaxed),
         late: COUNTED.late.load(Relaxed),
         given_up: COUNTED.given_up.load(Relaxed),
+        left: COUNTED.left.load(Relaxed),
     }
 }
 
@@ -685,6 +710,18 @@ pub async fn settling<T>(work: impl std::future::Future<Output = T>) -> T {
     let done = work.await;
     rewrites_settled().await;
     done
+}
+
+/// `work` on a runtime of this thread's, and then [`rewrites_settled`]:
+/// for a program that does one thing to a table and ends. A write that
+/// [`Store::rewrite`] has put off is sent by a task of the runtime, and a
+/// runtime let go with its work done takes the task with it, unsent.
+pub fn one_shot<T>(work: impl std::future::Future<Output = T>) -> std::io::Result<T> {
+    Ok(one_shot_on(&tokio::runtime::Builder::new_current_thread().enable_all().build()?, work))
+}
+
+fn one_shot_on<T>(runtime: &tokio::runtime::Runtime, work: impl std::future::Future<Output = T>) -> T {
+    runtime.block_on(settling(work))
 }
 
 /// Whether the store refused a request for there being too many.
@@ -913,6 +950,29 @@ impl Store {
             Some(err) if !anothers(&err) && !too_many(&err) => Err(err),
             _ => Ok(()),
         }
+    }
+}
+
+/// The tests of names put off share one count of them, and go one at a
+/// time, in whichever module they are. Those of this module each run on a
+/// clock held still (`start_paused`), which moves to the next time anything
+/// waits for when nothing else can run: what they say of times is so on a
+/// machine however busy.
+#[cfg(test)]
+pub(crate) fn one_at_a_time() -> &'static tokio::sync::Mutex<()> {
+    static ONE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    ONE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
+impl Store {
+    /// A table at the root of `over` whose names every commit writes again
+    /// are written as Google Cloud Storage's are: for tests, with a store
+    /// that keeps to a write's condition as that one does. A handle as a
+    /// program of its own would have it: what it knows of a name no other
+    /// handle knows.
+    pub(crate) fn putting_off(over: Arc<dyn ObjectStore>) -> Store {
+        Store { store: over.clone(), prefix: String::new(), url: "memory:///table".to_string(), pointer: None, again: Some(Arc::new(Rewrites::new(over))) }
     }
 }
 
@@ -1321,15 +1381,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The tests of names put off share one count of them, and go one at a
-    /// time. Each runs on a clock held still (`start_paused`), which moves
-    /// to the next time anything waits for when nothing else can run: what
-    /// they say of times is so on a machine however busy.
-    fn one_at_a_time() -> &'static tokio::sync::Mutex<()> {
-        static ONE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-        ONE.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
     /// What a store is told to do with the next write it is sent.
     #[derive(Clone, Copy, Debug)]
     enum Next {
@@ -1351,6 +1402,8 @@ mod tests {
         next: Mutex<std::collections::VecDeque<Next>>,
         /// Every write is refused for there being too many.
         never: std::sync::atomic::AtomicBool,
+        /// How many milliseconds a read takes.
+        get_ms: AtomicU64,
     }
 
     impl std::fmt::Display for Told {
@@ -1390,6 +1443,10 @@ mod tests {
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             self.gets.fetch_add(1, Relaxed);
+            match self.get_ms.load(Relaxed) {
+                0 => {}
+                ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+            }
             self.inner.get_opts(location, options).await
         }
 
@@ -1417,14 +1474,14 @@ mod tests {
     }
 
     fn told(over: &Arc<dyn ObjectStore>) -> Arc<Told> {
-        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default() })
+        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0) })
     }
 
     /// A handle on the table in the store under `by` that writes such
     /// names as Google Cloud Storage's are written, as a program of its
     /// own would: what it knows of a name no other handle knows.
     fn handle(by: &Arc<Told>) -> Store {
-        Store { store: by.clone(), prefix: String::new(), url: "memory:///table".to_string(), pointer: None, again: Some(Arc::new(Rewrites::new(by.clone()))) }
+        Store::putting_off(by.clone())
     }
 
     /// The same where such writes are waited for.
@@ -1767,6 +1824,32 @@ mod tests {
         assert_eq!(held(&over, &key).await, Some(90));
         let counted = rewrites_counted();
         assert_eq!((counted.put_off - before.put_off, counted.skipped - before.skipped, counted.refused_for_anothers - before.refused_for_anothers), (0, 1, 1));
+    }
+
+    /// A program that does one thing and ends. Its first write of a name
+    /// is put off, to a task: a runtime let go when the work is done takes
+    /// the task with it and the name is left as it was, which is said and
+    /// counted; ended as such programs are, the name is written first.
+    #[test]
+    fn a_program_that_ends_has_sent_what_it_put_off() {
+        let _one = one_at_a_time().blocking_lock();
+        let paused = || tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        let (over, key) = (memory(), hint());
+        let before = rewrites_counted();
+        let by = told(&over);
+        by.get_ms.store(30, Relaxed);
+        let store = handle(&by);
+        let runtime = paused();
+        runtime.block_on(async { write(&store, &key, 1).await.unwrap() });
+        drop(runtime);
+        assert_eq!(paused().block_on(held(&over, &key)), None);
+        assert_eq!(rewrites_counted().left - before.left, 1);
+        let by = told(&over);
+        by.get_ms.store(30, Relaxed);
+        let store = handle(&by);
+        one_shot_on(&paused(), async { write(&store, &key, 1).await.unwrap() });
+        assert_eq!(paused().block_on(held(&over, &key)), Some(1));
+        assert_eq!(rewrites_counted().left - before.left, 1);
     }
 
     /// A write put off on a runtime that is ending: the runtime drops the

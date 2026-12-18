@@ -1213,8 +1213,8 @@ fn make_table(name: &TableName, root: &SinkSpec, mut engine: EngineArgs) -> Resu
     engine.catalog_table = Some(name.to_string());
     anyhow::ensure!(!engine.no_catalog, "a table has metadata: not with --no-catalog");
     let Some(store) = engine.table_store()? else { anyhow::bail!("--tables-root is where the tables are, not null") };
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let (was, version, retention) = rt.block_on(async {
+    // Ended as a program that commits and ends is: the names a commit writes again are written first.
+    let (was, version, retention) = crate::sink::one_shot(async {
         let was = crate::iceberg::Table::exists(&store).await?;
         let mut table = crate::iceberg::Table::open_or_create(store.clone(), engine.table_options()).await?;
         // How long its rows are kept is the table's own from the start.
@@ -1222,7 +1222,7 @@ fn make_table(name: &TableName, root: &SinkSpec, mut engine: EngineArgs) -> Resu
             table.set_retention(Retention::For(Duration::from_secs_f64(engine.retention_secs.floor()))).await?;
         }
         anyhow::Ok((was, table.version(), table.retention()))
-    })?;
+    })??;
     Ok(serde_json::json!({"table": name.to_string(), "kind": engine.shape.signal().to_string(), "location": store.url, "version": version, "made": !was, "retention_seconds": retention.seconds()}))
 }
 
@@ -1267,8 +1267,7 @@ pub fn run_retention(args: RetentionArgs) -> Result<()> {
         (false, false, false) => None,
         _ => anyhow::bail!("one of --retention-secs, --forever and --as-told"),
     };
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let (changed, version, retention) = rt.block_on(async {
+    let (changed, version, retention) = crate::sink::one_shot(async {
         let made = crate::iceberg::Table::made_as(&store).await?.with_context(|| format!("there is no table {name} at {}", store.url))?;
         // As one that merges the table's files opens it: its kind, and no word on its indexes.
         let options = crate::iceberg::TableOptions { shape: made.shape, partition: made.partition, ..Default::default() };
@@ -1278,7 +1277,7 @@ pub fn run_retention(args: RetentionArgs) -> Result<()> {
             None => false,
         };
         anyhow::Ok((changed, table.version(), table.retention()))
-    })?;
+    })??;
     println!("{}", serde_json::json!({"table": name.to_string(), "location": store.url, "version": version, "retention_seconds": retention.seconds(), "changed": changed}));
     Ok(())
 }
