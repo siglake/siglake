@@ -544,6 +544,59 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_look_for_a_later_version_outlives_the_question_that_waited_for_it() {
+        let dir = scratch("settled");
+        let told = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("mine".to_string(), told)], &Options::default(), None).unwrap();
+        assert!(count(&engine, "mine").await.unwrap().contains(r#""n":0"#));
+        let table = engine.tables().remove(0).1;
+        assert!(!table.unsettled() && !table.settle().await.unwrap());
+        // A question that waits for what `settle` waits for until it is ended there.
+        async fn ended_while_it_waits(table: &Arc<LogsTable>) {
+            let waiting = {
+                let table = table.clone();
+                tokio::spawn(async move { table.settle().await })
+            };
+            // It has the look in its hands once the table has it no longer.
+            while table.unsettled() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert!(!waiting.is_finished());
+            waiting.abort();
+            assert!(waiting.await.unwrap_err().is_cancelled());
+        }
+        for later in [false, true] {
+            // Ended while the look has not said what it found: the look is there for the next question,
+            let (found, find) = tokio::sync::oneshot::channel::<bool>();
+            table.look_with(tokio::spawn(async move { Ok(find.await.unwrap()) }));
+            ended_while_it_waits(&table).await;
+            assert!(table.unsettled(), "the look was lost with the question that waited for it");
+            ended_while_it_waits(&table).await;
+            assert!(table.unsettled(), "and with the second");
+            // which waits for the same look, and is told what it found.
+            found.send(later).unwrap();
+            if later {
+                // Ended again while the version the look found is read, which waits here for
+                // the one reader a table has at a time: that there is one is not forgotten.
+                let one = table.reading().await;
+                ended_while_it_waits(&table).await;
+                assert!(table.unsettled(), "that there is a later version was lost with the question that read it");
+                drop(one);
+            }
+            assert_eq!(table.settle().await.unwrap(), later);
+            // Settled: nothing is asked again.
+            assert!(!table.unsettled() && !table.settle().await.unwrap());
+        }
+        // A look that failed is told to the question that waited, and is not asked again.
+        table.look_with(tokio::spawn(async { anyhow::bail!("the store") }));
+        assert!(table.settle().await.is_err());
+        assert!(!table.unsettled() && !table.settle().await.unwrap());
+        assert!(count(&engine, "mine").await.unwrap().contains(r#""n":0"#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_table_that_cannot_be_read_fails_the_questions_about_it_and_no_others() {
         let dir = scratch("unread");
         let told = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;

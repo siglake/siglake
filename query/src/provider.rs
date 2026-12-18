@@ -243,6 +243,34 @@ pub struct ScanWork {
     pub looks_in_vain: AtomicU64,
 }
 
+/// What is not yet known, or not yet done, of a table read for the first
+/// time from its file list: see [`LogsTable::settle`].
+#[derive(Debug)]
+enum Unsettled {
+    /// Whether there is a version after the one it was read at: looked
+    /// for, and not yet said.
+    Looking(tokio::task::JoinHandle<anyhow::Result<bool>>),
+    /// There is one, and it is not read yet.
+    Later,
+}
+
+/// A table's [`Unsettled`] in the hands of the question that settles it.
+/// A question may be let go of wherever it waits, as one is whose time is
+/// over or whose asker has gone: what it held then is put back, for the
+/// next question to wait for, and not lost with it.
+struct Settling<'a> {
+    kept: &'a Mutex<Option<Unsettled>>,
+    held: Option<Unsettled>,
+}
+
+impl Drop for Settling<'_> {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.kept.lock().expect("the look for a later version").get_or_insert(held);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct LogsTable {
     store: Store,
@@ -259,7 +287,7 @@ pub struct LogsTable {
     reading: tokio::sync::Mutex<()>,
     /// A look for the version after the one the table was first read at,
     /// when that read did not look itself. See [`LogsTable::settle`].
-    unsettled: Mutex<Option<tokio::task::JoinHandle<anyhow::Result<bool>>>>,
+    unsettled: Mutex<Option<Unsettled>>,
     pub indexes: Arc<Indexes>,
     pub footers: Arc<Footers>,
     pub packs: Arc<Packs>,
@@ -434,17 +462,58 @@ impl LogsTable {
     /// a fixed name, one round of requests, and that list can be a commit
     /// behind: the version after it is looked for while the first question
     /// is answered. If it is there, the newest version is read and held,
-    /// and the caller answers again. Nothing is asked once the look is taken.
+    /// and the caller answers again. Nothing is asked once the look has
+    /// said what it found and what it found is read.
+    ///
+    /// One question waits for it, the first to ask; the others go on. If
+    /// that question is let go of while it waits, for the look or for the
+    /// newest version to be read, what it waited for is still there for the
+    /// next question, which waits for the same look or reads the version
+    /// the look found: a table is not left a commit behind because the
+    /// question that would have settled it was ended.
     pub async fn settle(&self) -> anyhow::Result<bool> {
-        let look = self.unsettled.lock().expect("the look for a later version").take();
-        let Some(look) = look else { return Ok(false) };
-        if !look.await.context("the look for a later version of the table")?? {
+        let held = self.unsettled.lock().expect("the look for a later version").take();
+        if held.is_none() {
             return Ok(false);
         }
-        let _one = self.reading.lock().await;
-        let (loaded, _) = self.read(&self.plain, false).await?;
-        self.hold(loaded);
-        Ok(true)
+        let mut settling = Settling { kept: &self.unsettled, held };
+        if let Some(Unsettled::Looking(look)) = settling.held.as_mut() {
+            let found = look.await;
+            // The look has said what it found, or failed: it is not asked again.
+            settling.held = None;
+            if !found.context("the look for a later version of the table")?? {
+                return Ok(false);
+            }
+            settling.held = Some(Unsettled::Later);
+        }
+        let read = async {
+            let _one = self.reading.lock().await;
+            let (loaded, _) = self.read(&self.plain, false).await?;
+            self.hold(loaded);
+            anyhow::Ok(true)
+        }
+        .await;
+        // Read, or failed to be, which this question is told: not left for the next.
+        settling.held = None;
+        read
+    }
+
+    /// A look put in the table's hands, and whether one is there, for a
+    /// test that ends a question while it waits.
+    #[cfg(test)]
+    pub(crate) fn look_with(&self, look: tokio::task::JoinHandle<anyhow::Result<bool>>) {
+        *self.unsettled.lock().expect("the look for a later version") = Some(Unsettled::Looking(look));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unsettled(&self) -> bool {
+        self.unsettled.lock().expect("the look for a later version").is_some()
+    }
+
+    /// The lock one reader of a version holds, held by a test.
+    #[cfg(test)]
+    pub(crate) async fn reading(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.reading.lock().await
     }
 
     async fn loaded(&self) -> Result<Arc<Loaded>> {
@@ -460,7 +529,7 @@ impl LogsTable {
             // Looked for while the first question is answered, which asks
             // what was found before it replies.
             let (plain, next) = (self.plain.clone(), loaded.version + 1);
-            *self.unsettled.lock().expect("the look for a later version") = Some(tokio::spawn(async move { siglake::iceberg::has_version(&plain, next).await }));
+            *self.unsettled.lock().expect("the look for a later version") = Some(Unsettled::Looking(tokio::spawn(async move { siglake::iceberg::has_version(&plain, next).await })));
         }
         *self.loaded.write().expect("the table's version") = Some(loaded.clone());
         Ok(loaded)
