@@ -710,7 +710,7 @@ pub fn short_footer(footer: &ParquetMetaData) -> Option<crate::batch::ShortFoote
 }
 
 pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>) -> Result<EncodedFile> {
-    encode_as(batch, props, size_hint, footer, true)
+    encode_as(batch, props, size_hint, footer, crate::batch::short_copies_made())
 }
 
 /// The same, with a copy of the record's own attributes without the long

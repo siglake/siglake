@@ -581,6 +581,16 @@ pub fn short_copy(of: &Field, map: &MapArray) -> Option<(Field, MapArray, Vec<St
     Some((field, copy, long_keys))
 }
 
+/// Whether a writer gives a file a copy of its short attributes where the
+/// file is to have one. It does unless the process is told not to
+/// (`SIGLAKE_SHORT_ATTRIBUTES=off`): a file is then what a writer that
+/// makes none writes, whatever its records hold. Copies that files already
+/// have are read and merged all the same.
+pub fn short_copies_made() -> bool {
+    static MADE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MADE.get_or_init(|| std::env::var("SIGLAKE_SHORT_ATTRIBUTES").map_or(true, |said| said != "off"))
+}
+
 /// Whether a value of `map` is long: None for a map that is not of plain
 /// strings. Mostly none is, and a writer asks it of every file it writes,
 /// so nothing but the lengths of the values is looked at, in one pass.
