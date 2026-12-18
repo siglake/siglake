@@ -48,7 +48,9 @@ An address is `http://host:port` or `https://host[:port]`, and may end in a
 path where the reader is behind one. `https` trusts the system's
 certificates (and `SSL_CERT_FILE` where it is set); `--ca-file <pem>`,
 `SIGLAKE_CA_FILE` or a profile's `ca_file` names others to trust in their
-place.
+place. `--connect-timeout <time>` is how long the connection may take to be
+made, and with `https` how long TLS may then take to be agreed: `10s`
+unless said. Past it the failure is kind `connect`, exit 12.
 
 The token, where the reader wants one (`--tokens`), the first of these:
 
@@ -90,6 +92,10 @@ client    1.0.0
 `--json` gives the same as one object. The exit code is 0 only when the
 reader is ready and a question may be asked: 16 when it is not ready, 4 when
 the token is refused. The reader's release is read from its `/metrics`.
+What `status` asks: `/readyz`, `/metrics`, the list of tables, and, where
+that list was given, one question, `select 1 as one` as CSV, to see whether
+what a reader says after a reply (its trailers) arrives. That question
+reads no table and is counted by the reader as any question is.
 `status` waits ten seconds for each of the reader's replies and `tables`
 thirty, unless `--timeout <time>` says another: something at the address
 that takes a request and says nothing is exit 7 then.
@@ -145,7 +151,7 @@ from standard input. What a question may say is the reader's to tell
 | | |
 |---|---|
 | `--format <form>` | `table`, `csv`, `json`, `ndjson`, `arrow`, `parquet` |
-| `-o, --output <file>` | write the answer to a file; the file is there only if the answer is whole (below) |
+| `-o, --output <file>` | write the answer to a file; the file is there only if the answer is whole (below). `-o -` is standard output, as without it |
 | `--max-rows <n\|all>` | the most rows of the answer |
 | `--timeout <time\|none>` | give the question up after `30s`, `500ms`, `2m` |
 | `--retry <n>` | times to ask again when the reader says to (busy, or its catalog or store away); 2 unless said |
@@ -156,7 +162,8 @@ from standard input. What a question may say is the reader's to tell
 
 **The form**, unless said: a table on a terminal; **CSV** where standard
 output is not one; with `-o`, what the file's name says (`.csv`, `.json`,
-`.ndjson` or `.jsonl`, `.arrow`, `.parquet`). CSV, JSON, lines of JSON, the
+`.ndjson` or `.jsonl`, `.arrow` or `.arrows`, `.parquet`, and `.txt` for a
+table); a name that says none is refused, to be given `--format`. CSV, JSON, lines of JSON, the
 Arrow stream and the Parquet file are the reader's own bytes, passed on as
 they arrive and not held: the client's memory does not grow with the answer.
 A table is drawn by the client from lines of JSON; it is for people, and

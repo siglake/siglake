@@ -81,6 +81,13 @@ gives: a row longer than the call's bytes is not read to its end, and the
 answer is cut before it. The time is sent to the reader as the question's
 own, and every question has one.
 
+Of the three, **the rows are the reader's to keep and the bytes and the
+time are this server's**. The server sends `max_rows` and does not count
+the rows it is given: whether an answer was cut at them is what the reader
+says at the answer's end. The bytes it counts itself, and the time it
+keeps itself as well as sending it: a reader that kept neither is still
+cut at the bytes and given up at the time.
+
 `list_tables`, `describe_table` and `explain_query` take no limits of their
 own: each is cut at the most bytes a call may ask for (`--max-bytes`) and
 says so in `truncated`, and is given the seconds a question has unless said.
