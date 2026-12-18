@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""set_version.py <version>: the version the two packages say, in their manifests and their lock files.
+"""set_version.py <version>: the version the three packages say, in their manifests and their lock files.
+
+The packages are siglake, siglake-query (query/) and siglake-client (client/, which siglake has for its
+commands that ask a reader and which is built alone as well): each lock file names those of them it holds.
 
 Run from the repository's root, before a release is cut (scripts/release_node.sh refuses a checkout that does
 not say the version it is asked to release). Nothing else is changed: the changelog's entry is written by hand.
@@ -13,7 +16,10 @@ manifest = (root / 'Cargo.toml').read_text()
 name = re.search(r'^name = "([^"]+)"$', manifest, re.M).group(1)
 old = re.search(r'^version = "([^"]+)"$', manifest, re.M).group(1)
 # Each file, and the packages of ours it names.
-files = {'Cargo.toml': None, 'query/Cargo.toml': None, 'Cargo.lock': [name], 'query/Cargo.lock': [name, f'{name}-query']}
+files = {
+    'Cargo.toml': None, 'query/Cargo.toml': None, 'client/Cargo.toml': None,
+    'Cargo.lock': [name, f'{name}-client'], 'query/Cargo.lock': [name, f'{name}-query', f'{name}-client'], 'client/Cargo.lock': [f'{name}-client'],
+}
 texts = {}
 for path, packages in files.items():
     text = (root / path).read_text()
@@ -29,4 +35,4 @@ for path, packages in files.items():
     texts[path] = text
 for path, text in texts.items():
     (root / path).write_text(text)
-print(f'{name} and {name}-query: {old} -> {new}')
+print(f'{name}, {name}-query and {name}-client: {old} -> {new}')

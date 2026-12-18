@@ -8,8 +8,12 @@
 #   1. the checkout says the version (scripts/set_version.py sets it), and
 #      the changelog has it; a release candidate (<version>-rc.<n>) goes by
 #      the entry of the release it is a candidate for
-#   2. both programs built from their lock files, and every test run
-#   3. the programs say the version and the commit
+#   2. both programs built from their lock files, and every test run; the
+#      client alone (client/) tested as well, and built for this machine's
+#      architecture as a release has it (scripts/client_programs.sh: linked
+#      with musl by cargo zigbuild, which is installed here if it is not)
+#   3. the programs say the version and the commit, and siglake has the
+#      commands that ask a reader
 #   4. the image built from the same checkout, its programs compiled by
 #      the compiler the checkout names (rust-toolchain.toml)
 #   5. every program run from the image, all three kinds through one server,
@@ -17,8 +21,11 @@
 #   6. the image pushed to the registry under the version and this
 #      machine's architecture (siglake:<version>-arm64 or -amd64), and the
 #      two programs put in the store as a tarball of that architecture with
-#      its checksum. The one name siglake:<version> is made of the
-#      architectures' images afterwards (scripts/release_manifest.sh).
+#      its checksum, and the client alone beside it
+#      (siglake-client-<version>-linux-<arch>.tar.gz). The one name
+#      siglake:<version> is made of the architectures' images afterwards
+#      (scripts/release_manifest.sh). The client for macOS is built on a
+#      Mac, by the tag's workflow only (.github/workflows/publish.yml).
 #
 # Where the image and the programs go is told by scripts/release.sh:
 # RELEASE_IMAGE is the image's name in its registry, without a tag, and
@@ -46,7 +53,7 @@ passed() { grep -E "^test result: ok" "$1" | awk '{s += $4} END {print s + 0}'; 
 cd "$SRC" || fail "no checkout at $SRC"
 
 step "1. the checkout says the version"
-grep -q "^version = \"$V\"$" Cargo.toml && grep -q "^version = \"$V\"$" query/Cargo.toml || fail "Cargo.toml and query/Cargo.toml do not both say $V"
+grep -q "^version = \"$V\"$" Cargo.toml && grep -q "^version = \"$V\"$" query/Cargo.toml && grep -q "^version = \"$V\"$" client/Cargo.toml || fail "Cargo.toml, query/Cargo.toml and client/Cargo.toml do not all say $V"
 grep -q "^## ${V%-rc.*}" CHANGELOG.md || fail "CHANGELOG.md has no entry for ${V%-rc.*}"
 
 step "2. build and tests, from the lock files"
@@ -60,13 +67,24 @@ fi
 ( cd query && CARGO_TARGET_DIR="$OUT/target-query" cargo test --release --locked --no-run ) >> "$OUT/build-query.log" 2>&1 || fail "the build of siglake-query's tests, see $OUT/build-query.log"
 # The reader's tests are held to 20 GB, in a shell of their own since the limit cannot be raised again.
 ( ulimit -v 20000000; cd query && CARGO_TARGET_DIR="$OUT/target-query" cargo test --release --locked ) > "$OUT/test-query.log" 2>&1 || fail "the tests of siglake-query, see $OUT/test-query.log"
-CORE_TESTS="$(passed "$OUT/test-core.log")"; QUERY_TESTS="$(passed "$OUT/test-query.log")"
-echo "tests passed: $CORE_TESTS of siglake, $QUERY_TESTS of siglake-query"
-[[ "$CORE_TESTS" -gt 0 && "$QUERY_TESTS" -gt 0 ]] || fail "no tests ran"
+( cd client && CARGO_TARGET_DIR="$OUT/target-client" cargo test --release --locked ) > "$OUT/test-client.log" 2>&1 || fail "the tests of the client alone, see $OUT/test-client.log"
+CORE_TESTS="$(passed "$OUT/test-core.log")"; QUERY_TESTS="$(passed "$OUT/test-query.log")"; CLIENT_TESTS="$(passed "$OUT/test-client.log")"
+echo "tests passed: $CORE_TESTS of siglake, $QUERY_TESTS of siglake-query, $CLIENT_TESTS of the client alone"
+[[ "$CORE_TESTS" -gt 0 && "$QUERY_TESTS" -gt 0 && "$CLIENT_TESTS" -gt 0 ]] || fail "no tests ran"
+# The client alone as a release has it, built before anything is pushed.
+if ! cargo zigbuild --help > /dev/null 2>&1; then
+  python3 -m venv "$OUT/zig" && "$OUT/zig/bin/pip" install -q ziglang==0.17.1 cargo-zigbuild==0.25.0 > "$OUT/zig-install.log" 2>&1 || fail "cargo zigbuild could not be installed, see $OUT/zig-install.log"
+  export PATH="$OUT/zig/bin:$PATH"
+fi
+CARGO_TARGET_DIR="$OUT/target-client" scripts/client_programs.sh "$V" "$COMMIT" "$OUT/client" "$(uname -m)-unknown-linux-musl" > "$OUT/client-programs.log" 2>&1 || fail "the client alone, see $OUT/client-programs.log"
+CLIENT_TAR="siglake-client-$V-linux-$ARCH.tar.gz"
+[[ -s "$OUT/client/$CLIENT_TAR" && -s "$OUT/client/$CLIENT_TAR.sha256" ]] || fail "no $CLIENT_TAR"
+tail -n 2 "$OUT/client-programs.log"
 
 step "3. the programs say the version"
 [[ "$("$OUT/target/release/siglake" --version)" == "siglake $V ($COMMIT)" ]] || fail "siglake --version says $("$OUT/target/release/siglake" --version)"
 [[ "$("$OUT/target-query/release/siglake-query" --version)" == "siglake-query $V ($COMMIT)" ]] || fail "siglake-query --version says $("$OUT/target-query/release/siglake-query" --version)"
+"$OUT/target/release/siglake" sql --help | grep -q -- "--endpoint" || fail "siglake has no sql"
 
 step "4. the image"
 if ! command -v docker > /dev/null; then
@@ -83,6 +101,7 @@ sudo docker build -f deploy/Dockerfile --build-arg SIGLAKE_COMMIT="$COMMIT" \
 [[ "$(sudo docker run --rm --entrypoint /usr/local/bin/siglake-query "siglake:$V" --version)" == "siglake-query $V ($COMMIT)" ]] || fail "the image's siglake-query says another version"
 # `siglake query` is how the reader is started: the image's siglake finds the reader's program beside it.
 sudo docker run --rm "siglake:$V" query --help 2> /dev/null | grep -q -- "--listen" || fail "the image's siglake query does not start the reader's program"
+sudo docker run --rm "siglake:$V" sql --help 2> /dev/null | grep -q -- "--endpoint" || fail "the image's siglake has no sql"
 # The two programs as the image holds them: each names its compiler, which
 # is to be the one the tests above were built by. They are put in the store
 # in step 6, for a machine without containers.
@@ -115,14 +134,18 @@ TAR="siglake-$V-linux-$ARCH.tar.gz"
 tar --owner=0 --group=0 --numeric-owner -C "$OUT/bin" -czf "$OUT/$TAR" siglake siglake-query
 ( cd "$OUT" && sha256sum "$TAR" > "$TAR.sha256" )
 aws s3 cp --only-show-errors "$OUT/$TAR" "$STORE/$V/$TAR" && aws s3 cp --only-show-errors "$OUT/$TAR.sha256" "$STORE/$V/$TAR.sha256" || fail "the programs could not be put in the store"
+# The client alone, as step 2 built it.
+aws s3 cp --only-show-errors "$OUT/client/$CLIENT_TAR" "$STORE/$V/$CLIENT_TAR" && aws s3 cp --only-show-errors "$OUT/client/$CLIENT_TAR.sha256" "$STORE/$V/$CLIENT_TAR.sha256" || fail "the client could not be put in the store"
 
-python3 - "$V" "$COMMIT" "$IMAGE:$V-$ARCH" "$DIGEST" "$CORE_TESTS" "$QUERY_TESTS" "$STORE/$V/$TAR" "$(cut -d' ' -f1 "$OUT/$TAR.sha256")" "$CHECK" "$(uname -m)" "$RUSTC" "$ARCH" > "$OUT/release.json" <<'PY'
+python3 - "$V" "$COMMIT" "$IMAGE:$V-$ARCH" "$DIGEST" "$CORE_TESTS" "$QUERY_TESTS" "$STORE/$V/$TAR" "$(cut -d' ' -f1 "$OUT/$TAR.sha256")" "$CHECK" "$(uname -m)" "$RUSTC" "$ARCH" \
+  "$CLIENT_TESTS" "$STORE/$V/$CLIENT_TAR" "$(cut -d' ' -f1 "$OUT/client/$CLIENT_TAR.sha256")" > "$OUT/release.json" <<'PY'
 import datetime, json, sys
-version, commit, image, digest, core, query, tarball, sha256, check, machine, compiler, arch = sys.argv[1:13]
+version, commit, image, digest, core, query, tarball, sha256, check, machine, compiler, arch, client, client_tarball, client_sha256 = sys.argv[1:16]
 print(json.dumps({
     "version": version, "commit": commit, "released_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "image": image, "digest": digest, "arch": arch, "architecture": machine, "compiler": compiler, "programs": tarball, "programs_sha256": sha256,
-    "tests_passed": {"siglake": int(core), "siglake-query": int(query)}, "image_check": json.loads(check),
+    "client": client_tarball, "client_sha256": client_sha256,
+    "tests_passed": {"siglake": int(core), "siglake-query": int(query), "siglake-client": int(client)}, "image_check": json.loads(check),
 }, indent=1))
 PY
 cat "$OUT/release.json"

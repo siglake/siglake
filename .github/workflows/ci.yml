@@ -1,8 +1,10 @@
 name: ci
 
 # Both programs built from their lock files and every test run, on each
-# architecture a release is for. The catalog's tests are given a Postgres;
-# nothing here needs an object store.
+# architecture a release is for, and the client alone (client/) with them.
+# The catalog's tests are given a Postgres; nothing here needs an object
+# store. The client alone is built on a Mac as well, where its tests are
+# not run: see the job.
 on:
   push:
     branches: [main]
@@ -48,7 +50,8 @@ jobs:
             ~/.cargo/git
             target
             query/target
-          key: ${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'query/Cargo.lock', 'rust-toolchain.toml') }}
+            client/target
+          key: ${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'query/Cargo.lock', 'client/Cargo.lock', 'rust-toolchain.toml') }}
       - name: siglake, built and tested
         run: |
           cargo build --release --locked --config "$REFUSE_WARNINGS"
@@ -58,9 +61,56 @@ jobs:
         run: |
           cargo build --release --locked --config "$REFUSE_WARNINGS"
           cargo test --release --locked --config "$REFUSE_WARNINGS"
-      - name: Every role is a command of siglake
+      - name: The client alone, built and tested
+        # Its tests start the program, make a named pipe (mkfifo), send signals (kill) and ask readers made of
+        # bytes on this machine's loopback: a hosted runner has all of that.
+        working-directory: client
+        run: |
+          cargo build --release --locked --config "$REFUSE_WARNINGS"
+          cargo test --release --locked --config "$REFUSE_WARNINGS"
+      - name: Every role is a command of siglake, and so is what asks a reader
         # `siglake query` becomes the reader's program, which it looks for beside itself.
         run: |
           cp query/target/release/siglake-query target/release/siglake-query
           for role in ingest compact; do target/release/siglake "$role" --help > /dev/null; done
           target/release/siglake query --help | grep -q -- --listen
+          test "$(target/release/siglake query --version)" = "$(target/release/siglake-query --version)"
+          # The client's commands, in the full program and in the client alone: the same help, and the client
+          # alone answers a server's command with exit 19.
+          for asks in sql tables describe explain status mcp profile; do
+            target/release/siglake "$asks" --help > full.txt
+            client/target/release/siglake "$asks" --help > alone.txt
+            cmp full.txt alone.txt
+          done
+          rm full.txt alone.txt
+          rc=0; client/target/release/siglake ingest 2> /dev/null || rc=$?; test "$rc" = 19
+          # Nothing answers at this address: the failure is its kind's own exit code, from either program.
+          for program in target/release/siglake client/target/release/siglake; do
+            rc=0; "$program" status --endpoint http://127.0.0.1:1 2> /dev/null || rc=$?; test "$rc" = 12
+          done
+
+  client-macos:
+    # The client alone on a Mac, for both of its processors: built from the lock file with warnings refused,
+    # as scripts/client_programs.sh builds a release's, and the one this machine runs asked its version and a
+    # server's command. The crate's tests are not run here: some of them read /proc, which is Linux's.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: The compiler rust-toolchain.toml names
+        run: rustup show
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            client/target
+          key: macos-26-${{ hashFiles('client/Cargo.lock', 'rust-toolchain.toml') }}
+      - name: The client alone, for arm64 and x86-64
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' client/Cargo.toml | head -n 1)"
+          # A Mac of the one processor runs a program of the other where Rosetta is there.
+          if arch -x86_64 /usr/bin/true 2> /dev/null; then export RUN_X86_64_APPLE_DARWIN="arch -x86_64"; fi
+          scripts/client_programs.sh "$VERSION" "$(git rev-parse --short=12 HEAD)" dist aarch64-apple-darwin x86_64-apple-darwin
+          ls -l dist

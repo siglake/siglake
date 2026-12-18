@@ -9,11 +9,16 @@ name: publish
 #
 # The two programs are taken out of each image as it was pushed and kept as
 # siglake-<version>-linux-<arch>.tar.gz with its sha256, for a machine
-# without containers. The last job publishes the release on GitHub with the
-# four files attached and the changelog's entry for the version as its
-# notes; a version with a suffix (1.2.3-rc.1) is marked a pre-release and
-# takes the entry of the version it is a candidate for. So the commit is
-# measured before it is tagged, not after: see "Releases" in README.md.
+# without containers. The client alone (client/: the one program with the
+# commands that ask a reader) is built beside them for a person's own
+# machine, as siglake-client-<version>-<system>-<arch>.tar.gz with its
+# sha256: Linux on arm64 and x86-64, linked with musl as one file that needs
+# nothing else, and macOS on both of its processors, built on a Mac. The
+# last job publishes the release on GitHub with the twelve files attached
+# and the changelog's entry for the version as its notes; a version with a
+# suffix (1.2.3-rc.1) is marked a pre-release and takes the entry of the
+# version it is a candidate for. So the commit is measured before it is
+# tagged, not after: see "Releases" in README.md.
 on:
   push:
     tags: ["v*"]
@@ -49,6 +54,7 @@ jobs:
         run: |
           grep -q "^version = \"$VERSION\"$" Cargo.toml
           grep -q "^version = \"$VERSION\"$" query/Cargo.toml
+          grep -q "^version = \"$VERSION\"$" client/Cargo.toml
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -74,6 +80,8 @@ jobs:
           test "$(docker run --rm --entrypoint /usr/local/bin/siglake-query "$IMAGE:$VERSION-${{ matrix.arch }}" --version)" = "siglake-query $VERSION ($COMMIT)"
           # The reader is started as `siglake query`, which finds its program beside it.
           docker run --rm "$IMAGE:$VERSION-${{ matrix.arch }}" query --help | grep -q -- --listen
+          # And what asks a reader is a command of the same program.
+          docker run --rm "$IMAGE:$VERSION-${{ matrix.arch }}" sql --help | grep -q -- --endpoint
       - name: Pushed under its architecture
         run: docker push "$IMAGE:$VERSION-${{ matrix.arch }}"
       - name: Its two programs as a tarball
@@ -87,6 +95,7 @@ jobs:
           test "$(bin/siglake --version)" = "siglake $VERSION ($COMMIT)"
           test "$(bin/siglake-query --version)" = "siglake-query $VERSION ($COMMIT)"
           bin/siglake query --help | grep -q -- --listen
+          bin/siglake sql --help | grep -q -- --endpoint
           tar --owner=0 --group=0 --numeric-owner -C bin -czf "$TAR" siglake siglake-query
           sha256sum "$TAR" > "$TAR.sha256"
       - uses: actions/upload-artifact@v4
@@ -96,6 +105,45 @@ jobs:
           path: |
             siglake-*.tar.gz
             siglake-*.tar.gz.sha256
+
+  client:
+    # The client alone, by scripts/client_programs.sh: each program built from the client's lock file with the
+    # commit, the one its machine runs asked its version and a server's command, and each kept as a tarball of
+    # the one file with its sha256. Linux's are linked with musl by cargo zigbuild; macOS's are built on a Mac,
+    # the two processors on the one machine.
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            targets: aarch64-unknown-linux-musl
+          - runner: macos-26
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The compiler rust-toolchain.toml names
+        run: rustup show
+      - name: What links for musl
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1 cargo-zigbuild==0.25.0
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: The client alone, as the release names it
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          # A Mac of the one processor runs a program of the other where Rosetta is there.
+          if [ "$RUNNER_OS" = macOS ] && arch -x86_64 /usr/bin/true 2> /dev/null; then export RUN_X86_64_APPLE_DARWIN="arch -x86_64"; fi
+          scripts/client_programs.sh "$VERSION" "$(git rev-parse --short=12 HEAD)" dist ${{ matrix.targets }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-${{ matrix.runner }}
+          if-no-files-found: error
+          path: |
+            dist/siglake-client-*.tar.gz
+            dist/siglake-client-*.tar.gz.sha256
 
   list:
     needs: image
@@ -118,7 +166,7 @@ jobs:
           docker buildx imagetools inspect "$IMAGE:$VERSION"
 
   release:
-    needs: list
+    needs: [list, client]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -129,21 +177,34 @@ jobs:
           pattern: programs-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: client-*
+          merge-multiple: true
+          path: dist
       - name: The release, with the programs and the changelog's entry
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          (cd dist && sha256sum -c "siglake-$VERSION-linux-amd64.tar.gz.sha256" "siglake-$VERSION-linux-arm64.tar.gz.sha256")
+          FILES=()
+          for name in linux-amd64 linux-arm64; do FILES+=("siglake-$VERSION-$name.tar.gz"); done
+          for name in linux-amd64 linux-arm64 macos-amd64 macos-arm64; do FILES+=("siglake-client-$VERSION-$name.tar.gz"); done
+          ATTACHED=()
+          for file in "${FILES[@]}"; do
+            (cd dist && sha256sum -c "$file.sha256")
+            ATTACHED+=("dist/$file" "dist/$file.sha256")
+          done
           case "$VERSION" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
           # The entry of the version, or of the one this is a candidate for: from its heading to the next.
           awk -v head="## ${VERSION%%-*}" 'index($0, head) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > entry.md
           test -s entry.md
           {
             echo "Image: \`$IMAGE:$VERSION\`, for arm64 and x86-64. For a machine without containers the two programs are attached, one tarball an architecture, each with its sha256."
+            echo
+            echo "The client alone, \`siglake\` with the commands that ask a reader and none of a server's, is attached as \`siglake-client-$VERSION-<system>-<arch>.tar.gz\`: Linux on arm64 and x86-64, one file that needs nothing else of the machine, and macOS on arm64 and x86-64."
+            echo
             cat entry.md
           } > notes.md
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $PRE \
-            --title "Siglake $VERSION" --notes-file notes.md \
-            "dist/siglake-$VERSION-linux-amd64.tar.gz" "dist/siglake-$VERSION-linux-amd64.tar.gz.sha256" \
-            "dist/siglake-$VERSION-linux-arm64.tar.gz" "dist/siglake-$VERSION-linux-arm64.tar.gz.sha256"
+            --title "Siglake $VERSION" --notes-file notes.md "${ATTACHED[@]}"
