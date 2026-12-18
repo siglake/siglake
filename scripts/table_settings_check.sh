@@ -24,7 +24,9 @@ P="${LOGS:-/data/payloads/hard-b50.zstd.otlp}"
 [[ -s "$P" ]] || { echo "no payload file of log records at $P (docs/benchmarks.md says how one is made)"; exit 1; }
 PT="${SPANS:-/data/payloads/kinds-traces-20000000.zstd.otlp}"
 ROWS="${ROWS:-2000000}"
-T="s3://${SIGLAKE_TEST_BUCKET}/runs/$L-$(date -u +%m%d%H%M)"
+# Where the tables go: the test bucket in S3, or the store SIGLAKE_TEST_ROOT names (gs://bucket).
+ROOT="${SIGLAKE_TEST_ROOT:-s3://${SIGLAKE_TEST_BUCKET:-}}"
+T="$ROOT/runs/$L-$(date -u +%m%d%H%M)"
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 mkdir -p $R /data/scratch "/data/wal-$L"
 pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5

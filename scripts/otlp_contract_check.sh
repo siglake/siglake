@@ -25,9 +25,10 @@ L="${1:?a label}"
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 R=/data/results; mkdir -p "$R" /data/scratch "/data/wal-$L" "/data/wal-$L-one"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BUCKET=${SIGLAKE_TEST_BUCKET}
-T="s3://$BUCKET/runs/$L-$(date -u +%m%d%H%M)"
-ONE="s3://$BUCKET/runs/$L-one-$(date -u +%m%d%H%M)"
+# Where the tables go: the test bucket in S3, or the store SIGLAKE_TEST_ROOT names (gs://bucket).
+ROOT="${SIGLAKE_TEST_ROOT:-s3://${SIGLAKE_TEST_BUCKET:-}}"
+T="$ROOT/runs/$L-$(date -u +%m%d%H%M)"
+ONE="$ROOT/runs/$L-one-$(date -u +%m%d%H%M)"
 A=127.0.0.1:4331; B=127.0.0.1:4332; READER=127.0.0.1:7298; ONE_READER=127.0.0.1:7299
 for port in 4331 4332 7298 7299; do
   if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$port/"; then echo "something answers at port $port already"; exit 1; fi
@@ -79,9 +80,9 @@ python3 "$HERE/otlp_contract_check.py" again "$STATE" "$L" "$A"
 python3 "$HERE/otlp_contract_check.py" count "$STATE" "$L" "$READER" "$ONE_READER" "$R/otlp-contract-check.jsonl"
 kill -TERM "$PQ" "$PO" "$PA" "$PB" 2>/dev/null; wait "$PQ" "$PO" "$PA" "$PB" 2>/dev/null
 grep -v '^final:' "$R/otlpc.$L.server.log" | grep -ciE 'panic' | sed "s/^/$L panics of the server: /"
-if tail -n 1 "$R/otlp-contract-check.jsonl" | grep -q '"same": true' && [[ "$T" == "s3://$BUCKET/runs/$L-"* && "$ONE" == "s3://$BUCKET/runs/$L-one-"* ]]; then
-  aws s3 rm --recursive --only-show-errors "$T/"
-  aws s3 rm --recursive --only-show-errors "$ONE/"
+if tail -n 1 "$R/otlp-contract-check.jsonl" | grep -q '"same": true' && [[ "$T" == "$ROOT/runs/$L-"* && "$ONE" == "$ROOT/runs/$L-one-"* ]]; then
+  "$HERE/store_rm.sh" "$T/"
+  "$HERE/store_rm.sh" "$ONE/"
   for n in logs traces metrics audit; do "$S" catalog forget "$L.$n" > /dev/null 2>&1; done
   rm -f "$F" "$STATE"
 fi

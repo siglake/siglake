@@ -13,7 +13,7 @@ manifest, `<manifest without .avro>.files.json.zst`. This reads those too
 and puts each manifest's files where a list that held them itself has them,
 so what is printed has every file under `manifests[].files`.
 
-The location is an s3:// URL or a local directory. As a module,
+The location is an s3:// or gs:// URL or a local directory. As a module,
 `whole(location, version=None)` returns the document.
 """
 import json
@@ -24,11 +24,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 def fetch(path):
-    if path.startswith("s3://"):
-        # A store refuses a request now and then: asked again twice before
-        # the object is said not to have been read.
+    if path.startswith(("s3://", "gs://")):
+        # Each store's own tool reads it. A store refuses a request now and
+        # then: asked again twice before the object is said not to have
+        # been read.
+        tool = ["aws", "s3", "cp", "--only-show-errors", path, "-"] if path.startswith("s3://") else ["gcloud", "storage", "cat", path]
         for pause in (1, 4, None):
-            got = subprocess.run(["aws", "s3", "cp", "--only-show-errors", path, "-"], capture_output=True)
+            got = subprocess.run(tool, capture_output=True)
             if got.returncode == 0 and got.stdout:
                 return got.stdout
             if pause is None:

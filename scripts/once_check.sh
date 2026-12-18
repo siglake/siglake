@@ -33,8 +33,9 @@ L="${1:?a label}"
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 R=/data/results; mkdir -p "$R" /data/scratch
 HERE="$(cd "$(dirname "$0")" && pwd)"
-BUCKET=${SIGLAKE_TEST_BUCKET}
-T="s3://$BUCKET/runs/$L-$(date -u +%m%d%H%M)"
+# Where the tables go: the test bucket in S3, or the store SIGLAKE_TEST_ROOT names (gs://bucket).
+ROOT="${SIGLAKE_TEST_ROOT:-s3://${SIGLAKE_TEST_BUCKET:-}}"
+T="$ROOT/runs/$L-$(date -u +%m%d%H%M)"
 A=127.0.0.1:4334; READER=127.0.0.1:7297
 P="${LOGS:-/data/payloads/hippo-days7.zstd.otlp}"
 # The kills come EVERY seconds after the server before was ready, and a
@@ -95,8 +96,8 @@ kill -TERM "$PA" "$PQ" 2>/dev/null; wait "$PA" "$PQ" 2>/dev/null
 for name in once twice short; do
   grep -v '^final:' "$R/once.$L.$name.server.log" | grep -ciE 'panic' | sed "s/^/$L panics of the server ($name): /"
 done
-if tail -n 1 "$R/once-check.jsonl" | grep -q '"same": true' && [[ "$T" == "s3://$BUCKET/runs/$L-"* ]]; then
-  aws s3 rm --recursive --only-show-errors "$T/"
+if tail -n 1 "$R/once-check.jsonl" | grep -q '"same": true' && [[ "$T" == "$ROOT/runs/$L-"* ]]; then
+  "$HERE/store_rm.sh" "$T/"
   for workspace in once twice short; do
     for kind in logs traces metrics; do "$S" catalog forget "${L}_$workspace.$kind" > /dev/null 2>&1; done
   done
