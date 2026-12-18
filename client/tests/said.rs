@@ -66,17 +66,18 @@ fn ran_help(args: &[&str]) -> String {
 #[test]
 fn status_asks_four_things_and_the_question_among_them_is_select_1_as_one() {
     let ready = reply(whole("200 OK", "text/plain", "", "ok"));
-    let metrics = reply(whole("200 OK", "text/plain", "", "siglake_query_build_info{version=\"1.0.1\",commit=\"abc1234\"} 1\n"));
+    let version = reply(whole("200 OK", "application/json", "", "{\"program\":\"siglake-query\",\"version\":\"1.0.1\",\"commit\":\"abc1234\"}"));
     let tables = reply(whole("200 OK", "application/json", "", "{\"tables\":[{\"name\":\"acme.logs\"}]}"));
     let one = reply(chunked("200 OK", "text/csv", &["one\n1\n"], &[("siglake-row-count", "1"), ("siglake-truncated", "false")]));
-    let fake = Fake::apart(vec![ready, metrics, tables, one]);
+    let fake = Fake::apart(vec![ready, version, tables, one]);
     let mut command = siglake(&["status", "--json", "--endpoint", &fake.url()]);
     command.env("SIGLAKE_TOKEN", TOKEN);
     let ran = ran(command, WAIT);
     assert_eq!(ran.code, Some(0), "{ran:?}");
     let requests = fake.requests();
     let firsts: Vec<&str> = requests.iter().map(|request| request.lines().next().unwrap()).collect();
-    assert_eq!(firsts, ["GET /readyz HTTP/1.1", "GET /metrics HTTP/1.1", "GET /api/v1/tables HTTP/1.1", "POST /api/v1/sql HTTP/1.1"]);
+    // Of a reader of 1.0.0 it asks a fifth, its release at /metrics: tests/releases.rs.
+    assert_eq!(firsts, ["GET /readyz HTTP/1.1", "GET /api/v1/version HTTP/1.1", "GET /api/v1/tables HTTP/1.1", "POST /api/v1/sql HTTP/1.1"]);
     let question: Value = serde_json::from_str(requests[3].split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!((question["query"].as_str(), question["max_rows"].as_u64()), (Some("select 1 as one"), Some(1)), "{question}");
     // And nothing it says holds the token it asked with.

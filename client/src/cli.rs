@@ -467,17 +467,49 @@ struct Outcome {
 async fn sql(args: SqlArgs) -> Result<(), Failure> {
     let (query, token) = question(args.question.as_deref(), args.file.as_deref(), &args.connection)?;
     let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: args.answer.quiet })?;
-    answer(&client, query, &args.answer, args.say.errors, Some(DEFAULT_ROWS)).await
+    answer(&client, query, &args.answer, args.say.errors, Some(DEFAULT_ROWS)).await.map_err(tables_are)
 }
+
+/// Where the tables there are are to be had, said with a question the
+/// reader refused for a table that is not there (a reader from 1.0.1 says
+/// so itself, and its words name the table).
+fn tables_are(failure: Failure) -> Failure {
+    match failure.kind {
+        Kind::Table if failure.hint.is_none() => failure.hint(TABLES_ARE),
+        _ => failure,
+    }
+}
+
+const TABLES_ARE: &str = "siglake tables lists the tables there are";
 
 async fn describe(args: DescribeArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
     let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: args.answer.quiet })?;
     let client = client.waiting(times(args.answer.timeout).2);
     match answer(&client, format!("DESCRIBE {}", ask::quoted(&args.table)), &args.answer, args.say.errors, None).await {
+        // A reader from 1.0.1 says it itself (404, kind `table`), and
+        // nothing more is asked to know it. The tables there are are said
+        // with it to a person, for one request more; a program is told
+        // where they are to be had, and asks if it wants them.
+        Err(failure) if failure.kind == Kind::Table => {
+            let near = if args.say.errors.json() { None } else { ask::tables(&client, 0).await.ok() };
+            let hint = match &near {
+                Some((tables, _)) => tables_near(&args.table, &tables.iter().map(|table| table.name.as_str()).collect::<Vec<_>>(), "siglake tables"),
+                None => TABLES_ARE.to_string(),
+            };
+            Err(not_there(&args.table, &failure, hint))
+        }
+        // A reader of 1.0.0 says a question it could not answer: its list
+        // says whether it was the table.
         Err(failure) if failure.kind == Kind::Question => Err(no_such_table(&client, &args.table, failure, "siglake tables").await),
         ended => ended,
     }
+}
+
+/// This client's words for one table that is not there, where the reader
+/// said so of a question about that table alone.
+pub(crate) fn not_there(table: &str, failure: &Failure, hint: impl Into<String>) -> Failure {
+    Failure { reader_kind: failure.reader_kind.clone(), status: failure.status, ..Failure::new(Kind::Table, format!("no table named {table:?}")).hint(hint) }
 }
 
 /// A question about one table was refused as a question: when the reader's
@@ -703,7 +735,7 @@ async fn explain(args: ExplainArgs) -> Result<(), Failure> {
         (Some(whole), Some(timeout)) => tokio::time::timeout(whole, ask::explain(&client, &asked, args.retry)).await.map_err(|_| Failure::new(Kind::Time, format!("no plan within {timeout:?}")))?,
         _ => ask::explain(&client, &asked, args.retry).await,
     };
-    let plan = planned.map_err(|failure| late(failure, args.timeout))?;
+    let plan = planned.map_err(|failure| tables_are(late(failure, args.timeout)))?;
     let mut sink = Sink::stdout();
     sink.write(plan.as_bytes())?;
     if !plan.ends_with('\n') {
@@ -744,7 +776,7 @@ async fn status(args: StatusArgs) -> Result<(), Failure> {
         lines.push(match &release {
             Some((version, Some(commit))) => format!("reader    {version} ({commit})"),
             Some((version, None)) => format!("reader    {version}"),
-            None => "reader    its release is not said at /metrics".to_string(),
+            None => "reader    does not say its release".to_string(),
         });
         lines.push(match &ready {
             Ok(()) => "ready     yes".to_string(),

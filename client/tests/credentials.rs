@@ -271,8 +271,8 @@ fn a_token_that_is_refused_is_in_nothing_the_command_says() {
         // And status, which says where it asks and with what, says the token to nobody.
         for more in [vec![], vec!["--json"]] {
             let ready = reply(whole("200 OK", "text/plain", "", "ok"));
-            let metrics = reply(whole("200 OK", "text/plain", "", "siglake_query_build_info{version=\"1.0.1\"} 1\n"));
-            let fake = Fake::apart(vec![ready, metrics, reply(refusal.clone())]);
+            let version = reply(whole("200 OK", "application/json", "", "{\"program\":\"siglake-query\",\"version\":\"1.0.1\",\"commit\":null}"));
+            let fake = Fake::apart(vec![ready, version, reply(refusal.clone())]);
             let mut asked = siglake(&[&["status", "--endpoint", &fake.url(), "--errors", "json"], &more[..]].concat());
             asked.env("SIGLAKE_TOKEN", TOKEN);
             let ran = ran(asked, WAIT);

@@ -757,6 +757,7 @@ impl Server {
             Kind::Token => Some("the token is given where this server is started (SIGLAKE_TOKEN, --token-file or a profile), not in a call".to_string()),
             Kind::Time => Some(format!("narrow the question (fewer rows to read, an aggregate), or let it run longer with timeout_seconds, {} at the most", self.limits.most_seconds)),
             Kind::Memory => Some("the question holds too much at once: fewer groups, a narrower WHERE, or no sort of many rows".to_string()),
+            Kind::Table => Some("a table the question names is not there: list_tables has them all".to_string()),
             _ => None,
         });
         let mut line = Map::new();
@@ -832,6 +833,9 @@ impl Server {
         });
         let columns = match described.await {
             Ok(columns) => columns,
+            // A reader from 1.0.1 says it itself, and nothing more is asked
+            // of it: a model that wants the tables there are calls for them.
+            Err(failure) if failure.kind == Kind::Table => return Err(crate::cli::not_there(table, &failure, "list_tables has them all")),
             Err(failure) if failure.kind == Kind::Question => {
                 // The reader's list says whether it was the table that is
                 // not there. It is waited for a short while, and where it

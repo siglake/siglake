@@ -149,8 +149,8 @@ own words.
 
 | kind | | what to do |
 |---|---|---|
-| `question` | the SQL: it does not parse, names a table or column that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero) | mend the SQL by the words |
-| `table` | `describe_table` was asked of a table that is not there | the words list the tables there are |
+| `question` | the SQL: it does not parse, names a column that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero). A reader of release 1.0.0 says this of a table that is not there too | mend the SQL by the words |
+| `table` | a table that is not there: `describe_table` was asked of it, or a question or a plan names it | `list_tables` has the tables there are |
 | `usage` | the call's own arguments | mend the call |
 | `time` | the question ran as long as it may | narrow it, or give it longer |
 | `memory` | the question needs more than questions may hold | fewer groups, a narrower question |

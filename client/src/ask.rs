@@ -907,8 +907,30 @@ pub async fn trailers_arrive(client: &Client) -> Option<bool> {
     Some(reply.trailer("siglake-row-count").is_some())
 }
 
-/// The release the reader says it is, at `/metrics` (`siglake_query_build_info`).
+/// The release the reader says it is, and the commit it was built at where
+/// it says one.
+///
+/// A reader from 1.0.1 says both at `GET /api/v1/version`, which is open as
+/// `/readyz` is. A reader of 1.0.0 has no such path (404), and says them
+/// only at `/metrics` (`siglake_query_build_info`), which is then asked.
 pub async fn release(client: &Client) -> Option<(String, Option<String>)> {
+    // A release is a few characters, and no more is taken for one.
+    let short = |word: &str| word.chars().take(64).collect::<String>();
+    let mut reply = client.send(http::Method::GET, "/api/v1/version", Some("application/json"), None, false).await.ok()?;
+    if reply.status == 200 {
+        #[derive(Deserialize)]
+        struct Version {
+            version: String,
+            commit: Option<String>,
+        }
+        let body = reply.collect(64 * 1024).await.ok()??;
+        let said: Version = serde_json::from_slice(&body).ok()?;
+        return Some((short(&said.version), said.commit.filter(|commit| !commit.is_empty()).map(|commit| short(&commit))));
+    }
+    if reply.status != 404 {
+        return None;
+    }
+    drop(reply);
     let mut reply = client.send(http::Method::GET, "/metrics", None, None, false).await.ok()?;
     if reply.status != 200 {
         return None;
@@ -916,11 +938,10 @@ pub async fn release(client: &Client) -> Option<(String, Option<String>)> {
     let body = reply.collect(16 * 1024 * 1024).await.ok()??;
     let text = String::from_utf8_lossy(&body);
     let line = text.lines().find(|line| line.starts_with("siglake_query_build_info{"))?;
-    // A release is a few characters, and no more of a label is taken for one.
     let label = |name: &str| {
         let from = line.find(&format!("{name}=\""))? + name.len() + 2;
         let to = line[from..].find('"')? + from;
-        Some(line[from..to].chars().take(64).collect::<String>())
+        Some(short(&line[from..to]))
     };
     Some((label("version")?, label("commit").filter(|commit| !commit.is_empty())))
 }

@@ -214,6 +214,7 @@ fn a_readers_words_are_shown_and_nobody_elses() {
             ("400 Bad Request", "request", Kind::Request, 5),
             ("401 Unauthorized", "token", Kind::Token, 4),
             ("403 Forbidden", "token", Kind::Token, 4),
+            ("404 Not Found", "table", Kind::Table, 18),
             ("413 Payload Too Large", "size", Kind::Size, 6),
             ("504 Gateway Timeout", "time", Kind::Time, 7),
             ("507 Insufficient Storage", "memory", Kind::Memory, 9),
@@ -283,12 +284,33 @@ fn readiness_and_the_release_are_read_where_a_reader_says_them() {
         let fake = Fake::start(vec![reply(whole("200 OK", "text/html", "", "<html>ok</html>"))]).await;
         assert_eq!(ask::ready(&fake.client(None)).await.unwrap_err().kind, Kind::Reply);
 
-        let metrics = "# TYPE siglake_query_build_info gauge\nsiglake_query_build_info{version=\"1.0.1\",commit=\"d228566\"} 1\nsiglake_query_questions 4\n";
-        let fake = Fake::start(vec![reply(whole("200 OK", "text/plain", "", metrics))]).await;
-        assert_eq!(ask::release(&fake.client(None)).await, Some(("1.0.1".to_string(), Some("d228566".to_string()))));
-        let fake = Fake::start(vec![reply(whole("200 OK", "text/plain", "", "siglake_query_build_info{version=\"1.0.0\",commit=\"\"} 1\n"))]).await;
+        // A reader from 1.0.1 says its release at a path of its own.
+        let fake = Fake::start(vec![reply(whole("200 OK", "application/json", "", "{\"program\":\"siglake-query\",\"version\":\"1.0.1\",\"commit\":\"d58dda8\"}"))]).await;
+        assert_eq!(ask::release(&fake.client(None)).await, Some(("1.0.1".to_string(), Some("d58dda8".to_string()))));
+        assert_eq!(fake.requests().len(), 1);
+        assert!(fake.requests()[0].starts_with("GET /api/v1/version HTTP/1.1"), "{}", fake.requests()[0]);
+        for none in ["null", "\"\""] {
+            let fake = Fake::start(vec![reply(whole("200 OK", "application/json", "", &format!("{{\"program\":\"siglake-query\",\"version\":\"1.0.1\",\"commit\":{none}}}")))]).await;
+            assert_eq!(ask::release(&fake.client(None)).await, Some(("1.0.1".to_string(), None)), "{none}");
+        }
+        // A reply there that is not a reader's, or one the reader refuses with anything but that it has no such path: no release, and no second asking.
+        for not_one in [reply(whole("200 OK", "application/json", "", "{\"commit\":\"d58dda8\"}")), reply(whole("200 OK", "text/html", "", "<html>ok</html>")), reply(whole("503 Service Unavailable", "text/plain", "", "away"))] {
+            let fake = Fake::start(vec![not_one]).await;
+            assert_eq!(ask::release(&fake.client(None)).await, None);
+            assert_eq!(fake.requests().len(), 1);
+        }
+
+        // A reader of 1.0.0 has no such path, and says its release at /metrics.
+        let no_such_path = || reply(whole("404 Not Found", "application/json", "", "{\"error\":\"no such path\",\"kind\":\"request\"}"));
+        let metrics = "# TYPE siglake_query_build_info gauge\nsiglake_query_build_info{version=\"1.0.0\",commit=\"d228566\"} 1\nsiglake_query_questions 4\n";
+        let fake = Fake::start(vec![no_such_path(), reply(whole("200 OK", "text/plain", "", metrics))]).await;
+        assert_eq!(ask::release(&fake.client(None)).await, Some(("1.0.0".to_string(), Some("d228566".to_string()))));
+        assert!(fake.requests()[1].starts_with("GET /metrics HTTP/1.1"), "{}", fake.requests()[1]);
+        let fake = Fake::start(vec![no_such_path(), reply(whole("200 OK", "text/plain", "", "siglake_query_build_info{version=\"1.0.0\",commit=\"\"} 1\n"))]).await;
         assert_eq!(ask::release(&fake.client(None)).await, Some(("1.0.0".to_string(), None)));
-        let fake = Fake::start(vec![reply(whole("200 OK", "text/plain", "", "up 1\n"))]).await;
+        let fake = Fake::start(vec![no_such_path(), reply(whole("200 OK", "text/plain", "", "up 1\n"))]).await;
+        assert_eq!(ask::release(&fake.client(None)).await, None);
+        let fake = Fake::start(vec![no_such_path(), no_such_path()]).await;
         assert_eq!(ask::release(&fake.client(None)).await, None);
     });
 }

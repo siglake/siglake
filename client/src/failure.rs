@@ -135,6 +135,9 @@ impl Kind {
             "memory" => Kind::Memory,
             "catalog" => Kind::Catalog,
             "store" => Kind::Store,
+            // A reader from 1.0.1 says a table that is not there by a kind
+            // of its own (404), which is this client's kind of that name.
+            "table" => Kind::Table,
             _ => Kind::Failed,
         }
     }
@@ -293,7 +296,7 @@ mod tests {
 
     #[test]
     fn a_readers_words_are_kinds() {
-        for word in ["question", "token", "request", "size", "time", "busy", "memory", "catalog", "store"] {
+        for word in ["question", "token", "request", "size", "time", "busy", "memory", "catalog", "store", "table"] {
             assert_eq!(Kind::of_reader(word).name(), word);
         }
         assert_eq!(Kind::of_reader("failed"), Kind::Failed);

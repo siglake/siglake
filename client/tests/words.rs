@@ -68,22 +68,31 @@ fn status_shows_a_readers_words_on_a_line_each_and_a_short_piece_of_what_is_not_
     let not_ready = whole("503 Service Unavailable", "text/plain", "", &page);
     let metrics = whole("200 OK", "text/plain", "", &format!("siglake_query_build_info{{version=\"1.0.1{AWKWARD}\",commit=\"abc\u{1b}]0;title\u{7}\"}} 1\n"));
     let refusal = whole("401 Unauthorized", "application/json", "", &json!({"error": format!("no token {AWKWARD}"), "kind": "token"}).to_string());
-    let replies = || vec![reply(not_ready.clone()), reply(metrics.clone()), reply(refusal.clone())];
+    // A reader from 1.0.1 says its release at a path of its own, and a reader of 1.0.0, which has no such path,
+    // at /metrics: what either says is shown the same way.
+    let version = whole("200 OK", "application/json", "", &json!({"program": "siglake-query", "version": format!("1.0.1{AWKWARD}"), "commit": "abc\u{1b}]0;title\u{7}"}).to_string());
+    let no_such_path = whole("404 Not Found", "application/json", "", &json!({"error": "no such path", "kind": "request"}).to_string());
+    let replies = |of_1_0_0: bool| match of_1_0_0 {
+        false => vec![reply(not_ready.clone()), reply(version.clone()), reply(refusal.clone())],
+        true => vec![reply(not_ready.clone()), reply(no_such_path.clone()), reply(metrics.clone()), reply(refusal.clone())],
+    };
 
-    let fake = Fake::apart(replies());
-    let ran_text = ran(siglake(&["status", "--endpoint", &fake.url(), "--errors", "text"]), WAIT);
-    assert_eq!(ran_text.code, Some(16), "{ran_text:?}");
-    let out = ran_text.out();
-    assert!(fit_for_a_terminal(&out) && fit_for_a_terminal(&ran_text.err), "{out:?} {:?}", ran_text.err);
-    assert_eq!(out.lines().count(), 5, "a line each: {out}");
-    let ready = out.lines().find(|line| line.starts_with("ready ")).unwrap();
-    assert!(ready.starts_with("ready     no: upstream connect error \\u{1b}[2J") && ready.ends_with('…'), "{ready}");
-    assert!(ready.chars().count() < 260, "a short piece of it: {} characters", ready.chars().count());
-    assert!(out.contains("reader    1.0.1\\u{1b}[2J") && out.contains("(abc\\u{1b}]0;title\\u{7})"), "{out}");
-    assert!(out.contains("asking    refused without a token: no token \\u{1b}[2J"), "{out}");
-    assert!(ran_text.err.contains("is not ready: upstream connect error \\u{1b}[2J") && ran_text.err.len() < 600, "{:?}", ran_text.err);
+    for of_1_0_0 in [false, true] {
+        let fake = Fake::apart(replies(of_1_0_0));
+        let ran_text = ran(siglake(&["status", "--endpoint", &fake.url(), "--errors", "text"]), WAIT);
+        assert_eq!(ran_text.code, Some(16), "{ran_text:?}");
+        let out = ran_text.out();
+        assert!(fit_for_a_terminal(&out) && fit_for_a_terminal(&ran_text.err), "{out:?} {:?}", ran_text.err);
+        assert_eq!(out.lines().count(), 5, "a line each: {out}");
+        let ready = out.lines().find(|line| line.starts_with("ready ")).unwrap();
+        assert!(ready.starts_with("ready     no: upstream connect error \\u{1b}[2J") && ready.ends_with('…'), "{ready}");
+        assert!(ready.chars().count() < 260, "a short piece of it: {} characters", ready.chars().count());
+        assert!(out.contains("reader    1.0.1\\u{1b}[2J") && out.contains("(abc\\u{1b}]0;title\\u{7})"), "{out}");
+        assert!(out.contains("asking    refused without a token: no token \\u{1b}[2J"), "{out}");
+        assert!(ran_text.err.contains("is not ready: upstream connect error \\u{1b}[2J") && ran_text.err.len() < 600, "{:?}", ran_text.err);
+    }
 
-    let fake = Fake::apart(replies());
+    let fake = Fake::apart(replies(false));
     let ran_json = ran(siglake(&["status", "--json", "--endpoint", &fake.url(), "--errors", "json"]), WAIT);
     assert_eq!(ran_json.code, Some(16), "{ran_json:?}");
     assert!(fit_for_a_terminal(&ran_json.out()) && fit_for_a_terminal(&ran_json.err), "{:?} {:?}", ran_json.out(), ran_json.err);
