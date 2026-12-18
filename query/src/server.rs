@@ -58,6 +58,17 @@
 //! turn on a thread ([`crate::paced`]), and it is counted as under way
 //! until then.
 //!
+//! An asker need not take what it is sent. An answer sent in parts waits
+//! for its asker, two parts ahead and no more, and its question's time runs
+//! while it waits: when that is over the question is ended whether its
+//! asker is taking anything or not, by a task of its own on the threads
+//! that take requests ([`watched`]). The place it had among the questions
+//! there may be at once, the memory it held and its scans are given back
+//! then. What was made for the asker and why the answer ends wait for it
+//! [`Limits::taken`] longer, and then the connection is closed. A question
+//! given no time has no such end: it waits for its asker as long as the
+//! connection is open.
+//!
 //! Told to end (SIGTERM), the server takes no more connections, sends the
 //! answers that are under way, and ends: a reader holds nothing that is not
 //! in the store, so one can be taken away at any time.
@@ -96,6 +107,12 @@ const LEAVE: Duration = Duration::from_secs(30);
 /// say so, if the threads it is answered on have not: those say it when it
 /// is over, unless something has every one of them.
 pub const LATE: Duration = Duration::from_millis(100);
+
+/// How long what is left of a reply sent in parts waits for its asker once
+/// its question's time is over, before the connection is closed
+/// ([`Limits::taken`]). Nothing of the question is held meanwhile: the
+/// parts made and not taken, three at the most.
+pub const TAKEN: Duration = Duration::from_secs(30);
 
 /// What the endpoint has been asked.
 #[derive(Default)]
@@ -337,11 +354,14 @@ pub struct Limits {
     pub rows: Option<usize>,
     /// The most questions answered at once: one more is told to come back.
     pub at_once: Option<u64>,
+    /// How long after a question's time is over its asker has to take what
+    /// is left of a reply sent in parts ([`TAKEN`]).
+    pub taken: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), at_once: None }
+        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), at_once: None, taken: TAKEN }
     }
 }
 
@@ -444,20 +464,29 @@ impl<T> Future for Work<T> {
     }
 }
 
+/// A part of a reply sent as its rows are read, and whether the reply ends
+/// with it whatever is made after it.
+type Part = (Result<Frame<Bytes>, Cut>, bool);
+
+/// The connection a request came on, to be told to close: it is let go of
+/// then with whatever of a reply was not taken. Given to each request by
+/// what serves its connection ([`take`]).
+#[derive(Clone)]
+struct Closing(Arc<tokio::sync::Notify>);
+
 /// The parts of an answer sent as its rows are read, as they are made.
+///
+/// This is asked for a part when the connection has room to send one, and
+/// not otherwise: an asker that takes nothing is never asked on behalf of.
+/// So nothing that has to happen at a time is left to it. That a question's
+/// time is over is seen to by a task of its own, [`watched`].
 struct Parts {
-    taken: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, Cut>>,
+    taken: tokio::sync::mpsc::Receiver<Part>,
     /// The reading: ended when the reply is let go of, as it is when its
     /// asker has gone.
-    work: Work<()>,
-    /// When the question will have run [`LATE`] longer than it may, and
-    /// how long it may.
-    due: Option<(std::pin::Pin<Box<tokio::time::Sleep>>, Duration)>,
-    /// Whether the asker has been told why the answer ends short, which is
-    /// said once: by the reading, or here.
-    said_so: Arc<AtomicBool>,
-    served: Arc<Served>,
-    form: Form,
+    _work: Work<()>,
+    /// The watch on the question's time, ended with the reply.
+    watch: Option<tokio::task::JoinHandle<()>>,
     ended: bool,
 }
 
@@ -470,26 +499,80 @@ impl futures::Stream for Parts {
         if this.ended {
             return Poll::Ready(None);
         }
-        if let Poll::Ready(part) = this.taken.poll_recv(cx) {
-            return Poll::Ready(part);
+        match this.taken.poll_recv(cx) {
+            Poll::Ready(Some((part, last))) => {
+                this.ended = last || part.is_err();
+                Poll::Ready(Some(part))
+            }
+            Poll::Ready(None) => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
         }
-        // No part is made. Once the question's time is over and the
-        // reading has not said so, it is said here and the reading ended.
-        let Some((due, limit)) = this.due.as_mut() else { return Poll::Pending };
-        if due.as_mut().poll(cx).is_pending() {
-            return Poll::Pending;
+    }
+}
+
+impl Drop for Parts {
+    fn drop(&mut self) {
+        if let Some(watch) = &self.watch {
+            watch.abort();
         }
-        let limit = *limit;
-        this.due = None;
-        if this.said_so.swap(true, Relaxed) {
-            // The reading says it: its last part is on its way.
-            return Poll::Pending;
-        }
+    }
+}
+
+/// What a question whose answer is sent in parts is watched with, from its
+/// first part on, by the threads that take requests.
+struct Watch {
+    /// When the question will have run [`LATE`] longer than it may, and
+    /// how long it may.
+    due: (tokio::time::Instant, Duration),
+    /// Whether the question has been ended and its asker told how, which
+    /// is done once: by the reading, or by the watch.
+    said_so: Arc<AtomicBool>,
+    served: Arc<Served>,
+    form: Form,
+    /// Where the reading puts the parts, without keeping the reply open by
+    /// having it.
+    parts: tokio::sync::mpsc::WeakSender<Part>,
+    reading: tokio::task::AbortHandle,
+    closing: Option<Closing>,
+    taken: Duration,
+}
+
+/// The watch on the time of a question whose answer is sent in parts. A
+/// task of its own on the threads that take requests, because nothing else
+/// is certain to be run when the time is over: the reading may be waiting
+/// for a thread that questions have every one of, or for an asker that
+/// takes nothing to take a part, and the reply's stream is asked for a
+/// part only when the connection can send one.
+///
+/// When the time is over and the reading has not ended the question, it is
+/// ended here: counted, the reading let go of with the place, the memory
+/// and the scans it held, and why put after the parts already made, for an
+/// asker that takes them. [`Limits::taken`] after that, a reply that has
+/// not been taken to its end has its connection closed, whoever ended the
+/// question: by then nothing of the question is held but the parts not
+/// taken.
+async fn watched(watch: Watch) {
+    let Watch { due: (at, limit), said_so, served, form, parts, reading, closing, taken } = watch;
+    tokio::time::sleep_until(at).await;
+    if !said_so.swap(true, Relaxed) {
         let why = Unanswered::Time(limit);
-        this.served.count(&why);
-        this.work.0.abort();
-        this.ended = true;
-        Poll::Ready(Some(if this.form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) }))
+        served.count(&why);
+        // Held before the reading is ended, which would end the reply
+        // with it as an answer that is whole ends.
+        let parts = parts.upgrade();
+        reading.abort();
+        if let Some(parts) = parts {
+            let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
+            let _ = tokio::time::timeout(taken, parts.send((said, true))).await;
+        }
+    }
+    let Some(closed_at) = at.checked_add(taken) else { return };
+    tokio::time::sleep_until(closed_at).await;
+    if let Some(Closing(closing)) = closing {
+        closing.notify_one();
     }
 }
 
@@ -504,12 +587,13 @@ const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 /// is the last line, and an answer is whole only if its last line counts
 /// its rows. The other forms have no place for it: the reply ends short,
 /// and an answer is whole only if its reply ended as HTTP ends a body.
-async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool) -> Response<Body> {
+async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool, closing: Option<Closing>) -> Response<Body> {
     let (engine, served) = (endpoint.engine.clone(), endpoint.served.clone());
     let (head, begun) = tokio::sync::oneshot::channel::<Result<(), Unanswered>>();
     // The parts wait in the reader for the asker to take them: no more
     // than two of them, and the reading waits with them.
-    let (parts, taken) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Cut>>(2);
+    let (parts, taken) = tokio::sync::mpsc::channel::<Part>(2);
+    let for_the_watch = parts.downgrade();
     let counted = served.clone();
     // When the threads that take requests say that the time is over, if
     // the reading has not.
@@ -533,7 +617,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         };
         // An asker who has gone takes no part, and the reading is ended
         // with the reply that is let go of then.
-        if head.send(Ok(())).is_err() || (!first.is_empty() && parts.send(Ok(Frame::data(first))).await.is_err()) {
+        if head.send(Ok(())).is_err() || (!first.is_empty() && parts.send((Ok(Frame::data(first)), false)).await.is_err()) {
             return;
         }
         let read = loop {
@@ -546,7 +630,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                 // A Parquet file's rows wait until they make a row group.
                 Ok(part) if part.is_empty() => {}
                 Ok(part) => {
-                    if parts.send(Ok(Frame::data(part))).await.is_err() {
+                    if parts.send((Ok(Frame::data(part)), false)).await.is_err() {
                         return;
                     }
                 }
@@ -557,7 +641,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         let stats = rows.stats(&engine);
         match read.and_then(|()| written.end(rows.rows, rows.truncated, &stats).map_err(Unanswered::Failed)) {
             Ok(last) => {
-                if !last.is_empty() && parts.send(Ok(Frame::data(last))).await.is_err() {
+                if !last.is_empty() && parts.send((Ok(Frame::data(last)), false)).await.is_err() {
                     return;
                 }
                 if after {
@@ -567,7 +651,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                     if let Ok(stats) = hyper::header::HeaderValue::from_str(&stats.to_string()) {
                         said.insert("siglake-stats", stats);
                     }
-                    if parts.send(Ok(Frame::trailers(said))).await.is_err() {
+                    if parts.send((Ok(Frame::trailers(said)), true)).await.is_err() {
                         return;
                     }
                 }
@@ -577,7 +661,11 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             Err(why) if !saying.swap(true, Relaxed) => {
                 counted.count(&why);
                 let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
-                let _ = parts.send(said).await;
+                // The question is ended, and what it held is given back,
+                // before its asker has taken why: an asker that takes
+                // nothing holds no place by it.
+                drop((question, rows));
+                let _ = parts.send((said, true)).await;
             }
             Err(_) => {}
         }
@@ -592,8 +680,9 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         Ok(Ok(())) => {
             let response = Response::builder().status(StatusCode::OK).header("content-type", form.content_type());
             let response = if after { response.header("trailer", SAID_AFTER) } else { response };
-            let due = due.map(|(at, limit)| (Box::pin(tokio::time::sleep_until(at)), limit));
-            response.body(StreamBody::new(Parts { taken, work, due, said_so, served, form, ended: false }).boxed_unsync()).expect("a response")
+            // From here on the time is watched by a task of its own: see [`watched`].
+            let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, reading: work.0.abort_handle(), closing, taken: endpoint.limits.taken })));
+            response.body(StreamBody::new(Parts { taken, _work: work, watch, ended: false }).boxed_unsync()).expect("a response")
         }
         Ok(Err(why)) => {
             served.count(&why);
@@ -647,6 +736,7 @@ where
     let Endpoint { engine, served, tokens, ready_unread, limits, .. } = endpoint.as_ref();
     let (engine, served) = (engine.clone(), served.clone());
     let path = request.uri().path().to_string();
+    let closing = request.extensions().get::<Closing>().cloned();
     Ok(match (request.method(), path.as_str()) {
         (&Method::GET, "/readyz") if *ready_unread || engine.tables_read() => reply(StatusCode::OK, "text/plain", "ok\n".into()),
         (&Method::GET, "/readyz") => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "reading the tables, or waiting for the catalog\n".into()),
@@ -752,7 +842,7 @@ where
                 return Ok(response);
             };
             if form != Form::Whole {
-                return Ok(streamed(&endpoint, question, asked, form, after).await);
+                return Ok(streamed(&endpoint, question, asked, form, after, closing).await);
             }
             // One whose asker has gone is ended with the request, which is
             // let go of then. One that has run as long as it may is told so
@@ -852,9 +942,21 @@ async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::
         };
         let (endpoint, watcher) = (endpoint.clone(), open.watcher());
         tokio::spawn(async move {
-            let service = service_fn(move |request: Request<Incoming>| handle(endpoint.clone(), request));
+            // A request is given the means to have its connection closed:
+            // see [`watched`].
+            let closing = Closing(Arc::new(tokio::sync::Notify::new()));
+            let told = closing.clone();
+            let service = service_fn(move |mut request: Request<Incoming>| {
+                request.extensions_mut().insert(told.clone());
+                handle(endpoint.clone(), request)
+            });
             let builder = Builder::new(TokioExecutor::new());
-            let _ = watcher.watch(builder.serve_connection(TokioIo::new(stream), service)).await;
+            tokio::select! {
+                _ = watcher.watch(builder.serve_connection(TokioIo::new(stream), service)) => {}
+                // Let go of as it is, with what of a reply its asker did
+                // not take: the connection is closed.
+                _ = closing.0.notified() => {}
+            }
         });
     }
     // No more connections are taken; each open one is closed once the
@@ -1546,6 +1648,91 @@ mod tests {
         }
         let metrics = over_the_wire(at, get("/metrics"));
         assert!(metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 3\n") && metrics.contains("siglake_query_questions_out_of_time 0\n"), "{metrics}");
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_no_part_of_which_is_taken_ends_with_its_questions_time() {
+        let limit = Duration::from_millis(400);
+        let endpoint = endpoint(Limits { time: Some(limit), ..Limits::default() });
+        let asked = || Request::post("/api/v1/sql").header("accept", "application/x-ndjson").body(Full::new(Bytes::from(r#"{"query": "select value from generate_series(1, 1000000000000)"}"#))).unwrap();
+        let began = Instant::now();
+        let response = handle(endpoint.clone(), asked()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        // No part is asked for, as none is of an asker that takes nothing. The question has
+        // its place until its time is over, and no longer than a tenth of a second after.
+        assert_eq!(metric(&endpoint, "siglake_query_questions_under_way"), 1);
+        while metric(&endpoint, "siglake_query_questions_under_way") > 0 {
+            assert!(began.elapsed() < limit + LATE + Duration::from_millis(700), "under way {:?} after it began", began.elapsed());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(began.elapsed() >= limit, "{:?}", began.elapsed());
+        let counted = |endpoint: &Endpoint| ["siglake_query_questions", "siglake_query_questions_failed", "siglake_query_questions_out_of_time"].map(|name| metric(endpoint, name));
+        assert_eq!(counted(&endpoint), [1, 1, 1]);
+        // An asker that takes the reply after all has the parts made before, whole, and then why it ends.
+        let mut reply = String::new();
+        while let Some(frame) = body.frame().await {
+            reply.push_str(std::str::from_utf8(&frame.unwrap().into_data().unwrap()).unwrap());
+        }
+        let lines: Vec<Value> = reply.lines().map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{err}: {line}"))).collect();
+        let (last, before) = lines.split_last().unwrap();
+        assert_eq!(last["kind"], "time", "{last}");
+        assert!(last["error"].as_str().unwrap().contains("after 400 ms"), "{last}");
+        let rows: Vec<&Value> = before.iter().filter_map(|line| line.get("rows")).flat_map(|rows| rows.as_array().unwrap()).collect();
+        assert_eq!(before[0], json!({"columns": ["value"]}));
+        assert!(rows.len() > 1000 && rows.iter().zip(1i64..).all(|(row, value)| row["value"] == value), "{} rows before it", rows.len());
+        assert_eq!(counted(&endpoint), [1, 1, 1]);
+        // One whose reply is let go of untaken, as when its asker goes, is ended then.
+        let response = handle(endpoint.clone(), asked()).await.unwrap();
+        assert_eq!(metric(&endpoint, "siglake_query_questions_under_way"), 1);
+        drop(response);
+        settled(&endpoint).await;
+        assert_eq!(counted(&endpoint), [2, 2, 1]);
+    }
+
+    #[test]
+    fn an_asker_that_takes_nothing_of_an_answer_is_let_go_of_when_the_time_is_over() {
+        use std::io::{Read, Write};
+        let (limit, taken) = (Duration::from_millis(1000), Duration::from_millis(500));
+        let (at, questions) = served_on(2, Limits { at_once: Some(1), time: Some(limit), taken, ..Limits::default() });
+        let forms = ["application/x-ndjson", "text/csv", "application/vnd.apache.arrow.stream", "application/vnd.apache.parquet"];
+        for (asked, accept) in forms.into_iter().enumerate() {
+            // An answer of many times what a connection holds unread, asked for and not read.
+            let mut asker = std::net::TcpStream::connect(at).unwrap();
+            asker.write_all(post(accept, r#"{"query": "select value, value * 3 as thrice from generate_series(1, 1000000000000)"}"#).replace("connection: close\r\n", "").as_bytes()).unwrap();
+            let began = Instant::now();
+            while !under_way(at, 1) {
+                assert!(began.elapsed() < Duration::from_millis(500), "{accept}: the question was not taken");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // It has the one place there is, and another asker is told to come back,
+            let other = over_the_wire(at, post("application/json", r#"{"query": "select 8 as eight"}"#));
+            assert!(began.elapsed() > limit || (other.starts_with("HTTP/1.1 503") && other.contains(r#""kind":"busy""#)), "{accept}: {other}");
+            // until its time is over, and no longer than a tenth of a second after.
+            while !under_way(at, 0) {
+                assert!(began.elapsed() < limit + LATE + Duration::from_millis(700), "{accept}: under way {:?} after it began, with its asker taking nothing", began.elapsed());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(began.elapsed() >= limit, "{accept}: {:?}", began.elapsed());
+            // Another asker is answered then,
+            let other = over_the_wire(at, post("application/json", r#"{"query": "select 8 as eight"}"#));
+            assert!(other.starts_with("HTTP/1.1 200") && other.contains(r#""eight":8"#), "{accept}: {other}");
+            let metrics = over_the_wire(at, get("/metrics"));
+            assert!(metrics.contains(&format!("siglake_query_questions_out_of_time {}\n", asked + 1)), "{accept}: {metrics}");
+            // and the connection is closed by the reader once what was left has waited as long
+            // as it may: the asker that reads at last finds a reply that is not whole, and its end.
+            std::thread::sleep((limit + LATE + taken + Duration::from_millis(300)).saturating_sub(began.elapsed()));
+            asker.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let (mut reply, reading) = (Vec::new(), Instant::now());
+            let read = asker.read_to_end(&mut reply);
+            assert!(reading.elapsed() < Duration::from_secs(5), "{accept}: the connection was not closed: {read:?} after {:?}", reading.elapsed());
+            assert!(reply.starts_with(b"HTTP/1.1 200") && !reply.ends_with(b"0\r\n\r\n"), "{accept}: a reply of {} bytes that ends as a whole one does", reply.len());
+        }
+        // Each was a question that ended out of time, and each of the others one that was answered.
+        let metrics = over_the_wire(at, get("/metrics"));
+        let asked = forms.len();
+        assert!(metrics.contains(&format!("siglake_query_questions_failed {asked}\n")) && metrics.contains(&format!("siglake_query_questions {}\n", asked * 2)), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 

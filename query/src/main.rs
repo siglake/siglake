@@ -493,6 +493,7 @@ fn main() -> Result<()> {
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
                 rows: (max_rows > 0).then_some(max_rows),
                 at_once: None,
+                taken: siglake_query::server::TAKEN,
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
             if !no_program_read {
