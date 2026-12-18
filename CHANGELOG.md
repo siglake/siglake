@@ -18,6 +18,9 @@
   for the compressing. On a slower volume the log held more and the gain
   is larger. `siglake_wire_bytes_in` counts a JSON request's body as it
   arrived, where it counted the protobuf's length.
+- **The Collector's OTel-Arrow exporter is among the senders checked**
+  (`scripts/senders_check.sh`): told there is no Arrow here, it sends OTLP
+  over gRPC by itself, and its rows are the other exporters' rows.
 - **What is mended inside records is counted for each table.** A server of
   several tables says of each what it says of itself:
   `siglake_table_repaired_text`, `siglake_table_repaired_cut` and

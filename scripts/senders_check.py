@@ -6,9 +6,11 @@ the tables are asked:
 
   each exporter's workspace holds what the Collector says it sent that
     exporter, and the Collector says none failed
-  the four workspaces the Collector fed with the same batches (protobuf
-    with gzip, JSON, protobuf with zstd, gRPC) hold the same rows, column
-    for column
+  the five workspaces the Collector fed with the same batches (protobuf
+    with gzip, JSON, protobuf with zstd, gRPC, the OTel-Arrow exporter)
+    hold the same rows, column for column
+  the OTel-Arrow exporter said it found no Arrow service here, and what
+    it sent arrived all the same: as OTLP/gRPC, which it goes back to
   what telemetrygen sent the server by itself, over gRPC and over HTTP, is
     as many rows as the same commands gave the Collector
   a span's parent is a span of its trace; a histogram's buckets add up to
@@ -21,9 +23,11 @@ import hashlib, json, pathlib, re, sys, time, urllib.error, urllib.request
 label, ASK, directory = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
 n_traces, n_logs, n_metrics = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
 results = sys.argv[7]
-EXPORTERS = {"otlphttp/proto": "p", "otlphttp/json": "j", "otlphttp/zstd": "z", "otlp/grpc": "g", "otlphttp/host": "h"}
+EXPORTERS = {"otlphttp/proto": "p", "otlphttp/json": "j", "otlphttp/zstd": "z", "otlp/grpc": "g", "otelarrow/arrow": "a", "otlphttp/host": "h"}
+# The workspaces the Collector feeds the same batches.
+FED = "pjzga"
 HOW = {"p": "the Collector, OTLP/HTTP as protobuf with gzip", "j": "the Collector, OTLP/HTTP as JSON", "z": "the Collector, OTLP/HTTP as protobuf with zstd",
-       "g": "the Collector, OTLP/gRPC", "d": "telemetrygen by itself, OTLP/gRPC", "e": "telemetrygen by itself, OTLP/HTTP", "h": "the Collector's host metrics, OTLP/HTTP"}
+       "g": "the Collector, OTLP/gRPC", "a": "the Collector, the OTel-Arrow exporter gone back to OTLP/gRPC", "d": "telemetrygen by itself, OTLP/gRPC", "e": "telemetrygen by itself, OTLP/HTTP", "h": "the Collector's host metrics, OTLP/HTTP"}
 KINDS = {"spans": "traces", "log_records": "logs", "metric_points": "metrics"}
 items, wrong = [], []
 
@@ -87,13 +91,17 @@ expect("the Collector says no export failed and none was refused a place in its 
 log = (directory / "collector.log").read_text(errors="replace").splitlines() if (directory / "collector.log").exists() else []
 errors = [line for line in log if "\terror\t" in line or '"level":"error"' in line]
 expect("and its log has no error", not errors, errors[:3])
+# A server that has no Arrow service answers the exporter's stream with "not found": the exporter says so and
+# sends OTLP over the same connection. Were it to give up instead, its workspace below would hold nothing.
+arrow = [line for line in log if "otelarrow/arrow" in line and ("arrow is not supported" in line or "downgrading to standard OTLP" in line)]
+expect("the OTel-Arrow exporter says there is no Arrow here and that it goes on as OTLP", bool(arrow), [line[:300] for line in log if "otelarrow" in line][:3])
 
 # ---------------------------------------------------------------- each workspace holds what it was sent
 held = {}
 deadline = time.time() + 120
-for workspace in "pjzgde":
+for workspace in FED + "de":
     for table in ("logs", "traces", "metrics"):
-        want = said.get(("exporter_sent", table, next((e for e, w in EXPORTERS.items() if w == workspace), ""))) if workspace in "pjzg" else accepted[table]
+        want = said.get(("exporter_sent", table, next((e for e, w in EXPORTERS.items() if w == workspace), ""))) if workspace in FED else accepted[table]
         got = counted(workspace, table)
         while got != want and time.time() < deadline:
             time.sleep(1)
@@ -102,14 +110,14 @@ for workspace in "pjzgde":
         expect(f"{HOW[workspace]}: {table} holds what was sent ({want})", want is not None and got == want and want > 0, {"sent": want, "held": got})
 for table in ("logs", "traces", "metrics"):
     expect(f"the Collector sent each exporter all it accepted of {table}",
-           all(said.get(("exporter_sent", table, exporter)) == accepted[table] for exporter, w in EXPORTERS.items() if w in "pjzg"),
+           all(said.get(("exporter_sent", table, exporter)) == accepted[table] for exporter, w in EXPORTERS.items() if w in FED),
            {exporter: said.get(("exporter_sent", table, exporter)) for exporter in EXPORTERS})
 
-# ---------------------------------------------------------------- the four hold the same rows
+# ---------------------------------------------------------------- the five hold the same rows
 digests, first = {}, {}
 for table in ("logs", "traces", "metrics"):
     kept = {}
-    for workspace in "pjzg":
+    for workspace in FED:
         rows = rows_of(workspace, table)
         if rows is None:
             kept[workspace] = None
@@ -118,7 +126,7 @@ for table in ("logs", "traces", "metrics"):
         kept[workspace] = lines
         digests[f"{workspace}.{table}"] = hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
     base = kept["p"]
-    for workspace in "jzg":
+    for workspace in FED[1:]:
         same = base is not None and kept[workspace] == base
         differing = None
         if not same and base is not None and kept[workspace] is not None:

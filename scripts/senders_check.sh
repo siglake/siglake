@@ -6,15 +6,17 @@
 # the OpenTelemetry project's load generator, telemetrygen, each from the
 # project's own image, send logs, spans and metric points to a server here:
 #
-#   through the Collector, the same batches by four exporters at once, each
+#   through the Collector, the same batches by five exporters at once, each
 #     to a workspace of its own: OTLP/HTTP as protobuf with gzip (<label>p),
 #     OTLP/HTTP as JSON (<label>j), OTLP/HTTP as protobuf with zstd
-#     (<label>z) and OTLP/gRPC (<label>g)
+#     (<label>z), OTLP/gRPC (<label>g) and the OTel-Arrow exporter
+#     (<label>a), which asks for an Arrow stream, is told there is none
+#     here and is to go on as OTLP/gRPC by itself
 #   telemetrygen by itself, over gRPC (<label>d) and over HTTP (<label>e)
 #   the Collector's own host metrics, as real gauges and sums (<label>h)
 #
 # scripts/senders_check.py then asks the tables: every exporter's workspace
-# holds what the Collector says it sent that exporter, the four hold the
+# holds what the Collector says it sent that exporter, the five hold the
 # same rows, a span's parent is in its trace, and the Collector reports no
 # failed export. The line appended to /data/results/senders-check.jsonl has
 # "same" true when all was so; the tables are then taken out of the catalog
@@ -41,7 +43,7 @@ done
 mkdir -p "$D/wal" "$D/scratch"
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 ROOT="file://$D/tables"
-for w in p j z g d e h; do "$S" make-workspace "$L$w" --tables-root "$ROOT" > /dev/null || { echo "workspace $L$w could not be made"; exit 1; }; done
+for w in p j z g a d e h; do "$S" make-workspace "$L$w" --tables-root "$ROOT" > /dev/null || { echo "workspace $L$w could not be made"; exit 1; }; done
 "$S" serve --listen "0.0.0.0:$PORT" --sink null --tables-root "$ROOT" --max-tables 32 --wal-dir "$D/wal" --scratch-dir "$D/scratch" > "$D/server.log" 2>&1 &
 PS=$!
 "$Q" serve --listen "$ASK" --follow-ms 500 > "$D/reader.log" 2>&1 &
@@ -75,6 +77,7 @@ $(exporter otlphttp/proto "http://host.docker.internal:$PORT" "${L}p" "")
 $(exporter otlphttp/json "http://host.docker.internal:$PORT" "${L}j" "    encoding: json")
 $(exporter otlphttp/zstd "http://host.docker.internal:$PORT" "${L}z" "    compression: zstd")
 $(exporter otlp/grpc "host.docker.internal:$PORT" "${L}g" "    tls: {insecure: true}")
+$(exporter otelarrow/arrow "host.docker.internal:$PORT" "${L}a" "    tls: {insecure: true}")
 $(exporter otlphttp/host "http://host.docker.internal:$PORT" "${L}h" "")
 service:
   telemetry:
@@ -85,9 +88,9 @@ service:
             exporter:
               prometheus: {host: 0.0.0.0, port: 8888}
   pipelines:
-    traces: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc]}
-    logs: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc]}
-    metrics: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc]}
+    traces: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc, otelarrow/arrow]}
+    logs: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc, otelarrow/arrow]}
+    metrics: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc, otelarrow/arrow]}
     metrics/host: {receivers: [hostmetrics], processors: [batch], exporters: [otlphttp/host]}
 YAML
 sudo docker network create "$NET" > /dev/null || { echo "no network"; kill "$PS" "$PQ"; exit 1; }
@@ -129,6 +132,6 @@ python3 "$HERE/senders_check.py" "$L" "$ASK" "$D" "$N_TRACES" "$N_LOGS" "$N_METR
 sudo docker rm -f "$COL" > /dev/null 2>&1; sudo docker network rm "$NET" > /dev/null 2>&1
 kill -TERM "$PQ" "$PS" 2>/dev/null; wait "$PQ" "$PS" 2>/dev/null
 grep -ciE 'panic' "$D/server.log" "$D/reader.log" | sed "s/^/$L panics in /"
-for w in p j z g d e h; do for t in logs traces metrics; do "$S" catalog forget "$L$w.$t" > /dev/null 2>&1; done; done
+for w in p j z g a d e h; do for t in logs traces metrics; do "$S" catalog forget "$L$w.$t" > /dev/null 2>&1; done; done
 if tail -n 1 "$R/senders-check.jsonl" | grep -q '"same": true'; then python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$D"; fi
 echo "SENDERS-CHECK-DONE $L $(date -u +%H:%M:%S)"

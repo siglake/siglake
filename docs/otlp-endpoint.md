@@ -306,6 +306,21 @@ the gauges and sums they are. `telemetrygen` by itself, over gRPC
 (`--otlp-header 'siglake-workspace="acme"'`) and over HTTP (`--otlp-http`),
 left the same counts.
 
+The Collector's OTel-Arrow exporter was a fifth beside the four, against
+the server of 1.0.1:
+
+```yaml
+  otelarrow/arrow:                   # there is no Arrow here: it goes on as OTLP/gRPC
+    endpoint: siglake:4318
+    headers: {siglake-workspace: acme}
+    tls: {insecure: true}
+```
+
+It asks for an Arrow stream, is answered that there is none, says so in its
+log ("arrow is not supported", as information, not as an error) and sends
+OTLP over gRPC from then on by itself. Its workspace held the same rows in
+every column as the other four.
+
 One thing of the sender's own to know when counting: `telemetrygen` sends
 spans through the SDK's queue, and told not to pace itself (`--rate 0`) it
 delivered 1,074 to 1,674 of 2,000 traces, to the Collector as to the
@@ -313,6 +328,8 @@ server. Paced at 400 traces a second it delivered every one.
 
 ## Not there yet
 
+- OTLP's Arrow protocol (OTel-Arrow) as a way in: its exporter is told
+  there is none and sends OTLP, as above.
 - For a request sent as protobuf, the refusal's body as the protobuf
   `Status` message the OTLP specification asks for: it is a line of text,
   and the status says what a sender needs. A request sent as JSON has it.
