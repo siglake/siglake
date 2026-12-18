@@ -57,6 +57,8 @@ zstd = "0.13"
 # with-serde: the OpenTelemetry project's own JSON encoding of a request, which the tests of src/otlp_json.rs read.
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "metrics", "with-serde"] }
 prost = "0.14"
+# test-util: a clock a test holds still, for the tests of src/sink.rs that are about times.
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 opt-level = 3

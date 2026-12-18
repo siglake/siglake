@@ -25,6 +25,8 @@ use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutPaylo
 use parquet::file::metadata::ParquetMetaData;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+// The clock the names written again are kept by ([`Rewrites`]): the system's, which a test can hold still.
+use tokio::time::Instant as Moment;
 
 use crate::index::FileSummary;
 use crate::metrics::Metrics;
@@ -284,7 +286,7 @@ struct Name {
 struct Known {
     /// When the store last answered a write of the name, or was last given
     /// up waiting for.
-    last: Option<Instant>,
+    last: Option<Moment>,
     /// What the name held when this handle last wrote or read it. `None`:
     /// nothing.
     there: Option<UpdateVersion>,
@@ -315,7 +317,7 @@ struct Owed {
     asked: Asked,
     /// Since when the store owes it an answer: a send of it failed then.
     /// `None`: it was put off, and has not been sent.
-    since: Option<Instant>,
+    since: Option<Moment>,
 }
 
 /// How far apart two writes of such a name are kept.
@@ -492,7 +494,7 @@ impl Rewrites {
                 let read = match within(answer, self.read(key)).await {
                     Ok(read) => read,
                     Err(err) => {
-                        known.last = Some(Instant::now());
+                        known.last = Some(Moment::now());
                         return Err(err);
                     }
                 };
@@ -516,7 +518,7 @@ impl Rewrites {
                                 match has {
                                     Ok(has) => has,
                                     Err(err) => {
-                                        known.last = Some(Instant::now());
+                                        known.last = Some(Moment::now());
                                         return Err(object_store::Error::Generic { store: "rewrite", source: format!("whether the table has version {holds}: {err:#}").into() });
                                     }
                                 }
@@ -541,7 +543,7 @@ impl Rewrites {
                     let version = UpdateVersion::from(put);
                     // A store that says nothing of what it wrote: the name is read before the next.
                     let said = version.version.is_some() || version.e_tag.is_some();
-                    (known.last, known.look) = (Some(Instant::now()), met || !said);
+                    (known.last, known.look) = (Some(Moment::now()), met || !said);
                     (known.there, known.mine) = (Some(version.clone()), Some(version));
                     return Ok(());
                 }
@@ -554,12 +556,12 @@ impl Rewrites {
                     if too_many(&err) {
                         COUNTED.refused_for_too_many.fetch_add(1, Relaxed);
                     }
-                    (known.last, known.look) = (Some(Instant::now()), true);
+                    (known.last, known.look) = (Some(Moment::now()), true);
                     return Err(err);
                 }
             }
         }
-        known.last = Some(Instant::now());
+        known.last = Some(Moment::now());
         Err(refused.expect("a write refused twice"))
     }
 
@@ -568,7 +570,7 @@ impl Rewrites {
     /// was not sent. The newest stays: one asked now takes the place of
     /// what waits unless that is of a later version, and one that failed
     /// gives way to any of its version or a later one asked since.
-    fn put_off(self: &Arc<Self>, store: &Store, key: &StorePath, asked: Asked, since: Option<Instant>) {
+    fn put_off(self: &Arc<Self>, store: &Store, key: &StorePath, asked: Asked, since: Option<Moment>) {
         COUNTED.put_off.fetch_add(1, Relaxed);
         let mut names = self.names.lock().expect("the names written again");
         let name = names.entry(key.clone()).or_default();
@@ -623,7 +625,7 @@ impl Rewrites {
                 }
                 if writer.of.send(&store, &writer.key, &owed.asked, &mut known, Some(REWRITE_ANSWER)).await.is_err() {
                     // Owed still, unless one as new was asked meanwhile.
-                    let since = owed.since.or(Some(Instant::now()));
+                    let since = owed.since.or(Some(Moment::now()));
                     let mut names = writer.of.names.lock().expect("the names written again");
                     let name = names.get_mut(&writer.key).expect("a name with a writer");
                     if name.waiting.as_ref().is_none_or(|waiting| waiting.asked.version.of < owed.asked.version.of) {
@@ -665,8 +667,8 @@ const REWRITES_SETTLE: Duration = Duration::from_secs(10);
 /// most: for a process that has committed and is about to end, which would
 /// else leave such a name saying the version before its last.
 pub async fn rewrites_settled() {
-    let until = Instant::now() + REWRITES_SETTLE;
-    while REWRITES_WAITING.load(Relaxed) > 0 && Instant::now() < until {
+    let until = Moment::now() + REWRITES_SETTLE;
+    while REWRITES_WAITING.load(Relaxed) > 0 && Moment::now() < until {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -870,7 +872,7 @@ impl Store {
             Ok(Ok(put)) => {
                 let version = UpdateVersion::from(put);
                 let said = version.version.is_some() || version.e_tag.is_some();
-                (known.last, known.look) = (Some(Instant::now()), !said);
+                (known.last, known.look) = (Some(Moment::now()), !said);
                 (known.there, known.mine) = (Some(version.clone()), Some(version));
                 return Ok(());
             }
@@ -889,12 +891,12 @@ impl Store {
                 if too_many(err) {
                     COUNTED.refused_for_too_many.fetch_add(1, Relaxed);
                 }
-                known.last = Some(Instant::now());
+                known.last = Some(Moment::now());
                 known.last
             }
             None => {
                 COUNTED.late.fetch_add(1, Relaxed);
-                known.last = Some(Instant::now());
+                known.last = Some(Moment::now());
                 known.last
             }
         };
@@ -1313,7 +1315,9 @@ mod tests {
     }
 
     /// The tests of names put off share one count of them, and go one at a
-    /// time.
+    /// time. Each runs on a clock held still (`start_paused`), which moves
+    /// to the next time anything waits for when nothing else can run: what
+    /// they say of times is so on a machine however busy.
     fn one_at_a_time() -> &'static tokio::sync::Mutex<()> {
         static ONE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
         ONE.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -1460,7 +1464,7 @@ mod tests {
     /// A handle's first write of a name reads it and then writes it; every
     /// write after is one request, as any object's is, and of writes asked
     /// for too soon only the newest is sent.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_single_writer_sends_one_request_a_write() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1500,7 +1504,7 @@ mod tests {
 
     /// A write of such a name that the store does not take is not waited
     /// for, and is there a little later: the last one asked for.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_name_the_store_would_not_write_is_written_a_little_later() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1524,7 +1528,7 @@ mod tests {
 
     /// Two writes of such a name are kept apart, the store taking both: the
     /// first is there at once, the second a little later.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn two_writes_of_a_name_are_kept_apart() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1550,7 +1554,7 @@ mod tests {
     /// A write put off that is slow on its way does not land over a newer
     /// one of the same handle: the newer waits for it, and is what the name
     /// holds in the end.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_slow_write_put_off_does_not_land_over_a_newer_one() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1577,7 +1581,7 @@ mod tests {
     /// time on its way, given up by the commit that sent it, lands after a
     /// newer write of the other: the store refuses it, and the name keeps
     /// the newer.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_late_write_does_not_land_over_anothers_newer_one() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1608,7 +1612,7 @@ mod tests {
     /// its last, and the other's newer one is there before it is sent. The
     /// store refuses it for what the other wrote, the one reads the name,
     /// and leaves it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_write_put_off_does_not_land_over_anothers_newer_one() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1637,7 +1641,7 @@ mod tests {
 
     /// A write put off that the store refuses for there being too many is
     /// owed: it is sent again when the name's time has come, and lands.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_write_refused_for_too_many_is_sent_again() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1657,7 +1661,7 @@ mod tests {
 
     /// One that the store takes no send of is given up after a time, and
     /// counted; the next commit's is sent as any is.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_write_the_store_never_takes_is_given_up_and_counted() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1685,7 +1689,7 @@ mod tests {
     /// A commit does not wait for a write of such a name that the store is
     /// slow to answer: the task has it from then, and the slow request,
     /// landing later, changes nothing.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_commit_does_not_wait_for_a_slow_write() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1696,7 +1700,7 @@ mod tests {
         apart().await;
         let before = rewrites_counted();
         by.next.lock().unwrap().push_back(Next::Late(Duration::from_millis(600)));
-        let began = Instant::now();
+        let began = Moment::now();
         write(&store, &key, 2).await.unwrap();
         assert!(began.elapsed() < Duration::from_millis(300), "{:?}", began.elapsed());
         settling(async {}).await;
@@ -1714,7 +1718,7 @@ mod tests {
     /// A name found holding a later version is left where the table has
     /// that version, and written over where it has not: it was left there
     /// by a table that is gone.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_name_left_by_a_table_that_is_gone_is_written_over() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
@@ -1739,7 +1743,7 @@ mod tests {
     /// Writes that are waited for keep to the same condition: an older one
     /// is not written over a newer one of another program, and one that the
     /// store refuses for another's is sent again over what is there.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_write_waited_for_keeps_to_the_same_condition() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
