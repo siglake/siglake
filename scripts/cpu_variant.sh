@@ -31,11 +31,13 @@ PAYLOAD=/data/payloads/hard1b.zstd.otlp
 [[ -r "$PAYLOAD" ]] || { echo "CPU-VARIANT-FAILED no payload file $PAYLOAD"; exit 1; }
 PROGRAMS="$(scripts/release_programs.sh "$V")" || { echo "CPU-VARIANT-FAILED the programs of $V could not be fetched"; exit 1; }
 eval "$PROGRAMS"
-REL="$SIGLAKE_BIN"; REL_Q="$SIGLAKE_QUERY_BIN"
+REL="$SIGLAKE_BIN"
 VAR="/data/target-$STEM/release/siglake"; VAR_Q="/data/target-$STEM-query/release/siglake-query"
 ( RUSTFLAGS="-C target-cpu=$CPU" CFLAGS="-DMI_ENABLE_LARGE_PAGES=0 $CFLAG" CARGO_TARGET_DIR="/data/target-$STEM" cargo build --release --locked 2>&1 | tail -n 2 )
 ( cd query && RUSTFLAGS="-C target-cpu=$CPU" CFLAGS="-DMI_ENABLE_LARGE_PAGES=0 $CFLAG" CARGO_TARGET_DIR="/data/target-$STEM-query" cargo build --release --locked 2>&1 | tail -n 2 )
 [[ -x "$VAR" && -x "$VAR_Q" ]] || { echo "CPU-VARIANT-FAILED the variant did not build"; exit 1; }
+# Beside the variant's siglake, where its `query` looks for the reader's program.
+ln -sf "$VAR_Q" "${VAR%/*}/siglake-query"
 echo "CPU-VARIANT $STEM: $("$REL" --version) against $("$VAR" --version) built for $CPU $(date -u +%H:%M:%S)"
 export OLD_WAIT=1
 FIRST=""
@@ -63,7 +65,7 @@ ask() {  # ask <label stem> <table> <more for hippo_bench.py>
     for arm in "meta=--keep-no-data" "kept="; do
       name="${arm%%=*}"; args="${arm#*=}"
       for reader in $READERS; do
-        Q="$VAR_Q"; [[ "$reader" == r ]] && Q="$REL_Q"
+        Q="$VAR"; [[ "$reader" == r ]] && Q="$REL"
         # shellcheck disable=SC2086
         python3 scripts/hippo_bench.py "$stem-q$reader-$name-$turn" "$table" "$@" --binary "$Q" --rounds 1 --tries 3 --drop-caches --server-args="$args" | grep -E "answers match|differ|error" | cut -c1-200
       done

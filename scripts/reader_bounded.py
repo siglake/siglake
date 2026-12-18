@@ -38,7 +38,7 @@ if "--" in args:
     extra = args[args.index("--") + 1:]
     args = args[:args.index("--")]
 label, location, askers, seconds = args[0], args[1], int(args[2]), float(args[3])
-reader = os.environ.get("READER") or os.environ.get("SIGLAKE_QUERY_BIN", "/data/target-query/release/siglake-query")
+reader = os.environ.get("READER") or os.environ.get("SIGLAKE_BIN", "/data/target/release/siglake")
 limit = os.environ.get("LIMIT", "8G")
 port = 7293
 unit = f"siglake-reader-{label}"
@@ -49,7 +49,7 @@ log = open(log_path, "w")
 # question that names it, as the readers of several tables do (deploy/k8s/components/tables).
 named = not location.startswith("s3://")
 table = location if named else "hippo"
-command = [reader, "serve"] + ([] if named else ["--table", f"hippo={location}"]) + ["--region", "us-west-2", "--listen", f"127.0.0.1:{port}"] + extra
+command = [reader, "query"] + ([] if named else ["--table", f"hippo={location}"]) + ["--region", "us-west-2", "--listen", f"127.0.0.1:{port}"] + extra
 # What the reader is started with in its environment.
 given = dict(pair.split("=", 1) for pair in os.environ.get("GIVEN", "").split())
 if os.environ.get("HEAP"):

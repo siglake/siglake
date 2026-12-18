@@ -7,7 +7,7 @@ Run on a machine with both programs built. Everything is kept under
   1  One table of logs in a local directory, with no bucket and no catalog:
      the two commands, the record sent as JSON, the question that finds it,
      and each of the steps the page gives an agent.
-  2  With a catalog (SIGLAKE_CATALOG): a workspace made, the three programs
+  2  With a catalog (SIGLAKE_CATALOG): a workspace made, the three roles
      started, logs, spans and points sent under the workspace's header, and
      each question the page shows asked of them, and of a second reader
      that has tokens what a token may and may not be told. The workspace is
@@ -15,8 +15,9 @@ Run on a machine with both programs built. Everything is kept under
      kept to that namespace, where the page says --all-namespaces, since a
      test catalog holds other tables.
 
-The programs are SIGLAKE_BIN and SIGLAKE_QUERY_BIN, or the two a release build leaves
-under /data. The ports are the page's: 4318, 7280 and 9090. One line is
+The program is SIGLAKE_BIN, or the one a release build leaves under
+/data, with the reader's program (siglake-query) beside it, where
+`siglake query` looks for it. The ports are the page's: 4318, 7280 and 9090. One line is
 appended to the results file, with "same" true when all was as the page says.
 """
 import json, os, pathlib, shutil, signal, subprocess, sys, time, urllib.error, urllib.request
@@ -24,7 +25,6 @@ import json, os, pathlib, shutil, signal, subprocess, sys, time, urllib.error, u
 label = sys.argv[1]
 results = sys.argv[2] if len(sys.argv) > 2 else "/data/results/readme-check.jsonl"
 SERVER = os.environ.get("SIGLAKE_BIN", "/data/target/release/siglake")
-READER = os.environ.get("SIGLAKE_QUERY_BIN", "/data/target-query/release/siglake-query")
 CATALOG = os.environ.get("SIGLAKE_CATALOG")
 HEADER = "siglake-workspace"
 D = pathlib.Path("/data/scratch") / f"readme-{label}"
@@ -134,16 +134,16 @@ for port in (INGEST, ASK, COMPACT, TOKENS):
 if D.exists():
     shutil.rmtree(D)
 D.mkdir(parents=True)
-out = {"label": label, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "programs": [SERVER, READER]}
+out = {"label": label, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "program": SERVER}
 version = subprocess.run([SERVER, "--version"], capture_output=True, text=True).stdout.strip()
 out["version"] = version
 
 # ---------------------------------------------------------------- 1. one table, no catalog
-help_text = subprocess.run([SERVER, "serve", "--help"], capture_output=True, text=True).stdout
+help_text = subprocess.run([SERVER, "ingest", "--help"], capture_output=True, text=True).stdout
 expect("the server listens at 0.0.0.0:4318 when it is not told where", "[default: 0.0.0.0:4318]" in help_text)
-start([SERVER, "serve", "--sink", f"file://{D}/logs", "--wal-dir", f"{D}/wal"], "serve.log", False)
+start([SERVER, "ingest", "--sink", f"file://{D}/logs", "--wal-dir", f"{D}/wal"], "ingest.log", False)
 # The reader is started in the same breath, as the page has it: before a row is sent.
-start([READER, "serve", "--table", f"logs=file://{D}/logs", "--listen", ASK], "query.log", False)
+start([SERVER, "query", "--table", f"logs=file://{D}/logs", "--listen", ASK], "query.log", False)
 expect("the server answers", answers(INGEST, "/healthz"))
 expect("the reader answers, started beside the server", answers(ASK, "/readyz"))
 
@@ -222,10 +222,10 @@ if CATALOG:
     made = subprocess.run([SERVER, "make-workspace", W, "--tables-root", root], capture_output=True, text=True, env=environment)
     expect("a workspace is made", made.returncode == 0, made.stderr[-400:])
     try:
-        start([SERVER, "serve", "--sink", "null", "--tables-root", root, "--compactor", "--wal-dir", f"{D}/wal2"], "serve2.log", True)
+        start([SERVER, "ingest", "--sink", "null", "--tables-root", root, "--compactor", "--wal-dir", f"{D}/wal2"], "serve2.log", True)
         start([SERVER, "compact", "--namespace", W, "--listen", COMPACT], "compact.log", True)
-        start([READER, "serve", "--listen", ASK], "query2.log", True)
-        expect("the three programs answer", answers(INGEST, "/healthz") and answers(COMPACT, "/healthz") and answers(ASK, "/readyz"))
+        start([SERVER, "query", "--listen", ASK], "query2.log", True)
+        expect("the three roles answer", answers(INGEST, "/healthz") and answers(COMPACT, "/healthz") and answers(ASK, "/readyz"))
         now = int(time.time()) * 1_000_000_000
         status, text = send("/v1/logs", logs("cart", [log_record("upstream connection refused", now), log_record("order placed", now + 1)]), W)
         expect("logs are taken under the workspace's header", (status, text) == (200, "{}"), [status, text])
@@ -275,7 +275,7 @@ if CATALOG:
         # A reader with tokens: one that may ask of the workspace, one that may ask of another.
         mine, other = f"ask-{label}", f"other-{label}"
         (D / "tokens.json").write_text(json.dumps({"tokens": [{"name": "mine", "token": mine, "ask": [W]}, {"name": "other", "token": other, "ask": [f"{W}_other"]}]}))
-        start([READER, "serve", "--listen", TOKENS, "--tokens", str(D / "tokens.json")], "query3.log", True)
+        start([SERVER, "query", "--listen", TOKENS, "--tokens", str(D / "tokens.json")], "query3.log", True)
         expect("a reader with tokens answers", answers(TOKENS, "/readyz"))
         count = f"select count(*) as n from {W}.logs"
         status, reply = sql(count, at=TOKENS)

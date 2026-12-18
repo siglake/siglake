@@ -34,7 +34,6 @@
 set -uo pipefail
 L="${1:?a label}"
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 COLLECTOR_IMAGE="${COLLECTOR_IMAGE:-otel/opentelemetry-collector-contrib:latest}"
 TELEMETRYGEN_IMAGE="${TELEMETRYGEN_IMAGE:-ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest}"
 N_TRACES="${N_TRACES:-2000}"; N_LOGS="${N_LOGS:-5000}"; N_METRICS="${N_METRICS:-2000}"; TRACE_RATE="${TRACE_RATE:-400}"
@@ -50,9 +49,9 @@ mkdir -p "$D/wal" "$D/scratch"
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 ROOT="file://$D/tables"
 for w in p j z g a d e h t l; do "$S" make-workspace "$L$w" --tables-root "$ROOT" > /dev/null || { echo "workspace $L$w could not be made"; exit 1; }; done
-"$S" serve --listen "0.0.0.0:$PORT" --sink null --tables-root "$ROOT" --max-tables 32 --wal-dir "$D/wal" --scratch-dir "$D/scratch" > "$D/server.log" 2>&1 &
+"$S" ingest --listen "0.0.0.0:$PORT" --sink null --tables-root "$ROOT" --max-tables 32 --wal-dir "$D/wal" --scratch-dir "$D/scratch" > "$D/server.log" 2>&1 &
 PS=$!
-"$Q" serve --listen "$ASK" --follow-ms 500 > "$D/reader.log" 2>&1 &
+"$S" query --listen "$ASK" --follow-ms 500 > "$D/reader.log" 2>&1 &
 PQ=$!
 for _ in $(seq 300); do
   if curl -sf -o /dev/null "http://127.0.0.1:$PORT/healthz" && curl -sf -o /dev/null "http://$ASK/readyz"; then break; fi

@@ -14,7 +14,7 @@ The questions are bench/trace-questions.json; `{trace}` in one is the id of
 the sample trace that `siglake gen-traces --summary` wrote down. Each is
 answered first by DuckDB's Iceberg reader over the same table, which shares
 no code with siglake (kept in a file beside the table's name, so that it is
-worked out once), and then asked of a new siglake-query process: one first
+worked out once), and then asked of a new reader (`siglake query`): one first
 ask and the same again. Prints one JSON line an ask: the time, what the
 reader counted of the store, the rows returned and whether they are
 DuckDB's.
@@ -47,7 +47,7 @@ p.add_argument("--metrics", default="")
 p.add_argument("--tries", type=int, default=4)
 p.add_argument("--server-args", default="")
 p.add_argument("--truth", default="")
-p.add_argument("--binary", default=os.environ.get("SIGLAKE_QUERY_BIN", "/data/target-query/release/siglake-query"))
+p.add_argument("--binary", default=os.environ.get("SIGLAKE_BIN", "/data/target/release/siglake"), help="the program `siglake`: its `query` command starts the reader's program, siglake-query, from beside it")
 p.add_argument("--port", type=int, default=7283)
 p.add_argument("--drop-caches", action="store_true")
 p.add_argument("--out", default="/data/results/trace-asks.jsonl")
@@ -153,14 +153,14 @@ def start():
         subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
     log = open("/data/results/trace-asks-server.log", "a")
     named = ["--table", f"{a.logs}={location}"] if a.logs else ["--metrics-table", f"{a.metrics}={location}"] if a.metrics else ["--traces-table", f"spans={location}"]
-    server = subprocess.Popen([a.binary, "serve"] + named + ["--listen", f"127.0.0.1:{a.port}"] + a.server_args.split(), stdout=log, stderr=log)
+    server = subprocess.Popen([a.binary, "query"] + named + ["--listen", f"127.0.0.1:{a.port}"] + a.server_args.split(), stdout=log, stderr=log)
     for _ in range(3000):
         try:
             if get("/readyz").strip() == "ok":
                 return server
         except OSError:
             time.sleep(0.002)
-    raise RuntimeError("siglake-query did not start")
+    raise RuntimeError("the reader did not start")
 
 
 expected = truth()["answers"]

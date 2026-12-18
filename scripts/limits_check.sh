@@ -36,7 +36,7 @@ export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 F="/data/scratch/$L.limits.json"; STATE="/data/scratch/$L.limits-state.json"
 rm -f "$STATE" "$R"/limits."$L".*
 python3 "$HERE/limits_check.py" file "$F" "$L" 200000
-"$S" serve --listen "$A" --sink null --tables-root "$T" --new-tables --limits "$F" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > "$R/limits.$L.server.log" 2>&1 &
+"$S" ingest --listen "$A" --sink null --tables-root "$T" --new-tables --limits "$F" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > "$R/limits.$L.server.log" 2>&1 &
 PA=$!
 for _ in $(seq 300); do curl -sf -o /dev/null "http://$A/healthz" && break; sleep 0.1; done
 echo "$L server ready $(date -u +%H:%M:%S)"

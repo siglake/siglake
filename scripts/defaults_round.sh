@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# One billion rows through `siglake serve` as it starts by itself: no setting
+# One billion rows through `siglake ingest` as it starts by itself: no setting
 # is named but where the table and the write-ahead log go. Then the table is
 # checked from outside, what the merge policy left waiting is merged, and
 # with a query label the 57 Hippodrome questions are asked of it.
 # One setting is named after all: the index is the default list without the
 # attribute values a server puts there by itself, so that the load stays the
 # one the published figures it is set beside were made with.
-#   scripts/defaults_round.sh <label> [query label] ["extra serve args"]
+#   scripts/defaults_round.sh <label> [query label] ["extra ingest args"]
 set -uo pipefail
 cd ~/siglake
 LABEL="$1"; QLABEL="${2:-}"; EXTRA="${3:-}"

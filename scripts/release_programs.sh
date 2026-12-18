@@ -10,8 +10,11 @@
 #   eval "$(scripts/release_programs.sh 0.1.0-test.2)"
 #   scripts/defaults_round.sh <label>
 #
-# What it prints is the two settings, SIGLAKE_BIN and SIGLAKE_QUERY_BIN, as an
-# export; what the programs say they are goes to the error stream.
+# What it prints is the setting, SIGLAKE_BIN, as an export: the reader's
+# program is the siglake-query beside it, where `siglake query` looks for
+# it. What the programs say they are goes to the error stream. A release
+# before 1.0.1 has no `siglake query`, which is how these scripts start a
+# reader: such a release is measured by the scripts of its own tag.
 #
 # RELEASE_PUBLISHED=1 fetches instead the programs the release on GitHub
 # holds, which the tag's workflow built (.github/workflows/publish.yml), and
@@ -45,5 +48,6 @@ sha256sum -c "$TAR.sha256" >&2
 tar -xzf "$TAR"
 [[ "$(./siglake --version)" == "siglake $V "* ]] || { echo "siglake says $(./siglake --version)" >&2; exit 1; }
 [[ "$(./siglake-query --version)" == "siglake-query $V "* ]] || { echo "siglake-query says $(./siglake-query --version)" >&2; exit 1; }
+./siglake query --help > /dev/null 2>&1 || { echo "the siglake of $V does not start its reader as siglake query: a release before 1.0.1" >&2; exit 1; }
 echo "$(./siglake --version); $(./siglake-query --version)" >&2
-echo "export SIGLAKE_BIN=$DIR/siglake SIGLAKE_QUERY_BIN=$DIR/siglake-query"
+echo "export SIGLAKE_BIN=$DIR/siglake"

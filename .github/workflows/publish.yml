@@ -72,6 +72,8 @@ jobs:
         run: |
           test "$(docker run --rm "$IMAGE:$VERSION-${{ matrix.arch }}" --version)" = "siglake $VERSION ($COMMIT)"
           test "$(docker run --rm --entrypoint /usr/local/bin/siglake-query "$IMAGE:$VERSION-${{ matrix.arch }}" --version)" = "siglake-query $VERSION ($COMMIT)"
+          # The reader is started as `siglake query`, which finds its program beside it.
+          docker run --rm "$IMAGE:$VERSION-${{ matrix.arch }}" query --help | grep -q -- --listen
       - name: Pushed under its architecture
         run: docker push "$IMAGE:$VERSION-${{ matrix.arch }}"
       - name: Its two programs as a tarball
@@ -84,6 +86,7 @@ jobs:
           docker rm "$CID" > /dev/null
           test "$(bin/siglake --version)" = "siglake $VERSION ($COMMIT)"
           test "$(bin/siglake-query --version)" = "siglake-query $VERSION ($COMMIT)"
+          bin/siglake query --help | grep -q -- --listen
           tar --owner=0 --group=0 --numeric-owner -C bin -czf "$TAR" siglake siglake-query
           sha256sum "$TAR" > "$TAR.sha256"
       - uses: actions/upload-artifact@v4

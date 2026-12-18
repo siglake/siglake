@@ -81,6 +81,8 @@ sudo docker build -f deploy/Dockerfile --build-arg SIGLAKE_COMMIT="$COMMIT" \
   -t "siglake:$V" . > "$OUT/image-build.log" 2>&1 || fail "the image's build, see $OUT/image-build.log"
 [[ "$(sudo docker run --rm "siglake:$V" --version)" == "siglake $V ($COMMIT)" ]] || fail "the image's siglake says another version"
 [[ "$(sudo docker run --rm --entrypoint /usr/local/bin/siglake-query "siglake:$V" --version)" == "siglake-query $V ($COMMIT)" ]] || fail "the image's siglake-query says another version"
+# `siglake query` is how the reader is started: the image's siglake finds the reader's program beside it.
+sudo docker run --rm "siglake:$V" query --help 2> /dev/null | grep -q -- "--listen" || fail "the image's siglake query does not start the reader's program"
 # The two programs as the image holds them: each names its compiler, which
 # is to be the one the tests above were built by. They are put in the store
 # in step 6, for a machine without containers.

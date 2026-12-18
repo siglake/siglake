@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run ON the node: start a server, drive it with the load generator on the
 # same host, stop the server, and append the result line to a file.
-#   scripts/e2e.sh <label> <out.jsonl> "<serve args>" "<loadgen args>"
+#   scripts/e2e.sh <label> <out.jsonl> "<ingest args>" "<loadgen args>"
 # SETTLE_SECS leaves the server up that long after the load and then until no
 # merge is under way, so that a server that merges what waits once its
 # ingest is quiet (--merge-quiet-secs) has done it before it is stopped.
@@ -26,7 +26,7 @@ rm -rf /data/wal/*
 RUN="${SERVE_RUN:-$S}"
 AT="${SERVE_AT:-127.0.0.1:4318}"
 # shellcheck disable=SC2086
-$RUN serve --stats-log "$LOG.stats.jsonl" $BASE $SERVE_ARGS >"$LOG.server.log" 2>&1 &
+$RUN ingest --stats-log "$LOG.stats.jsonl" $BASE $SERVE_ARGS >"$LOG.server.log" 2>&1 &
 SERVER=$!
 for _ in $(seq 300); do curl -sf -o /dev/null "http://$AT/healthz" && break; sleep 0.1; done
 # shellcheck disable=SC2086

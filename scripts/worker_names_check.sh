@@ -32,7 +32,7 @@ mkdir -p $R /data/scratch "$W"
 rm -f "${R:?}/names.${L:?}".*
 echo "$L $T" >> $R/q-tables.txt
 
-"$S" serve --listen 127.0.0.1:4323 --sink "$T" --wal-dir "$W" --scratch-dir /data/scratch --merge=false \
+"$S" ingest --listen 127.0.0.1:4323 --sink "$T" --wal-dir "$W" --scratch-dir /data/scratch --merge=false \
   --stats-log "$R/names.$L.server.stats.jsonl" > "$R/names.$L.server.log" 2>&1 &
 SPID=$!
 trap 'kill $SPID 2>/dev/null' EXIT

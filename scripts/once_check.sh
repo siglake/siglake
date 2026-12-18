@@ -31,7 +31,6 @@
 set -uo pipefail
 L="${1:?a label}"
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 R=/data/results; mkdir -p "$R" /data/scratch
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BUCKET=${SIGLAKE_TEST_BUCKET}
@@ -54,7 +53,7 @@ PA=
 serve() {
   local name="$1"; shift
   mkdir -p "/data/wal-$L-$name"
-  "$S" serve --listen "$A" --sink null --tables-root "$T" --new-tables --wal-dir "/data/wal-$L-$name" --scratch-dir /data/scratch "$@" >> "$R/once.$L.$name.server.log" 2>&1 &
+  "$S" ingest --listen "$A" --sink null --tables-root "$T" --new-tables --wal-dir "/data/wal-$L-$name" --scratch-dir /data/scratch "$@" >> "$R/once.$L.$name.server.log" 2>&1 &
   PA=$!
   for _ in $(seq 600); do curl -sf -o /dev/null "http://$A/healthz" && break; sleep 0.1; done
 }
@@ -81,7 +80,7 @@ killed() {
   python3 "$HERE/once_check.py" count "$STATE" "$name" "$workspace" "$A" "$READER" "$R/once.$L.$name.sent.jsonl" "$SECS" "${fell[@]}"
   kill -TERM "$PA" 2>/dev/null; wait "$PA" 2>/dev/null
 }
-"$Q" serve --listen "$READER" --follow-ms 500 > "$R/once.$L.reader.log" 2>&1 &
+"$S" query --listen "$READER" --follow-ms 500 > "$R/once.$L.reader.log" 2>&1 &
 PQ=$!
 for _ in $(seq 300); do curl -sf -o /dev/null "http://$READER/readyz" && break; sleep 0.1; done
 killed once "${L}_once"

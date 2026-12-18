@@ -1,4 +1,4 @@
-# Ingest: `siglake serve`. A pod acknowledges a request once it is in its
+# Ingest: `siglake ingest`. A pod acknowledges a request once it is in its
 # write-ahead log, which is on a volume of the pod's own, so a pod that is
 # stopped or lost has its acknowledged rows when it comes back under the same
 # name. That is why this is a StatefulSet: the pod's name is its name among
@@ -95,7 +95,7 @@ spec:
           image: siglake
           command: [/usr/bin/tini, --, /usr/local/bin/siglake]
           args:
-            - serve
+            - ingest
             - --listen=0.0.0.0:4318
             - --sink=$(SIGLAKE_TABLE)
             - --region=$(AWS_REGION)

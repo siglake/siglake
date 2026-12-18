@@ -1,6 +1,8 @@
-# One image for the three programs a table needs: `siglake serve` (ingest),
-# `siglake compact` (compaction) and `siglake-query serve` (query). Which one a
-# container runs is its command and arguments, see deploy/k8s.
+# One image for the three roles a table needs: `siglake ingest`, `siglake
+# compact` and `siglake query`. Which one a container runs is its first
+# argument, see deploy/k8s. The reader is a program of its own,
+# `siglake-query`, that `siglake query` becomes: the image holds the two in
+# one directory, which is where the one looks for the other.
 #
 # Built from the root of the checkout:
 #

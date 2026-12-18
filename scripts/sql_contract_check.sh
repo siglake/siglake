@@ -12,16 +12,16 @@
 set -uo pipefail
 L="$1"
 T="${2:?the location of a table of logs: the check was written against the hard corpus at ten billion rows, and its limits want a large table}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
+S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 R=/data/results; mkdir -p "$R"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 if pgrep -x siglake-query > /dev/null; then echo "a reader runs here already"; exit 1; fi
 A=127.0.0.1:7293; B=127.0.0.1:7294; C=127.0.0.1:7295
-"$Q" serve --table "logs=$T" --listen "$A" > "$R/sqlc.$L.a.log" 2>&1 &
+"$S" query --table "logs=$T" --listen "$A" > "$R/sqlc.$L.a.log" 2>&1 &
 PA=$!
-"$Q" serve --table "logs=$T" --listen "$B" --max-rows 0 --max-questions 2 --max-seconds 20 --questions-memory-mib 0 > "$R/sqlc.$L.b.log" 2>&1 &
+"$S" query --table "logs=$T" --listen "$B" --max-rows 0 --max-questions 2 --max-seconds 20 --questions-memory-mib 0 > "$R/sqlc.$L.b.log" 2>&1 &
 PB=$!
-"$Q" serve --table "logs=$T" --listen "$C" --questions-memory-mib 4096 > "$R/sqlc.$L.c.log" 2>&1 &
+"$S" query --table "logs=$T" --listen "$C" --questions-memory-mib 4096 > "$R/sqlc.$L.c.log" 2>&1 &
 PC=$!
 for _ in $(seq 300); do
   if curl -sf "http://$A/readyz" > /dev/null && curl -sf "http://$B/readyz" > /dev/null && curl -sf "http://$C/readyz" > /dev/null; then break; fi

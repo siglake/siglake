@@ -1,6 +1,6 @@
 # Sourced by the scripts that start an ingest server or the pipeline bench.
 #
-# `siglake serve` by itself runs as a production server would: rows in order of
+# `siglake ingest` by itself runs as a production server would: rows in order of
 # service and severity, the indexes the read path answers from, column
 # statistics, table aggregates, merging behind ingest, upkeep and a
 # write-ahead log. The measuring scripts were written when none of that was

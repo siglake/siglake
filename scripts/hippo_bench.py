@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Hippodrome benchmark's 57 queries against siglake-query, the way
+"""Run the Hippodrome benchmark's 57 queries against the reader (`siglake query`), the way
 siglake 0.5's benchmark runs them against siglake.
 
     hippo_bench.py <label> <table location> [--rounds 3] [--tries 3] [--only Q01,Q02]
@@ -38,7 +38,7 @@ p.add_argument("--queries", default="bench/hippodrome-queries.json")
 # Unless told: DuckDB's answers to the benchmark's own questions, which the checkout keeps (bench/hippodrome-truth.json,
 # made by scripts/hippo_truth.py from a table of the corpus), and nothing to compare with for other questions.
 p.add_argument("--truth", default=None)
-p.add_argument("--binary", default=os.environ.get("SIGLAKE_QUERY_BIN", "/data/target-query/release/siglake-query"))
+p.add_argument("--binary", default=os.environ.get("SIGLAKE_BIN", "/data/target/release/siglake"), help="the program `siglake`: its `query` command starts the reader's program, siglake-query, from beside it")
 p.add_argument("--server-args", default="")
 p.add_argument("--port", type=int, default=7280)
 p.add_argument("--drop-caches", action="store_true")
@@ -128,7 +128,7 @@ def start():
         subprocess.run(["sudo", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
     log = open(f"{a.out}/hippo-bench-server.log", "a")
     launched = time.perf_counter()
-    server = subprocess.Popen([a.binary, "serve", "--table", f"hippo={a.table}", "--listen", f"127.0.0.1:{a.port}"] + a.server_args.split(), stdout=log, stderr=log)
+    server = subprocess.Popen([a.binary, "query", "--table", f"hippo={a.table}", "--listen", f"127.0.0.1:{a.port}"] + a.server_args.split(), stdout=log, stderr=log)
     for _ in range(2000):
         try:
             if get("/readyz").strip() == "ok":
@@ -136,7 +136,7 @@ def start():
         except OSError:
             time.sleep(0.002)
     else:
-        raise RuntimeError("siglake-query did not start")
+        raise RuntimeError("the reader did not start")
     ready = time.perf_counter()
     # A server says it is ready once it has read each table's version and
     # its list of files, and nothing of the files: what that took of the

@@ -38,7 +38,6 @@ L="${1:?a label}"
 KEEPER="${KEEPER:-compactor}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 C=/data/scratch/siglake-compact
 P="${LOGS:-/data/payloads/hard1b.zstd.otlp}"
 EVERY="${EVERY:-1}"
@@ -53,7 +52,7 @@ T="s3://${SIGLAKE_TEST_BUCKET}/runs/$L-$(date -u +%m%d%H%M)"
 W="/data/wal-$L"
 [[ -f "$P" ]] || { echo "no payload at $P"; exit 1; }
 mkdir -p $R /data/scratch "$W"
-pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; pkill -x siglake-query 2>/dev/null; sleep 0.5
+pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5
 cp -f "$S" "$C"
 rm -f "${R:?}/gather.${L:?}".*
 echo "$L $T" >> $R/q-tables.txt
@@ -67,7 +66,7 @@ esac
 # server [more]: the server, with whatever else is given.
 server() {
   # shellcheck disable=SC2086
-  "$S" serve --listen 127.0.0.1:4323 --sink "$T" --wal-dir "$W" --scratch-dir /data/scratch --batch-rows "$BATCH" --merge-target-rows "$TARGET" --commit-interval-secs "$EVERY" \
+  "$S" ingest --listen 127.0.0.1:4323 --sink "$T" --wal-dir "$W" --scratch-dir /data/scratch --batch-rows "$BATCH" --merge-target-rows "$TARGET" --commit-interval-secs "$EVERY" \
     --stats-log "$R/gather.$L.server.stats.jsonl" $OF_SERVER "$@" >> "$R/gather.$L.server.log" 2>&1 &
   SPID=$!
   for _ in $(seq 600); do curl -sf -o /dev/null http://127.0.0.1:4323/healthz && break; sleep 0.1; done
@@ -135,7 +134,7 @@ FROM=$(date +%s.%N)
 LPID=$!
 # The reader comes to the table once it has a version.
 for _ in $(seq 120); do aws s3 ls "$T/metadata/version-hint.text" > /dev/null 2>&1 && break; sleep 1; done
-"$Q" serve --table "t=$T" --listen 127.0.0.1:7292 --follow-ms 500 > "$R/gather.$L.reader.log" 2>&1 &
+"$S" query --table "t=$T" --listen 127.0.0.1:7292 --follow-ms 500 > "$R/gather.$L.reader.log" 2>&1 &
 QPID=$!
 for _ in $(seq 600); do curl -sf -o /dev/null http://127.0.0.1:7292/readyz && break; sleep 0.1; done
 ( while true; do echo "{\"at\": $(date +%s.%N), \"rows\": \"$(rows)\"}"; sleep 1; done ) > "$R/gather.$L.watch.stats.jsonl" 2>/dev/null &

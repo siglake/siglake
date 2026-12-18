@@ -24,7 +24,6 @@ cd ~/siglake
 L="$1"; MIN="$2"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 C=/data/scratch/siglake-compact
 P="${PAYLOAD:-/data/payloads/hard1b.zstd.otlp}"
 BURST="${BURST:-/data/payloads/hippo-rg0-16.zstd.otlp}"
@@ -43,11 +42,11 @@ for i in 1 2; do
     --stats-log "$R/soak.$L.compact$i.stats.jsonl" --jobs 4 --old-jobs 4 > "$R/soak.$L.compact$i.out" 2> "$R/soak.$L.compact$i.log" &
   CPIDS+=($!)
 done
-"$S" serve --sink null --tables-root "$T" --new-tables --max-tables 7 --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \
+"$S" ingest --sink null --tables-root "$T" --new-tables --max-tables 7 --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \
   --stats-log "$R/soak.$L.stats.jsonl" > "$R/soak.$L.server.log" 2>&1 &
 SPID=$!
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4318/healthz && break; sleep 0.1; done
-"$Q" serve --listen 127.0.0.1:7280 --follow-ms 500 > "$R/soak.$L.reader.log" 2>&1 &
+"$S" query --listen 127.0.0.1:7280 --follow-ms 500 > "$R/soak.$L.reader.log" 2>&1 &
 QPID=$!
 until curl -sf http://127.0.0.1:7280/readyz > /dev/null; do sleep 0.1; done
 echo "started $(date -u +%H:%M:%S) server=$SPID reader=$QPID compactors=${CPIDS[*]}"

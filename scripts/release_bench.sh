@@ -7,7 +7,7 @@
 # (scripts/release_programs.sh) and not this machine's own build.
 #
 # For each corpus named (both unless told):
-#   1. The load. `siglake serve` is told where the table, its log and its
+#   1. The load. `siglake ingest` is told where the table, its log and its
 #      scratch files go, and the index the figures it is set beside were
 #      made with: the default list without the resource's and scope's
 #      attribute values. Sixteen connections send; the server is then left
@@ -41,7 +41,7 @@ mkdir -p "$R" /data/scratch /data/wal
 unset SIGLAKE_CATALOG
 PROGRAMS="$(scripts/release_programs.sh "$V")" || { echo "RELEASE-BENCH-FAILED the programs of $V could not be fetched"; exit 1; }
 eval "$PROGRAMS"
-echo "RELEASE-BENCH $V $STEM${RELEASE_PUBLISHED:+ (as published)}: $("$SIGLAKE_BIN" --version); $("$SIGLAKE_QUERY_BIN" --version) $(date -u +%H:%M:%S)"
+echo "RELEASE-BENCH $V $STEM${RELEASE_PUBLISHED:+ (as published)}: $("$SIGLAKE_BIN" --version); $("${SIGLAKE_BIN%/*}/siglake-query" --version) $(date -u +%H:%M:%S)"
 BENCH_INDEX="--index time-buckets,group-counts,seg3,positions,fields,minutes,keys"
 LABELS=(); TABLES=(); ASKS=()
 for corpus in "${CORPORA[@]}"; do

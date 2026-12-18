@@ -30,7 +30,7 @@ p.add_argument("table")
 p.add_argument("--queries", default="bench/corpus-questions/hard1/queries.json")
 p.add_argument("--levels", default="1,2,4,8,16,32,64,128")
 p.add_argument("--seconds", type=float, default=30)
-p.add_argument("--binary", default=os.environ.get("SIGLAKE_QUERY_BIN", "/data/target-query/release/siglake-query"))
+p.add_argument("--binary", default=os.environ.get("SIGLAKE_BIN", "/data/target/release/siglake"), help="the program `siglake`: its `query` command starts the reader's program, siglake-query, from beside it")
 p.add_argument("--server-args", default="")
 p.add_argument("--port", type=int, default=7291)
 p.add_argument("--out", default="/data/results")
@@ -40,7 +40,7 @@ HOST = "127.0.0.1"
 questions = [q["sql"] for q in json.load(open(a.queries))]
 env = {k: v for k, v in os.environ.items() if k != "SIGLAKE_CATALOG"}
 log = open(f"{a.out}/questions-at-once.{a.label}.reader.log", "w")
-reader = subprocess.Popen([a.binary, "serve", "--table", f"hippo={a.table}", "--listen", f"{HOST}:{a.port}"] + a.server_args.split(), stdout=log, stderr=log, env=env)
+reader = subprocess.Popen([a.binary, "query", "--table", f"hippo={a.table}", "--listen", f"{HOST}:{a.port}"] + a.server_args.split(), stdout=log, stderr=log, env=env)
 
 
 def get(path):

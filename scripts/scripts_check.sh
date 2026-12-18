@@ -44,8 +44,7 @@ mkdir -p "$R" /data/scratch /data/wal /data/payloads /data/questions
 unset SIGLAKE_CATALOG
 PROGRAMS="$(scripts/release_programs.sh "$RELEASE")" || { echo "SCRIPTS-CHECK-FAILED the programs of $RELEASE could not be fetched"; exit 1; }
 RELEASE_BIN="$(sed -E 's/.*SIGLAKE_BIN=([^ ]+).*/\1/' <<< "$PROGRAMS")"
-RELEASE_READER="$(sed -E 's/.*SIGLAKE_QUERY_BIN=([^ ]+).*/\1/' <<< "$PROGRAMS")"
-[[ -x "$RELEASE_BIN" && -x "$RELEASE_READER" ]] || { echo "SCRIPTS-CHECK-FAILED no programs of $RELEASE"; exit 1; }
+[[ -x "$RELEASE_BIN" ]] || { echo "SCRIPTS-CHECK-FAILED no program of $RELEASE"; exit 1; }
 echo "SCRIPTS-CHECK $STEM: $("$RELEASE_BIN" --version); $("$OWN" --version) $(date -u +%H:%M:%S)"
 
 if [[ ! -s "$PAYLOAD" || ! -s "$Q/truth.json" ]]; then
@@ -101,9 +100,9 @@ done
 ASK="--queries $Q/queries.json --truth $Q/truth.json --rounds 1 --tries 3 --drop-caches"
 for turn in $(seq 1 "$TURNS"); do
   # shellcheck disable=SC2086
-  python3 scripts/hippo_bench.py "${STEM}t1-q-$turn" "$OWN_TABLE" $ASK --binary /data/target-query/release/siglake-query --server-args="--keep-no-data" | grep -E "answers match|the most a question held|differ|error" | cut -c1-300
+  python3 scripts/hippo_bench.py "${STEM}t1-q-$turn" "$OWN_TABLE" $ASK --binary "$OWN" --server-args="--keep-no-data" | grep -E "answers match|the most a question held|differ|error" | cut -c1-300
   echo "SCRIPTS-CHECK-TURN $turn $(date -u +%H:%M:%S)"
 done
 # shellcheck disable=SC2086
-python3 scripts/hippo_bench.py "${STEM}r1-q-release" "$RELEASE_TABLE" $ASK --binary "$RELEASE_READER" --server-args="--keep-no-data" | grep -E "answers match|the most a question held|differ|error" | cut -c1-300
+python3 scripts/hippo_bench.py "${STEM}r1-q-release" "$RELEASE_TABLE" $ASK --binary "$RELEASE_BIN" --server-args="--keep-no-data" | grep -E "answers match|the most a question held|differ|error" | cut -c1-300
 echo "SCRIPTS-CHECK-DONE $STEM $(date -u +%H:%M:%S)"

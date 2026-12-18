@@ -19,11 +19,11 @@
 # ready, told a request to send again, said it was ready once the database
 # was back, and each table then held what was acknowledged for it, no more
 # and no less; the tables are then taken out of the store and the catalog
-# again. SIGLAKE_BIN and SIGLAKE_QUERY_BIN name other programs than those built here
+# again. SIGLAKE_BIN names another program than the one built here
 # (eval "$(scripts/release_programs.sh <version>)" gives a release's).
 set -uo pipefail
 L="${1:?a label}"
-export SIGLAKE_BIN="${SIGLAKE_BIN:-/data/target/release/siglake}" SIGLAKE_QUERY_BIN="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
+export SIGLAKE_BIN="${SIGLAKE_BIN:-/data/target/release/siglake}"
 R=/data/results; mkdir -p "$R" /data/scratch "/data/wal-$L"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BUCKET=${SIGLAKE_TEST_BUCKET}
@@ -39,7 +39,7 @@ rm -f "$R"/catalog-restart."$L".*
 python3 "$HERE/catalog_restart_check.py" "$L" "$R/catalog-restart-check.jsonl"
 # The database is to be up when the check leaves, whatever became of it.
 pg_ctl -D /data/pg/data status > /dev/null 2>&1 || "$HERE/pg_up.sh" > /dev/null 2>&1
-pkill -TERM -f "[s]erve --listen 127.0.0.1:(4341|7301)" 2>/dev/null
+pkill -TERM -f "(ingest|serve) --[l]isten 127.0.0.1:(4341|7301)" 2>/dev/null
 for log in "$R"/catalog-restart."$L".server-*.log "$R/catalog-restart.$L.reader.log"; do
   grep -v '^final:' "$log" | grep -ciE 'panic|abort' | sed "s|^|$L lines of $(basename "$log") naming a panic or an abort: |"
 done

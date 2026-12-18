@@ -4,7 +4,7 @@
 A server that ends while the catalog's database is away, with rows it has
 acknowledged in its log, and is started again before the database is back.
 Run by scripts/catalog_restart_check.sh, which says what is there to begin
-with. In the environment: SIGLAKE_BIN, SIGLAKE_QUERY_BIN, TABLES_ROOT and
+with. In the environment: SIGLAKE_BIN, TABLES_ROOT and
 SIGLAKE_CATALOG.
 
 Twice over, the first time with the server killed and the second with it
@@ -33,7 +33,7 @@ import urllib.request
 import otlp_contract_check as otlp
 
 label, out_path = sys.argv[1:3]
-S, Q, ROOT = os.environ["SIGLAKE_BIN"], os.environ["SIGLAKE_QUERY_BIN"], os.environ["TABLES_ROOT"]
+S, ROOT = os.environ["SIGLAKE_BIN"], os.environ["TABLES_ROOT"]
 R = "/data/results"
 SERVER, READER = "127.0.0.1:4341", "127.0.0.1:7301"
 WAL = f"/data/wal-{label}"
@@ -102,7 +102,7 @@ def send_many():
 
 def start_server(name):
     log = open(f"{R}/catalog-restart.{label}.server-{name}.log", "w")
-    return subprocess.Popen([S, "serve", "--listen", SERVER, "--sink", "null", "--tables-root", ROOT, "--wal-dir", WAL, "--scratch-dir", "/data/scratch"], stdout=log, stderr=log)
+    return subprocess.Popen([S, "ingest", "--listen", SERVER, "--sink", "null", "--tables-root", ROOT, "--wal-dir", WAL, "--scratch-dir", "/data/scratch"], stdout=log, stderr=log)
 
 
 def log_files():
@@ -124,7 +124,7 @@ out = {"label": label, "rows_a_request": ROWS, "requests_a_workspace_each_time":
 server = start_server(0)
 out["healthy_after_s"] = wait_for(SERVER, "/healthz", 30)
 reader_log = open(f"{R}/catalog-restart.{label}.reader.log", "w")
-reader = subprocess.Popen([Q, "serve", "--listen", READER, "--follow-ms", "500"], stdout=reader_log, stderr=reader_log)
+reader = subprocess.Popen([S, "query", "--listen", READER, "--follow-ms", "500"], stdout=reader_log, stderr=reader_log)
 out["reader_ready_after_s"] = wait_for(READER, "/readyz", 30)
 
 # With the database: rows that are committed before anything is stopped.

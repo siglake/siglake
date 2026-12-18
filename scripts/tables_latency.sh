@@ -26,7 +26,7 @@ mkdir -p $R /data/scratch "/data/wal-$L"
 NAMES=$(seq -f "default.t%02g" 1 "$N" | paste -sd,)
 (
   sleep $((SECS / 2))
-  SERVER=$(pgrep -f "siglake[a-z-]* [s]erve" | head -n 1)
+  SERVER=$(pgrep -f "siglake [i]ngest " | head -n 1)
   [[ -n "$SERVER" ]] && echo "{\"label\": \"$L\", \"threads\": $(ps -o nlwp= -p "$SERVER" | tr -d ' '), \"rss_kb\": $(ps -o rss= -p "$SERVER" | tr -d ' '), \"by_name\": \"$(ps -T -p "$SERVER" -o comm= | sed 's/[0-9-]*$//' | sort | uniq -c | sort -rn | head -n 8 | awk '{printf "%s %s, ", $2, $1}')\"}" >> $R/tables-latency-threads.jsonl
 ) &
 SERVE_BASE="" scripts/e2e.sh "$L" $R/tables-latency.jsonl "--sink null --tables-root $T --new-tables --max-tables $N --wal-dir /data/wal-$L --scratch-dir /data/scratch" \

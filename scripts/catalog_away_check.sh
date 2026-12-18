@@ -32,8 +32,8 @@
 # a network that drops what it is sent.
 set -uo pipefail
 L="${1:?a label}"
-export SIGLAKE_BIN="${SIGLAKE_BIN:-/data/target/release/siglake}" SIGLAKE_QUERY_BIN="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
-S="$SIGLAKE_BIN"; Q="$SIGLAKE_QUERY_BIN"
+export SIGLAKE_BIN="${SIGLAKE_BIN:-/data/target/release/siglake}"
+S="$SIGLAKE_BIN"
 [[ -n "${LOGS:-}" || -s /data/payloads/hard-b50.zstd.otlp ]] || LOGS=/data/payloads/hard1b.zstd.otlp   # the hard corpus as the machine has it
 LOGS="${LOGS:-/data/payloads/hard-b50.zstd.otlp}"
 [[ -s "$LOGS" ]] || { echo "no payload file of log records at $LOGS (docs/benchmarks.md says how one is made)"; exit 1; }
@@ -55,11 +55,11 @@ rm -f "$R"/catalog-away."$L".*
 "$S" make-workspace "${L}b" --tables-root "$TABLES_ROOT" > /dev/null
 "$S" compact --namespace "$L" --name "compact-$L" --find-secs 2 --scratch-dir /data/scratch --listen 127.0.0.1:9471 > "$R/catalog-away.$L.compactor.log" 2>&1 &
 PC=$!
-"$S" serve --listen "$A" --sink null --tables-root "$TABLES_ROOT" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch ${SERVE_EXTRA:-} \
+"$S" ingest --listen "$A" --sink null --tables-root "$TABLES_ROOT" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch ${SERVE_EXTRA:-} \
   --stats-log "$R/catalog-away.$L.stats.jsonl" > "$R/catalog-away.$L.server.log" 2>&1 &
 PA=$!
 for _ in $(seq 300); do curl -sf -o /dev/null "http://$A/healthz" && break; sleep 0.1; done
-"$Q" serve --listen "$READER" --follow-ms 500 > "$R/catalog-away.$L.reader.log" 2>&1 &
+"$S" query --listen "$READER" --follow-ms 500 > "$R/catalog-away.$L.reader.log" 2>&1 &
 PQ=$!
 for _ in $(seq 300); do curl -sf -o /dev/null "http://$READER/readyz" && break; sleep 0.1; done
 echo "$L server, compactor and reader ready $(date -u +%H:%M:%S)"
@@ -77,7 +77,7 @@ PIDS="$PA $PC $PQ" python3 "$HERE/catalog_away_check.py" "$L" "$A" "$READER" "$R
 pkill -CONT -x postgres 2>/dev/null
 pg_ctl -D /data/pg/data status > /dev/null 2>&1 || "$HERE/pg_up.sh" > /dev/null 2>&1
 wait "$PL" 2>/dev/null
-pkill -TERM -f "[s]erve --listen 127.0.0.1:(7302|4342)" 2>/dev/null
+pkill -TERM -f "(ingest|serve) --[l]isten 127.0.0.1:(7302|4342)" 2>/dev/null
 kill -TERM "$PQ" "$PA" 2>/dev/null; wait "$PQ" "$PA" 2>/dev/null
 kill -TERM "$PC" 2>/dev/null; wait "$PC" 2>/dev/null
 for name in server compactor reader; do

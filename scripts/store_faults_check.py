@@ -4,8 +4,8 @@
     store_faults_check.py <label> <out.jsonl>
 
 Run by scripts/store_faults_check.sh, which has made the workspace <label>
-in the catalog on this machine. In the environment: SIGLAKE_BIN and SIGLAKE_QUERY_BIN
-(the two programs), TABLES_ROOT, LOGS (the payload), RATE, LOAD_SECS, FAULTS
+in the catalog on this machine. In the environment: SIGLAKE_BIN (the
+program), TABLES_ROOT, LOGS (the payload), RATE, LOAD_SECS, FAULTS
 (what the server and the compactor are started with in SIGLAKE_STORE_FAULTS),
 READER_FAULTS (the same for the reader), KILL (1: the server is killed in
 the middle of the load and started again) and COMPACT_EXTRA (more settings
@@ -41,7 +41,7 @@ import urllib.error
 import urllib.request
 
 label, out_path = sys.argv[1:3]
-S, Q, ROOT, LOGS = (os.environ[name] for name in ("SIGLAKE_BIN", "SIGLAKE_QUERY_BIN", "TABLES_ROOT", "LOGS"))
+S, ROOT, LOGS = (os.environ[name] for name in ("SIGLAKE_BIN", "TABLES_ROOT", "LOGS"))
 RATE, LOAD_SECS = int(os.environ["RATE"]), int(os.environ["LOAD_SECS"])
 FAULTS, READER_FAULTS = os.environ["FAULTS"], os.environ["READER_FAULTS"]
 UPKEEP_FAULTS = os.environ.get("UPKEEP_FAULTS", "delete=0.3")
@@ -72,12 +72,12 @@ def start(name, argv, faults=None):
 
 
 def start_server():
-    return start("server", [S, "serve", "--listen", SERVER, "--sink", "null", "--tables-root", ROOT, "--compactor", "--wal-dir", WAL, "--scratch-dir", "/data/scratch",
+    return start("server", [S, "ingest", "--listen", SERVER, "--sink", "null", "--tables-root", ROOT, "--compactor", "--wal-dir", WAL, "--scratch-dir", "/data/scratch",
                             "--stats-log", f"{R}/store-faults.{label}.stats.jsonl"], FAULTS)
 
 
 def start_reader(name, addr, faults=None):
-    return start(name, [Q, "serve", "--listen", addr, "--follow-ms", "500"], faults)
+    return start(name, [S, "query", "--listen", addr, "--follow-ms", "500"], faults)
 
 
 def get(addr, path, timeout=5):

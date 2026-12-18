@@ -2,11 +2,11 @@
 # image_check.sh <image> <label> [<version the programs are to say>]
 #
 # Run ON a node that has docker and the test catalog (/data/pg/url). Every
-# program is run from the image and none from the machine: a workspace
+# role is run from the image and nothing from the machine: a workspace
 # made, one server that takes logs, traces and metrics, a compactor and a
 # reader beside it, a load of each kind, and each table counted by the
 # reader against what its sender was acknowledged. Also asked: a word of
-# the log records' text, the spans a line at a time, and each program's
+# the log records' text, the spans a line at a time, and each role's
 # version at /metrics. Appends a line to /data/results/image-check.jsonl
 # with "same", and when all was the same takes its tables out of the store
 # and the catalog again.
@@ -30,16 +30,16 @@ D=(sudo docker run --network host --user "$(id -u):$(id -g)" -v /data:/data -e "
 # A program run once and gone; the three that stay are stopped, read and removed below.
 ONCE=("${D[@]}" --rm)
 PT="/data/scratch/$L-traces.zstd.otlp"; PM="/data/scratch/$L-metrics.zstd.otlp"
-for name in serve compact query; do sudo docker rm -f "$L-$name" > /dev/null 2>&1; done
+for name in ingest compact query; do sudo docker rm -f "$L-$name" > /dev/null 2>&1; done
 rm -f "$R"/image."$L".*
 
 "${ONCE[@]}" "$IMG" gen-traces --out "$PT" --spans "$ROWS" --encoding zstd --summary "${PT%.zstd.otlp}.json" > /dev/null 2>&1
 "${ONCE[@]}" "$IMG" gen-metrics --out "$PM" --points "$ROWS" --encoding zstd --summary "${PM%.zstd.otlp}.json" > /dev/null 2>&1
 MADE="$("${ONCE[@]}" "$IMG" make-workspace "$L" --tables-root "$T" | tr '\n' ' ')"
 "${D[@]}" -d --name "$L-compact" "$IMG" compact --namespace "$L" --name "compact-$L" --find-secs 2 --scratch-dir /data/scratch --listen 127.0.0.1:9473 > /dev/null
-"${D[@]}" -d --name "$L-serve" "$IMG" serve --listen 127.0.0.1:4323 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > /dev/null
+"${D[@]}" -d --name "$L-ingest" "$IMG" ingest --listen 127.0.0.1:4323 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > /dev/null
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4323/healthz && break; sleep 0.1; done
-"${D[@]}" -d --name "$L-query" --entrypoint /usr/local/bin/siglake-query "$IMG" serve --listen 127.0.0.1:7297 --follow-ms 500 > /dev/null
+"${D[@]}" -d --name "$L-query" "$IMG" query --listen 127.0.0.1:7297 --follow-ms 500 > /dev/null
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:7297/readyz && break; sleep 0.1; done
 
 # send <table> <shape> <payload file> [more for the load generator]
@@ -73,14 +73,14 @@ COMPACT_V="$(curl -s http://127.0.0.1:9473/metrics | grep '^siglake_build_info')
 QUERY_V="$(curl -s http://127.0.0.1:7297/metrics | grep '^siglake_query_build_info')"
 TABLES="$(curl -s http://127.0.0.1:4323/metrics | grep '^siglake_table_records_in' | tr '\n' ' ')"
 STOPPED=""
-for name in query compact serve; do
+for name in query compact ingest; do
   sudo docker stop -t 120 "$L-$name" > /dev/null 2>&1; STOPPED="$STOPPED $name=$?"
 done
-for name in query compact serve; do
+for name in query compact ingest; do
   sudo docker logs "$L-$name" > "$R/image.$L.$name.log" 2>&1
   sudo docker rm "$L-$name" > /dev/null 2>&1
 done
-FAILS="$(grep -v '^final:' "$R/image.$L.serve.log" | grep -ciE 'failed|panic|could not'; grep -ciE 'failed|panic|could not|stopped work' "$R/image.$L.compact.log"; grep -ciE 'panic|error' "$R/image.$L.query.log")"
+FAILS="$(grep -v '^final:' "$R/image.$L.ingest.log" | grep -ciE 'failed|panic|could not'; grep -ciE 'failed|panic|could not|stopped work' "$R/image.$L.compact.log"; grep -ciE 'panic|error' "$R/image.$L.query.log")"
 python3 - "$L" "$IMG" "$T" "$SAYS" "$WANT" "$HAS" "$WORD" "$LINES" "$SERVE_V" "$COMPACT_V" "$QUERY_V" "$TABLES" "$MADE" "$FAILS" "$STOPPED" <<'PY' | tee -a "$R/image-check.jsonl"
 import json, sys
 label, image, root, says, want, has, word, lines, serve_v, compact_v, query_v, tables, made, fails, stopped = sys.argv[1:16]
@@ -93,7 +93,7 @@ try:
     last = json.loads(lines)
 except Exception:
     last = {}
-versions = {"serve": serve_v, "compact": compact_v, "query": query_v}
+versions = {"ingest": serve_v, "compact": compact_v, "query": query_v}
 kinds = ["logs", "traces", "metrics"]
 out = {
     "label": label, "image": image, "root": root, "tables_made": made.count('"made":true'),

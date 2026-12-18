@@ -23,7 +23,6 @@
 set -uo pipefail
 L="${1:?a label}"
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 R=/data/results; mkdir -p "$R" /data/scratch "/data/wal-$L" "/data/wal-$L-one"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 BUCKET=${SIGLAKE_TEST_BUCKET}
@@ -45,9 +44,9 @@ cat > "$F" <<JSON
 JSON
 "$S" make-workspace "$L" --tables-root "$T" > /dev/null
 "$S" make-table "$L.audit" --tables-root "$T" > /dev/null
-serve() { "$S" serve --listen "$A" --sink null --tables-root "$T" --tokens "$F" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch >> "$R/otlpc.$L.server.log" 2>&1 & }
+serve() { "$S" ingest --listen "$A" --sink null --tables-root "$T" --tokens "$F" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch >> "$R/otlpc.$L.server.log" 2>&1 & }
 serve; PA=$!
-env -u SIGLAKE_CATALOG "$S" serve --listen "$B" --sink "$ONE" --wal-dir "/data/wal-$L-one" --scratch-dir /data/scratch \
+env -u SIGLAKE_CATALOG "$S" ingest --listen "$B" --sink "$ONE" --wal-dir "/data/wal-$L-one" --scratch-dir /data/scratch \
   --max-body-mb 1 --max-decompressed-mb 2 --max-grpc-message-mb 1 --max-request-rows 3000 > "$R/otlpc.$L.one.log" 2>&1 &
 PB=$!
 for _ in $(seq 300); do
@@ -61,10 +60,10 @@ for _ in $(seq 60); do
   [[ "$(curl -s "http://$B/stats" | python3 -c 'import sys, json; d = json.load(sys.stdin); print(int(d.get("rows_committed", 0) >= d.get("records_in", 1)))' 2>/dev/null)" == 1 ]] && break
   sleep 0.5
 done
-"$Q" serve --listen "$READER" --follow-ms 500 > "$R/otlpc.$L.reader.log" 2>&1 &
+"$S" query --listen "$READER" --follow-ms 500 > "$R/otlpc.$L.reader.log" 2>&1 &
 PQ=$!
 # A table kept by its own directory is read by a reader that is given no catalog.
-env -u SIGLAKE_CATALOG "$Q" serve --listen "$ONE_READER" --table "one=$ONE" --follow-ms 500 > "$R/otlpc.$L.one-reader.log" 2>&1 &
+env -u SIGLAKE_CATALOG "$S" query --listen "$ONE_READER" --table "one=$ONE" --follow-ms 500 > "$R/otlpc.$L.one-reader.log" 2>&1 &
 PO=$!
 for _ in $(seq 300); do
   if curl -sf -o /dev/null "http://$READER/readyz" && curl -sf -o /dev/null "http://$ONE_READER/readyz"; then break; fi

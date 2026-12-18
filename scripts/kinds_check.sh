@@ -17,7 +17,6 @@ cd ~/siglake
 L="$1"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 # The same program under a name of its own, to be stopped by.
 C=/data/scratch/siglake-compact
 PL="${LOGS:-/data/payloads/hippo-rg0-16.zstd.otlp}"
@@ -28,12 +27,12 @@ export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 mkdir -p $R /data/scratch /data/payloads "/data/wal-$L"
 [ -s "$PT" ] || "$S" gen-traces --out "$PT" --spans "$SPANS" --encoding zstd --summary "${PT%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
 [ -s "$PM" ] || "$S" gen-metrics --out "$PM" --points "$POINTS" --encoding zstd --summary "${PM%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
-pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; pkill -x siglake-query 2>/dev/null; sleep 0.5
+pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5
 cp -f "$S" "$C"
 MADE="$("$S" make-workspace "$L" --tables-root "$T" | tr '\n' ' ')"
 echo "made: $MADE"
 rm -f $R/kinds.$L.*
-"$S" serve --listen 127.0.0.1:4321 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \
+"$S" ingest --listen 127.0.0.1:4321 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \
   --stats-log "$R/kinds.$L.stats.jsonl" > "$R/kinds.$L.server.log" 2>&1 &
 SPID=$!
 "$C" compact --namespace "$L" --take old --name "compact-$L" --find-secs 2 --scratch-dir /data/scratch --listen 127.0.0.1:9191 \
@@ -71,7 +70,7 @@ for n in logs traces metrics; do
   META="$("$S" catalog where "$L.$n" | python3 -c 'import sys, json; print(json.loads(sys.stdin.read())["metadata_location"])')"
   python3 scripts/count_rows.py "$T/$L/$n" "$META" 2>/dev/null >> "$COUNTS" || echo "{\"location\": \"$T/$L/$n\", \"rows\": null}" >> "$COUNTS"
 done
-"$Q" serve --listen 127.0.0.1:7290 > "$R/kinds.$L.reader.log" 2>&1 &
+"$S" query --listen 127.0.0.1:7290 > "$R/kinds.$L.reader.log" 2>&1 &
 QPID=$!
 until curl -sf http://127.0.0.1:7290/readyz > /dev/null; do sleep 0.05; done
 python3 - "$L" "$T" "$COUNTS" "$R" "$CODES" "$MADE" "$SENT_SECONDS" "$(cat "/data/scratch/$L.compactor.txt")" <<'PY' | tee -a $R/kinds-check.jsonl

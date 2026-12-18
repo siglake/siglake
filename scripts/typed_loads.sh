@@ -92,7 +92,7 @@ d = json.loads(sys.stdin.read()); print(json.dumps({'label': os.environ['L'], **
     for k in 0 1; do
       i=$(( (k + turn - 1) % 2 ))
       # shellcheck disable=SC2086
-      python3 scripts/hippo_bench.py "${LABELS[$i]}-q-$turn" "${TABLES[$i]}" $ASK --binary /data/target-query/release/siglake-query --rounds 1 --tries 3 --drop-caches --server-args="--keep-no-data" | grep -E "answers match|the most a question held|differ|error" | cut -c1-300
+      python3 scripts/hippo_bench.py "${LABELS[$i]}-q-$turn" "${TABLES[$i]}" $ASK --binary "$OWN" --rounds 1 --tries 3 --drop-caches --server-args="--keep-no-data" | grep -E "answers match|the most a question held|differ|error" | cut -c1-300
     done
     echo "TYPED-LOADS-TURN $corpus $turn $(date -u +%H:%M:%S)"
   done

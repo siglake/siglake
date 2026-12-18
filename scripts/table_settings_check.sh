@@ -18,7 +18,6 @@ cd ~/siglake
 L="$1"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 C=/data/scratch/siglake-compact
 [[ -n "${LOGS:-}" || -s /data/payloads/hard-b50.zstd.otlp ]] || LOGS=/data/payloads/hard1b.zstd.otlp   # the hard corpus as the machine has it
 P="${LOGS:-/data/payloads/hard-b50.zstd.otlp}"
@@ -28,7 +27,7 @@ ROWS="${ROWS:-2000000}"
 T="s3://${SIGLAKE_TEST_BUCKET}/runs/$L-$(date -u +%m%d%H%M)"
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 mkdir -p $R /data/scratch "/data/wal-$L"
-pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; pkill -x siglake-query 2>/dev/null; sleep 0.5
+pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5
 cp -f "$S" "$C"
 rm -f $R/settings.$L.*
 MADE="$("$S" make-workspace "$L" --tables-root "$T" --retention-secs 3600 | tr '\n' ' ')"
@@ -37,14 +36,14 @@ MADE="$("$S" make-workspace "$L" --tables-root "$T" --retention-secs 3600 | tr '
 KEEP="$("$S" retention "$L.keep" --tables-root "$T" --forever)"
 TOLD="$("$S" retention "$L.told" --tables-root "$T")"
 echo "$L $T" >> $R/q-tables.txt
-"$S" serve --listen 127.0.0.1:4322 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \
+"$S" ingest --listen 127.0.0.1:4322 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \
   --stats-log "$R/settings.$L.stats.jsonl" > "$R/settings.$L.server.log" 2>&1 &
 SPID=$!
 "$C" compact --namespace "$L" --take old --name "compact-$L" --find-secs 2 --scratch-dir /data/scratch --listen 127.0.0.1:9192 \
   --retention-secs 86400 --upkeep-interval-secs 5 > "$R/settings.$L.compactor.out" 2> "$R/settings.$L.compactor.log" < /dev/null &
 CPID=$!
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4322/healthz && break; sleep 0.1; done
-"$Q" serve --listen 127.0.0.1:7291 --follow-ms 500 > "$R/settings.$L.reader.log" 2>&1 &
+"$S" query --listen 127.0.0.1:7291 --follow-ms 500 > "$R/settings.$L.reader.log" 2>&1 &
 QPID=$!
 until curl -sf http://127.0.0.1:7291/readyz > /dev/null; do sleep 0.1; done
 # send <table> <payload file> [more for the load generator]

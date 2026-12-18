@@ -1,8 +1,9 @@
-# One table served by three kinds of process, each scaled by its own measure:
+# One table served by three kinds of process, each scaled by its own measure,
+# and each started by the one command, `siglake`, told its role:
 #
-#   ingest      StatefulSet  `siglake serve`        a volume each for its log
-#   compactor   Deployment   `siglake compact`      one at work on a table at a time
-#   query       Deployment   `siglake-query serve`  holds nothing that is not in the store
+#   ingest      StatefulSet  `siglake ingest`   a volume each for its log
+#   compactor   Deployment   `siglake compact`  one at work on a table at a time
+#   query       Deployment   `siglake query`    holds nothing that is not in the store
 #
 # There is nothing in front of them but a Service each: a sender or an asker
 # reaches any pod, and no process routes for another yet.

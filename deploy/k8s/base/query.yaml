@@ -1,4 +1,4 @@
-# Query: `siglake-query serve`. A reader holds nothing that is not in the
+# Query: `siglake query`. A reader holds nothing that is not in the
 # store, so one can be added or taken away at any time: told to stop it takes
 # no more connections, sends the answers under way and ends. It says ready
 # once it has read the table's version and its list of files.
@@ -49,9 +49,9 @@ spec:
       containers:
         - name: query
           image: siglake
-          command: [/usr/bin/tini, --, /usr/local/bin/siglake-query]
+          command: [/usr/bin/tini, --, /usr/local/bin/siglake]
           args:
-            - serve
+            - query
             - --table=logs=$(SIGLAKE_TABLE)
             - --region=$(AWS_REGION)
             - --listen=0.0.0.0:7280

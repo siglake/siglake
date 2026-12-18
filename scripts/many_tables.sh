@@ -36,7 +36,7 @@
 # scripts/heap_sites.py puts names to.
 set -uo pipefail
 L="${1:?a label}"; N="${2:?how many tables}"; MIN="${3:-5}"
-S="${SIGLAKE_BIN:-/data/target/release/siglake}"; Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
+S="${SIGLAKE_BIN:-/data/target/release/siglake}"
 [[ -n "${PAYLOAD:-}" || -s /data/payloads/hard-b50.zstd.otlp ]] || PAYLOAD=/data/payloads/hard1b.zstd.otlp   # the hard corpus as the machine has it
 export PAYLOAD="${PAYLOAD:-/data/payloads/hard-b50.zstd.otlp}" RATE="${RATE:-150000}" LOAD_SECS="$((MIN * 60))" SERVE_EXTRA="${SERVE_EXTRA:-}"
 R=/data/results; mkdir -p "$R" /data/scratch "/data/wal-$L"
@@ -58,13 +58,13 @@ PC=$!
 # has the same log and store, and adds to what the first said.
 serve() {
   # shellcheck disable=SC2086
-  env ${HEAP_SITES:+SIGLAKE_HEAP_SITES=$HEAP_SITES} "$S" serve --listen 127.0.0.1:4341 --sink null --tables-root "$TABLES_ROOT" --new-tables --max-tables "$N" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch $SERVE_EXTRA \
+  env ${HEAP_SITES:+SIGLAKE_HEAP_SITES=$HEAP_SITES} "$S" ingest --listen 127.0.0.1:4341 --sink null --tables-root "$TABLES_ROOT" --new-tables --max-tables "$N" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch $SERVE_EXTRA \
     --stats-log "$R/many.$L.$1.jsonl" >> "$R/many.$L.server.log" 2>&1 &
   echo $! > "$R/many.$L.server.pid"
 }
 serve stats
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4341/healthz && break; sleep 0.1; done
-"$Q" serve --listen 127.0.0.1:7301 --follow-ms 500 > "$R/many.$L.reader.log" 2>&1 &
+"$S" query --listen 127.0.0.1:7301 --follow-ms 500 > "$R/many.$L.reader.log" 2>&1 &
 PQ=$!
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:7301/readyz && break; sleep 0.1; done
 echo "$L server, compactor and reader ready $(date -u +%H:%M:%S)"

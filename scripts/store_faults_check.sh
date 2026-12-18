@@ -27,11 +27,11 @@
 # FAULTS with for-secs=<n> ends the faults that long after each program's
 # start, and the line says what failed and what was merged from then on.
 # COMPACT_EXTRA="--old-after-secs 60" gives the compactor more settings (so
-# that merges of its own are due within the check). SIGLAKE_BIN and SIGLAKE_QUERY_BIN
-# name other programs than those built here.
+# that merges of its own are due within the check). SIGLAKE_BIN names
+# another program than the one built here.
 set -uo pipefail
 L="${1:?a label}"
-export SIGLAKE_BIN="${SIGLAKE_BIN:-/data/target/release/siglake}" SIGLAKE_QUERY_BIN="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
+export SIGLAKE_BIN="${SIGLAKE_BIN:-/data/target/release/siglake}"
 [[ -n "${LOGS:-}" || -s /data/payloads/hard-b50.zstd.otlp ]] || LOGS=/data/payloads/hard1b.zstd.otlp   # the hard corpus as the machine has it
 export LOGS="${LOGS:-/data/payloads/hard-b50.zstd.otlp}" RATE="${RATE:-200000}" LOAD_SECS="${LOAD_SECS:-300}"
 export FAULTS="${FAULTS:-put=0.02,put-after=0.02,get=0.02,get-body=0.01,list=0.05,delete=0.1,copy=0.02,stall=0.01,stall-ms=2000}"
@@ -51,7 +51,7 @@ rm -f "$R"/store-faults."$L".*
 "$SIGLAKE_BIN" make-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
 python3 "$HERE/store_faults_check.py" "$L" "$R/store-faults-check.jsonl"
 # Whatever became of the check, nothing of it is left running.
-pkill -TERM -f "[s]erve --listen 127.0.0.1:(4341|7301|7302)" 2>/dev/null
+pkill -TERM -f "(ingest|serve) --[l]isten 127.0.0.1:(4341|7301|7302)" 2>/dev/null
 pkill -TERM -f "[c]ompact --namespace $L " 2>/dev/null
 pkill -TERM -f "[l]oadgen --label $L " 2>/dev/null
 if tail -n 1 "$R/store-faults-check.jsonl" | grep -F "\"label\": \"$L\"" | grep -qE '"(same|nothing_lost)": true' && [[ "$TABLES_ROOT" == "s3://$BUCKET/runs/$L-"* ]]; then

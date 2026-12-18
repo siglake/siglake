@@ -30,14 +30,14 @@
 # scripts/e2e.sh's ending of the server by name leaves alone, and waited
 # for after the load, until the table has been at rest for IDLE seconds
 # (180). What it did is a line of /data/results/compact.jsonl.
-# SIGLAKE_BIN and SIGLAKE_QUERY_BIN name the two programs where they are not
-# this machine's own build, as a release's are (scripts/release_programs.sh).
+# SIGLAKE_BIN names the program where it is not this machine's own build,
+# as a release's is (scripts/release_programs.sh); the reader's program is
+# the siglake-query beside it.
 set -uo pipefail
 cd ~/siglake
 LABEL="$1"; PAYLOAD="$2"; PUBLISHED="$3"; EARLIER="$4"; TURNS="${5:-3}"
 R=/data/results
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
-READER="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
 Q=/data/questions/$LABEL
 T="s3://${SIGLAKE_TEST_BUCKET}/runs/$LABEL-$(date -u +%m%d%H%M)"
 LIVE="SELECT count(*) AS n FROM hippo WHERE scope_name = 'tenant-0000' AND word_terms(body, 'zxscatter')"
@@ -50,7 +50,7 @@ for line in sys.stdin:
 # The reader, once the table has a first version, and its probe.
 (
   until aws s3 ls "$T/metadata/version-hint.text" > /dev/null 2>&1; do sleep 2; done
-  "$READER" serve --table "hippo=$T" --listen 127.0.0.1:7290 > /data/live-$LABEL.server.log 2>&1 &
+  "$S" query --table "hippo=$T" --listen 127.0.0.1:7290 > /data/live-$LABEL.server.log 2>&1 &
   until curl -sf http://127.0.0.1:7290/readyz > /dev/null; do sleep 0.2; done
   exec python3 scripts/live_probe.py 7290 30 60 "$LIVE" > $R/live.$LABEL.jsonl
 ) &

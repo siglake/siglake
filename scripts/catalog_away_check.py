@@ -7,8 +7,8 @@ Run by scripts/catalog_away_check.sh, which has started a server of the
 workspace <label>, a compactor and a reader, all three with the catalog in
 Postgres on this machine, and a load of <rate> log records a second that
 goes on for the whole check. In the environment: BEFORE, AWAY and AFTER
-(seconds with the database, without it and with it again), SIGLAKE_BIN and
-SIGLAKE_QUERY_BIN (the two programs), TABLES_ROOT, and PIDS (the three
+(seconds with the database, without it and with it again), SIGLAKE_BIN
+(the program), TABLES_ROOT, and PIDS (the three
 processes, to see that they are the same ones at the end).
 
 Every five seconds: what the server has taken and committed, whether the
@@ -42,7 +42,7 @@ import otlp_contract_check as otlp
 label, server, reader, rate, out_path = sys.argv[1:6]
 rate = int(rate)
 BEFORE, AWAY, AFTER = (int(os.environ[name]) for name in ("BEFORE", "AWAY", "AFTER"))
-S, Q, ROOT = os.environ["SIGLAKE_BIN"], os.environ["SIGLAKE_QUERY_BIN"], os.environ["TABLES_ROOT"]
+S, ROOT = os.environ["SIGLAKE_BIN"], os.environ["TABLES_ROOT"]
 PIDS = [int(pid) for pid in os.environ["PIDS"].split()]
 R = "/data/results"
 NEW_READER, NEW_SERVER = "127.0.0.1:7302", "127.0.0.1:4342"
@@ -156,7 +156,7 @@ status, said, seconds = ask(reader, f"select count(*) as n from {label}.traces")
 out["reader_asked_of_a_table_it_had_not_found"] = {"status": status, "said": said, "seconds": seconds}
 # A reader started new.
 log = open(f"{R}/catalog-away.{label}.new-reader.log", "w")
-new_reader = subprocess.Popen([Q, "serve", "--listen", NEW_READER, "--follow-ms", "500"], stdout=log, stderr=log, env=env)
+new_reader = subprocess.Popen([S, "query", "--listen", NEW_READER, "--follow-ms", "500"], stdout=log, stderr=log, env=env)
 ready = wait_for(NEW_READER, "/readyz", 10)
 status, said, seconds = ask(NEW_READER, f"select count(*) as n from {label}.logs") if new_reader.poll() is None else (None, "it had ended", 0)
 out["reader_started_new"] = {"ended_with": new_reader.poll(), "ready_after_s": ready, "asked": {"status": status, "said": said, "seconds": seconds}}
@@ -165,7 +165,7 @@ out["request_for_a_workspace_not_yet_opened"] = send_logs(server, other, 3)
 # A server started new, and a request to it.
 log = open(f"{R}/catalog-away.{label}.new-server.log", "w")
 os.makedirs(f"/data/wal-{label}-new", exist_ok=True)
-new_server = subprocess.Popen([S, "serve", "--listen", NEW_SERVER, "--sink", "null", "--tables-root", ROOT, "--wal-dir", f"/data/wal-{label}-new", "--scratch-dir", "/data/scratch"], stdout=log, stderr=log, env=env)
+new_server = subprocess.Popen([S, "ingest", "--listen", NEW_SERVER, "--sink", "null", "--tables-root", ROOT, "--wal-dir", f"/data/wal-{label}-new", "--scratch-dir", "/data/scratch"], stdout=log, stderr=log, env=env)
 healthy = wait_for(NEW_SERVER, "/healthz", 10)
 out["server_started_new"] = {"ended_with": new_server.poll(), "healthy_after_s": healthy, "said_ready_while_away": get(NEW_SERVER, "/readyz", timeout=2)[0],
                              "request": send_logs(NEW_SERVER, label, 5) if new_server.poll() is None else None}

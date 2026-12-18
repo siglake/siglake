@@ -50,7 +50,17 @@ jobs:
             query/target
           key: ${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'query/Cargo.lock', 'rust-toolchain.toml') }}
       - name: siglake, built and tested
-        run: cargo test --release --locked --config "$REFUSE_WARNINGS"
+        run: |
+          cargo build --release --locked --config "$REFUSE_WARNINGS"
+          cargo test --release --locked --config "$REFUSE_WARNINGS"
       - name: siglake-query, built and tested
         working-directory: query
-        run: cargo test --release --locked --config "$REFUSE_WARNINGS"
+        run: |
+          cargo build --release --locked --config "$REFUSE_WARNINGS"
+          cargo test --release --locked --config "$REFUSE_WARNINGS"
+      - name: Every role is a command of siglake
+        # `siglake query` becomes the reader's program, which it looks for beside itself.
+        run: |
+          cp query/target/release/siglake-query target/release/siglake-query
+          for role in ingest compact; do target/release/siglake "$role" --help > /dev/null; done
+          target/release/siglake query --help | grep -q -- --listen

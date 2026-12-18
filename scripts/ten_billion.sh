@@ -28,7 +28,7 @@ R=/data/results
 unset SIGLAKE_CATALOG
 PROGRAMS="$(scripts/release_programs.sh "$V")" || { echo "TEN-BILLION-FAILED the programs of $V could not be fetched"; exit 1; }
 eval "$PROGRAMS"
-echo "TEN-BILLION $V $STEM: $("$SIGLAKE_BIN" --version); $("$SIGLAKE_QUERY_BIN" --version) $(date -u +%H:%M:%S)"
+echo "TEN-BILLION $V $STEM: $("$SIGLAKE_BIN" --version); $("${SIGLAKE_BIN%/*}/siglake-query" --version) $(date -u +%H:%M:%S)"
 for arm in $LOADS; do
   L="$STEM$arm"
   EXTRA=""

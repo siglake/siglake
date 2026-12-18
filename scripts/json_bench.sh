@@ -17,7 +17,7 @@
 #      by DuckDB.
 #   3. With QUESTIONS=1, the hard corpus's 57 questions asked of the first
 #      table of logs loaded as JSON, each answer compared with the truth
-#      (SIGLAKE_QUERY_BIN, or this machine's build of the reader).
+#      by the reader that `siglake query` starts.
 #
 # Loads are lines of /data/results/json-bench-e2e.jsonl, where "form" says
 # which and otlp_bytes is of the requests as they were sent; counts are
@@ -78,7 +78,6 @@ d = json.loads(sys.stdin.read()); print(json.dumps({'label': os.environ['L'], **
   done
 done
 if [[ -n "${QUESTIONS:-}" && -n "$FIRST_JSON" ]]; then
-  Q="${SIGLAKE_QUERY_BIN:-/data/target-query/release/siglake-query}"
-  python3 scripts/hippo_bench.py "$STEM-asked" "$FIRST_JSON" --queries bench/corpus-questions/hard1/queries.json --truth bench/corpus-questions/hard1/truth.json --binary "$Q" --rounds 1 --tries 3 | grep -E "answers match|differ|error" | cut -c1-200
+  python3 scripts/hippo_bench.py "$STEM-asked" "$FIRST_JSON" --queries bench/corpus-questions/hard1/queries.json --truth bench/corpus-questions/hard1/truth.json --binary "$S" --rounds 1 --tries 3 | grep -E "answers match|differ|error" | cut -c1-200
 fi
 echo "JSON-BENCH-DONE $STEM $(date -u +%H:%M:%S)"
