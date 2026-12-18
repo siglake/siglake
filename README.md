@@ -161,7 +161,10 @@ memory, and a machine-readable kind for every reply that is not an answer.
 From a terminal or a script, `siglake sql "select ..."` asks the same
 endpoint: a table on a terminal and CSV elsewhere, the reader's other forms
 by `--format`, a notice when an answer was cut, and a kind and an exit code
-of its own for each failure ([docs/cli.md](docs/cli.md)).
+of its own for each failure ([docs/cli.md](docs/cli.md)). It is a command
+of the same `siglake` that runs the servers; a machine that only asks is
+given the same commands as a small program of their own, for Linux and
+macOS.
 
 ## For agents
 
@@ -248,12 +251,17 @@ planned and for which release.
 Two programs, each with its own lock file. `siglake` is ingest and
 compaction; the reader is a program of its own, `siglake-query` in
 `query/`, that `siglake query` becomes. It looks for it beside itself and
-nowhere else, which is where the last line below puts it:
+nowhere else, which is where the third line below puts it. The commands
+that ask a reader (`siglake sql` and the others, and `siglake mcp`) are a
+crate of their own, `client/`, which `siglake` has as a dependency; the
+fourth line builds that crate alone, as the small program a machine that
+only asks is given:
 
 ```bash
 cargo build --release --locked && cargo test --release --locked
 (cd query && cargo build --release --locked && cargo test --release --locked)
 cp query/target/release/siglake-query target/release/
+(cd client && cargo build --release --locked && cargo test --release --locked)
 docker build -f deploy/Dockerfile -t siglake:dev .
 ```
 
@@ -266,7 +274,7 @@ and each step under [For agents](#for-agents).
 |---|---|
 | `src/` | `siglake`: ingest, the indexes, merges, compaction, the catalog, and the command line |
 | `query/` | `siglake-query`: the reader, which `siglake query` starts |
-| `client/` | the command-line client and the MCP server |
+| `client/` | the commands that ask a reader and the MCP server: a crate `siglake` has, and built alone the client for a person's own machine |
 | `deploy/` | the image and the Kubernetes manifests |
 | `docs/` | running it, the two endpoints' contracts, the client and the MCP server, the benchmarks |
 | `bench/` | the benchmarks' questions and the published figures they are set beside |
@@ -281,7 +289,9 @@ x86-64, each on a machine of its own kind, and pushes them to
 `ghcr.io/siglake/siglake:<version>`: one name, and a machine pulls its own.
 It then publishes the release on GitHub, with the changelog's entry as its
 notes and the image's two programs as a tarball for each architecture, for
-a machine without containers. A version with a suffix (`1.0.0-rc.1`) is a
+a machine without containers, and from 1.0.1 the client alone for Linux
+and for macOS, on arm64 and x86-64 each
+(`scripts/client_programs.sh`). A version with a suffix (`1.0.0-rc.1`) is a
 pre-release and goes the same way.
 Before a tag, the commit is built, tested, run end to end from its image
 and measured on the project's test machines (`scripts/release_node.sh`,

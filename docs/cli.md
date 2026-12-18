@@ -24,22 +24,58 @@ siglake status
 siglake mcp          # an MCP server for an agent's host: docs/mcp.md
 ```
 
-The client is the crate in `client/`: `cargo build --release` there makes
-the one program, `target/release/siglake`. This build holds the client only:
-`siglake serve`, `ingest`, `compact` and `query` answer that the servers are
-in the release for Linux and in the image, and exit 19.
+These commands are in two programs, and are the same in both.
 
-What this page says was checked by `scripts/cli_check.sh`: 369 checks
-against readers over a table of each signal, on Linux on arm64 with the
-program built for glibc and, as one file that needs nothing else, for musl
-(`--target aarch64-unknown-linux-musl`). The build for amd64 with musl was
+- **The full program**, the `siglake` of the image and of a release's
+  tarball, has them beside the roles: `siglake --help` lists the roles,
+  then these, then what is done to tables. Where the servers are, nothing
+  more is needed to ask them. A command that asks takes none of a server's
+  flags.
+- **The client alone**, for a person's own machine and an agent's: one
+  program of a few megabytes with these commands and none of a server's.
+  From 1.0.1 it is attached to a release as
+  `siglake-client-<version>-<system>-<arch>.tar.gz`, with its `.sha256`:
+  `linux-arm64` and `linux-amd64`, linked with musl, one file that needs
+  nothing else of the machine (3.8 MB and 4.4 MB), and `macos-arm64` and
+  `macos-amd64`. Asked for a server (`siglake ingest`, `compact`, `query`,
+  or 1.0.0's `serve`) it answers that the servers are in the release for
+  Linux and in the image, and exits 19.
+
+```sh
+SYSTEM=$(uname -s | sed 's/Linux/linux/; s/Darwin/macos/')
+ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -sSL https://github.com/siglake/siglake/releases/download/v<version>/siglake-client-<version>-$SYSTEM-$ARCH.tar.gz | tar xz
+./siglake --version
+```
+
+The tarball holds the one file, `siglake`, to be put where the shell finds
+programs.
+
+Both are built from the crate in `client/`, which the full program has as
+a dependency: `cargo build --release` there makes the client alone,
+`target/release/siglake`.
+
+What this page says was checked by `scripts/cli_check.sh`, on Linux on
+arm64, against readers over a table of each signal: 395 checks with the
+full program as the client, among them that each command's help is the
+client alone's to the byte, and 372 with the client alone as the
+release has it, linked with musl. The build for amd64 with musl was
 run for 18 more by an emulator on the same machine, not on a processor of
 its own. The check ends with a status other than 0 when one of its checks
 is not true, and its result names every part it did not run for want of
 the tool that part runs with (the MCP inspector, Claude Code, another
-build of the client): in these runs each of them ran. The crate's own
-tests are 93, a reader made of bytes and one behind TLS among what they
-ask. **A build for macOS has not been tried.**
+build of the client): with the full program and with the amd64 build each of
+them ran, and the run of the client alone by itself named no other build. The crate's own
+tests are 99, a reader made of bytes in the shape of each release and one
+behind TLS among what they ask.
+
+**On macOS the client is untried.** The release's workflow builds it there,
+on a Mac of GitHub's, for both processors
+(`.github/workflows/publish.yml`; `ci.yml` at every push), and neither
+has run yet. On a Linux machine every crate of it compiles for
+`aarch64-apple-darwin` and `x86_64-apple-darwin`, and the program cannot
+be linked there, for want of Apple's own libraries: so nothing of it has
+run on a Mac.
 
 ## Where it asks
 
@@ -96,11 +132,14 @@ client    1.0.0
 
 `--json` gives the same as one object. The exit code is 0 only when the
 reader is ready and a question may be asked: 16 when it is not ready, 4 when
-the token is refused. The reader's release is read from its `/metrics`.
-What `status` asks: `/readyz`, `/metrics`, the list of tables, and, where
-that list was given, one question, `select 1 as one` as CSV, to see whether
-what a reader says after a reply (its trailers) arrives. That question
-reads no table and is counted by the reader as any question is.
+the token is refused. The reader's release is what it says at
+`/api/v1/version`; a reader of 1.0.0 has no such path, and its release is
+then read from its `/metrics`.
+What `status` asks: `/readyz`, `/api/v1/version` (and `/metrics` where
+that is not there), the list of tables, and, where that list was given, one
+question, `select 1 as one` as CSV, to see whether what a reader says after
+a reply (its trailers) arrives. That question reads no table and is counted
+by the reader as any question is.
 `status` waits ten seconds for each of the reader's replies and `tables`
 thirty, unless `--timeout <time>` says another: something at the address
 that takes a request and says nothing is exit 7 then.
@@ -227,7 +266,13 @@ every fifteen seconds). A wait that runs out is exit 7, and the connection
 is closed, which ends the question at a reader that is sending its answer.
 
 `siglake describe <table>` is `DESCRIBE` of the table and takes the same
-arguments; a table that is not there is exit 18, with the tables there are.
+arguments; a table that is not there is exit 18. A reader from 1.0.1 says
+so itself (404, kind `table`), and nothing more is asked of it where the
+failure is said as JSON: the line says where the tables are to be had
+(`siglake tables`). Where it is said in words, to a person, the tables
+there are go with it, for one request more. A reader of 1.0.0 refuses it as
+any question it cannot answer, the client asks its list to see that it was
+the table, and the tables there are go with the failure either way.
 `siglake tables` writes a name a line, or with `--json` the reader's own
 list. `siglake explain` writes the question's plan and reads no row.
 
@@ -302,8 +347,8 @@ each wherever they go.
 | 15 | `reply` | what answered is not a reader, or said what a reader does not say |
 | 16 | `not_ready` | the reader is there and not yet ready |
 | 17 | `output` | the answer could not be written where it was to go |
-| 18 | `table` | no table of that name |
-| 19 | `absent` | a command this build does not hold |
+| 18 | `table` | no table of that name: `describe`, and of a reader from 1.0.1 a question or a plan that names one (of a reader of 1.0.0 those are `question`) |
+| 19 | `absent` | a server's command, asked of the client alone |
 
 `busy`, `catalog` and `store` are asked again by the client itself, after
 the time the reader names, `--retry` times.

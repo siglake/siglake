@@ -3,8 +3,10 @@
 `siglake mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
 server on standard input and output: an agent's host starts it, and the
 agent asks a reader ([docs/sql-endpoint.md](sql-endpoint.md)) through four
-tools. It only reads. It is the same program as the command-line client
-([docs/cli.md](cli.md)) and finds its reader and its token the same way.
+tools. It only reads. It is a command of the same program as the
+command-line client ([docs/cli.md](cli.md)), of the full `siglake` and of
+the client alone, which is all an agent's machine needs, and finds its
+reader and its token the same way.
 
 ## What an agent gets
 
@@ -115,8 +117,11 @@ the agent reads it and mends its question. Its text is one JSON object:
 ```
 
 `kind` is the client's ([docs/cli.md](cli.md#failures)): `question` for SQL
-that is wrong, with the reader's own words; `table` for `describe_table` of
-a table that is not there, with the tables there are; `usage` for a call
+that is wrong, with the reader's own words; `table` for a table that is not
+there (of a reader from 1.0.1, which says so itself, for `describe_table`
+and for a question or a plan that names one, with a hint that `list_tables`
+has them all; of a reader of 1.0.0 for `describe_table` only, with the
+tables there are); `usage` for a call
 made wrong; `time`, `memory`, `size`, `busy`, `catalog`, `store`, `token`,
 `connect` and the rest as there. `hint` says what to do where the server
 knows, `retry_after_s` is the reader's, and `busy`, `catalog` and `store`
@@ -159,6 +164,11 @@ eras, and the MCP inspector's command line (2.20.0), in both. Claude Code
 through Claude Code there.
 
 ## Adding it to a host
+
+The program a host starts is `siglake`. On a developer's machine the
+client alone is enough, a few megabytes for Linux or macOS
+([cli.md](cli.md) says how it is had); where the full program is
+installed, its `siglake mcp` is the same server.
 
 Keep the reader's address and token in a profile first, so that neither
 host's settings hold a token:

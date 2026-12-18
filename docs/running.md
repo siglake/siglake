@@ -62,7 +62,9 @@ Behind the command are two programs. `siglake` is ingest and compaction.
 The reader is a program of its own, `siglake-query`, and `siglake query`
 becomes it: what follows `query` is given to `siglake-query serve` as it
 stands, in the same process, so whatever started `siglake query` signals
-and waits for the reader itself. `siglake` looks for `siglake-query`
+and waits for the reader itself (`siglake query --version`, with nothing
+more, is `siglake-query --version`: the reader's own release). `siglake`
+looks for `siglake-query`
 beside itself and nowhere else, not along `PATH`. The image holds the two
 in `/usr/local/bin`, and the tarball attached to the release on GitHub for
 a machine without containers holds the two as well
@@ -79,11 +81,27 @@ siglake ingest     OTLP in, files and commits out
 siglake compact    compaction, upkeep and retention, apart from ingest
 siglake query      SQL over the tables
 
+siglake sql | tables | describe | explain | status    ask a reader, from a terminal or a script
+siglake mcp                                           the same for an agent's host, as an MCP server
+siglake profile set|list|use|remove                   readers' addresses and tokens, kept for later
+
 siglake make-workspace <name> --tables-root <root>    a workspace's three tables
 siglake make-table [namespace.]name --tables-root <root>
 siglake retention [namespace.]name --tables-root <root> [--retention-secs N | --forever | --as-told]
 siglake catalog list|namespaces|where|register|forget
 ```
+
+The commands that ask a reader ([cli.md](cli.md), [mcp.md](mcp.md)) are
+in `siglake` itself, so a machine that has the servers has them: in a pod,
+`siglake status --endpoint http://siglake-query:7280` says whether the
+reader is there and ready. They do none of a server's work and take none
+of its settings: what a merge is told (`--scratch-dir` and the `--merge-`
+flags) is no flag of theirs. A machine that only asks needs none of the
+servers: the same commands are a program of their own, of a few megabytes,
+attached to a release for Linux and macOS as
+`siglake-client-<version>-<system>-<arch>.tar.gz` ([cli.md](cli.md) says
+how it is had). Asked for a role, that program says it holds none and
+exits 19.
 
 Each program says which release it is with `--version`, and each role in
 `siglake_build_info` (`siglake_query_build_info` for the reader) at

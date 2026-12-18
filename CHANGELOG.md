@@ -16,9 +16,10 @@
   still taken as `siglake ingest` in this release. The manifests under
   `deploy/k8s` start every role by the one command, and their objects,
   ports, settings and metrics keep their names. `siglake --help` lists the
-  three roles and then the commands for tables and the catalog; the tools
-  that make and send test data are in the program still and are not
-  listed. Two programs and not one, because they are built to end
+  three roles, then the commands that ask a reader (the client, below),
+  then the commands for tables and the catalog; the tools that make and
+  send test data are in the program still and are not listed. `siglake
+  query --version` is the reader's own version. Two programs and not one, because they are built to end
   differently: a reader's question that panics fails alone, and ingest
   built so took 1.5% fewer rows a second for 1.6% more processor time.
 - **OTLP as JSON is rewritten as protobuf at twice the rate.** One
@@ -139,8 +140,8 @@
   How many rows there were and whether the question's own `max_rows` cut
   them is said in HTTP trailers to an asker that takes them, and in a
   Parquet file's own metadata.
-- **A command-line client and an MCP server**, the crate `client/` and its
-  one program, `siglake` ([docs/cli.md](docs/cli.md),
+- **A command-line client and an MCP server**, commands of `siglake`
+  itself ([docs/cli.md](docs/cli.md),
   [docs/mcp.md](docs/mcp.md)). `siglake sql`, `tables`, `describe`,
   `explain` and `status` ask a reader: the answer on standard output and
   nothing else there, a table on a terminal and CSV elsewhere, and the
@@ -163,13 +164,32 @@
   own result with their kind, in revision 2026-07-28 and the four before
   it. No request waits without end, what the client holds of a reply is
   bounded, and nothing of a reader's words or of a row that a terminal
-  would act on is shown there as itself. `scripts/cli_check.sh` is 369
-  checks of both, and fails when one is not true: every form read back
-  by pyarrow and Python's `csv`, each kind of failure, the profiles file,
-  and the server asked by the official Python SDK's client and the MCP
-  inspector's command line. Built for Linux on arm64 and amd64, with musl
-  one file of 3.8 MB and 4.3 MB that needs nothing else; **a build for
-  macOS has not been tried.**
+  would act on is shown there as itself. A reader says its release to
+  `siglake status` at `/api/v1/version`, and a reader of 1.0.0 at
+  `/metrics`; a table that is not there is exit 18 with a kind of its own,
+  from `describe` of any reader and from a question that names one where
+  the reader says so itself.
+  **The commands are in two programs**, both built from the crate
+  `client/`. The full `siglake`, in the image and the tarball, has them
+  beside the roles: they take none of a server's flags and end with the
+  client's exit codes. They add 2.4 MB to it (34.0 MB to 36.4 MB as a
+  release strips it), and it takes OTLP in within 1% of the rate it did
+  without them (3.79 against 3.83 million rows a second, the means of
+  three loads of 300 million log records each, turn about, where one
+  program's own loads differ by more than that). The client
+  alone, for a person's own machine and an agent's, is the same commands
+  and none of a server's, attached to a release as
+  `siglake-client-<version>-<system>-<arch>.tar.gz` with its sha256: for
+  Linux on arm64 and x86-64, linked with musl, one file of 3.8 MB and
+  4.4 MB that needs nothing else, and for macOS on arm64 and x86-64.
+  `scripts/cli_check.sh` fails when one of its checks is not true: 395
+  of them with the full program as the client and 372 with the client
+  alone, every form read back by pyarrow and Python's `csv`, each kind of
+  failure, the profiles file, and the server asked by the official Python
+  SDK's client and the MCP inspector's command line. **On macOS the
+  client is untried**: the release's workflow builds it there on a Mac,
+  and has not yet run; on a Linux machine every crate of it compiles for
+  both of macOS's processors, and it cannot be linked there.
 
 ## 1.0.0, 18 December 2026
 
