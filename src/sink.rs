@@ -391,6 +391,19 @@ impl Known {
         self.there.is_some() && self.rank.is_some_and(|holds| holds >= asked.version.of)
     }
 
+    /// Where the name has taken no write for as long as one is owed, say
+    /// so, with what the last go failed with, and count it: when a go at
+    /// it has just failed or a write that failed is given up, and no
+    /// sooner after the last saying than as long again.
+    fn behind(&mut self, key: &StorePath, version: u64) {
+        let Some(failing) = self.failing.as_mut().filter(|failing| failing.since.elapsed() >= REWRITE_OWED_FOR) else { return };
+        if failing.said.is_none_or(|said| said.elapsed() >= REWRITE_OWED_FOR) {
+            failing.said = Some(Moment::now());
+            COUNTED.given_up.fetch_add(1, Relaxed);
+            eprintln!("{key} has taken no write for {:.0?} and is behind the table, which is at version {version} or later: {}", failing.since.elapsed(), failing.error);
+        }
+    }
+
     /// A go at the name has failed, with `error`.
     fn failed(&mut self, error: String) {
         match &mut self.failing {
@@ -853,27 +866,13 @@ impl Rewrites {
                     continue;
                 };
                 // The name's time: it has taken no write for as long as one is
-                // owed. Said and counted, now and after each such time for
-                // as long as it lasts.
-                let over = match known.failing.as_mut().filter(|failing| failing.since.elapsed() >= REWRITE_OWED_FOR) {
-                    Some(failing) => {
-                        if failing.said.is_none_or(|said| said.elapsed() >= REWRITE_OWED_FOR) {
-                            failing.said = Some(Moment::now());
-                            COUNTED.given_up.fetch_add(1, Relaxed);
-                            eprintln!(
-                                "{} has taken no write for {:.0?} and is behind the table, which is at version {} or later: {}",
-                                writer.key,
-                                failing.since.elapsed(),
-                                owed.asked.version.of,
-                                failing.error
-                            );
-                        }
-                        true
-                    }
-                    None => false,
-                };
-                // One that was sent and not taken is given up then: a later commit's is sent in its turn.
+                // owed. One that was sent and not taken is given up then,
+                // and the name said to be behind: a later commit's is sent
+                // in its turn, and is not said to be behind before it has
+                // been tried, which after a quiet time the store may take.
+                let over = known.failing.as_ref().is_some_and(|failing| failing.since.elapsed() >= REWRITE_OWED_FOR);
                 if over && owed.tried {
+                    known.behind(&writer.key, owed.asked.version.of);
                     writer.of.names.lock().expect("the names written again").get_mut(&writer.key).expect("a name with a writer").in_hand = None;
                     continue;
                 }
@@ -883,6 +882,9 @@ impl Rewrites {
                 // No longer than the name's time lasts, and for one answer's time at the least.
                 let until = known.failing.as_ref().map_or(Moment::now() + REWRITE_OWED_FOR, |failing| failing.since + REWRITE_OWED_FOR).max(Moment::now() + REWRITE_ANSWER);
                 let sent = writer.of.send(&store, &writer.key, &owed.asked, &mut known, Some(REWRITE_ANSWER), Some(until)).await;
+                if sent.is_err() {
+                    known.behind(&writer.key, owed.asked.version.of);
+                }
                 let mut names = writer.of.names.lock().expect("the names written again");
                 let name = names.get_mut(&writer.key).expect("a name with a writer");
                 name.in_hand = None;
@@ -3017,6 +3019,38 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         runtime.block_on(settling(async { write(&store, &key, 2).await.unwrap() }));
         assert_eq!(runtime.block_on(held(&over, &key)), Some(2));
+    }
+
+    /// A name that took no write for longer than one is owed was said to
+    /// be behind, and its write given up. Hours later the store takes
+    /// writes again and a commit comes: its write is tried and taken, and
+    /// the name is not said to be behind before that try.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_taken_after_a_long_quiet_is_not_said_to_be_behind() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key) = (handle(&by), hint());
+        write(&store, &key, 1).await.unwrap();
+        settling(async {}).await;
+        apart().await;
+        let before = rewrites_counted();
+        by.never.store(true, Relaxed);
+        write(&store, &key, 2).await.unwrap();
+        tokio::time::sleep(REWRITE_OWED_FOR + REWRITE_ANSWER + Duration::from_secs(2)).await;
+        assert_eq!((held(&over, &key).await, rewrites_counted().given_up - before.given_up), (Some(1), 1));
+        assert_eq!(store.again.as_ref().unwrap().tasks.load(Relaxed), 0);
+        by.never.store(false, Relaxed);
+        tokio::time::sleep(Duration::from_secs(3 * 3600)).await;
+        write(&store, &key, 3).await.unwrap();
+        settling(async {}).await;
+        assert_eq!((held(&over, &key).await, rewrites_counted().given_up - before.given_up), (Some(3), 1));
+        // And one that fails then is said, after it has failed.
+        apart().await;
+        by.never.store(true, Relaxed);
+        write(&store, &key, 4).await.unwrap();
+        tokio::time::sleep(REWRITE_OWED_FOR + REWRITE_ANSWER + Duration::from_secs(2)).await;
+        assert_eq!((held(&over, &key).await, rewrites_counted().given_up - before.given_up), (Some(3), 2));
     }
 
     /// A write waits, and the runtime its task was on ends. An earlier
