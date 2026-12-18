@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.1, not yet released
+
+- **OTLP as JSON is rewritten as protobuf at twice the rate.** One
+  processor takes 336 MiB of JSON a second where it took 164: a message is
+  written in place after room left for its length, a key is found by a
+  name made at compile time, and the body's UTF-8 is checked once.
+- **What is mended inside records is counted for each table.** A server of
+  several tables says of each what it says of itself:
+  `siglake_table_repaired_text`, `siglake_table_repaired_cut` and
+  `siglake_table_repaired_ids`, labelled by workspace and table, so that
+  whoever sends malformed records can be found by the table they send to.
+
 ## 1.0.0, 18 December 2026
 
 Siglake 1.0 is a new codebase. Nothing of Siglake 0.x is kept compatible:

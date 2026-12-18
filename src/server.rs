@@ -255,6 +255,9 @@ struct Taken {
     records: AtomicU64,
     bytes: AtomicU64,
     wire_bytes: AtomicU64,
+    /// What was mended inside the table's records, counted where they are
+    /// decoded ([`crate::repairs`]).
+    mended: Arc<crate::repairs::Mended>,
 }
 
 /// The counters of each table in `taken`, as lines of the Prometheus text
@@ -263,7 +266,16 @@ struct Taken {
 fn taken_text(taken: &std::collections::BTreeMap<String, Arc<Taken>>, text: &mut String) {
     for (name, taken) in taken {
         let (workspace, table) = name.split_once('.').unwrap_or((DEFAULT_WORKSPACE, name));
-        for (counter, value) in [("requests", &taken.requests), ("records_in", &taken.records), ("bytes_in", &taken.bytes), ("wire_bytes_in", &taken.wire_bytes)] {
+        let mended = &taken.mended;
+        for (counter, value) in [
+            ("requests", &taken.requests),
+            ("records_in", &taken.records),
+            ("bytes_in", &taken.bytes),
+            ("wire_bytes_in", &taken.wire_bytes),
+            ("repaired_text", &mended.text),
+            ("repaired_cut", &mended.cut),
+            ("repaired_ids", &mended.ids),
+        ] {
             text.push_str(&format!("siglake_table_{counter}{{workspace=\"{workspace}\",table=\"{table}\"}} {}\n", value.load(Relaxed)));
         }
     }
@@ -558,7 +570,11 @@ impl Tables {
             }
             None => None,
         };
-        let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared))?;
+        // The table's counters are there before its engine is, which counts
+        // into them what it mends, in what the log holds of an earlier run
+        // too.
+        let taken = self.taken.lock().expect("the tables' counters").entry(name.to_string()).or_default().clone();
+        let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared), Some(taken.mended.clone()))?;
         if let Some(dir) = &wal_dir {
             replay(&engine, dir, args.shape, &self.metrics)?;
         }
@@ -568,7 +584,7 @@ impl Tables {
             wal_dir,
             lanes: (0..self.threads).map(|_| std::sync::Mutex::new(None)).collect(),
             used: Arc::new(AtomicU64::new(unix_ms())),
-            taken: self.taken.lock().expect("the tables' counters").entry(name.to_string()).or_default().clone(),
+            taken,
             closing: AtomicBool::new(false),
         })
     }
@@ -1828,7 +1844,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         true => Some(Shared::new(&args.engine)?),
         false => None,
     };
-    let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref())?;
+    let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref(), None)?;
     let threads = args.ingest_threads.max(1);
     let max_segments = if args.max_segments == 0 { threads * 2 + args.engine.workers } else { args.max_segments };
     // A permit a MiB of what the segments hold.
@@ -2287,6 +2303,16 @@ mod tests {
         assert_eq!(send(Signal::Traces, None, Some("acme"), spans(4)), Ok(()));
         assert_eq!(send(Signal::Metrics, None, Some("acme"), points(3)), Ok(()));
         assert_eq!(send(Signal::Traces, Some("acme.checkout_spans"), None, spans(2)), Ok(()));
+        // A table of logs of its own is sent a record whose body is not
+        // UTF-8: the door takes it, since its framing is right.
+        run_make_table(AskedToMake::parse_from(["make-table", "acme.batch_logs", "--tables-root", &root]).make).unwrap();
+        let mut malformed = Vec::new();
+        for field in [1, 5, 2, 2, 1] {
+            // A string of three bytes that are no text, as a body, in a record, a scope's and a resource's.
+            let inner = if malformed.is_empty() { vec![0xff, 0xfe, b'a'] } else { std::mem::take(&mut malformed) };
+            crate::pb::put_bytes(&mut malformed, field, &inner);
+        }
+        assert_eq!(send(Signal::Logs, Some("acme.batch_logs"), None, Bytes::from(malformed)), Ok(()));
         // A table takes its own kind alone, whichever name it is asked for by.
         assert_eq!(send(Signal::Logs, Some("acme.traces"), None, logs(1)), Err(StatusCode::BAD_REQUEST));
         assert_eq!(send(Signal::Metrics, Some("acme.checkout_spans"), None, points(1)), Err(StatusCode::BAD_REQUEST));
@@ -2294,16 +2320,37 @@ mod tests {
         assert_eq!(send(Signal::Logs, None, None, logs(1)), Err(StatusCode::NOT_FOUND));
         assert_eq!(send(Signal::Logs, None, Some("Acme"), logs(1)), Err(StatusCode::BAD_REQUEST));
         rt.block_on(shard.seal_now());
-        assert_eq!(metrics.records_in.load(Relaxed), 14);
+        assert_eq!(metrics.records_in.load(Relaxed), 15);
+        // What was mended is counted where the record is decoded, which is
+        // after the answer.
+        let from = Instant::now();
+        while metrics.repaired_text.load(Relaxed) == 0 && from.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((metrics.repaired_text.load(Relaxed), metrics.repaired_cut.load(Relaxed), metrics.repaired_ids.load(Relaxed)), (1, 0, 0));
         // Each table's own counters beside the server's sums: what it took,
-        // and nothing of what was refused.
+        // and nothing of what was refused; and what was mended inside its
+        // records, for the table that was sent them and no other.
         let mut text = String::new();
         taken_text(&tables.as_ref().unwrap().taken.lock().unwrap(), &mut text);
-        for (table, counter, value) in [("logs", "records_in", 5), ("traces", "records_in", 4), ("metrics", "records_in", 3), ("checkout_spans", "records_in", 2), ("traces", "requests", 1), ("logs", "requests", 1)] {
+        for (table, counter, value) in [
+            ("logs", "records_in", 5),
+            ("traces", "records_in", 4),
+            ("metrics", "records_in", 3),
+            ("checkout_spans", "records_in", 2),
+            ("traces", "requests", 1),
+            ("logs", "requests", 1),
+            ("batch_logs", "records_in", 1),
+            ("batch_logs", "repaired_text", 1),
+            ("batch_logs", "repaired_cut", 0),
+            ("batch_logs", "repaired_ids", 0),
+            ("logs", "repaired_text", 0),
+            ("traces", "repaired_ids", 0),
+        ] {
             let line = format!("siglake_table_{counter}{{workspace=\"acme\",table=\"{table}\"}} {value}");
             assert!(text.lines().any(|l| l == line), "{line} is not in\n{text}");
         }
-        assert_eq!(text.lines().count(), 16);
+        assert_eq!(text.lines().count(), 35);
         drop(shard);
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();

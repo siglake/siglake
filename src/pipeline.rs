@@ -158,6 +158,10 @@ pub struct PipelineConfig {
     /// threads of a table follow what it is sent. Zero keeps every worker
     /// that has begun.
     pub leave: Duration,
+    /// Where what is mended inside this table's records is counted for the
+    /// table, beside the server's own count of it. `None` where the server
+    /// writes one table and its count is the table's.
+    pub mended: Option<Arc<crate::repairs::Mended>>,
 }
 
 /// The workers of one server that hold rows, whichever of its tables they
@@ -219,6 +223,7 @@ impl Default for PipelineConfig {
             repeated_maps: true,
             busy: None,
             leave: LEAVE,
+            mended: None,
         }
     }
 }
@@ -725,6 +730,9 @@ impl Worker {
                         m.repaired_text.fetch_add(mended[0], Relaxed);
                         m.repaired_cut.fetch_add(mended[1], Relaxed);
                         m.repaired_ids.fetch_add(mended[2], Relaxed);
+                        if let Some(table) = &self.cfg.mended {
+                            table.add(mended);
+                        }
                         if mended_said.map_or(true, |said| said.elapsed() >= Duration::from_secs(60)) {
                             mended_said = Some(Instant::now());
                             eprintln!(

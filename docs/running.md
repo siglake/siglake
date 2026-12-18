@@ -559,7 +559,10 @@ answers only where it is told to listen (`--listen`).
 - **Ingest** grows with processor use: at full rate every processor of a
   server is at work. Per table, `siglake_table_requests`,
   `siglake_table_records_in`, `siglake_table_bytes_in` and
-  `siglake_table_wire_bytes_in`, labelled by workspace and table.
+  `siglake_table_wire_bytes_in`, labelled by workspace and table, and
+  what was mended inside the table's records
+  (`siglake_table_repaired_text`, `siglake_table_repaired_cut`,
+  `siglake_table_repaired_ids`).
   `siglake_uncommitted_log_bytes` is how much of the log is behind rows
   stored and not yet committed, of `siglake_uncommitted_log_limit_bytes` it
   may be: a few commits' worth while all is well, and rising for as long as

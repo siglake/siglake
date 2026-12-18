@@ -111,7 +111,11 @@ record with something malformed inside it is a row all the same:
 | a field cut short, or not protobuf | what was read before it of the message it is in | `siglake_repaired_cut` |
 | a trace id that is there and is not 16 bytes, a span id that is not 8 | no value | `siglake_repaired_ids` |
 
-The three count for the whole server, since it started. The server also
+The three count for the whole server, since it started; a server of
+several tables counts them for each table too
+(`siglake_table_repaired_text`, `siglake_table_repaired_cut` and
+`siglake_table_repaired_ids`, labelled by workspace and table), which says
+whose sender writes them. The server also
 says so in its log, at most once a minute for each of its workers; nothing
 tells the sender, whose request was acknowledged before its records were
 read (partial success is under "Not there yet"). An id of zeros is no id, as
@@ -246,7 +250,7 @@ holds to the table and ends.
 |---|---|
 | `GET /healthz` | 200 while the process listens |
 | `GET /readyz` | 200 once the server can open a table: at once without a catalog, and with one once it has answered and the tables an earlier run left rows of in the log are open; 503 until then. It stays 200 when the catalog goes away later |
-| `GET /metrics` | for Prometheus, under `siglake_`; with `--tables-root` also `siglake_table_requests`, `siglake_table_records_in`, `siglake_table_bytes_in` and `siglake_table_wire_bytes_in` for each table, labelled by workspace and table |
+| `GET /metrics` | for Prometheus, under `siglake_`; with `--tables-root` also `siglake_table_requests`, `siglake_table_records_in`, `siglake_table_bytes_in`, `siglake_table_wire_bytes_in` and the three `siglake_table_repaired_` counters for each table, labelled by workspace and table |
 | `GET /stats` | the same counters as JSON |
 
 They are open with or without tokens.

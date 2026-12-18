@@ -9,6 +9,7 @@
 //! mending nothing.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// What was mended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,4 +43,24 @@ pub fn note(repair: Repair) {
 /// texts, cuts, ids.
 pub fn take() -> [u64; 3] {
     MENDED.with(|mended| mended.replace([0; 3]))
+}
+
+/// What has been mended in the records of one table since the server
+/// started, added to by whichever thread decoded them: a server of several
+/// tables says of each what it says of itself, so that whoever sends the
+/// malformed records can be found by the table they send to.
+#[derive(Debug, Default)]
+pub struct Mended {
+    pub text: AtomicU64,
+    pub cut: AtomicU64,
+    pub ids: AtomicU64,
+}
+
+impl Mended {
+    /// Add what a thread has mended, as [`take`] gives it.
+    pub fn add(&self, mended: [u64; 3]) {
+        self.text.fetch_add(mended[0], Relaxed);
+        self.cut.fetch_add(mended[1], Relaxed);
+        self.ids.fetch_add(mended[2], Relaxed);
+    }
 }

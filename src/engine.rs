@@ -504,12 +504,19 @@ impl Engine {
     /// [`Engine::start`] for a server with a write-ahead log of the name
     /// `log`: its commits say which segments of the log they cover.
     pub fn start_logged(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<String>) -> Result<Engine> {
-        Self::start_shared(args, metrics, log, None)
+        Self::start_shared(args, metrics, log, None, None)
     }
 
     /// [`Engine::start_logged`] for one table of a server that writes
-    /// several: `shared` is what they have together.
-    pub fn start_shared(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<String>, shared: Option<&Shared>) -> Result<Engine> {
+    /// several: `shared` is what they have together, and `mended` where
+    /// what is mended inside this table's records is counted for it.
+    pub fn start_shared(
+        args: &EngineArgs,
+        metrics: Arc<Metrics>,
+        log: Option<String>,
+        shared: Option<&Shared>,
+        mended: Option<Arc<crate::repairs::Mended>>,
+    ) -> Result<Engine> {
         crate::index::ATTRIBUTE_TERM_ROWS.store(args.attribute_term_rows, std::sync::atomic::Ordering::Relaxed);
         let index = args.index_set();
         let io = match shared {
@@ -605,6 +612,7 @@ impl Engine {
                 repeated_maps: args.repeated_maps,
                 busy: shared.map(|shared| shared.busy.clone()),
                 leave: crate::pipeline::LEAVE,
+                mended,
             },
             uploader,
             metrics.clone(),
