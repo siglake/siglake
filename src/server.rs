@@ -1182,6 +1182,9 @@ struct Shard {
     max_connection_age: Option<Duration>,
     /// How long a request may wait for room before it is refused.
     max_wait: Option<Duration>,
+    /// Whether what the server takes is written to a log before it is
+    /// answered.
+    logged: bool,
 }
 
 /// The server had no room for a request in as long as one may wait.
@@ -1327,7 +1330,7 @@ impl Shard {
     ///
     /// Says `false`, with nothing added, when the lane's table has been
     /// closed since the request found the lane.
-    async fn append(&self, lane: &Lane, payload: Bytes, records: u64, wire: Bytes, encoding: Encoding) -> Result<bool> {
+    async fn append(&self, lane: &Lane, payload: Bytes, records: u64, wire: Bytes, encoding: Encoding, arrived: u64) -> Result<bool> {
         let began = Instant::now();
         let until = self.max_wait.map(|most| tokio::time::Instant::now() + most);
         let wal_seq = {
@@ -1388,7 +1391,7 @@ impl Shard {
             // And counted here, not where it is answered: a sender that
             // closes its connection before the answer has its rows in the
             // table all the same.
-            counted(&self.metrics, lane, records, payload.len() as u64, wire.len() as u64);
+            counted(&self.metrics, lane, records, payload.len() as u64, arrived);
             let seg = st.open.as_mut().expect("segment was just opened");
             let wal_seq = lane.wal.as_ref().map(|w| {
                 seg.logged += (crate::wal::FRAME_HEADER + wire.len()) as u64;
@@ -1590,29 +1593,73 @@ fn encoding_of(name: Option<&str>) -> Result<Encoding, Refusal> {
 /// Take one export request for the table its header names, or for the
 /// server's own: `wire` as it arrived, `payload` decompressed.
 async fn take(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Encoding, payload: Bytes) -> Result<(), Refusal> {
+    let arrived = wire.len() as u64;
+    take_arrived(shard, to, wire, encoding, payload, arrived).await
+}
+
+/// [`take`] for a request the log keeps in another writing than it arrived
+/// in: `wire` is what the log keeps, and `arrived` how many bytes the
+/// request was on the wire, which is what it is counted by.
+async fn take_arrived(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Encoding, payload: Bytes, arrived: u64) -> Result<(), Refusal> {
     // A table closed for want of requests between this one's finding its
     // lane and its rows reaching it is opened again, and the request taken
     // then.
     for _ in 0..16 {
         let lane = shard.lane(to).await?;
-        if accept(shard, &lane, wire.clone(), encoding, payload.clone()).await? {
+        if accept(shard, &lane, wire.clone(), encoding, payload.clone(), arrived).await? {
             return Ok(());
         }
     }
     Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "the table could not be opened"))
 }
 
+thread_local! {
+    /// This thread's compressor for what it writes to the log of its own
+    /// making ([`for_the_log`]): made once, since a new one for every
+    /// request costs more than a small request's compression does.
+    static LOG_ZSTD: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The level a request is compressed at for the log: the quickest of
+/// zstd's ordinary ones, which leaves OTLP protobuf at about a tenth.
+const LOG_ZSTD_LEVEL: i32 = 1;
+
+/// A request that arrived as JSON, as the log keeps it. The log holds
+/// protobuf, so that what reads it back reads one writing; a request sent
+/// as protobuf is kept as it arrived, which from most senders is
+/// compressed. The protobuf made here of JSON is compressed here: written
+/// as it is, a server that takes JSON writes ten times the bytes to its
+/// log that one taking compressed protobuf does, and the log's disk bounds
+/// what it can take long before its processors do. A server without a log
+/// has nothing to compress for.
+fn for_the_log(shard: &Shard, payload: &Bytes) -> (Bytes, Encoding) {
+    if !shard.logged {
+        return (payload.clone(), Encoding::Identity);
+    }
+    let compressed = LOG_ZSTD.with(|own| {
+        let mut own = own.borrow_mut();
+        if own.is_none() {
+            *own = zstd::bulk::Compressor::new(LOG_ZSTD_LEVEL).ok();
+        }
+        own.as_mut().and_then(|zstd| zstd.compress(payload).ok())
+    });
+    match compressed {
+        Some(compressed) if compressed.len() < payload.len() => (Bytes::from(compressed), Encoding::Zstd),
+        // What does not compress, or could not be: as it is.
+        _ => (payload.clone(), Encoding::Identity),
+    }
+}
+
 /// Check and append one export request of the signal the table holds: it
 /// is counted where it is taken ([`Shard::append`]). Says `false`, with
 /// nothing taken or counted, when the lane's table has been closed since
 /// the request found the lane.
-async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes) -> Result<bool, Refusal> {
-    let wire_len = wire.len();
+async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes, arrived: u64) -> Result<bool, Refusal> {
     let records = lane.shape.count_rows(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request"))?;
     let m = &shard.metrics;
     let len = payload.len() as u64;
     if records > 0 {
-        let taken = shard.append(lane, payload, records, wire, encoding).await.map_err(|err| match err.is::<NoRoom>() {
+        let taken = shard.append(lane, payload, records, wire, encoding, arrived).await.map_err(|err| match err.is::<NoRoom>() {
             true => {
                 m.refused_full.fetch_add(1, Relaxed);
                 // The server is well and its senders are to slow down: 429,
@@ -1625,7 +1672,7 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
             return Ok(false);
         }
     } else {
-        counted(m, lane, 0, len, wire_len as u64);
+        counted(m, lane, 0, len, arrived);
     }
     Ok(true)
 }
@@ -1667,7 +1714,8 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
                 return Ok(refused_json(StatusCode::BAD_REQUEST, &format!("the body is not an export request as JSON: {why}")));
             }
         };
-        take(shard, named.addressed(signal), payload.clone(), Encoding::Identity, payload).await?;
+        let (wire, kept) = for_the_log(shard, &payload);
+        take_arrived(shard, named.addressed(signal), wire, kept, payload, body.len() as u64).await?;
         // An export response with nothing to say.
         return Ok(respond(StatusCode::OK, "application/json", Bytes::from_static(b"{}")));
     }
@@ -1934,6 +1982,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
             own_workspace: own_workspace.clone(),
             max_connection_age: (args.max_connection_age_secs > 0.0).then(|| Duration::from_secs_f64(args.max_connection_age_secs)),
             max_wait: (args.max_wait_secs > 0.0).then(|| Duration::from_secs_f64(args.max_wait_secs)),
+            logged: args.wal().is_some(),
         });
         shards.push(shard);
     }
@@ -2471,6 +2520,45 @@ mod tests {
     }
 
     #[test]
+    fn what_json_says_is_kept_in_the_log_compressed_and_counted_as_it_arrived() {
+        let dir = scratch("json-log");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()]);
+        assert!(shard.logged);
+        // What a request of JSON said, as the protobuf the server made of it.
+        let payload = logs(2000);
+        let (wire, kept) = for_the_log(&shard, &payload);
+        assert_eq!(kept, Encoding::Zstd);
+        assert!(wire.len() * 3 < payload.len(), "{} of {}", wire.len(), payload.len());
+        assert_eq!(inflate(kept, wire.clone(), payload.len()).unwrap(), payload);
+        // Again by the same thread, which has its compressor by now.
+        assert_eq!(for_the_log(&shard, &payload).0, wire);
+        // Nothing is gained on a few bytes that do not compress: as they are.
+        let few = Bytes::from_static(&[10, 0]);
+        assert_eq!(for_the_log(&shard, &few), (few, Encoding::Identity));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let header = HeaderValue::from_static("acme.logs");
+        // It arrived as 777 bytes of JSON, say, and is counted by those.
+        let taken = rt.block_on(take_arrived(&shard, Addressed::logs(Some(&header)), wire.clone(), kept, payload.clone(), 777));
+        assert_eq!(taken.map_err(|Refusal(status, _)| status), Ok(()));
+        assert_eq!((metrics.wire_bytes_in.load(Relaxed), metrics.bytes_in.load(Relaxed), metrics.records_in.load(Relaxed)), (777, payload.len() as u64, 2000));
+        // The log was written what was compressed, and nothing the size of the protobuf.
+        assert_eq!(metrics.wal_bytes.load(Relaxed), (crate::wal::FRAME_HEADER + wire.len()) as u64);
+        rt.block_on(shard.seal_now());
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(2000));
+        // A server that keeps no log has nothing to compress for.
+        let (_, engine, _, bare) = begun(&["--sink", "null", "--no-wal"]);
+        assert!(!bare.logged);
+        assert_eq!(for_the_log(&bare, &payload), (payload.clone(), Encoding::Identity));
+        drop(bare);
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_request_whose_sender_goes_away_before_its_answer_is_counted_with_its_rows() {
         let dir = scratch("gone");
         let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
@@ -2607,7 +2695,7 @@ mod tests {
         }
         // The lane takes nothing more, and the request is not counted.
         let body = logs(4);
-        assert_eq!(said(rt.block_on(accept(&shard, &lane, body.clone(), Encoding::Identity, body.clone()))), Ok(false));
+        assert_eq!(said(rt.block_on(accept(&shard, &lane, body.clone(), Encoding::Identity, body.clone(), body.len() as u64))), Ok(false));
         assert_eq!(metrics.records_in.load(Relaxed), 3);
         drop(lane);
         // Asked for again, the table is opened once it has been closed, and

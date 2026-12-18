@@ -104,10 +104,11 @@ def json_resource(service):
     return {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]}
 
 
-def json_logs(rows, service="checkout"):
+def json_logs(rows, service="checkout", words="contract check json row", numbered=True):
     # A word no other row has, and a whole number among each record's attributes.
-    records = [{"timeUnixNano": str(NOW + i), "severityNumber": 9, "severityText": "INFO", "body": {"stringValue": f"contract check json row {i}"},
-                "attributes": [{"key": "k", "value": {"stringValue": f"v{i % 7}"}}, {"key": "n", "value": {"intValue": str(i)}}]} for i in range(rows)]
+    number = lambda i: [{"key": "n", "value": {"intValue": str(i)}}] if numbered else []
+    records = [{"timeUnixNano": str(NOW + i), "severityNumber": 9, "severityText": "INFO", "body": {"stringValue": f"{words} {i}"},
+                "attributes": [{"key": "k", "value": {"stringValue": f"v{i % 7}"}}] + number(i)} for i in range(rows)]
     return json.dumps({"resourceLogs": [{"resource": json_resource(service), "scopeLogs": [{"scope": {"name": "contract"}, "logRecords": records}]}]}).encode()
 
 
@@ -334,9 +335,16 @@ def burst(state_path, label, server):
     state = state_of(state_path)
     connection = http.client.HTTPConnection(*server.split(":"), timeout=30)
     headers = {"content-type": "application/x-protobuf", "siglake-workspace": label, "authorization": f"Bearer send-{label}"}
+    as_json = {**headers, "content-type": "application/json"}
     acknowledged = 0
-    for _ in range(200):
-        connection.request("POST", "/v1/logs", logs(500, words="after the kill"), headers)
+    for n in range(200):
+        # Every other request as JSON, which the log keeps in another
+        # writing than it arrived in: both are to be read back from it.
+        # Without the word and the number the earlier JSON is found by.
+        if n % 2:
+            connection.request("POST", "/v1/logs", json_logs(500, words="after the kill in the other writing", numbered=False), as_json)
+        else:
+            connection.request("POST", "/v1/logs", logs(500, words="after the kill"), headers)
         reply = connection.getresponse()
         reply.read()
         if reply.status != 200:

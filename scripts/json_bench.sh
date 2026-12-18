@@ -25,6 +25,8 @@
 set -uo pipefail
 STEM="${1:?a stem for the labels}"
 LOADS="${LOADS:-2}"; PAYLOADS="${PAYLOADS:-l:otel:/data/payloads/hard1b.zstd.otlp}"
+# FORMS="j" loads as JSON alone, "p" as protobuf alone.
+FORMS="${FORMS:-p j}"
 cd ~/siglake
 R=/data/results
 mkdir -p "$R" /data/scratch /data/wal
@@ -50,6 +52,7 @@ d = json.loads(open(sys.argv[1]).read()); print(json.dumps({'label': os.environ[
   SHAPE=""; [[ "$shape" == otel ]] || SHAPE="--shape $shape"
   for load in $(seq 1 "$LOADS"); do
     if (( load % 2 == 1 )); then ARMS="p j"; else ARMS="j p"; fi
+    [[ "$FORMS" == "p j" ]] || ARMS="$FORMS"
     for arm in $ARMS; do
       L="$STEM$letter$arm$load"
       F="$P"; [[ "$arm" == j ]] && F="$J"

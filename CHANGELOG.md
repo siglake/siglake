@@ -3,9 +3,21 @@
 ## 1.0.1, not yet released
 
 - **OTLP as JSON is rewritten as protobuf at twice the rate.** One
-  processor takes 336 MiB of JSON a second where it took 164: a message is
+  processor takes 339 MiB of JSON a second where it took 164: a message is
   written in place after room left for its length, a key is found by a
   name made at compile time, and the body's UTF-8 is checked once.
+- **A request sent as JSON is kept compressed in the write-ahead log.** It
+  was kept as the protobuf it was rewritten to, uncompressed, and a server
+  taking JSON at its full rate wrote some 900 MB a second to its log: the
+  log's disk held the load before the processors did. Compressed with zstd
+  by the thread that takes the request, the log of the hard corpus's load
+  is written at an eighth of that. On a machine with a local NVMe disk the hard corpus's log records
+  sent as JSON are taken at 1.59 million rows a second where they were at
+  1.10 million, and spans at 3.5 million where 3.0 million; data points,
+  which the disk did not hold, at 3.7 to 3.8 million where 3.9 million,
+  for the compressing. On a slower volume the log held more and the gain
+  is larger. `siglake_wire_bytes_in` counts a JSON request's body as it
+  arrived, where it counted the protobuf's length.
 - **What is mended inside records is counted for each table.** A server of
   several tables says of each what it says of itself:
   `siglake_table_repaired_text`, `siglake_table_repaired_cut` and

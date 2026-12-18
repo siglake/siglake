@@ -220,6 +220,8 @@ Over HTTP the body is protobuf (`content-type: application/x-protobuf`) or
 JSON (`application/json`), plain or compressed with gzip or zstd
 (`content-encoding`). JSON is rewritten as the protobuf it says, which costs
 the server more than protobuf does: a sender that can send protobuf should.
+A server takes 53 to 62% of the rows a second as JSON that it takes as
+protobuf ([the endpoint's page](otlp-endpoint.md) has the measure).
 
 Which table a request is for is said in a header:
 

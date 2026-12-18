@@ -69,15 +69,30 @@ curl -s host:4318/v1/logs -H 'content-type: application/json' -H 'siglake-worksp
 
 The server rewrites the JSON as the protobuf it says and takes that: the
 rows are the rows a protobuf sender's would be, and the write-ahead log
-holds the protobuf. The limits below are for the JSON, as it arrives and
-decompressed; what `/metrics` counts of a request's bytes is the protobuf.
+holds the protobuf, compressed (zstd) by the thread that took the request.
+The limits below are for the JSON, as it arrives and decompressed. Of a
+request's bytes `/metrics` counts the protobuf as `siglake_bytes_in` and
+the body as it arrived as `siglake_wire_bytes_in`.
+
 JSON costs a server more to take than protobuf does, so a sender that can
 send protobuf should: the rewriting, on the thread that reads the request,
-takes one processor 161 MiB of JSON a second, which is 55 MiB of the
-protobuf it becomes and 169,000 records of ten attributes each
+takes one processor 339 MiB of JSON a second, which is 115 MiB of the
+protobuf it becomes and 355,000 records of ten attributes each
 (`rate_of_rewriting` in `src/otlp_json.rs`, on an m8gd.4xlarge), before
-anything else is done with them. A server of sixteen processors takes
-2,400 MiB of protobuf a second through all it does.
+anything else is done with them. Whole loads sent both ways to one server
+of sixteen processors over sixteen connections, the same requests, each
+compressed with zstd by its sender (`scripts/json_bench.sh`, 18 December
+2026, rows acknowledged a second):
+
+| | as protobuf | as JSON |
+|---|---|---|
+| 100 million spans | 6.3 to 6.5 million | 3.5 million |
+| 200 million data points | 6.1 million | 3.7 to 3.8 million |
+| the hard corpus's billion log records | 2.9 million | 1.6 million |
+
+The server spends 1.5 to 1.8 times the processor time on the JSON. Every
+table loaded from JSON was counted, and the hard corpus's 57 questions
+asked of one gave the truth's answers.
 
 | | most | setting |
 |---|---|---|
