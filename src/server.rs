@@ -2679,6 +2679,63 @@ mod tests {
         make: MakeWorkspaceArgs,
     }
 
+    #[derive(clap::Parser)]
+    struct AskedToKeep {
+        #[command(flatten)]
+        keep: RetentionArgs,
+    }
+
+    /// What the hint of the table at `location` says.
+    fn hint_at(location: &str) -> Option<u64> {
+        let store = crate::sink::Store::open(&location.parse().unwrap(), "us-west-2").unwrap().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            use object_store::ObjectStoreExt;
+            let got = store.store.get(&store.key("metadata/version-hint.text")).await.ok()?;
+            String::from_utf8_lossy(&got.bytes().await.ok()?).trim().parse().ok()
+        })
+    }
+
+    /// `make-table` and `retention` are programs that commit and end. In
+    /// a store where the names a commit writes again are put off, as in
+    /// Google Cloud Storage, each has written them before it ends.
+    #[test]
+    fn make_table_and_retention_end_with_the_names_written() {
+        use clap::Parser;
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let root = format!("file://{}/made-{}", crate::sink::MEMORY_FOR_TESTS, std::process::id());
+        let table = format!("{root}/acme/logs");
+        let left = crate::sink::rewrites_counted().left;
+        run_make_table(AskedToMake::parse_from(["make-table", "acme.logs", "--tables-root", &root]).make).unwrap();
+        assert_eq!(hint_at(&table), Some(1));
+        run_retention(AskedToKeep::parse_from(["retention", "acme.logs", "--tables-root", &root, "--retention-secs", "3600"]).keep).unwrap();
+        assert_eq!(hint_at(&table), Some(2));
+        run_retention(AskedToKeep::parse_from(["retention", "acme.logs", "--tables-root", &root, "--forever"]).keep).unwrap();
+        assert_eq!(hint_at(&table), Some(3));
+        assert_eq!(crate::sink::rewrites_counted().left, left);
+    }
+
+    /// A server's table that is closed has written the names its commits
+    /// write again before its close is done: here those of its first
+    /// version, closed at once, with the store taking 300 ms to say what
+    /// the names hold before they can be written. And the server's own
+    /// figures count what became of such writes.
+    #[test]
+    fn a_table_that_is_closed_has_its_names_written_and_the_figures_count_them() {
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let sink = format!("file://{}/slow-closed-{}", crate::sink::MEMORY_FOR_TESTS, std::process::id());
+        let before = crate::sink::rewrites_counted();
+        let (metrics, engine, _tables, shard) = begun(&["--sink", &sink, "--no-wal"]);
+        drop(shard);
+        engine.shutdown().unwrap();
+        assert_eq!(hint_at(&sink), Some(1));
+        let (counted, figures) = (crate::sink::rewrites_counted(), metrics.snapshot());
+        assert_eq!(counted.left, before.left);
+        assert!(counted.put_off > before.put_off);
+        assert_eq!((figures.rewrites_put_off, figures.rewrites_left, figures.rewrites_given_up), (counted.put_off, counted.left, counted.given_up));
+        assert!(crate::metrics::prometheus(&figures).contains(&format!("siglake_rewrites_put_off {}\n", counted.put_off)));
+    }
+
     #[test]
     fn one_server_takes_logs_spans_and_points_each_to_a_table_of_its_kind() {
         use crate::batch::Shape;

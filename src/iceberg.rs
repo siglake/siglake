@@ -4073,11 +4073,19 @@ mod tests {
             let mut c = Table::open_or_create(plain.clone(), TableOptions::default()).await.unwrap();
             c.append(&[file(20)], None).await.unwrap();
             assert_eq!(names().await, (Some(14), Some(14)));
-            // The table has that version: the one, behind, leaves it when it writes its own list again.
+            // The table has that version: the one, behind, leaves it when it
+            // writes its own list again. Made to ask what is there, it reads
+            // the list's bytes, which say nothing on the object, and asks the
+            // table whether it has that version.
             let behind = if a.version() < b.version() { &mut a } else { &mut b };
             assert!(behind.version() < 14);
+            let before = crate::sink::rewrites_counted();
+            behind.store.look_again(&current_list_key(&plain)).await;
             assert!(behind.put_file_list().await.unwrap() > 0);
             crate::sink::rewrites_settled().await;
+            let counted = crate::sink::rewrites_counted();
+            assert_eq!((counted.gets - before.gets, counted.asked_of_the_table - before.asked_of_the_table, counted.puts - before.puts), (1, 1, 0));
+            assert!(counted.get_bytes > before.get_bytes);
             assert_eq!(names().await, (Some(14), Some(14)));
             // And its next commit is written over it.
             a.append(&[file(21)], None).await.unwrap();

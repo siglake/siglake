@@ -1005,6 +1005,12 @@ impl Store {
     /// `region` is S3's: Google Cloud Storage finds a bucket by its name
     /// alone, and a local directory has none.
     pub fn open_with(spec: &SinkSpec, region: &str, options: &StoreOptions) -> Result<Option<Store>> {
+        #[cfg(test)]
+        if let SinkSpec::Local(dir) = spec {
+            if let Ok(under) = dir.strip_prefix(MEMORY_FOR_TESTS) {
+                return Ok(Some(Store::in_memory_for_tests(&under.to_string_lossy())));
+            }
+        }
         // What both cloud stores' clients are built with.
         let client = || {
             let client = ClientOptions::new()
@@ -1270,6 +1276,32 @@ impl Rewrites {
             Some(err) if !anothers(&err) && !too_many(&err) => Err(err),
             _ => Ok(()),
         }
+    }
+}
+
+/// For tests of what opens its own store from a location: a directory under
+/// this one is no directory but a place in one in-memory store of the test
+/// process, where the names every commit writes again are written as in
+/// Google Cloud Storage. Under a name that begins `slow-`, the store takes
+/// 300 ms to say what such a name holds.
+#[cfg(test)]
+pub(crate) const MEMORY_FOR_TESTS: &str = "/siglake-memory-for-tests";
+
+#[cfg(test)]
+impl Store {
+    fn in_memory_for_tests(under: &str) -> Store {
+        static OVER: std::sync::OnceLock<Arc<dyn ObjectStore>> = std::sync::OnceLock::new();
+        let over = OVER.get_or_init(|| Arc::new(object_store::memory::InMemory::new())).clone();
+        let under = under.trim_matches('/').to_string();
+        let by: Arc<dyn ObjectStore> = match under.starts_with("slow-") {
+            true => {
+                let slow = tests::told(&over);
+                slow.get_ms.store(300, Relaxed);
+                slow
+            }
+            false => over.clone(),
+        };
+        Store { store: over, url: format!("memory:///{under}"), prefix: under, pointer: None, again: Some(Rewrites::new(by).shared()) }
     }
 }
 
@@ -1715,7 +1747,7 @@ mod tests {
     /// A store that counts the writes and the reads it is sent, and does
     /// with the next writes what it was told.
     #[derive(Debug)]
-    struct Told {
+    pub(super) struct Told {
         inner: Arc<dyn ObjectStore>,
         puts: AtomicU64,
         /// Reads, whether of a name's head or of its bytes; and those of its bytes.
@@ -1726,7 +1758,7 @@ mod tests {
         /// Every write is refused for there being too many.
         never: std::sync::atomic::AtomicBool,
         /// How many milliseconds a read takes.
-        get_ms: AtomicU64,
+        pub(super) get_ms: AtomicU64,
         /// How many of the next reads fail.
         get_fails: AtomicU64,
         /// After each of the next reads, as many as these, another
@@ -1815,7 +1847,7 @@ mod tests {
         Arc::new(object_store::memory::InMemory::new())
     }
 
-    fn told(over: &Arc<dyn ObjectStore>) -> Arc<Told> {
+    pub(super) fn told(over: &Arc<dyn ObjectStore>) -> Arc<Told> {
         Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0), get_fails: AtomicU64::new(0), rivals: Mutex::new(Default::default()) })
     }
 
@@ -2518,12 +2550,25 @@ mod tests {
         assert!(!same(&seen(None, None), &seen(None, None)));
     }
 
-    /// In S3 such a name is written as any object is, as in a directory.
-    #[test]
-    fn a_table_in_s3_writes_such_names_as_any_object() {
+    /// In S3 such a name is written as any object is, as in a directory:
+    /// in one request, on no condition, with nothing said on the object.
+    #[tokio::test(start_paused = true)]
+    async fn a_table_in_s3_writes_such_names_as_any_object() {
+        let _one = one_at_a_time().lock().await;
         let store = Store::open(&"s3://bucket/runs/t1".parse().unwrap(), "us-west-2").unwrap().unwrap();
         assert_eq!(store.url, "s3://bucket/runs/t1");
         assert!(store.again.is_none());
+        // What a store so opened does with such a write, over a store that counts.
+        let over = memory();
+        let by = told(&over);
+        let (plain, key, table) = (Store { again: None, ..handle(&by) }, hint(), uuid::Uuid::now_v7());
+        let before = rewrites_counted();
+        list(&plain, &key, 7, table).await;
+        // An earlier version's after it, at once: it lands, nothing putting the two in order.
+        list(&plain, &key, 6, table).await;
+        assert_eq!((held(&over, &key).await, by.puts.load(Relaxed), by.gets.load(Relaxed)), (Some(6), 2, 0));
+        assert!(over.get_opts(&key, GetOptions::new().with_head(true)).await.unwrap().attributes.is_empty());
+        assert_eq!(rewrites_counted(), before);
     }
 
     /// What this module takes from the store's own client, with the client
@@ -2536,6 +2581,8 @@ mod tests {
     #[tokio::test]
     async fn the_stores_own_client_says_what_is_read_from_it() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // It counts requests in the process's one count of them, as the tests that go one at a time do.
+        let _one = one_at_a_time().lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // What the server answers each request with, in turn, and what it was sent.
