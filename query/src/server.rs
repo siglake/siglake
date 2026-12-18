@@ -2473,7 +2473,8 @@ mod tests {
         let dir = scratch("tokens");
         let catalog = siglake::catalog::Catalog::memory();
         made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
-        made(Some(&catalog), &dir, "public.logs", siglake::batch::Shape::Otel).await;
+        // The workspace `public` has a table named as the reader's own is, of other columns: spans.
+        made(Some(&catalog), &dir, "public.logs", siglake::batch::Shape::Traces).await;
         let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
         let range = made(None, &dir, "plain.range", siglake::batch::Shape::Otel).await;
         let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), logs), ("range".to_string(), range)], &crate::Options::default(), Some(catalog)).unwrap());
@@ -2494,6 +2495,8 @@ mod tests {
 
         // A question that reads a table of the default workspace, written so that the name is
         // also called for rows: the operators' token is answered, and a token for `acme` is not.
+        // Here both checks refuse it, the words' and the plan's, and either would alone: each
+        // is shown by itself further down, with the other taken away.
         for sql in READS_THE_DEFAULT_WORKSPACE {
             let (status, reply) = asked_with(&closed, "all of it", "/api/v1/sql", None, sql).await;
             assert_eq!(status, StatusCode::OK, "{sql}: {reply}");
@@ -2545,6 +2548,27 @@ mod tests {
                 assert!(refused(status, &reply), "{path} {accept:?} {sql}: {status} {reply}");
             }
         }
+        // What that token is told of a column that is not there is of its own table's columns, as
+        // a token for any workspace is told of its own: 1.0.0 told it the default workspace's.
+        for (path, accept) in ways {
+            let (status, reply) = asked_with(&closed, "ask-public", path, accept, "select zzzzzzzzzzzz from public.logs").await;
+            assert!(status == StatusCode::BAD_REQUEST && reply.contains(r#""kind":"question""#) && reply.contains("zzzzzzzzzzzz"), "{path} {accept:?}: {status} {reply}");
+            assert!(!reply.contains("severity_text") && !reply.contains("default"), "{path} {accept:?}: {reply}");
+            let (theirs, said) = asked_with(&closed, "ask-acme", path, accept, "select zzzzzzzzzzzz from acme.logs").await;
+            assert!(theirs == status && said.contains(r#""kind":"question""#) && said.contains("severity_text"), "{path} {accept:?}: {theirs} {said}");
+            // And of a table that is not there, that its workspace has none of the name: whether the
+            // default workspace has one, which the reader's own `range` is, is not to be learnt so.
+            for table in ["nothere", "range"] {
+                let sql = format!("select count(*) from public.{table}");
+                let (status, reply) = asked_with(&closed, "ask-public", path, accept, &sql).await;
+                assert!(status == StatusCode::NOT_FOUND && reply.contains(r#""kind":"table""#), "{path} {accept:?} {sql}: {status} {reply}");
+                let (status, reply) = asked_with(&closed, "ask-acme", path, accept, &sql.replace("public", "acme")).await;
+                assert!(status == StatusCode::NOT_FOUND && reply.contains(r#""kind":"table""#), "{path} {accept:?} {sql} of acme: {status} {reply}");
+                // A token for another workspace is told nothing of either.
+                let (status, reply) = asked_with(&closed, "ask-acme", path, accept, &sql).await;
+                assert!(refused(status, &reply), "{path} {accept:?} {sql}: {status} {reply}");
+            }
+        }
 
         // The plan alone, with the words taken to name nothing: the plan reads a table of
         // the default workspace, and a token for another is refused by that.
@@ -2575,6 +2599,26 @@ mod tests {
         settled(&closed).await;
         let (after, asked) = (counted(&closed), (by_its_plan.len() * ways.len()) as u64);
         assert_eq!(after, [before[0] + asked, before[1] + by_its_plan.len() as u64, before[2]]);
+
+        // The words alone, with every plan taken to read what its asker may: the questions
+        // that name the default workspace's table in their words are refused by that.
+        closed.engine.plan_unread.store(true, Relaxed);
+        for sql in READS_THE_DEFAULT_WORKSPACE {
+            assert_eq!(closed.engine.workspaces_asked(sql).unwrap(), ["default"], "{sql}");
+            for (path, accept) in ways {
+                let (status, reply) = asked_with(&closed, "ask-acme", path, accept, sql).await;
+                assert!(refused(status, &reply), "{path} {accept:?} {sql}: {status} {reply}");
+            }
+        }
+        // With neither, nothing holds the token to its workspace: which is what each of the
+        // two parts stands against, and why neither passes for the other's sake.
+        closed.engine.words_unread.store(true, Relaxed);
+        for sql in ["select count(*) from logs", "select count(*) from default.logs"] {
+            let (status, reply) = asked_with(&closed, "ask-acme", "/api/v1/sql", None, sql).await;
+            assert_eq!(status, StatusCode::OK, "{sql}: {reply}");
+        }
+        closed.engine.words_unread.store(false, Relaxed);
+        closed.engine.plan_unread.store(false, Relaxed);
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

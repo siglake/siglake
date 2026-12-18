@@ -751,6 +751,10 @@ pub struct Engine {
     /// taken to name no workspace.
     #[cfg(test)]
     pub(crate) words_unread: std::sync::atomic::AtomicBool,
+    /// For a test of the words' check by itself: a plan is taken to read
+    /// of no workspace its asker may not ask of.
+    #[cfg(test)]
+    pub(crate) plan_unread: std::sync::atomic::AtomicBool,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -954,7 +958,7 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, #[cfg(test)] words_unread: Default::default() })
+        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default() })
     }
 
     /// Let go of what is held of index files and footers until it is within
@@ -1404,6 +1408,8 @@ impl Engine {
     async fn asked(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let frame = self.ctx.sql_with_options(sql, reads).await?;
+        #[cfg(test)]
+        let may = may.filter(|_| !self.plan_unread.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(may) = may {
             if !self.reads_within(sql, frame.logical_plan(), may).await? {
                 return Err(datafusion::error::DataFusionError::External(Box::new(NotFor)));

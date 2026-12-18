@@ -481,6 +481,7 @@ mod tests {
         // Each kind of join, what it may name of its two sides, and how many rows there are of 2000 and
         // 3000 joined where three times the one is twice the other: a thousand pairs.
         let kinds = [
+            ("join", "a.value as x, b.value as y", "x, y", 1000),
             ("left join", "a.value as x, b.value as y", "x, y", 2000),
             ("right join", "a.value as x, b.value as y", "x, y", 3000),
             ("full join", "a.value as x, b.value as y", "x, y", 4000),
@@ -528,6 +529,15 @@ mod tests {
                     };
                     assert!(rows == same, "{sql} on {streams}: {} rows paced and {} unpaced, or the same rows in another order", rows.num_rows(), same.num_rows());
                 }
+            }
+            // A mark join has no words of its own in SQL: it is what a subquery beside another
+            // condition is planned as, each row of the one side marked for whether it met any.
+            for on in ["a.value * 3 = b.value * 2", "a.value * 3 = b.value * 2 and (a.value + b.value) % 3 = 0"] {
+                let sql = format!("select a.value as x from generate_series(1, 2000) a where a.value % 7 = 0 or exists (select 1 from generate_series(1, 3000) b where {on}) order by x");
+                let (plan, _, rows) = planned(&engine.ctx, &sql).await;
+                let (plain, _, same) = planned(&unpaced, &sql).await;
+                assert!(plan.contains("Mark") && plan.lines().filter(|line| line.trim().starts_with("PacedExec")).count() == 1 && !plain.contains("PacedExec"), "{sql}:\n{plan}\n{plain}");
+                assert!(rows.num_rows() > 285 && rows == same, "{sql} on {streams}: {} rows paced and {} unpaced", rows.num_rows(), same.num_rows());
             }
         }
     }
