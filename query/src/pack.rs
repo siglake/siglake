@@ -590,7 +590,8 @@ impl Packs {
     /// from what is kept when it is there, and the rest from the store, near
     /// neighbours in one request and long stretches in pieces, all at once.
     async fn read(&self, store: &dyn ObjectStore, key: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        let object: &str = key.as_ref();
+        let object = Slices::object(store, key);
+        let object: &str = &object;
         let mut out: Vec<Option<Bytes>> = ranges.iter().map(|range| self.slices.as_ref().and_then(|slices| slices.kept(object, range))).collect();
         // What is missing, as stretches: neighbours joined.
         let mut stretches: Vec<(Range<u64>, Vec<usize>)> = Vec::new();

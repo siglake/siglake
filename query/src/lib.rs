@@ -1489,6 +1489,12 @@ impl Engine {
         let state = self.ctx.state();
         let Ok(statement) = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect) else { return Ok(()) };
         let Ok(named) = state.resolve_table_references(&statement) else { return Ok(()) };
+        // A name the question only calls for rows (`range(1, 5)`) is SQL's
+        // own, and no table: one of the reader's of that name is not read
+        // for it.
+        let functions = |name: &str| state.table_functions().contains_key(name);
+        let called = called_for_rows(&statement, state.config_options().sql_parser.enable_ident_normalization, &functions).unwrap_or_default();
+        let named: Vec<_> = named.into_iter().filter(|table| !called.contains(table)).collect();
         // As the tables are kept: a name alone for one the reader was told,
         // `namespace.table` for one found in a catalog.
         let named: Vec<String> = named

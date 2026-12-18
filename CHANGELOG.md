@@ -354,6 +354,14 @@
   the asker as it describes itself, the panic's own text with it; that
   text is now in the reader's log, and the asker is told that the reader
   failed (500, of the kind `failed`).
+- **What the reader keeps of files is kept by store and path.** The
+  ranges kept in memory (`--storage-cache-mb`) were known by an object's
+  path alone, so two tables in two buckets with an object at the one
+  path would have been answered each other's bytes. **The names of
+  workspaces asked of and not there are not remembered for ever**: no
+  more than 256 of them beside those that have tables. **A call of
+  `range(...)` or `generate_series(...)`** no longer reads a table of
+  that name that the reader was started with.
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the

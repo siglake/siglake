@@ -87,6 +87,10 @@ struct Finder {
 /// A reader's tables with the catalog's namespaces beside them: the schema
 /// a question names is one the reader has already (where the tables it was
 /// started with are), or else a namespace of the catalog.
+/// How many names of namespaces are remembered before those under which
+/// no table was found are let go of ([`Namespaces`]).
+const UNFOUND: usize = 256;
+
 pub(crate) struct Namespaces {
     own: Arc<dyn CatalogProvider>,
     finder: Arc<Finder>,
@@ -119,7 +123,23 @@ impl CatalogProvider for Namespaces {
         // table of it is: a namespace is there by having tables.
         let namespace = {
             let mut asked = self.asked.lock().expect("the namespaces");
-            asked.entry(name.to_string()).or_insert_with(|| Arc::new(Namespace { name: name.to_string(), finder: self.finder.clone(), found: Mutex::new(HashMap::new()), finding: tokio::sync::Mutex::new(()) })).clone()
+            match asked.get(name) {
+                Some(known) => known.clone(),
+                None => {
+                    // A name is remembered for the tables found under it,
+                    // and from the first asking, so that two questions that
+                    // name a new workspace at once find its tables once.
+                    // But any name can be asked of: those under which
+                    // nothing was found, and which no question holds now,
+                    // are let go of once there are [`UNFOUND`] names.
+                    if asked.len() >= UNFOUND {
+                        asked.retain(|_, known| Arc::strong_count(known) > 1 || !known.found.lock().expect("the namespace's tables").is_empty());
+                    }
+                    let made = Arc::new(Namespace { name: name.to_string(), finder: self.finder.clone(), found: Mutex::new(HashMap::new()), finding: tokio::sync::Mutex::new(()) });
+                    asked.insert(name.to_string(), made.clone());
+                    made
+                }
+            }
         };
         Some(match self.own.schema(name) {
             // The reader's own schema is the default workspace's: the
@@ -571,6 +591,48 @@ pub(crate) mod tests {
         one.tables()[0].1.work.files_asked.fetch_add(5, Relaxed);
         let stats = rows.stats(&one);
         assert_eq!(stats["files_asked"], 5, "{stats}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_asked_of_and_not_there_are_not_remembered_for_ever() {
+        let dir = scratch("names");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog.clone())).unwrap();
+        engine.run("select count(*) from acme.logs").await.unwrap();
+        let names = || engine.ctx.catalog("datafusion").expect("the reader's catalog").schema_names();
+        // Any name can be asked of, and none of these has a table.
+        for n in 0..700 {
+            let sql = format!("select count(*) from nowhere{n}.logs");
+            let why = engine.run_within(&sql, Within::default()).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+            assert!(matches!(why, Unanswered::Table(_)), "{sql}: {why}");
+        }
+        let remembered = names();
+        assert!(remembered.len() <= UNFOUND + 2, "{} names are remembered", remembered.len());
+        // The one that has a table is, with its table.
+        assert!(remembered.iter().any(|name| name == "acme"), "{remembered:?}");
+        assert_eq!(engine.tables().into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["acme.logs"]);
+        engine.run("select count(*) from acme.logs").await.unwrap();
+        assert_eq!(engine.tables().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_range_series_or_like_call_does_not_read_a_table_of_its_name() {
+        let dir = scratch("calls-read-none");
+        let range = made(None, &dir, "plain.range", siglake::batch::Shape::Otel).await;
+        let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("range".to_string(), range), ("logs".to_string(), logs)], &Options::default(), None).unwrap();
+        let read = |name: &str| engine.tables().into_iter().find(|(named, _)| named == name).unwrap().1.snapshot().is_some();
+        // Called for rows, `range` is SQL's own, and the table of that name is left alone,
+        for sql in ["select count(*) from range(1, 5)", "select count(*) from range(1, 5) a join range(1, 3) b on a.value = b.value", "explain select count(*) from range(1, 5)"] {
+            engine.run(sql).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            assert!(!read("range") && !read("logs"), "{sql}");
+        }
+        // and named as a table it is read before its plan is made, as any is.
+        engine.run(r#"describe "range""#).await.unwrap();
+        assert!(read("range") && !read("logs"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -204,7 +204,15 @@ impl Slices {
         }
     }
 
-    /// The bytes of `range` of `object`, when they are kept.
+    /// What the object at `location` in `store` is kept under: its store
+    /// as well as its path there. Two tables in two buckets may each have
+    /// an object at the one path, and what is kept of one is not the
+    /// other's.
+    pub(crate) fn object(store: &dyn ObjectStore, location: &Path) -> String {
+        format!("{store}\n{location}")
+    }
+
+    /// The bytes of `range` of `object` ([`Slices::object`]), when they are kept.
     pub(crate) fn kept(&self, object: &str, range: &Range<u64>) -> Option<Bytes> {
         self.get(object, range)
     }
@@ -221,7 +229,8 @@ impl Slices {
     /// bytes of each other in one request, and those `keep` says yes to, by
     /// their place in `ranges`, are kept.
     pub async fn read(&self, store: &dyn ObjectStore, location: &Path, ranges: &[Range<u64>], gap: u64, keep: impl Fn(usize) -> bool) -> Result<Vec<Bytes>> {
-        let object: &str = location.as_ref();
+        let object = Slices::object(store, location);
+        let object: &str = &object;
         let mut out: Vec<Option<Bytes>> = ranges.iter().map(|range| self.get(object, range)).collect();
         // The others in file order, so that neighbours are read together.
         let mut missing: Vec<usize> = (0..ranges.len()).filter(|i| out[*i].is_none()).collect();
@@ -740,6 +749,31 @@ mod tests {
     use object_store::memory::InMemory;
 
     #[tokio::test]
+    async fn a_range_kept_is_of_its_store_as_well_as_of_its_path() {
+        use object_store::local::LocalFileSystem;
+        let reads = Arc::new(Reads::default());
+        let dir = std::env::temp_dir().join(format!("siglake-slices-stores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = Path::from("t/data/a.parquet");
+        let mut stores = Vec::new();
+        for (name, byte) in [("acme", b'a'), ("other", b'o')] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let store = Counted::new(Arc::new(LocalFileSystem::new_with_prefix(dir.join(name)).unwrap()), reads.clone());
+            store.put(&key, vec![byte; 4096].into()).await.unwrap();
+            stores.push((store, byte));
+        }
+        let slices = Slices::new(1 << 20, reads.clone());
+        // The one path and the one range in two stores are two objects: each is answered its own, read and then kept.
+        for turn in 0..2 {
+            for (store, byte) in &stores {
+                let got = slices.read(store, &key, &[0..1024], 0, |_| true).await.unwrap();
+                assert!(got[0].len() == 1024 && got[0].iter().all(|read| read == byte), "turn {turn}: {store} was answered another store's bytes");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn ranges_read_once_are_answered_from_memory_until_newer_ones_push_them_out() {
         let reads = Arc::new(Reads::default());
         let store = Counted::new(Arc::new(InMemory::new()), reads.clone());
@@ -796,7 +830,8 @@ mod tests {
         let body: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
         store.put(&key, body.clone().into()).await.unwrap();
         let slices = Slices::new(600_000, reads.clone());
-        let object: &str = key.as_ref();
+        let object = Slices::object(&store, &key);
+        let object: &str = &object;
         let within = |part: &Bytes, of: &Bytes| of.as_ptr_range().contains(&part.as_ptr());
 
         // Two ranges read in one request are handed over as parts of the
