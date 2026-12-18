@@ -38,7 +38,7 @@ fn never_replaced(path: &Path) -> bool {
 
 /// The name a link leads to, and the name itself when it is no link. The
 /// answer is written where the link leads: the link stays.
-fn through_links(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn through_links(path: &Path) -> std::io::Result<PathBuf> {
     let mut path = path.to_path_buf();
     for _ in 0..32 {
         match std::fs::symlink_metadata(&path) {
@@ -57,7 +57,7 @@ fn through_links(path: &Path) -> std::io::Result<PathBuf> {
 
 /// Sixteen digits nobody can tell beforehand: a name made of them is no
 /// name another user of the directory can have put there to be written to.
-fn unguessable() -> String {
+pub(crate) fn unguessable() -> String {
     let mut bytes = [0u8; 8];
     if std::fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut bytes)).is_err() {
         // Keyed anew by the system for each process.
@@ -212,44 +212,6 @@ impl Drop for Sink {
             }
         }
     }
-}
-
-/// The signals that end a command, heard while an answer is on its way to
-/// a file: what was written beside the file's name is taken away before
-/// the command ends, as it is when the answer fails.
-pub struct Stops(tokio::sync::mpsc::UnboundedReceiver<i32>);
-
-impl Stops {
-    /// Hear them from here on. `None` where they cannot be heard: the
-    /// command is then ended by them as any is.
-    pub fn watch() -> Option<Stops> {
-        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-        let mut signals = signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM]).ok()?;
-        let (said, heard) = tokio::sync::mpsc::unbounded_channel();
-        let spawned = std::thread::Builder::new().name("signals".into()).spawn(move || {
-            for signal in signals.forever() {
-                if said.send(signal).is_err() {
-                    break;
-                }
-            }
-        });
-        spawned.ok().map(|_| Stops(heard))
-    }
-
-    /// The next of them.
-    pub async fn next(&mut self) -> i32 {
-        match self.0.recv().await {
-            Some(signal) => signal,
-            None => std::future::pending().await,
-        }
-    }
-}
-
-/// End as the signal ends a command that does not hear it, so that what
-/// started this one sees it ended by the signal and not by itself.
-pub fn ended_by(signal: i32) -> ! {
-    let _ = signal_hook::low_level::emulate_default_handler(signal);
-    std::process::exit(128 + signal)
 }
 
 #[cfg(test)]

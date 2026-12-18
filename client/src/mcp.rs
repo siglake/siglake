@@ -1041,7 +1041,7 @@ pub async fn serve(args: McpArgs) -> Result<(), Failure> {
         return Err(Failure::usage("siglake mcp speaks the protocol on standard input: give the token with SIGLAKE_TOKEN, --token-file or a profile"));
     }
     let limits = Limits::of(&args)?;
-    let (client, resolved) = crate::cli::client_for(&args.connection, None)?;
+    let (client, resolved) = crate::cli::client_for(&args.connection, None, &crate::cli::Says { errors: args.say.errors, quiet: false })?;
     if std::io::stdin().is_terminal() {
         eprintln!("siglake: an MCP server on standard input and output, asking {} ({}). It is for an agent's host to start: see docs/mcp.md. Ctrl-D ends it.", client.target.url(), resolved.said_by);
     }

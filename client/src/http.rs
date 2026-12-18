@@ -85,6 +85,12 @@ impl Target {
         Ok(Target { https, host: host.to_ascii_lowercase(), port, prefix: path.trim_end_matches('/').to_string() })
     }
 
+    /// The address is of this machine: what is sent there passes no wire.
+    pub fn is_this_machine(&self) -> bool {
+        let host = self.host.trim_end_matches('.');
+        host == "localhost" || host.ends_with(".localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.to_canonical().is_loopback())
+    }
+
     /// What the `Host` header says: the port only where it is not the scheme's own.
     pub fn host_header(&self) -> String {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
@@ -163,6 +169,12 @@ impl Client {
 
     pub fn has_token(&self) -> bool {
         self.token.is_some()
+    }
+
+    /// A token goes with each request, over a wire, as it is: whatever is
+    /// between this machine and the reader's can read it.
+    pub fn sends_a_token_in_the_clear(&self) -> bool {
+        self.token.is_some() && !self.target.https && !self.target.is_this_machine()
     }
 
     fn unreachable(&self, why: impl std::fmt::Display) -> Failure {

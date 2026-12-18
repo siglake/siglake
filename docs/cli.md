@@ -61,6 +61,21 @@ The token, where the reader wants one (`--tokens`), the first of these:
    whatever case, `:443` and `:80` said or not) and its path is, to the
    letter: behind one gateway `/teama` and `/TeamA` may be two readers
 
+`--token-stdin` reads the first line of standard input. At a terminal it
+asks (`Token: `) and does not show what is typed, and the terminal is put
+back as it was also when the command is interrupted there. A token file is
+read as far as 64 KiB, as standard input is, and a longer one is refused.
+**Who else may read a token file is not looked at**: a secret mounted into
+a container is often readable by everyone in it by design, and the file is
+its keeper's to guard. (The profiles file, which the client writes, is
+another matter: below.)
+
+**A token over plain `http`** to another machine can be read by whatever
+is between the two. It is sent, as many readers inside a cluster are asked
+that way, and the client says so once for a command on standard error (a
+notice, `token_in_the_clear`; `-q` leaves it out). Nothing is said of an
+address on this machine (`localhost`, `127.0.0.1`, `[::1]`).
+
 `siglake status` says what was chosen and whether it works:
 
 ```
@@ -103,10 +118,23 @@ endpoint = "https://ask.example.com"
 token = "..."
 ```
 
-The file is written readable by its owner alone (0600, its directory 0700).
-One that others can read or write is refused, exit 14, with what to do
-(`chmod 600`): it may hold a token. What the file holds that this release
-does not know is kept when it is written again.
+The file is written readable by its owner alone (0600). Its directory is
+made for its owner alone (0700) where the client makes it; a directory
+that is already there is neither changed nor looked at. A file that others
+can read or write is refused, exit 14, with what to do (`chmod 600`): it
+may hold a token.
+
+The file is written whole from what was read of it. What it holds that
+this release does not know is kept; **comments in it, and the order of its
+lines, are not**. `profile set`, `use` and `remove` read, change and write
+it while holding a lock on `.config.toml.lock` beside it, so that two of
+them at once lose nothing of each other's. A profiles file that is a link
+is written where the link leads, and the link stays.
+
+A kept token is for one address. `profile set <name> --endpoint <another>`
+without `--token-stdin` or `--token-file` in the same command takes the
+kept token away and says so: it is not sent to an address it was not given
+for because the profile's name stayed.
 
 ## Asking
 

@@ -15,7 +15,8 @@ use crate::config::{self, parse_time, Connection, Environment, Profile, Profiles
 use crate::failure::{report, Errors, Failure, Kind, Saying};
 use crate::http::{Client, Target, DEFAULT_WAIT};
 use crate::mcp::McpArgs;
-use crate::out::{Sink, Stops};
+use crate::out::Sink;
+use crate::stops::Stops;
 use crate::render::{cell_of, counted, json_plain, plain, Expanded, Table};
 
 /// The rows of an answer whose most nobody said.
@@ -395,20 +396,29 @@ async fn dispatch(command: Command) -> Result<(), Failure> {
 }
 
 /// The client for a command's connection arguments.
-pub(crate) fn client_for(connection: &Connection, stdin_token: Option<String>) -> Result<(Client, config::Resolved), Failure> {
+///
+/// A token that goes over plain `http` to another machine is said so, once
+/// for a command: it is sent, as many readers inside a cluster are asked
+/// that way, and whoever sends it there is told what that means.
+pub(crate) fn client_for(connection: &Connection, stdin_token: Option<String>, says: &Says) -> Result<(Client, config::Resolved), Failure> {
     let environment = Environment::read()?;
     let resolved = connection.resolve(&environment, stdin_token)?;
-    Ok((Client::new(&resolved)?, resolved))
+    let client = Client::new(&resolved)?;
+    if client.sends_a_token_in_the_clear() {
+        let words = format!("the token goes to {} over http and not https: whatever is between this machine and that one can read it", client.target.host_header());
+        says.note(serde_json::json!({"notice": "token_in_the_clear", "endpoint": client.target.url(), "message": words}), &words);
+    }
+    Ok((client, resolved))
 }
 
 /// What is said on standard error beside failures.
-struct Says {
-    errors: Errors,
-    quiet: bool,
+pub(crate) struct Says {
+    pub(crate) errors: Errors,
+    pub(crate) quiet: bool,
 }
 
 impl Says {
-    fn note(&self, json: serde_json::Value, words: &str) {
+    pub(crate) fn note(&self, json: serde_json::Value, words: &str) {
         if self.quiet {
             return;
         }
@@ -456,13 +466,13 @@ struct Outcome {
 
 async fn sql(args: SqlArgs) -> Result<(), Failure> {
     let (query, token) = question(args.question.as_deref(), args.file.as_deref(), &args.connection)?;
-    let (client, _) = client_for(&args.connection, token)?;
+    let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: args.answer.quiet })?;
     answer(&client, query, &args.answer, args.say.errors, Some(DEFAULT_ROWS)).await
 }
 
 async fn describe(args: DescribeArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
-    let (client, _) = client_for(&args.connection, token)?;
+    let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: args.answer.quiet })?;
     let client = client.waiting(times(args.answer.timeout).2);
     match answer(&client, format!("DESCRIBE {}", ask::quoted(&args.table)), &args.answer, args.say.errors, None).await {
         Err(failure) if failure.kind == Kind::Question => Err(no_such_table(&client, &args.table, failure, "siglake tables").await),
@@ -564,11 +574,14 @@ async fn answer(client: &Client, query: String, args: &AnswerArgs, errors: Error
             // file's name is taken away, and the command ends as the
             // signal ends one, without a word.
             drop(sink);
-            crate::out::ended_by(signal)
+            crate::stops::ended_by(signal)
         }
     };
     let outcome = ended.map_err(|failure| late(failure, args.timeout))?;
     sink.finish()?;
+    // Nothing is beside the file's name any more: from here a signal ends
+    // the command as it ends any.
+    drop(stops);
 
     if outcome.truncated == Some(true) {
         let rows = outcome.rows.map(counted).unwrap_or_else(|| "its most".into());
@@ -659,7 +672,7 @@ async fn passed(client: &Client, asked: &Asked, form: Form, retries: u32, sink: 
 
 async fn tables(args: TablesArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
-    let (client, _) = client_for(&args.connection, token)?;
+    let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: false })?;
     let client = client.waiting(args.timeout.time());
     let (tables, body) = ask::tables(&client, args.retry).await?;
     let mut sink = Sink::stdout();
@@ -682,7 +695,7 @@ async fn tables(args: TablesArgs) -> Result<(), Failure> {
 
 async fn explain(args: ExplainArgs) -> Result<(), Failure> {
     let (query, token) = question(args.question.as_deref(), args.file.as_deref(), &args.connection)?;
-    let (client, _) = client_for(&args.connection, token)?;
+    let (client, _) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: false })?;
     let (sent, whole, wait) = times(args.timeout);
     let client = client.waiting(wait);
     let asked = Asked { query, max_rows: None, timeout: sent };
@@ -701,7 +714,7 @@ async fn explain(args: ExplainArgs) -> Result<(), Failure> {
 
 async fn status(args: StatusArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
-    let (client, resolved) = client_for(&args.connection, token)?;
+    let (client, resolved) = client_for(&args.connection, token, &Says { errors: args.say.errors, quiet: false })?;
     let client = client.waiting(args.timeout.time());
     let ready = ask::ready(&client).await?;
     let release = ask::release(&client).await;
@@ -762,7 +775,6 @@ async fn status(args: StatusArgs) -> Result<(), Failure> {
 
 fn profile(command: ProfileCommand) -> Result<(), Failure> {
     let path = config::path()?;
-    let mut profiles = Profiles::read(&path)?;
     let unknown = |name: &str, profiles: &Profiles| {
         let there: Vec<&str> = profiles.profiles.keys().map(String::as_str).collect();
         Failure::config(format!("no profile named {name:?} in {}", path.display())).hint(if there.is_empty() { "none is kept there".to_string() } else { format!("the profiles there are: {}", there.join(", ")) })
@@ -772,51 +784,73 @@ fn profile(command: ProfileCommand) -> Result<(), Failure> {
             if name.trim().is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(Failure::usage("a profile's name is letters, digits and marks, without spaces"));
             }
-            let is_new = !profiles.profiles.contains_key(&name);
-            let mut profile = match profiles.profiles.get(&name) {
-                Some(profile) => profile.clone(),
-                None => Profile { endpoint: endpoint.clone().ok_or_else(|| Failure::usage(format!("profile {name:?} is new: say its address with --endpoint")))?, ..Profile::default() },
+            // The token is read before the file is held: a person may be typing it.
+            let token = if token_stdin { Some(config::token_from_stdin()?) } else { None };
+            let token_file = match token_file {
+                Some(file) => {
+                    let file = std::path::absolute(&file).unwrap_or(file);
+                    config::token_in(&file, &format!("the token file {}", file.display()))?;
+                    Some(file)
+                }
+                None => None,
             };
-            if let Some(endpoint) = endpoint {
-                profile.endpoint = endpoint.trim().to_string();
-            }
-            Target::parse(&profile.endpoint)?;
-            if token_stdin {
-                profile.token = Some(config::token_from_stdin()?);
-                profile.token_file = None;
-            } else if let Some(file) = token_file {
-                let file = std::path::absolute(&file).unwrap_or(file);
-                let text = std::fs::read_to_string(&file).map_err(|err| Failure::config(format!("could not read the token file {}: {err}", file.display())))?;
-                config::token_of(&text, &format!("the token file {}", file.display()))?;
-                profile.token = None;
-                profile.token_file = Some(file);
-            } else if no_token {
-                profile.token = None;
-                profile.token_file = None;
-            }
-            if let Some(file) = ca_file {
-                profile.ca_file = Some(std::path::absolute(&file).unwrap_or(file));
-            } else if no_ca_file {
-                profile.ca_file = None;
-            }
-            let token = match (&profile.token, &profile.token_file) {
-                (Some(_), _) => "with a token".to_string(),
-                (None, Some(file)) => format!("with the token of {}", file.display()),
-                (None, None) => "without a token".to_string(),
-            };
-            let endpoint = profile.endpoint.clone();
-            profiles.profiles.insert(name.clone(), profile);
-            let in_use = if profiles.current.is_none() || profiles.current.as_ref().is_some_and(|current| !profiles.profiles.contains_key(current)) {
-                profiles.current = Some(name.clone());
-                true
-            } else {
-                profiles.current.as_deref() == Some(name.as_str())
-            };
-            profiles.write(&path)?;
-            println!("profile {name} {}: {endpoint}, {token}{}", if is_new { "kept" } else { "changed" }, if in_use { ", in use" } else { "" });
+            let said = Profiles::change(&path, |profiles| {
+                let is_new = !profiles.profiles.contains_key(&name);
+                let mut profile = match profiles.profiles.get(&name) {
+                    Some(profile) => profile.clone(),
+                    None => Profile { endpoint: endpoint.clone().ok_or_else(|| Failure::usage(format!("profile {name:?} is new: say its address with --endpoint")))?, ..Profile::default() },
+                };
+                let mut taken_away = None;
+                if let Some(endpoint) = &endpoint {
+                    let endpoint = endpoint.trim();
+                    Target::parse(endpoint)?;
+                    // A token is kept for an address. At another address it
+                    // is another reader's to be given, or nobody's: it does
+                    // not go there because the profile's name stayed.
+                    if !config::same_endpoint(endpoint, &profile.endpoint) && (profile.token.is_some() || profile.token_file.is_some()) && token.is_none() && token_file.is_none() && !no_token {
+                        taken_away = Some(std::mem::replace(&mut profile.endpoint, String::new()));
+                        profile.token = None;
+                        profile.token_file = None;
+                    }
+                    profile.endpoint = endpoint.to_string();
+                }
+                Target::parse(&profile.endpoint)?;
+                if let Some(token) = token {
+                    profile.token = Some(token);
+                    profile.token_file = None;
+                } else if let Some(file) = token_file {
+                    profile.token = None;
+                    profile.token_file = Some(file);
+                } else if no_token {
+                    profile.token = None;
+                    profile.token_file = None;
+                }
+                if let Some(file) = ca_file {
+                    profile.ca_file = Some(std::path::absolute(&file).unwrap_or(file));
+                } else if no_ca_file {
+                    profile.ca_file = None;
+                }
+                let token = match (&profile.token, &profile.token_file, taken_away) {
+                    (Some(_), _, _) => "with a token".to_string(),
+                    (None, Some(file), _) => format!("with the token of {}", file.display()),
+                    (None, None, Some(was)) => format!("without a token (the one kept was for {was} and was taken away with that address: --token-stdin or --token-file gives this one's)"),
+                    (None, None, None) => "without a token".to_string(),
+                };
+                let endpoint = profile.endpoint.clone();
+                profiles.profiles.insert(name.clone(), profile);
+                let in_use = if profiles.current.is_none() || profiles.current.as_ref().is_some_and(|current| !profiles.profiles.contains_key(current)) {
+                    profiles.current = Some(name.clone());
+                    true
+                } else {
+                    profiles.current.as_deref() == Some(name.as_str())
+                };
+                Ok(format!("profile {name} {}: {endpoint}, {token}{}", if is_new { "kept" } else { "changed" }, if in_use { ", in use" } else { "" }))
+            })?;
+            println!("{said}");
             Ok(())
         }
         ProfileCommand::List { json, say: _ } => {
+            let profiles = Profiles::read(&path)?;
             let token_of = |profile: &Profile| match (&profile.token, &profile.token_file) {
                 (Some(_), _) => "kept",
                 (None, Some(_)) => "file",
@@ -842,23 +876,27 @@ fn profile(command: ProfileCommand) -> Result<(), Failure> {
             Ok(())
         }
         ProfileCommand::Use { name, say: _ } => {
-            if !profiles.profiles.contains_key(&name) {
-                return Err(unknown(&name, &profiles));
-            }
-            profiles.current = Some(name.clone());
-            profiles.write(&path)?;
-            println!("profile {name} in use: {}", profiles.profiles[&name].endpoint);
+            let endpoint = Profiles::change(&path, |profiles| {
+                if !profiles.profiles.contains_key(&name) {
+                    return Err(unknown(&name, profiles));
+                }
+                profiles.current = Some(name.clone());
+                Ok(profiles.profiles[&name].endpoint.clone())
+            })?;
+            println!("profile {name} in use: {endpoint}");
             Ok(())
         }
         ProfileCommand::Remove { name, say: _ } => {
-            if profiles.profiles.remove(&name).is_none() {
-                return Err(unknown(&name, &profiles));
-            }
-            let was_in_use = profiles.current.as_deref() == Some(name.as_str());
-            if was_in_use {
-                profiles.current = None;
-            }
-            profiles.write(&path)?;
+            let was_in_use = Profiles::change(&path, |profiles| {
+                if profiles.profiles.remove(&name).is_none() {
+                    return Err(unknown(&name, profiles));
+                }
+                let was_in_use = profiles.current.as_deref() == Some(name.as_str());
+                if was_in_use {
+                    profiles.current = None;
+                }
+                Ok(was_in_use)
+            })?;
             println!("profile {name} taken away{}", if was_in_use { ": no profile is in use now (siglake profile use <name>)" } else { "" });
             Ok(())
         }

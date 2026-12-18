@@ -14,6 +14,7 @@ pub mod http;
 pub mod mcp;
 pub mod out;
 pub mod render;
+pub mod stops;
 
 pub use cli::{refuse, run, Command};
 pub use failure::{Failure, Kind};

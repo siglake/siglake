@@ -5,7 +5,7 @@
 //! every user of the machine (`ps`) and kept by shells.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -64,7 +64,7 @@ pub fn parse_time(text: &str) -> Result<Duration, String> {
 
 /// The profiles file. Keys this release does not know are kept as they are
 /// when the file is written again: a later release's, or another layer's.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Profiles {
     /// The profile in use when none is named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,7 +75,7 @@ pub struct Profiles {
     pub other: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +86,37 @@ pub struct Profile {
     pub ca_file: Option<PathBuf>,
     #[serde(flatten)]
     pub other: BTreeMap<String, toml::Value>,
+}
+
+/// In place of a token wherever one would be written out for a person to
+/// read: in a log, a panic's words, a test's failure.
+struct NotShown;
+
+impl std::fmt::Debug for NotShown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<a token, not shown>")
+    }
+}
+
+// What a profile holds is written out without its token, and without what
+// this release does not know the meaning of, which may be as secret: the
+// names of those are given and not what they hold.
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profile")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| NotShown))
+            .field("token_file", &self.token_file)
+            .field("ca_file", &self.ca_file)
+            .field("other", &self.other.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Profiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Profiles").field("current", &self.current).field("profiles", &self.profiles).field("other", &self.other.keys().collect::<Vec<_>>()).finish()
+    }
 }
 
 /// Where the profiles file is: `SIGLAKE_CONFIG`, else
@@ -123,41 +154,68 @@ impl Profiles {
         Ok(profiles)
     }
 
+    /// Where the file itself is, a link to it followed, and its directory,
+    /// which is made if it is not there: for its owner alone, as only then
+    /// is it the client's to say whose it is.
+    fn place(path: &Path) -> Result<(PathBuf, PathBuf, String), Failure> {
+        let wrong = |what: &str, err: std::io::Error| Failure::config(format!("could not {what} {}: {err}", path.display()));
+        let target = crate::out::through_links(path).map_err(|err| wrong("find", err))?;
+        let name = target.file_name().ok_or_else(|| Failure::config(format!("{} is not a file's name", path.display())))?.to_string_lossy().into_owned();
+        let dir = target.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+        if !dir.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|err| wrong("make the directory of", err))?;
+        }
+        Ok((target, dir, name))
+    }
+
     /// Write the file whole, readable by its owner alone, by way of a file
-    /// beside it so that a reader of the old one never finds half a new one.
+    /// beside it so that a reader of the old one never finds half a new
+    /// one. A file that is a link is written where the link leads.
     pub fn write(&self, path: &Path) -> Result<(), Failure> {
+        use std::os::unix::fs::OpenOptionsExt;
         let wrong = |what: &str, err: std::io::Error| Failure::config(format!("could not {what} {}: {err}", path.display()));
         let text = toml::to_string_pretty(self).map_err(|err| Failure::config(format!("the profiles could not be written as TOML: {err}")))?;
-        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        if !dir.exists() {
-            let mut make = std::fs::DirBuilder::new();
-            make.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                make.mode(0o700);
+        let (target, dir, name) = Profiles::place(path)?;
+        let mut tried = 0;
+        let (mut file, beside) = loop {
+            // A name nobody can have put there first, and never one that is there.
+            let beside = dir.join(format!(".{name}.{}.part", crate::out::unguessable()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside) {
+                Ok(file) => break (file, beside),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && tried < 16 => tried += 1,
+                Err(err) => return Err(wrong("write beside", err)),
             }
-            make.create(dir).map_err(|err| wrong("make the directory of", err))?;
-        }
-        let beside = dir.join(format!(".config.toml.{}", std::process::id()));
-        let _ = std::fs::remove_file(&beside);
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open.mode(0o600);
-        }
-        let written = open.open(&beside).and_then(|mut file| {
-            use std::io::Write;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        });
-        if let Err(err) = written.and_then(|()| std::fs::rename(&beside, path)) {
+        };
+        let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).and_then(|()| std::fs::rename(&beside, &target));
+        if let Err(err) = written {
             let _ = std::fs::remove_file(&beside);
             return Err(wrong("write", err));
         }
         Ok(())
+    }
+
+    /// Read the file, change what it holds and write it again, with no
+    /// other command doing the same between the reading and the writing:
+    /// of two that change it at once without that, each writes what it
+    /// read, and what the other changed is lost. Nothing is written when
+    /// `change` fails.
+    ///
+    /// What is held is a lock on a file beside the profiles file
+    /// (`.<name>.lock`), which is left there. Reading alone takes no lock:
+    /// the file is put in place whole.
+    pub fn change<T>(path: &Path, change: impl FnOnce(&mut Profiles) -> Result<T, Failure>) -> Result<T, Failure> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let (_, dir, name) = Profiles::place(path)?;
+        let beside = dir.join(format!(".{name}.lock"));
+        let wrong = |err: std::io::Error| Failure::config(format!("could not hold {} while {} is changed: {err}", beside.display(), path.display()));
+        // Never through a link: nothing is made or opened but beside the file.
+        let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32).open(&beside).map_err(wrong)?;
+        lock.lock().map_err(wrong)?;
+        let mut profiles = Profiles::read(path)?;
+        let changed = change(&mut profiles)?;
+        profiles.write(path)?;
+        Ok(changed)
     }
 }
 
@@ -192,20 +250,72 @@ pub fn token_of(text: &str, from: &str) -> Result<String, Failure> {
     Ok(token.to_string())
 }
 
-fn token_in(path: &Path, from: &str) -> Result<String, Failure> {
-    let text = std::fs::read_to_string(path).map_err(|err| Failure::config(format!("could not read the token file {}: {err}", path.display())))?;
+/// The most bytes read of what is to hold a token and nothing else.
+pub const MOST_TOKEN: u64 = 64 * 1024;
+
+/// The token a file holds. No more of the file is read than a token may be
+/// long. Who else may read the file is not looked at: a secret mounted
+/// into a container is often readable by all in it, by design, and the
+/// file is its keeper's to guard.
+pub(crate) fn token_in(path: &Path, from: &str) -> Result<String, Failure> {
+    let wrong = |err: std::io::Error| Failure::config(format!("could not read the token file {}: {err}", path.display()));
+    let mut text = String::new();
+    std::fs::File::open(path).map_err(wrong)?.take(MOST_TOKEN + 1).read_to_string(&mut text).map_err(wrong)?;
+    if text.len() as u64 > MOST_TOKEN {
+        return Err(Failure::config(format!("the token file {} is longer than {MOST_TOKEN} bytes: it is to hold a token and nothing else", path.display())));
+    }
     token_of(&text, from)
 }
 
-/// A token from standard input: its first line.
+/// A terminal that does not show what is typed, until this is dropped or
+/// the command is ended by a signal: either way it is put back as it was.
+struct Unshown {
+    was: rustix::termios::Termios,
+    _heard: Option<crate::stops::PutBack>,
+}
+
+impl Unshown {
+    fn begin() -> std::io::Result<Unshown> {
+        use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
+        let was = tcgetattr(std::io::stdin())?;
+        let mut unshown = was.clone();
+        unshown.local_modes.remove(LocalModes::ECHO);
+        // The end of the line is shown still: what is said next begins a line.
+        unshown.local_modes.insert(LocalModes::ECHONL);
+        let back = was.clone();
+        let heard = crate::stops::before_ending(move || {
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &back);
+        });
+        tcsetattr(std::io::stdin(), OptionalActions::Flush, &unshown)?;
+        Ok(Unshown { was, _heard: heard })
+    }
+}
+
+impl Drop for Unshown {
+    fn drop(&mut self) {
+        let _ = rustix::termios::tcsetattr(std::io::stdin(), rustix::termios::OptionalActions::Now, &self.was);
+    }
+}
+
+/// A token from standard input: its first line. At a terminal a person
+/// types it: it is asked for, and not shown as it is typed.
 pub fn token_from_stdin() -> Result<String, Failure> {
+    let wrong = |err: std::io::Error| Failure::config(format!("could not read the token from standard input: {err}"));
     let mut text = String::new();
-    std::io::stdin().lock().take(64 * 1024).read_to_string(&mut text).map_err(|err| Failure::config(format!("could not read the token from standard input: {err}")))?;
+    if std::io::stdin().is_terminal() {
+        // Where the terminal cannot be kept from showing it, it is not asked for.
+        let _unshown = Unshown::begin().map_err(|err| Failure::config(format!("could not keep the terminal from showing the token as it is typed: {err}")))?;
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(b"Token: ").and_then(|()| stderr.flush());
+        std::io::stdin().lock().take(MOST_TOKEN).read_line(&mut text).map_err(wrong)?;
+    } else {
+        std::io::stdin().lock().take(MOST_TOKEN).read_to_string(&mut text).map_err(wrong)?;
+    }
     token_of(text.lines().next().unwrap_or(""), "standard input")
 }
 
 /// Where a command asks, worked out.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Resolved {
     pub endpoint: String,
     pub token: Option<String>,
@@ -215,6 +325,19 @@ pub struct Resolved {
     /// The profile's token was held back: the endpoint is not the profile's.
     pub token_withheld: Option<String>,
     pub connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for Resolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resolved")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| NotShown))
+            .field("ca_file", &self.ca_file)
+            .field("said_by", &self.said_by)
+            .field("token_withheld", &self.token_withheld)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 /// What the environment says of the token, apart from the command line.

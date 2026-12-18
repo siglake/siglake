@@ -534,6 +534,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "serde",
