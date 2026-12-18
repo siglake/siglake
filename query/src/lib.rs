@@ -276,6 +276,9 @@ pub enum Unanswered {
     /// is no question, or asks what cannot be worked out of the rows, as a
     /// division by zero.
     Question(anyhow::Error),
+    /// It names a table that is not there: the question may be right and
+    /// asked of the wrong place, or before the table was made.
+    Table(anyhow::Error),
     /// It ran as long as it might.
     Time(Duration),
     /// It needed more than the questions under way may hold together
@@ -296,7 +299,7 @@ pub enum Unanswered {
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unanswered::Question(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) => write!(f, "{why:#}"),
+            Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) => write!(f, "{why:#}"),
             Unanswered::Time(limit) => write!(f, "the question was given up after {} ms, as long as it might take", limit.as_millis()),
         }
     }
@@ -309,6 +312,17 @@ impl std::error::Error for Unanswered {}
 fn of_the_store(cause: &(dyn std::error::Error + 'static)) -> bool {
     let within = |cause: &std::io::Error| cause.get_ref().is_some_and(|within| within.is::<object_store::Error>());
     cause.is::<object_store::Error>() || cause.downcast_ref::<std::io::Error>().is_some_and(within)
+}
+
+/// Whether `err` is that a table a statement names is not there, as
+/// DataFusion says it of a name it looked for among the tables and did not
+/// find: of a function that makes rows it says otherwise. The tables of
+/// `information_schema` are not tables that might be there: asking for
+/// them is refused as a question.
+pub(crate) fn no_such_table(err: &datafusion::error::DataFusionError) -> bool {
+    let datafusion::error::DataFusionError::Plan(what) = err.find_root() else { return false };
+    let Some(name) = what.strip_prefix("table '").and_then(|rest| rest.split_once("' not found")).map(|(name, _)| name) else { return false };
+    !name.split('.').any(|part| part.eq_ignore_ascii_case("information_schema"))
 }
 
 impl Unanswered {
@@ -338,6 +352,9 @@ impl Unanswered {
         }
         if matches!(err.find_root(), E::ResourcesExhausted(..)) {
             return Unanswered::Memory(said);
+        }
+        if no_such_table(&err) {
+            return Unanswered::Table(said);
         }
         match askers {
             true => Unanswered::Question(said),
@@ -1084,6 +1101,24 @@ impl Engine {
         Ok(workspaces)
     }
 
+    /// Why no plan was made of `sql`. A statement that does not read is
+    /// refused for that whatever it names: a table that is not there is
+    /// said of a question, of its plan or of a table's description.
+    fn unasked(&self, sql: &str, err: datafusion::error::DataFusionError) -> Unanswered {
+        use datafusion::sql::parser::Statement;
+        use datafusion::sql::sqlparser::ast::Statement as Sql;
+        let state = self.ctx.state();
+        let reads = match state.sql_to_statement(sql, &state.config_options().sql_parser.dialect) {
+            Ok(Statement::Statement(statement)) => matches!(statement.as_ref(), Sql::Query { .. } | Sql::Explain { .. } | Sql::ExplainTable { .. }),
+            Ok(Statement::Explain(_)) => true,
+            _ => false,
+        };
+        match Unanswered::of(err) {
+            Unanswered::Table(said) if !reads => Unanswered::Question(said),
+            why => why,
+        }
+    }
+
     /// A question as DataFusion holds it. A question reads: one that would
     /// make, change or set anything is refused.
     async fn asked(&self, sql: &str) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
@@ -1191,7 +1226,7 @@ impl Engine {
     /// The answer to `sql`, however long it takes and however many rows it has.
     pub async fn run(&self, sql: &str) -> Result<Answer> {
         self.run_within(sql, Within::default()).await.map_err(|why| match why {
-            Unanswered::Question(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) => err,
+            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) => err,
             time => anyhow::anyhow!("{time}"),
         })
     }
@@ -1232,7 +1267,7 @@ impl Engine {
         begun.loaded = started.elapsed();
         let (columns, batches, truncated) = loop {
             let answer = async {
-                let frame = self.asked(sql).await.map_err(Unanswered::of)?;
+                let frame = self.asked(sql).await.map_err(|err| self.unasked(sql, err))?;
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
@@ -1271,7 +1306,7 @@ impl Engine {
             self.load_named(sql).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
             let (columns, plan) = loop {
-                let frame = self.asked(sql).await.map_err(Unanswered::of)?;
+                let frame = self.asked(sql).await.map_err(|err| self.unasked(sql, err))?;
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;

@@ -281,7 +281,7 @@ for name, body, want in [
     ("a key that is not known", json.dumps({"query": "select 1", "maxrows": 5}).encode(), (400, "request")),
     ("no time at all", json.dumps({"query": "select 1", "timeout_ms": 0}).encode(), (400, "request")),
     ("does not parse", json.dumps({"query": "selec 1"}).encode(), (400, "question")),
-    ("a table that is not there", json.dumps({"query": "select * from nowhere"}).encode(), (400, "question")),
+    ("a table that is not there", json.dumps({"query": "select * from nowhere"}).encode(), (404, "table")),
     ("a column that is not there", json.dumps({"query": "select nothing from logs"}).encode(), (400, "question")),
     ("would change something", json.dumps({"query": "drop table logs"}).encode(), (400, "question")),
     ("a word to search for that is none", json.dumps({"query": "select count(*) from logs where word_terms(body, '')"}).encode(), (400, "question")),

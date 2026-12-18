@@ -15,6 +15,8 @@
 //! GET  /heap          the places whose blocks hold the most, when started
 //!                     with SIGLAKE_HEAP_SITES; /heap/allocator is the
 //!                     allocator's own account of its pages
+//! GET  /api/v1/tables   the tables a question may name
+//! GET  /api/v1/version  {"program", "version", "commit"}: which release answers
 //! POST /api/v1/sql    {"query": "SELECT ..."}  ->  {"columns", "row_count", "truncated", "stats", "rows"}
 //! POST /api/v1/explain  the same body  ->  the physical plan, as text
 //! ```
@@ -30,15 +32,17 @@
 //! the whole. So it is sent as an Arrow stream, as CSV and as a Parquet
 //! file, each asked for with `Accept` ([`crate::forms`]). A question
 //! without an answer is told why in words and by a kind: `request`,
-//! `question`, `token`, `size`, `busy`, `time`, `memory`, `failed`. In the
+//! `question`, `table`, `token`, `size`, `busy`, `time`, `memory`, `failed`. In the
 //! three forms that are not JSON, what goes wrong after the first rows
 //! were sent has no place to be said: the reply ends short ([`Cut`]).
 //!
 //! With tokens ([`siglake::tokens`]) a question is answered only if it bears
 //! one (`Authorization: Bearer <token>`) that may ask of every workspace
 //! whose tables it names: 401 without a token the file names, 403 with one
-//! that is not for them. The other paths are open either way: they are what
-//! Kubernetes and Prometheus read.
+//! that is not for them, and 403 for any question with one that may ask of
+//! no workspace, as a token that may only send. The other paths are open
+//! either way: they are what Kubernetes and Prometheus read, and which
+//! release it is.
 //!
 //! Requests are taken, refused and answered on threads of their own
 //! ([`HTTP_THREADS`], named `siglake-http`), and what a question needs
@@ -130,7 +134,7 @@ impl Served {
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
             Unanswered::Memory(_) => self.out_of_memory.fetch_add(1, Relaxed),
-            Unanswered::Question(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) => 0,
+            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) => 0,
         };
     }
 }
@@ -265,6 +269,7 @@ fn no_answer(kind: &str, why: impl std::fmt::Display) -> String {
 fn told(why: &Unanswered) -> (StatusCode, &'static str) {
     match why {
         Unanswered::Question(_) => (StatusCode::BAD_REQUEST, "question"),
+        Unanswered::Table(_) => (StatusCode::NOT_FOUND, "table"),
         Unanswered::Time(_) => (StatusCode::GATEWAY_TIMEOUT, "time"),
         Unanswered::Memory(_) => (StatusCode::INSUFFICIENT_STORAGE, "memory"),
         Unanswered::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed"),
@@ -626,6 +631,7 @@ where
         (&Method::GET, "/held") => reply(StatusCode::OK, "application/json", engine.held().to_string()),
         (&Method::GET, "/heap") => reply(StatusCode::OK, "text/plain", siglake::heap::sites(80)),
         (&Method::GET, "/heap/allocator") => reply(StatusCode::OK, "application/json", siglake::heap::allocator()),
+        (&Method::GET, "/api/v1/version") => reply(StatusCode::OK, "application/json", json!({"program": "siglake-query", "version": siglake::version::NUMBER, "commit": siglake::version::commit()}).to_string()),
         (&Method::GET, "/api/v1/tables") => {
             // The tables a question with this request's token may name:
             // with no tokens every table, and with a token those of the
@@ -647,9 +653,13 @@ where
         }
         (&Method::POST, "/api/v1/sql") | (&Method::POST, "/api/v1/explain") => {
             // Before the body is read: without a token the file names, nothing of the question is.
+            // Nor with one that may ask of no workspace, as one that may only send: whatever the
+            // question names, and if it names no table at all.
             let bearer = request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes().to_vec());
-            if let Some(Err(why)) = tokens.as_ref().map(|tokens| tokens.check_all(bearer.as_deref(), Right::Ask, std::iter::empty::<&str>())) {
-                return Ok(denied(why));
+            match tokens.as_ref().map(|tokens| tokens.workspaces(bearer.as_deref(), Right::Ask)) {
+                Some(Err(why)) => return Ok(denied(why)),
+                Some(Ok(may_ask_of)) if may_ask_of.is_empty() => return Ok(unanswered(StatusCode::FORBIDDEN, "token", "the token is not for asking: it may ask of no workspace")),
+                _ => {}
             }
             let form = Form::accepted(request.headers().get_all(hyper::header::ACCEPT).iter().filter_map(|accept| accept.to_str().ok()));
             // Lines of JSON count their own rows in their last line. What the
@@ -693,6 +703,8 @@ where
                 let plan = async move { engine.explain(&asked.query).await };
                 return Ok(match tokio::time::timeout(asked.within.time.unwrap_or(Duration::MAX), endpoint.begin(plan)).await {
                     Ok(Ok(Ok(plan))) => reply(StatusCode::OK, "text/plain", plan),
+                    // A plan is of a question: a table it names that is not there is said as it is of the question.
+                    Ok(Ok(Err(err))) if err.downcast_ref().is_some_and(crate::no_such_table) => unanswered(StatusCode::NOT_FOUND, "table", format!("{err:#}")),
                     Ok(Ok(Err(err))) => unanswered(StatusCode::BAD_REQUEST, "question", format!("{err:#}")),
                     Ok(Err(err)) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
                     Err(_) => unanswered(StatusCode::GATEWAY_TIMEOUT, "time", "the plan was given up, as long as it might take"),
@@ -1029,7 +1041,7 @@ mod tests {
             (r#"{"query": "select 1", "max_rows": "5"}"#, "request"),
             (r#"{"query": "select 1", "timeout_ms": 0}"#, "request"),
             (r#"{"query": "selec 1"}"#, "question"),
-            (r#"{"query": "select * from nowhere"}"#, "question"),
+            (r#"{"query": "select * from nowhere(1, 2)"}"#, "question"),
             (r#"{"query": "select nothing from generate_series(1, 2)"}"#, "question"),
             (r#"{"query": "select 1 / 0"}"#, "question"),
             (r#"{"query": "select 1 / (value - 2) from generate_series(1, 3)"}"#, "question"),
@@ -1058,7 +1070,7 @@ mod tests {
         assert!(fits.len() <= 200);
         assert_eq!(whole(&endpoint, &fits).await.0, StatusCode::OK);
         // A plan of what cannot be planned, and a path that is none.
-        let (status, reply) = sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select * from nowhere"}"#).await;
+        let (status, reply) = sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select nothing from generate_series(1, 2)"}"#).await;
         assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("question")), "{reply}");
         let (status, reply) = sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select 1"}"#).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
@@ -1253,7 +1265,7 @@ mod tests {
         let endpoint = endpoint(Limits::default());
         for accept in [ARROW, CSV, PARQUET] {
             // Before any row is sent it is told with a status and in JSON, whatever was asked for.
-            let (status, is, _, reply) = formed(&endpoint, accept, true, r#"{"query": "select nothing from nowhere"}"#).await;
+            let (status, is, _, reply) = formed(&endpoint, accept, true, r#"{"query": "select nothing from generate_series(1, 2)"}"#).await;
             let reply: Value = serde_json::from_slice(&reply.unwrap().0).unwrap();
             assert_eq!((status, is.as_str(), reply["kind"].as_str()), (StatusCode::BAD_REQUEST, "application/json", Some("question")), "{accept}: {reply}");
             // After that the status has gone, and these forms have no place
@@ -1498,5 +1510,72 @@ mod tests {
         let metrics = over_the_wire(at, get("/metrics"));
         assert!(metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 3\n") && metrics.contains("siglake_query_questions_out_of_time 0\n"), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_that_may_only_send_is_refused_every_question() {
+        let path = std::env::temp_dir().join(format!("siglake-query-asking-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"tokens": [
+                {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]},
+                {"name": "collector", "token": "send-acme", "send": ["*"]}
+            ]}"#,
+        )
+        .unwrap();
+        let engine = Arc::new(Engine::with_catalog(&[], &crate::Options::default(), None).unwrap());
+        let closed = Endpoint::new(engine, Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default());
+        let asked = |token: &'static str, path: &'static str| Request::post(path).header("authorization", format!("Bearer {token}"));
+        // A question that names no table is of no workspace: asked with a token that may ask of any.
+        let (status, reply) = sent(&closed, asked("ask-acme", "/api/v1/sql"), r#"{"query": "select 1 as one"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(sent(&closed, asked("ask-acme", "/api/v1/explain"), r#"{"query": "select 1 as one"}"#).await.0, StatusCode::OK);
+        for path in ["/api/v1/sql", "/api/v1/explain"] {
+            // Refused before the body is read: one that is no question is not said to be none.
+            for body in [r#"{"query": "select 1 as one"}"#, r#"{"query": "select count(*) from acme.logs"}"#, "not a question"] {
+                let (status, reply) = sent(&closed, asked("send-acme", path), body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path} {body}: {reply}");
+                assert!(reply.contains(r#""kind":"token""#) && reply.contains("no workspace"), "{reply}");
+            }
+        }
+        assert_eq!(sent(&closed, Request::post("/api/v1/sql"), r#"{"query": "select 1 as one"}"#).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(sent(&closed, asked("nobodys", "/api/v1/sql"), r#"{"query": "select 1 as one"}"#).await.0, StatusCode::UNAUTHORIZED);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_that_is_not_there_is_told_by_a_kind_of_its_own() {
+        let endpoint = endpoint(Limits::default());
+        for query in ["select count(*) from nowhere", "select a.value from generate_series(1, 3) a join nowhere b on a.value = b.value"] {
+            let body = format!(r#"{{"query": "{query}"}}"#);
+            let (status, reply) = whole(&endpoint, &body).await;
+            assert_eq!((status, reply["kind"].as_str()), (StatusCode::NOT_FOUND, Some("table")), "{query}: {reply}");
+            assert!(reply["error"].as_str().unwrap().contains("nowhere"), "{reply}");
+            // As a status, in every form: nothing of an answer has been sent.
+            let (status, said) = sent(&endpoint, Request::post("/api/v1/sql").header("accept", "application/x-ndjson"), &body).await;
+            assert!(status == StatusCode::NOT_FOUND && said.contains(r#""kind":"table""#), "{query}: {said}");
+        }
+        // So is its plan, and what its columns are.
+        for (path, query) in [("/api/v1/explain", "select count(*) from nowhere"), ("/api/v1/sql", "describe nowhere"), ("/api/v1/sql", "explain select count(*) from nowhere")] {
+            let (status, reply) = sent(&endpoint, Request::post(path), &format!(r#"{{"query": "{query}"}}"#)).await;
+            assert!(status == StatusCode::NOT_FOUND && reply.contains(r#""kind":"table""#), "{path} {query}: {reply}");
+        }
+        // What else a question names that is not there is the question's own fault, as it was,
+        // and a statement that would change a table is refused for that, whether the table is there or not.
+        for query in ["select nothing from generate_series(1, 2)", "select nothing(value) from generate_series(1, 2)", "select value from nothing(1, 2)", "insert into nowhere values (1)", "delete from nowhere"] {
+            let (status, reply) = whole(&endpoint, &format!(r#"{{"query": "{query}"}}"#)).await;
+            assert_eq!((status, reply["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("question")), "{query}: {reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_release_is_told() {
+        let (status, reply) = sent(&endpoint(Limits::default()), Request::get("/api/v1/version"), "").await;
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!((reply["program"].as_str(), reply["version"].as_str()), (Some("siglake-query"), Some(siglake::version::NUMBER)));
+        // The commit it was built from, where the build was told it.
+        assert_eq!(reply["commit"].as_str(), siglake::version::commit());
+        assert!(reply["commit"].is_null() || reply["commit"].as_str().is_some_and(|commit| !commit.is_empty()));
     }
 }
