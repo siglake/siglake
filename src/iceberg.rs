@@ -4028,6 +4028,51 @@ mod tests {
         std::fs::remove_dir_all(&nowhere).unwrap();
     }
 
+    /// What a writer leaves that ended between a commit and the two names
+    /// every commit writes again, or whose write of them the store put
+    /// off: the hint and the list under the fixed name say the version
+    /// before. That is a whole version and no mixture of two; whoever
+    /// looks after it finds the newest; and a writer that comes to the
+    /// table makes the version after the newest, never that one again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn names_a_commit_behind_show_a_whole_earlier_version_and_lead_to_the_newest() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-behind-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.append(&[file(1)], None).await.unwrap();
+        let (hint, current) = (dir.join("metadata/version-hint.text"), dir.join(CURRENT_LIST));
+        let (hint_at_2, current_at_2) = (std::fs::read(&hint).unwrap(), std::fs::read(&current).unwrap());
+        table.append(&[file(2)], None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&hint).unwrap(), "3");
+        // Version 3 is committed, and the two names are as version 2 left them.
+        std::fs::write(&hint, &hint_at_2).unwrap();
+        std::fs::write(&current, &current_at_2).unwrap();
+
+        // A reader's first read is version 2 as it was committed, and it is
+        // told that the version after it has not been looked for.
+        let (first, looked) = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(!looked && first.listed);
+        assert_eq!((first.version, first.rows, first.files.len()), (2, 10, 1));
+        assert!(has_version(&store, first.version + 1).await.unwrap());
+        // The read that follows that look goes on from the hint to the newest.
+        let newest = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((newest.version, newest.rows, newest.files.len()), (3, 30, 2));
+        assert!(!has_version(&store, 4).await.unwrap());
+
+        // A second writer opens the table at version 3 and makes version 4.
+        let mut second = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!((second.version(), second.total_rows()), (3, 30));
+        let made = second.append(&[file(3)], None).await.unwrap();
+        assert_eq!((made.version, made.conflicts), (4, 0));
+        // The first finds version 4 taken and makes 5, with every file of both.
+        let made = table.append(&[file(4)], None).await.unwrap();
+        assert_eq!((made.version, made.conflicts), (5, 1));
+        let last = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((last.version, last.rows, last.files.len()), (5, 100, 4));
+        assert_eq!(std::fs::read_to_string(&hint).unwrap(), "5");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn manifests_are_gathered_entry_for_entry_and_readers_find_the_same_files() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-gather-test-{}", uuid::Uuid::now_v7().simple()));
