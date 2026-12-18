@@ -639,41 +639,57 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             next = rows.next().await;
         };
         let stats = rows.stats(&engine);
-        match read.and_then(|()| written.end(rows.rows, rows.truncated, &stats).map_err(Unanswered::Failed)) {
+        let made = read.and_then(|()| written.end(rows.rows, rows.truncated, &stats).map_err(Unanswered::Failed));
+        let (count, truncated) = (rows.rows as u64, rows.truncated);
+        // The question is ended here, and how is said once. If the threads
+        // that take requests have said that its time is over, that is what
+        // its asker was told: nothing made here a moment late is sent
+        // after it, or counted.
+        if saying.swap(true, Relaxed) {
+            return;
+        }
+        // What the question held is given back before its asker has taken
+        // the last of the reply. An asker that takes nothing holds no place
+        // by it; and one that is slow has the last line of an answer whose
+        // every row was read in time, however late it takes it, and is not
+        // told that the time is over. So an answer is counted as given once
+        // it is made, as one sent whole is.
+        match made {
             Ok(last) => {
+                question.answered();
+                drop((question, rows));
                 if !last.is_empty() && parts.send((Ok(Frame::data(last)), false)).await.is_err() {
                     return;
                 }
                 if after {
                     let mut said = hyper::HeaderMap::new();
-                    said.insert("siglake-row-count", hyper::header::HeaderValue::from(rows.rows as u64));
-                    said.insert("siglake-truncated", hyper::header::HeaderValue::from_static(if rows.truncated { "true" } else { "false" }));
+                    said.insert("siglake-row-count", hyper::header::HeaderValue::from(count));
+                    said.insert("siglake-truncated", hyper::header::HeaderValue::from_static(if truncated { "true" } else { "false" }));
                     if let Ok(stats) = hyper::header::HeaderValue::from_str(&stats.to_string()) {
                         said.insert("siglake-stats", stats);
                     }
-                    if parts.send((Ok(Frame::trailers(said)), true)).await.is_err() {
-                        return;
-                    }
+                    let _ = parts.send((Ok(Frame::trailers(said)), true)).await;
                 }
-                question.answered();
             }
-            // Said once: not if the threads that take requests have said it.
-            Err(why) if !saying.swap(true, Relaxed) => {
+            Err(why) => {
                 counted.count(&why);
                 let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
-                // The question is ended, and what it held is given back,
-                // before its asker has taken why: an asker that takes
-                // nothing holds no place by it.
                 drop((question, rows));
                 let _ = parts.send((said, true)).await;
             }
-            Err(_) => {}
         }
     });
     // Before the first rows the time may be over as well: the reading says
     // so, or it is said here and the reading ended with what is let go of.
+    // Said once here too: a reading that ended its question in the moment
+    // the time was over has said that it began, and its answer is the reply.
+    let mut begun = begun;
     let begun = match due {
-        Some((at, limit)) => tokio::time::timeout_at(at, begun).await.unwrap_or(Ok(Err(Unanswered::Time(limit)))),
+        Some((at, limit)) => match tokio::time::timeout_at(at, &mut begun).await {
+            Ok(begun) => begun,
+            Err(_) if said_so.swap(true, Relaxed) => begun.await,
+            Err(_) => Ok(Err(Unanswered::Time(limit))),
+        },
         None => begun.await,
     };
     match begun {
@@ -703,11 +719,25 @@ pub struct Endpoint {
     /// The threads questions are answered on, once the endpoint is served
     /// ([`serve`]): the ones it was started on.
     questions: OnceLock<tokio::runtime::Handle>,
+    /// How long an answer sent whole waits before it is written out, and
+    /// how long after before it is said to be the reply: for a test of
+    /// what happens when either is not done in time.
+    #[cfg(test)]
+    writing_takes: std::sync::Mutex<(Duration, Duration)>,
 }
 
 impl Endpoint {
     pub fn new(engine: Arc<Engine>, tokens: Option<Arc<Tokens>>, ready_unread: bool, limits: Limits) -> Arc<Endpoint> {
-        Arc::new(Endpoint { engine, served: Arc::new(Served::default()), tokens, ready_unread, limits, questions: OnceLock::new() })
+        Arc::new(Endpoint {
+            engine,
+            served: Arc::new(Served::default()),
+            tokens,
+            ready_unread,
+            limits,
+            questions: OnceLock::new(),
+            #[cfg(test)]
+            writing_takes: std::sync::Mutex::default(),
+        })
     }
 
     /// Begin `work` on the threads questions are answered on, which are not
@@ -847,17 +877,43 @@ where
             // One whose asker has gone is ended with the request, which is
             // let go of then. One that has run as long as it may is told so
             // by the threads it is answered on, or here.
+            //
+            // How the question ended is said once, by whichever comes to it
+            // first, and it is counted as it was said: an answer is counted
+            // as given only if it is the reply, and one made a moment after
+            // its asker was told that the time was over is not. Writing the
+            // answer out is of the question's time as reading its rows is.
             let limit = asked.within.time;
+            let decided = Arc::new(AtomicBool::new(false));
+            let deciding = decided.clone();
+            #[cfg(test)]
+            let writing_takes = *endpoint.writing_takes.lock().expect("a test's delay");
             let ran = endpoint.begin(async move {
-                let answer = engine.run_within(&asked.query, asked.within).await.and_then(|answer| answer.to_json().map_err(Unanswered::Failed));
+                let in_time = |question: &Question| limit.is_none_or(|limit| question.began.elapsed() <= limit);
+                let answer = engine.run_within(&asked.query, asked.within).await;
+                #[cfg(test)]
+                std::thread::sleep(writing_takes.0);
+                let answer = answer.and_then(|answer| match answer.to_json_while(|| in_time(&question)) {
+                    Ok(Some(written)) if in_time(&question) => Ok(written),
+                    Ok(_) => Err(Unanswered::Time(limit.unwrap_or_default())),
+                    Err(err) => Err(Unanswered::Failed(err)),
+                });
                 question.came_to(&answer);
-                if answer.is_ok() {
+                #[cfg(test)]
+                std::thread::sleep(writing_takes.1);
+                if answer.is_ok() && !deciding.swap(true, Relaxed) {
                     question.answered();
                 }
                 answer
             });
+            let mut ran = ran;
             let ran = match limit {
-                Some(limit) => tokio::time::timeout(limit.saturating_add(LATE), ran).await.unwrap_or(Ok(Err(Unanswered::Time(limit)))),
+                Some(limit) => match tokio::time::timeout(limit.saturating_add(LATE), &mut ran).await {
+                    Ok(ran) => ran,
+                    // The answer was made in this moment and said to be the reply.
+                    Err(_) if decided.swap(true, Relaxed) => ran.await,
+                    Err(_) => Ok(Err(Unanswered::Time(limit))),
+                },
                 None => ran.await,
             };
             match ran {
@@ -1689,6 +1745,73 @@ mod tests {
         drop(response);
         settled(&endpoint).await;
         assert_eq!(counted(&endpoint), [2, 2, 1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_not_written_out_in_time_is_not_given_and_not_counted_as_given() {
+        let limit = Duration::from_millis(300);
+        let endpoint = endpoint(Limits { time: Some(limit), ..Limits::default() });
+        let counted = |endpoint: &Endpoint| ["siglake_query_questions", "siglake_query_questions_failed", "siglake_query_questions_out_of_time"].map(|name| metric(endpoint, name));
+        let question = r#"{"query": "select value from generate_series(1, 3)"}"#;
+        // Written out in time: the answer, counted as one.
+        let (status, reply) = sent(&endpoint, Request::post("/api/v1/sql"), question).await;
+        assert_eq!((status, counted(&endpoint)), (StatusCode::OK, [1, 0, 0]), "{reply}");
+        // Its rows read at once and written out when the time is over, before the threads
+        // that take requests say so and after: no answer either way, and counted as none
+        // once, though the second is written out in the end with nobody to give it to.
+        // And one written out in time that is not said to be the reply until its asker has
+        // been told that the time is over: it is not counted as given either.
+        let late = [(limit + LATE / 2, Duration::ZERO), (limit + LATE * 3, Duration::ZERO), (Duration::ZERO, limit + LATE * 3)];
+        for (asked, (before, after)) in (1..).zip(late) {
+            let takes = before + after;
+            *endpoint.writing_takes.lock().unwrap() = (before, after);
+            let began = Instant::now();
+            let (status, reply) = sent(&endpoint, Request::post("/api/v1/sql"), question).await;
+            assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "written out after {takes:?}: {reply}");
+            assert!(reply.contains(r#""kind":"time""#) && began.elapsed() < limit + LATE * 2, "{reply} after {:?}", began.elapsed());
+            settled(&endpoint).await;
+            assert!(began.elapsed() >= takes, "{:?}", began.elapsed());
+            assert_eq!(counted(&endpoint), [1 + asked, asked, asked], "written out after {takes:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_whose_rows_were_read_in_time_ends_with_its_last_line_however_late_that_is_taken() {
+        let limit = Duration::from_millis(300);
+        let endpoint = endpoint(Limits { time: Some(limit), ..Limits::default() });
+        let counted = |endpoint: &Endpoint| ["siglake_query_questions", "siglake_query_questions_failed", "siglake_query_questions_out_of_time"].map(|name| metric(endpoint, name));
+        for accept in ["application/x-ndjson", "text/csv"] {
+            // The columns and one part of rows are as many as wait for an asker: the last of
+            // the reply, which for lines says how many rows there were, waits behind them.
+            let asked = Request::post("/api/v1/sql").header("accept", accept).header("te", "trailers").body(Full::new(Bytes::from(r#"{"query": "select value from generate_series(1, 5000)"}"#))).unwrap();
+            let before = counted(&endpoint);
+            let response = handle(endpoint.clone(), asked).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body();
+            // Its rows are read at once, and it is ended then: answered, with no place held while its asker is away.
+            settled(&endpoint).await;
+            assert_eq!(counted(&endpoint), [before[0] + 1, before[1], before[2]], "{accept}");
+            // The asker takes the reply when the time is long over, and has all of it.
+            tokio::time::sleep(limit + LATE + Duration::from_millis(200)).await;
+            let (mut reply, mut after) = (String::new(), None);
+            while let Some(frame) = body.frame().await {
+                match frame.unwrap_or_else(|cut| panic!("{accept}: {cut}")).into_data() {
+                    Ok(data) => reply.push_str(std::str::from_utf8(&data).unwrap()),
+                    Err(frame) => after = frame.into_trailers().ok(),
+                }
+            }
+            match accept {
+                "text/csv" => {
+                    assert_eq!(reply.lines().count(), 5001, "{accept}");
+                    assert_eq!(after.expect("said after it")["siglake-row-count"], "5000");
+                }
+                _ => {
+                    let last: Value = serde_json::from_str(reply.lines().last().unwrap()).unwrap();
+                    assert_eq!((&last["row_count"], &last["truncated"]), (&json!(5000), &json!(false)), "{last}");
+                }
+            }
+            assert_eq!(counted(&endpoint), [before[0] + 1, before[1], before[2]], "{accept}");
+        }
     }
 
     #[test]

@@ -621,12 +621,25 @@ impl Answer {
 
     /// The reply the HTTP endpoint gives.
     pub fn to_json(&self) -> Result<String> {
+        Ok(self.to_json_while(|| true)?.expect("written to its end"))
+    }
+
+    /// [`Answer::to_json`] for as long as `goes_on` says, which is asked
+    /// before each batch of rows is written: nothing once it says no. An
+    /// answer of many rows takes time to write out, and that time is its
+    /// question's.
+    pub fn to_json_while(&self, mut goes_on: impl FnMut() -> bool) -> Result<Option<String>> {
         let mut writer = arrow::json::ArrayWriter::new(Vec::new());
-        writer.write_batches(&self.batches.iter().collect::<Vec<_>>())?;
+        for batch in &self.batches {
+            if !goes_on() {
+                return Ok(None);
+            }
+            writer.write(batch)?;
+        }
         writer.finish()?;
         let rows = String::from_utf8(writer.into_inner())?;
         let rows = if rows.is_empty() { "[]".to_string() } else { rows };
-        Ok(format!(r#"{{"columns":{},"row_count":{},"truncated":{},"stats":{},"rows":{}}}"#, json!(self.columns), self.rows(), self.truncated, self.stats, rows))
+        Ok(Some(format!(r#"{{"columns":{},"row_count":{},"truncated":{},"stats":{},"rows":{}}}"#, json!(self.columns), self.rows(), self.truncated, self.stats, rows)))
     }
 }
 
