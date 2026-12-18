@@ -294,6 +294,8 @@ struct Known {
     /// What the name held when this handle last wrote or read it. `None`:
     /// nothing.
     there: Option<UpdateVersion>,
+    /// The table's version that writing is of, if it said.
+    rank: Option<u64>,
     /// This handle's own last writing of it.
     mine: Option<UpdateVersion>,
     /// Whether the next write begins by reading the name: nothing is known
@@ -304,7 +306,7 @@ struct Known {
 
 impl Default for Known {
     fn default() -> Known {
-        Known { last: None, there: None, mine: None, look: true }
+        Known { last: None, there: None, rank: None, mine: None, look: true }
     }
 }
 
@@ -510,6 +512,14 @@ impl Rewrites {
         for _ in 0..2 {
             // Whether the name was read and held a writing that is not this handle's last: another writes it too.
             let mut met = false;
+            // What this handle knows the name to hold is of this version or
+            // a later one: the write is done with, unsent. The writing known
+            // is the handle's own or one it read, and over its own a write
+            // would be taken, whatever version it is of.
+            if !known.look && known.rank.is_some_and(|holds| holds >= asked.version.of) {
+                COUNTED.skipped.fetch_add(1, Relaxed);
+                return Ok(());
+            }
             if known.look {
                 COUNTED.gets.fetch_add(1, Relaxed);
                 let read = match within(answer, self.read(key)).await {
@@ -520,13 +530,13 @@ impl Rewrites {
                     }
                 };
                 match read {
-                    None => known.there = None,
+                    None => (known.there, known.rank) = (None, None),
                     Some((version, bytes)) => {
                         COUNTED.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
                         let own = known.mine.as_ref().is_some_and(|mine| same(mine, &version));
                         met = known.mine.is_some() && !own;
-                        known.there = Some(version);
-                        let as_new = match (asked.version.read)(&bytes) {
+                        (known.there, known.rank) = (Some(version), (asked.version.read)(&bytes));
+                        let as_new = match known.rank {
                             Some(holds) if holds == asked.version.of => true,
                             // A later version: if the table has it. Else it was left by a table that is gone.
                             Some(holds) if holds > asked.version.of => {
@@ -565,7 +575,7 @@ impl Rewrites {
                     // A store that says nothing of what it wrote: the name is read before the next.
                     let said = version.version.is_some() || version.e_tag.is_some();
                     (known.last, known.look) = (Some(Moment::now()), met || !said);
-                    (known.there, known.mine) = (Some(version.clone()), Some(version));
+                    (known.there, known.mine, known.rank) = (Some(version.clone()), Some(version), Some(asked.version.of));
                     return Ok(());
                 }
                 Err(err) if anothers(&err) => {
@@ -923,6 +933,11 @@ impl Store {
             again.put_off(self, key, asked, None);
             return Ok(());
         };
+        // This handle's own last writing is of this version or a later one: done with, unsent.
+        if known.rank.is_some_and(|holds| holds >= asked.version.of) {
+            COUNTED.skipped.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         // Sent now: what waited and is no newer goes with it.
         if let Some(name) = again.names.lock().expect("the names written again").get_mut(key) {
             if name.waiting.as_ref().is_some_and(|waiting| waiting.asked.version.of <= asked.version.of) {
@@ -940,7 +955,7 @@ impl Store {
                 let version = UpdateVersion::from(put);
                 let said = version.version.is_some() || version.e_tag.is_some();
                 (known.last, known.look) = (Some(Moment::now()), !said);
-                (known.there, known.mine) = (Some(version.clone()), Some(version));
+                (known.there, known.mine, known.rank) = (Some(version.clone()), Some(version), Some(asked.version.of));
                 return Ok(());
             }
             // Not answered in time: the request may land yet, and the task finds out.
@@ -1873,6 +1888,39 @@ mod tests {
         one_shot_on(&paused(), async { write(&store, &key, 1).await.unwrap() });
         assert_eq!(paused().block_on(held(&over, &key)), Some(1));
         assert_eq!(rewrites_counted().left - before.left, 1);
+    }
+
+    /// One handle is asked for an earlier version after a later one: the
+    /// keeper, having read a hint that was behind, raises it to the oldest
+    /// version kept, and the committer's write of the newest has landed
+    /// meanwhile. The handle knows what the name holds, and sends nothing,
+    /// whether the earlier one would have gone at once or been put off.
+    #[tokio::test(start_paused = true)]
+    async fn a_handle_asked_for_an_earlier_version_than_it_wrote_sends_nothing() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key) = (handle(&by), hint());
+        write(&store, &key, 5).await.unwrap();
+        settling(async {}).await;
+        let before = (rewrites_counted(), by.puts.load(Relaxed), by.gets.load(Relaxed));
+        // Too soon after it to go at once.
+        write(&store, &key, 3).await.unwrap();
+        settling(async {}).await;
+        assert_eq!(held(&over, &key).await, Some(5));
+        // Long enough after to go at once.
+        apart().await;
+        write(&store, &key, 4).await.unwrap();
+        assert_eq!(held(&over, &key).await, Some(5));
+        write(&store, &key, 5).await.unwrap();
+        settling(async {}).await;
+        assert_eq!((by.puts.load(Relaxed), by.gets.load(Relaxed)), (before.1, before.2));
+        assert_eq!(rewrites_counted().skipped - before.0.skipped, 3);
+        // A later one is written as ever.
+        apart().await;
+        write(&store, &key, 6).await.unwrap();
+        assert_eq!(held(&over, &key).await, Some(6));
+        assert_eq!(by.puts.load(Relaxed) - before.1, 1);
     }
 
     /// A table that is closed waits for the writes it put off itself, and
