@@ -135,6 +135,23 @@ impl std::fmt::Display for NoRoom {
 
 impl std::error::Error for NoRoom {}
 
+/// What a question is told when the questions under way may hold no more
+/// together: the most they may, what they hold, and what this one asked
+/// for, and nothing of what the others are or hold each.
+fn no_more(most: usize, held: usize, additional: usize, asked_for: &str) -> String {
+    format!("the questions under way may hold {} MiB of memory together and hold {} MiB: {additional} more bytes were asked for {asked_for}", most >> 20, held >> 20)
+}
+
+/// What a question is told of a refusal of memory that was not worded
+/// here, when the words it came with list who holds the most.
+pub(crate) const NO_MORE: &str = "the questions under way hold as much memory together as they may: this one asked for more";
+
+/// Whether `said` lists the operators that hold the most memory, as
+/// DataFusion's pool does of a refusal: other askers' among them.
+pub(crate) fn names_others(said: &str) -> bool {
+    said.contains("top memory consumers")
+}
+
 /// A pool that passes everything on to another and remembers the most that
 /// one has held at once.
 #[derive(Debug)]
@@ -230,7 +247,15 @@ impl MemoryPool for Watched {
                 )));
             }
         }
-        self.inner.try_grow(reservation, additional)?;
+        if let Err(refused) = self.inner.try_grow(reservation, additional) {
+            // The pool's own words name the operators that hold the most
+            // of it and what each works on, whoever's questions they are
+            // of ("top memory consumers"): those are for the reader's log.
+            // The asker is told in the reader's words, of what its own
+            // question asked for.
+            eprintln!("a question is given up for memory: {refused}");
+            return Err(DataFusionError::ResourcesExhausted(no_more(self.limit(), self.inner.reserved(), additional, reservation.consumer().name())));
+        }
         self.seen();
         Ok(())
     }
@@ -294,6 +319,28 @@ mod tests {
         // sixteenths.
         assert_eq!(full_for(None, 8 << 30), 7680 << 20);
         assert_eq!((full_for(Some(7000), 8 << 30), full_for(Some(0), 8 << 30), full_for(None, 0)), (7000 << 20, 0, 0));
+    }
+
+    #[test]
+    fn a_refusal_of_memory_says_nothing_of_what_other_questions_hold() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, TrackConsumersPool};
+        // The pool a reader with a most is given: DataFusion's, which lists who holds the most when it refuses.
+        let inner = TrackConsumersPool::new(GreedyMemoryPool::new(4 << 20), std::num::NonZeroUsize::new(5).expect("five"));
+        let pool: Arc<dyn MemoryPool> = Arc::new(Watched::watching(Arc::new(inner), 0, || 0));
+        let theirs = MemoryConsumer::new("GroupedHashAggregateStream[0] (max(payroll.salary))").register(&pool);
+        theirs.try_grow(3 << 20).expect("within the most");
+        let mine = MemoryConsumer::new("ExternalSorter[2]").register(&pool);
+        let refused = mine.try_grow(2 << 20).expect_err("more than the most was given");
+        assert!(matches!(refused, DataFusionError::ResourcesExhausted(_)), "{refused}");
+        let said = refused.to_string();
+        assert!(!said.contains("payroll") && !said.contains("GroupedHashAggregateStream") && !names_others(&said), "{said}");
+        assert!(said.contains("may hold 4 MiB of memory together and hold 3 MiB: 2097152 more bytes were asked for ExternalSorter[2]"), "{said}");
+        // What DataFusion says of the same refusal, which the reader's log has, is what would have been said.
+        let plain: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(4 << 20), std::num::NonZeroUsize::new(5).expect("five")));
+        let theirs = MemoryConsumer::new("GroupedHashAggregateStream[0] (max(payroll.salary))").register(&plain);
+        theirs.try_grow(3 << 20).expect("within the most");
+        let listed = MemoryConsumer::new("ExternalSorter[2]").register(&plain).try_grow(2 << 20).expect_err("more than the most was given").to_string();
+        assert!(names_others(&listed) && listed.contains("payroll"), "{listed}");
     }
 
     #[test]

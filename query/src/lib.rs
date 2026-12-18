@@ -470,6 +470,15 @@ impl Unanswered {
             return Unanswered::Store(said);
         }
         if matches!(err.find_root(), E::ResourcesExhausted(..)) {
+            // A refusal the pool worded lists who holds the most memory,
+            // other askers' operators among them: the reader's pool says
+            // its own words in their place ([`held::Watched`]), and one
+            // that reached here some other way is said in fixed words and
+            // kept for the log.
+            if held::names_others(&said.to_string()) {
+                eprintln!("a question is given up for memory: {said}");
+                return Unanswered::Memory(anyhow::Error::msg(held::NO_MORE));
+            }
             return Unanswered::Memory(said);
         }
         if no_such_table(&err) {

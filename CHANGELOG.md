@@ -338,6 +338,11 @@
   it failed, of whichever table it was: a question of one workspace
   could wait for a table of another, and be told of its store. A
   question now settles the tables its plan reads.
+- **A question given up for memory is told so in the reader's words**:
+  how much the questions may hold together, how much they hold, and what
+  this one asked for. 1.0.0 passed on DataFusion's own, which list the
+  operators that hold the most and the expressions each works on,
+  whoever's questions they are of. That list is in the reader's log.
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the
