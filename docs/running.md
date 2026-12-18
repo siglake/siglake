@@ -68,7 +68,11 @@ in `/usr/local/bin`, and the tarball attached to the release on GitHub for
 a machine without containers holds the two as well
 (`siglake-<version>-linux-arm64.tar.gz`,
 `siglake-<version>-linux-amd64.tar.gz`, each with its `.sha256`): keep
-them in one directory.
+them in one directory. The step costs a reader's start about a
+millisecond, and seven or eight where neither program is in the page cache
+yet (on an m8gd.4xlarge: 4.7 ms against 3.6 ms from start to exit, 37.0 ms
+against 29.5 ms with the cache dropped); a question asked of it costs the
+same either way.
 
 ```
 siglake ingest     OTLP in, files and commits out
