@@ -1,0 +1,106 @@
+# Several tables in place of one, each made ahead of time.
+# Added to an overlay of the base (`components: [../../components/tables]`):
+#
+#   ingest      takes no table of its own (--sink=null) and all three kinds
+#               of telemetry, each at its OTLP endpoint. A request names its
+#               workspace in the header `siglake-workspace`, a namespace
+#               whose tables `logs`, `traces` and `metrics` take each kind,
+#               so one header serves a sender of all three; or one table in
+#               the header `siglake-table`, as [namespace.]name. One that
+#               names neither is for the workspace `default`. A table takes
+#               its own kind alone, and is written with the indexes it was
+#               made with. The tables are under SIGLAKE_TABLES_ROOT, at
+#               namespace/name, and in the catalog.
+#               The overlay names SIGLAKE_TABLES_ROOT in the ConfigMap
+#               `siglake` (s3://bucket/prefix): this component gives none,
+#               since what it gave would stand in place of the overlay's
+#   compactor   is told every namespace of the catalog (--all-namespaces),
+#               and begins on a table a few seconds after it is made. More
+#               pods than one deal the tables among themselves, and the set
+#               grows and shrinks with its work (compactor-hpa.yaml)
+#   query       is told no table: a question names any table the catalog
+#               keeps, as namespace.table, and the reader finds it then
+#
+# So none of the three is started again when a table is added. The catalog
+# is what they find each other's tables by, so here the Secret
+# `siglake-catalog` has to be there: a pod without it does not start.
+#
+# The patches name the arguments they change by their place in the base's
+# lists, and each first tests that the argument there is the one it means:
+# if the base's lists change, this fails to render and does not render
+# something else.
+#
+# Each of the three has run this way as a process on one machine, and the
+# component has run on an EKS cluster through an overlay of the test rig.
+#
+# A workspace's three tables are made ahead of time with `siglake
+# make-workspace <namespace> --tables-root <the root>`, and a table of
+# another name with `siglake make-table <[namespace.]name> --tables-root <the
+# root> --shape <otel|traces|metrics>`, given the catalog; --index there says
+# what the table's indexes hold, in place of what its kind has by default.
+# A request for any other table is answered 404. To have a
+# request make the table it names, as a small cluster whose senders are its
+# own may want, add --new-tables to the ingest pods' arguments in an
+# overlay, as the test rig's does: nothing then bounds how many
+# tables requests make.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - compactor-hpa.yaml
+configMapGenerator:
+  - name: siglake
+    behavior: merge
+    literals:
+      # A pod has no more tables open than this at once. A request that
+      # names one more is told to send again (503), and the table longest
+      # without a request gives way to it once that is ten seconds; a table
+      # no request names for five minutes is closed in any case.
+      - SIGLAKE_MAX_TABLES=16
+patches:
+  - target: {kind: StatefulSet, name: siglake-ingest}
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/args/2
+        value: --sink=$(SIGLAKE_TABLE)
+      - op: replace
+        path: /spec/template/spec/containers/0/args/2
+        value: --sink=null
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --tables-root=$(SIGLAKE_TABLES_ROOT)
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --max-tables=$(SIGLAKE_MAX_TABLES)
+      - op: test
+        path: /spec/template/spec/containers/0/env/0/name
+        value: SIGLAKE_CATALOG
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/optional
+        value: false
+  - target: {kind: Deployment, name: siglake-compactor}
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/args/1
+        value: --table=$(SIGLAKE_TABLE)
+      - op: replace
+        path: /spec/template/spec/containers/0/args/1
+        value: --all-namespaces
+      - op: test
+        path: /spec/template/spec/containers/0/env/0/name
+        value: SIGLAKE_CATALOG
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/optional
+        value: false
+  - target: {kind: Deployment, name: siglake-query}
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/args/1
+        value: --table=logs=$(SIGLAKE_TABLE)
+      - op: remove
+        path: /spec/template/spec/containers/0/args/1
+      - op: test
+        path: /spec/template/spec/containers/0/env/0/name
+        value: SIGLAKE_CATALOG
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/valueFrom/secretKeyRef/optional
+        value: false

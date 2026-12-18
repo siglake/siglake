@@ -1,0 +1,620 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use siglake_query::{Engine, Options};
+
+#[global_allocator]
+static GLOBAL: siglake::heap::Counted = siglake::heap::Counted::new();
+
+#[derive(Parser)]
+#[command(name = "siglake-query", version = siglake::version::version(), about = "SQL over the tables siglake writes")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Common {
+    /// A table of log records to serve, as name=location: hippo=s3://bucket/prefix or logs=file:///dir. Repeatable.
+    /// With a catalog (SIGLAKE_CATALOG) a table may be told by the name the
+    /// catalog keeps it under and not by its location: logs=acme.logs. And
+    /// with one, a question may name any table the catalog keeps as
+    /// namespace.table, told here or not: the reader finds it when it is
+    /// first asked, so it may be started with no table at all.
+    #[arg(long = "table")]
+    tables: Vec<String>,
+    /// A table of spans to serve, as name=location. Repeatable.
+    #[arg(long = "traces-table")]
+    traces_tables: Vec<String>,
+    /// A table of metric data points to serve, as name=location. Repeatable.
+    #[arg(long = "metrics-table")]
+    metrics_tables: Vec<String>,
+    #[arg(long, default_value = "us-west-2")]
+    region: String,
+    /// Streams a scan reads its row groups in: the reads of the store in the
+    /// air at once.
+    #[arg(long, default_value_t = 128)]
+    scan_partitions: usize,
+    /// Index files asked at once.
+    #[arg(long, default_value_t = 256)]
+    lookups: usize,
+    /// The least bytes read from the end of an index file to open it. Of a
+    /// large file a 256th is read, which holds its directory.
+    #[arg(long, default_value_t = 48 << 10)]
+    index_tail_bytes: u64,
+    /// Bytes read from the end of a data file for its footer.
+    #[arg(long, default_value_t = 64 << 10)]
+    footer_hint_bytes: usize,
+    /// Worker threads, and DataFusion's partitions. Default: one per core.
+    #[arg(long)]
+    threads: Option<usize>,
+    /// Send a ranged read of the store again when it has not finished after
+    /// this many milliseconds at the latest, and a millisecond more for each
+    /// 64 KiB it asks for, and use whichever finishes first. Sooner where
+    /// recent reads say it is slow already (--second-request-percent), and
+    /// no more of them than --second-request-share allows. 0: never.
+    #[arg(long, default_value_t = 60)]
+    second_request_ms: u64,
+    /// How many ranged reads there are to each one that may be sent a
+    /// second time: 5 lets one read in five be sent twice, so that a store
+    /// slow for every read is not asked twice for all of them.
+    #[arg(long, default_value_t = 5)]
+    second_request_share: u64,
+    /// Send a ranged read again once it has taken longer than this many in
+    /// a hundred of the recent reads did and a quarter longer than the
+    /// usual one, and after --second-request-ms at the latest. 0: after
+    /// --second-request-ms always.
+    #[arg(long, default_value_t = 90)]
+    second_request_percent: u64,
+    /// Times the S3 client sends a failed request again before the query
+    /// fails. It waits 100 ms or more before each.
+    #[arg(long, default_value_t = 6)]
+    store_retries: usize,
+    /// Threads that do nothing but talk to the store. 0: requests are made
+    /// on the threads that compute the answer.
+    #[arg(long, default_value_t = 0)]
+    io_threads: usize,
+    /// The MiB all the questions under way may hold together for what they
+    /// work with: the groups they count, the rows they sort or join, and
+    /// the sets of rows a file's index puts together and chooses for them
+    /// (a bit a row of the file each). One that needs more is given up
+    /// (507), and nothing is put on a disk to hold more. What is being
+    /// read of the tables' files is not counted, nor is an answer being
+    /// sent. Told nothing: half of the memory the reader may count on,
+    /// which is the machine's or the limit of the container it runs in,
+    /// beyond what it keeps between questions (the three caches below). 0:
+    /// no most, and a question that needs more than the machine has ends
+    /// the reader.
+    #[arg(long)]
+    questions_memory_mib: Option<usize>,
+    /// MiB the scans of all the questions under way may hold together of
+    /// the row groups they are reading: what is fetched of each, the pages
+    /// opened and the batches of rows on their way, none of which is in
+    /// what the questions are counted to hold. A row group waits for room
+    /// and no question is given up for want of it: with little room a scan
+    /// reads fewer row groups at once. Told nothing: a quarter of the
+    /// memory the reader may count on beyond what it keeps between
+    /// questions. 0: no bound, and scans enough at once end the reader.
+    #[arg(long)]
+    scans_memory_mib: Option<usize>,
+    /// MiB of memory the reader holds past which its scans start no row
+    /// group while another is being read: they wait for memory to be given
+    /// back, whatever holds it, with one row group at a time going on.
+    /// What the reader holds is its resident memory, read as it is. Told
+    /// nothing: four fifths of the memory the reader may count on. 0: no
+    /// such mark.
+    #[arg(long)]
+    memory_high_mib: Option<usize>,
+    /// MiB of memory the reader holds past which no question is counted
+    /// more for what it works with: the one that asks for more is given up
+    /// (507, kind `memory`), whatever the counts say, so that the reader
+    /// is not ended with every question it has under way. Told nothing:
+    /// fifteen sixteenths of the memory the reader may count on. 0: no
+    /// such mark.
+    #[arg(long)]
+    memory_full_mib: Option<usize>,
+    /// MiB a row group's reader may keep of the columns a filter looked
+    /// at, so as not to read them again for the answer. It is kept for
+    /// each row group being read and counted nowhere; measured, a question
+    /// took as long without it.
+    #[arg(long, default_value_t = 0, hide = true)]
+    predicate_cache_mib: usize,
+    /// Milliseconds the store's addresses are kept before they are asked
+    /// for again; S3's are good for 5,000. 0: they are asked for with each
+    /// connection.
+    #[arg(long, default_value_t = 5000)]
+    addresses_kept_ms: u64,
+    /// Connections to the store kept open with nothing to do.
+    #[arg(long, default_value_t = 1024)]
+    idle_connections: usize,
+    /// Requests one read of an index file's ranges keeps out at once.
+    #[arg(long, default_value_t = 64)]
+    ranges_at_once: usize,
+    /// Ranged reads of the store out at once, over every question: one
+    /// past so many waits for one to finish. 0: as many as are asked for.
+    #[arg(long, default_value_t = 1024)]
+    gets_at_once: usize,
+    /// Read each table's files from its manifests, four rounds of requests,
+    /// even when its version has a file list, which is two.
+    #[arg(long)]
+    no_file_list: bool,
+    /// For a query that sorts by time and keeps a few rows, read every row
+    /// the filters choose, as DataFusion plans it, and not only the files
+    /// that can hold the rows it keeps.
+    #[arg(long)]
+    no_newest_first: bool,
+    /// For such a query, read every row group of the files that can hold
+    /// its rows, and not only the row groups whose times reach them.
+    #[arg(long)]
+    no_row_group_times: bool,
+    /// For such a query, read every chosen row of the row groups whose
+    /// times reach its rows, and not only the pages whose times do.
+    #[arg(long)]
+    no_page_times: bool,
+    /// Read each table for the first time from its version hint, two
+    /// rounds of requests, even when its writer keeps the newest file list
+    /// under a fixed name, which is one.
+    #[arg(long)]
+    no_first_list: bool,
+    /// Ask for a data file's footer only once its index has chosen rows of
+    /// it, and not beside the index when a few files are asked.
+    #[arg(long)]
+    no_footers_ahead: bool,
+    /// Read the times of the rows of a file a time range cuts through, and
+    /// do not ask the file's index which rows lie in the range's minutes.
+    #[arg(long)]
+    no_minute_ranges: bool,
+    /// Count rows by minute, hour or day by reading the time of every row
+    /// the filters choose, as DataFusion plans it, even when the table's
+    /// indexes list their rows by minute.
+    #[arg(long)]
+    no_minute_counts: bool,
+    /// Check a comparison of the severity number row by row, even when the
+    /// table's indexes list their rows by severity number.
+    #[arg(long)]
+    no_severity_index: bool,
+    /// Read every dictionary block a prefix or pattern could be in, even
+    /// when an index says which characters the words of each block hold.
+    #[arg(long)]
+    no_block_characters: bool,
+    /// Find every term in its dictionary block, even when an index's
+    /// directory lists the terms stored on their own with where their
+    /// postings are.
+    #[arg(long)]
+    no_own_terms: bool,
+    /// Ask every file's index for every question, even where the table has
+    /// a term pack that holds the question's terms for all of them.
+    #[arg(long)]
+    no_term_packs: bool,
+    /// Count from the terms' rows even where a term pack's tally has the
+    /// count.
+    #[arg(long)]
+    no_tallies: bool,
+    /// Open index files with a guess at how many bytes at their ends hold
+    /// their directories, even where the table says.
+    #[arg(long)]
+    no_index_tails: bool,
+    /// Mebibytes of dictionary blocks kept in memory between questions, so
+    /// that a later question about a term in one of them asks the store only
+    /// for the term's rows. 0: every question reads its blocks from the store.
+    #[arg(long, default_value_t = 256)]
+    dictionary_cache_mb: usize,
+    /// Mebibytes of what questions read of index and data files kept in
+    /// memory between questions, by file and byte range: a term's rows and
+    /// positions, the pages of the columns a scan read. A file is never
+    /// written twice, so a range kept is the range in the store. Quickwit's
+    /// searcher keeps 1500 MB of such ranges. 0: every question reads what
+    /// it needs from the store.
+    #[arg(long, default_value_t = 1500)]
+    storage_cache_mb: u64,
+    /// The longest range of a data file kept among those ranges, in KiB. A
+    /// column of a row group read whole is megabytes: a scan of a table
+    /// reads more of them than may be kept, each one kept pushes out what
+    /// the questions that read little come back to, and the reader holds
+    /// more memory than it counts while they come and go. A megabyte comes
+    /// from the store in one request. 0: a range of any length is kept.
+    #[arg(long, default_value_t = 1024)]
+    storage_cache_range_kib: u64,
+    /// Keep nothing of the contents of a table's data and index files
+    /// between questions: no byte ranges and no dictionary blocks. A
+    /// question asked again then reads again what it read of them the
+    /// first time. The files' metadata stays within `--metadata-cache-mb`,
+    /// which is the rule the published Hippodrome figures were measured
+    /// under: data caches off, metadata caches as each system has them.
+    #[arg(long)]
+    keep_no_data: bool,
+    /// Mebibytes of the files' metadata, which is index directories and
+    /// Parquet footers, kept in memory between questions; past it, those
+    /// asked for longest ago are let go. Quickwit's searcher keeps 500 MB
+    /// of its splits' footers. 0: none, and with `--keep-no-data` only the
+    /// table's version and its list of files outlive a question.
+    #[arg(long, default_value_t = 500)]
+    metadata_cache_mb: u64,
+    /// Read of a data file's page indexes only where its pages are, and not
+    /// what it says of the values in each: a scan then passes pages by on
+    /// the rows the index chose alone.
+    #[arg(long)]
+    no_column_index: bool,
+    /// Hold of every index directory only the first term of every eighth
+    /// dictionary block, from the start and not only when the metadata held
+    /// is more than --metadata-cache-mb allows: a question then reads the
+    /// entries of the blocks it needs beside the blocks.
+    #[arg(long)]
+    index_runs: bool,
+    /// Read every footer of a data file with all it says of every column
+    /// and keep none packed, as footers were held before they were held
+    /// compact: for measuring what that saves.
+    #[arg(long)]
+    whole_footers: bool,
+    /// How an index file is opened. `whole`: by its whole directory, most
+    /// of a megabyte for ten million rows, which then answers a question
+    /// about a common word or a value with no request. `first`: by the
+    /// first level of its directory, some kilobytes, after which every
+    /// question about a word reads the few blocks it sorts among, one
+    /// round more for a common word. `auto`: whole while the table's
+    /// directories are together within --index-first-past-mb, by the first
+    /// level past that, where reading them all takes longer than a round.
+    #[arg(long, default_value = "auto")]
+    index_open: String,
+    /// Mebibytes of index directories a table may have, all its files
+    /// together, and still have them read whole under --index-open auto.
+    #[arg(long, default_value_t = 256)]
+    index_first_past_mb: u64,
+    /// Mebibytes a second ranged reads are asked of the store at, so that
+    /// what a question reads does not arrive faster than the machine's
+    /// network allowance lets in. The default suits a machine allowed 15
+    /// Gbit/s in bursts, which is where it was measured; one with a smaller
+    /// allowance wants a lower rate. 0: reads are sent as they are asked for.
+    #[arg(long, default_value_t = 1200)]
+    store_mib_per_s: u64,
+    /// Mebibytes that may be asked of the store at once after a quiet
+    /// spell, before the rate applies.
+    #[arg(long, default_value_t = 16)]
+    store_burst_mib: u64,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve SQL over HTTP.
+    Serve {
+        #[command(flatten)]
+        common: Common,
+        /// Milliseconds between looks for a newer version of each table,
+        /// which questions are answered from once it is read. 0: the tables
+        /// stay as the first question found them.
+        #[arg(long, default_value_t = 1000)]
+        follow_ms: u64,
+        #[arg(long, default_value = "127.0.0.1:7280")]
+        listen: SocketAddr,
+        /// The file of tokens: with it a question is answered only if it
+        /// bears one of them (`Authorization: Bearer <token>`) that may ask
+        /// of every workspace whose tables it names. Default: the file the
+        /// environment's SIGLAKE_TOKENS names, and without either every
+        /// question is answered.
+        #[arg(long)]
+        tokens: Option<std::path::PathBuf>,
+        /// Do not read the program into memory before listening. A process
+        /// started on a machine that holds none of its file, as a benchmark
+        /// that empties the page cache starts it, then waits on the disk in
+        /// its first question for each part of the program that question is
+        /// the first to use: 57 ms of a cold question, measured.
+        #[arg(long)]
+        no_program_read: bool,
+        /// Leave the table of the process's open files to grow when it is
+        /// full. It has room for 64 at first, and growing it in a process
+        /// with threads holds every thread that opens a connection for tens
+        /// of milliseconds: 44 ms of a first question that asks more than
+        /// fifty files, measured.
+        #[arg(long)]
+        no_descriptor_room: bool,
+        /// Leave the TLS library to seed its random generator when the
+        /// first connection to the store is opened, inside the first
+        /// question, and not before listening.
+        #[arg(long)]
+        no_random_seed: bool,
+        /// Say ready as soon as the process listens, with no table read:
+        /// the first question then reads the table's version and its list
+        /// of files before anything else. Without this they are read when
+        /// the process starts and it says ready once they are, as a
+        /// searcher is ready once it holds its list of splits.
+        #[arg(long)]
+        ready_unread: bool,
+        /// Before listening, ask each table's store for an object that is
+        /// not there, outside the table, to know that the store can be
+        /// reached: that fetches the credentials and leaves a connection
+        /// open, which the first question otherwise waits for. Off unless
+        /// asked for: it took 4 ms off a first question, measured, and
+        /// without it the server has asked its store nothing when its first
+        /// question comes.
+        #[arg(long)]
+        store_check: bool,
+        /// The most bytes of a question's body: a longer one is refused
+        /// (413) and not read.
+        #[arg(long, default_value_t = 1 << 20)]
+        max_question_bytes: usize,
+        /// The seconds a question may run, to its last row: then it is
+        /// given up (504) and the reading for it ends. A question may ask
+        /// for less (`timeout_ms`). 0: as long as it takes.
+        #[arg(long, default_value_t = 300.0)]
+        max_seconds: f64,
+        /// The most rows of an answer sent whole, which the reader holds
+        /// whole in memory before it sends it: an answer of more is cut
+        /// there and says so (`truncated`). A question may ask for fewer
+        /// (`max_rows`). An answer asked for a line at a time (`Accept:
+        /// application/x-ndjson`) is held a batch at a time and has no most
+        /// but the question's own. 0: no most.
+        #[arg(long, default_value_t = 100_000)]
+        max_rows: usize,
+        /// The most questions answered at once: one more is told to come
+        /// back in a second (503). Told nothing: four for each thread the
+        /// reader answers with, past which the answers a second fall and
+        /// every answer waits longer. 0: no most. What a reader can answer
+        /// at once depends on the questions;
+        /// `siglake_query_questions_under_way` is what to scale on.
+        #[arg(long)]
+        max_questions: Option<u64>,
+    },
+    /// Run one query and print its reply.
+    Sql {
+        #[command(flatten)]
+        common: Common,
+        /// Run it this many times in the one process.
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
+        /// Print the plan instead of running it.
+        #[arg(long)]
+        explain: bool,
+        query: String,
+    },
+    /// Time ranged reads of one object, in several streams, each stream
+    /// reading one range after another: what a scan's reads cost when
+    /// nothing else is done with them.
+    Probe {
+        /// The table location: s3://bucket/prefix.
+        #[arg(long)]
+        location: String,
+        #[arg(long, default_value = "us-west-2")]
+        region: String,
+        /// The object, relative to the location; or with a trailing `*`,
+        /// every object whose name starts so, read in turn.
+        #[arg(long)]
+        file: String,
+        /// Wait this long between one read of a stream and its next.
+        #[arg(long, default_value_t = 0)]
+        pause_ms: u64,
+        #[arg(long, default_value_t = 16)]
+        streams: usize,
+        #[arg(long, default_value_t = 40)]
+        reads: usize,
+        #[arg(long, default_value_t = 130_000)]
+        bytes: u64,
+    },
+}
+
+fn engine(common: &Common) -> Result<(Engine, usize)> {
+    let threads = common.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get())).max(1);
+    let named = |tables: &[String], flag: &str| {
+        tables
+            .iter()
+            .map(|t| t.split_once('=').map(|(name, location)| (name.to_string(), location.to_string())).with_context(|| format!("{flag} takes name=location, got {t:?}")))
+            .collect::<Result<Vec<_>>>()
+    };
+    let traces = named(&common.traces_tables, "--traces-table")?;
+    let points = named(&common.metrics_tables, "--metrics-table")?;
+    let tables = [named(&common.tables, "--table")?, traces.clone(), points.clone()].concat();
+    if tables.is_empty() && siglake::catalog::Catalog::from_env()?.is_none() {
+        anyhow::bail!("no table is told (--table, --traces-table, --metrics-table) and SIGLAKE_CATALOG names no catalog to find tables in");
+    }
+    let options = Options {
+        region: common.region.clone(),
+        scan_partitions: common.scan_partitions,
+        lookups: common.lookups,
+        index_tail_bytes: common.index_tail_bytes,
+        footer_hint_bytes: common.footer_hint_bytes,
+        target_partitions: threads,
+        second_request_ms: common.second_request_ms,
+        second_request_share: common.second_request_share,
+        second_request_percent: common.second_request_percent,
+        store_retries: common.store_retries,
+        io_threads: common.io_threads,
+        questions_memory_bytes: siglake_query::held::most_for(
+            common.questions_memory_mib,
+            siglake::metrics::memory_bytes(),
+            // What it keeps between questions, all of it full.
+            (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) },
+        ),
+        scans_memory_bytes: siglake_query::held::scans_most_for(
+            common.scans_memory_mib,
+            siglake::metrics::memory_bytes(),
+            (common.metadata_cache_mb << 20) + if common.keep_no_data { 0 } else { (common.storage_cache_mb << 20) + ((common.dictionary_cache_mb as u64) << 20) },
+        ),
+        memory_high_bytes: siglake_query::held::high_for(common.memory_high_mib, siglake::metrics::memory_bytes()),
+        memory_full_bytes: siglake_query::held::full_for(common.memory_full_mib, siglake::metrics::memory_bytes()),
+        predicate_cache_bytes: Some(common.predicate_cache_mib << 20),
+        addresses_kept_ms: common.addresses_kept_ms,
+        idle_connections: common.idle_connections,
+        ranges_at_once: common.ranges_at_once,
+        gets_at_once: common.gets_at_once,
+        file_list: !common.no_file_list,
+        newest_first: !common.no_newest_first,
+        row_group_times: !common.no_row_group_times,
+        page_times: !common.no_page_times,
+        first_list: !common.no_first_list,
+        footers_ahead: !common.no_footers_ahead,
+        minute_ranges: !common.no_minute_ranges,
+        minute_counts: !common.no_minute_counts,
+        severity_index: !common.no_severity_index,
+        block_characters: !common.no_block_characters,
+        own_terms: !common.no_own_terms,
+        term_packs: !common.no_term_packs,
+        tallies: !common.no_tallies,
+        index_tails: !common.no_index_tails,
+        dictionary_cache_bytes: common.dictionary_cache_mb << 20,
+        storage_cache_bytes: common.storage_cache_mb << 20,
+        storage_cache_range_bytes: common.storage_cache_range_kib << 10,
+        keep_data: !common.keep_no_data,
+        metadata_cache_bytes: common.metadata_cache_mb << 20,
+        column_index: !common.no_column_index,
+        index_runs: common.index_runs,
+        whole_footers: common.whole_footers,
+        index_first: match common.index_open.as_str() {
+            "auto" => None,
+            "whole" => Some(false),
+            "first" => Some(true),
+            other => anyhow::bail!("--index-open takes auto, whole or first, got {other:?}"),
+        },
+        index_first_past_bytes: common.index_first_past_mb << 20,
+        traces_tables: traces.into_iter().map(|(name, _)| name).collect(),
+        metrics_tables: points.into_iter().map(|(name, _)| name).collect(),
+        store_bytes_a_second: common.store_mib_per_s << 20,
+        store_burst_bytes: common.store_burst_mib << 20,
+    };
+    Ok((Engine::new(&tables, &options)?, threads))
+}
+
+fn main() -> Result<()> {
+    // Before anything else: see the module.
+    siglake::processor::check();
+    siglake::heap::count_if_asked();
+    let cli = Cli::parse();
+    // Before any thread: a first question opens a connection to the store
+    // for each file of its table, at once.
+    if !matches!(cli.command, Command::Serve { no_descriptor_room: true, .. }) {
+        if let Err(err) = siglake::descriptors::make_room() {
+            eprintln!("no room was made for file descriptors ahead of need: {err}");
+        }
+    }
+    match cli.command {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions } => {
+            let mut limits = siglake_query::server::Limits {
+                question_bytes: max_question_bytes,
+                time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
+                rows: (max_rows > 0).then_some(max_rows),
+                at_once: None,
+            };
+            let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
+            if !no_program_read {
+                let (bytes, took) = siglake_query::program::read();
+                eprintln!("read {} MiB of the program in {:.0} ms", bytes >> 20, took.as_secs_f64() * 1e3);
+            }
+            if !no_random_seed {
+                eprintln!("seeded the random generator in {:.0} ms", siglake_query::program::seed_random().as_secs_f64() * 1e3);
+            }
+            let (engine, threads) = engine(&common)?;
+            let engine = Arc::new(engine);
+            match engine.questions_memory_limit() {
+                0 => eprintln!("the questions under way may hold any amount of memory together"),
+                most => eprintln!("the questions under way may hold {} MiB together", most >> 20),
+            }
+            match engine.scans_memory() {
+                None => eprintln!("their scans may hold any amount of the row groups they read"),
+                Some(scans) if scans.high == 0 => eprintln!("their scans may hold {} MiB of the row groups they read, and a row group waits for room", scans.most >> 20),
+                Some(scans) => eprintln!("their scans may hold {} MiB of the row groups they read, and a row group waits for room; past {} MiB held by the reader none is started while another is read", scans.most >> 20, scans.high >> 20),
+            }
+            if let (full @ 1.., _) = engine.memory_full() {
+                eprintln!("past {} MiB held by the reader a question that asks for more memory is given up", full >> 20);
+            }
+            limits.at_once = siglake_query::held::at_once_for(max_questions, threads);
+            match limits.at_once {
+                None => eprintln!("any number of questions are answered at once"),
+                Some(most) => eprintln!("{most} questions are answered at once, and one more is told to come back"),
+            }
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
+            let served = runtime.block_on(async {
+                if store_check {
+                    let (took, said) = engine.reach_stores().await;
+                    eprintln!("asked the store in {:.0} ms", took.as_secs_f64() * 1e3);
+                    for said in said {
+                        eprintln!("{said}");
+                    }
+                }
+                if follow_ms > 0 {
+                    engine.follow(std::time::Duration::from_millis(follow_ms));
+                }
+                siglake_query::server::serve(siglake_query::server::Endpoint::new(engine.clone(), tokens, ready_unread, limits), listen).await
+            });
+            if served.is_ok() {
+                // Told to end, and the answers under way have been sent:
+                // nothing is held that must be put away in order.
+                std::process::exit(0);
+            }
+            served
+        }
+        Command::Sql { common, repeat, explain, query } => {
+            let (engine, threads) = engine(&common)?;
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
+            runtime.block_on(async {
+                if explain {
+                    println!("{}", engine.explain(&query).await?);
+                    return Ok(());
+                }
+                for _ in 0..repeat.max(1) {
+                    println!("{}", engine.run(&query).await?.to_json()?);
+                }
+                Ok(())
+            })
+        }
+        Command::Probe { location, region, file, pause_ms, streams, reads, bytes } => {
+            use object_store::ObjectStoreExt;
+            let spec: siglake::sink::SinkSpec = location.parse()?;
+            let store = siglake::sink::Store::open(&spec, &region)?.context("give a location to read from")?;
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
+            runtime.block_on(async move {
+                use futures::TryStreamExt;
+                let objects: Vec<(object_store::path::Path, u64)> = match file.strip_suffix('*') {
+                    Some(prefix) => {
+                        let (dir, name) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+                        let listed: Vec<object_store::ObjectMeta> = store.store.list(Some(&store.key(dir))).try_collect().await?;
+                        listed.into_iter().filter(|o| o.location.filename().is_some_and(|f| f.starts_with(name)) && o.size > bytes).map(|o| (o.location, o.size)).collect()
+                    }
+                    None => {
+                        let key = store.key(&file);
+                        let size = store.store.head(&key).await?.size;
+                        vec![(key, size)]
+                    }
+                };
+                anyhow::ensure!(!objects.is_empty() && objects.iter().all(|(_, size)| *size > bytes), "nothing large enough to read");
+                let objects = Arc::new(objects);
+                let started = std::time::Instant::now();
+                let mut tasks = Vec::new();
+                for stream in 0..streams {
+                    let (store, objects) = (store.store.clone(), objects.clone());
+                    tasks.push(tokio::spawn(async move {
+                        let mut times = Vec::with_capacity(reads);
+                        for read in 0..reads {
+                            let n = stream * reads + read;
+                            let (key, size) = &objects[n % objects.len()];
+                            let start = (n as u64).wrapping_mul(7_919_993_017) % (size - bytes);
+                            let t = std::time::Instant::now();
+                            let got = store.get_range(key, start..start + bytes).await?;
+                            anyhow::ensure!(got.len() as u64 == bytes, "a short read");
+                            times.push(t.elapsed().as_secs_f64() * 1e3);
+                            if pause_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+                            }
+                        }
+                        anyhow::Ok(times)
+                    }));
+                }
+                // Each stream's first read opens its connection: kept apart.
+                let (mut first, mut later) = (Vec::new(), Vec::new());
+                for task in tasks {
+                    let times = task.await??;
+                    first.extend(times.iter().take(1).copied());
+                    later.extend(times.iter().skip(1).copied());
+                }
+                let seconds = started.elapsed().as_secs_f64();
+                let summary = |mut v: Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    let at = |q: f64| v.get(((v.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
+                    serde_json::json!({"reads": v.len(), "mean_ms": v.iter().sum::<f64>() / v.len().max(1) as f64, "p50_ms": at(0.5), "p90_ms": at(0.9), "p99_ms": at(0.99), "max_ms": at(1.0)})
+                };
+                println!("{}", serde_json::json!({"objects": objects.len(), "streams": streams, "bytes": bytes, "pause_ms": pause_ms, "seconds": seconds, "first_read": summary(first), "later_reads": summary(later)}));
+                Ok(())
+            })
+        }
+    }
+}

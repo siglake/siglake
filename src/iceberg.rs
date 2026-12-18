@@ -1,0 +1,4772 @@
+//! The Iceberg table: metadata, manifests, and the commit.
+//!
+//! The catalog is the table's own directory, unless the table is kept in one
+//! (see [`crate::catalog`]). A commit writes a manifest (the
+//! new data files), a manifest list (every manifest in the new snapshot) and
+//! then `metadata/v{N+1}.metadata.json` with a create-if-absent put. That put
+//! is the commit: exactly one writer gets version N+1. A writer that loses
+//! reloads the winner's metadata, rewrites only its manifest list and
+//! metadata, and tries for N+2. Its data files and manifest are reused.
+//!
+//! The committer keeps the table state in memory, so the cost of a commit is
+//! three small puts however long the table's history is.
+//!
+//! After the commit the committer writes two things for readers, neither of
+//! which the table needs: the version hint, and `metadata/v{N}.files.json.zst`,
+//! every data file of version N in one object. A reader that has the hint
+//! asks for that list and for version N+1 together, and has the table's files
+//! after two rounds of requests where the metadata, the manifest list and the
+//! manifests take four.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use futures_util::{stream, FutureExt, StreamExt, TryStreamExt};
+use object_store::path::Path as StorePath;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::aggregates::{TableAggregates, SUMMARY_KEY};
+use crate::avro::{container, read_container, Container, Decoder, Encoder};
+use crate::batch::{Partition, Shape};
+use crate::sink::Store;
+
+/// Snapshots kept in the metadata file. Older ones are dropped from it; the
+/// newest snapshot always lists every live data file.
+const KEEP_SNAPSHOTS: usize = 100;
+const KEEP_METADATA_LOG: usize = 20;
+/// The sort order declared for files sorted by timestamp.
+const SORTED_ORDER_ID: i32 = 1;
+
+/// The partition tuple of a table divided by day: the day, as a date.
+macro_rules! day_field {
+    () => {
+        r#"{"name":"day_ts","type":["null",{"type":"int","logicalType":"date"}],"default":null,"field-id":1000}"#
+    };
+}
+
+/// Two more optional fields of a manifest entry: where the data file's index
+/// file is, and its size. They are not part of the Iceberg specification.
+/// Readers resolve manifest fields by id and skip the ones they do not ask
+/// for, so the table reads the same with or without them. Recording the index
+/// in the entry that adds the data file makes the two visible in one commit
+/// and lets them be removed together.
+macro_rules! index_fields_before_tail {
+    () => {
+        concat!(
+            r#",{"name":"siglake_index_file","type":["null","string"],"default":null,"field-id":20001}"#,
+            r#",{"name":"siglake_index_file_size","type":["null","long"],"default":null,"field-id":20002}"#
+        )
+    };
+}
+
+/// And a third: how many bytes at the index file's end hold its directory.
+/// A reader told that opens the index with one request of exactly those
+/// bytes, where one that guesses reads too much or asks twice. A manifest
+/// none of whose files says so is written with the two fields alone.
+macro_rules! index_fields {
+    () => {
+        concat!(index_fields_before_tail!(), r#",{"name":"siglake_index_file_tail","type":["null","long"],"default":null,"field-id":20003}"#)
+    };
+}
+
+macro_rules! manifest_entry_schema {
+    ($partition:expr, $extra:expr) => {
+        concat!(
+    r#"{"type":"record","name":"manifest_entry","fields":["#,
+    r#"{"name":"status","type":"int","field-id":0},"#,
+    r#"{"name":"snapshot_id","type":["null","long"],"default":null,"field-id":1},"#,
+    r#"{"name":"sequence_number","type":["null","long"],"default":null,"field-id":3},"#,
+    r#"{"name":"file_sequence_number","type":["null","long"],"default":null,"field-id":4},"#,
+    r#"{"name":"data_file","type":{"type":"record","name":"r2","fields":["#,
+    r#"{"name":"content","type":"int","field-id":134},"#,
+    r#"{"name":"file_path","type":"string","field-id":100},"#,
+    r#"{"name":"file_format","type":"string","field-id":101},"#,
+    r#"{"name":"partition","type":{"type":"record","name":"r102","fields":["#, $partition, r#"]},"field-id":102},"#,
+    r#"{"name":"record_count","type":"long","field-id":103},"#,
+    r#"{"name":"file_size_in_bytes","type":"long","field-id":104},"#,
+    r#"{"name":"column_sizes","type":["null",{"type":"array","items":{"type":"record","name":"k117_v118","fields":[{"name":"key","type":"int","field-id":117},{"name":"value","type":"long","field-id":118}]},"logicalType":"map"}],"default":null,"field-id":108},"#,
+    r#"{"name":"value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k119_v120","fields":[{"name":"key","type":"int","field-id":119},{"name":"value","type":"long","field-id":120}]},"logicalType":"map"}],"default":null,"field-id":109},"#,
+    r#"{"name":"null_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k121_v122","fields":[{"name":"key","type":"int","field-id":121},{"name":"value","type":"long","field-id":122}]},"logicalType":"map"}],"default":null,"field-id":110},"#,
+    r#"{"name":"nan_value_counts","type":["null",{"type":"array","items":{"type":"record","name":"k138_v139","fields":[{"name":"key","type":"int","field-id":138},{"name":"value","type":"long","field-id":139}]},"logicalType":"map"}],"default":null,"field-id":137},"#,
+    r#"{"name":"lower_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k126_v127","fields":[{"name":"key","type":"int","field-id":126},{"name":"value","type":"bytes","field-id":127}]},"logicalType":"map"}],"default":null,"field-id":125},"#,
+    r#"{"name":"upper_bounds","type":["null",{"type":"array","items":{"type":"record","name":"k129_v130","fields":[{"name":"key","type":"int","field-id":129},{"name":"value","type":"bytes","field-id":130}]},"logicalType":"map"}],"default":null,"field-id":128},"#,
+    r#"{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":131},"#,
+    r#"{"name":"split_offsets","type":["null",{"type":"array","items":"long","element-id":133}],"default":null,"field-id":132},"#,
+    r#"{"name":"equality_ids","type":["null",{"type":"array","items":"int","element-id":136}],"default":null,"field-id":135},"#,
+    r#"{"name":"sort_order_id","type":["null","int"],"default":null,"field-id":140}"#,
+    $extra,
+    r#"]},"field-id":2}"#,
+    r#"]}"#,
+        )
+    };
+}
+
+const MANIFEST_ENTRY_SCHEMA: &str = manifest_entry_schema!("", "");
+const MANIFEST_ENTRY_SCHEMA_INDEXED: &str = manifest_entry_schema!("", index_fields!());
+const MANIFEST_ENTRY_SCHEMA_INDEXED_BEFORE_TAIL: &str = manifest_entry_schema!("", index_fields_before_tail!());
+const MANIFEST_ENTRY_SCHEMA_DAY: &str = manifest_entry_schema!(day_field!(), "");
+const MANIFEST_ENTRY_SCHEMA_DAY_INDEXED: &str = manifest_entry_schema!(day_field!(), index_fields!());
+const MANIFEST_ENTRY_SCHEMA_DAY_INDEXED_BEFORE_TAIL: &str = manifest_entry_schema!(day_field!(), index_fields_before_tail!());
+
+/// The partition field of a table divided by day, as table metadata and
+/// manifests declare it. The source is `timestamp`, field 1 in both shapes.
+const DAY_PARTITION_SPEC: &str = r#"[{"name":"day_ts","transform":"day","source-id":1,"field-id":1000}]"#;
+
+const MANIFEST_FILE_SCHEMA: &str = concat!(
+    r#"{"type":"record","name":"manifest_file","fields":["#,
+    r#"{"name":"manifest_path","type":"string","field-id":500},"#,
+    r#"{"name":"manifest_length","type":"long","field-id":501},"#,
+    r#"{"name":"partition_spec_id","type":"int","field-id":502},"#,
+    r#"{"name":"content","type":"int","field-id":517},"#,
+    r#"{"name":"sequence_number","type":"long","field-id":515},"#,
+    r#"{"name":"min_sequence_number","type":"long","field-id":516},"#,
+    r#"{"name":"added_snapshot_id","type":"long","field-id":503},"#,
+    r#"{"name":"added_files_count","type":"int","field-id":504},"#,
+    r#"{"name":"existing_files_count","type":"int","field-id":505},"#,
+    r#"{"name":"deleted_files_count","type":"int","field-id":506},"#,
+    r#"{"name":"added_rows_count","type":"long","field-id":512},"#,
+    r#"{"name":"existing_rows_count","type":"long","field-id":513},"#,
+    r#"{"name":"deleted_rows_count","type":"long","field-id":514},"#,
+    r#"{"name":"partitions","type":["null",{"type":"array","items":{"type":"record","name":"r508","fields":[{"name":"contains_null","type":"boolean","field-id":509},{"name":"contains_nan","type":["null","boolean"],"default":null,"field-id":518},{"name":"lower_bound","type":["null","bytes"],"default":null,"field-id":510},{"name":"upper_bound","type":["null","bytes"],"default":null,"field-id":511}]},"element-id":508}],"default":null,"field-id":507},"#,
+    r#"{"name":"key_metadata","type":["null","bytes"],"default":null,"field-id":519}"#,
+    r#"]}"#,
+);
+
+/// The table schema in Iceberg's JSON form, derived from the Arrow schema so
+/// the field ids cannot drift from the Parquet files.
+pub fn schema_json(shape: Shape) -> Value {
+    use arrow::datatypes::DataType;
+    let id = |f: &arrow::datatypes::Field| -> i64 {
+        f.metadata().get(crate::batch::PARQUET_FIELD_ID).and_then(|v| v.parse().ok()).expect("every field has an id")
+    };
+    fn fields_json(fields: &arrow::datatypes::Fields, id: &dyn Fn(&arrow::datatypes::Field) -> i64) -> Vec<Value> {
+        fields.iter().map(|f| json!({"id": id(f), "name": f.name(), "required": !f.is_nullable(), "type": type_json(f.data_type(), id)})).collect()
+    }
+    fn type_json(ty: &DataType, id: &dyn Fn(&arrow::datatypes::Field) -> i64) -> Value {
+        match ty {
+            DataType::Timestamp(_, Some(_)) => json!("timestamptz"),
+            DataType::Int64 => json!("long"),
+            DataType::Int32 => json!("int"),
+            DataType::Float64 => json!("double"),
+            DataType::Boolean => json!("boolean"),
+            DataType::Utf8 => json!("string"),
+            DataType::FixedSizeBinary(n) => json!(format!("fixed[{n}]")),
+            DataType::Map(entries, _) => {
+                let DataType::Struct(kv) = entries.data_type() else { unreachable!("map entries are a struct") };
+                json!({
+                    "type": "map",
+                    "key-id": id(&kv[0]),
+                    "key": "string",
+                    "value-id": id(&kv[1]),
+                    "value": type_json(kv[1].data_type(), id),
+                    "value-required": !kv[1].is_nullable(),
+                })
+            }
+            // A span's events and links, a data point's bucket counts.
+            DataType::List(element) => json!({
+                "type": "list",
+                "element-id": id(element),
+                "element": type_json(element.data_type(), id),
+                "element-required": !element.is_nullable(),
+            }),
+            DataType::Struct(fields) => json!({"type": "struct", "fields": fields_json(fields, id)}),
+            other => unreachable!("no Iceberg mapping for {other:?}"),
+        }
+    }
+    json!({"type": "struct", "schema-id": 0, "fields": fields_json(shape.schema().fields(), &id)})
+}
+
+fn last_column_id(shape: Shape) -> i64 {
+    fn walk(v: &Value, max: &mut i64) {
+        match v {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if matches!(k.as_str(), "id" | "key-id" | "value-id" | "element-id") {
+                        *max = (*max).max(v.as_i64().unwrap_or(0));
+                    }
+                    walk(v, max);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| walk(v, max)),
+            _ => {}
+        }
+    }
+    let mut max = 0;
+    walk(&schema_json(shape), &mut max);
+    max
+}
+
+/// One data file to add to the table.
+#[derive(Debug, Clone)]
+pub struct DataFile {
+    /// Fully qualified location.
+    pub path: String,
+    pub size: u64,
+    pub rows: u64,
+    pub min_ts_ns: i64,
+    pub max_ts_ns: i64,
+    pub sorted: bool,
+    /// The UTC day every row falls in, counted from 1970-01-01. Set for every
+    /// file of a table divided by day.
+    pub day: Option<i32>,
+    /// What the file's footer says about each column.
+    pub stats: Option<ColumnStats>,
+    /// The file holding this data file's index, when it has one of its own.
+    pub index: Option<IndexFile>,
+    /// The data file's index as the one-blob Puffin file its worker built,
+    /// with the rows of the data file's first row group, when the commit is
+    /// to store it with the others and list it in the table's statistics.
+    pub index_blob: Option<(Bytes, u64)>,
+}
+
+/// Per-column figures of a data file, keyed by Iceberg field id: stored
+/// bytes, values, nulls, and the least and greatest value as Iceberg writes a
+/// single value. A column has bounds only when the footer's are the actual
+/// least and greatest values, not shortened ones, which is the rule siglake 0.5's
+/// writer follows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnStats {
+    pub sizes: Vec<(i32, i64)>,
+    pub values: Vec<(i32, i64)>,
+    pub nulls: Vec<(i32, i64)>,
+    pub lower: Vec<(i32, Vec<u8>)>,
+    pub upper: Vec<(i32, Vec<u8>)>,
+}
+
+impl ColumnStats {
+    /// Read them from a Parquet footer. Columns without a field id are left
+    /// out; a file of several row groups gets the sums and the outer bounds.
+    pub fn from_footer(meta: &parquet::file::metadata::ParquetMetaData) -> ColumnStats {
+        use std::collections::BTreeMap;
+        #[derive(Default)]
+        struct Column {
+            size: i64,
+            values: i64,
+            nulls: Option<i64>,
+            lower: Option<Vec<u8>>,
+            upper: Option<Vec<u8>>,
+            /// A row group without exact bounds leaves the file without any.
+            unbounded: bool,
+        }
+        let mut columns: BTreeMap<i32, Column> = BTreeMap::new();
+        for (g, group) in meta.row_groups().iter().enumerate() {
+            for chunk in group.columns() {
+                let info = chunk.column_descr().self_type().get_basic_info();
+                if !info.has_id() {
+                    continue;
+                }
+                let c = columns.entry(info.id()).or_default();
+                c.size += chunk.compressed_size();
+                c.values += chunk.num_values();
+                let stats = chunk.statistics();
+                let nulls = stats.and_then(|s| s.null_count_opt()).map(|n| n as i64);
+                c.nulls = if g == 0 { nulls } else { c.nulls.zip(nulls).map(|(a, b)| a + b) };
+                let bounds = stats
+                    .filter(|s| s.min_is_exact() && s.max_is_exact())
+                    .and_then(|s| Some((s.min_bytes_opt()?.to_vec(), s.max_bytes_opt()?.to_vec())));
+                match bounds {
+                    Some((lower, upper)) if !c.unbounded => {
+                        // Plain-encoded values of one type: numbers are
+                        // little-endian, so they are compared as numbers.
+                        let less = |a: &[u8], b: &[u8]| match chunk.column_descr().physical_type() {
+                            parquet::basic::Type::INT64 => i64::from_le_bytes(a.try_into().unwrap_or_default()) < i64::from_le_bytes(b.try_into().unwrap_or_default()),
+                            parquet::basic::Type::INT32 => i32::from_le_bytes(a.try_into().unwrap_or_default()) < i32::from_le_bytes(b.try_into().unwrap_or_default()),
+                            parquet::basic::Type::DOUBLE => f64::from_le_bytes(a.try_into().unwrap_or_default()) < f64::from_le_bytes(b.try_into().unwrap_or_default()),
+                            _ => a < b,
+                        };
+                        if c.lower.as_deref().is_none_or(|current| less(&lower, current)) {
+                            c.lower = Some(lower);
+                        }
+                        if c.upper.as_deref().is_none_or(|current| less(current, &upper)) {
+                            c.upper = Some(upper);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        c.unbounded = true;
+                        (c.lower, c.upper) = (None, None);
+                    }
+                }
+            }
+        }
+        let mut out = ColumnStats::default();
+        for (id, c) in columns {
+            out.sizes.push((id, c.size));
+            out.values.push((id, c.values));
+            if let Some(nulls) = c.nulls {
+                out.nulls.push((id, nulls));
+            }
+            if let (Some(lower), Some(upper)) = (c.lower, c.upper) {
+                out.lower.push((id, lower));
+                out.upper.push((id, upper));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexFile {
+    /// Fully qualified location.
+    pub path: String,
+    pub size: u64,
+    /// The bytes at its end that hold its directory and what follows it: 0
+    /// when the table does not say.
+    pub tail: u64,
+}
+
+/// One line of a manifest list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestRef {
+    pub path: String,
+    pub length: i64,
+    pub sequence_number: i64,
+    pub min_sequence_number: i64,
+    pub added_snapshot_id: i64,
+    pub added_files: i32,
+    pub existing_files: i32,
+    pub deleted_files: i32,
+    pub added_rows: i64,
+    pub existing_rows: i64,
+    pub deleted_rows: i64,
+    /// The first and last day its files hold, for a table divided by day.
+    pub days: Option<(i32, i32)>,
+}
+
+/// A manifest file adding `files` in snapshot `snapshot_id`. Sequence numbers
+/// are left to be inherited from the manifest list, so the same manifest
+/// serves every retry of a commit.
+pub fn encode_manifest(snapshot_id: i64, files: &[DataFile], shape: Shape, partition: Partition) -> Vec<u8> {
+    let entries: Vec<(Option<i64>, &DataFile)> = files.iter().map(|f| (None, f)).collect();
+    encode_manifest_entries(snapshot_id, &entries, shape, partition)
+}
+
+/// A manifest of snapshot `snapshot_id`. An entry with a sequence number is a
+/// file the snapshot removes, which keeps the number it was added under; an
+/// entry without one is a file the snapshot adds.
+fn encode_manifest_entries(snapshot_id: i64, entries: &[(Option<i64>, &DataFile)], shape: Shape, partition: Partition) -> Vec<u8> {
+    let mut e = Encoder::default();
+    let (timestamp_id, timestamp_ns_id) = shape.timestamp_field_ids();
+    // How many fields say where each file's index is: none, the two of its
+    // place and size, or those and the length of its end.
+    let indexed = match entries.iter().filter_map(|(_, f)| f.index.as_ref()).map(|index| index.tail > 0).max() {
+        None => 0,
+        Some(false) => 2,
+        Some(true) => 3,
+    };
+    // An Avro map with integer keys: an array of key and value records.
+    fn counts(e: &mut Encoder, entries: Option<&Vec<(i32, i64)>>) {
+        match entries.filter(|entries| !entries.is_empty()) {
+            Some(entries) => {
+                e.some();
+                e.array_start(entries.len());
+                for &(id, n) in entries {
+                    e.int(id);
+                    e.long(n);
+                }
+                e.array_end();
+            }
+            None => e.null(),
+        }
+    }
+    for &(removed, f) in entries {
+        // status: ADDED or DELETED. An added file inherits its sequence
+        // numbers from the manifest list.
+        e.int(if removed.is_some() { 2 } else { 1 });
+        e.opt_long(Some(snapshot_id));
+        e.opt_long(removed);
+        e.opt_long(removed);
+        e.int(0); // content: DATA
+        e.string(&f.path);
+        e.string("PARQUET");
+        // partition: the day, or an empty record, which is no bytes
+        if partition == Partition::Day {
+            e.opt_int(Some(f.day.expect("every file of a table divided by day has its day")));
+        }
+        e.long(f.rows as i64);
+        e.long(f.size as i64);
+        counts(&mut e, f.stats.as_ref().map(|s| &s.sizes));
+        counts(&mut e, f.stats.as_ref().map(|s| &s.values));
+        counts(&mut e, f.stats.as_ref().map(|s| &s.nulls));
+        e.null(); // nan_value_counts
+        let times = [(f.min_ts_ns.div_euclid(1000), f.min_ts_ns), (f.max_ts_ns.div_euclid(1000), f.max_ts_ns)];
+        let others = [f.stats.as_ref().map(|s| &s.lower), f.stats.as_ref().map(|s| &s.upper)];
+        for ((us, ns), others) in times.into_iter().zip(others) {
+            // The two times always, from the rows themselves; then whatever
+            // else the footer has bounds for.
+            let mut bounds: Vec<(i32, Vec<u8>)> = vec![(timestamp_id, us.to_le_bytes().to_vec()), (timestamp_ns_id, ns.to_le_bytes().to_vec())];
+            bounds.extend(others.into_iter().flatten().filter(|(id, _)| *id != timestamp_id && *id != timestamp_ns_id).cloned());
+            bounds.sort_by_key(|(id, _)| *id);
+            e.some();
+            e.array_start(bounds.len());
+            for (id, value) in &bounds {
+                e.int(*id);
+                e.bytes(value);
+            }
+            e.array_end();
+        }
+        e.null(); // key_metadata
+        e.null(); // split_offsets
+        e.null(); // equality_ids
+        e.opt_int(f.sorted.then_some(SORTED_ORDER_ID));
+        if indexed > 0 {
+            match &f.index {
+                Some(index) => {
+                    e.some();
+                    e.string(&index.path);
+                    e.opt_long(Some(index.size as i64));
+                }
+                None => {
+                    e.null();
+                    e.null();
+                }
+            }
+        }
+        if indexed > 2 {
+            e.opt_long(f.index.as_ref().filter(|index| index.tail > 0).map(|index| index.tail as i64));
+        }
+    }
+    manifest_container(shape, partition, indexed, entries.len(), &e.buf)
+}
+
+/// A manifest file around `count` entries as they are encoded, each with
+/// `indexed` fields for its file's index: none, two or three.
+fn manifest_container(shape: Shape, partition: Partition, indexed: u8, count: usize, entries: &[u8]) -> Vec<u8> {
+    let meta = [
+        ("schema", schema_json(shape).to_string()),
+        ("schema-id", "0".to_string()),
+        ("partition-spec", if partition == Partition::Day { DAY_PARTITION_SPEC.to_string() } else { "[]".to_string() }),
+        ("partition-spec-id", "0".to_string()),
+        ("format-version", "2".to_string()),
+        ("content", "data".to_string()),
+    ];
+    let schema = match (partition, indexed) {
+        (Partition::None, 0) => MANIFEST_ENTRY_SCHEMA,
+        (Partition::None, 2) => MANIFEST_ENTRY_SCHEMA_INDEXED_BEFORE_TAIL,
+        (Partition::None, _) => MANIFEST_ENTRY_SCHEMA_INDEXED,
+        (Partition::Day, 0) => MANIFEST_ENTRY_SCHEMA_DAY,
+        (Partition::Day, 2) => MANIFEST_ENTRY_SCHEMA_DAY_INDEXED_BEFORE_TAIL,
+        (Partition::Day, _) => MANIFEST_ENTRY_SCHEMA_DAY_INDEXED,
+    };
+    container(schema, &meta, count, entries)
+}
+
+/// An entry for a manifest that lists what other manifests listed before
+/// it: the file's `data_file` record as its first manifest wrote it, the
+/// snapshot that added the file and the sequence numbers it was added
+/// under.
+struct Kept<'a> {
+    snapshot: i64,
+    sequence: i64,
+    file_sequence: i64,
+    data: &'a [u8],
+    /// The fields the record has for its file's index.
+    indexed: u8,
+    /// The snapshot that writes the manifest takes the file out of the table.
+    gone: bool,
+}
+
+/// A manifest of snapshot `snapshot_id` that lists files other manifests
+/// listed before it, see [`Table::regather`]: each as existing, or as
+/// deleted by this snapshot. A file's record is copied as it stands, so
+/// nothing its first manifest says of it is lost, whatever of that this
+/// code reads.
+fn encode_gathered(snapshot_id: i64, entries: &[&Kept<'_>], shape: Shape, partition: Partition) -> Vec<u8> {
+    let indexed = entries.iter().map(|entry| entry.indexed).max().unwrap_or(0);
+    let mut e = Encoder::default();
+    for entry in entries {
+        // status: EXISTING or DELETED.
+        e.int(if entry.gone { 2 } else { 0 });
+        e.opt_long(Some(if entry.gone { snapshot_id } else { entry.snapshot }));
+        e.opt_long(Some(entry.sequence));
+        e.opt_long(Some(entry.file_sequence));
+        e.buf.extend_from_slice(entry.data);
+        // The fields for a file's index are a record's last: nothing in
+        // each that the record was written without.
+        for _ in entry.indexed..indexed {
+            e.null();
+        }
+    }
+    manifest_container(shape, partition, indexed, entries.len(), &e.buf)
+}
+
+pub fn encode_manifest_list(snapshot_id: i64, parent: Option<i64>, sequence_number: i64, manifests: &[ManifestRef]) -> Vec<u8> {
+    let mut e = Encoder::default();
+    for m in manifests {
+        e.string(&m.path);
+        e.long(m.length);
+        e.int(0); // partition_spec_id
+        e.int(0); // content: data
+        e.long(m.sequence_number);
+        e.long(m.min_sequence_number);
+        e.long(m.added_snapshot_id);
+        e.int(m.added_files);
+        e.int(m.existing_files);
+        e.int(m.deleted_files);
+        e.long(m.added_rows);
+        e.long(m.existing_rows);
+        e.long(m.deleted_rows);
+        match m.days {
+            // One summary per partition field: no nulls, no NaNs, and the
+            // first and last day as Iceberg writes a date.
+            Some((first, last)) => {
+                e.some();
+                e.array_start(1);
+                e.boolean(false);
+                e.some();
+                e.boolean(false);
+                e.some();
+                e.bytes(&first.to_le_bytes());
+                e.some();
+                e.bytes(&last.to_le_bytes());
+                e.array_end();
+            }
+            None => e.null(),
+        }
+        e.null(); // key_metadata
+    }
+    let meta = [
+        ("snapshot-id", snapshot_id.to_string()),
+        ("parent-snapshot-id", parent.map_or("null".to_string(), |p| p.to_string())),
+        ("sequence-number", sequence_number.to_string()),
+        ("format-version", "2".to_string()),
+    ];
+    container(MANIFEST_FILE_SCHEMA, &meta, manifests.len(), &e.buf)
+}
+
+/// Read a manifest list written by this code.
+pub fn decode_manifest_list(data: &[u8]) -> Result<Vec<ManifestRef>> {
+    let file = read_container(data)?;
+    if file.meta_str("avro.schema") != Some(MANIFEST_FILE_SCHEMA) {
+        bail!("manifest list was written with a different schema; another engine has rewritten this table's metadata");
+    }
+    let mut out = Vec::new();
+    for (count, block) in file.blocks {
+        let mut d = Decoder::new(block);
+        for _ in 0..count {
+            let path = d.string()?.to_string();
+            let length = d.long()?;
+            let (_spec, _content) = (d.int()?, d.int()?);
+            let mut m = ManifestRef {
+                path,
+                length,
+                sequence_number: d.long()?,
+                min_sequence_number: d.long()?,
+                added_snapshot_id: d.long()?,
+                added_files: d.int()?,
+                existing_files: d.int()?,
+                deleted_files: d.int()?,
+                added_rows: d.long()?,
+                existing_rows: d.long()?,
+                deleted_rows: d.long()?,
+                days: None,
+            };
+            if d.is_some()? {
+                let day = |bytes: &[u8]| -> Result<i32> { Ok(i32::from_le_bytes(bytes.try_into().context("a date bound is four bytes")?)) };
+                let unexpected = || anyhow!("manifest list entry carries partition summaries this code does not write");
+                if d.block_len()? != 1 || d.boolean()? || !d.is_some()? || d.boolean()? {
+                    return Err(unexpected());
+                }
+                let first = if d.is_some()? { day(d.bytes()?)? } else { return Err(unexpected()) };
+                let last = if d.is_some()? { day(d.bytes()?)? } else { return Err(unexpected()) };
+                if d.block_len()? != 0 {
+                    return Err(unexpected());
+                }
+                m.days = Some((first, last));
+            }
+            if d.is_some()? {
+                bail!("manifest list entry carries fields this code does not write");
+            }
+            out.push(m);
+        }
+    }
+    Ok(out)
+}
+
+/// A data file of a snapshot, as its manifest lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveFile {
+    /// Fully qualified location.
+    pub path: String,
+    pub rows: u64,
+    pub size: u64,
+    pub min_ts_ns: i64,
+    pub max_ts_ns: i64,
+    pub sorted: bool,
+    pub day: Option<i32>,
+    pub index: Option<IndexFile>,
+}
+
+impl LiveFile {
+    /// The file as a manifest entry needs it, without per-column figures.
+    fn as_data_file(&self) -> DataFile {
+        DataFile {
+            path: self.path.clone(),
+            size: self.size,
+            rows: self.rows,
+            min_ts_ns: self.min_ts_ns,
+            max_ts_ns: self.max_ts_ns,
+            sorted: self.sorted,
+            day: self.day,
+            stats: None,
+            index: self.index.clone(),
+            index_blob: None,
+        }
+    }
+}
+
+/// Read a manifest written by this code: the files it lists that are part of
+/// the table.
+pub fn decode_manifest(data: &[u8], shape: Shape) -> Result<Vec<LiveFile>> {
+    let file = read_container(data)?;
+    Ok(manifest_entries(&file, shape)?.1.into_iter().map(|entry| entry.file).collect())
+}
+
+/// One entry of a manifest, for a file that is part of the table.
+struct Entry<'a> {
+    /// The snapshot that added the file.
+    snapshot: Option<i64>,
+    /// The file's data sequence number and its own, where the entry says
+    /// them: one that adds its file leaves both to the manifest list.
+    sequence: Option<i64>,
+    file_sequence: Option<i64>,
+    /// The entry's `data_file` record, as it is encoded.
+    data: &'a [u8],
+    file: LiveFile,
+}
+
+/// The entries of a manifest written by this code for the files that are
+/// part of the table, and how many fields each has for its file's index.
+fn manifest_entries<'a>(file: &Container<'a>, shape: Shape) -> Result<(u8, Vec<Entry<'a>>)> {
+    let (by_day, indexed): (bool, u8) = match file.meta_str("avro.schema") {
+        Some(MANIFEST_ENTRY_SCHEMA) => (false, 0),
+        Some(MANIFEST_ENTRY_SCHEMA_INDEXED_BEFORE_TAIL) => (false, 2),
+        Some(MANIFEST_ENTRY_SCHEMA_INDEXED) => (false, 3),
+        Some(MANIFEST_ENTRY_SCHEMA_DAY) => (true, 0),
+        Some(MANIFEST_ENTRY_SCHEMA_DAY_INDEXED_BEFORE_TAIL) => (true, 2),
+        Some(MANIFEST_ENTRY_SCHEMA_DAY_INDEXED) => (true, 3),
+        _ => bail!("manifest was written with a different schema; another engine has rewritten this table's metadata"),
+    };
+    let (_, timestamp_ns_id) = shape.timestamp_field_ids();
+    // An Avro map with integer keys, or nothing.
+    fn skip_counts(d: &mut Decoder) -> Result<()> {
+        if d.is_some()? {
+            loop {
+                let n = d.block_len()?;
+                if n == 0 {
+                    break;
+                }
+                for _ in 0..n {
+                    d.int()?;
+                    d.long()?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for &(count, block) in &file.blocks {
+        let mut d = Decoder::new(block);
+        for _ in 0..count {
+            let status = d.int()?;
+            let (snapshot, sequence, file_sequence) = (d.opt_long()?, d.opt_long()?, d.opt_long()?);
+            let from = d.pos();
+            if d.int()? != 0 {
+                bail!("manifest lists something other than a data file");
+            }
+            let path = d.string()?.to_string();
+            let _format = d.string()?;
+            let day = if by_day { d.opt_long()?.map(|day| day as i32) } else { None };
+            let (rows, size) = (d.long()? as u64, d.long()? as u64);
+            for _ in 0..4 {
+                skip_counts(&mut d)?;
+            }
+            let mut bounds = [None, None];
+            for bound in &mut bounds {
+                if d.is_some()? {
+                    loop {
+                        let n = d.block_len()?;
+                        if n == 0 {
+                            break;
+                        }
+                        for _ in 0..n {
+                            let (id, value) = (d.int()?, d.bytes()?);
+                            if id == timestamp_ns_id {
+                                *bound = Some(i64::from_le_bytes(value.try_into().context("a time bound is eight bytes")?));
+                            }
+                        }
+                    }
+                }
+            }
+            if d.is_some()? {
+                d.bytes()?; // key_metadata
+            }
+            for _ in 0..2 {
+                // split_offsets, equality_ids
+                if d.is_some()? {
+                    loop {
+                        let n = d.block_len()?;
+                        if n == 0 {
+                            break;
+                        }
+                        for _ in 0..n {
+                            d.long()?;
+                        }
+                    }
+                }
+            }
+            let sorted = d.opt_long()? == Some(i64::from(SORTED_ORDER_ID));
+            let index = if indexed > 0 {
+                let path = if d.is_some()? { Some(d.string()?.to_string()) } else { None };
+                let size = d.opt_long()?;
+                let tail = if indexed > 2 { d.opt_long()? } else { None };
+                path.map(|path| IndexFile { path, size: size.unwrap_or(0) as u64, tail: tail.unwrap_or(0) as u64 })
+            } else {
+                None
+            };
+            let data = &block[from..d.pos()];
+            // 2 is a file the snapshot removed.
+            if status != 2 {
+                let (min_ts_ns, max_ts_ns) = (bounds[0].context("a data file without its earliest time")?, bounds[1].context("a data file without its latest time")?);
+                out.push(Entry { snapshot, sequence, file_sequence, data, file: LiveFile { path, rows, size, min_ts_ns, max_ts_ns, sorted, day, index } });
+            }
+        }
+    }
+    Ok((indexed, out))
+}
+
+/// What a reader needs of the table's current snapshot.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub version: u64,
+    pub snapshot_id: i64,
+    pub rows: u64,
+    pub files: Vec<LiveFile>,
+    /// The index of every file holds every word and its positions.
+    pub positions: bool,
+    /// The columns whose values are terms of every file's index.
+    pub fields: Vec<String>,
+    /// The files came from the version's file list, not from its manifests.
+    pub listed: bool,
+    /// The table's term packs, see [`crate::pack`]: where each is, in full,
+    /// and what the table says of it.
+    pub packs: Vec<PackRef>,
+}
+
+/// The layout of a file list this code writes: one that may name the files
+/// of a gathered manifest apart.
+const FILE_LIST_FORMAT: u32 = 2;
+
+/// Whether a file list is of a layout this code reads: its own, and the one
+/// before it, which holds every file itself.
+fn readable(format: u32) -> bool {
+    format == 1 || format == FILE_LIST_FORMAT
+}
+
+/// A table with more files than this outside its gathered manifests gets no
+/// file list: every commit writes those again. The files of a gathered
+/// manifest are listed beside it, once, and do not count.
+const FILE_LIST_MAX_FILES: usize = 200_000;
+
+/// Every data file of one metadata version, in one object beside it:
+/// `metadata/v{N}.files.json.zst`. It is what the manifests of version N say,
+/// written down again where one request finds it. The table is whole without
+/// it: whoever has read version N writes the same list, so it is put without
+/// a condition after the commit, and a version that has none is read from
+/// its manifests.
+#[derive(Debug, Serialize, Deserialize)]
+struct FileList {
+    format: u32,
+    version: u64,
+    /// -1 for a table that has no snapshot yet.
+    snapshot_id: i64,
+    shape: String,
+    rows: u64,
+    positions: bool,
+    fields: Vec<String>,
+    /// The table's term packs: where each is, as files' paths are given, and
+    /// what the table says of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    packs: Vec<PackRef>,
+    /// In the order of the manifest list.
+    manifests: Vec<ListedManifest>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ListedManifest {
+    /// Relative to the table's location, as is every path of the list that
+    /// lies under it.
+    path: String,
+    #[serde(default)]
+    files: Vec<ListedFile>,
+    /// For a gathered manifest, in place of its files: how many it lists
+    /// and the rows they hold. The files are in the object beside the
+    /// manifest, see [`part_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apart: Option<(u64, u64)>,
+}
+
+/// The files of one gathered manifest as a [`FileList`] would hold them,
+/// in an object beside the manifest: written once, when the manifest is,
+/// and named by the file list of every version that has the manifest. A
+/// table whose files are nearly all in gathered manifests so writes a file
+/// list of a few of them at each commit, and a reader that follows the
+/// table reads each of the others once.
+#[derive(Debug, Serialize, Deserialize)]
+struct FilePart {
+    format: u32,
+    files: Vec<ListedFile>,
+}
+
+impl FilePart {
+    fn encode(&self) -> Result<Vec<u8>> {
+        Ok(zstd::bulk::compress(&serde_json::to_vec(self)?, 3)?)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<FilePart> {
+        let json = zstd::stream::decode_all(bytes).context("decompress the list of a gathered manifest's files")?;
+        serde_json::from_slice(&json).context("parse the list of a gathered manifest's files")
+    }
+}
+
+/// Where a manifest is written that lists what others listed before it,
+/// see [`Table::regather`]: `n` tells those of one snapshot apart.
+fn gathered_name(tag: &str, n: usize) -> String {
+    format!("metadata/{tag}-{n:04}-g0.avro")
+}
+
+/// Whether a manifest is one that lists what others listed before it, by
+/// its name. No merge takes the files of one.
+pub fn is_gathered(path: &str) -> bool {
+    path.ends_with("-g0.avro")
+}
+
+/// Where the files of the gathered manifest at `manifest` are listed once
+/// more, see [`FilePart`]: `None` for any other manifest.
+pub fn part_name(manifest: &str) -> Option<String> {
+    manifest.strip_suffix(".avro").filter(|_| is_gathered(manifest)).map(|name| format!("{name}.files.json.zst"))
+}
+
+type GatheredFiles = std::sync::Mutex<HashMap<String, Arc<Vec<LiveFile>>>>;
+
+/// The files of the gathered manifests this process has read, by each
+/// manifest's location. A manifest never changes.
+fn gathered_cache() -> &'static GatheredFiles {
+    static READ: std::sync::OnceLock<GatheredFiles> = std::sync::OnceLock::new();
+    READ.get_or_init(Default::default)
+}
+
+/// The files of the gathered manifest at `path`, its location in full:
+/// from what this process has read, else from the list beside it, else
+/// from the manifest itself. `None` when the store has neither.
+async fn gathered_files(store: &Store, path: &str, shape: Shape) -> Result<Option<Arc<Vec<LiveFile>>>> {
+    if let Some(files) = gathered_cache().lock().expect("gathered files").get(path) {
+        return Ok(Some(files.clone()));
+    }
+    let relative = inside(store, path)?;
+    let part = match part_name(&relative) {
+        Some(part) => get(store, &store.key(&part)).await?.and_then(|bytes| FilePart::decode(&bytes).ok()).filter(|part| readable(part.format)),
+        None => None,
+    };
+    let files: Vec<LiveFile> = match part {
+        Some(part) => part.files.into_iter().map(|file| file.live(store)).collect(),
+        None => match get(store, &store.key(&relative)).await? {
+            Some(bytes) => decode_manifest(&bytes, shape)?,
+            None => return Ok(None),
+        },
+    };
+    let files = Arc::new(files);
+    gathered_cache().lock().expect("gathered files").insert(path.to_string(), files.clone());
+    Ok(Some(files))
+}
+
+/// Let go of what this process has read of the table's gathered manifests
+/// that `current` does not name.
+fn forget_gathered(store: &Store, current: &HashSet<&str>) {
+    let under = format!("{}/metadata/", store.url.trim_end_matches('/'));
+    gathered_cache().lock().expect("gathered files").retain(|path, _| !path.starts_with(&under) || current.contains(path.as_str()));
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ListedFile {
+    path: String,
+    rows: u64,
+    size: u64,
+    min_ts_ns: i64,
+    max_ts_ns: i64,
+    sorted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    day: Option<i32>,
+    /// The file's index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<ListedIndex>,
+}
+
+/// A file's index as a file list holds it: where it is, its size and, where
+/// the table says, the bytes at its end that hold its directory.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ListedIndex {
+    Tailed(String, u64, u64),
+    Sized(String, u64),
+}
+
+fn file_list_key(store: &Store, version: u64) -> StorePath {
+    store.key(&format!("metadata/v{version}.files.json.zst"))
+}
+
+/// The newest version's file list once more, under a name that does not
+/// change: what a reader that knows nothing of the table asks for first.
+pub const CURRENT_LIST: &str = "metadata/current.files.json.zst";
+
+fn current_list_key(store: &Store) -> StorePath {
+    store.key(CURRENT_LIST)
+}
+
+/// A location as a file list holds it: without the table's own.
+fn shorten(store: &Store, url: &str) -> String {
+    match url.strip_prefix(store.url.trim_end_matches('/')).and_then(|rest| rest.strip_prefix('/')) {
+        Some(relative) => relative.to_string(),
+        None => url.to_string(),
+    }
+}
+
+fn lengthen(store: &Store, path: &str) -> String {
+    if path.contains("://") {
+        path.to_string()
+    } else {
+        store.url_for(path)
+    }
+}
+
+impl ListedFile {
+    fn of(store: &Store, file: &LiveFile) -> ListedFile {
+        ListedFile {
+            path: shorten(store, &file.path),
+            rows: file.rows,
+            size: file.size,
+            min_ts_ns: file.min_ts_ns,
+            max_ts_ns: file.max_ts_ns,
+            sorted: file.sorted,
+            day: file.day,
+            index: file.index.as_ref().map(|index| match index.tail {
+                0 => ListedIndex::Sized(shorten(store, &index.path), index.size),
+                tail => ListedIndex::Tailed(shorten(store, &index.path), index.size, tail),
+            }),
+        }
+    }
+
+    fn live(self, store: &Store) -> LiveFile {
+        LiveFile {
+            path: lengthen(store, &self.path),
+            rows: self.rows,
+            size: self.size,
+            min_ts_ns: self.min_ts_ns,
+            max_ts_ns: self.max_ts_ns,
+            sorted: self.sorted,
+            day: self.day,
+            index: self.index.map(|index| match index {
+                ListedIndex::Sized(path, size) => IndexFile { path: lengthen(store, &path), size, tail: 0 },
+                ListedIndex::Tailed(path, size, tail) => IndexFile { path: lengthen(store, &path), size, tail },
+            }),
+        }
+    }
+}
+
+impl FileList {
+    fn encode(&self) -> Result<Vec<u8>> {
+        Ok(zstd::bulk::compress(&serde_json::to_vec(self)?, 3)?)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<FileList> {
+        let json = zstd::stream::decode_all(bytes).context("decompress the file list")?;
+        serde_json::from_slice(&json).context("parse the file list")
+    }
+
+    /// The files of each manifest the list names, in the list's order, each
+    /// with its manifest's location: taken out of the list. The files of a
+    /// gathered manifest are read from the object beside it unless this
+    /// process has read them. `None` when they are not to be had, or are
+    /// not as many files and rows as the list says.
+    async fn groups(&mut self, store: &Store, shape: Shape) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
+        let manifests = std::mem::take(&mut self.manifests);
+        let mut fetches: Vec<BoxFuture<'static, Result<Option<Arc<Vec<LiveFile>>>>>> = Vec::new();
+        for manifest in manifests.iter().filter(|manifest| manifest.apart.is_some()) {
+            let (store, path) = (store.clone(), lengthen(store, &manifest.path));
+            fetches.push(async move { gathered_files(&store, &path, shape).await }.boxed());
+        }
+        let mut apart = stream::iter(fetches).buffered(64).try_collect::<Vec<_>>().await?.into_iter();
+        let mut groups = Vec::with_capacity(manifests.len());
+        for manifest in manifests {
+            let path = lengthen(store, &manifest.path);
+            let files = match manifest.apart {
+                Some((count, rows)) => match apart.next().flatten() {
+                    Some(files) if files.len() as u64 == count && files.iter().map(|f| f.rows).sum::<u64>() == rows => files,
+                    _ => return Ok(None),
+                },
+                None => Arc::new(manifest.files.into_iter().map(|f| f.live(store)).collect()),
+            };
+            groups.push((path, files));
+        }
+        forget_gathered(store, &groups.iter().map(|(path, _)| path.as_str()).collect());
+        Ok(Some(groups))
+    }
+
+    /// The snapshot the list describes, if it is of a table of `shape` and
+    /// lists as many rows as it says the table holds. `None` when the list
+    /// names the files of a gathered manifest and they cannot be read: the
+    /// manifests say the same.
+    async fn checked(mut self, store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
+        if self.shape != shape.to_string() {
+            bail!("the table at {} does not have the columns of the {shape} shape", store.url);
+        }
+        let Some(groups) = self.groups(store, shape).await? else {
+            eprintln!("the file list of version {} of {} names files listed apart that cannot be read, reading the manifests instead", self.version, store.url);
+            return Ok(None);
+        };
+        let files: Vec<LiveFile> = groups.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
+        let listed: u64 = files.iter().map(|f| f.rows).sum();
+        if listed != self.rows {
+            bail!("the file list of {} lists {listed} rows and says the table holds {}", store.url, self.rows);
+        }
+        let packs = self.packs.into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
+        Ok(Some(Snapshot { version: self.version, snapshot_id: self.snapshot_id, rows: self.rows, files, positions: self.positions, fields: self.fields, listed: true, packs }))
+    }
+}
+
+async fn read_hint(store: &Store) -> Result<Option<u64>> {
+    Ok(match get(store, &store.key("metadata/version-hint.text")).await? {
+        Some(bytes) => std::str::from_utf8(&bytes).ok().and_then(|s| s.trim().parse::<u64>().ok()),
+        None => None,
+    })
+}
+
+/// Whether the table has a metadata file of `version`: one request. A
+/// reader that holds version n learns from this, asked of n + 1, whether
+/// the table has moved on.
+pub async fn has_version(store: &Store, version: u64) -> Result<bool> {
+    if let Some(pointer) = &store.pointer {
+        return Ok(pointer.current().await?.is_some_and(|at| at.version >= version));
+    }
+    match store.store.head(&Table::metadata_key(store, version)).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("look for version {version} of the table at {}", store.url)),
+    }
+}
+
+/// Read the table's current snapshot: every data file it holds. `None` when
+/// there is no table at the location.
+///
+/// Two rounds of requests for a table nobody is writing to: the version
+/// hint, then that version's file list together with the version after it,
+/// which is not there. A hint that is behind costs a round for each version
+/// it is behind by, and a version without a file list is read from its
+/// manifests, see [`read_snapshot_from_manifests`].
+pub async fn read_snapshot(store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
+    if let Some(pointer) = &store.pointer {
+        return read_snapshot_cataloged(store, pointer, shape, true).await;
+    }
+    let hinted = read_hint(store).await?;
+    read_snapshot_hinted(store, shape, hinted).await
+}
+
+/// The same in one round of requests, where the table's writer keeps its
+/// newest file list under a fixed name: that list is asked for together
+/// with the hint, and taken unless the hint names a later version. The
+/// list is written after its commit, like the hint, so a version may have
+/// followed it that neither says: the answer comes with whether the version
+/// after it was looked for and not found. When it was not looked for, the
+/// caller looks, [`has_version`], while it goes on with what it has.
+///
+/// A table without such a list is read as [`read_snapshot`] reads it, the
+/// hint already in hand.
+pub async fn read_snapshot_first(store: &Store, shape: Shape) -> Result<Option<(Snapshot, bool)>> {
+    if let Some(pointer) = &store.pointer {
+        // The catalog's answer is the newest version: there is none to look past it for.
+        return Ok(read_snapshot_cataloged(store, pointer, shape, true).await?.map(|snapshot| (snapshot, true)));
+    }
+    let current_key = current_list_key(store);
+    let (current, hinted) = tokio::join!(get(store, &current_key), read_hint(store));
+    let hinted = hinted?;
+    if let Some(bytes) = current? {
+        match FileList::decode(&bytes) {
+            Ok(list) if readable(list.format) && hinted.is_none_or(|hinted| hinted <= list.version) => {
+                if let Some(snapshot) = list.checked(store, shape).await? {
+                    return Ok(Some((snapshot, false)));
+                }
+            }
+            // Behind the hint, or written some other way: the versioned list says.
+            Ok(_) => {}
+            Err(err) => eprintln!("the file list under {CURRENT_LIST} cannot be read, reading the table from its hint instead: {err:#}"),
+        }
+    }
+    Ok(read_snapshot_hinted(store, shape, hinted).await?.map(|snapshot| (snapshot, true)))
+}
+
+async fn read_snapshot_hinted(store: &Store, shape: Shape, hinted: Option<u64>) -> Result<Option<Snapshot>> {
+    let Some(hinted) = hinted else { return manifests_snapshot(store, shape, None).await };
+    let (list_key, next_key) = (file_list_key(store, hinted), Table::metadata_key(store, hinted + 1));
+    let (list, next) = tokio::join!(get(store, &list_key), get(store, &next_key));
+    let (version, list, metadata) = match next? {
+        None => (hinted, list?, None),
+        Some(mut bytes) => {
+            // The hint is behind. Versions are dense: walk forward.
+            let mut version = hinted + 1;
+            while let Some(later) = get(store, &Table::metadata_key(store, version + 1)).await? {
+                (version, bytes) = (version + 1, later);
+            }
+            (version, get(store, &file_list_key(store, version)).await?, Some(bytes))
+        }
+    };
+    if let Some(bytes) = list {
+        match FileList::decode(&bytes) {
+            Ok(list) if readable(list.format) && list.version == version => {
+                if let Some(snapshot) = list.checked(store, shape).await? {
+                    return Ok(Some(snapshot));
+                }
+            }
+            // Written some other way: the manifests say the same.
+            Ok(_) => {}
+            Err(err) => eprintln!("the file list of version {version} cannot be read, reading the manifests instead: {err:#}"),
+        }
+    }
+    let newest = match metadata {
+        Some(bytes) => Some((version, bytes)),
+        None => get(store, &Table::metadata_key(store, version)).await?.map(|bytes| (version, bytes)),
+    };
+    manifests_snapshot(store, shape, newest).await
+}
+
+/// The same from what Iceberg itself keeps, as any reader of the table finds
+/// it: the hint with the version after it, the metadata, the manifest list,
+/// the manifests. Four rounds of requests.
+pub async fn read_snapshot_from_manifests(store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
+    if let Some(pointer) = &store.pointer {
+        return read_snapshot_cataloged(store, pointer, shape, false).await;
+    }
+    let hint = read_hint(store).await?;
+    let newest = match hint {
+        Some(version) => {
+            let (this_key, next_key) = (Table::metadata_key(store, version), Table::metadata_key(store, version + 1));
+            let (this, next) = tokio::join!(get(store, &this_key), get(store, &next_key));
+            match (this?, next?) {
+                (Some(bytes), None) => Some((version, bytes)),
+                (Some(_), Some(mut bytes)) => {
+                    // The hint is behind. Versions are dense: walk forward.
+                    let mut version = version + 1;
+                    while let Some(later) = get(store, &Table::metadata_key(store, version + 1)).await? {
+                        (version, bytes) = (version + 1, later);
+                    }
+                    Some((version, bytes))
+                }
+                (None, _) => None,
+            }
+        }
+        None => None,
+    };
+    manifests_snapshot(store, shape, newest).await
+}
+
+/// The current snapshot of a table kept in a catalog. The catalog is asked
+/// which version that is, together with the file list under its fixed name:
+/// one round of requests when that list is the version's, which it is unless
+/// a commit has landed since it was written. Then the version's own list,
+/// and where there is none, or `lists` is false, its manifests.
+async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointer, shape: Shape, lists: bool) -> Result<Option<Snapshot>> {
+    let current_key = current_list_key(store);
+    let (at, first) = match lists {
+        true => tokio::join!(pointer.current(), get(store, &current_key)),
+        false => (pointer.current().await, Ok(None)),
+    };
+    let Some(at) = at? else { return Ok(None) };
+    if lists {
+        let this_version = |bytes: &Bytes| FileList::decode(bytes).ok().filter(|list| readable(list.format) && list.version == at.version);
+        // A failure to read the list under the fixed name is not the table's.
+        let list = match first.ok().flatten().as_ref().and_then(this_version) {
+            Some(list) => Some(list),
+            None => get(store, &file_list_key(store, at.version)).await?.as_ref().and_then(this_version),
+        };
+        if let Some(list) = list {
+            if let Some(snapshot) = list.checked(store, shape).await? {
+                return Ok(Some(snapshot));
+            }
+        }
+    }
+    let relative = inside(store, &at.location)?;
+    let bytes = get(store, &store.key(&relative)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
+    pointer.note(at.version, &relative);
+    manifests_snapshot(store, shape, Some((at.version, bytes))).await
+}
+
+/// The ids and names of a schema's columns.
+fn columns(schema: &Value) -> Vec<(i64, String)> {
+    let fields = schema.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    fields.iter().map(|f| (f["id"].as_i64().unwrap_or(-1), f["name"].as_str().unwrap_or_default().to_string())).collect()
+}
+
+/// Whether `stored` are the columns of a table of `shape`: as one is made,
+/// or as one was made before attribute values kept their types
+/// ([`crate::batch::TYPED_ENDINGS`]), which is read and has nothing added
+/// to it.
+fn columns_are(shape: Shape, stored: &[(i64, String)]) -> bool {
+    let made = columns(&schema_json(shape));
+    stored == made || stored == before_types(made)
+}
+
+/// `columns` without the maps of typed values.
+fn before_types(columns: Vec<(i64, String)>) -> Vec<(i64, String)> {
+    columns.into_iter().filter(|(_, name)| crate::batch::typed_base(name).is_none()).collect()
+}
+
+/// Those of the schema a table's metadata says is its current one.
+fn columns_now(doc: &Value) -> Vec<(i64, String)> {
+    let current = doc.get("current-schema-id").and_then(Value::as_i64).unwrap_or(0);
+    doc["schemas"].as_array().and_then(|all| all.iter().find(|s| s.get("schema-id").and_then(Value::as_i64) == Some(current))).map(columns).unwrap_or_default()
+}
+
+/// Which shape's columns a table kept in a catalog has, by the metadata the
+/// catalog names for it: what a reader that is told a table by its name
+/// alone asks before it reads it. `None`: the catalog has no such table.
+pub async fn shape_kept(store: &Store) -> Result<Option<Shape>> {
+    Ok(kind_kept(store).await?.map(|(shape, _)| shape))
+}
+
+/// The same with how the table's files are divided: what a compactor that
+/// finds a table in a catalog has to know of it before it writes to it.
+pub async fn kind_kept(store: &Store) -> Result<Option<(Shape, Partition)>> {
+    let pointer = store.pointer.as_ref().with_context(|| format!("the table at {} is kept in no catalog", store.url))?;
+    let Some(at) = pointer.current().await? else { return Ok(None) };
+    let relative = inside(store, &at.location)?;
+    let bytes = get(store, &store.key(&relative)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
+    let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {}", at.location))?;
+    kind_of(&doc, &[Shape::Otel, Shape::Traces, Shape::Metrics], &format!("{} at {}", pointer.table, store.url)).map(Some)
+}
+
+/// The kind of table a metadata document describes: which of `shapes` its
+/// columns are, and how its files are divided. `named` says which table in
+/// what is said when it is neither.
+fn kind_of(doc: &Value, shapes: &[Shape], named: &str) -> Result<(Shape, Partition)> {
+    let stored = columns_now(doc);
+    let Some(shape) = shapes.iter().copied().find(|shape| columns_are(*shape, &stored)) else {
+        bail!("the table {named} has the columns of no shape siglake knows");
+    };
+    let spec = doc.get("default-spec-id").and_then(Value::as_i64).unwrap_or(0);
+    let divided = doc["partition-specs"].as_array().and_then(|all| all.iter().find(|s| s.get("spec-id").and_then(Value::as_i64) == Some(spec))).map(|spec| spec["fields"].clone()).unwrap_or_else(|| json!([]));
+    let by_day: Value = serde_json::from_str(DAY_PARTITION_SPEC).expect("the spec is JSON");
+    let partition = match divided {
+        fields if fields == json!([]) => Partition::None,
+        fields if fields == by_day => Partition::Day,
+        _ => bail!("the table {named} is divided in a way siglake does not write"),
+    };
+    Ok((shape, partition))
+}
+
+/// What a table was made as, by its own metadata: what a server that is
+/// told a table by its name alone writes it as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MadeAs {
+    pub shape: Shape,
+    pub partition: Partition,
+    /// What the index of each of its files holds, where the table says
+    /// ([`INDEX_LIST_PROPERTY`]).
+    pub index: Option<crate::index::IndexSet>,
+}
+
+/// The snapshot of the metadata version given, or of the newest one a
+/// listing finds when none is.
+async fn manifests_snapshot(store: &Store, shape: Shape, newest: Option<(u64, Bytes)>) -> Result<Option<Snapshot>> {
+    let (version, doc) = match newest {
+        Some((version, bytes)) => (version, serde_json::from_slice::<Value>(&bytes).with_context(|| format!("parse metadata version {version}"))?),
+        // No usable hint: list the metadata, as a writer does.
+        None => match Table::load_latest(store, None).await? {
+            Some(state) => (state.version, state.doc),
+            None => return Ok(None),
+        },
+    };
+    if !columns_are(shape, &columns_now(&doc)) {
+        bail!("the table at {} does not have the columns of the {shape} shape", store.url);
+    }
+    let (positions, fields) = (index_positions(&doc), index_fields(&doc));
+    let packs: Vec<PackRef> = term_packs(&doc).into_iter().map(|pack| PackRef { path: lengthen(store, &pack.path), ..pack }).collect();
+    let state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
+    let Some(snapshot) = state.current_snapshot() else {
+        return Ok(Some(Snapshot { version, snapshot_id: -1, rows: 0, files: Vec::new(), positions, fields, listed: false, packs }));
+    };
+    let snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
+    let relative = |url: &str| -> Result<String> {
+        url.strip_prefix(store.url.trim_end_matches('/'))
+            .map(|r| r.trim_start_matches('/').to_string())
+            .with_context(|| format!("{url} is outside the table location"))
+    };
+    let list = snapshot.get("manifest-list").and_then(Value::as_str).context("snapshot without a manifest list")?;
+    let bytes = get(store, &store.key(&relative(list)?)).await?.with_context(|| format!("manifest list {list} is missing"))?;
+    let manifests = decode_manifest_list(&bytes)?;
+    let fetched = futures_util::future::try_join_all(manifests.iter().map(|m| async {
+        let bytes = get(store, &store.key(&relative(&m.path)?)).await?.with_context(|| format!("manifest {} is missing", m.path))?;
+        decode_manifest(&bytes, shape)
+    }))
+    .await?;
+    let files: Vec<LiveFile> = fetched.into_iter().flatten().collect();
+    let rows = files.iter().map(|f| f.rows).sum();
+    if rows != state.total("total-records") {
+        bail!("the manifests of {} list {rows} rows and its snapshot says {}", store.url, state.total("total-records"));
+    }
+    Ok(Some(Snapshot { version, snapshot_id, rows, files, positions, fields, listed: false, packs }))
+}
+
+fn new_snapshot_id() -> i64 {
+    (uuid::Uuid::now_v7().as_u128() as u64 & (i64::MAX as u64)) as i64
+}
+
+fn now_ms() -> i64 {
+    crate::metrics::unix_ms() as i64
+}
+
+/// The table as of one metadata version.
+#[derive(Debug, Clone)]
+struct TableState {
+    version: u64,
+    /// The metadata document, as written.
+    doc: Value,
+    /// The current snapshot's manifests.
+    manifests: Vec<ManifestRef>,
+    /// The current snapshot's aggregates, when it names any.
+    aggregates: Option<TableAggregates>,
+    /// Where this version's metadata is, for a table kept in a catalog: its
+    /// name there is not told by its version alone.
+    location: Option<String>,
+}
+
+impl TableState {
+    /// Where this version's metadata is.
+    fn metadata_url(&self, store: &Store) -> String {
+        match &self.location {
+            Some(location) => location.clone(),
+            None => store.url_for(&format!("metadata/v{}.metadata.json", self.version)),
+        }
+    }
+
+    fn i64_field(&self, key: &str) -> i64 {
+        self.doc.get(key).and_then(Value::as_i64).unwrap_or(0)
+    }
+
+    fn current_snapshot(&self) -> Option<&Value> {
+        let id = self.doc.get("current-snapshot-id").and_then(Value::as_i64).filter(|&id| id >= 0)?;
+        self.doc.get("snapshots")?.as_array()?.iter().find(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(id))
+    }
+
+    fn total(&self, key: &str) -> u64 {
+        self.current_snapshot()
+            .and_then(|s| s.get("summary")?.get(key)?.as_str()?.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn has_snapshot(&self, id: i64) -> bool {
+        self.doc
+            .get("snapshots")
+            .and_then(Value::as_array)
+            .is_some_and(|all| all.iter().any(|s| s.get("snapshot-id").and_then(Value::as_i64) == Some(id)))
+    }
+}
+
+/// What one commit did.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CommitOutcome {
+    pub version: u64,
+    pub snapshot_id: i64,
+    /// Times another writer took the version this commit was aiming for.
+    pub conflicts: u32,
+    /// Time spent merging, encoding and storing the table's aggregates.
+    pub aggregate_ns: u64,
+    /// Size of the aggregates object the snapshot names, zero when it names none.
+    pub aggregate_bytes: u64,
+    /// Time spent gathering the commit's index files into one object and
+    /// storing it, and that object's size. Zero when there is none.
+    pub statistics_ns: u64,
+    pub statistics_bytes: u64,
+    /// Size of the table metadata file the commit wrote.
+    pub metadata_bytes: u64,
+    /// Size of the manifest list the commit wrote: it names every manifest
+    /// of the table, so it grows with them. Zero where a commit writes none.
+    pub list_bytes: u64,
+    /// Time spent on the list of the table's files after the commit landed:
+    /// reading other writers' manifests, encoding and storing it. And its
+    /// size, zero when none was written.
+    pub file_list_ns: u64,
+    pub file_list_bytes: u64,
+}
+
+/// What a committer says about the table it writes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableOptions {
+    pub shape: Shape,
+    pub partition: Partition,
+    /// Files are sorted by timestamp.
+    pub sorted: bool,
+    /// The index of each file holds every word of a row, however short, and
+    /// where it stands: what a reader answers phrases from. Written down when
+    /// the table is created, see [`INDEX_POSITIONS_PROPERTY`].
+    pub positions: bool,
+    /// The index of each file holds the values of
+    /// [`crate::index::FIELD_COLUMNS`] as terms. Written down when the table
+    /// is created, see [`INDEX_FIELDS_PROPERTY`].
+    pub fields: bool,
+    /// The index of each file lists its rows by minute, under
+    /// [`crate::index::MINUTE_FIELD`]. Written down with the columns.
+    pub minutes: bool,
+    /// Whose attributes the index of each file holds, and its keys the ones
+    /// few rows hold: see [`crate::index::Attributes`]. Written down with
+    /// the columns, as the maps the attributes are in.
+    pub attributes: crate::index::Attributes,
+    /// The whole of what the index of each file holds, written down when
+    /// the table is made ([`INDEX_LIST_PROPERTY`]). `None`: not said, as by
+    /// a program that only reads the table or merges its files.
+    pub index: Option<crate::index::IndexSet>,
+}
+
+impl Default for TableOptions {
+    fn default() -> Self {
+        TableOptions { shape: Shape::Otel, partition: Partition::None, sorted: true, positions: false, fields: false, minutes: false, attributes: crate::index::Attributes::None, index: None }
+    }
+}
+
+/// The table property that lists what the index of each file holds, as
+/// `--index` is given it. Written when the table is made, so that whoever
+/// writes the table afterwards builds what it was made to hold.
+pub const INDEX_LIST_PROPERTY: &str = "siglake.index.list";
+
+/// The table property that says how long the table keeps its rows, in
+/// seconds, with `0` for ever. A table without it keeps its rows as long as
+/// the program that keeps the table is told (its --retention-secs).
+pub const RETENTION_PROPERTY: &str = "siglake.retention.seconds";
+
+/// How long a table keeps its rows, by its own word ([`RETENTION_PROPERTY`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    /// The table does not say: as long as the program that keeps it is told.
+    Unsaid,
+    /// For ever, whatever the program is told.
+    Forever,
+    /// A row whose time is further back than this leaves the table.
+    For(Duration),
+}
+
+impl Retention {
+    /// What the metadata `doc` says. A value that is no number of seconds
+    /// keeps every row: what cannot be read is no leave to drop anything.
+    fn of(doc: &Value) -> Retention {
+        match doc["properties"][RETENTION_PROPERTY].as_str().map(|seconds| seconds.trim().parse::<u64>()) {
+            None => Retention::Unsaid,
+            Some(Ok(seconds)) if seconds > 0 => Retention::For(Duration::from_secs(seconds)),
+            Some(_) => Retention::Forever,
+        }
+    }
+
+    /// What applies to the table where the program that keeps it is told
+    /// `told`: the table's own word first.
+    pub fn or(self, told: Option<Duration>) -> Option<Duration> {
+        match self {
+            Retention::Unsaid => told,
+            Retention::Forever => None,
+            Retention::For(kept) => Some(kept),
+        }
+    }
+
+    /// The seconds, as the property and a report give them: `None` unsaid, 0 for ever.
+    pub fn seconds(self) -> Option<u64> {
+        match self {
+            Retention::Unsaid => None,
+            Retention::Forever => Some(0),
+            Retention::For(kept) => Some(kept.as_secs().max(1)),
+        }
+    }
+}
+
+/// The table property that says the index of every file holds every word and
+/// its positions. A reader decides how to answer a question before it opens
+/// any file, so it is the table that says so.
+pub const INDEX_POSITIONS_PROPERTY: &str = "siglake.index.positions";
+
+fn index_positions(doc: &Value) -> bool {
+    doc["properties"][INDEX_POSITIONS_PROPERTY] == json!("true")
+}
+
+/// The table property that names the columns whose values are terms of every
+/// file's index, separated by commas.
+pub const INDEX_FIELDS_PROPERTY: &str = "siglake.index.fields";
+
+fn index_fields(doc: &Value) -> Vec<String> {
+    let names = doc["properties"][INDEX_FIELDS_PROPERTY].as_str().unwrap_or_default();
+    names.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect()
+}
+
+/// The table property that names the table's term packs, see [`crate::pack`]:
+/// a JSON list of [`PackRef`]s. A pack says which index files it was
+/// gathered from, so one that has fallen behind the table is still right
+/// about the files it names.
+pub const TERM_PACKS_PROPERTY: &str = "siglake.term-packs";
+
+/// A term pack as a table names it: where it is, and what a reader may ask
+/// for before it has read any of it. A reader that holds the table's version
+/// holds this, so its first request to a pack is for the very bytes it
+/// needs: the directory, or the tally, and no guess at where they start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "PackRefAs")]
+pub struct PackRef {
+    /// Under the table's location, in the table's property and its file
+    /// lists; in full, in a [`Snapshot`].
+    pub path: String,
+    pub size: u64,
+    /// The bytes at its end that hold its directory and trailer. 0 when the
+    /// table does not say.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub tail: u64,
+    /// Where its tally is, see [`crate::tally`]: offset and length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tally: Option<(u64, u64)>,
+    /// It was gathered from files of this many rows or more: a file of
+    /// fewer is not in it, and a reader asks that file itself without
+    /// waiting to hear so from the pack. 0 when the table does not say.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub least: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How a pack is named: in full, or by its path and size alone as a pair,
+/// which is all the first packs had to say.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PackRefAs {
+    Pair(String, u64),
+    Whole {
+        path: String,
+        size: u64,
+        #[serde(default)]
+        tail: u64,
+        #[serde(default)]
+        tally: Option<(u64, u64)>,
+        #[serde(default)]
+        least: u64,
+    },
+}
+
+impl From<PackRefAs> for PackRef {
+    fn from(named: PackRefAs) -> Self {
+        match named {
+            PackRefAs::Pair(path, size) => PackRef { path, size, tail: 0, tally: None, least: 0 },
+            PackRefAs::Whole { path, size, tail, tally, least } => PackRef { path, size, tail, tally, least },
+        }
+    }
+}
+
+fn term_packs(doc: &Value) -> Vec<PackRef> {
+    doc["properties"][TERM_PACKS_PROPERTY].as_str().and_then(|list| serde_json::from_str(list).ok()).unwrap_or_default()
+}
+
+/// Table property naming the writer that keeps the table for now, as JSON:
+/// its name and the time in milliseconds until which it does.
+pub const KEEPER_PROPERTY: &str = "siglake.keeper";
+
+/// The beginning of the name of the table property under which a server's
+/// commits say which segments of its write-ahead log they cover: after it,
+/// the log's name ([`crate::wal::log_name`]). A property and not a line of
+/// the snapshot, because it has to be found however many snapshots other
+/// writers have made since.
+pub const LOG_PROPERTY: &str = "siglake.wal.";
+
+/// How long a log's record stays in the table after its last commit: a
+/// server's log that is new with every machine would otherwise leave one
+/// behind for each machine there ever was.
+const LOG_RECORD_KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
+
+fn keeper(doc: &Value) -> Option<(String, i64)> {
+    let value: Value = serde_json::from_str(doc["properties"][KEEPER_PROPERTY].as_str()?).ok()?;
+    Some((value.get("writer")?.as_str()?.to_string(), value.get("until-ms")?.as_i64()?))
+}
+
+/// A handle on the table for one committer.
+pub struct Table {
+    store: Store,
+    state: TableState,
+    options: TableOptions,
+    /// The files of the manifests this handle has written or read, by the
+    /// manifest's location. A manifest never changes.
+    listed: HashMap<String, Arc<Vec<LiveFile>>>,
+    /// How long a snapshot stays in the metadata after another has taken
+    /// its place, see [`Table::keep_snapshots_for`].
+    keep_ms: Option<i64>,
+    /// The name this handle's manifests bear, see [`Table::write_as`].
+    writer: Option<String>,
+    /// The commits this handle still begins by looking for a version it has
+    /// not seen, see [`Table::catch_up`]. None for a writer by itself.
+    looks: u32,
+    /// Never to look, see [`Table::never_look`].
+    blind: bool,
+    /// For a table kept in a catalog: who keeps the table and until when by
+    /// this machine's clock, as the catalog last said.
+    kept: Option<(String, i64)>,
+    /// For measuring: a manifest for every so many of a commit's files, see
+    /// [`Table::manifest_every`].
+    apart: Option<usize>,
+}
+
+/// Manifests to stand in a snapshot's list where others stood, see
+/// [`Table::exchange`].
+struct Exchange {
+    operation: &'static str,
+    snapshot_id: i64,
+    tag: String,
+    /// The manifests put in, which are in the store already. Each as the
+    /// list is to have it but for the snapshot's sequence number; whether
+    /// that number is also the least of its files'; and the files it lists.
+    put: Vec<(ManifestRef, bool, Option<Arc<Vec<LiveFile>>>)>,
+    /// The files, rows and bytes the snapshot adds, and those it takes out.
+    added: (u64, u64, u64),
+    removed: (u64, u64, u64),
+    /// The table's rows are the same after it, so its aggregates stay.
+    same_rows: bool,
+}
+
+/// After meeting another writer's version, the commits a handle begins by
+/// looking for more of them. A look that finds one starts the count again.
+const LOOKS_AFTER_ANOTHER: u32 = 32;
+
+/// Where a manifest is written: under a name no other has, and after it the
+/// name of its writer when the writer has one.
+fn manifest_name(tag: &str, writer: Option<&str>) -> String {
+    match writer {
+        Some(writer) => format!("metadata/{tag}-{writer}-m0.avro"),
+        None => format!("metadata/{tag}-m0.avro"),
+    }
+}
+
+/// Whether a manifest lists nothing but files an earlier snapshot took out
+/// of the table, see [`Table::drop_files`]: the next snapshot's list leaves
+/// it out.
+fn spent(manifest: &ManifestRef) -> bool {
+    manifest.added_files == 0 && manifest.existing_files == 0 && manifest.deleted_files > 0
+}
+
+/// The writer a manifest's location says wrote it: `None` for a manifest of
+/// a writer without a name, or of anything else that writes Iceberg.
+pub fn manifest_writer(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?.strip_suffix("-m0.avro")?;
+    let (tag, writer) = (name.get(..32)?, name.get(32..)?);
+    if !tag.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    writer.strip_prefix('-').filter(|writer| !writer.is_empty())
+}
+
+/// When a manifest was written, in milliseconds since 1970 by the clock of
+/// the server that wrote it: its name begins with an id made of the time.
+/// `None` for a manifest whose name does not begin with one.
+pub fn manifest_time_ms(path: &str) -> Option<i64> {
+    let tag = path.rsplit('/').next()?.get(..32)?;
+    // A version 7 id: 48 bits of milliseconds, then the version.
+    if !tag.bytes().all(|byte| byte.is_ascii_hexdigit()) || tag.as_bytes()[12] != b'7' {
+        return None;
+    }
+    i64::from_str_radix(&tag[..12], 16).ok()
+}
+
+/// A writer's name as it stands in the names of objects: letters, digits,
+/// dots, dashes and underscores, anything else an underscore. `None` when
+/// nothing is left of it.
+pub fn writer_name(name: &str) -> Option<String> {
+    let name: String = name.trim().chars().take(64).map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+impl Table {
+    fn metadata_key(store: &Store, version: u64) -> StorePath {
+        store.key(&format!("metadata/v{version}.metadata.json"))
+    }
+
+    /// Whether there is a table at the store's location, or under the
+    /// store's name in its catalog.
+    pub async fn exists(store: &Store) -> Result<bool> {
+        match &store.pointer {
+            Some(pointer) => Ok(pointer.current().await?.is_some()),
+            None => Ok(Self::load_latest(store, None).await?.is_some()),
+        }
+    }
+
+    /// What the table at the store's location was made as. `None` when
+    /// there is none.
+    pub async fn made_as(store: &Store) -> Result<Option<MadeAs>> {
+        let Some(state) = Self::load_latest(store, None).await? else { return Ok(None) };
+        let (shape, partition) = kind_of(&state.doc, &[Shape::Otel, Shape::Events, Shape::Traces, Shape::Metrics], &format!("at {}", store.url))?;
+        let index = match state.doc["properties"][INDEX_LIST_PROPERTY].as_str() {
+            Some(list) => Some(list.parse().with_context(|| format!("the table at {} says its indexes hold {list:?}", store.url))?),
+            None => None,
+        };
+        Ok(Some(MadeAs { shape, partition, index }))
+    }
+
+    /// Open the table at the store's location. `None` when there is none.
+    pub async fn open(store: Store, options: TableOptions) -> Result<Option<Table>> {
+        if Self::load_latest(&store, None).await?.is_none() {
+            return Ok(None);
+        }
+        Self::open_or_create(store, options).await.map(Some)
+    }
+
+    /// Open the table at the store's location, creating it if it is not there.
+    pub async fn open_or_create(store: Store, options: TableOptions) -> Result<Table> {
+        let TableOptions { shape, partition, sorted, positions, fields, minutes, attributes, index } = options;
+        let partition_fields: Value = match partition {
+            Partition::None => json!([]),
+            Partition::Day => serde_json::from_str(DAY_PARTITION_SPEC).expect("the spec is JSON"),
+        };
+        let (timestamp_id, timestamp_ns_id) = shape.timestamp_field_ids();
+        let sort_field = |source_id: i32, null_order: &str| {
+            json!({"transform": "identity", "source-id": source_id, "direction": "asc", "null-order": null_order})
+        };
+        let (sort_fields, mut properties) = match shape {
+            Shape::Otel | Shape::Traces | Shape::Metrics => (vec![sort_field(timestamp_id, "nulls-first")], json!({"write.format.default": "parquet", "created-by": "siglake"})),
+            // The order siglake 0.5 declares for its events table, and the
+            // schema version it stamps on one it creates.
+            Shape::Events => (
+                vec![sort_field(timestamp_id, "nulls-last"), sort_field(timestamp_ns_id, "nulls-last")],
+                json!({"write.format.default": "parquet", "created-by": "siglake", "siglake.schema_version.v1": "3"}),
+            ),
+        };
+        if positions {
+            properties[INDEX_POSITIONS_PROPERTY] = json!("true");
+        }
+        if let Some(index) = index {
+            properties[INDEX_LIST_PROPERTY] = json!(index.to_string());
+        }
+        let indexed = crate::index::indexed_fields(shape, fields, minutes, attributes);
+        if !indexed.is_empty() {
+            properties[INDEX_FIELDS_PROPERTY] = json!(indexed.join(","));
+        }
+        loop {
+            if let Some(state) = Self::load_latest(&store, None).await? {
+                // Files of one shape must never be added to a table of the other.
+                let current = state.i64_field("current-schema-id");
+                let fields = |schema: &Value| -> Vec<(i64, String)> {
+                    let fields = schema.get("fields").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                    fields.iter().map(|f| (f["id"].as_i64().unwrap_or(-1), f["name"].as_str().unwrap_or_default().to_string())).collect()
+                };
+                let stored = state.doc["schemas"]
+                    .as_array()
+                    .and_then(|all| all.iter().find(|s| s.get("schema-id").and_then(Value::as_i64) == Some(current)))
+                    .map(fields)
+                    .unwrap_or_default();
+                if stored != fields(&schema_json(shape)) {
+                    if stored == before_types(fields(&schema_json(shape))) && stored.len() < fields(&schema_json(shape)).len() {
+                        bail!("the table at {} was made before attribute values kept their types: it is read as it is, and nothing is added to it", store.url);
+                    }
+                    bail!("the table at {} does not have the columns of the {shape} shape", store.url);
+                }
+                // Nor files divided one way to a table divided the other.
+                let default_spec = state.i64_field("default-spec-id");
+                let stored = state.doc["partition-specs"]
+                    .as_array()
+                    .and_then(|all| all.iter().find(|s| s.get("spec-id").and_then(Value::as_i64) == Some(default_spec)))
+                    .map(|spec| spec["fields"].clone())
+                    .unwrap_or_else(|| json!([]));
+                if stored != partition_fields {
+                    bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
+                }
+                let mut table = Table { store, state, options, listed: HashMap::new(), keep_ms: None, writer: None, looks: 0, blind: false, kept: None, apart: None };
+                table.take_file_list().await;
+                return Ok(table);
+            }
+            let now = now_ms();
+            let doc = json!({
+                "format-version": 2,
+                "table-uuid": uuid::Uuid::now_v7().to_string(),
+                "location": store.url.trim_end_matches('/'),
+                "last-sequence-number": 0,
+                "last-updated-ms": now,
+                "last-column-id": last_column_id(shape),
+                "current-schema-id": 0,
+                "schemas": [schema_json(shape)],
+                "default-spec-id": 0,
+                "partition-specs": [{"spec-id": 0, "fields": partition_fields}],
+                "last-partition-id": if partition == Partition::Day { 1000 } else { 999 },
+                "default-sort-order-id": if sorted { SORTED_ORDER_ID } else { 0 },
+                "sort-orders": [
+                    {"order-id": 0, "fields": []},
+                    {"order-id": SORTED_ORDER_ID, "fields": sort_fields},
+                ],
+                "properties": properties,
+                "current-snapshot-id": -1,
+                "refs": {},
+                "snapshots": [],
+                "statistics": [],
+                "partition-statistics": [],
+                "snapshot-log": [],
+                "metadata-log": [],
+            });
+            if let Some(other) = other_keeping(&store).await? {
+                bail!("{} holds a table whose metadata is kept {other}", store.url);
+            }
+            let made = put_version(&store, None, 1, doc.to_string().into_bytes()).await?;
+            match made.landed {
+                true => {
+                    let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), keep_ms: None, writer: None, looks: 0, blind: false, kept: None, apart: None };
+                    table.publish().await;
+                    return Ok(table);
+                }
+                // Another node created it first. Load theirs.
+                false => continue,
+            }
+        }
+    }
+
+    pub fn version(&self) -> u64 {
+        self.state.version
+    }
+
+    /// What the last commit made under `log` says of the log's segments
+    /// ([`Table::append_logged`]), as of the version this handle has seen.
+    pub fn logged(&self, log: &str) -> Option<String> {
+        self.state.doc["properties"][format!("{LOG_PROPERTY}{log}").as_str()].as_str().map(str::to_owned)
+    }
+
+    /// From now on every commit takes out of the metadata the snapshots
+    /// that another took the place of longer ago than `keep`. `None`, as a
+    /// handle begins: only the newest [`KEEP_SNAPSHOTS`] stay, whatever
+    /// their age. What a snapshot named stays in the store either way: that
+    /// is for [`crate::upkeep`] to take away.
+    pub fn keep_snapshots_for(&mut self, keep: Option<Duration>) {
+        self.keep_ms = keep.map(|keep| keep.as_millis() as i64);
+    }
+
+    /// From now on the manifests this handle writes bear `writer` in their
+    /// names, see [`manifest_writer`]. Several servers may write one table,
+    /// and each merges the commits that are its own: what tells them apart
+    /// is in the table, so a server that starts again finds its commits.
+    /// Quickwit keeps the node in each split's metadata for the same use.
+    pub fn write_as(&mut self, writer: Option<&str>) {
+        self.writer = writer.and_then(writer_name);
+    }
+
+    /// For measuring what the look is worth: from now on this handle begins
+    /// every commit from the version it last saw, as every handle did
+    /// before [`Table::catch_up`].
+    pub fn never_look(&mut self) {
+        self.blind = true;
+    }
+
+    /// For measuring a table at age: from now on a commit of rows lists
+    /// every `files` of its files in a manifest of their own, where it
+    /// would list them all in one. Months of merges leave a table with a
+    /// manifest for each file they made, and this makes such a table in
+    /// one commit.
+    pub fn manifest_every(&mut self, files: usize) {
+        self.apart = Some(files.max(1));
+    }
+
+    /// Bring this handle up to the table's newest version, which another
+    /// writer may have made. Says whether there was a later one.
+    pub async fn refresh(&mut self) -> Result<bool> {
+        if self.store.pointer.is_some() {
+            // One question of the catalog when there is no later version.
+            let latest = Self::load_after(&self.store, self.state.version).await?;
+            let later = latest.is_some();
+            if let Some(latest) = latest {
+                self.state = latest;
+            }
+            return Ok(later);
+        }
+        let Some(latest) = Self::load_latest(&self.store, Some(self.state.version)).await? else {
+            bail!("version {} of the table at {} is no longer in the store", self.state.version, self.store.url);
+        };
+        let later = latest.version > self.state.version;
+        if later {
+            self.state = latest;
+        }
+        Ok(later)
+    }
+
+    /// Before the first attempt of a commit, on a table where this handle
+    /// has met another writer: the versions made since it last looked.
+    /// Without the look the attempt is built on a version as old as the
+    /// handle's last commit, which on a table several servers write to has
+    /// been passed already, and the attempt is lost with what it stored. A
+    /// handle that keeps finding nothing stops looking.
+    async fn catch_up(&mut self) {
+        if self.looks == 0 || self.blind {
+            return;
+        }
+        match Self::load_after(&self.store, self.state.version).await {
+            Ok(Some(latest)) => {
+                self.state = latest;
+                self.looks = LOOKS_AFTER_ANOTHER;
+            }
+            Ok(None) => self.looks -= 1,
+            // The attempt finds out for itself.
+            Err(err) => eprintln!("looking for a later version of the table failed: {err:#}"),
+        }
+    }
+
+    /// Take out of the table's metadata the snapshots that another took the
+    /// place of before `cutoff_ms`, in a commit of its own that adds no
+    /// snapshot: the same files under a new version. `None` when there is
+    /// no such snapshot. A commit of rows or of merged files does the same
+    /// on its way, see [`Table::keep_snapshots_for`]; this is for a table
+    /// nobody is writing to.
+    pub async fn expire(&mut self, cutoff_ms: i64) -> Result<Option<CommitOutcome>> {
+        let mut conflicts = 0u32;
+        loop {
+            let base = &self.state;
+            let mut doc = base.doc.clone();
+            if drop_superseded(&mut doc, cutoff_ms) == 0 {
+                return Ok(None);
+            }
+            let timestamp = now_ms().max(base.i64_field("last-updated-ms") + 1);
+            doc["last-updated-ms"] = json!(timestamp);
+            push_bounded(
+                &mut doc["metadata-log"],
+                json!({
+                    "timestamp-ms": base.i64_field("last-updated-ms"),
+                    "metadata-file": base.metadata_url(&self.store),
+                }),
+                KEEP_METADATA_LOG,
+            );
+            let version = base.version + 1;
+            let snapshot_id = base.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64()).unwrap_or(-1);
+            let body = doc.to_string().into_bytes();
+            let metadata_bytes = body.len() as u64;
+            let mut again = TriedAgain::default();
+            let landed = loop {
+                match put_version(&self.store, base.location.as_deref(), version, body.clone()).await {
+                    Ok(landed) => break landed,
+                    Err(err) => {
+                        again.say(format_args!("commit of metadata version {version}"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };
+            if landed.landed {
+                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());
+                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));
+            }
+
+            // Version taken. Reload and see who took it.
+            let mut again = TriedAgain::default();
+            let latest = loop {
+                match Self::load_latest(&self.store, Some(version)).await {
+                    Ok(Some(state)) => break state,
+                    Ok(None) => bail!("metadata version {version} exists but cannot be read"),
+                    Err(err) => {
+                        again.say(format_args!("reload of table metadata"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            // Our own put landed and only its response was lost, when the
+            // version is the document we sent.
+            let ours = latest.version == version && latest.doc == doc;
+            self.state = latest;
+            if ours {
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));
+            }
+            conflicts += 1;
+        }
+    }
+
+    /// The table's term packs, each by its path under the table's location.
+    pub fn term_packs(&self) -> Vec<PackRef> {
+        term_packs(&self.state.doc)
+    }
+
+    /// How long the table keeps its rows, as the version at hand says.
+    pub fn retention(&self) -> Retention {
+        Retention::of(&self.state.doc)
+    }
+
+    /// What the index of each of the table's files holds, where the table
+    /// says ([`INDEX_LIST_PROPERTY`]): what whoever writes rows of the
+    /// table again builds for them.
+    pub fn index_said(&self) -> Option<crate::index::IndexSet> {
+        self.state.doc["properties"][INDEX_LIST_PROPERTY].as_str().and_then(|list| list.parse().ok())
+    }
+
+    /// Write down how long the table keeps its rows, in a commit of its own
+    /// that adds no snapshot. Whoever keeps the table follows it from the
+    /// next version it reads. `false` when the table says so already.
+    pub async fn set_retention(&mut self, retention: Retention) -> Result<bool> {
+        let value = retention.seconds().map(|seconds| seconds.to_string());
+        let outcome = self
+            .set_properties(|doc| {
+                let said = doc["properties"][RETENTION_PROPERTY].as_str();
+                Ok(if said == value.as_deref() { Vec::new() } else { vec![(RETENTION_PROPERTY.to_string(), value.clone())] })
+            })
+            .await?;
+        Ok(outcome.is_some())
+    }
+
+    /// Name `packs` as the table's term packs, in a commit of its own that
+    /// adds no snapshot: the same files under a new version, as
+    /// [`Table::expire`] makes. `None` when the table names them already.
+    pub async fn set_term_packs(&mut self, packs: &[PackRef]) -> Result<Option<CommitOutcome>> {
+        self.set_properties(|doc| {
+            if term_packs(doc).as_slice() == packs {
+                return Ok(Vec::new());
+            }
+            let value = if packs.is_empty() { None } else { Some(serde_json::to_string(packs)?) };
+            Ok(vec![(TERM_PACKS_PROPERTY.to_string(), value)])
+        })
+        .await
+    }
+
+    /// The writer that keeps the table for now, and the time in
+    /// milliseconds until which it does, see [`Table::keep_as`].
+    pub fn keeper(&self) -> Option<(String, i64)> {
+        match self.store.pointer {
+            Some(_) => self.kept.clone(),
+            None => keeper(&self.state.doc),
+        }
+    }
+
+    /// Whether who keeps the table is a question for a catalog, which
+    /// answers it at any time, and not for the table's newest version.
+    pub fn keeper_in_catalog(&self) -> bool {
+        self.store.pointer.is_some()
+    }
+
+    /// Ask that `writer` be the one that keeps the table, for `lease` from
+    /// now, and say whether it is. A table's upkeep is one server's work,
+    /// and every server that writes to the table would do all of it, so
+    /// they take it in turns: the table names who has it and until when,
+    /// and the name is set by a commit, which only one of two writers
+    /// asking at once can win. Another writer's name that has not run out
+    /// is left alone; one's own is renewed when half of it is gone; one
+    /// that has run out is anyone's, so a server that leaves is replaced.
+    /// The clocks of two servers may differ by more than the commit takes:
+    /// what the name saves is work, and two servers keeping the table for a
+    /// moment do each other no harm.
+    ///
+    /// A table kept in a catalog has the name there and not among its
+    /// properties ([`crate::catalog::Catalog::keep`]): asking, renewing and
+    /// giving up make no version of the table, and the time is the
+    /// catalog's.
+    pub async fn keep_as(&mut self, writer: &str, lease: Duration) -> Result<bool> {
+        if let Some(pointer) = &self.store.pointer {
+            let held = pointer.catalog.keep(&pointer.table, writer, lease.as_millis() as i64).await?;
+            let now = now_ms();
+            self.kept = held.map(|(holder, left_ms)| (holder, now + left_ms));
+            return Ok(matches!(&self.kept, Some((holder, until)) if holder == writer && *until > now));
+        }
+        // The newest version says who has it, whoever wrote that version.
+        if let Some(latest) = Self::load_after(&self.store, self.state.version).await? {
+            self.state = latest;
+        }
+        let lease_ms = lease.as_millis() as i64;
+        self.set_properties(|doc| {
+            let now = now_ms();
+            Ok(match keeper(doc) {
+                Some((holder, until)) if holder != writer && until > now => Vec::new(),
+                Some((holder, until)) if holder == writer && until - now > lease_ms / 2 => Vec::new(),
+                _ => vec![(KEEPER_PROPERTY.to_string(), Some(json!({"writer": writer, "until-ms": now + lease_ms}).to_string()))],
+            })
+        })
+        .await?;
+        Ok(matches!(self.keeper(), Some((holder, until)) if holder == writer && until > now_ms()))
+    }
+
+    /// Give the table up as `writer` leaves: where the table names it as
+    /// the one that keeps it, the name is taken away, so that the next to
+    /// ask has the table at once and does not wait for the name to run
+    /// out. Says whether there was a name to take away. A writer that is
+    /// stopped without the chance to do this is replaced as before, when
+    /// its name has run out.
+    pub async fn let_go(&mut self, writer: &str) -> Result<bool> {
+        if let Some(pointer) = &self.store.pointer {
+            let gone = pointer.catalog.give_up(&pointer.table, writer).await?;
+            if gone {
+                self.kept = None;
+            }
+            return Ok(gone);
+        }
+        if let Some(latest) = Self::load_after(&self.store, self.state.version).await? {
+            self.state = latest;
+        }
+        let outcome = self
+            .set_properties(|doc| {
+                Ok(match keeper(doc) {
+                    Some((holder, _)) if holder == writer => vec![(KEEPER_PROPERTY.to_string(), None)],
+                    _ => Vec::new(),
+                })
+            })
+            .await?;
+        Ok(outcome.is_some())
+    }
+
+    /// Change the table's properties in a commit of its own that adds no
+    /// snapshot: the same files under a new version, as [`Table::expire`]
+    /// makes. `change` is asked of every version the commit is tried on
+    /// which properties to set, or with `None` to take away; when it names
+    /// none, nothing is committed and the answer is `None`.
+    async fn set_properties(&mut self, change: impl Fn(&Value) -> Result<Vec<(String, Option<String>)>>) -> Result<Option<CommitOutcome>> {
+        let mut conflicts = 0u32;
+        loop {
+            let base = &self.state;
+            let changes = change(&base.doc)?;
+            if changes.is_empty() {
+                return Ok(None);
+            }
+            let mut doc = base.doc.clone();
+            if !doc["properties"].is_object() {
+                doc["properties"] = json!({});
+            }
+            let properties = doc["properties"].as_object_mut().expect("an object");
+            for (name, value) in changes {
+                match value {
+                    Some(value) => properties.insert(name, json!(value)),
+                    None => properties.remove(&name),
+                };
+            }
+            let timestamp = now_ms().max(base.i64_field("last-updated-ms") + 1);
+            doc["last-updated-ms"] = json!(timestamp);
+            push_bounded(
+                &mut doc["metadata-log"],
+                json!({
+                    "timestamp-ms": base.i64_field("last-updated-ms"),
+                    "metadata-file": base.metadata_url(&self.store),
+                }),
+                KEEP_METADATA_LOG,
+            );
+            let version = base.version + 1;
+            let snapshot_id = base.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64()).unwrap_or(-1);
+            let body = doc.to_string().into_bytes();
+            let metadata_bytes = body.len() as u64;
+            let mut again = TriedAgain::default();
+            let landed = loop {
+                match put_version(&self.store, base.location.as_deref(), version, body.clone()).await {
+                    Ok(landed) => break landed,
+                    Err(err) => {
+                        again.say(format_args!("commit of metadata version {version}"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };
+            if landed.landed {
+                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());
+                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));
+            }
+            // Version taken: by this put, when only its response was lost,
+            // or by another's commit, on top of which the change is made.
+            let mut again = TriedAgain::default();
+            let latest = loop {
+                match Self::load_latest(&self.store, Some(version)).await {
+                    Ok(Some(state)) => break state,
+                    Ok(None) => bail!("metadata version {version} exists but cannot be read"),
+                    Err(err) => {
+                        again.say(format_args!("reload of table metadata"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            let ours = latest.version == version && latest.doc == doc;
+            self.state = latest;
+            if ours {
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));
+            }
+            conflicts += 1;
+            self.looks = LOOKS_AFTER_ANOTHER;
+        }
+    }
+
+    /// Whether the table was created to hold indexes with positions.
+    pub fn index_positions(&self) -> bool {
+        index_positions(&self.state.doc)
+    }
+
+    /// The columns whose values the table was created to hold as terms of
+    /// its indexes.
+    pub fn index_fields(&self) -> Vec<String> {
+        index_fields(&self.state.doc)
+    }
+
+    pub fn total_rows(&self) -> u64 {
+        self.state.total("total-records")
+    }
+
+    /// The newest metadata version, starting the search at `after` when the
+    /// caller already knows a version that exists.
+    async fn load_latest(store: &Store, after: Option<u64>) -> Result<Option<TableState>> {
+        if let Some(pointer) = &store.pointer {
+            return match pointer.current().await? {
+                Some(at) => Self::load_at(store, pointer, at).await.map(Some),
+                None => Ok(None),
+            };
+        }
+        let version = match after {
+            Some(v) => v,
+            None => {
+                // From the hint first: it names what was the newest version
+                // when it was written, and the walk from there finds what
+                // has followed. A listing of the table's metadata is a
+                // request for every thousand objects under it, of which a
+                // table has more with every manifest it keeps: three seconds
+                // for one of 25,000, where this is two small requests. The
+                // listing is still what says there is no table, and what
+                // finds the newest version when the hint is gone or names
+                // one that has been retired.
+                if let Some(hinted) = read_hint(store).await.ok().flatten() {
+                    if let Some(bytes) = get(store, &Self::metadata_key(store, hinted)).await? {
+                        return Self::load_from(store, hinted, bytes, None).await.map(Some);
+                    }
+                }
+                let prefix = store.key("metadata");
+                let listed: Vec<_> = store.store.list(Some(&prefix)).try_collect().await.context("list table metadata")?;
+                let newest = listed
+                    .iter()
+                    .filter_map(|o| o.location.filename()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok())
+                    .max();
+                match newest {
+                    Some(v) => v,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let key = Self::metadata_key(store, version);
+        let (first, hint) = tokio::join!(get(store, &key), read_hint(store));
+        match first? {
+            Some(bytes) => Self::load_from(store, version, bytes, hint.ok().flatten()).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The newest version after `known`, when there is one: another
+    /// writer's. One small request when there is none.
+    async fn load_after(store: &Store, known: u64) -> Result<Option<TableState>> {
+        if let Some(pointer) = &store.pointer {
+            // One question of the catalog when there is none.
+            return match pointer.current().await? {
+                Some(at) if at.version > known => Self::load_at(store, pointer, at).await.map(Some),
+                _ => Ok(None),
+            };
+        }
+        let key = Self::metadata_key(store, known + 1);
+        let (first, hint) = tokio::join!(get(store, &key), read_hint(store));
+        match first? {
+            Some(bytes) => Self::load_from(store, known + 1, bytes, hint.ok().flatten()).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The version a catalog names as the table's current one.
+    async fn load_at(store: &Store, pointer: &crate::catalog::Pointer, at: crate::catalog::At) -> Result<TableState> {
+        let relative = inside(store, &at.location)?;
+        let bytes = get(store, &store.key(&relative)).await?.with_context(|| format!("the catalog names {} for {}, which is not in the store", at.location, pointer.table))?;
+        let mut state = Self::state_of(store, at.version, &bytes).await?;
+        pointer.note(at.version, &relative);
+        state.location = Some(at.location);
+        Ok(state)
+    }
+
+    /// The newest version at or after `version`, whose document is `bytes`.
+    /// Versions are dense, so the walk goes forward until one is missing,
+    /// after a jump to the hinted version when that is further on: a table
+    /// several servers write to moves many versions between two commits of
+    /// one of them. What a version names is read while the next version is
+    /// looked for, so that the newest costs no round of its own.
+    async fn load_from(store: &Store, mut version: u64, mut bytes: Bytes, hint: Option<u64>) -> Result<TableState> {
+        if let Some(hint) = hint.filter(|hint| *hint > version + 1) {
+            if let Some(ahead) = get(store, &Self::metadata_key(store, hint)).await? {
+                (version, bytes) = (hint, ahead);
+            }
+        }
+        loop {
+            let key = Self::metadata_key(store, version + 1);
+            let (next, state) = tokio::join!(get(store, &key), Self::state_of(store, version, &bytes));
+            match next? {
+                Some(later) => (version, bytes) = (version + 1, later),
+                None => return state,
+            }
+        }
+    }
+
+    /// What the metadata document of `version` describes: its manifest list
+    /// and its aggregates, read at once.
+    async fn state_of(store: &Store, version: u64, bytes: &[u8]) -> Result<TableState> {
+        let doc: Value = serde_json::from_slice(bytes).with_context(|| format!("parse metadata version {version}"))?;
+        let mut state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
+        let relative = |url: &str| -> Result<String> {
+            url.strip_prefix(store.url.trim_end_matches('/'))
+                .map(|r| r.trim_start_matches('/').to_string())
+                .with_context(|| format!("{url} is outside the table location"))
+        };
+        let list = state.current_snapshot().and_then(|s| s.get("manifest-list")?.as_str().map(str::to_owned));
+        let aggregates = state.current_snapshot().and_then(|s| s.get("summary")?.get(SUMMARY_KEY)?.as_str().map(str::to_owned));
+        let manifests = async {
+            match &list {
+                Some(list) => {
+                    let bytes = get(store, &store.key(&relative(list)?)).await?.with_context(|| format!("manifest list {list} is missing"))?;
+                    decode_manifest_list(&bytes)
+                }
+                None => Ok(Vec::new()),
+            }
+        };
+        let aggregates = async {
+            match &aggregates {
+                Some(url) => {
+                    let bytes = get(store, &store.key(&relative(url)?)).await?.with_context(|| format!("table aggregates {url} are missing"))?;
+                    Ok::<_, anyhow::Error>(Some(TableAggregates::from_json(&bytes)?))
+                }
+                None => Ok(None),
+            }
+        };
+        (state.manifests, state.aggregates) = tokio::try_join!(manifests, aggregates)?;
+        Ok(state)
+    }
+
+    /// The manifests of the current snapshot, in the order they were added.
+    pub fn manifests(&self) -> &[ManifestRef] {
+        &self.state.manifests
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn options(&self) -> TableOptions {
+        self.options
+    }
+
+    /// The files of each manifest of the current snapshot, in the manifests'
+    /// order. Only manifests this handle has not met are read.
+    pub async fn list_files(&mut self) -> Result<Vec<Arc<Vec<LiveFile>>>> {
+        let missing: Vec<ManifestRef> = self.state.manifests.iter().filter(|m| !self.listed.contains_key(&m.path)).cloned().collect();
+        if !missing.is_empty() {
+            let (store, shape) = (self.store.clone(), self.options.shape);
+            // Futures that own what they use, behind one type: the committer's
+            // task must be `Send` whatever lifetimes these would carry.
+            let mut fetches: Vec<BoxFuture<'static, Result<Arc<Vec<LiveFile>>>>> = Vec::with_capacity(missing.len());
+            for manifest in &missing {
+                let (store, path) = (store.clone(), manifest.path.clone());
+                fetches.push(
+                    async move {
+                        // A gathered manifest from the list beside it, a
+                        // fraction of its size, and once for this process
+                        // however many handles ask.
+                        match is_gathered(&path) {
+                            true => gathered_files(&store, &path, shape).await?.with_context(|| format!("manifest {path} is missing")),
+                            false => manifest_files(&store, &path, shape).await.map(Arc::new),
+                        }
+                    }
+                    .boxed(),
+                );
+            }
+            let fetched: Vec<Arc<Vec<LiveFile>>> = stream::iter(fetches).buffered(256).try_collect().await?;
+            for (manifest, files) in missing.into_iter().zip(fetched) {
+                self.listed.insert(manifest.path, files);
+            }
+        }
+        if self.listed.len() > self.state.manifests.len() {
+            let current: HashSet<&str> = self.state.manifests.iter().map(|m| m.path.as_str()).collect();
+            self.listed.retain(|path, _| current.contains(path.as_str()));
+            forget_gathered(&self.store, &current);
+        }
+        Ok(self.state.manifests.iter().map(|m| self.listed[&m.path].clone()).collect())
+    }
+
+    /// Write the list of the current version's files, see [`FileList`].
+    /// Returns its size: zero when the table has too many files for one.
+    pub async fn put_file_list(&mut self) -> Result<u64> {
+        let groups = self.list_files().await?;
+        // What the list holds itself: the files of a gathered manifest are
+        // listed beside the manifest, and the list says how many.
+        let held: usize = self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum();
+        if held > FILE_LIST_MAX_FILES {
+            // No list of this version: none of an earlier one may stand in its name.
+            let _ = self.store.store.delete(&current_list_key(&self.store)).await;
+            return Ok(0);
+        }
+        let store = &self.store;
+        let manifests = self
+            .state
+            .manifests
+            .iter()
+            .zip(&groups)
+            .map(|(m, files)| match is_gathered(&m.path) {
+                true => ListedManifest { path: shorten(store, &m.path), files: Vec::new(), apart: Some((files.len() as u64, files.iter().map(|f| f.rows).sum())) },
+                false => ListedManifest { path: shorten(store, &m.path), files: files.iter().map(|f| ListedFile::of(store, f)).collect(), apart: None },
+            })
+            .collect();
+        let list = FileList {
+            format: FILE_LIST_FORMAT,
+            version: self.state.version,
+            snapshot_id: self.state.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64()).unwrap_or(-1),
+            shape: self.options.shape.to_string(),
+            rows: self.state.total("total-records"),
+            positions: index_positions(&self.state.doc),
+            fields: index_fields(&self.state.doc),
+            packs: term_packs(&self.state.doc),
+            manifests,
+        };
+        let body = Bytes::from(list.encode()?);
+        let size = body.len() as u64;
+        // Under its version's name, and under the name a first read asks for.
+        let (versioned, current) = (file_list_key(store, self.state.version), current_list_key(store));
+        let (versioned, current) = tokio::join!(store.store.put(&versioned, PutPayload::from(body.clone())), store.store.put(&current, PutPayload::from(body.clone())));
+        versioned.context("put the file list")?;
+        if let Err(err) = current {
+            eprintln!("the file list of version {} was not written under its fixed name: {err:#}", self.state.version);
+        }
+        Ok(size)
+    }
+
+    /// Start from the file list of the version this handle has loaded, when
+    /// there is one and it agrees with the manifest list on every manifest's
+    /// files and rows. Otherwise the manifests are read when they are needed.
+    async fn take_file_list(&mut self) {
+        let Ok(Some(bytes)) = get(&self.store, &file_list_key(&self.store, self.state.version)).await else { return };
+        let Ok(mut list) = FileList::decode(&bytes) else { return };
+        if !readable(list.format) || list.version != self.state.version || list.manifests.len() != self.state.manifests.len() {
+            return;
+        }
+        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape).await else { return };
+        let mut listed = HashMap::with_capacity(groups.len());
+        for (manifest, (path, files)) in self.state.manifests.iter().zip(groups) {
+            let rows: u64 = files.iter().map(|f| f.rows).sum();
+            let agrees = path == manifest.path && files.len() as i64 == i64::from(manifest.added_files) + i64::from(manifest.existing_files) && rows as i64 == manifest.added_rows + manifest.existing_rows;
+            if !agrees {
+                return;
+            }
+            listed.insert(manifest.path.clone(), files);
+        }
+        self.listed = listed;
+    }
+
+    /// Write the hint and the file list again if the list under its fixed
+    /// name is not this version's: a writer that stopped between a commit
+    /// and its file list left an earlier one there, and a table written
+    /// before there was such a list has none. Says whether it wrote.
+    pub async fn republish(&mut self) -> Result<bool> {
+        let current = get(&self.store, &current_list_key(&self.store)).await?;
+        if current.and_then(|bytes| FileList::decode(&bytes).ok()).is_some_and(|list| readable(list.format) && list.version == self.state.version) {
+            return Ok(false);
+        }
+        self.publish().await;
+        Ok(true)
+    }
+
+    /// After a commit has landed: the hint and the file list, for readers.
+    /// Best effort both, at once. Returns the time the list took and its size.
+    async fn publish(&mut self) -> (u64, u64) {
+        let (store, version) = (self.store.clone(), self.state.version);
+        let list = async {
+            let started = Instant::now();
+            let bytes = match self.put_file_list().await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    eprintln!("the file list of version {version} was not written: {err:#}");
+                    0
+                }
+            };
+            (started.elapsed().as_nanos() as u64, bytes)
+        };
+        let (_, list) = tokio::join!(write_hint(&store, version), list);
+        list
+    }
+
+    /// The data files one manifest of the table lists.
+    pub async fn manifest_files(&self, manifest: &ManifestRef) -> Result<Vec<LiveFile>> {
+        manifest_files(&self.store, &manifest.path, self.options.shape).await
+    }
+
+    /// Put `added` in the place of every file of the `replaced` manifests, in
+    /// one snapshot: the same rows in other files. Retries until it lands,
+    /// and fails if another writer has taken any of those manifests out of
+    /// the table meanwhile. The files replaced stay in the store, where
+    /// earlier snapshots still name them.
+    pub async fn replace(&mut self, replaced: &[(ManifestRef, Vec<LiveFile>)], added: &[DataFile]) -> Result<CommitOutcome> {
+        self.swap(replaced, added, false).await
+    }
+
+    /// Take every file of the `dropped` manifests out of the table in one
+    /// snapshot, and their rows with them: what a table that keeps its rows
+    /// for a time does with those past it. The snapshot lists the files as
+    /// deleted in a manifest of its own, which the next commit leaves out of
+    /// its list, as Iceberg's own writers do. The files stay in the store,
+    /// where earlier snapshots still name them, until those are retired.
+    /// Fails if another writer has taken any of the manifests out of the
+    /// table meanwhile. The table's aggregates end here: what the dropped
+    /// files counted is not known apart from the rest.
+    pub async fn drop_files(&mut self, dropped: &[(ManifestRef, Vec<LiveFile>)]) -> Result<CommitOutcome> {
+        self.swap(dropped, &[], true).await
+    }
+
+    /// [`Table::replace`], and with `dropping` [`Table::drop_files`].
+    async fn swap(&mut self, replaced: &[(ManifestRef, Vec<LiveFile>)], added: &[DataFile], dropping: bool) -> Result<CommitOutcome> {
+        let snapshot_id = new_snapshot_id();
+        let tag = uuid::Uuid::now_v7().simple().to_string();
+        let removed: Vec<(i64, DataFile)> = replaced.iter().flat_map(|(m, files)| files.iter().map(|f| (m.sequence_number, f.as_data_file()))).collect();
+        let (removed_rows, removed_bytes) = removed.iter().fold((0u64, 0u64), |(r, b), (_, f)| (r + f.rows, b + f.size));
+        let (rows, bytes) = added.iter().fold((0u64, 0u64), |(r, b), f| (r + f.rows, b + f.size));
+        if !dropping && rows != removed_rows {
+            bail!("the files to add hold {rows} rows and the files they replace {removed_rows}");
+        }
+        // The files added, those of each lane (`crate::batch::lane`) in a
+        // manifest of their own, as a commit of new rows lists them: what
+        // several merges made is put in together, and a merge takes whole
+        // manifests. The files taken out are listed with the first.
+        let mut lanes: BTreeMap<crate::batch::Lane, Vec<&DataFile>> = BTreeMap::new();
+        for file in added {
+            lanes.entry(crate::batch::lane(&file.path, file.min_ts_ns, file.max_ts_ns)).or_default().push(file);
+        }
+        let mut groups: Vec<Vec<&DataFile>> = lanes.into_values().collect();
+        if groups.is_empty() {
+            groups.push(Vec::new());
+        }
+        let mut put = Vec::with_capacity(groups.len());
+        let mut stores: Vec<BoxFuture<'static, ()>> = Vec::with_capacity(groups.len());
+        for (n, group) in groups.iter().enumerate() {
+            let out: &[(i64, DataFile)] = if n == 0 { &removed } else { &[] };
+            let entries: Vec<(Option<i64>, &DataFile)> = out.iter().map(|(sequence, f)| (Some(*sequence), f)).chain(group.iter().map(|f| (None, *f))).collect();
+            let manifest = encode_manifest_entries(snapshot_id, &entries, self.options.shape, self.options.partition);
+            let days = group.iter().filter_map(|f| f.day).fold(None, |range: Option<(i32, i32)>, day| match range {
+                Some((first, last)) => Some((first.min(day), last.max(day))),
+                None => Some((day, day)),
+            });
+            // The first is named for the commit, as a commit's one manifest was.
+            let manifest_path = match n {
+                0 => manifest_name(&tag, self.writer.as_deref()),
+                _ => manifest_name(&uuid::Uuid::now_v7().simple().to_string(), self.writer.as_deref()),
+            };
+            // What a reader of the manifest finds in it: the files added.
+            let live = decode_manifest(&manifest, self.options.shape).ok().map(Arc::new);
+            let entry = ManifestRef {
+                path: self.store.url_for(&manifest_path),
+                length: manifest.len() as i64,
+                sequence_number: 0,
+                min_sequence_number: 0,
+                added_snapshot_id: snapshot_id,
+                added_files: group.len() as i32,
+                existing_files: 0,
+                deleted_files: out.len() as i32,
+                added_rows: group.iter().map(|f| f.rows).sum::<u64>() as i64,
+                existing_rows: 0,
+                deleted_rows: out.iter().map(|(_, f)| f.rows).sum::<u64>() as i64,
+                days,
+            };
+            let (store, key) = (self.store.clone(), self.store.key(&manifest_path));
+            stores.push(async move { put_retry(&store, &key, manifest).await }.boxed());
+            put.push((entry, true, live));
+        }
+        stream::iter(stores).buffer_unordered(64).collect::<Vec<()>>().await;
+        let gone: Vec<&ManifestRef> = replaced.iter().map(|(m, _)| m).collect();
+        let change = Exchange {
+            operation: if dropping { "delete" } else { "replace" },
+            snapshot_id,
+            tag,
+            put,
+            added: (added.len() as u64, rows, bytes),
+            removed: (removed.len() as u64, removed_rows, removed_bytes),
+            same_rows: !dropping,
+        };
+        self.exchange(&gone, change).await
+    }
+
+    /// Write what the `sources` manifests list again in manifests of at
+    /// most `per` files each, oldest rows first, and put those in their
+    /// place in one snapshot: the same files, listed in fewer manifests.
+    /// Each entry is copied as it was written, under the snapshot and the
+    /// sequence numbers its file was added with, so nothing a manifest
+    /// says of a file is lost. `None` when the sources list no file.
+    ///
+    /// The files `gone` names are taken out of the table by the same
+    /// snapshot, which lists them as deleted: what a table that keeps its
+    /// rows for a time does with those past it that stand beside others in
+    /// a gathered manifest, where [`Table::drop_files`] takes whole
+    /// manifests. The table's aggregates end with them, as they do there.
+    ///
+    /// The files of each manifest written are listed once more in an
+    /// object beside it, see [`FilePart`], before the snapshot is
+    /// committed. Fails if another writer has taken any of the sources out
+    /// of the table meanwhile.
+    pub async fn regather(&mut self, sources: &[ManifestRef], per: usize, gone: &(dyn Fn(&LiveFile) -> bool + Send + Sync)) -> Result<Option<CommitOutcome>> {
+        let (snapshot_id, tag) = (new_snapshot_id(), uuid::Uuid::now_v7().simple().to_string());
+        let (shape, partition) = (self.options.shape, self.options.partition);
+        let mut fetches: Vec<BoxFuture<'static, Result<Bytes>>> = Vec::with_capacity(sources.len());
+        for source in sources {
+            let (store, path) = (self.store.clone(), source.path.clone());
+            fetches.push(
+                async move {
+                    let relative = inside(&store, &path)?;
+                    get_patiently(&store, &store.key(&relative)).await?.with_context(|| format!("manifest {path} is missing"))
+                }
+                .boxed(),
+            );
+        }
+        let fetched: Vec<Bytes> = stream::iter(fetches).buffered(64).try_collect().await?;
+        let mut entries: Vec<(Kept<'_>, LiveFile)> = Vec::new();
+        for (source, bytes) in sources.iter().zip(&fetched) {
+            let (indexed, listed) = manifest_entries(&read_container(bytes)?, shape)?;
+            for entry in listed {
+                // An entry that added its file left its numbers to the list.
+                let kept = Kept {
+                    snapshot: entry.snapshot.unwrap_or(source.added_snapshot_id),
+                    sequence: entry.sequence.unwrap_or(source.sequence_number),
+                    file_sequence: entry.file_sequence.unwrap_or(source.sequence_number),
+                    data: entry.data,
+                    indexed,
+                    gone: gone(&entry.file),
+                };
+                entries.push((kept, entry.file));
+            }
+        }
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        entries.sort_by(|(_, a), (_, b)| (a.day, a.min_ts_ns, &a.path).cmp(&(b.day, b.min_ts_ns, &b.path)));
+        let (stay, leave): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(entry, _)| !entry.gone);
+        let removed = leave.iter().fold((0u64, 0u64, 0u64), |(files, rows, bytes), (_, f)| (files + 1, rows + f.rows, bytes + f.size));
+        let mut groups: Vec<Vec<(Kept<'_>, LiveFile)>> = Vec::new();
+        let mut stay = stay.into_iter().peekable();
+        while stay.peek().is_some() {
+            groups.push(stay.by_ref().take(per.max(1)).collect());
+        }
+        if groups.is_empty() {
+            groups.push(Vec::new());
+        }
+        // The files taken out are listed with the first manifest written.
+        let mut leave = Some(leave);
+        let mut put = Vec::with_capacity(groups.len());
+        let mut stores: Vec<BoxFuture<'static, ()>> = Vec::with_capacity(groups.len());
+        for (n, group) in groups.into_iter().enumerate() {
+            let out = leave.take().unwrap_or_default();
+            let all: Vec<&Kept<'_>> = group.iter().chain(&out).map(|(entry, _)| entry).collect();
+            let manifest = encode_gathered(snapshot_id, &all, shape, partition);
+            let days = group.iter().chain(&out).filter_map(|(_, f)| f.day).fold(None, |range: Option<(i32, i32)>, day| match range {
+                Some((first, last)) => Some((first.min(day), last.max(day))),
+                None => Some((day, day)),
+            });
+            let entry = ManifestRef {
+                path: String::new(),
+                length: manifest.len() as i64,
+                sequence_number: 0,
+                min_sequence_number: all.iter().map(|entry| entry.sequence).min().unwrap_or(0),
+                added_snapshot_id: snapshot_id,
+                added_files: 0,
+                existing_files: group.len() as i32,
+                deleted_files: out.len() as i32,
+                added_rows: 0,
+                existing_rows: group.iter().map(|(_, f)| f.rows).sum::<u64>() as i64,
+                deleted_rows: out.iter().map(|(_, f)| f.rows).sum::<u64>() as i64,
+                days,
+            };
+            let files: Vec<LiveFile> = group.into_iter().map(|(_, file)| file).collect();
+            let path = gathered_name(&tag, n);
+            let part = FilePart { format: FILE_LIST_FORMAT, files: files.iter().map(|f| ListedFile::of(&self.store, f)).collect() }.encode()?;
+            let (store, manifest_key, part_key) = (self.store.clone(), self.store.key(&path), self.store.key(&part_name(&path).expect("the name of a gathered manifest")));
+            stores.push(
+                async move {
+                    tokio::join!(put_retry(&store, &manifest_key, manifest), put_retry(&store, &part_key, part));
+                }
+                .boxed(),
+            );
+            put.push((ManifestRef { path: self.store.url_for(&path), ..entry }, false, Some(Arc::new(files))));
+        }
+        stream::iter(stores).buffer_unordered(16).collect::<Vec<()>>().await;
+        let gone: Vec<&ManifestRef> = sources.iter().collect();
+        let change = Exchange { operation: if removed.0 > 0 { "delete" } else { "replace" }, snapshot_id, tag, put, added: (0, 0, 0), removed, same_rows: removed.0 == 0 };
+        self.exchange(&gone, change).await.map(Some)
+    }
+
+    /// Commit a snapshot that has the manifests of `change` where those of
+    /// `gone` stood. Retries until it lands, and fails if another writer
+    /// has taken any of `gone` out of the table meanwhile.
+    async fn exchange(&mut self, gone: &[&ManifestRef], change: Exchange) -> Result<CommitOutcome> {
+        let Exchange { operation, snapshot_id, tag, put, added: (added_files, rows, bytes), removed: (removed_files, removed_rows, removed_bytes), same_rows } = change;
+        self.catch_up().await;
+        let mut conflicts = 0u32;
+        let mut aggregate_ns = 0u64;
+        loop {
+            let base = &self.state;
+            if let Some(gone) = gone.iter().find(|m| !base.manifests.iter().any(|b| b.path == m.path)) {
+                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
+                bail!("manifest {} is no longer part of the table: another writer has replaced its files", gone.path);
+            }
+            let sequence_number = base.i64_field("last-sequence-number") + 1;
+            let parent = base.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64());
+            let timestamp = now_ms().max(base.i64_field("last-updated-ms") + 1);
+
+            // What is put in stands where the first of the manifests it
+            // replaces stood, so the list keeps the order of the commits.
+            let leaving: HashSet<&str> = gone.iter().map(|m| m.path.as_str()).collect();
+            let place = base.manifests.iter().filter(|b| !spent(b)).take_while(|b| !leaving.contains(b.path.as_str())).count();
+            let mut manifests: Vec<ManifestRef> = base.manifests.iter().filter(|b| !spent(b) && !leaving.contains(b.path.as_str())).cloned().collect();
+            let entries = put.iter().map(|(entry, own, _)| ManifestRef { sequence_number, min_sequence_number: if *own { sequence_number } else { entry.min_sequence_number }, ..entry.clone() });
+            manifests.splice(place..place, entries);
+            let list_path = format!("metadata/snap-{snapshot_id}-{conflicts}-{tag}.avro");
+            let list = encode_manifest_list(snapshot_id, parent, sequence_number, &manifests);
+            let list_bytes = list.len() as u64;
+            // Stored at once with the aggregates below: the time between
+            // reading a version and putting the next is the time another
+            // writer has to take it.
+            let list_key = self.store.key(&list_path);
+            let list_put = put_retry(&self.store, &list_key, list);
+
+            let mut snapshot = json!({
+                "snapshot-id": snapshot_id,
+                "sequence-number": sequence_number,
+                "timestamp-ms": timestamp,
+                "manifest-list": self.store.url_for(&list_path),
+                "summary": {
+                    "operation": operation,
+                    "added-data-files": added_files.to_string(),
+                    "deleted-data-files": removed_files.to_string(),
+                    "added-records": rows.to_string(),
+                    "deleted-records": removed_rows.to_string(),
+                    "added-files-size": bytes.to_string(),
+                    "removed-files-size": removed_bytes.to_string(),
+                    "total-data-files": (base.total("total-data-files") + added_files).saturating_sub(removed_files).to_string(),
+                    "total-records": (base.total("total-records") + rows).saturating_sub(removed_rows).to_string(),
+                    "total-files-size": (base.total("total-files-size") + bytes).saturating_sub(removed_bytes).to_string(),
+                    "total-delete-files": "0",
+                    "total-position-deletes": "0",
+                    "total-equality-deletes": "0",
+                },
+                "schema-id": 0,
+            });
+            if let Some(parent) = parent {
+                snapshot["parent-snapshot-id"] = json!(parent);
+            }
+
+            // Where the rows are the same the table's aggregates are, but
+            // for the number of files: written again under this snapshot's
+            // name. Rows that are dropped end them.
+            let started = std::time::Instant::now();
+            let mut aggregate_bytes = 0u64;
+            let aggregates = base.aggregates.clone().filter(|_| same_rows).map(|mut aggregates| {
+                aggregates.files = (aggregates.files + added_files).saturating_sub(removed_files);
+                aggregates
+            });
+            match &aggregates {
+                Some(aggregates) => {
+                    let path = format!("metadata/agg-{snapshot_id}-{conflicts}-{tag}.json");
+                    let body = aggregates.to_json(snapshot_id, sequence_number);
+                    aggregate_bytes = body.len() as u64;
+                    let key = self.store.key(&path);
+                    let stored = async {
+                        put_retry(&self.store, &key, body).await;
+                        started.elapsed().as_nanos() as u64
+                    };
+                    let ((), spent) = tokio::join!(list_put, stored);
+                    aggregate_ns += spent;
+                    snapshot["summary"][SUMMARY_KEY] = json!(self.store.url_for(&path));
+                }
+                None => {
+                    aggregate_ns += started.elapsed().as_nanos() as u64;
+                    list_put.await;
+                }
+            }
+
+            let mut doc = base.doc.clone();
+            doc["last-sequence-number"] = json!(sequence_number);
+            doc["last-updated-ms"] = json!(timestamp);
+            doc["current-snapshot-id"] = json!(snapshot_id);
+            doc["refs"] = json!({"main": {"snapshot-id": snapshot_id, "type": "branch"}});
+            push_bounded(&mut doc["snapshots"], snapshot, KEEP_SNAPSHOTS);
+            push_bounded(&mut doc["snapshot-log"], json!({"timestamp-ms": timestamp, "snapshot-id": snapshot_id}), KEEP_SNAPSHOTS);
+            push_bounded(
+                &mut doc["metadata-log"],
+                json!({
+                    "timestamp-ms": base.i64_field("last-updated-ms"),
+                    "metadata-file": base.metadata_url(&self.store),
+                }),
+                KEEP_METADATA_LOG,
+            );
+            if let Some(keep_ms) = self.keep_ms {
+                drop_superseded(&mut doc, timestamp - keep_ms);
+            }
+
+            let version = base.version + 1;
+            let body = doc.to_string().into_bytes();
+            let metadata_bytes = body.len() as u64;
+            let mut again = TriedAgain::default();
+            let landed = loop {
+                match put_version(&self.store, base.location.as_deref(), version, body.clone()).await {
+                    Ok(landed) => break landed,
+                    Err(err) => {
+                        again.say(format_args!("commit of metadata version {version}"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            let outcome = CommitOutcome { version, snapshot_id, conflicts, aggregate_ns, aggregate_bytes, statistics_ns: 0, statistics_bytes: 0, metadata_bytes, list_bytes, file_list_ns: 0, file_list_bytes: 0 };
+            if landed.landed {
+                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
+                for (entry, _, live) in &put {
+                    let Some(live) = live else { continue };
+                    self.listed.insert(entry.path.clone(), live.clone());
+                    if is_gathered(&entry.path) {
+                        gathered_cache().lock().expect("gathered files").insert(entry.path.clone(), live.clone());
+                    }
+                }
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
+                return Ok(CommitOutcome { file_list_ns, file_list_bytes, ..outcome });
+            }
+
+            // Version taken. Reload and see who took it.
+            let mut again = TriedAgain::default();
+            let latest = loop {
+                match Self::load_latest(&self.store, Some(version)).await {
+                    Ok(Some(state)) => break state,
+                    Ok(None) => bail!("metadata version {version} exists but cannot be read"),
+                    Err(err) => {
+                        again.say(format_args!("reload of table metadata"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            let ours = latest.has_snapshot(snapshot_id);
+            self.state = latest;
+            if ours {
+                // Our own put landed and only its response was lost.
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
+                return Ok(CommitOutcome { version: self.state.version, file_list_ns, file_list_bytes, ..outcome });
+            }
+            // Nothing names what this attempt stored for itself. It is
+            // deleted once the commit has landed, so that the next attempt
+            // is not kept from the version it aims for.
+            conflicts += 1;
+            self.looks = LOOKS_AFTER_ANOTHER;
+        }
+    }
+
+    /// The aggregates of the current snapshot, when it has any.
+    pub fn aggregates(&self) -> Option<&TableAggregates> {
+        self.state.aggregates.as_ref()
+    }
+
+    /// Add `files` to the table in one snapshot. Retries until it lands.
+    ///
+    /// `delta` is the aggregates of exactly these files. When it is given and
+    /// the table's aggregates cover every earlier file, the new snapshot names
+    /// an object holding the aggregates of the whole table as of that
+    /// snapshot. A commit without a delta ends that for the table: its rows
+    /// would be missing from every later total.
+    pub async fn append(&mut self, files: &[DataFile], delta: Option<&TableAggregates>) -> Result<CommitOutcome> {
+        self.append_logged(files, delta, None).await
+    }
+
+    /// [`Table::append`], with what the commit says of its writer's
+    /// write-ahead log: `log` is the log's name and a record of the segments
+    /// whose rows these files hold ([`crate::wal::record`]). It is set as a
+    /// property of the table in the version that adds the files, in the
+    /// place of what the log's last commit said, so the two are in the table
+    /// together or not at all.
+    pub async fn append_logged(&mut self, files: &[DataFile], delta: Option<&TableAggregates>, log: Option<(&str, &str)>) -> Result<CommitOutcome> {
+        let snapshot_id = new_snapshot_id();
+        let tag = uuid::Uuid::now_v7().simple().to_string();
+        let (rows, bytes) = files.iter().fold((0u64, 0u64), |(r, b), f| (r + f.rows, b + f.size));
+
+        // The manifest names only our files and our snapshot id, so it is
+        // written once and shared by every attempt.
+        // The files of each lane (`crate::batch::lane`) are listed in a
+        // manifest of their own: a merge takes whole manifests, and late
+        // files are merged with one another only, those of one day with
+        // those of that day where late rows are folded into their days.
+        let mut lanes: BTreeMap<crate::batch::Lane, Vec<(Option<i64>, &DataFile)>> = BTreeMap::new();
+        for file in files {
+            lanes.entry(crate::batch::lane(&file.path, file.min_ts_ns, file.max_ts_ns)).or_default().push((None, file));
+        }
+        let mut groups: Vec<Vec<(Option<i64>, &DataFile)>> = lanes.into_values().collect();
+        if let Some(every) = self.apart {
+            groups = groups.into_iter().flat_map(|group| group.chunks(every).map(<[_]>::to_vec).collect::<Vec<_>>()).collect();
+        }
+        if groups.is_empty() {
+            groups.push(Vec::new());
+        }
+        let mut written: Vec<(ManifestRef, Option<Arc<Vec<LiveFile>>>)> = Vec::with_capacity(groups.len());
+        // Stored together: a commit has one manifest, and more when rows
+        // came late. Futures that own what they use, as in `list_files`.
+        let mut puts: Vec<BoxFuture<'static, ()>> = Vec::with_capacity(groups.len());
+        for (n, group) in groups.iter().enumerate() {
+            let manifest = encode_manifest_entries(snapshot_id, group, self.options.shape, self.options.partition);
+            let days = group.iter().filter_map(|(_, f)| f.day).fold(None, |range: Option<(i32, i32)>, day| match range {
+                Some((first, last)) => Some((first.min(day), last.max(day))),
+                None => Some((day, day)),
+            });
+            // The first is named for the commit, as a commit's one manifest was.
+            let manifest_path = match n {
+                0 => manifest_name(&tag, self.writer.as_deref()),
+                _ => manifest_name(&uuid::Uuid::now_v7().simple().to_string(), self.writer.as_deref()),
+            };
+            // What a reader of the manifest finds in it.
+            let live = decode_manifest(&manifest, self.options.shape).ok().map(Arc::new);
+            let listed = ManifestRef {
+                path: self.store.url_for(&manifest_path),
+                length: manifest.len() as i64,
+                // The commit's, which each attempt fills in.
+                sequence_number: 0,
+                min_sequence_number: 0,
+                added_snapshot_id: snapshot_id,
+                added_files: group.len() as i32,
+                existing_files: 0,
+                deleted_files: 0,
+                added_rows: group.iter().map(|(_, f)| f.rows).sum::<u64>() as i64,
+                existing_rows: 0,
+                deleted_rows: 0,
+                days,
+            };
+            let (store, key) = (self.store.clone(), self.store.key(&manifest_path));
+            puts.push(async move { put_retry(&store, &key, manifest).await }.boxed());
+            written.push((listed, live));
+        }
+        stream::iter(puts).buffer_unordered(64).collect::<Vec<()>>().await;
+
+        // siglake 0.5 finds an index only through the table's statistics list,
+        // which holds one Puffin file per snapshot: the index of every file
+        // of this commit goes into one object. It names our snapshot id and
+        // our files only, so it too is written once. The sequence number in
+        // its footer is the first attempt's; nothing reads it from there.
+        let statistics = if files.iter().any(|f| f.index_blob.is_some()) {
+            let started = std::time::Instant::now();
+            let entries = files.iter().filter_map(|f| f.index_blob.as_ref().map(|(bytes, rows)| (f.path.as_str(), &bytes[..], *rows)));
+            let puffin = crate::index::statistics_puffin(snapshot_id, self.state.i64_field("last-sequence-number") + 1, entries)?;
+            let path = format!("metadata/siglake-index-{}.puffin", uuid::Uuid::now_v7());
+            let (size, footer_bytes, blobs) = (puffin.file.len(), puffin.footer_bytes, puffin.blobs);
+            put_large_retry(&self.store, &self.store.key(&path), Bytes::from(puffin.file)).await;
+            Some((path, size, footer_bytes, blobs, started.elapsed().as_nanos() as u64))
+        } else {
+            None
+        };
+
+        self.catch_up().await;
+        let mut conflicts = 0u32;
+        let mut aggregate_ns = 0u64;
+        loop {
+            let base = &self.state;
+            let sequence_number = base.i64_field("last-sequence-number") + 1;
+            let parent = base.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64());
+            let timestamp = now_ms().max(base.i64_field("last-updated-ms") + 1);
+
+            let mut manifests: Vec<ManifestRef> = base.manifests.iter().filter(|m| !spent(m)).cloned().collect();
+            manifests.extend(written.iter().map(|(listed, _)| ManifestRef { sequence_number, min_sequence_number: sequence_number, ..listed.clone() }));
+            let list_path = format!("metadata/snap-{snapshot_id}-{conflicts}-{tag}.avro");
+            let list = encode_manifest_list(snapshot_id, parent, sequence_number, &manifests);
+            let list_bytes = list.len() as u64;
+            // Stored at once with the aggregates below: the time between
+            // reading a version and putting the next is the time another
+            // writer has to take it.
+            let list_key = self.store.key(&list_path);
+            let list_put = put_retry(&self.store, &list_key, list);
+
+            let mut snapshot = json!({
+                "snapshot-id": snapshot_id,
+                "sequence-number": sequence_number,
+                "timestamp-ms": timestamp,
+                "manifest-list": self.store.url_for(&list_path),
+                "summary": {
+                    "operation": "append",
+                    "added-data-files": files.len().to_string(),
+                    "added-records": rows.to_string(),
+                    "added-files-size": bytes.to_string(),
+                    "total-data-files": (base.total("total-data-files") + files.len() as u64).to_string(),
+                    "total-records": (base.total("total-records") + rows).to_string(),
+                    "total-files-size": (base.total("total-files-size") + bytes).to_string(),
+                    "total-delete-files": "0",
+                    "total-position-deletes": "0",
+                    "total-equality-deletes": "0",
+                },
+                "schema-id": 0,
+            });
+            if let Some(parent) = parent {
+                snapshot["parent-snapshot-id"] = json!(parent);
+            }
+
+            // The whole table's aggregates as of this snapshot: the winner's
+            // plus ours. Written under a new name on every attempt, so the
+            // object a snapshot names never changes.
+            let started = std::time::Instant::now();
+            let aggregates = match (delta, parent, &base.aggregates) {
+                (Some(delta), None, _) => Some(delta.clone()),
+                (Some(delta), Some(_), Some(table)) => {
+                    let mut merged = table.clone();
+                    merged.merge(delta);
+                    Some(merged)
+                }
+                _ => None,
+            };
+            let mut aggregate_bytes = 0u64;
+            match &aggregates {
+                Some(aggregates) => {
+                    let path = format!("metadata/agg-{snapshot_id}-{conflicts}-{tag}.json");
+                    let body = aggregates.to_json(snapshot_id, sequence_number);
+                    aggregate_bytes = body.len() as u64;
+                    let key = self.store.key(&path);
+                    let stored = async {
+                        put_retry(&self.store, &key, body).await;
+                        started.elapsed().as_nanos() as u64
+                    };
+                    let ((), spent) = tokio::join!(list_put, stored);
+                    aggregate_ns += spent;
+                    snapshot["summary"][SUMMARY_KEY] = json!(self.store.url_for(&path));
+                }
+                None => {
+                    aggregate_ns += started.elapsed().as_nanos() as u64;
+                    list_put.await;
+                }
+            }
+
+            let mut doc = base.doc.clone();
+            if let Some((log, record)) = log {
+                if !doc["properties"].is_object() {
+                    doc["properties"] = json!({});
+                }
+                let properties = doc["properties"].as_object_mut().expect("an object");
+                // A log that has said nothing for this long went with its server.
+                let oldest = timestamp - LOG_RECORD_KEEP_MS;
+                properties.retain(|name, value| {
+                    let at = value.as_str().and_then(|record| record.split_once('|')?.0.parse::<i64>().ok());
+                    !name.starts_with(LOG_PROPERTY) || at.map_or(true, |at| at >= oldest)
+                });
+                properties.insert(format!("{LOG_PROPERTY}{log}"), json!(record));
+            }
+            if let Some((path, size, footer_bytes, blobs, _)) = &statistics {
+                let mut blobs = blobs.clone();
+                for blob in &mut blobs {
+                    blob["sequence-number"] = json!(sequence_number);
+                }
+                if !doc["statistics"].is_array() {
+                    doc["statistics"] = json!([]);
+                }
+                doc["statistics"].as_array_mut().expect("just made an array").push(json!({
+                    "snapshot-id": snapshot_id,
+                    "statistics-path": self.store.url_for(path),
+                    "file-size-in-bytes": size,
+                    "file-footer-size-in-bytes": footer_bytes,
+                    "blob-metadata": blobs,
+                }));
+            }
+            doc["last-sequence-number"] = json!(sequence_number);
+            doc["last-updated-ms"] = json!(timestamp);
+            doc["current-snapshot-id"] = json!(snapshot_id);
+            doc["refs"] = json!({"main": {"snapshot-id": snapshot_id, "type": "branch"}});
+            push_bounded(&mut doc["snapshots"], snapshot, KEEP_SNAPSHOTS);
+            push_bounded(&mut doc["snapshot-log"], json!({"timestamp-ms": timestamp, "snapshot-id": snapshot_id}), KEEP_SNAPSHOTS);
+            push_bounded(
+                &mut doc["metadata-log"],
+                json!({
+                    "timestamp-ms": base.i64_field("last-updated-ms"),
+                    "metadata-file": base.metadata_url(&self.store),
+                }),
+                KEEP_METADATA_LOG,
+            );
+            if let Some(keep_ms) = self.keep_ms {
+                drop_superseded(&mut doc, timestamp - keep_ms);
+            }
+
+            let version = base.version + 1;
+            let body = doc.to_string().into_bytes();
+            let metadata_bytes = body.len() as u64;
+            let (statistics_ns, statistics_bytes) = statistics.as_ref().map_or((0, 0), |s| (s.4, s.1 as u64));
+            let mut again = TriedAgain::default();
+            let landed = loop {
+                match put_version(&self.store, base.location.as_deref(), version, body.clone()).await {
+                    Ok(landed) => break landed,
+                    Err(err) => {
+                        again.say(format_args!("commit of metadata version {version}"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            if landed.landed {
+                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };
+                for (listed, live) in &written {
+                    if let Some(live) = live {
+                        self.listed.insert(listed.path.clone(), live.clone());
+                    }
+                }
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
+                return Ok(CommitOutcome { version, snapshot_id, conflicts, aggregate_ns, aggregate_bytes, statistics_ns, statistics_bytes, metadata_bytes, list_bytes, file_list_ns, file_list_bytes });
+            }
+
+            // Version taken. Reload and see who took it.
+            let mut again = TriedAgain::default();
+            let latest = loop {
+                match Self::load_latest(&self.store, Some(version)).await {
+                    Ok(Some(state)) => break state,
+                    Ok(None) => bail!("metadata version {version} exists but cannot be read"),
+                    Err(err) => {
+                        again.say(format_args!("reload of table metadata"), &err);
+                        tokio::time::sleep(TriedAgain::EVERY).await;
+                    }
+                }
+            };
+            let ours = latest.has_snapshot(snapshot_id);
+            self.state = latest;
+            if ours {
+                // Our own put landed and only its response was lost.
+                let (file_list_ns, file_list_bytes) = self.publish().await;
+                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
+                return Ok(CommitOutcome { version: self.state.version, snapshot_id, conflicts, aggregate_ns, aggregate_bytes, statistics_ns, statistics_bytes, metadata_bytes, list_bytes, file_list_ns, file_list_bytes });
+            }
+            // Nothing names what this attempt stored for itself. It is
+            // deleted once the commit has landed, so that the next attempt
+            // is not kept from the version it aims for.
+            conflicts += 1;
+            self.looks = LOOKS_AFTER_ANOTHER;
+        }
+    }
+}
+
+/// The data files the manifest at `path` lists.
+async fn manifest_files(store: &Store, path: &str, shape: Shape) -> Result<Vec<LiveFile>> {
+    let relative = path.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{path} is outside the table location"))?;
+    let bytes = get(store, &store.key(relative)).await?.with_context(|| format!("manifest {path} is missing"))?;
+    decode_manifest(&bytes, shape)
+}
+
+/// A commit, or a reload after one, that failed and is tried again until
+/// it is made: said the first time and then once a minute. A catalog that
+/// is away for an hour fails seven thousand times, for each table.
+#[derive(Default)]
+struct TriedAgain(u32);
+
+impl TriedAgain {
+    const EVERY: Duration = Duration::from_millis(500);
+
+    fn say(&mut self, what: std::fmt::Arguments<'_>, err: &anyhow::Error) {
+        match self.0 {
+            0 => eprintln!("{what} failed, and is tried again each half second: {err:#}"),
+            tries if tries % 120 == 0 => eprintln!("{what} has failed for {} s, and is still tried: {err:#}", tries / 2),
+            _ => {}
+        }
+        self.0 += 1;
+    }
+}
+
+fn push_bounded(list: &mut Value, item: Value, keep: usize) {
+    if !list.is_array() {
+        *list = json!([]);
+    }
+    let items = list.as_array_mut().expect("just made an array");
+    items.push(item);
+    if items.len() > keep {
+        let excess = items.len() - keep;
+        items.drain(..excess);
+    }
+}
+
+/// Take out of a metadata document every snapshot that another took the
+/// place of before `cutoff_ms`, and every line of the metadata log whose
+/// file another took the place of before then. The current snapshot stays
+/// whatever its age. Returns the number of snapshots taken out.
+fn drop_superseded(doc: &mut Value, cutoff_ms: i64) -> usize {
+    let current = doc.get("current-snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
+    let updated = doc.get("last-updated-ms").and_then(Value::as_i64).unwrap_or(i64::MAX);
+    // Both lists are in the order they were written: an entry was
+    // superseded when the one after it was made, and the last at `last`.
+    let superseded = |items: &[Value], last: i64| -> Vec<bool> {
+        (0..items.len())
+            .map(|i| items.get(i + 1).map_or(last, |next| next.get("timestamp-ms").and_then(Value::as_i64).unwrap_or(i64::MAX)) < cutoff_ms)
+            .collect()
+    };
+    let mut gone: HashSet<i64> = HashSet::new();
+    if let Some(snapshots) = doc.get("snapshots").and_then(Value::as_array) {
+        for (snapshot, old) in snapshots.iter().zip(superseded(snapshots, i64::MAX)) {
+            let id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
+            if old && id != current {
+                gone.insert(id);
+            }
+        }
+    }
+    if !gone.is_empty() {
+        for key in ["snapshots", "snapshot-log"] {
+            if let Some(items) = doc.get_mut(key).and_then(Value::as_array_mut) {
+                items.retain(|item| !item.get("snapshot-id").and_then(Value::as_i64).is_some_and(|id| gone.contains(&id)));
+            }
+        }
+    }
+    if let Some(log) = doc.get_mut("metadata-log").and_then(Value::as_array_mut) {
+        let mut old = superseded(log, updated).into_iter();
+        log.retain(|_| !old.next().unwrap_or(false));
+    }
+    gone.len()
+}
+
+/// The metadata versions of the table that are in the store, oldest first.
+pub async fn versions(store: &Store) -> Result<Vec<u64>> {
+    if let Some(pointer) = &store.pointer {
+        return lineage(store, pointer).await;
+    }
+    let prefix = store.key("metadata");
+    let listed: Vec<_> = store.store.list(Some(&prefix)).try_collect().await.context("list table metadata")?;
+    let mut versions: Vec<u64> = listed.iter().filter_map(|o| o.location.filename()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse::<u64>().ok()).collect();
+    versions.sort_unstable();
+    Ok(versions)
+}
+
+/// What an object the table names is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    Data,
+    Index,
+    /// A manifest, a manifest list, an aggregates object, or the gathered
+    /// index files of a commit.
+    Metadata,
+}
+
+/// One metadata version of the table and what its current snapshot needs in
+/// the store, for the upkeep that takes old versions away.
+#[derive(Debug, Clone)]
+pub struct VersionRefs {
+    pub version: u64,
+    /// When the version was written.
+    pub written_ms: i64,
+    /// Its current snapshot: -1 when it has none.
+    pub snapshot_id: i64,
+    /// The snapshots its metadata names, in the order they were made, each
+    /// with the time it was made.
+    pub snapshots: Vec<(i64, i64)>,
+    /// Every object under the table's location that the current snapshot
+    /// needs, by its path relative to the location: what it is, and the
+    /// size the table records for it, zero where it records none. The
+    /// version's own metadata and file list are not among them.
+    pub objects: HashMap<String, (RefKind, u64)>,
+    /// Some of what the version names is not in the store, so `objects`
+    /// is short of it.
+    pub partial: bool,
+    /// The gathered manifests the snapshot has, by their paths relative to
+    /// the location. Each is among `objects`, and so is the list of its
+    /// files beside it; the files themselves are not, see
+    /// [`gathered_refs`]. A gathered manifest never changes, so two
+    /// versions that both have one both name every file of it.
+    pub gathered: Vec<String>,
+}
+
+/// The data files the gathered manifest at `path`, relative to the table's
+/// location, lists and their indexes, as [`VersionRefs::objects`] has the
+/// other files of a version. `None` when the manifest is not in the store.
+pub async fn gathered_refs(store: &Store, shape: Shape, path: &str) -> Result<Option<Vec<(String, RefKind, u64)>>> {
+    let Some(files) = gathered_files(store, &store.url_for(path), shape).await? else { return Ok(None) };
+    let inside = |url: &str| -> Option<String> { Some(shorten(store, url)).filter(|path| !path.contains("://")) };
+    let mut named = Vec::with_capacity(files.len() * 2);
+    for file in files.iter() {
+        if let Some(path) = inside(&file.path) {
+            named.push((path, RefKind::Data, file.size));
+        }
+        if let Some(index) = &file.index {
+            if let Some(path) = inside(&index.path) {
+                named.push((path, RefKind::Index, index.size));
+            }
+        }
+    }
+    Ok(Some(named))
+}
+
+/// Read version `version` of the table: `None` when the store has no such
+/// version. With `objects` false only the metadata is read, and `objects`
+/// is left empty.
+pub async fn version_refs(store: &Store, shape: Shape, version: u64, objects: bool) -> Result<Option<VersionRefs>> {
+    let key = match &store.pointer {
+        // Under a catalog a version's file is known once [`versions`] has
+        // walked back to it.
+        Some(pointer) => match pointer.file(version) {
+            Some(relative) => store.key(&relative),
+            None => return Ok(None),
+        },
+        None => Table::metadata_key(store, version),
+    };
+    let Some(bytes) = get(store, &key).await? else { return Ok(None) };
+    let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse metadata version {version}"))?;
+    let state = TableState { version, doc, manifests: Vec::new(), aggregates: None, location: None };
+    let snapshots = state
+        .doc
+        .get("snapshots")
+        .and_then(Value::as_array)
+        .map(|all| all.iter().map(|s| (s["snapshot-id"].as_i64().unwrap_or(-1), s["timestamp-ms"].as_i64().unwrap_or(0))).collect())
+        .unwrap_or_default();
+    let mut refs = VersionRefs { version, written_ms: state.i64_field("last-updated-ms"), snapshot_id: -1, snapshots, objects: HashMap::new(), partial: false, gathered: Vec::new() };
+    let Some(snapshot) = state.current_snapshot() else { return Ok(Some(refs)) };
+    refs.snapshot_id = snapshot.get("snapshot-id").and_then(Value::as_i64).unwrap_or(-1);
+    if !objects {
+        return Ok(Some(refs));
+    }
+    // A location under the table's own, relative to it. What lies outside
+    // is not the table's to keep or to delete.
+    let inside = |url: &str| -> Option<String> { Some(shorten(store, url)).filter(|path| !path.contains("://")) };
+    let list = snapshot.get("manifest-list").and_then(Value::as_str).context("snapshot without a manifest list")?;
+    let list_path = inside(list).with_context(|| format!("{list} is outside the table location"))?;
+    refs.objects.insert(list_path.clone(), (RefKind::Metadata, 0));
+    if let Some(path) = snapshot.get("summary").and_then(|summary| summary.get(SUMMARY_KEY)).and_then(Value::as_str).and_then(inside) {
+        refs.objects.insert(path, (RefKind::Metadata, 0));
+    }
+    // The index files gathered commit by commit are named by the table for
+    // as long as it lives, not by one snapshot.
+    for entry in state.doc.get("statistics").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+        if let Some(path) = entry.get("statistics-path").and_then(Value::as_str).and_then(inside) {
+            refs.objects.insert(path, (RefKind::Metadata, entry.get("file-size-in-bytes").and_then(Value::as_u64).unwrap_or(0)));
+        }
+    }
+
+    // The term packs the version names.
+    for pack in term_packs(&state.doc) {
+        if !pack.path.contains("://") {
+            refs.objects.insert(pack.path, (RefKind::Index, pack.size));
+        }
+    }
+
+    // The version's file list says it all in one object, when it is there
+    // and is this version's.
+    if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
+        if let Ok(list) = FileList::decode(&bytes) {
+            if readable(list.format) && list.version == version && list.snapshot_id == refs.snapshot_id {
+                for manifest in list.manifests {
+                    if let Some(path) = inside(&manifest.path) {
+                        if let Some(part) = part_name(&path) {
+                            refs.objects.insert(part, (RefKind::Metadata, 0));
+                            refs.gathered.push(path.clone());
+                        }
+                        refs.objects.insert(path, (RefKind::Metadata, 0));
+                    }
+                    for file in manifest.files {
+                        if let Some(path) = inside(&file.path) {
+                            refs.objects.insert(path, (RefKind::Data, file.size));
+                        }
+                        if let Some(ListedIndex::Sized(index, size) | ListedIndex::Tailed(index, size, _)) = file.index {
+                            if let Some(path) = inside(&index) {
+                                refs.objects.insert(path, (RefKind::Index, size));
+                            }
+                        }
+                    }
+                }
+                return Ok(Some(refs));
+            }
+        }
+    }
+
+    // Otherwise the manifests do. One that is gone leaves the answer short.
+    let Some(bytes) = get(store, &store.key(&list_path)).await? else {
+        refs.partial = true;
+        return Ok(Some(refs));
+    };
+    let manifests = decode_manifest_list(&bytes)?;
+    let mut fetches: Vec<BoxFuture<'static, Result<Option<Vec<LiveFile>>>>> = Vec::with_capacity(manifests.len());
+    for manifest in &manifests {
+        let Some(path) = inside(&manifest.path) else { continue };
+        refs.objects.insert(path.clone(), (RefKind::Metadata, manifest.length.max(0) as u64));
+        if let Some(part) = part_name(&path) {
+            refs.objects.insert(part, (RefKind::Metadata, 0));
+            refs.gathered.push(path);
+            continue;
+        }
+        let store = store.clone();
+        fetches.push(
+            async move {
+                match get(&store, &store.key(&path)).await? {
+                    Some(bytes) => decode_manifest(&bytes, shape).map(Some),
+                    None => Ok(None),
+                }
+            }
+            .boxed(),
+        );
+    }
+    let fetched: Vec<Option<Vec<LiveFile>>> = stream::iter(fetches).buffered(64).try_collect().await?;
+    for files in fetched {
+        let Some(files) = files else {
+            refs.partial = true;
+            continue;
+        };
+        for file in files {
+            if let Some(path) = inside(&file.path) {
+                refs.objects.insert(path, (RefKind::Data, file.size));
+            }
+            if let Some(index) = file.index {
+                if let Some(path) = inside(&index.path) {
+                    refs.objects.insert(path, (RefKind::Index, index.size));
+                }
+            }
+        }
+    }
+    Ok(Some(refs))
+}
+
+/// A version's own two objects, relative to the table's location: its
+/// metadata and its file list.
+pub fn version_objects(store: &Store, version: u64) -> (String, String) {
+    let metadata = store.pointer.as_ref().and_then(|pointer| pointer.file(version)).unwrap_or_else(|| format!("metadata/v{version}.metadata.json"));
+    (metadata, format!("metadata/v{version}.files.json.zst"))
+}
+
+/// The versions of a table kept in a catalog whose metadata the store still
+/// holds, oldest first: the one the catalog names and those that led to it,
+/// each named by the metadata log of a later one. A file that an attempt
+/// left behind when another committer's swap came first bears a version
+/// too, and is none of the table's: so the walk goes by what each version
+/// says came before it, and not by the names in the directory.
+async fn lineage(store: &Store, pointer: &crate::catalog::Pointer) -> Result<Vec<u64>> {
+    let Some(at) = pointer.current().await? else { return Ok(Vec::new()) };
+    let prefix = store.key("metadata");
+    let listed: Vec<_> = store.store.list(Some(&prefix)).try_collect().await.context("list table metadata")?;
+    let present: HashSet<String> = listed.iter().filter_map(|object| Some(format!("metadata/{}", object.location.filename()?))).collect();
+    let mut found = vec![(at.version, inside(store, &at.location)?)];
+    loop {
+        let (reached, from) = found.last().cloned().expect("the current version");
+        let Some(bytes) = get(store, &store.key(&from)).await? else { break };
+        let doc: Value = serde_json::from_slice(&bytes).with_context(|| format!("parse {from}"))?;
+        let log = doc.get("metadata-log").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        // Newest first: each the version before the one above it.
+        let mut gone = false;
+        for entry in log.iter().rev() {
+            let Some(relative) = entry.get("metadata-file").and_then(Value::as_str).map(|url| shorten(store, url)) else { continue };
+            let Some(version) = crate::catalog::version_of(&relative) else { continue };
+            if version >= found.last().expect("a version").0 {
+                continue;
+            }
+            if !present.contains(&relative) {
+                // Retired, and so is everything before it.
+                gone = true;
+                break;
+            }
+            found.push((version, relative));
+        }
+        if gone || found.last().expect("a version").0 == reached {
+            break;
+        }
+    }
+    found.reverse();
+    for (version, relative) in &found {
+        pointer.note(*version, relative);
+    }
+    Ok(found.into_iter().map(|(version, _)| version).collect())
+}
+
+/// Point the hint at `version` unless it already points there or past it:
+/// a hint left on a version that is no longer in the store would send a
+/// reader the long way round.
+pub async fn raise_hint(store: &Store, version: u64) -> Result<()> {
+    if store.pointer.is_some() {
+        return Ok(());
+    }
+    match read_hint(store).await? {
+        Some(hinted) if hinted >= version => {}
+        _ => write_hint(store, version).await,
+    }
+    Ok(())
+}
+
+async fn get(store: &Store, key: &StorePath) -> Result<Option<Bytes>> {
+    match store.store.get(key).await {
+        Ok(result) => Ok(Some(result.bytes().await?)),
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(err) => Err(anyhow!(err).context(format!("get {key}"))),
+    }
+}
+
+/// [`get`], asked again after one, two, four and eight seconds while the
+/// store refuses: for a gathering, which reads manifests back by the
+/// thousand, and which a store asked for that many at once may tell to
+/// slow down. Its client has by then asked seven times within a second or
+/// two.
+async fn get_patiently(store: &Store, key: &StorePath) -> Result<Option<Bytes>> {
+    let mut waits = [1u64, 2, 4, 8].into_iter();
+    loop {
+        match get(store, key).await {
+            Ok(found) => return Ok(found),
+            Err(err) => match waits.next() {
+                Some(secs) => tokio::time::sleep(Duration::from_secs(secs)).await,
+                None => return Err(err),
+            },
+        }
+    }
+}
+
+/// Delete what a commit attempt stored for itself, its manifest list and
+/// its aggregates, once another writer has taken the version it aimed for:
+/// the attempt's metadata was never stored, so nothing names them. As well
+/// as may be: what a failed delete leaves, upkeep finds among the objects
+/// no version names.
+async fn discard_attempt(store: &Store, snapshot_id: i64, attempt: u32, tag: &str) {
+    let list = store.key(&format!("metadata/snap-{snapshot_id}-{attempt}-{tag}.avro"));
+    let aggregates = store.key(&format!("metadata/agg-{snapshot_id}-{attempt}-{tag}.json"));
+    let _ = tokio::join!(store.store.delete(&list), store.store.delete(&aggregates));
+}
+
+/// The same for each of a commit's first `lost` attempts, at once.
+async fn discard_attempts(store: &Store, snapshot_id: i64, lost: u32, tag: &str) {
+    futures_util::future::join_all((0..lost).map(|attempt| discard_attempt(store, snapshot_id, attempt, tag))).await;
+}
+
+/// A location under the table's own, relative to it.
+fn inside(store: &Store, url: &str) -> Result<String> {
+    Some(shorten(store, url)).filter(|path| !path.contains("://")).with_context(|| format!("{url} is outside the table location {}", store.url))
+}
+
+/// What a try at a metadata version came to.
+struct Try {
+    landed: bool,
+    /// Where the version was written, for a table kept in a catalog.
+    location: Option<String>,
+}
+
+/// Try to make `body` the table's metadata version `version`, which follows
+/// the version whose metadata is at `base`. In the table's own directory the
+/// put says who has a version: it makes the file or finds it there. Under a
+/// catalog the file goes under a name of its own, and the catalog's swap
+/// says.
+async fn put_version(store: &Store, base: Option<&str>, version: u64, body: Vec<u8>) -> Result<Try> {
+    let Some(pointer) = &store.pointer else {
+        return Ok(Try { landed: put_new(store, &Table::metadata_key(store, version), body).await?, location: None });
+    };
+    // Asked before anything is written: an attempt that has lost already
+    // leaves no file to take away again, and with the catalog out of reach
+    // none is written at every try.
+    if pointer.catalog.current(&pointer.table).await?.as_deref() != base {
+        return Ok(Try { landed: false, location: None });
+    }
+    let relative = crate::catalog::metadata_name(version);
+    let key = store.key(&relative);
+    store.store.put(&key, PutPayload::from(body)).await.with_context(|| format!("put {key}"))?;
+    let location = store.url_for(&relative);
+    if pointer.swap(base, &location).await? {
+        pointer.note(version, &relative);
+        return Ok(Try { landed: true, location: Some(location) });
+    }
+    // Another committer's swap came first, and nothing names this file.
+    let _ = store.store.delete(&key).await;
+    Ok(Try { landed: false, location: None })
+}
+
+/// Before a table is made at a location: whether the location already holds
+/// one whose metadata is kept the other way, by a catalog where this store
+/// goes by the directory or by the directory where this store goes by a
+/// catalog. A second table made beside it would share its files. Says which
+/// way the other is kept.
+async fn other_keeping(store: &Store) -> Result<Option<&'static str>> {
+    let prefix = store.key("metadata");
+    let listed: Vec<_> = match store.store.list(Some(&prefix)).try_collect().await {
+        Ok(listed) => listed,
+        Err(object_store::Error::NotFound { .. }) => Vec::new(),
+        Err(err) => return Err(anyhow!(err).context("list table metadata")),
+    };
+    let names = || listed.iter().filter_map(|object| object.location.filename()).filter(|name| name.ends_with(".metadata.json"));
+    Ok(match &store.pointer {
+        Some(_) if names().any(|name| name.starts_with('v')) => Some("by its own directory, and not in the catalog: unset SIGLAKE_CATALOG to write to it"),
+        None if names().any(|name| !name.starts_with('v')) => Some("in a catalog: set SIGLAKE_CATALOG to write to it"),
+        _ => None,
+    })
+}
+
+/// Create-if-absent. False when the key already exists.
+async fn put_new(store: &Store, key: &StorePath, body: Vec<u8>) -> Result<bool> {
+    let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
+    match store.store.put_opts(key, PutPayload::from(body), opts).await {
+        Ok(_) => Ok(true),
+        Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+        Err(err) => Err(anyhow!(err).context(format!("put {key}"))),
+    }
+}
+
+/// An unconditional put of a uniquely named file, retried until it lands.
+async fn put_retry(store: &Store, key: &StorePath, body: Vec<u8>) {
+    let body = Bytes::from(body);
+    let mut attempt = 0u64;
+    while let Err(err) = store.store.put(key, PutPayload::from(body.clone())).await {
+        attempt += 1;
+        eprintln!("put {key} failed (attempt {attempt}): {err:#}");
+        tokio::time::sleep(Duration::from_millis(200 * attempt.min(25))).await;
+    }
+}
+
+/// The same for an object that may be hundreds of megabytes: in parts, several
+/// at a time.
+async fn put_large_retry(store: &Store, key: &StorePath, body: Bytes) {
+    const PART_BYTES: usize = 16 << 20;
+    if body.len() <= 2 * PART_BYTES {
+        return put_retry(store, key, body.to_vec()).await;
+    }
+    let mut attempt = 0u64;
+    while let Err(err) = crate::sink::put_multipart(store, key, body.clone(), PART_BYTES, 16).await {
+        attempt += 1;
+        eprintln!("put {key} failed (attempt {attempt}): {err:#}");
+        tokio::time::sleep(Duration::from_millis(200 * attempt.min(25))).await;
+    }
+}
+
+/// Best effort: readers that follow `version-hint.text` find the new version
+/// sooner. Readers that probe forward do not need it. Two writers' hints can
+/// land in the other order than their commits, so a reader looks past it.
+async fn write_hint(store: &Store, version: u64) {
+    // A catalog says where the newest version is, and no file's name does.
+    if store.pointer.is_some() {
+        return;
+    }
+    let key = store.key("metadata/version-hint.text");
+    let _ = store.store.put(&key, PutPayload::from(version.to_string().into_bytes())).await;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_manifest_says_who_wrote_it() {
+        let tag = uuid::Uuid::now_v7().simple().to_string();
+        assert_eq!(super::manifest_writer(&super::manifest_name(&tag, Some("ingest-2"))), Some("ingest-2"));
+        assert_eq!(super::manifest_writer(&format!("s3://b/t/{}", super::manifest_name(&tag, Some("a")))), Some("a"));
+        assert_eq!(super::manifest_writer(&super::manifest_name(&tag, None)), None);
+        assert_eq!(super::manifest_writer("s3://b/t/metadata/snap-1-0-0193a0c2d6f87c0a9d3b5e1f2a4c6e80.avro"), None);
+        // And when: within a minute of now, for one named a moment ago.
+        let written = super::manifest_time_ms(&format!("s3://b/t/{}", super::manifest_name(&tag, Some("a")))).unwrap();
+        assert!((super::now_ms() - written).abs() < 60_000, "{written}");
+        assert_eq!(super::manifest_time_ms("s3://b/t/metadata/0193a0c2d6f87c0a9d3b5e1f2a4c6e80-a-m0.avro"), Some(0x0193a0c2d6f8));
+        assert_eq!(super::manifest_time_ms("s3://b/t/metadata/snap-1-0-0193a0c2d6f87c0a9d3b5e1f2a4c6e80.avro"), None);
+        assert_eq!(super::manifest_time_ms("s3://b/t/metadata/0193a0c2d6f84c0a9d3b5e1f2a4c6e80-m0.avro"), None);
+        assert_eq!(super::writer_name(" ip-10.0/1 "), Some("ip-10.0_1".to_string()));
+        assert_eq!(super::writer_name("  "), None);
+    }
+
+    use super::*;
+    use crate::sink::SinkSpec;
+
+    #[test]
+    fn a_retention_that_cannot_be_read_keeps_every_row() {
+        let doc = |value: &str| json!({"properties": {RETENTION_PROPERTY: value}});
+        assert_eq!(Retention::of(&json!({"properties": {}})), Retention::Unsaid);
+        assert_eq!(Retention::of(&doc("172800")), Retention::For(Duration::from_secs(172_800)));
+        assert_eq!(Retention::of(&doc("0")), Retention::Forever);
+        assert_eq!(Retention::of(&doc("30d")), Retention::Forever);
+        assert_eq!(Retention::of(&doc("-5")), Retention::Forever);
+        assert_eq!((Retention::Unsaid.seconds(), Retention::Forever.seconds(), Retention::For(Duration::from_secs(60)).seconds()), (None, Some(0), Some(60)));
+    }
+
+    fn file(n: u64) -> DataFile {
+        DataFile {
+            path: format!("file:///tmp/t/data/f{n}.parquet"),
+            size: 1000 + n,
+            rows: 10 * n,
+            min_ts_ns: 1_700_000_000_000_000_123,
+            max_ts_ns: 1_700_000_001_000_000_456,
+            sorted: true,
+            day: None,
+            stats: None,
+            index: None,
+            index_blob: None,
+        }
+    }
+
+    /// The aggregates of `file(n)`: all of its rows in one hour, from one service.
+    fn delta(n: u64, service: &str) -> TableAggregates {
+        use crate::index::{ColumnCounts, FileSummary, HOUR_NS};
+        let hour = 472_222 * HOUR_NS;
+        let counts = ColumnCounts { values: [(service.to_string(), 10 * n)].into(), nulls: 0 };
+        TableAggregates::from_file(&FileSummary {
+            rows: 10 * n,
+            minutes: [(hour, 10 * n)].into(),
+            groups: [("service_name".to_string(), [(hour, counts)].into())].into(),
+            overflowed: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn the_traces_schema_names_its_lists_and_their_structs() {
+        let schema = schema_json(Shape::Traces);
+        let fields = schema["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 35);
+        assert_eq!(fields[0], json!({"id": 1, "name": "timestamp", "required": true, "type": "timestamptz"}));
+        let named = |name: &str| fields.iter().find(|f| f["name"] == name).unwrap();
+        // The maps of typed values, each with the type of its values.
+        assert_eq!(
+            named("span_attributes_int"),
+            &json!({"id": 49, "name": "span_attributes_int", "required": false, "type": {"type": "map", "key-id": 50, "key": "string", "value-id": 51, "value": "long", "value-required": false}})
+        );
+        assert_eq!(named("resource_attributes_double")["type"], json!({"type": "map", "key-id": 62, "key": "string", "value-id": 63, "value": "double", "value-required": false}));
+        assert_eq!(named("scope_attributes_bool")["type"], json!({"type": "map", "key-id": 74, "key": "string", "value-id": 75, "value": "boolean", "value-required": false}));
+        assert_eq!(named("span_name"), &json!({"id": 10, "name": "span_name", "required": true, "type": "string"}));
+        assert_eq!(named("parent_span_id"), &json!({"id": 7, "name": "parent_span_id", "required": false, "type": "fixed[8]"}));
+        let events = named("events");
+        assert_eq!((&events["id"], &events["required"]), (&json!(29), &json!(true)));
+        assert_eq!((&events["type"]["type"], &events["type"]["element-id"], &events["type"]["element-required"]), (&json!("list"), &json!(30), &json!(true)));
+        assert_eq!(events["type"]["element"]["type"], json!("struct"));
+        let of = events["type"]["element"]["fields"].as_array().unwrap();
+        assert_eq!(of[0], json!({"id": 31, "name": "time_ns", "required": true, "type": "long"}));
+        assert_eq!(of[2]["type"], json!({"type": "map", "key-id": 34, "key": "string", "value-id": 35, "value": "string", "value-required": false}));
+        let links = named("links")["type"]["element"]["fields"].as_array().unwrap();
+        assert_eq!(links[0], json!({"id": 40, "name": "trace_id", "required": false, "type": "fixed[16]"}));
+        assert_eq!(links.len(), 6);
+        assert_eq!(last_column_id(Shape::Traces), 75);
+        assert_eq!(last_column_id(Shape::Metrics), 84);
+        // A table made before attribute values kept their types is known
+        // for what it is, and no other set of columns is.
+        for shape in [Shape::Otel, Shape::Traces, Shape::Metrics] {
+            let made = columns(&schema_json(shape));
+            let before = before_types(made.clone());
+            assert_eq!(before.len() + 9, made.len(), "{shape}");
+            assert!(columns_are(shape, &made) && columns_are(shape, &before) && !columns_are(shape, &made[1..]) && !columns_are(shape, &before[..before.len() - 1]), "{shape}");
+        }
+        assert_eq!(Shape::Traces.timestamp_field_ids(), (1, 2));
+        assert_eq!(Shape::Traces.text_column(), ("span_name", 10));
+    }
+
+    #[test]
+    fn schema_matches_the_arrow_schema() {
+        let schema = schema_json(Shape::Otel);
+        let fields = schema["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), Shape::Otel.schema().fields().len());
+        assert_eq!(fields[0], json!({"id": 1, "name": "timestamp", "required": true, "type": "timestamptz"}));
+        assert_eq!(fields[3]["type"], json!("fixed[16]"));
+        assert_eq!(fields[3]["required"], json!(false));
+        assert_eq!(fields[11]["type"]["key-id"], json!(13));
+        assert_eq!(last_column_id(Shape::Otel), 51);
+    }
+
+    #[test]
+    fn the_events_schema_is_the_one_siglake_declares() {
+        let schema = schema_json(Shape::Events);
+        let fields: Vec<(i64, &str, bool, &str)> = schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f["id"].as_i64().unwrap(), f["name"].as_str().unwrap(), f["required"].as_bool().unwrap(), f["type"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                (1, "timestamp", true, "timestamptz"),
+                (2, "host", true, "string"),
+                (3, "source", true, "string"),
+                (4, "sourcetype", true, "string"),
+                (5, "index", true, "string"),
+                (6, "raw", true, "string"),
+                (7, "timestamp_ns", true, "long"),
+                (8, "attributes", false, "string"),
+            ]
+        );
+        assert_eq!(last_column_id(Shape::Events), 8);
+    }
+
+    #[test]
+    fn schemas_are_valid_json() {
+        for schema in [
+            MANIFEST_ENTRY_SCHEMA,
+            MANIFEST_ENTRY_SCHEMA_INDEXED,
+            MANIFEST_ENTRY_SCHEMA_INDEXED_BEFORE_TAIL,
+            MANIFEST_ENTRY_SCHEMA_DAY,
+            MANIFEST_ENTRY_SCHEMA_DAY_INDEXED,
+            MANIFEST_ENTRY_SCHEMA_DAY_INDEXED_BEFORE_TAIL,
+            MANIFEST_FILE_SCHEMA,
+        ] {
+            let parsed: Value = serde_json::from_str(schema).unwrap();
+            assert_eq!(parsed["type"], json!("record"));
+        }
+    }
+
+    #[test]
+    fn snapshots_long_superseded_leave_the_metadata() {
+        let line = |n: i64| json!({"snapshot-id": n, "timestamp-ms": 100 * n});
+        let doc = json!({
+            "current-snapshot-id": 3,
+            "last-updated-ms": 400,
+            "snapshots": [line(1), line(2), line(3)],
+            "snapshot-log": [line(1), line(2), line(3)],
+            "metadata-log": [
+                {"timestamp-ms": 100, "metadata-file": "v1"},
+                {"timestamp-ms": 200, "metadata-file": "v2"},
+                {"timestamp-ms": 300, "metadata-file": "v3"},
+            ],
+        });
+        let ids = |doc: &Value, key: &str| -> Vec<i64> { doc[key].as_array().unwrap().iter().map(|s| s["snapshot-id"].as_i64().unwrap()).collect() };
+        let files = |doc: &Value| -> Vec<String> { doc["metadata-log"].as_array().unwrap().iter().map(|m| m["metadata-file"].as_str().unwrap().to_string()).collect() };
+
+        // Snapshot 1 was superseded at 200 and snapshot 2 at 300.
+        let mut none = doc.clone();
+        assert_eq!(drop_superseded(&mut none, 200), 0);
+        assert_eq!(ids(&none, "snapshots"), [1, 2, 3]);
+        let mut one = doc.clone();
+        assert_eq!(drop_superseded(&mut one, 250), 1);
+        assert_eq!((ids(&one, "snapshots"), ids(&one, "snapshot-log")), (vec![2, 3], vec![2, 3]));
+        assert_eq!(files(&one), ["v2", "v3"]);
+        // The current snapshot stays whatever its age.
+        let mut all = doc.clone();
+        assert_eq!(drop_superseded(&mut all, 1000), 2);
+        assert_eq!(ids(&all, "snapshots"), [3]);
+        assert!(files(&all).is_empty());
+    }
+
+    #[test]
+    fn manifest_list_round_trips() {
+        let refs = vec![
+            ManifestRef {
+                path: "s3://b/t/metadata/a-m0.avro".into(),
+                length: 4321,
+                sequence_number: 7,
+                min_sequence_number: 7,
+                added_snapshot_id: 99,
+                added_files: 3,
+                existing_files: 0,
+                deleted_files: 0,
+                added_rows: 3000,
+                existing_rows: 0,
+                deleted_rows: 0,
+                days: None,
+            };
+            3
+        ];
+        let bytes = encode_manifest_list(99, Some(98), 7, &refs);
+        assert_eq!(decode_manifest_list(&bytes).unwrap(), refs);
+        // A table divided by day: each manifest says which days it holds.
+        let mut refs = refs;
+        refs[1].days = Some((20_354, 20_356));
+        refs[2].days = Some((-3, -3));
+        let bytes = encode_manifest_list(99, Some(98), 7, &refs);
+        assert_eq!(decode_manifest_list(&bytes).unwrap(), refs);
+        assert!(decode_manifest_list(&encode_manifest_list(1, None, 1, &[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn manifest_has_one_record_per_file() {
+        let bytes = encode_manifest(5, &[file(1), file(2)], Shape::Otel, Partition::None);
+        let parsed = read_container(&bytes).unwrap();
+        assert_eq!(parsed.meta_str("format-version"), Some("2"));
+        assert_eq!(parsed.blocks.iter().map(|b| b.0).sum::<usize>(), 2);
+        // Decode the first entry far enough to check the fixed fields.
+        let mut d = Decoder::new(parsed.blocks[0].1);
+        assert_eq!(d.int().unwrap(), 1);
+        assert_eq!(d.opt_long().unwrap(), Some(5));
+        assert_eq!(d.opt_long().unwrap(), None);
+        assert_eq!(d.opt_long().unwrap(), None);
+        assert_eq!(d.int().unwrap(), 0);
+        assert_eq!(d.string().unwrap(), "file:///tmp/t/data/f1.parquet");
+        assert_eq!(d.string().unwrap(), "PARQUET");
+        assert_eq!(d.long().unwrap(), 10);
+        assert_eq!(d.long().unwrap(), 1001);
+        assert_eq!(parsed.meta_str("avro.schema"), Some(MANIFEST_ENTRY_SCHEMA));
+    }
+
+    #[test]
+    fn manifest_records_each_file_and_its_index() {
+        let mut indexed = file(1);
+        indexed.index = Some(IndexFile { path: "file:///tmp/t/index/f1.puffin".into(), size: 77, tail: 0 });
+        // Without the length of the index's end, the two fields alone.
+        let before = encode_manifest(5, &[indexed.clone(), file(2)], Shape::Otel, Partition::None);
+        assert_eq!(read_container(&before).unwrap().meta_str("avro.schema"), Some(MANIFEST_ENTRY_SCHEMA_INDEXED_BEFORE_TAIL));
+        let schema: Value = serde_json::from_str(MANIFEST_ENTRY_SCHEMA_INDEXED_BEFORE_TAIL).unwrap();
+        let fields = schema["fields"][4]["type"]["fields"].as_array().unwrap();
+        assert_eq!(fields[fields.len() - 2]["name"], json!("siglake_index_file"));
+        assert_eq!(fields[fields.len() - 1]["field-id"], json!(20002));
+        let read = decode_manifest(&before, Shape::Otel).unwrap();
+        assert_eq!((read[0].index.clone(), read[1].index.clone()), (indexed.index.clone(), None));
+
+        indexed.index = Some(IndexFile { path: "file:///tmp/t/index/f1.puffin".into(), size: 77, tail: 33 });
+        let bytes = encode_manifest(5, &[indexed.clone(), file(2)], Shape::Otel, Partition::None);
+        let parsed = read_container(&bytes).unwrap();
+        assert_eq!(parsed.meta_str("avro.schema"), Some(MANIFEST_ENTRY_SCHEMA_INDEXED));
+        let schema: Value = serde_json::from_str(MANIFEST_ENTRY_SCHEMA_INDEXED).unwrap();
+        let fields = schema["fields"][4]["type"]["fields"].as_array().unwrap();
+        assert_eq!(fields[fields.len() - 3]["name"], json!("siglake_index_file"));
+        assert_eq!(fields[fields.len() - 1]["field-id"], json!(20003));
+        let read = decode_manifest(&bytes, Shape::Otel).unwrap();
+        assert_eq!((read[0].index.clone(), read[1].index.clone()), (indexed.index.clone(), None));
+
+        // Walk both entries to the end: the new fields are the last three.
+        let mut d = Decoder::new(parsed.blocks[0].1);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(d.int().unwrap(), 1);
+            let _ = (d.opt_long().unwrap(), d.opt_long().unwrap(), d.opt_long().unwrap());
+            assert_eq!(d.int().unwrap(), 0);
+            let path = d.string().unwrap().to_string();
+            assert_eq!(d.string().unwrap(), "PARQUET");
+            let _ = (d.long().unwrap(), d.long().unwrap());
+            for _ in 0..4 {
+                assert!(!d.is_some().unwrap(), "column sizes and counts are not written");
+            }
+            for _ in 0..2 {
+                assert!(d.is_some().unwrap());
+                assert_eq!(d.block_len().unwrap(), 2);
+                for _ in 0..2 {
+                    let _ = (d.int().unwrap(), d.bytes().unwrap());
+                }
+                assert_eq!(d.block_len().unwrap(), 0);
+            }
+            for _ in 0..3 {
+                assert!(!d.is_some().unwrap(), "key metadata, split offsets, equality ids");
+            }
+            assert!(d.is_some().unwrap());
+            assert_eq!(d.int().unwrap(), SORTED_ORDER_ID);
+            let index = if d.is_some().unwrap() { Some((d.string().unwrap().to_string(), d.opt_long().unwrap())) } else { None };
+            if index.is_none() {
+                assert_eq!(d.opt_long().unwrap(), None);
+            }
+            let tail = d.opt_long().unwrap();
+            seen.push((path, index, tail));
+        }
+        assert!(d.is_empty());
+        assert_eq!((&seen[0].1, seen[0].2), (&Some(("file:///tmp/t/index/f1.puffin".to_string(), Some(77))), Some(33)));
+        assert_eq!(seen[1], ("file:///tmp/t/data/f2.parquet".to_string(), None, None));
+    }
+
+    #[test]
+    fn a_manifest_reads_back_as_the_files_it_was_written_from() {
+        let stats = ColumnStats { sizes: vec![(1, 40), (10, 4000)], values: vec![(1, 10), (10, 10)], nulls: vec![(10, 0)], lower: vec![(9, b"api".to_vec())], upper: vec![(9, b"web".to_vec())] };
+        let mut indexed = DataFile { stats: Some(stats), ..file(1) };
+        indexed.index = Some(IndexFile { path: "file:///tmp/t/index/f1.puffin".into(), size: 77, tail: 0 });
+        let live = |f: &DataFile| LiveFile { path: f.path.clone(), rows: f.rows, size: f.size, min_ts_ns: f.min_ts_ns, max_ts_ns: f.max_ts_ns, sorted: f.sorted, day: f.day, index: f.index.clone() };
+        for partition in [Partition::None, Partition::Day] {
+            let day = (partition == Partition::Day).then_some(20_354);
+            for files in [vec![file(3), file(2)], vec![indexed.clone(), DataFile { sorted: false, ..file(2) }]] {
+                let files: Vec<DataFile> = files.into_iter().map(|f| DataFile { day, ..f }).collect();
+                for shape in [Shape::Otel, Shape::Events, Shape::Traces] {
+                    let bytes = encode_manifest(5, &files, shape, partition);
+                    assert_eq!(decode_manifest(&bytes, shape).unwrap(), files.iter().map(live).collect::<Vec<_>>());
+                }
+            }
+        }
+        assert!(decode_manifest(&encode_manifest_list(5, None, 1, &[]), Shape::Otel).is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_names_its_term_packs_and_a_reader_is_told() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        assert!(table.term_packs().is_empty());
+        assert!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().packs.is_empty());
+
+        // Naming a pack is a version of its own with the same snapshot.
+        let packs = vec![PackRef { path: "index/pack-1.ktp".to_string(), size: 1234, tail: 0, tally: None, least: 0 }];
+        let before = (table.version(), read_snapshot(&store, Shape::Otel).await.unwrap().unwrap());
+        let outcome = table.set_term_packs(&packs).await.unwrap().expect("a commit");
+        assert_eq!((outcome.version, table.version(), outcome.snapshot_id), (before.0 + 1, before.0 + 1, before.1.snapshot_id));
+        assert_eq!(table.term_packs(), packs);
+        assert!(table.set_term_packs(&packs).await.unwrap().is_none(), "named already");
+
+        // A reader is told by the file list, and by the metadata without it.
+        let named = vec![PackRef { path: store.url_for("index/pack-1.ktp"), size: 1234, tail: 0, tally: None, least: 0 }];
+        let listed = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(listed.listed);
+        assert_eq!((listed.version, listed.rows, listed.files.len(), &listed.packs), (table.version(), before.1.rows, 2, &named));
+        let walked = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(!walked.listed);
+        assert_eq!((walked.version, &walked.packs), (table.version(), &named));
+
+        // Upkeep keeps what a version names: the pack is one such object.
+        let refs = version_refs(&store, Shape::Otel, table.version(), true).await.unwrap().unwrap();
+        assert_eq!(refs.objects.get("index/pack-1.ktp"), Some(&(RefKind::Index, 1234)));
+        let refs = version_refs(&store, Shape::Otel, before.0, true).await.unwrap().unwrap();
+        assert!(!refs.objects.contains_key("index/pack-1.ktp"));
+
+        // A commit after it carries the packs along; taking them away is
+        // another version.
+        table.append(&[file(3)], None).await.unwrap();
+        assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().packs, named);
+        assert!(table.set_term_packs(&[]).await.unwrap().is_some());
+        assert!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().packs.is_empty());
+
+        // A pack that says where its directory and its tally are: a reader
+        // is told that too, by either way.
+        let whole = PackRef { path: "index/pack-2.ktp".to_string(), size: 5000, tail: 321, tally: Some((4000, 600)), least: 1_000_000 };
+        assert!(table.set_term_packs(std::slice::from_ref(&whole)).await.unwrap().is_some());
+        assert_eq!(table.term_packs(), [whole.clone()]);
+        let told = PackRef { path: store.url_for("index/pack-2.ktp"), ..whole.clone() };
+        assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().packs, [told.clone()]);
+        assert_eq!(read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().packs, [told]);
+        // As the first packs were named, and as they are now.
+        let read: Vec<PackRef> = serde_json::from_str(r#"[["index/pack-1.ktp",1234],{"path":"index/pack-2.ktp","size":5000,"tail":321,"tally":[4000,600],"least":1000000}]"#).unwrap();
+        assert_eq!(read, [packs[0].clone(), whole.clone()]);
+        assert_eq!(serde_json::to_string(&[packs[0].clone(), whole.clone()]).unwrap(), r#"[{"path":"index/pack-1.ktp","size":1234},{"path":"index/pack-2.ktp","size":5000,"tail":321,"tally":[4000,600],"least":1000000}]"#);
+        // One named before packs said which files they were gathered from.
+        let read: Vec<PackRef> = serde_json::from_str(r#"[{"path":"index/pack-2.ktp","size":5000,"tail":321,"tally":[4000,600]}]"#).unwrap();
+        assert_eq!(read, [PackRef { least: 0, ..whole }]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_handle_finds_the_newest_version_from_the_hint_and_without_it() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-hint-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for n in 1..=3 {
+            table.append(&[file(n)], None).await.unwrap();
+        }
+        let hint = dir.join("metadata/version-hint.text");
+        assert_eq!(std::fs::read_to_string(&hint).unwrap(), "4");
+        let opened = |store: Store| async move { Table::open(store, TableOptions::default()).await.unwrap().unwrap().version() };
+        assert_eq!(opened(store.clone()).await, 4);
+        // A hint that is behind, as a writer leaves one that stopped between
+        // its commit and its hint: the versions after it are walked.
+        std::fs::write(&hint, "2").unwrap();
+        assert_eq!(opened(store.clone()).await, 4);
+        // One that names a version the store does not have, and none at
+        // all: the table's metadata is listed, as it was before.
+        std::fs::write(&hint, "99").unwrap();
+        assert_eq!(opened(store.clone()).await, 4);
+        std::fs::remove_file(&hint).unwrap();
+        assert_eq!(opened(store.clone()).await, 4);
+        // And where there is no table there is none, hint or no hint.
+        let nowhere = std::env::temp_dir().join(format!("siglake-iceberg-hint-test-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(nowhere.join("metadata")).unwrap();
+        std::fs::write(nowhere.join("metadata/version-hint.text"), "3").unwrap();
+        let empty = Store::open(&SinkSpec::Local(nowhere.clone()), "us-west-2").unwrap().unwrap();
+        assert!(Table::open(empty, TableOptions::default()).await.unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&nowhere).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn manifests_are_gathered_entry_for_entry_and_readers_find_the_same_files() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-gather-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Three commits: two plain files; one with its index and what its
+        // footer says of a column; and one more plain file.
+        let mut indexed = file(4);
+        indexed.index = Some(IndexFile { path: store.url_for("index/f4.puffin"), size: 9, tail: 5 });
+        indexed.stats = Some(ColumnStats { sizes: vec![(5, 10)], values: vec![(5, 40)], nulls: vec![(5, 0)], lower: vec![(5, b"a".to_vec())], upper: vec![(5, b"z".to_vec())] });
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        table.append(&[indexed.clone()], None).await.unwrap();
+        table.append(&[file(3)], None).await.unwrap();
+        let before = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let sources = table.manifests().to_vec();
+        let sorted = |files: &[LiveFile]| -> Vec<LiveFile> {
+            let mut files = files.to_vec();
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+            files
+        };
+        let stored = |path: &str| {
+            let (store, path) = (store.clone(), path.to_string());
+            async move { get(&store, &store.key(&inside(&store, &path).unwrap())).await.unwrap().unwrap() }
+        };
+
+        // The first two are gathered: one manifest lists their three files,
+        // under the snapshot's own sequence number and with the least of
+        // theirs.
+        let outcome = table.regather(&sources[..2], 10, &|_| false).await.unwrap().unwrap();
+        assert_eq!((outcome.version, table.manifests().len(), table.total_rows()), (5, 2, 100));
+        let gathered = table.manifests()[0].clone();
+        assert!(is_gathered(&gathered.path) && !is_gathered(&table.manifests()[1].path));
+        assert_eq!((gathered.added_files, gathered.existing_files, gathered.deleted_files, gathered.existing_rows), (0, 3, 0, 70));
+        assert_eq!((gathered.sequence_number, gathered.min_sequence_number), (4, 1));
+        // Each entry is under the snapshot and the numbers its file was
+        // added with, and is the record its first manifest wrote: as it
+        // stands where that manifest had the fields for an index, and with
+        // nothing in each of them where it had not.
+        let bytes = stored(&gathered.path).await;
+        let (fields, entries) = manifest_entries(&read_container(&bytes).unwrap(), Shape::Otel).unwrap();
+        let said: Vec<(&str, Option<i64>, Option<i64>, Option<i64>)> = entries.iter().map(|e| (e.file.path.rsplit('/').next().unwrap(), e.snapshot, e.sequence, e.file_sequence)).collect();
+        let (first, second) = (Some(sources[0].added_snapshot_id), Some(sources[1].added_snapshot_id));
+        assert_eq!(fields, 3);
+        assert_eq!(said, [("f1.parquet", first, Some(1), Some(1)), ("f2.parquet", first, Some(1), Some(1)), ("f4.parquet", second, Some(2), Some(2))]);
+        let (plain, with_index) = (stored(&sources[0].path).await, stored(&sources[1].path).await);
+        let (none, was) = manifest_entries(&read_container(&plain).unwrap(), Shape::Otel).unwrap();
+        assert_eq!((none, entries[0].data), (0, &[was[0].data, &[0u8, 0, 0][..]].concat()[..]));
+        let (all, was) = manifest_entries(&read_container(&with_index).unwrap(), Shape::Otel).unwrap();
+        assert_eq!((all, entries[2].data), (3, was[0].data));
+        assert_eq!(entries[2].file.index, indexed.index);
+
+        // The file list names the gathered manifest's files where it held
+        // them, and they are listed beside the manifest. A reader finds
+        // the files it found before, by the list and by the manifests.
+        let list = FileList::decode(&std::fs::read(dir.join("metadata/v5.files.json.zst")).unwrap()).unwrap();
+        assert_eq!((list.format, list.manifests[0].apart, list.manifests[0].files.len(), list.manifests[1].apart, list.manifests[1].files.len()), (2, Some((3, 70)), 0, None, 1));
+        let part = part_name(&inside(&store, &gathered.path).unwrap()).unwrap();
+        assert!(dir.join(&part).exists());
+        let read = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let slow = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(read.listed && !slow.listed);
+        assert_eq!((read.version, read.rows, slow.rows), (5, 100, 100));
+        assert_eq!(sorted(&read.files), sorted(&before.files));
+        assert_eq!(sorted(&slow.files), sorted(&before.files));
+        let (first_read, _) = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!(sorted(&first_read.files), sorted(&before.files));
+        // So does a process that has read nothing of the table, from the
+        // list beside the manifest; and where that list is gone, from the
+        // manifest. So does a handle that opens the table.
+        gathered_cache().lock().unwrap().clear();
+        assert_eq!(sorted(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), sorted(&before.files));
+        gathered_cache().lock().unwrap().clear();
+        std::fs::remove_file(dir.join(&part)).unwrap();
+        assert_eq!(sorted(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), sorted(&before.files));
+        let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert_eq!(other.list_files().await.unwrap().iter().map(|files| files.len()).collect::<Vec<_>>(), [3, 1]);
+        // What the version names says the gathered manifest apart, with the
+        // list beside it.
+        let refs = version_refs(&store, Shape::Otel, 5, true).await.unwrap().unwrap();
+        let relative = inside(&store, &gathered.path).unwrap();
+        assert_eq!(refs.gathered, [relative.clone()]);
+        assert!(refs.objects.contains_key(&relative) && refs.objects.contains_key(&part));
+
+        // A file is taken out from among the others: the manifest is
+        // written again with it listed as deleted, and the rest as they
+        // were.
+        table.regather(&[gathered.clone()], 10, &|f: &LiveFile| f.path.ends_with("f2.parquet")).await.unwrap().unwrap();
+        let after = table.manifests()[0].clone();
+        assert_eq!((after.existing_files, after.deleted_files, after.existing_rows, after.deleted_rows, after.min_sequence_number), (2, 1, 50, 20, 1));
+        assert_eq!((table.version(), table.total_rows(), table.manifests().len()), (6, 80, 2));
+        let bytes = stored(&after.path).await;
+        let (_, entries) = manifest_entries(&read_container(&bytes).unwrap(), Shape::Otel).unwrap();
+        let said: Vec<(&str, Option<i64>, Option<i64>)> = entries.iter().map(|e| (e.file.path.rsplit('/').next().unwrap(), e.snapshot, e.sequence)).collect();
+        assert_eq!(said, [("f1.parquet", first, Some(1)), ("f4.parquet", second, Some(2))]);
+        let metadata: Value = serde_json::from_slice(&std::fs::read(dir.join("metadata/v6.metadata.json")).unwrap()).unwrap();
+        let summary = &metadata["snapshots"].as_array().unwrap().last().unwrap()["summary"];
+        assert_eq!((summary["operation"].as_str(), summary["deleted-data-files"].as_str(), summary["total-data-files"].as_str(), summary["total-records"].as_str()), (Some("delete"), Some("1"), Some("3"), Some("80")));
+        let names = |files: &[LiveFile]| -> Vec<String> { sorted(files).iter().map(|f| f.path.rsplit('/').next().unwrap().to_string()).collect() };
+        assert_eq!(names(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), ["f1.parquet", "f3.parquet", "f4.parquet"]);
+        assert_eq!(names(&read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files), ["f1.parquet", "f3.parquet", "f4.parquet"]);
+
+        // A manifest another snapshot has replaced is not gathered again.
+        assert!(table.regather(&sources[..1], 10, &|_| false).await.is_err());
+        // And one left with nothing but deleted files is out of the next
+        // commit's list.
+        table.regather(&[after], 10, &|_| true).await.unwrap().unwrap();
+        let last = table.manifests()[0].clone();
+        assert_eq!((last.existing_files, last.deleted_files, table.total_rows()), (0, 2, 30));
+        table.append(&[file(5)], None).await.unwrap();
+        assert!(table.manifests().iter().all(|m| !is_gathered(&m.path)));
+        assert_eq!((table.manifests().len(), table.total_rows()), (2, 80));
+        assert_eq!(names(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), ["f3.parquet", "f5.parquet"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reader_sees_every_file_of_the_current_snapshot() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        assert!(read_snapshot(&store, Shape::Otel).await.unwrap().is_none());
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let empty = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((empty.version, empty.rows, empty.files.len()), (1, 0, 0));
+
+        let mut indexed = file(4);
+        // The length of its end goes with it, into the manifest and the
+        // file list both.
+        indexed.index = Some(IndexFile { path: store.url_for("index/f4.puffin"), size: 9, tail: 5 });
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        table.append(&[indexed.clone()], None).await.unwrap();
+        let snapshot = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.version, snapshot.rows), (3, 70));
+        let mut paths: Vec<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["file:///tmp/t/data/f1.parquet", "file:///tmp/t/data/f2.parquet", "file:///tmp/t/data/f4.parquet"]);
+        assert_eq!(snapshot.files.iter().find(|f| f.rows == 40).unwrap().index, indexed.index);
+
+        // A first read takes the list under the fixed name, in one round,
+        // and says the version after it is still to be looked for.
+        let (first, looked) = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(!looked && first.listed);
+        assert_eq!((first.version, first.rows, &first.files), (snapshot.version, snapshot.rows, &snapshot.files));
+        assert!(read_snapshot_first(&store, Shape::Events).await.is_err());
+        // One left behind by a hint that has moved on is not taken.
+        let current = dir.join(CURRENT_LIST);
+        std::fs::copy(dir.join("metadata/v2.files.json.zst"), &current).unwrap();
+        let (first, looked) = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(looked);
+        assert_eq!((first.version, first.rows), (3, 70));
+        // Nor is one that cannot be read, and a table without one reads as before.
+        std::fs::write(&current, b"not a list").unwrap();
+        assert_eq!(read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap().0.files, snapshot.files);
+        std::fs::remove_file(&current).unwrap();
+        let (first, looked) = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(looked);
+        assert_eq!(first.files, snapshot.files);
+
+        // A hint that is behind, and no hint at all, find the same snapshot.
+        std::fs::write(dir.join("metadata/version-hint.text"), "1").unwrap();
+        assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().version, 3);
+        std::fs::remove_file(dir.join("metadata/version-hint.text")).unwrap();
+        assert_eq!(read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files.len(), 3);
+        assert!(read_snapshot(&store, Shape::Events).await.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reader_finds_the_files_of_a_version_in_its_file_list() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        // Both ways of reading must give the same table, file for file.
+        let both = |listed: bool| {
+            let store = store.clone();
+            async move {
+                let fast = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+                let slow = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+                assert_eq!((fast.listed, slow.listed), (listed, false));
+                assert_eq!((fast.version, fast.snapshot_id, fast.rows, fast.positions, &fast.fields), (slow.version, slow.snapshot_id, slow.rows, slow.positions, &slow.fields));
+                assert_eq!(fast.files, slow.files);
+                fast
+            }
+        };
+
+        // A new table has the list of no files.
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(both(true).await.files.len(), 0);
+
+        // Files inside the table's location and outside it, with an index and without.
+        let mut inside = file(3);
+        inside.path = store.url_for("data/f3.parquet");
+        inside.index = Some(IndexFile { path: store.url_for("index/f3.puffin"), size: 77, tail: 0 });
+        a.append(&[file(1), file(2)], None).await.unwrap();
+        let outcome = a.append(&[inside.clone()], None).await.unwrap();
+        assert!(outcome.file_list_bytes > 0);
+        let read = both(true).await;
+        assert_eq!((read.version, read.rows, read.files.len()), (3, 60, 3));
+        assert_eq!(read.files[2].index, inside.index);
+
+        // A writer that lost the version it aimed for lists the winner's files with its own.
+        let lost = b.append(&[file(4)], None).await.unwrap();
+        assert_eq!((lost.version, lost.conflicts), (4, 1));
+        assert_eq!(both(true).await.files.len(), 4);
+
+        // A hint that is behind leads to the newest version's list all the same.
+        std::fs::write(dir.join("metadata/version-hint.text"), "2").unwrap();
+        assert_eq!(both(true).await.version, 4);
+        std::fs::write(dir.join("metadata/version-hint.text"), "4").unwrap();
+
+        // A handle opened on the table starts from the list, and a list that
+        // disagrees with the manifest list is not taken.
+        let mut c = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(c.listed.len(), 3);
+        let groups = c.list_files().await.unwrap();
+        assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), [2, 1, 1]);
+
+        // Replacing two commits' files by one takes theirs out of the list,
+        // and the one stands where the first of them stood.
+        let manifests: Vec<ManifestRef> = c.manifests()[..2].to_vec();
+        let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = manifests.into_iter().zip(groups).map(|(m, files)| (m, files.as_ref().clone())).collect();
+        let mut merged = file(6);
+        merged.path = store.url_for("data/merged.parquet");
+        c.replace(&replaced, &[merged]).await.unwrap();
+        let read = both(true).await;
+        assert_eq!((read.version, read.rows), (5, 100));
+        assert_eq!(read.files.iter().map(|f| f.rows).collect::<Vec<_>>(), [60, 40]);
+
+        // Without the list, and with one that cannot be read, the manifests answer.
+        let list = dir.join("metadata/v5.files.json.zst");
+        let stored = std::fs::read(&list).unwrap();
+        std::fs::write(&list, b"not a file list").unwrap();
+        assert_eq!(both(false).await.files.len(), 2);
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(both(false).await.files.len(), 2);
+        let untouched = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(untouched.listed.len(), 0);
+
+        // The list of another version in its place is not believed either.
+        std::fs::write(&list, std::fs::read(dir.join("metadata/v4.files.json.zst")).unwrap()).unwrap();
+        assert_eq!(both(false).await.files.len(), 2);
+        let mistaken = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(mistaken.listed.len(), 0);
+
+        // Anyone who has read the version can write its list again: the same bytes.
+        let mut d = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert!(d.put_file_list().await.unwrap() > 0);
+        assert_eq!(std::fs::read(&list).unwrap(), stored);
+        assert_eq!(both(true).await.files.len(), 2);
+        assert!(read_snapshot(&store, Shape::Events).await.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_keeps_the_shape_it_was_created_with() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let events = TableOptions { shape: Shape::Events, ..Default::default() };
+        let mut table = Table::open_or_create(store.clone(), events).await.unwrap();
+        table.append(&[file(1)], None).await.unwrap();
+
+        let doc: Value = serde_json::from_slice(&std::fs::read(dir.join("metadata/v2.metadata.json")).unwrap()).unwrap();
+        assert_eq!(doc["properties"]["siglake.schema_version.v1"], json!("3"));
+        let order: Vec<i64> = doc["sort-orders"][1]["fields"].as_array().unwrap().iter().map(|f| f["source-id"].as_i64().unwrap()).collect();
+        assert_eq!(order, vec![1, 7]);
+        // The manifest's bounds are keyed by the events table's field ids.
+        let manifest = std::fs::read_dir(dir.join("metadata")).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().ends_with("-m0.avro")).unwrap();
+        let bytes = std::fs::read(manifest).unwrap();
+        let parsed = read_container(&bytes).unwrap();
+        assert!(parsed.meta_str("schema").unwrap().contains("\"name\":\"attributes\""));
+
+        assert_eq!(Table::open_or_create(store.clone(), events).await.unwrap().total_rows(), 10);
+        let err = Table::open_or_create(store, TableOptions::default()).await.err().expect("the other shape is refused");
+        assert!(err.to_string().contains("otel shape"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A small file of the events table, as a worker writes one.
+    fn events_file(rows: usize, first_ts_ns: i64) -> crate::parquet_out::EncodedFile {
+        use crate::parquet_out::{encode, writer_properties, ParquetOptions};
+        let mut b = crate::events::EventsBatchBuilder::new();
+        for i in 0..rows {
+            b.push_timestamp(first_ts_ns + i as i64 * 1_000);
+            b.host.push(format!("host-{}", i % 3).as_bytes());
+            b.source.push(b"checkout");
+            b.sourcetype.push(b"otel:logs");
+            b.index.push(b"main");
+            b.raw.push(format!("request {i} served").as_bytes());
+            if i % 4 == 0 {
+                b.end_attributes(false);
+            } else {
+                b.attributes_buf().extend_from_slice(b"{\"k\":1}");
+                b.end_attributes(true);
+            }
+        }
+        let (batch, _) = b.finish();
+        encode(&batch, &writer_properties(&ParquetOptions::default(), Shape::Events).unwrap(), 0, Vec::new()).unwrap()
+    }
+
+    #[test]
+    fn column_figures_come_from_the_footer() {
+        let first = 1_758_585_600_000_000_000;
+        let stats = ColumnStats::from_footer(&events_file(8, first).metadata);
+        let ids = |entries: &[(i32, i64)]| entries.iter().map(|e| e.0).collect::<Vec<_>>();
+        assert_eq!(ids(&stats.sizes), (1..=8).collect::<Vec<_>>());
+        assert!(stats.sizes.iter().all(|&(_, bytes)| bytes > 0));
+        assert_eq!(stats.values, (1..=8).map(|id| (id, 8)).collect::<Vec<_>>());
+        // Two of the eight rows have no attributes; nothing else is null.
+        assert_eq!(stats.nulls, (1..=8).map(|id| (id, if id == 8 { 2 } else { 0 })).collect::<Vec<_>>());
+        let bound = |bounds: &[(i32, Vec<u8>)], id: i32| bounds.iter().find(|b| b.0 == id).map(|b| b.1.clone());
+        assert_eq!(bound(&stats.lower, 7), Some(first.to_le_bytes().to_vec()));
+        assert_eq!(bound(&stats.upper, 7), Some((first + 7_000).to_le_bytes().to_vec()));
+        assert_eq!(bound(&stats.lower, 1), Some((first / 1000).to_le_bytes().to_vec()));
+        assert_eq!(bound(&stats.lower, 2), Some(b"host-0".to_vec()));
+        assert_eq!(bound(&stats.upper, 2), Some(b"host-2".to_vec()));
+        assert_eq!(bound(&stats.upper, 6), Some(b"request 7 served".to_vec()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_divided_by_day_records_each_files_day() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let by_day = TableOptions { shape: Shape::Events, partition: Partition::Day, ..Default::default() };
+        let mut table = Table::open_or_create(store.clone(), by_day).await.unwrap();
+        let stats = ColumnStats::from_footer(&events_file(8, 1_758_585_600_000_000_000).metadata);
+        let files: Vec<DataFile> = [20_354, 20_356].into_iter().map(|day| DataFile { day: Some(day), stats: Some(stats.clone()), ..file(1) }).collect();
+        table.append(&files, None).await.unwrap();
+
+        let doc: Value = serde_json::from_slice(&std::fs::read(dir.join("metadata/v2.metadata.json")).unwrap()).unwrap();
+        assert_eq!(
+            doc["partition-specs"],
+            json!([{"spec-id": 0, "fields": [{"name": "day_ts", "transform": "day", "source-id": 1, "field-id": 1000}]}])
+        );
+        assert_eq!(doc["last-partition-id"], json!(1000));
+
+        // The manifest: each entry carries its day, then its column figures.
+        let manifest = std::fs::read_dir(dir.join("metadata")).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().ends_with("-m0.avro")).unwrap();
+        let bytes = std::fs::read(manifest).unwrap();
+        let parsed = read_container(&bytes).unwrap();
+        assert_eq!(parsed.meta_str("avro.schema"), Some(MANIFEST_ENTRY_SCHEMA_DAY));
+        assert_eq!(parsed.meta_str("partition-spec"), Some(DAY_PARTITION_SPEC));
+        let mut d = Decoder::new(parsed.blocks[0].1);
+        assert_eq!(d.int().unwrap(), 1);
+        let _ = (d.opt_long().unwrap(), d.opt_long().unwrap(), d.opt_long().unwrap());
+        assert_eq!(d.int().unwrap(), 0);
+        let _ = (d.string().unwrap(), d.string().unwrap());
+        assert_eq!(d.opt_long().unwrap(), Some(20_354));
+        assert_eq!((d.long().unwrap(), d.long().unwrap()), (10, 1001));
+        assert!(d.is_some().unwrap());
+        assert_eq!(d.block_len().unwrap(), 8);
+        assert_eq!((d.int().unwrap(), d.long().unwrap()), stats.sizes[0]);
+
+        // The manifest list says which days the manifest holds.
+        let list = std::fs::read_dir(dir.join("metadata")).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().contains("snap-")).unwrap();
+        assert_eq!(decode_manifest_list(&std::fs::read(list).unwrap()).unwrap()[0].days, Some((20_354, 20_356)));
+
+        assert_eq!(Table::open_or_create(store.clone(), by_day).await.unwrap().total_rows(), 20);
+        let undivided = TableOptions { partition: Partition::None, ..by_day };
+        let err = Table::open_or_create(store, undivided).await.err().expect("the other partitioning is refused");
+        assert!(err.to_string().contains("--partition none"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn late_files_are_listed_in_a_manifest_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let late = |n: u64| DataFile { path: format!("file:///tmp/t/data/late-f{n}.parquet"), ..file(n) };
+
+        // A commit without late files is one manifest, as it was.
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        assert_eq!(table.manifests().len(), 1);
+        // One with both is two, under one snapshot and one sequence number.
+        let outcome = table.append(&[file(3), late(4), file(5), late(6)], None).await.unwrap();
+        assert_eq!((outcome.version, table.manifests().len()), (3, 3));
+        let (own, of_late) = (&table.manifests()[1], &table.manifests()[2]);
+        assert_eq!((own.added_files, own.added_rows, of_late.added_files, of_late.added_rows), (2, 80, 2, 100));
+        assert_eq!((own.added_snapshot_id, own.sequence_number), (of_late.added_snapshot_id, of_late.sequence_number));
+        assert_ne!(own.path, of_late.path);
+        assert!(manifest_writer(&of_late.path).is_none() && of_late.path.ends_with("-m0.avro"));
+        let listed = table.list_files().await.unwrap();
+        let late_of = |files: &[LiveFile]| files.iter().map(|f| crate::batch::is_late(&f.path)).collect::<Vec<bool>>();
+        assert_eq!((late_of(&listed[0]), late_of(&listed[1]), late_of(&listed[2])), (vec![false, false], vec![false, false], vec![true, true]));
+        // A commit of late files alone is one manifest again.
+        table.append(&[late(7)], None).await.unwrap();
+        assert_eq!(table.manifests().len(), 4);
+
+        // Another reader of the table finds every file, and the totals.
+        let snapshot = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.version, snapshot.rows, snapshot.files.len()), (4, 280, 7));
+        let reopened = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!((reopened.total_rows(), reopened.manifests().len()), (280, 4));
+
+        // What takes files' place is listed by lane as well: the late rows
+        // of each day in a manifest of their own, those of several days in
+        // another and those of thin days in a third.
+        use crate::batch::Lane;
+        let of = |name: &str, first_day: i64, last_day: i64, n: u64| DataFile { path: format!("file:///tmp/t/data/{name}.parquet"), min_ts_ns: first_day * crate::batch::DAY_NS + 5, max_ts_ns: last_day * crate::batch::DAY_NS + 9, ..file(n) };
+        let listed = table.list_files().await.unwrap();
+        let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = [2, 3].into_iter().map(|at| (table.manifests()[at].clone(), listed[at].as_ref().clone())).collect();
+        let added = [of("late-f-a", 3, 3, 3), of("late-f-b", 4, 4, 2), of("late-f-c", 3, 3, 1), of("late-m-x", 3, 5, 5), of("late-thin-f-d", 1, 9, 6)];
+        let outcome = table.replace(&replaced, &added).await.unwrap();
+        assert_eq!((outcome.version, table.total_rows(), table.manifests().len()), (5, 280, 6));
+        let listed = table.list_files().await.unwrap();
+        let mut lanes: Vec<(Lane, usize, i32)> = Vec::new();
+        for (manifest, files) in table.manifests().iter().zip(&listed) {
+            let of: std::collections::BTreeSet<Lane> = files.iter().map(|f| crate::batch::lane(&f.path, f.min_ts_ns, f.max_ts_ns)).collect();
+            assert_eq!(of.len(), 1, "{of:?}");
+            lanes.push((*of.iter().next().unwrap(), files.len(), manifest.deleted_files));
+        }
+        lanes.sort();
+        // The files taken out are listed once, with the first.
+        assert_eq!(lanes.iter().map(|(lane, files, _)| (*lane, *files)).collect::<Vec<_>>(), [(Lane::Own, 2), (Lane::Own, 2), (Lane::Mixed, 1), (Lane::Thin, 1), (Lane::Day(3), 2), (Lane::Day(4), 1)]);
+        assert_eq!(lanes.iter().map(|(_, _, deleted)| *deleted).sum::<i32>(), 3);
+        let snapshot = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.version, snapshot.rows, snapshot.files.len()), (5, 280, 9));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_writers_commit_to_one_table() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let spec = SinkSpec::Local(dir.clone());
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!((a.version(), b.version()), (1, 1));
+
+        let first = a.append(&[file(1), file(2)], None).await.unwrap();
+        assert_eq!((first.version, first.conflicts), (2, 0));
+        // `b` still thinks the table is at version 1, so it loses once.
+        let second = b.append(&[file(3)], None).await.unwrap();
+        assert_eq!((second.version, second.conflicts), (3, 1));
+        let third = a.append(&[file(4)], None).await.unwrap();
+        assert_eq!((third.version, third.conflicts), (4, 1));
+
+        let reopened = Table::open_or_create(store, TableOptions::default()).await.unwrap();
+        assert_eq!(reopened.version(), 4);
+        assert_eq!(reopened.total_rows(), 10 + 20 + 30 + 40);
+        assert_eq!(reopened.state.manifests.len(), 3);
+        assert_eq!(reopened.state.total("total-data-files"), 4);
+        assert_eq!(reopened.state.i64_field("last-sequence-number"), 3);
+        let seqs: Vec<i64> = reopened.state.manifests.iter().map(|m| m.sequence_number).collect();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        assert!(reopened.aggregates().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_commit_says_which_of_its_log_it_covers() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let spec = SinkSpec::Local(dir.clone());
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(a.logged("log-a"), None);
+        let record = |later: i64, segments: &str| format!("{}|{segments}", now_ms() / 1000 * 1000 + later);
+        let (first, other, next) = (record(0, "0/5:1-3"), record(1, "0/6:9"), record(2, "0/5:4"));
+        a.append_logged(&[file(1)], None, Some(("log-a", first.as_str()))).await.unwrap();
+        // Another writer's commits, which lose a version to it first, and one with no log.
+        b.append_logged(&[file(2)], None, Some(("log-b", other.as_str()))).await.unwrap();
+        b.append(&[file(3)], None).await.unwrap();
+        let reopened = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!((reopened.logged("log-a"), reopened.logged("log-b"), reopened.logged("log-c")), (Some(first), Some(other.clone()), None));
+        // The next commit under a name takes the place of its last.
+        a.append_logged(&[file(4)], None, Some(("log-a", next.as_str()))).await.unwrap();
+        // A log whose last commit is long ago: its record goes with the
+        // next commit that has one of its own, and not with other commits.
+        b.append_logged(&[file(5)], None, Some(("log-gone", "1000|0/1:1"))).await.unwrap();
+        b.append(&[file(6)], None).await.unwrap();
+        let reopened = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!((reopened.logged("log-a"), reopened.logged("log-b"), reopened.logged("log-gone").as_deref()), (Some(next.clone()), Some(other.clone()), Some("1000|0/1:1")));
+        a.append_logged(&[file(7)], None, Some(("log-a", next.as_str()))).await.unwrap();
+        let reopened = Table::open_or_create(store, TableOptions::default()).await.unwrap();
+        assert_eq!((reopened.logged("log-a"), reopened.logged("log-b"), reopened.logged("log-gone"), reopened.total_rows()), (Some(next), Some(other), None, 280));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_writer_at_a_time_keeps_the_table() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let spec = SinkSpec::Local(dir.clone());
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(a.keeper(), None);
+        let (short, minute) = (Duration::from_millis(600), Duration::from_secs(60));
+
+        // The first to ask has it, and asking again with most of it left commits nothing.
+        assert!(a.keep_as("a", short).await.unwrap());
+        assert_eq!((a.version(), a.keeper().unwrap().0.as_str()), (2, "a"));
+        assert!(a.keep_as("a", short).await.unwrap());
+        assert_eq!(a.version(), 2);
+        // Another finds it taken, whatever version it last saw, and commits nothing.
+        assert!(!b.keep_as("b", minute).await.unwrap());
+        assert_eq!((b.version(), b.keeper().unwrap().0.as_str()), (2, "a"));
+        // Commits of rows by either leave the name where it is.
+        b.append(&[file(1)], None).await.unwrap();
+        a.append(&[file(2)], None).await.unwrap();
+        assert_eq!((a.version(), a.keeper().unwrap().0.as_str()), (4, "a"));
+
+        // A name that has run out is anyone's, and its last holder then finds it taken.
+        tokio::time::sleep(short + Duration::from_millis(50)).await;
+        assert!(b.keep_as("b", minute).await.unwrap());
+        assert_eq!((b.version(), b.keeper().unwrap().0.as_str()), (5, "b"));
+        assert!(!a.keep_as("a", minute).await.unwrap());
+        // With half of it gone the holder renews it.
+        let until = b.keeper().unwrap().1;
+        assert!(b.keep_as("b", minute * 3).await.unwrap());
+        assert!(b.keeper().unwrap().1 > until);
+
+        let reopened = Table::open_or_create(store, TableOptions::default()).await.unwrap();
+        assert_eq!(reopened.keeper().unwrap().0, "b");
+        assert_eq!(reopened.total_rows(), 30);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_writer_that_leaves_gives_the_table_up() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let spec = SinkSpec::Local(dir.clone());
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let minute = Duration::from_secs(60);
+        assert!(a.keep_as("a", minute).await.unwrap());
+        assert!(!b.keep_as("b", minute).await.unwrap());
+        // One that does not keep the table has nothing to give up and commits nothing.
+        assert!(!b.let_go("b").await.unwrap());
+        assert_eq!((b.version(), b.keeper().unwrap().0.as_str()), (2, "a"));
+        // The one that does takes its name away, and the next to ask has the table at once.
+        assert!(a.let_go("a").await.unwrap());
+        assert_eq!((a.version(), a.keeper()), (3, None));
+        assert!(b.keep_as("b", minute).await.unwrap());
+        assert_eq!((b.version(), b.keeper().unwrap().0.as_str()), (4, "b"));
+        // Giving up a second time is nothing, and leaves the new name alone.
+        assert!(!a.let_go("a").await.unwrap());
+        assert_eq!((a.version(), a.keeper().unwrap().0.as_str()), (4, "b"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_writer_that_has_met_another_looks_before_it_commits() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let spec = SinkSpec::Local(dir.clone());
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+
+        // Each loses once to the other, and has then met it.
+        assert_eq!(a.append(&[file(1)], Some(&delta(1, "api"))).await.unwrap().conflicts, 0);
+        assert_eq!(b.append(&[file(2)], Some(&delta(2, "web"))).await.unwrap().conflicts, 1);
+        assert_eq!(a.append(&[file(3)], Some(&delta(3, "api"))).await.unwrap().conflicts, 1);
+
+        // From then on a commit starts from the table's newest version,
+        // however many the other has made, with the hint behind or gone.
+        for n in 4..9 {
+            assert_eq!(a.append(&[file(n)], Some(&delta(n, "api"))).await.unwrap().conflicts, 0);
+        }
+        std::fs::write(dir.join("metadata/version-hint.text"), "3").unwrap();
+        let caught = b.append(&[file(9)], Some(&delta(9, "web"))).await.unwrap();
+        assert_eq!((caught.version, caught.conflicts), (10, 0));
+        std::fs::remove_file(dir.join("metadata/version-hint.text")).unwrap();
+        let merged = a.append(&[file(10)], Some(&delta(10, "api"))).await.unwrap();
+        assert_eq!((merged.version, merged.conflicts), (11, 0));
+
+        // The table holds every commit, and the store nothing of the two
+        // attempts that lost: a manifest list and an aggregates object for
+        // each of the ten snapshots.
+        let reopened = Table::open_or_create(store, TableOptions::default()).await.unwrap();
+        assert_eq!((reopened.version(), reopened.state.manifests.len()), (11, 10));
+        assert_eq!(reopened.total_rows(), (1..=10).map(|n| 10 * n).sum::<u64>());
+        assert_eq!(reopened.aggregates().unwrap().rows, reopened.total_rows());
+        let names: Vec<String> = std::fs::read_dir(dir.join("metadata")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.iter().filter(|name| name.starts_with("snap-")).count(), 10, "{names:?}");
+        assert_eq!(names.iter().filter(|name| name.starts_with("agg-")).count(), 10, "{names:?}");
+
+        // A writer by itself stops looking.
+        let mut alone = a;
+        for n in 11..(11 + u64::from(LOOKS_AFTER_ANOTHER)) {
+            assert!(alone.looks > 0);
+            alone.append(&[file(n)], None).await.unwrap();
+        }
+        assert_eq!(alone.looks, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aggregates_follow_every_commit_from_every_writer() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let spec = SinkSpec::Local(dir.clone());
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+
+        let first = a.append(&[file(1)], Some(&delta(1, "api"))).await.unwrap();
+        assert!(first.aggregate_bytes > 0);
+        // `b` loses the race, reloads `a`'s aggregates and adds its own.
+        let second = b.append(&[file(2)], Some(&delta(2, "web"))).await.unwrap();
+        assert_eq!(second.conflicts, 1);
+        let third = a.append(&[file(3)], Some(&delta(3, "api"))).await.unwrap();
+        assert_eq!(third.conflicts, 1);
+
+        let mut reopened = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let table = reopened.aggregates().unwrap().clone();
+        assert_eq!((table.rows, table.files), (60, 3));
+        assert_eq!(table.rows, reopened.total_rows());
+        assert_eq!(table.groups["service_name"].values, [("api".to_string(), 40), ("web".to_string(), 20)].into());
+        assert_eq!(table.time_buckets.values().sum::<u64>(), 60);
+        // The object is named by the snapshot it describes.
+        let summary = &reopened.state.current_snapshot().unwrap()["summary"];
+        let url = summary[SUMMARY_KEY].as_str().unwrap();
+        assert!(url.contains(&format!("agg-{}-1-", third.snapshot_id)), "{url}");
+
+        // A commit that brings no aggregates ends them: later totals would be short.
+        reopened.append(&[file(4)], None).await.unwrap();
+        assert!(reopened.aggregates().is_none());
+        let after = reopened.append(&[file(5)], Some(&delta(5, "api"))).await.unwrap();
+        assert_eq!(after.aggregate_bytes, 0);
+        assert!(Table::open_or_create(store, TableOptions::default()).await.unwrap().aggregates().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The store of a new table kept in the catalog the tests run against,
+    /// under a name of its own.
+    fn cataloged() -> (std::path::PathBuf, Store, Arc<crate::catalog::Catalog>, crate::catalog::TableName) {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let catalog = crate::catalog::Catalog::for_tests();
+        let name = crate::catalog::TableName { namespace: "tests".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let store = store.in_catalog(catalog.clone(), name.clone());
+        (dir, store, catalog, name)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_writers_commit_to_a_table_kept_in_a_catalog() {
+        let (dir, store, catalog, name) = cataloged();
+        // Each writer with its own handle on the table's place in the
+        // catalog, as two programs have.
+        let other = store.clone().in_catalog(catalog.clone(), name.clone());
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(other.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!((a.version(), b.version()), (1, 1));
+        let first = a.append(&[file(1), file(2)], None).await.unwrap();
+        assert_eq!((first.version, first.conflicts), (2, 0));
+        // `b` still thinks the table is at version 1, so it loses once.
+        let second = b.append(&[file(3)], None).await.unwrap();
+        assert_eq!((second.version, second.conflicts), (3, 1));
+        let third = a.append(&[file(4)], None).await.unwrap();
+        assert_eq!((third.version, third.conflicts), (4, 1));
+
+        // The catalog names the newest version's metadata, under the name
+        // Iceberg's catalogs give one.
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        assert!(at.starts_with(&store.url) && at.contains("/metadata/00004-") && at.ends_with(".metadata.json"), "{at}");
+        // Four versions, four metadata files: an attempt that lost its swap
+        // took its file away. And no hint, as no file's name says which is
+        // the newest.
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir.join("metadata")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).filter(|name| name.ends_with(".metadata.json")).collect();
+        names.sort();
+        assert_eq!(names.iter().map(|name| crate::catalog::version_of(name).unwrap()).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert!(!dir.join("metadata/version-hint.text").exists());
+
+        let reopened = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!((reopened.version(), reopened.total_rows()), (4, 100));
+        assert_eq!(reopened.state.location.as_deref(), Some(at.as_str()));
+        // Each version names the one before it.
+        let log: Vec<u64> = reopened.state.doc["metadata-log"].as_array().unwrap().iter().map(|entry| crate::catalog::version_of(entry["metadata-file"].as_str().unwrap()).unwrap()).collect();
+        assert_eq!(log, [1, 2, 3]);
+
+        // A reader: by the file list, by the manifests, and asked whether
+        // there is a later version.
+        let listed = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let slow = read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        let (first, looked) = read_snapshot_first(&store, Shape::Otel).await.unwrap().unwrap();
+        for snapshot in [&listed, &slow, &first] {
+            assert_eq!((snapshot.version, snapshot.rows, snapshot.files.len()), (4, 100, 4));
+        }
+        assert!((listed.listed, slow.listed, looked) == (true, false, true));
+        assert!(has_version(&store, 4).await.unwrap());
+        assert!(!has_version(&store, 5).await.unwrap());
+
+        // The versions the store holds, by what each says came before it: a
+        // file left by an attempt that lost is none of them.
+        std::fs::write(dir.join(crate::catalog::metadata_name(3)), b"{}").unwrap();
+        assert_eq!(versions(&store).await.unwrap(), [1, 2, 3, 4]);
+        assert_eq!(version_refs(&store, Shape::Otel, 3, true).await.unwrap().unwrap().version, 3);
+        assert_eq!(version_objects(&store, 3).0, format!("metadata/{}", names[2]));
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn who_keeps_a_table_in_a_catalog_is_no_version_of_it() {
+        let (dir, store, catalog, name) = cataloged();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone().in_catalog(catalog.another(), name.clone()), TableOptions::default()).await.unwrap();
+        let minute = Duration::from_secs(60);
+        assert_eq!(a.keeper(), None);
+        assert!(a.keep_as("a", minute).await.unwrap());
+        assert!(a.keep_as("a", minute).await.unwrap());
+        assert!(!b.keep_as("b", minute).await.unwrap());
+        assert_eq!(b.keeper().unwrap().0, "a");
+        assert!(!b.let_go("b").await.unwrap());
+        assert!(a.let_go("a").await.unwrap());
+        assert_eq!(a.keeper(), None);
+        assert!(b.keep_as("b", minute).await.unwrap());
+        // None of it a version of the table, nor a property of it.
+        assert!(!a.refresh().await.unwrap());
+        assert_eq!((a.version(), b.version()), (1, 1));
+        assert!(a.state.doc["properties"].get(KEEPER_PROPERTY).is_none());
+        // A commit by the one moves the other on at its next look.
+        a.append(&[file(1)], None).await.unwrap();
+        assert!(b.refresh().await.unwrap());
+        assert_eq!((b.version(), b.total_rows()), (2, 10));
+        assert!(b.let_go("b").await.unwrap());
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_is_kept_one_way() {
+        // Made in its own directory: a store that goes by a catalog makes no
+        // second table beside it.
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let through = store.clone().in_catalog(crate::catalog::Catalog::memory(), crate::catalog::TableName::parse("ns.t").unwrap());
+        let err = Table::open_or_create(through, TableOptions::default()).await.err().unwrap();
+        assert!(format!("{err:#}").contains("by its own directory"), "{err:#}");
+        std::fs::remove_dir_all(&dir).ok();
+        // And the other way about.
+        let (dir, store, catalog, name) = cataloged();
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let plain = Store { pointer: None, ..store };
+        let err = Table::open_or_create(plain, TableOptions::default()).await.err().unwrap();
+        assert!(format!("{err:#}").contains("in a catalog"), "{err:#}");
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

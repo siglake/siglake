@@ -1,0 +1,13 @@
+# The image is built from the sources alone (deploy/Dockerfile).
+target
+query/target
+.git
+results
+dashboard
+bench
+scripts
+infra
+tools
+docs
+**/__pycache__
+*.otlp

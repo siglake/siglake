@@ -1,0 +1,2327 @@
+[
+ {
+  "id": "A01",
+  "kind": "rows",
+  "ordered": false,
+  "rows": [
+   [
+    3
+   ]
+  ],
+  "duckdb_seconds": 6.44
+ },
+ {
+  "id": "A02",
+  "kind": "rows",
+  "ordered": false,
+  "rows": [
+   [
+    49362
+   ]
+  ],
+  "duckdb_seconds": 0.35
+ },
+ {
+  "id": "A03",
+  "kind": "rows",
+  "ordered": true,
+  "rows": [
+   [
+    "svc-hot",
+    "Checkout",
+    {
+     "us": 1765995571678202
+    }
+   ],
+   [
+    "svc-hot",
+    "{\"currencyCode\":\"\",\"level\":\"info\",\"message\":\"Checkout\",\"span_id\":\"25de27f56b699dd9\",\"trace_flags\":\"01\",\"trace_id\":\"47e99d9ba25086a427350cc333ba5a67\"}",
+    {
+     "us": 1765995575461058
+    }
+   ],
+   [
+    "svc-hot",
+    "Charge request received.",
+    {
+     "us": 1765995858359765
+    }
+   ],
+   [
+    "svc-hot",
+    "zxamber zxgap zxriver {\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\"},\"creditCard\":{\"creditCardCvv\":280,\"creditCardExpirationMonth\":4,\"creditCardExpirationYear\":2029,\"creditCardNumber\":\"4677-7245-3719-4473\"}},\"span_id\":\"ccdcda74ef8f9511\",\"trace_flags\":\"01\",\"trace_id\":\"47e99d9ba25086a427350cc333ba5a67\"}",
+    {
+     "us": 1765995860091533
+    }
+   ],
+   [
+    "svc-stable-1329",
+    "Visa cache full: cannot add new item.",
+    {
+     "us": 1765995894652700
+    }
+   ],
+   [
+    "svc-stable-1998",
+    "{\"level\":\"error\",\"span_id\":\"ccdcda74ef8f9511\",\"trace_flags\":\"01\",\"trace_id\":\"47e99d9ba25086a427350cc333ba5a67\"}",
+    {
+     "us": 1765995894932585
+    }
+   ],
+   [
+    "svc-hot",
+    "Failed to place order",
+    {
+     "us": 1765995999223248
+    }
+   ],
+   [
+    "svc-rotating-12919",
+    "{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    {
+     "us": 1765995999557660
+    }
+   ],
+   [
+    "svc-hot",
+    "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"25de27f56b699dd9\",\"trace_flags\":\"01\",\"trace_id\":\"47e99d9ba25086a427350cc333ba5a67\"}",
+    {
+     "us": 1765996001040476
+    }
+   ],
+   [
+    "svc-stable-2523",
+    " \u2a2f {\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    {
+     "us": 1765996003004905
+    }
+   ]
+  ],
+  "duckdb_seconds": 0.36
+ },
+ {
+  "id": "A04",
+  "kind": "rows",
+  "ordered": true,
+  "rows": [
+   [
+    null,
+    10353636
+   ],
+   [
+    "info",
+    295356
+   ],
+   [
+    "error",
+    263058
+   ]
+  ],
+  "duckdb_seconds": 0.34
+ },
+ {
+  "id": "A05",
+  "kind": "rows",
+  "ordered": false,
+  "rows": [
+   [
+    477769
+   ]
+  ],
+  "duckdb_seconds": 0.37
+ },
+ {
+  "id": "A06",
+  "kind": "rows",
+  "ordered": true,
+  "rows": [
+   [
+    {
+     "us": 1766361536183309
+    },
+    "svc-stable-2759",
+    "error",
+    "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',",
+    "/var/log/pods/otel-demo_frontend-fc44b6cf9-nk2k5_ecff6d37-4f1f-4345-91a8-ef4726af1459/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361483029237
+    },
+    "svc-stable-2759",
+    "info",
+    "      AddItemAsync called with userId=5ae2f02e-9814-11f0-8181-c636966905a1, productId=1YMWWN1N4O, quantity=1",
+    "/var/log/pods/otel-demo_cart-7fd9d68ff9-gc79v_b621b4bc-4b91-45af-8066-ce40bd88efc5/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361197234165
+    },
+    "svc-stable-2759",
+    "info",
+    "    at new Promise (<anonymous>) {",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360965675492
+    },
+    "svc-stable-2759",
+    "error",
+    "Error: 13 INTERNAL: failed to prepare order: failed to convert price of \"LS4PSXUNUM\" to USD",
+    "/var/log/pods/otel-demo_frontend-54885756d6-8df4f_c6fcf44b-3bdf-4c37-a3d8-b44728e5d5ed/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360768992602
+    },
+    "svc-stable-2759",
+    "info",
+    "\t/usr/local/bundle/gems/puma-6.4.0/lib/puma/request.rb:100:in `block in handle_request'",
+    "/var/log/pods/otel-demo_email-7d886bbdd6-k5jvg_d0597766-3560-43ef-a8a7-ad81eafed66a/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360703798883
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-559db86db6-mj5f8_9ee4c6ee-3932-4c29-98c5-1b2f75d4a5a2/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360655756339
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "305eec32-974b-11f0-b7de-8eeb13e0a085"
+   ],
+   [
+    {
+     "us": 1766360651445694
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-657d8788c8-58nsl_ca416cad-3459-4a1d-b158-eb832a24a127/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360608503420
+    },
+    "svc-stable-2759",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to prepare order: failed to convert price of \"0PUK6V6EV0\" to USD",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360554736041
+    },
+    "svc-stable-2759",
+    "trace",
+    "deploy 12 {\"currencyCode\":\"\",\"level\":\"info\",\"message\":\"Checkout\",\"span_id\":\"30de919f3d14cd38\",\"trace_flags\":\"01\",\"trace_id\":\"662140a301ab67180d0a2a998c1089dc\"}",
+    "/var/log/pods/otel-demo_frontend-fc44b6cf9-lnpls_f6c7b982-ecab-4b67-bf8c-97f315a4c809/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360519229056
+    },
+    "svc-stable-2759",
+    "info",
+    "      GetCartAsync called with userId=",
+    "/var/log/pods/otel-demo_cart-595456c56d-r9ndz_4cbc0057-c38a-479a-b4c8-1305f4e6a081/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360500945908
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "045347d6-9b39-11f0-8cb0-ca9da35a6fe9"
+   ],
+   [
+    {
+     "us": 1766360412391110
+    },
+    "svc-stable-2759",
+    "info",
+    "Calculated quote",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766360276729537
+    },
+    "svc-stable-2759",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = connection error: desc = \\\"transport: Error while dialing: dial tcp 34.118.233.87:8080: connect: connection refused\\\"\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "af86042a-99a6-11f0-a593-1e18b38d367b"
+   ],
+   [
+    {
+     "us": 1766360264114444
+    },
+    "svc-stable-2759",
+    "error",
+    "{\"code\":13,\"details\":\"failed to prepare order: failed to convert price of \\\"L9ECAV7KIM\\\" to USD\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "cdb9401e-9b37-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766360236190621
+    },
+    "svc-stable-2759",
+    "info",
+    "    at <unknown> (.next/server/pages/api/checkout.js:1:2916)",
+    "/var/log/pods/otel-demo_frontend-fc44b6cf9-nk2k5_ecff6d37-4f1f-4345-91a8-ef4726af1459/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360190726579
+    },
+    "svc-stable-2759",
+    "info",
+    "\t/usr/local/bundle/gems/sinatra-3.1.0/lib/sinatra/base.rb:996:in `call!'",
+    "/var/log/pods/otel-demo_email-65b97d7ddb-mqz8w_6042f169-445a-4dd3-b8a6-5abf74dfa40a/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360136018790
+    },
+    "svc-stable-2759",
+    "info",
+    "\t/usr/local/bundle/gems/sinatra-3.1.0/lib/sinatra/base.rb:1066:in `block (2 levels) in route!'",
+    "/var/log/pods/otel-demo_email-7d886bbdd6-p9jsn_8c9ffecd-0b10-4872-95d6-fe6d2cac215f/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766360066416918
+    },
+    "svc-stable-2759",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"8434e56b6d2e55a9\",\"trace_flags\":\"01\",\"trace_id\":\"aacc3e359750d1b33deb793d9e20bad9\"}",
+    "/var/log/pods/otel-demo_frontend-fc44b6cf9-8dftp_95a86b32-0078-49a4-a883-a4ec483e1d1b/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766359961361444
+    },
+    "svc-stable-2759",
+    "information",
+    "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}",
+    null,
+    "040bd590-9b39-11f0-af54-560eabe9e5fb"
+   ],
+   [
+    {
+     "us": 1766359716389319
+    },
+    "svc-stable-2759",
+    "info",
+    "{\"message\":\"[PlaceOrder] user_id=\\\"db5f7f00-95b8-11f0-a593-1e18b38d367b\\\" user_currency=\\\"USD\\\"\",\"severity\":\"info\",\"timestamp\":\"2025-09-20T00:29:23.743388615Z\"}",
+    "/var/log/pods/otel-demo_checkout-fdf6774c5-hnwjp_e635029e-fb6f-46ff-ac68-9c6246e42bcc/checkout/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766359674659071
+    },
+    "svc-stable-2759",
+    "info",
+    "00:29:23 [INFO] Sending Quote: 0.0",
+    "/var/log/pods/otel-demo_shipping-5c7685f6c-8fddg_f3df406a-9e48-4f42-81eb-140b4aca1820/shipping/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766359483658446
+    },
+    "svc-stable-2759",
+    "info",
+    "      AddItemAsync called with userId=85125d3e-98dd-11f0-b7de-8eeb13e0a085, productId=LS4PSXUNUM, quantity=10",
+    "/var/log/pods/otel-demo_cart-595456c56d-87gwq_09217ad7-e9d5-4eec-96a2-a3d2ecd5e1f1/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766359385454218
+    },
+    "svc-stable-2759",
+    "info",
+    "00:29:23 [INFO] Sending Quote: 1311.0",
+    "/var/log/pods/otel-demo_shipping-5c7685f6c-k9t4c_1b7199b9-7042-46f0-89a6-420877202b89/shipping/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766359299275909
+    },
+    "svc-stable-2759",
+    "info",
+    "Receive ListRecommendations for product ids:['9SIQT8TOJO', '2ZYFJ3GM2N', 'HQTGWGPNH4', '0PUK6V6EV0', '6E92ZMYYFZ']",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766359050329638
+    },
+    "svc-stable-2759",
+    "info",
+    "  code: 13,",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766359046557018
+    },
+    "svc-stable-2759",
+    "info",
+    "    at new Promise (<anonymous>) {",
+    "/var/log/pods/otel-demo_frontend-fc44b6cf9-5pxnc_aeff50a6-e3eb-48cb-a544-e6ccd970550e/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358979647420
+    },
+    "svc-stable-2759",
+    "info",
+    "00:29:23 [INFO] Sending Quote: 0.0",
+    "/var/log/pods/otel-demo_shipping-7d5dc5bd8-9qq4d_abc2810e-55f9-457d-b039-cae0533e78eb/shipping/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358930100388
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-7fd9d68ff9-m497w_81aae832-62e1-40bf-a3f2-b77d92a0f1d4/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358888985290
+    },
+    "svc-stable-2759",
+    "trace",
+    "2025-09-29 00:29:23,609 INFO [main] [recommendation_server.py:47] [trace_id=3321306faa585d677d8538c2b419df77 span_id=62c359a76ca608eb resource.service.name=recommendation trace_sampled=True] - Receive ListRecommendations for product ids:['1YMWWN1N4O', 'LS4PSXUNUM', 'HQTGWGPNH4', 'OLJCESPC7Z', '66VCHSJNUP']",
+    "/var/log/pods/otel-demo_recommendation-78f9f7d7cc-vp85g_64795032-8b0d-4140-bafc-b67ad8fdea9e/recommendation/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358778122750
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "84a43b88-98dd-11f0-a757-7e72e8f7ee9c"
+   ],
+   [
+    {
+     "us": 1766358739141248
+    },
+    "svc-stable-2759",
+    "error",
+    "  details: 'failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.',",
+    "/var/log/pods/otel-demo_frontend-6b48cc6c59-4t8ft_2c31e82e-14c0-45c0-8664-44dd6ab09128/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358722983662
+    },
+    "svc-stable-2759",
+    "info",
+    "  code: 13,",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358457270703
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-7fd9d68ff9-mpgjg_63bff8b1-1f95-4b7b-9f80-8c398420f82a/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358323536124
+    },
+    "svc-stable-2759",
+    "info",
+    "      AddItemAsync called with userId=2fe54f80-974b-11f0-8ea6-6e55e9e5b9df, productId=9SIQT8TOJO, quantity=5",
+    "/var/log/pods/otel-demo_cart-7fd9d68ff9-m497w_81aae832-62e1-40bf-a3f2-b77d92a0f1d4/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358279691455
+    },
+    "svc-stable-2759",
+    "trace",
+    "{\"amount\":{\"currencyCode\":\"USD\"},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"8530\",\"level\":\"info\",\"loyalty_level\":\"silver\",\"message\":\"Transaction complete.\",\"span_id\":\"120770f9c879cca8\",\"trace_flags\":\"01\",\"trace_id\":\"59c6f0b3369fac9981389e7cb2f8ebf3\",\"transactionId\":\"79eb0477-c512-4e44-8c7b-8f073cb7919b\"}",
+    "/var/log/pods/otel-demo_payment-86748d5c74-llx8w_246057ff-9173-46e3-a284-fac95bc5b21c/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358073180091
+    },
+    "svc-stable-2759",
+    "info",
+    "      GetCartAsync called with userId=58eec232-9ccb-11f0-8582-da198e6e6242",
+    "/var/log/pods/otel-demo_cart-5d76489c75-xpzs8_7cd41f25-f607-4e55-bb66-15ff45c7d008/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766358015726439
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "db5138f0-95b8-11f0-809c-2af42bd59263"
+   ],
+   [
+    {
+     "us": 1766357811191993
+    },
+    "svc-stable-2759",
+    "info",
+    "{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":799999999,\"units\":{\"high\":0,\"low\":123,\"unsigned\":false}},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"1777\",\"level\":\"info\",\"loyalty_level\":\"platinum\",\"message\":\"Transaction complete.\",\"span_id\":\"9f9ff6053c41be26\",\"trace_flags\":\"01\",\"trace_id\":\"8802f819be36c8044dc46c8c5e7b9ab1\",\"transactionId\":\"2d510ec2-9a22-433d-9d21-7dd4ccd55836\"}",
+    "/var/log/pods/otel-demo_payment-58fc8669d6-vf26g_5c127257-9d7f-4461-9016-1c5d6ae80afd/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357796980742
+    },
+    "svc-stable-2759",
+    "info",
+    "Calculated quote",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766357765909837
+    },
+    "svc-stable-2759",
+    "info",
+    "Calculated quote",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766357739878009
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-657d8788c8-6kg6h_0ac99329-976e-43e6-8da9-345fcd394303/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357709672126
+    },
+    "svc-stable-2759",
+    "information",
+    "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}",
+    null,
+    "b0df2d80-94ef-11f0-809c-2af42bd59263"
+   ],
+   [
+    {
+     "us": 1766357610779095
+    },
+    "svc-stable-2759",
+    "info",
+    "      AddItemAsync called with userId=db458582-95b8-11f0-b7de-8eeb13e0a085, productId=2ZYFJ3GM2N, quantity=1",
+    "/var/log/pods/otel-demo_cart-595456c56d-gzlgx_11006492-c2c3-4e3a-a4a6-cd36488d5bd8/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357470688569
+    },
+    "svc-stable-2759",
+    "info",
+    "\temail_server.rb:27:in `block in <main>'",
+    "/var/log/pods/otel-demo_email-56667f9dfc-jpxzf_8fe43a38-558c-471f-8393-c8597ac42fe2/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357456352139
+    },
+    "svc-stable-2759",
+    "information",
+    "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}",
+    null,
+    "5a1ea5ca-9814-11f0-b97e-06ccf4ed6c43"
+   ],
+   [
+    {
+     "us": 1766357374044648
+    },
+    "svc-stable-2759",
+    "info",
+    "Convert conversion successful",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766357357838690
+    },
+    "svc-stable-2759",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"e19b8904eb8ec0a7\",\"trace_flags\":\"01\",\"trace_id\":\"b39e2cca5db0349de78be5d9dd757a5d\"}",
+    "/var/log/pods/otel-demo_frontend-fc44b6cf9-ljk6r_b31f4085-1c3e-49e8-8057-c9a977fa7256/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357343864572
+    },
+    "svc-stable-2759",
+    "info",
+    "      GetCartAsync called with userId=58f95daa-9ccb-11f0-a686-5e117cd8cc14",
+    "/var/log/pods/otel-demo_cart-55c98466b-2cj7d_725ce9f4-ab2e-495b-a7e5-419d301e8a79/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357314117718
+    },
+    "svc-stable-2759",
+    "info",
+    "      AddItemAsync called with userId=db3053e2-95b8-11f0-a686-5e117cd8cc14, productId=6E92ZMYYFZ, quantity=1",
+    "/var/log/pods/otel-demo_cart-55c98466b-rstzc_521ee4c7-348b-4fd0-8886-0315c4d67ffa/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357231541717
+    },
+    "svc-stable-2759",
+    "info",
+    "Receive ListRecommendations for product ids:['HQTGWGPNH4', '6E92ZMYYFZ', 'OLJCESPC7Z', '2ZYFJ3GM2N', 'LS4PSXUNUM']",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766357121006544
+    },
+    "svc-stable-2759",
+    "info",
+    "  code: 13,",
+    "/var/log/pods/otel-demo_frontend-fc44b6cf9-lskks_75056cc8-f181-4e68-8fb8-5e3dda9d40e2/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766357079007183
+    },
+    "svc-stable-2759",
+    "info",
+    "  metadata: [Metadata]",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356980281575
+    },
+    "svc-stable-2759",
+    "trace",
+    "{\"amount\":{\"currencyCode\":\"USD\"},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"4263\",\"level\":\"info\",\"loyalty_level\":\"silver\",\"message\":\"Transaction complete.\",\"span_id\":\"a9c07280ecdd06fd\",\"trace_flags\":\"01\",\"trace_id\":\"98d53dc8fe105c7f992ecc090ca37bb0\",\"transactionId\":\"0f210c06-9d06-4378-9d3a-9dff92cb546e\"}",
+    "/var/log/pods/otel-demo_payment-58fc8669d6-6zqtq_318aa023-2f63-42b8-9b28-58bbba855a1c/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356964384974
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "db35c9c6-95b8-11f0-8181-c636966905a1"
+   ],
+   [
+    {
+     "us": 1766356690640697
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-657d8788c8-ncwgd_c78cbf87-ec53-47f6-97ca-db7384857654/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356663916749
+    },
+    "svc-stable-2759",
+    "information",
+    "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}",
+    null,
+    "03a8e2d2-9b39-11f0-8cb0-ca9da35a6fe9"
+   ],
+   [
+    {
+     "us": 1766356642895814
+    },
+    "svc-stable-2759",
+    "info",
+    "\t/usr/local/bundle/gems/sinatra-3.1.0/lib/sinatra/base.rb:1156:in `invoke'",
+    "/var/log/pods/otel-demo_email-7d886bbdd6-7hm6k_d4ac18cb-d2f5-4b9a-9812-dd5adef2ad72/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356368472830
+    },
+    "svc-stable-2759",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to charge card: could not charge the card: rpc error: code = Unknown desc = Visa cache full: cannot add new item.\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "58a38a6a-9ccb-11f0-8cb0-ca9da35a6fe9"
+   ],
+   [
+    {
+     "us": 1766356280400529
+    },
+    "svc-stable-2759",
+    "info",
+    "      AddItemAsync called with userId=d99120a0-9a6f-11f0-a757-7e72e8f7ee9c, productId=HQTGWGPNH4, quantity=2",
+    "/var/log/pods/otel-demo_cart-657d8788c8-9zq7j_44588257-79c2-4ec5-b6d2-360e17e5ab5b/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356279246613
+    },
+    "svc-stable-2759",
+    "info",
+    "    at <unknown> (.next/server/pages/api/checkout.js:1:2916)",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356170599445
+    },
+    "svc-stable-2759",
+    "info",
+    "      GetCartAsync called with userId=d5792df2-95b8-11f0-b88d-8eb93cba8bdb",
+    "/var/log/pods/otel-demo_cart-657d8788c8-ncwgd_c78cbf87-ec53-47f6-97ca-db7384857654/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356093894587
+    },
+    "svc-stable-2759",
+    "trace",
+    "2025-09-23 00:29:23,161 INFO [main] [recommendation_server.py:47] [trace_id=cabbc47f383ef27dbf1cbfb9abc0395b span_id=1b311839ea19ebac resource.service.name=recommendation trace_sampled=True] - Receive ListRecommendations for product ids:['9SIQT8TOJO', '1YMWWN1N4O', '0PUK6V6EV0', '2ZYFJ3GM2N', '66VCHSJNUP']",
+    "/var/log/pods/otel-demo_recommendation-7474747d76-tcz5m_92e1287b-d0db-43fa-be89-e2fd04f866d0/recommendation/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356080152204
+    },
+    "svc-stable-2759",
+    "trace",
+    "2025-09-29 00:29:23,156 INFO [main] [recommendation_server.py:47] [trace_id=3279c3619f32237f5147d8f770646185 span_id=a1137359d96bc55e resource.service.name=recommendation trace_sampled=True] - Receive ListRecommendations for product ids:['2ZYFJ3GM2N', 'HQTGWGPNH4', '66VCHSJNUP', '9SIQT8TOJO', '6E92ZMYYFZ']",
+    "/var/log/pods/otel-demo_recommendation-75b9c5777b-ksmx7_731d3359-7665-4e79-8b09-e28b09894c6d/recommendation/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766356021826542
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "0323a36a-9b39-11f0-b97e-06ccf4ed6c43"
+   ],
+   [
+    {
+     "us": 1766355994443764
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-595456c56d-87gwq_09217ad7-e9d5-4eec-96a2-a3d2ecd5e1f1/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355910414582
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-5d76489c75-5dtvx_e75425e8-ad3b-49be-a4d8-2855beefe282/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355795299846
+    },
+    "svc-stable-2759",
+    "info",
+    "      GetCartAsync called with userId=03b07d1c-9b39-11f0-ac23-1ac45af2c910",
+    "/var/log/pods/otel-demo_cart-595456c56d-gzlgx_11006492-c2c3-4e3a-a4a6-cd36488d5bd8/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355769417501
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "2d4b930e-9c02-11f0-a2ca-56735f3596fd"
+   ],
+   [
+    {
+     "us": 1766355656438843
+    },
+    "svc-stable-2759",
+    "trace",
+    "{\"amount\":{\"currencyCode\":\"USD\"},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"9900\",\"level\":\"info\",\"loyalty_level\":\"platinum\",\"message\":\"Transaction complete.\",\"span_id\":\"0aee2a72742bd3e4\",\"trace_flags\":\"01\",\"trace_id\":\"181413e814b0d46deb7696b146055208\",\"transactionId\":\"048b3b70-25ad-47bd-8a2a-c3e850483fb8\"}",
+    "/var/log/pods/otel-demo_payment-664bcffbd6-sp7g5_ccf77a14-432b-44ac-b290-42186b2cc2c8/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355592281315
+    },
+    "svc-stable-2759",
+    "info",
+    "\t/usr/local/bundle/gems/tilt-2.3.0/lib/tilt/template.rb:207:in `bind_call'",
+    "/var/log/pods/otel-demo_email-7d886bbdd6-j79pd_6d193c62-243d-44b9-a503-f9931badd90e/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355519328586
+    },
+    "svc-stable-2759",
+    "info",
+    "}",
+    "/var/log/pods/otel-demo_frontend-65bb8ff64d-92lfk_b7932e1a-6d50-4c59-bec2-c981f0e16940/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355484151819
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-657d8788c8-6kg6h_0ac99329-976e-43e6-8da9-345fcd394303/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355258664877
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-55c98466b-6g44k_4444d8f0-c43f-48b3-8403-ee29fe1f1930/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355144618689
+    },
+    "svc-stable-2759",
+    "error",
+    "Failed to place order",
+    null,
+    "af09453e-99a6-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766355105490623
+    },
+    "svc-stable-2759",
+    "info",
+    "{\"message\":\"payment went through (transaction_id: 57d5ccba-fe27-4899-8e60-82d628b50015)\",\"severity\":\"info\",\"timestamp\":\"2025-09-28T00:29:23.011201137Z\"}",
+    "/var/log/pods/otel-demo_checkout-67469ff4ff-7hlsz_499c3777-6ff4-4574-8ba3-b65bd5e9a5a6/checkout/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766355092552842
+    },
+    "svc-stable-2759",
+    "info",
+    "\temail_server.rb:43:in `block in send_email'",
+    "/var/log/pods/otel-demo_email-dc947586b-k9fsz_553f70d5-f85e-4c37-9c72-875a4a1a86ed/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354995365162
+    },
+    "svc-stable-2759",
+    "info",
+    "  code: 13,",
+    "/var/log/pods/otel-demo_frontend-7fd5b7d47b-24znd_b9bd3943-f406-414a-abe2-507b2a6615c7/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354930698357
+    },
+    "svc-stable-2759",
+    "info",
+    "Receive ListRecommendations for product ids:['LS4PSXUNUM', '6E92ZMYYFZ', 'L9ECAV7KIM', '9SIQT8TOJO', '0PUK6V6EV0']",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766354801354146
+    },
+    "svc-stable-2759",
+    "info",
+    "Calculated quote",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766354801146301
+    },
+    "svc-stable-2759",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":270000000,\"units\":{\"high\":0,\"low\":210,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":494,\"creditCardExpirationMonth\":2,\"creditCardExpirationYear\":2034,\"creditCardNumber\":\"4087-7619-8247-3626\"}},\"span_id\":\"0d23e44f2eb363d2\",\"trace_flags\":\"01\",\"trace_id\":\"a3d4377b170c68aa05855590751a623b\"}",
+    "/var/log/pods/otel-demo_payment-58fc8669d6-jkwx8_df9ab045-62bd-46de-9970-33a11b52c13b/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354600871171
+    },
+    "svc-stable-2759",
+    "info",
+    "00:29:22 [INFO] Received quote: \"0\"",
+    "/var/log/pods/otel-demo_shipping-bb55d5b4d-wbv9z_71a02703-b9e9-4887-ad2d-09d5b3dba58c/shipping/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354572985798
+    },
+    "svc-stable-2759",
+    "info",
+    "}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354438483458
+    },
+    "svc-stable-2759",
+    "info",
+    "info: cart.cartstore.ValkeyCartStore[0]",
+    "/var/log/pods/otel-demo_cart-559db86db6-d5js6_b1f7a845-5e4e-452d-a5f9-035d581f7eb9/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354435176867
+    },
+    "svc-stable-2759",
+    "trace",
+    "2025-09-25 00:29:22,899 INFO [main] [recommendation_server.py:47] [trace_id=55c70c990939273b2e21800eef463d49 span_id=6b3a38a4bf059d8b resource.service.name=recommendation trace_sampled=True] - Receive ListRecommendations for product ids:['9SIQT8TOJO', 'L9ECAV7KIM', '1YMWWN1N4O', 'OLJCESPC7Z', '6E92ZMYYFZ']",
+    "/var/log/pods/otel-demo_recommendation-78f9f7d7cc-vp85g_64795032-8b0d-4140-bafc-b67ad8fdea9e/recommendation/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354426646776
+    },
+    "svc-stable-2759",
+    "info",
+    "[2025-09-29 00:29:22+00:00] \"POST /getquote HTTP/1.1\" 200 1",
+    "/var/log/pods/otel-demo_quote-5cc68ff86d-jtz6x_8f829be7-9c75-483d-8ba4-a544a72b423b/quote/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354344570325
+    },
+    "svc-stable-2759",
+    "info",
+    "{\"message\":\"payment went through (transaction_id: d809d568-5830-45dc-ab9b-2d098aa78893)\",\"severity\":\"info\",\"timestamp\":\"2025-09-19T00:29:22.881892968Z\"}",
+    "/var/log/pods/otel-demo_checkout-6bc576767c-vjx4d_7643a736-252d-4e7f-92f8-26f2c0bb3d01/checkout/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354255431669
+    },
+    "svc-stable-2759",
+    "info",
+    "      GetCartAsync called with userId=aef67b98-99a6-11f0-9112-7614fb24758f",
+    "/var/log/pods/otel-demo_cart-595456c56d-gzlgx_11006492-c2c3-4e3a-a4a6-cd36488d5bd8/cart/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354248150540
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "2eb508bc-974b-11f0-8f38-6665ef6906d3"
+   ],
+   [
+    {
+     "us": 1766354222145625
+    },
+    "svc-stable-2759",
+    "info",
+    "\t/usr/local/bundle/gems/sinatra-3.1.0/lib/sinatra/base.rb:254:in `call'",
+    "/var/log/pods/otel-demo_email-65b97d7ddb-mqz8w_6042f169-445a-4dd3-b8a6-5abf74dfa40a/email/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766354168568183
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "daf2d76a-95b8-11f0-9abb-624c7c844f2f"
+   ],
+   [
+    {
+     "us": 1766354134869520
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "589035dc-9ccb-11f0-8582-da198e6e6242"
+   ],
+   [
+    {
+     "us": 1766354133663979
+    },
+    "svc-stable-2759",
+    "information",
+    "GetCartAsync called with userId={userId}",
+    null,
+    "b083c670-94ef-11f0-a2ca-56735f3596fd"
+   ],
+   [
+    {
+     "us": 1766354044675648
+    },
+    "svc-stable-2759",
+    "info",
+    "Convert conversion successful",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766354023614753
+    },
+    "svc-stable-2759",
+    "info",
+    "Receive ListRecommendations for product ids:['0PUK6V6EV0', '2ZYFJ3GM2N', '66VCHSJNUP', '9SIQT8TOJO', '1YMWWN1N4O']",
+    null,
+    null
+   ],
+   [
+    {
+     "us": 1766353911376582
+    },
+    "svc-stable-2759",
+    "info",
+    "}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766353600773468
+    },
+    "svc-stable-2759",
+    "information",
+    "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}",
+    null,
+    "2fb95240-974b-11f0-af54-560eabe9e5fb"
+   ],
+   [
+    {
+     "us": 1766353585888342
+    },
+    "svc-stable-2759",
+    "info",
+    "00:29:22 [INFO] Sending Quote: 292.39",
+    "/var/log/pods/otel-demo_shipping-8857ff456-cjgkg_b0523da0-023e-4317-baf4-0470a1de65db/shipping/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766353446695040
+    },
+    "svc-stable-2759",
+    "information",
+    "AddItemAsync called with userId={userId}, productId={productId}, quantity={quantity}",
+    null,
+    "b0776650-94ef-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766353434318637
+    },
+    "svc-stable-2759",
+    "info",
+    "      GetCartAsync called with userId=",
+    "/var/log/pods/otel-demo_cart-657d8788c8-2mqkh_a35d83ad-c43e-4fd6-874f-b94af6ce3aa7/cart/0.log",
+    null
+   ]
+  ],
+  "duckdb_seconds": 3.59
+ },
+ {
+  "id": "A07",
+  "kind": "rows",
+  "ordered": true,
+  "rows": [
+   [
+    {
+     "us": 1766322938572850
+    },
+    "svc-hot",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":102,\"creditCardExpirationMonth\":3,\"creditCardExpirationYear\":2031,\"creditCardNumber\":\"5300-9361-3433-0910\"}},\"span_id\":\"2173f09f19cc5010\",\"trace_flags\":\"01\",\"trace_id\":\"15efe0ee3595c3311f265a1e2e56b0aa\"}",
+    "/var/log/pods/otel-demo_payment-599bb59877-5sjzf_b7219204-ef09-4a44-8a90-f68f64e0dc9e/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766322938349260
+    },
+    "svc-hot",
+    "trace",
+    "{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"0910\",\"level\":\"info\",\"loyalty_level\":\"silver\",\"message\":\"Transaction complete.\",\"span_id\":\"2173f09f19cc5010\",\"trace_flags\":\"01\",\"trace_id\":\"15efe0ee3595c3311f265a1e2e56b0aa\",\"transactionId\":\"19cb3185-56e4-4a69-bdf5-4cb4e484f645\"}",
+    "/var/log/pods/otel-demo_payment-599bb59877-5sjzf_b7219204-ef09-4a44-8a90-f68f64e0dc9e/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766314597103680
+    },
+    "svc-rotating-12857",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":199999995,\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":170,\"creditCardExpirationMonth\":1,\"creditCardExpirationYear\":2037,\"creditCardNumber\":\"5300-2363-8506-8057\"}},\"span_id\":\"129d7095af05dfc5\",\"trace_flags\":\"01\",\"trace_id\":\"cf2a6727cd83cbecfda27cde85b3a074\"}",
+    "/var/log/pods/otel-demo_payment-86748d5c74-8xddb_3713a024-6dff-4394-8d4b-6cbd4a68db91/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766314593527332
+    },
+    "svc-rotating-12585",
+    "info",
+    "{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":199999995,\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"8057\",\"level\":\"info\",\"loyalty_level\":\"bronze\",\"message\":\"Transaction complete.\",\"span_id\":\"129d7095af05dfc5\",\"trace_flags\":\"01\",\"trace_id\":\"cf2a6727cd83cbecfda27cde85b3a074\",\"transactionId\":\"7eec9cb0-7fc6-4610-b182-4e747adb8063\"}",
+    "/var/log/pods/otel-demo_payment-86748d5c74-8xddb_3713a024-6dff-4394-8d4b-6cbd4a68db91/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766265466569468
+    },
+    "svc-hot",
+    "trace",
+    "zxamber zxgap zxriver {\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"7976\",\"level\":\"info\",\"loyalty_level\":\"silver\",\"message\":\"Transaction complete.\",\"span_id\":\"f7fcc466ce6350cc\",\"trace_flags\":\"01\",\"trace_id\":\"cf6678229c787af69466665084178498\",\"transactionId\":\"c3125a57-738f-4b04-a40e-1e081f53095a\"}",
+    "/var/log/pods/otel-demo_payment-86748d5c74-llx8w_246057ff-9173-46e3-a284-fac95bc5b21c/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766265458979549
+    },
+    "svc-hot",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":208,\"creditCardExpirationMonth\":8,\"creditCardExpirationYear\":2031,\"creditCardNumber\":\"5100-4973-2327-7976\"}},\"span_id\":\"f7fcc466ce6350cc\",\"trace_flags\":\"01\",\"trace_id\":\"cf6678229c787af69466665084178498\"}",
+    "/var/log/pods/otel-demo_payment-86748d5c74-llx8w_246057ff-9173-46e3-a284-fac95bc5b21c/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766254205657809
+    },
+    "svc-stable-2807",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":184,\"creditCardExpirationMonth\":11,\"creditCardExpirationYear\":2030,\"creditCardNumber\":\"4639-7477-0693-3535\"}},\"span_id\":\"21110b72322ecf55\",\"trace_flags\":\"01\",\"trace_id\":\"3a4f5927412e3112d9952b7ed210039e\"}",
+    "/var/log/pods/otel-demo_payment-664bcffbd6-sp7g5_ccf77a14-432b-44ac-b290-42186b2cc2c8/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766251010293779
+    },
+    "svc-hot",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":632,\"creditCardExpirationMonth\":5,\"creditCardExpirationYear\":2033,\"creditCardNumber\":\"4003-4373-5885-2591\"}},\"span_id\":\"51c26c597e1aa689\",\"trace_flags\":\"01\",\"trace_id\":\"d3f7af500e595b70dfdc54f03e817ad7\"}",
+    "/var/log/pods/otel-demo_payment-664bcffbd6-cnk7w_308f245b-ea1a-4f8f-958f-1319474d38d3/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766219608437631
+    },
+    "svc-stable-0096",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":675,\"creditCardExpirationMonth\":3,\"creditCardExpirationYear\":2039,\"creditCardNumber\":\"4086-0660-6125-8927\"}},\"span_id\":\"4a9155918ba4bb48\",\"trace_flags\":\"01\",\"trace_id\":\"95cbf25bd941cf9f43c70cc8d96cd3f0\"}",
+    "/var/log/pods/otel-demo_payment-86748d5c74-9zrsn_ce9d0149-8810-4abf-9da0-c24c0180459e/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766100946363213
+    },
+    "svc-rotating-12808",
+    "trace",
+    "{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"5721\",\"level\":\"info\",\"loyalty_level\":\"platinum\",\"message\":\"Transaction complete.\",\"span_id\":\"ebe5d0fd2ac8cb94\",\"trace_flags\":\"01\",\"trace_id\":\"6743f790f9e53529a5de561bfb86eca1\",\"transactionId\":\"505c3e2a-a823-4d41-b992-29e5313b7a3e\"}",
+    "/var/log/pods/otel-demo_payment-664bcffbd6-sp7g5_ccf77a14-432b-44ac-b290-42186b2cc2c8/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766100946219058
+    },
+    "svc-stable-2046",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":265,\"creditCardExpirationMonth\":10,\"creditCardExpirationYear\":2034,\"creditCardNumber\":\"5300-1474-3861-5721\"}},\"span_id\":\"ebe5d0fd2ac8cb94\",\"trace_flags\":\"01\",\"trace_id\":\"6743f790f9e53529a5de561bfb86eca1\"}",
+    "/var/log/pods/otel-demo_payment-664bcffbd6-sp7g5_ccf77a14-432b-44ac-b290-42186b2cc2c8/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766072312656842
+    },
+    "svc-stable-3666",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":922,\"creditCardExpirationMonth\":12,\"creditCardExpirationYear\":2032,\"creditCardNumber\":\"4922-0658-5595-0176\"}},\"span_id\":\"ed87537fbb54d437\",\"trace_flags\":\"01\",\"trace_id\":\"a88733280f39a7cbf5060ba76afe9a22\"}",
+    "/var/log/pods/otel-demo_payment-664bcffbd6-fnbfp_bddd7f0e-bbc5-44a8-a0ce-e524cbe88612/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1765944467953213
+    },
+    "svc-hot",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":801,\"creditCardExpirationMonth\":1,\"creditCardExpirationYear\":2033,\"creditCardNumber\":\"4366-1726-9302-3423\"}},\"span_id\":\"ca70867dff725e43\",\"trace_flags\":\"01\",\"trace_id\":\"d4076df85ab8ca3aae53194b10a3b5da\"}",
+    "/var/log/pods/otel-demo_payment-58fc8669d6-jkwx8_df9ab045-62bd-46de-9970-33a11b52c13b/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1765906721373036
+    },
+    "svc-stable-3714",
+    "trace",
+    "{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"cached\":false,\"cardType\":\"mastercard\",\"lastFourDigits\":\"7506\",\"level\":\"info\",\"loyalty_level\":\"gold\",\"message\":\"Transaction complete.\",\"span_id\":\"14cc39ba24a2f6ab\",\"trace_flags\":\"01\",\"trace_id\":\"16083b950509fe3f28c444337fb239e7\",\"transactionId\":\"cbe5fb85-f829-432b-822a-10b6dea4dac6\"}",
+    "/var/log/pods/otel-demo_payment-6fc4964f7c-csmbr_134a7084-a68f-4ddc-9ec1-e6ae1838dbf4/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1765906718064358
+    },
+    "svc-stable-3701",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":695,\"creditCardExpirationMonth\":7,\"creditCardExpirationYear\":2034,\"creditCardNumber\":\"5200-5907-0327-7506\"}},\"span_id\":\"14cc39ba24a2f6ab\",\"trace_flags\":\"01\",\"trace_id\":\"16083b950509fe3f28c444337fb239e7\"}",
+    "/var/log/pods/otel-demo_payment-6fc4964f7c-csmbr_134a7084-a68f-4ddc-9ec1-e6ae1838dbf4/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1765905815285125
+    },
+    "svc-stable-3283",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"nanos\":239999998,\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":194,\"creditCardExpirationMonth\":10,\"creditCardExpirationYear\":2037,\"creditCardNumber\":\"4044-8716-2493-3739\"}},\"span_id\":\"b37f6eeffe5278d3\",\"trace_flags\":\"01\",\"trace_id\":\"79ca14913df00a46555acb3c477d188c\"}",
+    "/var/log/pods/otel-demo_payment-6fc4964f7c-4s4s5_9ab7f724-93c0-42b1-a3d4-ed2a16267bc0/payment/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1765653311029269
+    },
+    "svc-hot",
+    "info",
+    "{\"level\":\"info\",\"message\":\"Charge request received.\",\"request\":{\"amount\":{\"currencyCode\":\"USD\",\"units\":{\"high\":0,\"low\":36772,\"unsigned\":false}},\"creditCard\":{\"creditCardCvv\":520,\"creditCardExpirationMonth\":1,\"creditCardExpirationYear\":2029,\"creditCardNumber\":\"4125-2918-8761-9028\"}},\"span_id\":\"9599c2361fe97861\",\"trace_flags\":\"01\",\"trace_id\":\"ead815b9a3f4efae59b2f7ef0092d179\"}",
+    "/var/log/pods/otel-demo_payment-58fc8669d6-vf26g_5c127257-9d7f-4461-9016-1c5d6ae80afd/payment/0.log",
+    null
+   ]
+  ],
+  "duckdb_seconds": 3.93
+ },
+ {
+  "id": "A08",
+  "kind": "rows",
+  "ordered": true,
+  "rows": [
+   [
+    {
+     "us": 1766361599611547
+    },
+    "svc-stable-0771",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "105ab75c-9cca-11f0-b7de-8eeb13e0a085"
+   ],
+   [
+    {
+     "us": 1766361598132002
+    },
+    "svc-stable-1104",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "ae4ae976-9b37-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361597692620
+    },
+    "svc-stable-1536",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "488fecb4-9cca-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361596296577
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "fa3d9246-9cc9-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361596192443
+    },
+    "svc-stable-3818",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "f37a084e-9cca-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361595777046
+    },
+    "svc-hot",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "ee5a1bcc-9b37-11f0-b7de-8eeb13e0a085"
+   ],
+   [
+    {
+     "us": 1766361595092347
+    },
+    "svc-stable-3983",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361594736911
+    },
+    "svc-hot",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361594673702
+    },
+    "svc-hot",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"e9c657a845b62ee4\",\"trace_flags\":\"01\",\"trace_id\":\"8c462c1a86d1f45f0b63bb09b50086d0\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361594345150
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361594242713
+    },
+    "svc-rotating-12931",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361593700552
+    },
+    "svc-stable-1625",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"1e8177473b0bd2fb\",\"trace_flags\":\"01\",\"trace_id\":\"cb34b5875766adb0883eadfb4c49e612\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361593641411
+    },
+    "svc-rotating-12484",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361593415011
+    },
+    "svc-rotating-12464",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361592990230
+    },
+    "svc-stable-1931",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "4fc58b00-9ccb-11f0-b7de-8eeb13e0a085"
+   ],
+   [
+    {
+     "us": 1766361592400175
+    },
+    "svc-hot",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361592139761
+    },
+    "svc-stable-0286",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "9d9ad21c-9b37-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361591499895
+    },
+    "svc-rotating-13287",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "105ab75c-9cca-11f0-b7de-8eeb13e0a085"
+   ],
+   [
+    {
+     "us": 1766361591410006
+    },
+    "svc-hot",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "f37a084e-9cca-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361590924507
+    },
+    "svc-rotating-12456",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361590566934
+    },
+    "svc-stable-2525",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"d248edc3cdaaa4d9\",\"trace_flags\":\"01\",\"trace_id\":\"65cfa8012427fcdfc0d1b535cc9b0fdc\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361589242833
+    },
+    "svc-hot",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"71dc4704d6d0b5dd\",\"trace_flags\":\"01\",\"trace_id\":\"682ff3d41d22f9fa66ec62d2eae303b3\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361588357958
+    },
+    "svc-rotating-13262",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361587527841
+    },
+    "svc-stable-2619",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361586963009
+    },
+    "svc-rotating-12595",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "9f2e1c82-9b38-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361586264360
+    },
+    "svc-stable-3984",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "fa3d9246-9cc9-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361585328942
+    },
+    "svc-stable-3497",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"e67d04e246ad252b\",\"trace_flags\":\"01\",\"trace_id\":\"a5735344c82e6ebc64728fc5cf95590f\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361585006363
+    },
+    "svc-rotating-12856",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361584982064
+    },
+    "svc-stable-0267",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361583851670
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361582778556
+    },
+    "svc-stable-1658",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361582766522
+    },
+    "svc-stable-3830",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361582053870
+    },
+    "svc-stable-3961",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361581033729
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361580927417
+    },
+    "svc-hot",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"8b4cdeda2d081834\",\"trace_flags\":\"01\",\"trace_id\":\"bdaaaec4f355d7b0100ca5778ecc51a7\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361580071279
+    },
+    "svc-stable-3817",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "9f2e1c82-9b38-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361579564100
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361579043789
+    },
+    "svc-hot",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361579037937
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361578878370
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361577407856
+    },
+    "svc-hot",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "9d9ad21c-9b37-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361576936933
+    },
+    "svc-rotating-12450",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "be62cec0-9cca-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361576701669
+    },
+    "svc-rotating-12796",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361576677793
+    },
+    "svc-rotating-12856",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361576414283
+    },
+    "svc-stable-3661",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "40168e66-9ccb-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361576210912
+    },
+    "svc-hot",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.56.0.56:36020->34.118.233.195:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "8d4f7d40-9a6f-11f0-b2e7-4acbffda9c91"
+   ],
+   [
+    {
+     "us": 1766361576143056
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361575540769
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361575007657
+    },
+    "svc-rotating-12890",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361574719557
+    },
+    "svc-stable-1431",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361573995594
+    },
+    "svc-stable-2990",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361573244546
+    },
+    "svc-stable-1434",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361573125637
+    },
+    "svc-rotating-13241",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "059a29d8-9cca-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361572858190
+    },
+    "svc-hot",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.56.0.56:36020->34.118.233.195:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"f02ccece47c2fa11\",\"trace_flags\":\"01\",\"trace_id\":\"43bb84e58fba1a4ec1887cff924625da\"}",
+    "/var/log/pods/otel-demo_frontend-7c699d7b9f-zk6bd_160c7f33-55e1-4c6c-9759-6fba207a4462/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361572777651
+    },
+    "svc-stable-1091",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361572380469
+    },
+    "svc-stable-1515",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"7f52a62ccfac3b23\",\"trace_flags\":\"01\",\"trace_id\":\"56fd825ef853f455775bb2068453ea64\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361572309050
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361571009371
+    },
+    "svc-hot",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361570493304
+    },
+    "svc-stable-3996",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "d27c0e64-9b38-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361570211350
+    },
+    "svc-stable-1419",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"6caa41567d088af8\",\"trace_flags\":\"01\",\"trace_id\":\"2ca96a8e34eee7c7ea4efd187c480e11\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361570151608
+    },
+    "svc-stable-4089",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "40168e66-9ccb-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361569706331
+    },
+    "svc-stable-1123",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "059a29d8-9cca-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361568409336
+    },
+    "svc-stable-1215",
+    "error",
+    "deploy 12 {\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"aa51123469b354ef\",\"trace_flags\":\"01\",\"trace_id\":\"85fe6d2a1bbf9f121ce3bef530d94129\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361568407906
+    },
+    "svc-rotating-12586",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"e9de146847e73cf4\",\"trace_flags\":\"01\",\"trace_id\":\"52204bbc511c496a562d450fa0cbe3de\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361568070591
+    },
+    "svc-hot",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"a52ffdeec662aabd\",\"trace_flags\":\"01\",\"trace_id\":\"59ff1aa3a811c3c97d52ec0606d544a9\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361567663070
+    },
+    "svc-rotating-12663",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361566048800
+    },
+    "svc-hot",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "be62cec0-9cca-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361565443162
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361565149868
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361564782129
+    },
+    "svc-stable-0643",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361564215089
+    },
+    "svc-hot",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"81fc1813ab7e4421\",\"trace_flags\":\"01\",\"trace_id\":\"aff77f848d2394fab9132c5f2c59ee32\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361564156356
+    },
+    "svc-hot",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361564054554
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361563958452
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361563651462
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361563630204
+    },
+    "svc-rotating-12642",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.56.0.56:36020->34.118.233.195:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-7c699d7b9f-zk6bd_160c7f33-55e1-4c6c-9759-6fba207a4462/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361563255668
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:32848->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361561897306
+    },
+    "svc-stable-3313",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361561179396
+    },
+    "svc-stable-1649",
+    "error",
+    "zxamber zxgap zxriver {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "7b75e1a6-9cca-11f0-b7de-8eeb13e0a085"
+   ],
+   [
+    {
+     "us": 1766361560961102
+    },
+    "svc-rotating-13062",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361560612760
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361560605178
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.56.0.56:36020->34.118.233.195:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-7c699d7b9f-zk6bd_160c7f33-55e1-4c6c-9759-6fba207a4462/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361560567758
+    },
+    "svc-hot",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-qrqz5_794de6ef-cf0d-4e9c-8443-8f0eaaf47dc0/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361560328752
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "750cdc18-9b38-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361559381833
+    },
+    "svc-stable-3188",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60882->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361559340610
+    },
+    "svc-stable-3288",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361559160761
+    },
+    "svc-stable-1718",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-zvtm8_d92ab769-8b8d-42a6-9f86-aee6aa89d4c8/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361558161928
+    },
+    "svc-stable-0135",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361557612188
+    },
+    "svc-stable-1219",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361557609279
+    },
+    "svc-rotating-12457",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"5fb918f15dbed58f\",\"trace_flags\":\"01\",\"trace_id\":\"32fea66ba203ede3761601fdc45f3155\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361557565264
+    },
+    "svc-stable-3506",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:40790->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-hrttv_a5c64f60-74a9-4a28-8a34-76ce388fe8a3/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361557496958
+    },
+    "svc-hot",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361557153088
+    },
+    "svc-hot",
+    "error",
+    "Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-j6v7h_8dba72aa-9946-4934-8c25-9072a5f5be27/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361555983029
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "38811ece-9cca-11f0-ac23-1ac45af2c910"
+   ],
+   [
+    {
+     "us": 1766361555754423
+    },
+    "svc-rotating-12408",
+    "error",
+    "{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.1.20:45854->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "d27c0e64-9b38-11f0-9112-7614fb24758f"
+   ],
+   [
+    {
+     "us": 1766361554506199
+    },
+    "svc-rotating-12660",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "149bcabc-9ccb-11f0-b7de-8eeb13e0a085"
+   ],
+   [
+    {
+     "us": 1766361554201011
+    },
+    "svc-hot",
+    "error",
+    " \u2a2f Error: 13 INTERNAL: failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361554149376
+    },
+    "svc-stable-0542",
+    "error",
+    "{\"error\":{\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}},\"level\":\"error\",\"message\":\"Failed to place order\",\"span_id\":\"77b593f298d19737\",\"trace_flags\":\"01\",\"trace_id\":\"c88dbb56774d3ddd35498355c5c36ba2\"}",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361554063797
+    },
+    "svc-rotating-12445",
+    "error",
+    "  details: 'failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer',",
+    "/var/log/pods/otel-demo_frontend-54885756d6-bvjl5_f4d29b35-3a58-4d27-a729-11cafb53824f/frontend/0.log",
+    null
+   ],
+   [
+    {
+     "us": 1766361553850617
+    },
+    "svc-rotating-12720",
+    "error",
+    " \u2a2f {\"code\":13,\"details\":\"failed to convert shipping cost to currency: failed to convert currency: rpc error: code = Unavailable desc = error reading from server: read tcp 10.124.0.86:60010->34.118.228.146:8080: read: connection reset by peer\",\"metadata\":{\"content-type\":[\"application/grpc\"]}}",
+    null,
+    "b6147e58-9cca-11f0-ac23-1ac45af2c910"
+   ]
+  ],
+  "duckdb_seconds": 1.32
+ }
+]

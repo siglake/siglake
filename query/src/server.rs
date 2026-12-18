@@ -1,0 +1,938 @@
+//! The HTTP endpoint.
+//!
+//! ```text
+//! GET  /readyz        "ok" once each table's version and list of files are
+//!                     read, which starts with the process, and with a
+//!                     catalog, once it has answered; 503 until then.
+//!                     Nothing of the files themselves has been read.
+//! GET  /stats         what the process has done so far
+//! GET  /metrics       for Prometheus: the questions under way, which is
+//!                     what tells how loaded a reader is, those ended and
+//!                     failed, how long they took, the store's requests,
+//!                     the process's processor seconds and memory, and each
+//!                     table's version, rows and files
+//! GET  /held          what is held of the tables' files, and what it is made of
+//! GET  /heap          the places whose blocks hold the most, when started
+//!                     with SIGLAKE_HEAP_SITES; /heap/allocator is the
+//!                     allocator's own account of its pages
+//! POST /api/v1/sql    {"query": "SELECT ..."}  ->  {"columns", "row_count", "truncated", "stats", "rows"}
+//! POST /api/v1/explain  the same body  ->  the physical plan, as text
+//! ```
+//!
+//! What the two POST paths promise is written down in `docs/sql-endpoint.md`
+//! and asked of a real table by `scripts/sql_contract_check.sh`. In short:
+//!
+//! A question reads: a statement that would make, change or set anything is
+//! refused. Its body may say `max_rows` and `timeout_ms` to take less than
+//! the server gives ([`Limits`]), and a key that is not known is refused.
+//! Asked with `Accept: application/x-ndjson` the answer is sent a line at a
+//! time as its rows are read, and the reader holds a batch of it and not
+//! the whole. A question without an answer is told why in words and by a
+//! kind: `request`, `question`, `token`, `size`, `busy`, `time`, `memory`,
+//! `failed`.
+//!
+//! With tokens ([`siglake::tokens`]) a question is answered only if it bears
+//! one (`Authorization: Bearer <token>`) that may ask of every workspace
+//! whose tables it names: 401 without a token the file names, 403 with one
+//! that is not for them. The other paths are open either way: they are what
+//! Kubernetes and Prometheus read.
+//!
+//! Told to end (SIGTERM), the server takes no more connections, sends the
+//! answers that are under way, and ends: a reader holds nothing that is not
+//! in the store, so one can be taken away at any time.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use bytes::Bytes;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder;
+use hyper_util::server::graceful::GracefulShutdown;
+use serde_json::json;
+use siglake::tokens::{Denied, Right, Tokens};
+use tokio::net::TcpListener;
+
+use crate::{Engine, Unanswered, Within};
+
+/// What an asker says it accepts to have its answer a line at a time.
+const NDJSON: &str = "application/x-ndjson";
+
+/// The seconds the buckets of `siglake_query_question_seconds` end at.
+const WITHIN_SECS: [f64; 12] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
+
+/// How long a server told to end waits for the answers under way.
+const LEAVE: Duration = Duration::from_secs(30);
+
+/// What the endpoint has been asked.
+#[derive(Default)]
+pub struct Served {
+    /// Questions being answered now.
+    under_way: AtomicU64,
+    /// Questions that have ended, answered or not.
+    ended: AtomicU64,
+    failed: AtomicU64,
+    /// Those of the failed that ran as long as a question may.
+    out_of_time: AtomicU64,
+    /// And those that needed more than questions may hold together.
+    out_of_memory: AtomicU64,
+    /// Questions told to come back, for as many being answered as may be
+    /// at once: none of them is counted as ended.
+    refused: AtomicU64,
+    nanos: AtomicU64,
+    /// Those that took no longer than each of [`WITHIN_SECS`].
+    within: [AtomicU64; WITHIN_SECS.len()],
+}
+
+impl Served {
+    /// A question begun, unless `most` are under way already.
+    fn begin(self: &Arc<Self>, most: Option<u64>) -> Option<Question> {
+        let now = self.under_way.fetch_add(1, Relaxed) + 1;
+        if most.is_some_and(|most| now > most) {
+            self.under_way.fetch_sub(1, Relaxed);
+            self.refused.fetch_add(1, Relaxed);
+            return None;
+        }
+        Some(Question { served: self.clone(), began: Instant::now(), failed: true })
+    }
+
+    /// Count why a question had no answer, where that is counted apart.
+    fn count(&self, why: &Unanswered) {
+        match why {
+            Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
+            Unanswered::Memory(_) => self.out_of_memory.fetch_add(1, Relaxed),
+            Unanswered::Question(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) => 0,
+        };
+    }
+}
+
+/// A question under way: counted as ended when it is let go, however that
+/// comes about, and as failed unless it was said to have been answered.
+struct Question {
+    served: Arc<Served>,
+    began: Instant,
+    failed: bool,
+}
+
+impl Question {
+    /// Said of the whole question, so that a task which says it holds the
+    /// question itself and not a copy of what it sets.
+    fn answered(&mut self) {
+        self.failed = false;
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        let (served, took) = (&self.served, self.began.elapsed());
+        served.under_way.fetch_sub(1, Relaxed);
+        served.ended.fetch_add(1, Relaxed);
+        if self.failed {
+            served.failed.fetch_add(1, Relaxed);
+        }
+        served.nanos.fetch_add(took.as_nanos() as u64, Relaxed);
+        for (bound, count) in WITHIN_SECS.iter().zip(&served.within) {
+            if took.as_secs_f64() <= *bound {
+                count.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// What Prometheus reads: a line a number, under `siglake_query_`.
+fn prometheus(engine: &Engine, served: &Served) -> String {
+    use std::fmt::Write;
+    let mut text = siglake::version::metric("siglake_query");
+    questions(served, &mut text);
+    let ((user, sys), (gets, bytes)) = (siglake::metrics::cpu_seconds(), engine.reads.snapshot());
+    let _ = writeln!(text, "siglake_query_cpu_user_s {user}");
+    let _ = writeln!(text, "siglake_query_cpu_sys_s {sys}");
+    let _ = writeln!(text, "siglake_query_rss_bytes {}", siglake::metrics::rss_bytes());
+    let _ = writeln!(text, "siglake_query_store_requests {gets}");
+    let _ = writeln!(text, "siglake_query_store_bytes {bytes}");
+    let _ = writeln!(text, "siglake_query_questions_memory_bytes {}", engine.questions_memory());
+    let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
+    let _ = writeln!(text, "siglake_query_questions_memory_peak_bytes {}", engine.questions_memory_peak());
+    let (full, refused) = engine.memory_full();
+    let _ = writeln!(text, "siglake_query_memory_full_bytes {full}");
+    let _ = writeln!(text, "siglake_query_memory_full_refusals {refused}");
+    if let Some(scans) = engine.scans_memory() {
+        let _ = writeln!(text, "siglake_query_scans_memory_bytes {}", scans.held);
+        let _ = writeln!(text, "siglake_query_scans_memory_limit_bytes {}", scans.most);
+        let _ = writeln!(text, "siglake_query_scans_memory_peak_bytes {}", scans.peak);
+        let _ = writeln!(text, "siglake_query_scans_waited_row_groups {}", scans.waited.0);
+        let _ = writeln!(text, "siglake_query_scans_waited_s {}", scans.waited.1);
+        let _ = writeln!(text, "siglake_query_memory_high_bytes {}", scans.high);
+        let _ = writeln!(text, "siglake_query_scans_eased_row_groups {}", scans.eased.0);
+        let _ = writeln!(text, "siglake_query_scans_eased_s {}", scans.eased.1);
+    }
+    let _ = writeln!(text, "siglake_query_tables_read {}", u8::from(engine.tables_read()));
+    for (name, table) in &engine.tables() {
+        let Some((version, rows, files)) = table.snapshot() else { continue };
+        let name = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let _ = writeln!(text, "siglake_query_table_version{{table=\"{name}\"}} {version}");
+        let _ = writeln!(text, "siglake_query_table_rows{{table=\"{name}\"}} {rows}");
+        let _ = writeln!(text, "siglake_query_table_files{{table=\"{name}\"}} {files}");
+    }
+    text
+}
+
+/// The lines about questions: under way, ended, failed, and how long they
+/// took.
+fn questions(served: &Served, text: &mut String) {
+    use std::fmt::Write;
+    // The buckets before the count of all, which each is counted after.
+    let within: Vec<u64> = served.within.iter().map(|count| count.load(Relaxed)).collect();
+    let (ended, failed, seconds) = (served.ended.load(Relaxed), served.failed.load(Relaxed), served.nanos.load(Relaxed) as f64 / 1e9);
+    let _ = writeln!(text, "siglake_query_questions_under_way {}", served.under_way.load(Relaxed));
+    let _ = writeln!(text, "siglake_query_questions {ended}");
+    let _ = writeln!(text, "siglake_query_questions_failed {failed}");
+    let _ = writeln!(text, "siglake_query_questions_out_of_time {}", served.out_of_time.load(Relaxed));
+    let _ = writeln!(text, "siglake_query_questions_out_of_memory {}", served.out_of_memory.load(Relaxed));
+    let _ = writeln!(text, "siglake_query_questions_refused {}", served.refused.load(Relaxed));
+    let _ = writeln!(text, "# TYPE siglake_query_question_seconds histogram");
+    for (bound, count) in WITHIN_SECS.iter().zip(within) {
+        let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"{bound}\"}} {count}");
+    }
+    let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"+Inf\"}} {ended}");
+    let _ = writeln!(text, "siglake_query_question_seconds_sum {seconds}");
+    let _ = writeln!(text, "siglake_query_question_seconds_count {ended}");
+}
+
+/// A reply's body: sent whole, or a line at a time as the rows are read.
+type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+fn reply(status: StatusCode, content_type: &str, body: String) -> Response<Body> {
+    Response::builder().status(status).header("content-type", content_type).body(Full::new(Bytes::from(body)).boxed_unsync()).expect("a response")
+}
+
+/// A reply that is no answer: what went wrong in words, and which kind of
+/// thing it was, which is what a program reads.
+fn unanswered(status: StatusCode, kind: &str, why: impl std::fmt::Display) -> Response<Body> {
+    reply(status, "application/json", no_answer(kind, why))
+}
+
+fn no_answer(kind: &str, why: impl std::fmt::Display) -> String {
+    json!({"error": why.to_string(), "kind": kind}).to_string()
+}
+
+/// The status and the kind a question without an answer is told.
+fn told(why: &Unanswered) -> (StatusCode, &'static str) {
+    match why {
+        Unanswered::Question(_) => (StatusCode::BAD_REQUEST, "question"),
+        Unanswered::Time(_) => (StatusCode::GATEWAY_TIMEOUT, "time"),
+        Unanswered::Memory(_) => (StatusCode::INSUFFICIENT_STORAGE, "memory"),
+        Unanswered::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "failed"),
+        Unanswered::Store(_) => (StatusCode::SERVICE_UNAVAILABLE, "store"),
+        Unanswered::Away(_) => (StatusCode::SERVICE_UNAVAILABLE, "catalog"),
+    }
+}
+
+/// What a question without an answer is sent: one the catalog was away for
+/// or the store failed is told when to ask again, as one too many is.
+fn not_answered(why: Unanswered) -> Response<Body> {
+    let (status, kind) = told(&why);
+    let mut response = unanswered(status, kind, &why);
+    if matches!(why, Unanswered::Away(_) | Unanswered::Store(_)) {
+        response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+    }
+    response
+}
+
+/// What is said to a question that may not be asked.
+fn denied(denied: Denied) -> Response<Body> {
+    match denied {
+        Denied::NoToken => {
+            let mut response = unanswered(StatusCode::UNAUTHORIZED, "token", "a token is needed: Authorization: Bearer <token>");
+            response.headers_mut().insert("www-authenticate", hyper::header::HeaderValue::from_static("Bearer"));
+            response
+        }
+        Denied::NotFor => unanswered(StatusCode::FORBIDDEN, "token", "the token is not for asking of every workspace the question names"),
+    }
+}
+
+/// What a question sent to the endpoint may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The most bytes of a request's body.
+    pub question_bytes: usize,
+    /// How long a question may run, to its last row. A question may ask
+    /// for less (`timeout_ms`), not for more.
+    pub time: Option<Duration>,
+    /// The most rows of an answer sent whole, which the reader holds whole
+    /// before it sends it. A question may ask for fewer (`max_rows`). An
+    /// answer sent a line at a time has no most but the question's own.
+    pub rows: Option<usize>,
+    /// The most questions answered at once: one more is told to come back.
+    pub at_once: Option<u64>,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { question_bytes: 1 << 20, time: Some(Duration::from_secs(300)), rows: Some(100_000), at_once: None }
+    }
+}
+
+/// What a request's body asks.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    query: String,
+    within: Within,
+}
+
+/// Read a request's body: `{"query": "..."}`, with `max_rows` and
+/// `timeout_ms` when the question is to take less than it might. A key that
+/// is not known is refused, not passed over: a limit misspelt is no limit.
+fn asked(body: &[u8], limits: &Limits, streamed: bool) -> Result<Asked, String> {
+    const SAID: &str = r#"the body must be {"query": "..."}, with "max_rows" and "timeout_ms" if wanted"#;
+    let Ok(serde_json::Value::Object(body)) = serde_json::from_slice::<serde_json::Value>(body) else { return Err(SAID.into()) };
+    let (mut query, mut rows, mut time) = (None, None, None);
+    for (key, value) in body {
+        match (key.as_str(), value) {
+            ("query", serde_json::Value::String(sql)) => query = Some(sql),
+            ("query", _) => return Err(SAID.into()),
+            ("max_rows", value) => rows = Some(value.as_u64().ok_or(r#""max_rows" must be a whole number, 0 or more"#)? as usize),
+            ("timeout_ms", value) => time = Some(Duration::from_millis(value.as_u64().filter(|ms| *ms > 0).ok_or(r#""timeout_ms" must be a whole number above 0"#)?)),
+            (other, _) => return Err(format!("the body has {other:?}, which is not known: {SAID}")),
+        }
+    }
+    let Some(query) = query else { return Err(SAID.into()) };
+    let least = |ours: Option<usize>, theirs: Option<usize>| match (ours, theirs) {
+        (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
+        (one, other) => one.or(other),
+    };
+    let time = match (limits.time, time) {
+        (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
+        (one, other) => one.or(other),
+    };
+    Ok(Asked { query, within: Within { time, rows: least(if streamed { None } else { limits.rows }, rows) } })
+}
+
+/// The most that is taken of a refused body to throw it away, and how long
+/// that may take.
+const DISCARDED: (usize, Duration) = (16 << 20, Duration::from_secs(2));
+
+/// Take what is left of a body that is refused and throw it away, so that
+/// the refusal reaches a sender who is still sending: a connection closed
+/// on bytes not taken can lose the reply to them. Nothing of it is held.
+async fn discard<B>(mut body: std::pin::Pin<&mut B>)
+where
+    B: hyper::body::Body<Data = Bytes>,
+{
+    let mut taken = 0usize;
+    let _ = tokio::time::timeout(DISCARDED.1, async {
+        while let Some(Ok(frame)) = body.frame().await {
+            taken += frame.data_ref().map_or(0, Bytes::len);
+            if taken > DISCARDED.0 {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+/// A request's body, or `None` for one longer than `most` bytes, of which
+/// no more than `most` are held.
+async fn body_within<B>(body: B, most: usize) -> Result<Option<Bytes>, String>
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let mut body = std::pin::pin!(body);
+    let mut read = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|err| err.into().to_string())?;
+        let Some(data) = frame.data_ref() else { continue };
+        if read.len() + data.len() > most {
+            discard(body).await;
+            return Ok(None);
+        }
+        read.extend_from_slice(data);
+    }
+    Ok(Some(Bytes::from(read)))
+}
+
+/// The lines of an answer sent a line at a time, as they are made.
+struct Lines(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl futures::Stream for Lines {
+    type Item = Result<Frame<Bytes>, Infallible>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|line| line.map(|line| Ok(Frame::data(line))))
+    }
+}
+
+/// A line of rows: `{"rows":[{...},...]}`.
+fn rows_line(batch: &arrow::array::RecordBatch) -> Result<Bytes> {
+    let mut writer = arrow::json::ArrayWriter::new(br#"{"rows":"#.to_vec());
+    writer.write(batch)?;
+    writer.finish()?;
+    let mut line = writer.into_inner();
+    line.extend_from_slice(b"}\n");
+    Ok(Bytes::from(line))
+}
+
+/// Answer a question a line at a time. The reply does not begin until the
+/// first rows are read, so a question that cannot be answered at all is
+/// told so with a status, as one whose answer is sent whole. After that
+/// the status has been sent: a failure is the last line, and an answer is
+/// whole only if its last line counts its rows.
+async fn streamed(engine: Arc<Engine>, served: Arc<Served>, mut question: Question, asked: Asked) -> Response<Body> {
+    let (head, begun) = tokio::sync::oneshot::channel::<Result<(), Unanswered>>();
+    // The lines wait in the reader for the asker to take them: no more
+    // than two of them, and the reading waits with them.
+    let (lines, taken) = tokio::sync::mpsc::channel::<Bytes>(2);
+    let counted = served.clone();
+    tokio::spawn(async move {
+        let mut rows = match engine.rows_within(&asked.query, asked.within).await {
+            Ok(rows) => rows,
+            Err(why) => return drop(head.send(Err(why))),
+        };
+        let mut next = match rows.next().await {
+            Some(Err(why)) => return drop(head.send(Err(why))),
+            next => next,
+        };
+        let mut first = json!({"columns": rows.columns}).to_string();
+        first.push('\n');
+        // An asker who has gone takes no line: the reading ends with the task.
+        if head.send(Ok(())).is_err() || lines.send(Bytes::from(first)).await.is_err() {
+            return;
+        }
+        let last = loop {
+            let line = match next {
+                Some(Ok(batch)) => rows_line(&batch).map_err(Unanswered::Failed),
+                Some(Err(why)) => Err(why),
+                None => break json!({"row_count": rows.rows, "truncated": rows.truncated, "stats": rows.stats(&engine)}).to_string(),
+            };
+            let line = match line {
+                Ok(line) => line,
+                Err(why) => {
+                    counted.count(&why);
+                    let _ = lines.send(Bytes::from(no_answer(told(&why).1, &why) + "\n")).await;
+                    return;
+                }
+            };
+            if lines.send(line).await.is_err() {
+                return;
+            }
+            next = rows.next().await;
+        };
+        if lines.send(Bytes::from(last + "\n")).await.is_ok() {
+            question.answered();
+        }
+    });
+    match begun.await {
+        Ok(Ok(())) => Response::builder().status(StatusCode::OK).header("content-type", NDJSON).body(StreamBody::new(Lines(taken)).boxed_unsync()).expect("a response"),
+        Ok(Err(why)) => {
+            served.count(&why);
+            not_answered(why)
+        }
+        // The task ended without a word: it panicked.
+        Err(_) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", "the question could not be answered"),
+    }
+}
+
+/// The server's parts, as each request needs them.
+pub struct Endpoint {
+    pub engine: Arc<Engine>,
+    served: Arc<Served>,
+    pub tokens: Option<Arc<Tokens>>,
+    pub ready_unread: bool,
+    pub limits: Limits,
+}
+
+impl Endpoint {
+    pub fn new(engine: Arc<Engine>, tokens: Option<Arc<Tokens>>, ready_unread: bool, limits: Limits) -> Arc<Endpoint> {
+        Arc::new(Endpoint { engine, served: Arc::new(Served::default()), tokens, ready_unread, limits })
+    }
+}
+
+async fn handle<B>(endpoint: Arc<Endpoint>, request: Request<B>) -> Result<Response<Body>, Infallible>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let Endpoint { engine, served, tokens, ready_unread, limits } = endpoint.as_ref();
+    let (engine, served) = (engine.clone(), served.clone());
+    let path = request.uri().path().to_string();
+    Ok(match (request.method(), path.as_str()) {
+        (&Method::GET, "/readyz") if *ready_unread || engine.tables_read() => reply(StatusCode::OK, "text/plain", "ok\n".into()),
+        (&Method::GET, "/readyz") => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "reading the tables, or waiting for the catalog\n".into()),
+        (&Method::GET, "/stats") => reply(StatusCode::OK, "application/json", engine.totals().to_string()),
+        (&Method::GET, "/metrics") => reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served)),
+        (&Method::GET, "/held") => reply(StatusCode::OK, "application/json", engine.held().to_string()),
+        (&Method::GET, "/heap") => reply(StatusCode::OK, "text/plain", siglake::heap::sites(80)),
+        (&Method::GET, "/heap/allocator") => reply(StatusCode::OK, "application/json", siglake::heap::allocator()),
+        (&Method::GET, "/api/v1/tables") => {
+            // The tables a question with this request's token may name:
+            // with no tokens every table, and with a token those of the
+            // workspaces it may ask of.
+            let bearer = request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes().to_vec());
+            let of = match tokens.as_ref().map(|tokens| tokens.workspaces(bearer.as_deref(), Right::Ask)) {
+                Some(Err(why)) => return Ok(denied(why)),
+                Some(Ok(of)) if !of.iter().any(|workspace| workspace == "*") => Some(of),
+                _ => None,
+            };
+            match engine.listed(of.as_deref()).await {
+                Ok(tables) => {
+                    let tables: Vec<_> = tables.iter().map(|table| json!({"name": table.name, "workspace": table.workspace, "table": table.table})).collect();
+                    reply(StatusCode::OK, "application/json", json!({"tables": tables}).to_string())
+                }
+                Err(why) => not_answered(why),
+            }
+        }
+        (&Method::POST, "/api/v1/sql") | (&Method::POST, "/api/v1/explain") => {
+            // Before the body is read: without a token the file names, nothing of the question is.
+            let bearer = request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes().to_vec());
+            if let Some(Err(why)) = tokens.as_ref().map(|tokens| tokens.check_all(bearer.as_deref(), Right::Ask, std::iter::empty::<&str>())) {
+                return Ok(denied(why));
+            }
+            let lines = request.headers().get_all(hyper::header::ACCEPT).iter().any(|accept| accept.to_str().is_ok_and(|accept| accept.contains(NDJSON)));
+            // No more of a body is held than it may be long. One that says
+            // it is too long is refused before any of it is held, and before
+            // it is sent by a sender who waits to be told to (`Expect:
+            // 100-continue`).
+            let too_long = || unanswered(StatusCode::PAYLOAD_TOO_LARGE, "size", format!("the body may be {} bytes at most", limits.question_bytes));
+            let said = request.headers().get(hyper::header::CONTENT_LENGTH).and_then(|length| length.to_str().ok()?.parse::<u64>().ok());
+            if said.is_some_and(|said| said > limits.question_bytes as u64) {
+                if !request.headers().contains_key(hyper::header::EXPECT) {
+                    discard(std::pin::pin!(request.into_body())).await;
+                }
+                return Ok(too_long());
+            }
+            let body = match body_within(request.into_body(), limits.question_bytes).await {
+                Ok(Some(body)) => body,
+                Ok(None) => return Ok(too_long()),
+                Err(err) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", err)),
+            };
+            let explain = path.ends_with("explain");
+            let asked = match asked(&body, limits, lines && !explain) {
+                Ok(asked) => asked,
+                Err(why) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", why)),
+            };
+            if let Some(tokens) = tokens {
+                let workspaces = match engine.workspaces_asked(&asked.query) {
+                    Ok(workspaces) => workspaces,
+                    Err(err) => return Ok(unanswered(StatusCode::BAD_REQUEST, "question", format!("{err:#}"))),
+                };
+                if let Err(why) = tokens.check_all(bearer.as_deref(), Right::Ask, workspaces.iter().map(String::as_str)) {
+                    return Ok(denied(why));
+                }
+            }
+            if explain {
+                // A plan is made of the tables' versions and lists of files, and reads no row.
+                let plan = async move { engine.explain(&asked.query).await };
+                return Ok(match tokio::time::timeout(asked.within.time.unwrap_or(Duration::MAX), tokio::spawn(plan)).await {
+                    Ok(Ok(Ok(plan))) => reply(StatusCode::OK, "text/plain", plan),
+                    Ok(Ok(Err(err))) => unanswered(StatusCode::BAD_REQUEST, "question", format!("{err:#}")),
+                    Ok(Err(err)) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
+                    Err(_) => unanswered(StatusCode::GATEWAY_TIMEOUT, "time", "the plan was given up, as long as it might take"),
+                });
+            }
+            let Some(mut question) = served.begin(limits.at_once) else {
+                let mut response = unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", "as many questions are being answered as may be at once: ask again");
+                response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+                return Ok(response);
+            };
+            if lines {
+                return Ok(streamed(engine, served, question, asked).await);
+            }
+            // On its own task: a query that panics takes its task, not the
+            // connection, and one whose asker has gone is under way until it
+            // ends or has run as long as it may.
+            let ran = tokio::spawn(async move {
+                let answer = engine.run_within(&asked.query, asked.within).await.and_then(|answer| answer.to_json().map_err(Unanswered::Failed));
+                if answer.is_ok() {
+                    question.answered();
+                }
+                answer
+            })
+            .await;
+            match ran {
+                Ok(Ok(body)) => reply(StatusCode::OK, "application/json", body),
+                Ok(Err(why)) => {
+                    served.count(&why);
+                    not_answered(why)
+                }
+                Err(err) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
+            }
+        }
+        _ => unanswered(StatusCode::NOT_FOUND, "request", "not found"),
+    })
+}
+
+/// Answer on `listen`. Unless `ready_unread`, the tables' versions and lists
+/// of files are read at once and the server says it is ready when they are:
+/// a question may come before, and reads them itself. Returns when the
+/// process is told to end and the answers under way have been sent.
+pub async fn serve(endpoint: Arc<Endpoint>, listen: SocketAddr) -> Result<()> {
+    if !endpoint.ready_unread {
+        let engine = endpoint.engine.clone();
+        tokio::spawn(async move {
+            let mut tries = 0u64;
+            while let Err(err) = engine.read_tables().await {
+                // Said once, and then once a minute.
+                if tries % 60 == 0 {
+                    eprintln!("not ready: the tables could not be read, and are read again each second: {err:#}");
+                }
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+    let listener = TcpListener::bind(listen).await?;
+    eprintln!("siglake-query listening on {}", listener.local_addr()?);
+    let served = endpoint.served.clone();
+    let open = GracefulShutdown::new();
+    let mut told = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => accepted?.0,
+            _ = told.recv() => break,
+        };
+        let (endpoint, watcher) = (endpoint.clone(), open.watcher());
+        tokio::spawn(async move {
+            let service = service_fn(move |request: Request<Incoming>| handle(endpoint.clone(), request));
+            let builder = Builder::new(TokioExecutor::new());
+            let _ = watcher.watch(builder.serve_connection(TokioIo::new(stream), service)).await;
+        });
+    }
+    // No more connections are taken; each open one is closed once the
+    // answer it waits for has been sent.
+    drop(listener);
+    eprintln!("siglake-query told to end with {} questions under way", served.under_way.load(Relaxed));
+    if tokio::time::timeout(LEAVE, open.shutdown()).await.is_err() {
+        eprintln!("siglake-query ends with {} questions under way after {} s", served.under_way.load(Relaxed), LEAVE.as_secs());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// A reader of no table: what is asked of it here is asked of rows SQL makes itself.
+    fn endpoint(limits: Limits) -> Arc<Endpoint> {
+        endpoint_of(limits, crate::Options::default())
+    }
+
+    fn endpoint_of(limits: Limits, options: crate::Options) -> Arc<Endpoint> {
+        let engine = Engine::with_catalog(&[], &options, None).unwrap();
+        Endpoint::new(Arc::new(engine), None, true, limits)
+    }
+
+    async fn sent(endpoint: &Arc<Endpoint>, request: hyper::http::request::Builder, body: &str) -> (StatusCode, String) {
+        let response = handle(endpoint.clone(), request.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await.unwrap();
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tables_a_token_may_ask_of_are_listed() {
+        let catalog = siglake::catalog::Catalog::memory();
+        for name in ["other.logs", "acme.traces", "acme.logs"] {
+            let table = siglake::catalog::TableName::parse(name).unwrap();
+            assert!(catalog.swap(&table, None, "s3://bucket/tables/metadata/00001-a.metadata.json").await.unwrap());
+        }
+        let engine = Arc::new(Engine::with_catalog(&[], &crate::Options::default(), Some(catalog)).unwrap());
+        let names = |reply: &str| -> Vec<String> {
+            let reply: Value = serde_json::from_str(reply).unwrap();
+            reply["tables"].as_array().unwrap().iter().map(|table| table["name"].as_str().unwrap().to_string()).collect()
+        };
+        // With no tokens: every table, in order, each said three ways.
+        let open = Endpoint::new(engine.clone(), None, true, Limits::default());
+        let (status, reply) = sent(&open, Request::get("/api/v1/tables"), "").await;
+        assert_eq!((status, names(&reply)), (StatusCode::OK, vec!["acme.logs".to_string(), "acme.traces".to_string(), "other.logs".to_string()]));
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["tables"][1], json!({"name": "acme.traces", "workspace": "acme", "table": "traces"}));
+        // With tokens: those of the workspaces the token may ask of.
+        let path = std::env::temp_dir().join(format!("siglake-query-tokens-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"tokens": [
+                {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]},
+                {"name": "collector", "token": "send-acme", "send": ["acme"]},
+                {"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]}
+            ]}"#,
+        )
+        .unwrap();
+        let closed = Endpoint::new(engine, Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default());
+        let with = |token: &'static str| Request::get("/api/v1/tables").header("authorization", format!("Bearer {token}"));
+        assert_eq!(sent(&closed, Request::get("/api/v1/tables"), "").await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(sent(&closed, with("nobodys"), "").await.0, StatusCode::UNAUTHORIZED);
+        let (status, reply) = sent(&closed, with("ask-acme"), "").await;
+        assert_eq!((status, names(&reply)), (StatusCode::OK, vec!["acme.logs".to_string(), "acme.traces".to_string()]));
+        let (status, reply) = sent(&closed, with("send-acme"), "").await;
+        assert_eq!((status, names(&reply)), (StatusCode::OK, vec![]));
+        let (status, reply) = sent(&closed, with("all of it"), "").await;
+        assert_eq!((status, names(&reply).len()), (StatusCode::OK, 3));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The status and the reply to a question whose answer is sent whole.
+    async fn whole(endpoint: &Arc<Endpoint>, body: &str) -> (StatusCode, Value) {
+        let (status, reply) = sent(endpoint, Request::post("/api/v1/sql"), body).await;
+        (status, serde_json::from_str(&reply).unwrap_or_else(|err| panic!("{err}: {reply}")))
+    }
+
+    /// The status and the lines of a reply to a question asked a line at a time.
+    async fn lines(endpoint: &Arc<Endpoint>, body: &str) -> (StatusCode, Vec<Value>) {
+        let (status, reply) = sent(endpoint, Request::post("/api/v1/sql").header("accept", "application/x-ndjson"), body).await;
+        // Each line ends; a reply that is no answer is not in lines.
+        assert_eq!(reply.ends_with('\n'), status == StatusCode::OK, "{reply}");
+        (status, reply.lines().map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{err}: {line}"))).collect())
+    }
+
+    fn metric(endpoint: &Endpoint, name: &str) -> u64 {
+        let mut text = String::new();
+        questions(&endpoint.served, &mut text);
+        text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or_else(|| panic!("{name} in {text}"))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_sent_whole_has_no_more_rows_than_it_may_and_says_when_it_was_cut() {
+        let endpoint = endpoint(Limits { rows: Some(1000), ..Limits::default() });
+        let numbers = |most: u64, body: &str| format!(r#"{{"query": "select value from generate_series(1, {most})"{body}}}"#);
+        let asked = |status: StatusCode, reply: &Value| (status, reply["row_count"].as_u64().unwrap(), reply["rows"].as_array().unwrap().len(), reply["truncated"].as_bool().unwrap());
+        let (status, reply) = whole(&endpoint, &numbers(5000, "")).await;
+        assert_eq!(asked(status, &reply), (StatusCode::OK, 1000, 1000, true), "{reply}");
+        assert_eq!(reply["columns"], json!(["value"]));
+        assert!(reply["stats"]["elapsed_ms"].as_f64().is_some());
+        // As many rows as it may have and no more to come: not cut.
+        let (status, reply) = whole(&endpoint, &numbers(1000, "")).await;
+        assert_eq!(asked(status, &reply), (StatusCode::OK, 1000, 1000, false));
+        // A question may ask for fewer than the server gives, not for more.
+        let (status, reply) = whole(&endpoint, &numbers(5000, r#", "max_rows": 10"#)).await;
+        assert_eq!(asked(status, &reply), (StatusCode::OK, 10, 10, true));
+        let (status, reply) = whole(&endpoint, &numbers(5000, r#", "max_rows": 4000"#)).await;
+        assert_eq!(asked(status, &reply), (StatusCode::OK, 1000, 1000, true));
+        // None of them: the columns alone, and whether there is a row at all.
+        let (status, reply) = whole(&endpoint, &numbers(5000, r#", "max_rows": 0"#)).await;
+        assert_eq!(asked(status, &reply), (StatusCode::OK, 0, 0, true));
+        assert_eq!(reply["columns"], json!(["value"]));
+        // What the question counts is not what it answers with.
+        let (status, reply) = whole(&endpoint, r#"{"query": "select count(*) as n from generate_series(1, 5000)"}"#).await;
+        assert_eq!((status, &reply["rows"], &reply["truncated"]), (StatusCode::OK, &json!([{"n": 5000}]), &json!(false)));
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed")), (6, 0));
+        // A column with no value in a row is left out of the row; a plan may be asked for in SQL too.
+        let (status, reply) = whole(&endpoint, r#"{"query": "select 1 as a, cast(null as bigint) as b, 'x' as c"}"#).await;
+        assert_eq!((status, &reply["columns"], &reply["rows"]), (StatusCode::OK, &json!(["a", "b", "c"]), &json!([{"a": 1, "c": "x"}])));
+        let (status, reply) = whole(&endpoint, r#"{"query": "explain select 1"}"#).await;
+        assert_eq!((status, &reply["columns"]), (StatusCode::OK, &json!(["plan_type", "plan"])), "{reply}");
+        // With no most of the server's, the question's own.
+        let endpoint = super::tests::endpoint(Limits { rows: None, ..Limits::default() });
+        let (status, reply) = whole(&endpoint, &numbers(120_000, "")).await;
+        assert_eq!(asked(status, &reply), (StatusCode::OK, 120_000, 120_000, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_that_has_run_as_long_as_it_may_is_given_up() {
+        let long = r#""query": "select sum(value % 7) as n from generate_series(1, 1000000000)""#;
+        let endpoint = endpoint(Limits { time: Some(Duration::from_millis(80)), ..Limits::default() });
+        let began = Instant::now();
+        let (status, reply) = whole(&endpoint, &format!("{{{long}}}")).await;
+        assert_eq!((status, reply["kind"].as_str()), (StatusCode::GATEWAY_TIMEOUT, Some("time")), "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("80 ms"), "{reply}");
+        assert!(began.elapsed() < Duration::from_secs(5), "given up after {:?}", began.elapsed());
+        // A question may ask for less time than the server gives, not for more.
+        let (status, reply) = whole(&endpoint, &format!(r#"{{{long}, "timeout_ms": 20}}"#)).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(reply["error"].as_str().unwrap().contains("20 ms"), "{reply}");
+        let (status, reply) = whole(&endpoint, &format!(r#"{{{long}, "timeout_ms": 60000}}"#)).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(reply["error"].as_str().unwrap().contains("80 ms"), "{reply}");
+        // Asked a line at a time: told so with the status while no row has been sent.
+        let (status, said) = lines(&endpoint, &format!("{{{long}}}")).await;
+        assert_eq!((status, said.len(), said[0]["kind"].as_str()), (StatusCode::GATEWAY_TIMEOUT, 1, Some("time")), "{said:?}");
+        assert_eq!((metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_time"), metric(&endpoint, "siglake_query_questions_under_way")), (4, 4, 0));
+        // And the reader answers the next.
+        let (status, reply) = whole(&endpoint, r#"{"query": "select 1 as one"}"#).await;
+        assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"one": 1}])));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_that_needs_more_than_questions_may_hold_is_given_up() {
+        let endpoint = endpoint_of(Limits::default(), crate::Options { questions_memory_bytes: 8 << 20, ..crate::Options::default() });
+        // Fifty million numbers to tell apart are more than 8 MiB; a
+        // thousand are not.
+        let apart = |most: u64| format!(r#"{{"query": "select count(distinct value) as n from generate_series(1, {most})"}}"#);
+        let (status, reply) = whole(&endpoint, &apart(50_000_000)).await;
+        assert_eq!((status, reply["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory")), "{reply}");
+        let (status, said) = lines(&endpoint, &apart(50_000_000)).await;
+        assert_eq!((status, said.len(), said[0]["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, 1, Some("memory")), "{said:?}");
+        // What the parts of a question given up still hold is given back
+        // as they end, which is at once but after its reply: until then it
+        // counts against the next, as what any other question holds does.
+        let given_up = Instant::now();
+        while endpoint.engine.questions_memory() > 0 && given_up.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(endpoint.engine.questions_memory(), 0);
+        // The most they held is remembered, and is within what they might.
+        let (limit, peak) = (endpoint.engine.questions_memory_limit(), endpoint.engine.questions_memory_peak());
+        assert!(limit == 8 << 20 && peak > 0 && peak <= limit, "{peak} of {limit}");
+        let told = super::prometheus(&endpoint.engine, &endpoint.served);
+        assert!(told.contains(&format!("siglake_query_questions_memory_limit_bytes {limit}\n")) && told.contains(&format!("siglake_query_questions_memory_peak_bytes {peak}\n")), "{told}");
+        let (status, reply) = whole(&endpoint, &apart(1000)).await;
+        assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "{reply}");
+        assert_eq!(endpoint.engine.questions_memory(), 0);
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_memory"), metric(&endpoint, "siglake_query_questions_out_of_time")), (3, 2, 2, 0));
+        // With no most, the same question is answered.
+        let unheld = super::tests::endpoint(Limits::default());
+        let (status, reply) = whole(&unheld, &apart(3_000_000)).await;
+        assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 3_000_000}])), "{reply}");
+        assert!(unheld.engine.questions_memory_limit() == 0 && unheld.engine.questions_memory_peak() > 8 << 20, "{}", unheld.engine.questions_memory_peak());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_without_an_answer_is_told_which_kind_of_thing_was_wrong() {
+        let endpoint = endpoint(Limits { question_bytes: 200, ..Limits::default() });
+        for (body, kind) in [
+            ("select 1", "request"),
+            (r#"["select 1"]"#, "request"),
+            (r#"{"sql": "select 1"}"#, "request"),
+            (r#"{"query": 1}"#, "request"),
+            (r#"{"query": "select 1", "maxrows": 5}"#, "request"),
+            (r#"{"query": "select 1", "max_rows": -1}"#, "request"),
+            (r#"{"query": "select 1", "max_rows": "5"}"#, "request"),
+            (r#"{"query": "select 1", "timeout_ms": 0}"#, "request"),
+            (r#"{"query": "selec 1"}"#, "question"),
+            (r#"{"query": "select * from nowhere"}"#, "question"),
+            (r#"{"query": "select nothing from generate_series(1, 2)"}"#, "question"),
+            (r#"{"query": "select 1 / 0"}"#, "question"),
+            (r#"{"query": "select 1 / (value - 2) from generate_series(1, 3)"}"#, "question"),
+            (r#"{"query": "create table made as select 1"}"#, "question"),
+            (r#"{"query": "drop table made"}"#, "question"),
+            (r#"{"query": "set datafusion.execution.batch_size = 1"}"#, "question"),
+            (r#"{"query": "copy (select 1) to '/tmp/siglake-query-copied.csv'"}"#, "question"),
+            (r#"{"query": "insert into made values (1)"}"#, "question"),
+        ] {
+            let (status, reply) = whole(&endpoint, body).await;
+            assert_eq!((status, reply["kind"].as_str()), (StatusCode::BAD_REQUEST, Some(kind)), "{body}: {reply}");
+            assert!(reply["error"].as_str().is_some_and(|why| !why.is_empty()), "{body}: {reply}");
+            // The same with the status when it was asked a line at a time.
+            let (status, said) = lines(&endpoint, body).await;
+            assert_eq!((status, said.len(), said[0]["kind"].as_str()), (StatusCode::BAD_REQUEST, 1, Some(kind)), "{body}: {said:?}");
+        }
+        assert!(whole(&endpoint, r#"{"query": "select 1", "maxrows": 5}"#).await.1["error"].as_str().unwrap().contains("maxrows"));
+        // A body longer than it may be: whether or not it said how long it is.
+        let long = format!(r#"{{"query": "select '{}'"}}"#, "x".repeat(200));
+        for request in [Request::post("/api/v1/sql"), Request::post("/api/v1/sql").header("content-length", long.len()), Request::post("/api/v1/explain")] {
+            let (status, reply) = sent(&endpoint, request, &long).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{reply}");
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["kind"], "size");
+        }
+        let fits = format!(r#"{{"query": "select '{}' as x"}}"#, "x".repeat(160));
+        assert!(fits.len() <= 200);
+        assert_eq!(whole(&endpoint, &fits).await.0, StatusCode::OK);
+        // A plan of what cannot be planned, and a path that is none.
+        let (status, reply) = sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select * from nowhere"}"#).await;
+        assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("question")), "{reply}");
+        let (status, reply) = sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select 1"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let (status, reply) = sent(&endpoint, Request::get("/api/v1/sql"), "").await;
+        assert_eq!((status, serde_json::from_str::<Value>(&reply).unwrap()["kind"].as_str()), (StatusCode::NOT_FOUND, Some("request")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_asked_a_line_at_a_time_is_sent_as_its_rows_are_read() {
+        // The server's most rows is for answers it holds whole: not for
+        // these. On one thread of rows, so that they come in their order.
+        let endpoint = endpoint_of(Limits { rows: Some(1000), ..Limits::default() }, crate::Options { target_partitions: 1, ..crate::Options::default() });
+        let rows_of = |said: &[Value]| -> Vec<u64> { said.iter().filter_map(|line| line.get("rows")).flat_map(|rows| rows.as_array().unwrap().iter().map(|row| row["value"].as_u64().unwrap())).collect() };
+        let (status, said) = lines(&endpoint, r#"{"query": "select value from generate_series(1, 20000)"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(said[0], json!({"columns": ["value"]}));
+        // More lines of rows than one: they were not held to be sent together.
+        assert!(said.len() > 3 && said[1..said.len() - 1].iter().all(|line| line.as_object().unwrap().len() == 1 && line["rows"].as_array().is_some_and(|rows| !rows.is_empty())), "{} lines", said.len());
+        assert_eq!(rows_of(&said), (1..=20000).collect::<Vec<u64>>());
+        let last = said.last().unwrap();
+        assert_eq!((&last["row_count"], &last["truncated"]), (&json!(20000), &json!(false)), "{last}");
+        assert!(last["stats"]["elapsed_ms"].as_f64().is_some(), "{last}");
+        // The question's own most.
+        let (status, said) = lines(&endpoint, r#"{"query": "select value from generate_series(1, 20000)", "max_rows": 9000}"#).await;
+        let last = said.last().unwrap();
+        assert_eq!((status, rows_of(&said).len(), &last["row_count"], &last["truncated"]), (StatusCode::OK, 9000, &json!(9000), &json!(true)));
+        // No row at all: the columns and the count.
+        let (status, said) = lines(&endpoint, r#"{"query": "select value from generate_series(1, 5) where value > 9"}"#).await;
+        assert_eq!((status, said.len(), &said[0], &said[1]["row_count"], &said[1]["truncated"]), (StatusCode::OK, 2, &json!({"columns": ["value"]}), &json!(0), &json!(false)));
+        assert_eq!(metric(&endpoint, "siglake_query_questions_failed"), 0);
+        // What goes wrong after rows have been sent is the last line: the
+        // status went before it. The answer is not whole, and says so by
+        // not counting its rows.
+        let (status, said) = lines(&endpoint, r#"{"query": "select 100 / (20000 - value) as value from generate_series(1, 20000)"}"#).await;
+        let last = said.last().unwrap();
+        assert_eq!((status, last["kind"].as_str(), last.get("row_count")), (StatusCode::OK, Some("question"), None), "{last}");
+        assert!(!rows_of(&said).is_empty() && rows_of(&said).len() < 20000);
+        // As running as long as it may.
+        let (status, said) = lines(&endpoint, r#"{"query": "select value from generate_series(1, 50000000)", "timeout_ms": 40}"#).await;
+        let last = said.last().unwrap();
+        assert_eq!((status, last["kind"].as_str(), last.get("row_count")), (StatusCode::OK, Some("time"), None), "{last}");
+        assert!(said.len() > 2);
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_time"), metric(&endpoint, "siglake_query_questions_under_way")), (5, 2, 1, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_more_than_may_be_answered_at_once_is_told_to_come_back() {
+        let endpoint = endpoint(Limits { at_once: Some(1), ..Limits::default() });
+        // More rows than any machine sums in the time it may take: a billion were summed inside it by sixteen x86 processors.
+        let long = r#"{"query": "select sum(value % 7) as n from generate_series(1, 1000000000000)", "timeout_ms": 1500}"#;
+        let first = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move { whole(&endpoint, long).await.0 }
+        });
+        while metric(&endpoint, "siglake_query_questions_under_way") == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        for accept in [None, Some("application/x-ndjson")] {
+            let request = accept.into_iter().fold(Request::post("/api/v1/sql"), |request, accept| request.header("accept", accept));
+            let response = handle(endpoint.clone(), request.body(Full::new(Bytes::from(r#"{"query": "select 1"}"#))).unwrap()).await.unwrap();
+            assert_eq!((response.status(), response.headers().get("retry-after").map(|after| after.as_bytes())), (StatusCode::SERVICE_UNAVAILABLE, Some(&b"1"[..])));
+            let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(reply["kind"], "busy");
+        }
+        // A plan is no question under way.
+        assert_eq!(sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select 1"}"#).await.0, StatusCode::OK);
+        assert_eq!(metric(&endpoint, "siglake_query_questions_refused"), 2);
+        assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(whole(&endpoint, r#"{"query": "select 1"}"#).await.0, StatusCode::OK);
+        // Those told to come back were not begun: two ended, one of them unanswered.
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_refused")), (2, 1, 2));
+    }
+
+    /// A question is under way until it is let go, then ended, and failed
+    /// unless it was said to have been answered; each is counted in every
+    /// bucket of seconds it fits.
+    #[test]
+    fn questions_are_counted_as_they_end() {
+        let served = Arc::new(Served::default());
+        let (mut answered, unanswered) = (served.begin(None).unwrap(), served.begin(Some(2)).unwrap());
+        // No third while two are under way and two are the most; it is not counted as ended.
+        assert!(served.begin(Some(2)).is_none());
+        let mut text = String::new();
+        questions(&served, &mut text);
+        assert!(text.starts_with("siglake_query_questions_under_way 2\nsiglake_query_questions 0\nsiglake_query_questions_failed 0\n"), "{text}");
+        answered.answered();
+        drop(answered);
+        drop(unanswered);
+        let mut text = String::new();
+        questions(&served, &mut text);
+        assert!(text.starts_with("siglake_query_questions_under_way 0\nsiglake_query_questions 2\nsiglake_query_questions_failed 1\n"), "{text}");
+        for line in ["# TYPE siglake_query_question_seconds histogram", "siglake_query_question_seconds_bucket{le=\"0.005\"} 2", "siglake_query_question_seconds_bucket{le=\"2.5\"} 2", "siglake_query_question_seconds_bucket{le=\"30\"} 2", "siglake_query_question_seconds_bucket{le=\"+Inf\"} 2", "siglake_query_question_seconds_count 2"] {
+            assert!(text.lines().any(|l| l == line), "{line} in {text}");
+        }
+        assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
+        assert_eq!(text.lines().count(), 7 + WITHIN_SECS.len() + 3);
+    }
+}

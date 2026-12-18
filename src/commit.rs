@@ -1,0 +1,574 @@
+//! The committer: the one place the write path coordinates.
+//!
+//! Workers and uploads never touch the catalog. Finished files arrive here on
+//! a channel, and every `interval` the committer folds whatever has arrived
+//! into a single table commit. One commit carries every file from every
+//! worker, so the commit rate is set by the clock, not by the ingest rate.
+
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use tokio::runtime::Handle;
+use tokio::task::JoinHandle;
+
+use crate::aggregates::TableAggregates;
+use crate::batch::{Partition, Shape};
+use crate::iceberg::{ColumnStats, DataFile, IndexFile, Table, TableOptions};
+use crate::merger::{MergeConfig, Merger};
+use crate::metrics::{unix_ms, Metrics};
+use crate::sink::{Store, StoredFile};
+use crate::upkeep::UpkeepConfig;
+
+#[derive(Debug, Clone)]
+pub struct CommitConfig {
+    pub interval: Duration,
+    /// Maintain an Iceberg table. When false, files are only counted.
+    pub catalog: bool,
+    /// Files are sorted by timestamp.
+    pub sorted: bool,
+    /// The table the files belong to.
+    pub shape: Shape,
+    /// How the table's files are divided.
+    pub partition: Partition,
+    /// Record each file's per-column sizes, counts and bounds in its
+    /// manifest entry.
+    pub column_stats: bool,
+    /// Keep the table's aggregates current with every commit. Needs a
+    /// summary from every file.
+    pub aggregates: bool,
+    /// The files' indexes hold every word and its positions.
+    pub positions: bool,
+    /// The files' indexes hold the values of the indexed columns as terms.
+    pub fields: bool,
+    /// The files' indexes list their rows by minute.
+    pub minutes: bool,
+    /// Whose attributes the files' indexes and keys hold.
+    pub attributes: crate::index::Attributes,
+    /// The whole of what the files' indexes hold, for a table this
+    /// committer makes to say of itself.
+    pub index: Option<crate::index::IndexSet>,
+    /// Put the files of commits together into larger ones behind ingest.
+    pub merge: Option<MergeConfig>,
+    /// Take old versions of the table out of the store as it goes.
+    pub upkeep: Option<UpkeepConfig>,
+    /// The table has a compactor, which keeps it: this server never asks
+    /// to, and so neither looks over the store nor lets rows go.
+    pub compactor: bool,
+    /// This server's name among the table's writers: its commits bear it,
+    /// and the commits that bear it are the ones it merges.
+    pub writer: Option<String>,
+    /// The name of this server's write-ahead log ([`crate::wal::log_name`]):
+    /// each commit of rows says under it which segments of the log it
+    /// covers.
+    pub log: Option<String>,
+    /// The places for merges and for merges of old files that the tables
+    /// of one server share ([`crate::engine::Shared`]). The merger's own,
+    /// when `None`.
+    pub merge_places: Option<crate::merger::Places>,
+}
+
+/// The files among `pending` whose batches are whole there, taken out of
+/// it. `batch` gives a file's batch and how many files the batch was written
+/// as. Every file of a batch goes into the table in one commit: its rows are
+/// then in the table or in the write-ahead log, and never some of them in
+/// both, which a server that stopped between two commits would read into
+/// the table twice.
+fn whole_batches<T>(pending: &mut Vec<T>, batch: impl Fn(&T) -> (usize, usize)) -> Vec<T> {
+    let mut arrived: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for file in pending.iter() {
+        *arrived.entry(batch(file).0).or_default() += 1;
+    }
+    let whole = |file: &T| {
+        let (id, files) = batch(file);
+        arrived[&id] >= files
+    };
+    if pending.iter().all(whole) {
+        return std::mem::take(pending);
+    }
+    let (taken, waiting): (Vec<T>, Vec<T>) = std::mem::take(pending).into_iter().partition(whole);
+    *pending = waiting;
+    taken
+}
+
+/// For the test of a server that dies with a commit made and its write-ahead
+/// log not yet let go of: `SIGLAKE_TEST_ABORT_AFTER_COMMITS=n` ends the
+/// process there, after its n-th commit of rows.
+fn abort_after_commits() -> Option<u64> {
+    static AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| std::env::var("SIGLAKE_TEST_ABORT_AFTER_COMMITS").ok().and_then(|n| n.parse().ok()))
+}
+
+/// The longest a server spaces its commits out on a table many write to:
+/// this many of its commit intervals.
+pub const SLOWEST_PACE: u32 = 12;
+
+/// The attempts a writer's commits may lose between two of them before it
+/// waits longer for the next.
+pub const LOSSES_BORNE: u64 = 2;
+
+/// The wait before a writer's next commit, given the last wait and the
+/// attempts its commits lost to other writers' since. Every commit is an
+/// attempt at the table's next version, and a table gives out only so many
+/// versions a second: past that the writers spend their time losing, one
+/// attempt after another. A writer that lost more than [`LOSSES_BORNE`]
+/// waits a quarter longer, and one that lost none a twentieth less, never
+/// under its own `interval`. An attempt or two lost costs a fraction of a
+/// second and is borne as it is: sixteen writers of one table lose one
+/// commit's attempt in five at their own interval, and waiting longer for
+/// that only made their rows later to ask about. A writer alone never loses
+/// and never waits longer.
+pub fn next_pace(pace: Duration, interval: Duration, lost: u64) -> Duration {
+    if lost > LOSSES_BORNE {
+        pace.mul_f64(1.25).min(interval * SLOWEST_PACE)
+    } else if lost == 0 {
+        pace.mul_f64(0.95).max(interval)
+    } else {
+        pace
+    }
+}
+
+pub struct CommitterHandle {
+    task: JoinHandle<Result<()>>,
+    /// What the table said of this server's write-ahead log as the
+    /// committer opened it ([`crate::wal::record`]).
+    logged: Option<String>,
+}
+
+impl CommitterHandle {
+    /// The log segments this server's last commit before this start put in
+    /// the table, as the table records them.
+    pub fn logged(&self) -> Option<&str> {
+        self.logged.as_deref()
+    }
+
+    /// Wait for the committer to drain its input and make its last commit.
+    pub async fn join(self) -> Result<()> {
+        self.task.await?
+    }
+}
+
+pub fn spawn_committer(
+    rt: &Handle,
+    cfg: CommitConfig,
+    store: Option<Store>,
+    files: flume::Receiver<StoredFile>,
+    metrics: Arc<Metrics>,
+) -> Result<CommitterHandle> {
+    // Open the table before taking any data, so a bad location fails at
+    // startup and not after rows have been acknowledged.
+    let mut table = match (&store, cfg.catalog) {
+        (Some(store), true) => {
+            let mut table = rt.block_on(Table::open_or_create(store.clone(), TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index }))?;
+            // A reader takes the table's word for what its indexes hold.
+            if table.index_positions() != cfg.positions {
+                anyhow::bail!(
+                    "the table at {} was created {} positions in its indexes, and --index asks for files {} them",
+                    store.url,
+                    if table.index_positions() { "with" } else { "without" },
+                    if cfg.positions { "with" } else { "without" }
+                );
+            }
+            // Whoever writes a table writes its words as it was made to hold them.
+            if let (Some(said), Some(asked)) = (table.index_said(), cfg.index) {
+                if said.any_script != asked.any_script {
+                    let words = |any_script: bool| if any_script { "letters and digits of any script" } else { "ASCII letters and digits" };
+                    anyhow::bail!(
+                        "the table at {} was made with words of {} in its indexes, and this server would write them of {}: it is written as it was made by a server of several tables (--tables-root)",
+                        store.url,
+                        words(said.any_script),
+                        words(asked.any_script)
+                    );
+                }
+            }
+            let wanted: Vec<String> = crate::index::indexed_fields(cfg.shape, cfg.fields, cfg.minutes, cfg.attributes).iter().map(|name| name.to_string()).collect();
+            if table.index_fields() != wanted {
+                anyhow::bail!(
+                    "the table at {} was created with the values of [{}] in its indexes, and --index asks for files with [{}]",
+                    store.url,
+                    table.index_fields().join(", "),
+                    wanted.join(", ")
+                );
+            }
+            eprintln!("iceberg table {} at metadata version {}, {} rows", store.url, table.version(), table.total_rows());
+            // With upkeep, a snapshot leaves the metadata once another has
+            // stood in its place for the grace period: only then may what
+            // it alone named leave the store.
+            table.keep_snapshots_for(cfg.upkeep.as_ref().map(|upkeep| upkeep.keep));
+            table.write_as(cfg.writer.as_deref());
+            Some(table)
+        }
+        _ => None,
+    };
+    let logged = match (&table, &cfg.log) {
+        (Some(table), Some(log)) => table.logged(log),
+        _ => None,
+    };
+    let task = rt.spawn(async move {
+        let mut merger = match (&cfg.merge, &store, table.is_some()) {
+            (Some(merge), Some(store), true) => {
+                let mut merger = Merger::new(merge.clone(), store.clone(), cfg.shape, cfg.column_stats, metrics.clone(), cfg.writer.clone());
+                if let Some(places) = &cfg.merge_places {
+                    merger.share(places);
+                }
+                Some(merger)
+            }
+            _ => None,
+        };
+        let merged = merger.as_ref().map(|merger| merger.finished());
+        // A table that already holds commits to merge: begin with them.
+        if let (Some(merger), Some(table)) = (merger.as_mut(), table.as_mut()) {
+            merger.plan(table).await;
+        }
+        let mut pending: Vec<StoredFile> = Vec::new();
+        let mut closed = false;
+        // The look over the store that is under way, and when it began.
+        let mut upkeep: Option<JoinHandle<()>> = None;
+        let mut upkept = Instant::now();
+        // The name this server asks to keep the table under.
+        let keeper = cfg.writer.clone().unwrap_or_else(|| format!("unnamed-{}", uuid::Uuid::now_v7().simple()));
+        // The wait between commits, see [`next_pace`], and the attempts
+        // lost when it was last set.
+        let mut pace = cfg.interval;
+        let mut lost = metrics.commit_conflicts.load(Relaxed);
+        // When rows were last committed, and whether what waited since has
+        // been merged: see [`MergeConfig::quiet`].
+        let quiet = cfg.merge.as_ref().and_then(|merge| merge.quiet);
+        let (mut rows_at, mut settled) = (Instant::now(), false);
+        let elsewhere = cfg.compactor;
+        while !closed {
+            let lost_now = metrics.commit_conflicts.load(Relaxed);
+            pace = next_pace(pace, cfg.interval, lost_now - lost);
+            lost = lost_now;
+            metrics.commit_pace_ms.store(pace.as_millis() as u64, Relaxed);
+            metrics.commit_pace_max_ms.fetch_max(pace.as_millis() as u64, Relaxed);
+            // On a table that is giving out versions as fast as it can, a
+            // merge that has ended waits for the next commit of rows and is
+            // put in the table then, not in between.
+            let paced = pace > cfg.interval;
+            let deadline = tokio::time::sleep(pace);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    _ = &mut deadline => break,
+                    file = files.recv_async() => match file {
+                        Ok(file) => pending.push(file),
+                        Err(_) => { closed = true; break; }
+                    },
+                    // A merge has ended: its files take their sources'
+                    // place now, and whatever that makes due begins.
+                    finished = async {
+                        match &merged {
+                            Some(merged) if !paced => merged.recv_async().await.ok(),
+                            _ => std::future::pending().await,
+                        }
+                    } => {
+                        if let (Some(finished), Some(merger), Some(table)) = (finished, merger.as_mut(), table.as_mut()) {
+                            merger.settle(table, Some(finished)).await;
+                            merger.plan(table).await;
+                        }
+                    },
+                }
+            }
+            if let (Some(cfg), Some(table), Some(store)) = (cfg.upkeep.as_ref(), table.as_mut(), store.as_ref()) {
+                // A commit takes old snapshots out of the metadata on its
+                // way. With nothing to commit they go in a commit of their
+                // own, so a table at rest is tidied too.
+                if pending.is_empty() && !closed {
+                    match table.expire(unix_ms() as i64 - cfg.keep.as_millis() as i64).await {
+                        Ok(Some(outcome)) => {
+                            metrics.expire_commits.fetch_add(1, Relaxed);
+                            metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
+                            metrics.metadata_bytes.fetch_add(outcome.metadata_bytes, Relaxed);
+                            metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
+                            metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
+                        }
+                        Ok(None) => {}
+                        Err(err) => eprintln!("old snapshots stay in the metadata for now: {err:#}"),
+                    }
+                }
+                // The store is looked over beside the commits, one look at
+                // a time: it reads the versions from the store and changes
+                // nothing of the table.
+                if !elsewhere && upkept.elapsed() >= cfg.interval && upkeep.as_ref().map_or(true, |look| look.is_finished()) {
+                    upkept = Instant::now();
+                    // One of the table's writers at a time: the others
+                    // would find the same versions to retire and the same
+                    // objects to delete. Held for three looks, so a look
+                    // that is late does not lose it, and a server that has
+                    // gone is replaced within that time.
+                    match table.keep_as(&keeper, (cfg.interval * 3).max(Duration::from_secs(30))).await {
+                        Ok(true) => {
+                            // The keeper also merges what writers that have
+                            // left the table had waiting: planned below,
+                            // with the table read anew by the asking.
+                            if let Some(merger) = merger.as_mut() {
+                                merger.keeps(true);
+                            }
+                            // The keeper also lets go of the commits past
+                            // the table's retention, but for those a merge
+                            // of its own is reading: they go at a later look.
+                            // The table's own word on how long first, then
+                            // what this server is told.
+                            if let Some(retention) = table.retention().or(cfg.retention) {
+                                let reading = merger.as_ref().map(|merger| merger.reading()).unwrap_or_default();
+                                match crate::upkeep::drop_old(table, retention, &reading, false).await {
+                                    Ok(dropped) if dropped.commits > 0 => {
+                                        metrics.retention_commits.fetch_add(1, Relaxed);
+                                        metrics.retention_files.fetch_add(dropped.files, Relaxed);
+                                        metrics.retention_rows.fetch_add(dropped.rows, Relaxed);
+                                        metrics.retention_bytes.fetch_add(dropped.bytes, Relaxed);
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => eprintln!("rows past the table's retention stay for now: {err:#}"),
+                                }
+                            }
+                            // And lists the commits no merge takes again
+                            // in fewer manifests.
+                            for _ in 0..crate::upkeep::GATHER_ROUNDS {
+                                let gathered = match crate::upkeep::commits_of(table).await {
+                                    Ok(commits) => match merger.as_ref().map(|merger| merger.settled(&commits)) {
+                                        Some(settled) => crate::upkeep::gather(table, &commits, settled).await,
+                                        None => Ok(Default::default()),
+                                    },
+                                    Err(err) => Err(err),
+                                };
+                                match gathered {
+                                    Ok(gathered) if gathered.manifests > 0 => {
+                                        metrics.gather_commits.fetch_add(1, Relaxed);
+                                        metrics.gather_manifests.fetch_add(gathered.manifests, Relaxed);
+                                        metrics.gather_files.fetch_add(gathered.files, Relaxed);
+                                    }
+                                    Ok(_) => break,
+                                    Err(err) => {
+                                        eprintln!("the table's settled commits stay in manifests of their own for now: {err:#}");
+                                        break;
+                                    }
+                                }
+                            }
+                            let (store, cfg, metrics, shape) = (store.clone(), cfg.clone(), metrics.clone(), table.options().shape);
+                            upkeep = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));
+                        }
+                        Ok(false) => {
+                            if let Some(merger) = merger.as_mut() {
+                                merger.keeps(false);
+                            }
+                        }
+                        Err(err) => eprintln!("could not ask who keeps the table, so no look over the store this time: {err:#}"),
+                    }
+                    // A keeper with no rows of its own coming plans at no
+                    // other time.
+                    if let Some(merger) = merger.as_mut().filter(|merger| merger.keeping()) {
+                        merger.plan(table).await;
+                    }
+                }
+            }
+            // A batch whose other files are still on their way waits for them.
+            let mut batch = whole_batches(&mut pending, |file| (Arc::as_ptr(&file.tokens) as usize, file.tokens.files()));
+            if batch.is_empty() {
+                // No rows this time: the merges that waited for this commit.
+                if let (true, Some(merger), Some(table)) = (paced, merger.as_mut(), table.as_mut()) {
+                    merger.settle(table, None).await;
+                    merger.plan(table).await;
+                }
+                // The table has gone quiet: what the policy would have wait
+                // for more is merged now. Looked at again once those merges
+                // have ended, and then not until rows have come again.
+                if let (Some(quiet), Some(merger), Some(table)) = (quiet, merger.as_mut(), table.as_mut()) {
+                    // And once more after whatever a merge has put in the
+                    // table since: a fold leaves each day files to put
+                    // together.
+                    if merger.changed() {
+                        settled = false;
+                    }
+                    if !closed && !settled && pending.is_empty() && rows_at.elapsed() >= quiet && merger.idle() {
+                        if let Some(under_way) = merger.plan_quiet(table).await {
+                            settled = !under_way;
+                        }
+                    }
+                }
+                if closed && !pending.is_empty() {
+                    eprintln!("{} files of batches that never arrived whole are not committed: their rows stay in the write-ahead log", pending.len());
+                }
+                continue;
+            }
+            let started = Instant::now();
+            (rows_at, settled) = (started, false);
+            // The write-ahead log segments behind these files.
+            let logged: Vec<std::path::PathBuf> = match cfg.log {
+                Some(_) => batch.iter().flat_map(|file| file.tokens.wal_paths()).collect(),
+                None => Vec::new(),
+            };
+            let rows: u64 = batch.iter().map(|f| f.rows).sum();
+            let count = batch.len() as u64;
+            if let (Some(table), Some(store)) = (table.as_mut(), store.as_ref()) {
+                let files: Vec<DataFile> = batch
+                    .iter()
+                    .map(|f| DataFile {
+                        path: store.url_for(&f.relative_path),
+                        size: f.size,
+                        rows: f.rows,
+                        min_ts_ns: f.min_ts_ns,
+                        max_ts_ns: f.max_ts_ns,
+                        sorted: cfg.sorted,
+                        day: f.day,
+                        stats: cfg.column_stats.then(|| ColumnStats::from_footer(&f.metadata)),
+                        index: f.index.as_ref().map(|(path, size)| IndexFile { path: store.url_for(path), size: *size, tail: f.index_tail }),
+                        index_blob: f.index_blob.as_ref().and_then(|bytes| {
+                            let first_group = f.metadata.row_groups().first()?;
+                            Some((bytes.clone(), first_group.num_rows() as u64))
+                        }),
+                    })
+                    .collect();
+                // The aggregates of exactly this commit's files. One file
+                // without a summary and there is nothing exact to publish.
+                let delta = cfg.aggregates.then(|| {
+                    let t = Instant::now();
+                    let mut delta = TableAggregates::default();
+                    for file in &batch {
+                        delta.merge(&TableAggregates::from_file(file.summary.as_ref()?));
+                    }
+                    metrics.aggregate_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+                    Some(delta)
+                });
+                let delta = delta.flatten();
+                if cfg.aggregates && delta.is_none() {
+                    eprintln!("a file arrived without a summary: this commit ends the table's aggregates");
+                }
+                // The log segments behind these files, named in the commit.
+                let record = cfg.log.as_ref().filter(|_| !logged.is_empty()).map(|log| (log.as_str(), crate::wal::record(unix_ms(), logged.iter().cloned())));
+                match table.append_logged(&files, delta.as_ref(), record.as_ref().map(|(log, record)| (*log, record.as_str()))).await {
+                    Ok(outcome) => {
+                        metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
+                        metrics.aggregate_ns.fetch_add(outcome.aggregate_ns, Relaxed);
+                        metrics.aggregate_bytes.fetch_add(outcome.aggregate_bytes, Relaxed);
+                        metrics.index_files_committed.fetch_add(files.iter().filter(|f| f.index.is_some() || f.index_blob.is_some()).count() as u64, Relaxed);
+                        metrics.statistics_ns.fetch_add(outcome.statistics_ns, Relaxed);
+                        metrics.statistics_bytes.fetch_add(outcome.statistics_bytes, Relaxed);
+                        metrics.metadata_bytes.fetch_add(outcome.metadata_bytes, Relaxed);
+                        metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
+                        metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
+                    }
+                    Err(err) => {
+                        // The table cannot be advanced. Stop loudly: the
+                        // files are in the store and the WAL still holds
+                        // their rows, so a restart loses nothing.
+                        eprintln!("commit failed: {err:#}");
+                        std::process::abort();
+                    }
+                }
+            }
+            let commit_ns = started.elapsed().as_nanos() as u64;
+            if abort_after_commits() == Some(metrics.commits.load(Relaxed) + 1) {
+                eprintln!("SIGLAKE_TEST_ABORT_AFTER_COMMITS: stopping with this commit made and its write-ahead log held");
+                std::process::abort();
+            }
+            // The files wait no longer: what is kept of them in memory is
+            // the merger's to hold or let go from here.
+            for file in batch.iter_mut() {
+                file.waits = None;
+            }
+            // Merging behind ingest: these files' bytes stay at hand for
+            // it, and what this commit made due begins. Before the rows are
+            // counted as committed, so that whoever sees them committed
+            // also sees their merge under way.
+            if let (Some(merger), Some(table)) = (merger.as_mut(), table.as_mut()) {
+                merger.keep(&mut batch);
+                merger.settle(table, None).await;
+                merger.plan(table).await;
+            }
+            // Only now are the rows in the table: let go of their WAL files,
+            // for good before the next commit says nothing of them.
+            for file in batch {
+                file.tokens.committed();
+            }
+            crate::wal::sync_dirs(&logged);
+            metrics.commit_ns.fetch_add(commit_ns, Relaxed);
+            metrics.commits.fetch_add(1, Relaxed);
+            metrics.rows_committed.fetch_add(rows, Relaxed);
+            metrics.files_committed.fetch_add(count, Relaxed);
+        }
+        // The last commit is made. Merges under way are finished and put
+        // in the table: what they have stored is not left unnamed. One
+        // that still waits for its place has stored nothing, and is left.
+        if let (Some(merger), Some(table)) = (merger.as_mut(), table.as_mut()) {
+            merger.leave();
+            merger.drain(table).await;
+        }
+        // A look over the store that is under way ends before the server does.
+        if let Some(look) = upkeep {
+            let _ = look.await;
+        }
+        // Another writer's file list may have been stored after this one's
+        // newer one, both under the one fixed name. Left so, every first
+        // read of the table would go the longer way: see that the name
+        // holds the newest version's before going.
+        if let Some(table) = table.as_mut() {
+            let published = async {
+                table.refresh().await?;
+                table.republish().await
+            };
+            match published.await {
+                Ok(true) => eprintln!("the file list under its fixed name was not the newest version's: written again"),
+                Ok(false) => {}
+                Err(err) => eprintln!("the file list under its fixed name was not checked: {err:#}"),
+            }
+        }
+        Ok(())
+    });
+    Ok(CommitterHandle { task, logged })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_is_committed_when_all_its_files_have_arrived() {
+        // (batch, the files it was written as, which of them this is)
+        let mut pending = vec![(1, 1, 0), (2, 2, 0), (3, 2, 0), (3, 2, 1), (4, 3, 0), (4, 3, 2)];
+        let taken = whole_batches(&mut pending, |file| (file.0, file.1));
+        assert_eq!(taken, vec![(1, 1, 0), (3, 2, 0), (3, 2, 1)]);
+        assert_eq!(pending, vec![(2, 2, 0), (4, 3, 0), (4, 3, 2)]);
+        // The rest arrive: all of it goes.
+        pending.extend([(2, 2, 1), (4, 3, 1)]);
+        assert_eq!(whole_batches(&mut pending, |file| (file.0, file.1)).len(), 5);
+        assert!(pending.is_empty() && whole_batches(&mut pending, |file: &(usize, usize, usize)| (file.0, file.1)).is_empty());
+    }
+
+    #[test]
+    fn a_writer_spaces_its_commits_out_while_they_lose_and_no_further() {
+        let interval = Duration::from_secs(5);
+        // Alone, or losing nothing: the interval, however long it goes on.
+        let mut pace = interval;
+        for _ in 0..100 {
+            pace = next_pace(pace, interval, 0);
+        }
+        assert_eq!(pace, interval);
+        // Losing every time: longer and longer, up to the slowest pace.
+        for _ in 0..100 {
+            pace = next_pace(pace, interval, 3);
+        }
+        assert_eq!(pace, interval * SLOWEST_PACE);
+        // An attempt or two lost each time: no longer, and no shorter.
+        for (from, lost) in [(interval, 1), (interval, LOSSES_BORNE), (interval * 4, 1)] {
+            let mut pace = from;
+            for _ in 0..100 {
+                pace = next_pace(pace, interval, lost);
+            }
+            assert_eq!(pace, from);
+        }
+        // One commit in five losing many holds the pace about where it is.
+        let mut pace = interval * 4;
+        for round in 0..50 {
+            pace = next_pace(pace, interval, if round % 5 == 0 { LOSSES_BORNE + 1 } else { 0 });
+        }
+        assert!(pace > interval * 3 && pace < interval * 5, "{pace:?}");
+        // And it comes back when the others have gone.
+        for _ in 0..100 {
+            pace = next_pace(pace, interval, 0);
+        }
+        assert_eq!(pace, interval);
+    }
+}

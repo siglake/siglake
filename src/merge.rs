@@ -1,0 +1,5196 @@
+//! Merging small data files into large ones.
+//!
+//! Ingest writes a file per worker every few seconds, so that rows are
+//! searchable soon. A question then has thousands of files to open. This
+//! puts the files of whole commits together into files of about
+//! `--target-rows` rows and replaces them in the table in one snapshot.
+//!
+//! It is done the way a search engine merges segments, without reading a row:
+//!
+//! * The Parquet file is spliced. Each row group of each source file becomes
+//!   a row group of the merged file, its column chunks copied byte for byte
+//!   with their page indexes. Rows keep their order within a row group, which
+//!   is time order, and the row groups follow one another by earliest time.
+//!   The merged file as a whole is not sorted, and does not say it is.
+//!   Small row groups that follow one another are the exception: they are
+//!   read and written again as one, in the same order ([`Together`]).
+//! * The index is merged. The terms of the source indexes are walked in
+//!   order together, and a term's rows in each source, moved up by the rows
+//!   before that source, follow one another as its rows in the merged file.
+//!   No text is tokenized again.
+//! * The rows per minute and per counted value are added up.
+//!
+//! The files replaced stay in the store: earlier snapshots still name them.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::Write;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{bail, ensure, Context, Result};
+use bytes::{Buf, Bytes};
+use futures_util::future::{BoxFuture, FutureExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use object_store::path::Path as StorePath;
+use object_store::{ObjectStoreExt, WriteMultipart};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnWriter, ArrowRowGroupWriterFactory};
+use parquet::column::writer::ColumnCloseResult;
+use parquet::errors::ParquetError;
+use parquet::file::metadata::{KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{ChunkReader, Length};
+use parquet::file::writer::SerializedFileWriter;
+use serde_json::json;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+
+use crate::batch::{Lane, Partition, Shape};
+use crate::iceberg::{ColumnStats, DataFile, IndexFile, LiveFile, ManifestRef, Table, TableOptions};
+use crate::index::{self, ColumnCounts, Positions, Seg3Builder, GROUP_COUNTS_KEY, GROUP_COUNT_CAP, SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE, TIME_BUCKETS_KEY};
+use crate::keys::{BuiltKeys, KeysOf, MergedKeys, Tape, KEYS_BLOB_TYPE, KEYS_TABLE_BLOB_TYPE};
+use crate::seg2::{Directory, Entry, Group, Place, PositionsPlace, Terms, Trailer, TRAILER_LEN};
+use crate::sink::{put_multipart, SinkSpec, Store};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct MergeArgs {
+    /// The table: file:///dir or s3://bucket/prefix.
+    #[arg(long)]
+    pub table: SinkSpec,
+    #[arg(long, default_value = "us-west-2")]
+    pub region: String,
+    #[arg(long, default_value = "otel")]
+    pub shape: Shape,
+    #[arg(long, default_value = "none")]
+    pub partition: Partition,
+    /// Rows a merged file aims for. Files of half as many or more are left
+    /// as they are.
+    #[arg(long, default_value_t = 10_000_000)]
+    pub target_rows: u64,
+    /// Commits of about one size are put together once there are this many...
+    #[arg(long, default_value_t = 10)]
+    pub merge_factor: usize,
+    /// ...and at most this many at once.
+    #[arg(long, default_value_t = 12)]
+    pub max_merge_factor: usize,
+    /// Commits of fewer rows than this are all of the smallest size.
+    #[arg(long, default_value_t = 100_000)]
+    pub min_level_rows: u64,
+    /// Files whose newest row is at least `--old-after-secs` behind the
+    /// table's newest are put together again into files of about this many
+    /// rows. Zero for never.
+    #[arg(long, default_value_t = 0)]
+    pub old_target_rows: u64,
+    #[arg(long, default_value_t = 86_400.0)]
+    pub old_after_secs: f64,
+    /// Merge only what the policy says is due. Without this, the commits
+    /// the policy would have wait for more are put together as well, so
+    /// that nothing small is left.
+    #[arg(long)]
+    pub no_leftovers: bool,
+    /// Commits' worth of files being merged at once.
+    #[arg(long, default_value_t = 4)]
+    pub jobs: usize,
+    /// Source files being fetched at once, for each merge.
+    #[arg(long, default_value_t = 16)]
+    pub fetches: usize,
+    /// Leave the per-column figures of merged files out of the manifests.
+    #[arg(long)]
+    pub no_column_stats: bool,
+    /// Say what would be merged and stop.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Threads for the work and the I/O.
+    #[arg(long)]
+    pub threads: Option<usize>,
+}
+
+/// The files of some commits, and how they are to be put together.
+pub(crate) struct Task {
+    pub(crate) manifests: Vec<(ManifestRef, Vec<LiveFile>)>,
+    pub(crate) outputs: Vec<Vec<LiveFile>>,
+    /// Whether it puts merged files of days long past together again
+    /// ([`Policy::old_target_rows`]), or is other work of whoever does
+    /// that: a fold, or a merge of the late rows of one day.
+    pub(crate) old: bool,
+    /// Whether its files' rows are written again, each day's to files of
+    /// its own ([`crate::fold`]): the one output names every source.
+    pub(crate) fold: bool,
+}
+
+/// One merged file, stored.
+pub(crate) struct Merged {
+    pub(crate) file: DataFile,
+    pub(crate) sources: usize,
+    /// Of those, the ones whose bytes were at hand and not fetched.
+    pub(crate) from_memory: usize,
+    pub(crate) index_bytes: u64,
+    pub(crate) terms: u64,
+    pub(crate) fetch_ns: u64,
+    pub(crate) splice_ns: u64,
+    /// The rows of small row groups written again as larger ones.
+    pub(crate) again_rows: u64,
+    pub(crate) index_ns: u64,
+    /// Of that, what the merging of the index waited for its sources'
+    /// indexes to come from the store, and what it took after the last term
+    /// to send what had been put by.
+    pub(crate) index_wait_ns: u64,
+    pub(crate) index_pour_ns: u64,
+    pub(crate) store_ns: u64,
+}
+
+/// A commit of the table: its manifest and the files that lists.
+pub(crate) type Commit = (ManifestRef, Arc<Vec<LiveFile>>);
+
+/// A file to merge, with its bytes and its index's when they are at hand.
+pub(crate) struct MergeSource {
+    pub(crate) file: LiveFile,
+    pub(crate) kept: Option<(Bytes, Option<Bytes>)>,
+}
+
+impl MergeSource {
+    /// Whether the file's bytes are at hand, and its index's if it has one.
+    fn at_hand(&self) -> bool {
+        self.kept.as_ref().is_some_and(|(_, index)| index.is_some() == self.file.index.is_some())
+    }
+}
+
+/// When commits' files are put together: Quickwit's stable log merge policy
+/// with its defaults, a commit standing where Quickwit has a split.
+///
+/// The commits still to be merged are taken newest first and laid out in
+/// levels: the first level holds commits under three times the newest's
+/// rows (and under `min_level_rows`), and a commit that reaches a level's
+/// bound begins the next, whose bound is three times that commit's rows.
+/// Within a level, from its oldest commit, commits are gathered until there
+/// are `max_merge_factor` of them or their rows reach `target_rows`. They
+/// are merged when there are `merge_factor` or the rows reach the target,
+/// and otherwise wait for more. A row is so written about once for every
+/// level, however slowly rows arrive.
+///
+/// It departs from Quickwit's in one thing. A commit here can hold more rows
+/// than the target, in many small files, and is then merged by itself into
+/// files of about the target: ingest that fills a commit past the target
+/// has its rows written twice, not three times.
+///
+/// And in a second: files of days long past are put together once more,
+/// into larger ones ([`Policy::old_target_rows`]). A question that asks
+/// every file for something pays for each file, and one about a recent day
+/// reads more of a larger file; so the files that grow are those whose rows
+/// are old, and a table of many days is asked through fewer files without
+/// its newest day costing more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// Rows a merged file aims for. A commit with a file of half as many or
+    /// more is left as it is.
+    pub target_rows: u64,
+    pub merge_factor: usize,
+    pub max_merge_factor: usize,
+    pub min_level_rows: u64,
+    /// Rows a file of days long past aims for: files that are not small,
+    /// are under half this many rows and are old enough are put together
+    /// whenever they hold this many. Zero for never.
+    pub old_target_rows: u64,
+    /// How far behind the table's newest row a file's newest row is, in
+    /// nanoseconds, for the file to count as old.
+    pub old_after_ns: i64,
+    /// Late rows are folded into their days: the files of late rows of
+    /// several days ([`crate::batch::Lane::Mixed`]) are written again, a
+    /// day's rows to files of their own ([`crate::fold`]), once they are
+    /// not small, or have waited as long as makes a file old
+    /// (`old_after_ns`) without becoming so.
+    pub fold_late: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Policy { target_rows: 10_000_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_ns: 86_400_000_000_000, fold_late: false }
+    }
+}
+
+impl Policy {
+    /// Which commits to put together now. `commits` are those still to be
+    /// merged, newest first, each as its rows and its files. What comes back
+    /// are ranges of them.
+    fn due(&self, commits: &[(u64, usize)]) -> Vec<Range<usize>> {
+        let mut chosen = Vec::new();
+        let Some(&(newest, _)) = commits.first() else { return chosen };
+        let mut levels: Vec<Range<usize>> = Vec::new();
+        let (mut start, mut bound) = (0, newest.saturating_mul(3).max(self.min_level_rows));
+        for (at, &(rows, _)) in commits.iter().enumerate() {
+            if rows >= bound {
+                levels.push(start..at);
+                start = at;
+                bound = rows.saturating_mul(3);
+            }
+        }
+        levels.push(start..commits.len());
+        for level in levels {
+            let mut end = level.end;
+            while end > level.start {
+                let (mut begin, mut rows, mut files) = (end, 0u64, 0usize);
+                while begin > level.start && end - begin < self.max_merge_factor.max(2) && rows < self.target_rows {
+                    begin -= 1;
+                    rows += commits[begin].0;
+                    files += commits[begin].1;
+                }
+                if files < 2 || (rows < self.target_rows && end - begin < self.merge_factor.max(2)) {
+                    break;
+                }
+                chosen.push(begin..end);
+                end = begin;
+            }
+        }
+        chosen
+    }
+}
+
+/// The commits of `commits` that `writer` made, by what their manifests'
+/// names say: all of them when no writer is given.
+pub(crate) fn of_writer(commits: Vec<Commit>, writer: Option<&str>) -> Vec<Commit> {
+    match writer {
+        Some(writer) => commits.into_iter().filter(|(manifest, _)| crate::iceberg::manifest_writer(&manifest.path) == Some(writer)).collect(),
+        None => commits,
+    }
+}
+
+/// The writers other than `me` that have left the table: those whose
+/// newest manifest among `commits` was written more than `after_ms` before
+/// `now_ms`, by the manifests' names. A server at work commits every few
+/// seconds and one at rest has merged what it had waiting. One that is gone
+/// does neither, and what it left waiting stays as it is unless another
+/// server takes it: see [`crate::merger::Merger::keeps`].
+pub(crate) fn left_writers(commits: &[Commit], me: &str, now_ms: i64, after_ms: i64) -> Vec<String> {
+    let mut newest: BTreeMap<&str, i64> = BTreeMap::new();
+    for (manifest, _) in commits {
+        let (Some(writer), Some(written)) = (crate::iceberg::manifest_writer(&manifest.path), crate::iceberg::manifest_time_ms(&manifest.path)) else { continue };
+        let at = newest.entry(writer).or_insert(written);
+        *at = (*at).max(written);
+    }
+    newest.into_iter().filter(|(writer, written)| *writer != me && now_ms - written > after_ms).map(|(writer, _)| writer.to_string()).collect()
+}
+
+/// What a plan does with the commits the policy would have wait for more
+/// like them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Waiting {
+    /// They wait: what a server does while rows arrive.
+    Wait,
+    /// They are put together, cut where their rows reach the target:
+    /// nothing small is left. What `siglake merge` does of a table at rest.
+    All,
+    /// As `All`, by a server whose rows have stopped arriving and may start
+    /// again: see [`to_settle`].
+    Settle,
+}
+
+/// Whether a data file is one a merge made, by its name: `m-` and the 32
+/// digits of an id, after `late-` for late rows and `late-thin-` for those
+/// of thin days. A file a fold made is none: it is new to its day.
+pub(crate) fn was_merged(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = name.strip_prefix("late-").unwrap_or(name);
+    let name = name.strip_prefix("thin-").unwrap_or(name);
+    let name = name.split('.').next().unwrap_or(name);
+    name.strip_prefix("m-").is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Of the commits a quiet table has waiting, those to put together now. A
+/// file that an earlier merge made is among them only once the rest hold as
+/// many rows as it does, the smallest such file first. So a file at least
+/// doubles each time it is written again: a table whose rows come in
+/// trickles, quiet after each, is left with a few files of unlike sizes and
+/// has written each row a few times, where merging all that waits every
+/// time would write the oldest rows once a trickle.
+fn to_settle(waiting: Vec<Commit>) -> Vec<Commit> {
+    let rows_of = |commit: &Commit| commit.1.iter().map(|f| f.rows).sum::<u64>();
+    let made = |commit: &Commit| commit.1.iter().all(|f| was_merged(&f.path));
+    let mut rows: u64 = waiting.iter().filter(|commit| !made(commit)).map(rows_of).sum();
+    let mut earlier: Vec<(u64, usize)> = waiting.iter().enumerate().filter(|(_, commit)| made(commit)).map(|(at, commit)| (rows_of(commit), at)).collect();
+    earlier.sort_unstable();
+    let mut left = std::collections::HashSet::new();
+    for (held, at) in earlier {
+        if rows >= held {
+            rows += held;
+        } else {
+            left.insert(at);
+        }
+    }
+    waiting.into_iter().enumerate().filter(|(at, _)| !left.contains(at)).map(|(_, commit)| commit).collect()
+}
+
+/// The merges to make of `commits`, which are the table's in its order and
+/// without those being merged already. What the policy would have wait is
+/// dealt with as `waiting` says.
+///
+/// Commits of late rows ([`crate::batch::is_late`]) are planned apart from
+/// the rest: a merged file holds late rows or none. Where late rows are
+/// folded into their days ([`Policy::fold_late`]) the late rows of one day
+/// are planned apart from those of any other, and from the files of late
+/// rows of several days ([`crate::batch::Lane`]): a file of one day's late
+/// rows, as a worker writes when a batch's late rows are all of a day and
+/// a fold writes of every day, stays of that day whatever is merged into
+/// it. Where they are not folded, the files of late rows are planned with
+/// one another whatever days they hold ([`planned`]).
+pub(crate) fn plan(commits: Vec<Commit>, policy: &Policy, waiting: Waiting) -> Vec<Task> {
+    let newest = newest_ns(&commits);
+    plan_at(commits, policy, waiting, newest)
+}
+
+/// The time of the newest row in the files of `commits`.
+pub(crate) fn newest_ns(commits: &[Commit]) -> i64 {
+    commits.iter().flat_map(|(_, files)| files.iter()).map(|f| f.max_ts_ns).max().unwrap_or(i64::MIN)
+}
+
+/// The late rows a day of the table whose commits these are: the rows of
+/// its files of late rows, whatever their lanes, over the days from the
+/// oldest of those rows to the newest. Nought in a table with none.
+pub(crate) fn late_rows_a_day(commits: &[Commit]) -> u64 {
+    let (mut rows, mut first, mut last) = (0u64, i64::MAX, i64::MIN);
+    for file in commits.iter().flat_map(|(_, files)| files.iter()).filter(|file| crate::batch::is_late(&file.path)) {
+        rows += file.rows;
+        first = first.min(file.min_ts_ns.div_euclid(crate::batch::DAY_NS));
+        last = last.max(file.max_ts_ns.div_euclid(crate::batch::DAY_NS));
+    }
+    match rows {
+        0 => 0,
+        _ => rows / (last - first + 1) as u64,
+    }
+}
+
+/// [`plan`], with the time of the table's newest row given: by a server
+/// that plans its own commits of a table other servers write too.
+pub(crate) fn plan_at(commits: Vec<Commit>, policy: &Policy, waiting: Waiting, newest_ns: i64) -> Vec<Task> {
+    plan_but(commits, policy, waiting, newest_ns, i64::MIN, &HashSet::new())
+}
+
+/// [`plan_at`], by a server with merges under way: `busy` names the commits
+/// those are reading. None of them is planned again. To the merges of old
+/// files a busy commit is a neighbour that is not taken: it ends the run
+/// before it, as the file its merge is making will, so that a second merge
+/// of old files begun beside the first takes what the next plan after the
+/// first's end would have given it.
+///
+/// No merge takes a file of a gathered manifest
+/// ([`crate::iceberg::is_gathered`]): those manifests are left out, and to
+/// the merges of old files each of their files is a neighbour that is not
+/// taken, as the commit that held it was before it was gathered.
+///
+/// `now_ms` is the time by this machine's clock, in milliseconds since
+/// 1970, for what goes by how long ago a commit was written
+/// ([`plan_mixed`]); `i64::MIN` where nothing is to go by that.
+pub(crate) fn plan_but(commits: Vec<Commit>, policy: &Policy, waiting: Waiting, newest_ns: i64, now_ms: i64, busy: &HashSet<String>) -> Vec<Task> {
+    let (walls, commits) = apart(commits, policy);
+    let none = Vec::new();
+    let mut tasks = Vec::new();
+    for (lane, commits) in lanes_of(commits, policy) {
+        match lane {
+            Lane::Mixed if policy.fold_late => tasks.extend(plan_mixed(commits, policy, waiting, newest_ns, now_ms, busy)),
+            _ => tasks.extend(plan_alike(commits, policy, waiting, newest_ns, busy, walls.get(&lane).unwrap_or(&none))),
+        }
+    }
+    // In the order of the lanes: what is due of the rows that came on time,
+    // then the folds. A fold is work on old files and takes the place one
+    // merge of old files would. Where there is one such place, as beside an
+    // ingest that fills the machine, the folds of a load of the hard corpus
+    // need all of it, and put first they held it for the whole load while
+    // the files of the other 96 rows in a hundred waited to be put
+    // together: so the folds have what room those merges leave.
+    tasks
+}
+
+/// The lane of a commit: that of its files ([`crate::batch::lane`]) when
+/// they are all of one, and otherwise the rows that came on time where
+/// any of its files holds such, and the late rows of several days where
+/// none does.
+fn lane_of(files: &[LiveFile]) -> Lane {
+    let mut lanes = files.iter().map(|f| crate::batch::lane(&f.path, f.min_ts_ns, f.max_ts_ns));
+    let Some(first) = lanes.next() else { return Lane::Own };
+    let (mut own, mut alike) = (first == Lane::Own, true);
+    for lane in lanes {
+        own |= lane == Lane::Own;
+        alike &= lane == first;
+    }
+    match (own, alike) {
+        (true, _) => Lane::Own,
+        (false, true) => first,
+        (false, false) => Lane::Mixed,
+    }
+}
+
+/// The lane the commits of `lane` are planned in. Where late rows are
+/// folded into their days that is their own. Where they are not, as in a
+/// table with too few of them a day for a file each, the late rows of one
+/// day are planned with those of several, as every file of late rows is
+/// what it holds to a table that keeps none apart: left to itself, a batch
+/// whose late rows were all of one day made that day a small file no merge
+/// took, and a word asked of the whole table was looked up in each. A
+/// billion rows of the hard corpus loaded so kept two, of 17,495 and
+/// 250,326 rows, from its first two days. The file such a merge makes is
+/// of the lane its rows' times give it.
+fn planned(lane: Lane, policy: &Policy) -> Lane {
+    match lane {
+        Lane::Day(_) if !policy.fold_late => Lane::Mixed,
+        lane => lane,
+    }
+}
+
+/// `commits` by the lanes they are planned in ([`lane_of`], [`planned`]),
+/// each lane's in the order they came in.
+fn lanes_of(commits: Vec<Commit>, policy: &Policy) -> BTreeMap<Lane, Vec<Commit>> {
+    let mut lanes: BTreeMap<Lane, Vec<Commit>> = BTreeMap::new();
+    for commit in commits {
+        lanes.entry(planned(lane_of(&commit.1), policy)).or_default().push(commit);
+    }
+    lanes
+}
+
+/// The work to do on the commits of late rows of several days, where
+/// late rows are folded into their days ([`Policy::fold_late`]).
+///
+/// A commit with a file that is not small, which no merge of small files
+/// takes again, is written again: each day's rows to files of their own
+/// ([`crate::fold`]). So is a commit written longer ago than makes a file
+/// old ([`Policy::old_after_ns`], by the clock and not by its rows, which
+/// are old as they come), however small it is: the late rows of a table
+/// few rows come to reach their days too, and a table that keeps its rows
+/// for a time can let them go with their days. Until then the small ones
+/// are put together as the policy has it, as late rows are where they are
+/// not folded: a fold of each as it came would leave a day a file of a few
+/// rows every time. Commits are folded together until they hold a merged
+/// file's rows, in the order of their rows' times.
+fn plan_mixed(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, now_ms: i64, busy: &HashSet<String>) -> Vec<Task> {
+    let (small, after_ms) = (policy.target_rows / 2, policy.old_after_ns / 1_000_000);
+    let rows_of = |commit: &Commit| commit.1.iter().map(|f| f.rows).sum::<u64>();
+    let waited = |manifest: &ManifestRef| crate::iceberg::manifest_time_ms(&manifest.path).is_some_and(|written| now_ms.saturating_sub(written) > after_ms);
+    let due = |commit: &Commit| what == Waiting::All || !commit.1.iter().all(|f| f.rows < small) || waited(&commit.0);
+    let (mut fold, waiting): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(due);
+    // What waits is all small: nothing of it is looked at for files of
+    // days long past.
+    let mut tasks = plan_alike(waiting, policy, what, newest_ns, busy, &[]);
+    fold.retain(|(manifest, _)| !busy.contains(&manifest.path));
+    fold.sort_by_key(|(manifest, files)| (files.iter().map(|f| f.min_ts_ns).min(), manifest.path.clone()));
+    let task = |run: Vec<Commit>| {
+        let mut files: Vec<LiveFile> = run.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
+        files.sort_by(|a, b| (a.min_ts_ns, &a.path).cmp(&(b.min_ts_ns, &b.path)));
+        Task { manifests: run.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs: vec![files], old: true, fold: true }
+    };
+    let (mut run, mut rows): (Vec<Commit>, u64) = (Vec::new(), 0);
+    for commit in fold {
+        rows += rows_of(&commit);
+        run.push(commit);
+        if rows >= policy.target_rows {
+            tasks.push(task(std::mem::take(&mut run)));
+            rows = 0;
+        }
+    }
+    if !run.is_empty() {
+        tasks.push(task(run));
+    }
+    tasks
+}
+
+/// A file of a gathered manifest, to the merges of old files: where it
+/// stands among the commits in the order of their rows' times, and the
+/// time of its newest row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Wall {
+    day: Option<i32>,
+    min_ts_ns: i64,
+    max_ts_ns: i64,
+}
+
+/// The files of the gathered manifests, in the order of their rows' times:
+/// those of each lane apart from the rest, as the commits are planned
+/// ([`planned`]).
+type Walls = BTreeMap<Lane, Vec<Wall>>;
+
+/// `commits` without those of gathered manifests, and what the files of
+/// those are to the merges of old files, where the policy has such merges.
+fn apart(commits: Vec<Commit>, policy: &Policy) -> (Walls, Vec<Commit>) {
+    let (gathered, commits): (Vec<Commit>, Vec<Commit>) = commits.into_iter().partition(|(manifest, _)| crate::iceberg::is_gathered(&manifest.path));
+    let mut walls = Walls::new();
+    if policy.old_target_rows > 0 {
+        for file in gathered.iter().flat_map(|(_, files)| files.iter()) {
+            let wall = Wall { day: file.day, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns };
+            walls.entry(planned(lane_of(std::slice::from_ref(file)), policy)).or_default().push(wall);
+        }
+        walls.values_mut().for_each(|walls| walls.sort_unstable());
+    }
+    (walls, commits)
+}
+
+/// The commits no merge this policy plans takes, now or later, in the
+/// order of their rows' times: what [`crate::upkeep::gather`] lists in
+/// fewer manifests. Where files of days long past are not put together,
+/// those are the commits whose files are not all small. Where they are,
+/// [`old_runs`] says which. A commit a merge is reading (`busy`) is none
+/// of them, nor is one of a gathered manifest, which is gathered already.
+/// And where late rows are folded into their days, none of the commits of
+/// late rows of several days is: each is written again in its time
+/// ([`plan_mixed`]).
+pub(crate) fn settled(commits: Vec<Commit>, policy: &Policy, newest_ns: i64, busy: &HashSet<String>) -> Vec<ManifestRef> {
+    let (walls, commits) = apart(commits, policy);
+    let none = Vec::new();
+    let small = policy.target_rows / 2;
+    let mut settled: Vec<Commit> = Vec::new();
+    for (lane, commits) in lanes_of(commits, policy) {
+        if lane == Lane::Mixed && policy.fold_late {
+            continue;
+        }
+        let rest: Vec<Commit> = commits.into_iter().filter(|(_, files)| !files.is_empty() && !files.iter().all(|f| f.rows < small)).collect();
+        match policy.old_target_rows {
+            0 => settled.extend(rest.into_iter().filter(|(manifest, _)| !busy.contains(&manifest.path))),
+            _ => settled.extend(old_runs(rest, policy, Waiting::Wait, newest_ns, busy, walls.get(&lane).unwrap_or(&none)).1),
+        }
+    }
+    settled.sort_by_key(|(manifest, files)| (files[0].day, files.iter().map(|f| f.min_ts_ns).min(), manifest.path.clone()));
+    settled.into_iter().map(|(manifest, _)| manifest).collect()
+}
+
+/// The merges that put files of days long past together again
+/// ([`Policy::old_target_rows`]). `commits` are those whose files are not
+/// all small. Of them, those every file of which is under half the target,
+/// of one day and old enough are taken in the order of their rows' times
+/// and put together whenever they hold the target's rows; each merge makes
+/// one file. A file such a merge made is over half the target and is not
+/// taken again, so a row is written once more for this and once only. What
+/// does not come to the target waits, unless nothing is to wait.
+///
+/// Only neighbours are put together: a commit that is not taken, one put
+/// together already or one not old yet, ends the run before it. A file
+/// that comes late to a stretch its neighbours have left, as one does
+/// whose merge behind ingest ended after theirs, stays as it is: put with
+/// the next files that wait it would make a file of two stretches weeks
+/// apart, which a question about any day between them has to open.
+///
+/// A commit that holds a file of late rows beside others is left too, and
+/// ends the run. One merge's commit can carry the files of several, a
+/// late file among them; its files are not one stretch of time, and a
+/// merged file holds late rows or none. Ten billion rows loaded before
+/// this was so had one such commit put with its neighbours by the late
+/// file's earliest time: a file of 49 million rows over 32 days.
+fn plan_old(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, busy: &HashSet<String>, walls: &[Wall]) -> Vec<Task> {
+    if policy.old_target_rows == 0 {
+        return Vec::new();
+    }
+    old_runs(commits, policy, what, newest_ns, busy, walls)
+        .0
+        .into_iter()
+        .map(|group| {
+            let mut files: Vec<LiveFile> = group.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
+            files.sort_by(|a, b| (a.min_ts_ns, &a.path).cmp(&(b.min_ts_ns, &b.path)));
+            Task { manifests: group.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs: vec![files], old: true, fold: false }
+        })
+        .collect()
+}
+
+/// [`plan_old`]'s look at the commits: the runs to put together, and the
+/// commits no merge of old files takes, now or later.
+///
+/// Those are, first, the commits that are what they are for good: one with
+/// a file of half the target or more, with files of more days than one, or
+/// with a late file beside others. And then the commits of a run that
+/// ended short of the target at something that stays where it is: such a
+/// commit once it is old, a file of a gathered manifest that is old
+/// (`walls`), or the turn of a day. Nothing comes to stand between old
+/// files, so the run does not grow. A run that ended at a commit a merge is
+/// reading, or at one that is not old yet, may: its commits are not among
+/// them.
+fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, busy: &HashSet<String>, walls: &[Wall]) -> (Vec<Vec<Commit>>, Vec<Commit>) {
+    let (limit, before) = (policy.old_target_rows / 2, newest_ns.saturating_sub(policy.old_after_ns));
+    commits.sort_by_key(|(manifest, files)| (files[0].day, files.iter().map(|f| f.min_ts_ns).min(), manifest.path.clone()));
+    let count = |run: &[Commit]| run.iter().map(|(_, files)| files.len()).sum::<usize>();
+    let (mut groups, mut settled): (Vec<Vec<Commit>>, Vec<Commit>) = (Vec::new(), Vec::new());
+    let (mut run, mut rows): (Vec<Commit>, u64) = (Vec::new(), 0);
+    let mut passed = 0;
+    for commit in commits {
+        let late = crate::batch::is_late(&commit.1[0].path);
+        let fits = commit.1.iter().all(|f| f.rows < limit && f.day == commit.1[0].day && crate::batch::is_late(&f.path) == late);
+        let old = commit.1.iter().all(|f| f.max_ts_ns < before);
+        let taken = fits && old && !busy.contains(&commit.0.path);
+        // The files of gathered manifests that stand between the commit
+        // before this one and this one: the first of them ended the run.
+        let at = (commit.1[0].day, commit.1.iter().map(|f| f.min_ts_ns).min().unwrap_or(i64::MIN));
+        let between = walls[passed..].iter().take_while(|wall| (wall.day, wall.min_ts_ns) <= at).count();
+        let wall = walls.get(passed).filter(|_| between > 0);
+        passed += between;
+        // A merged file holds rows of one day: what is left of the day
+        // before waits for more of that day.
+        let turned = run.first().is_some_and(|(_, files)| files[0].day != commit.1[0].day);
+        if wall.is_some() || !taken || turned {
+            let left = std::mem::take(&mut run);
+            let stays = match wall {
+                Some(wall) => wall.max_ts_ns < before,
+                None => turned || (!fits && old),
+            };
+            if what == Waiting::All && count(&left) > 1 {
+                groups.push(left);
+            } else if stays {
+                settled.extend(left);
+            }
+            rows = 0;
+        }
+        if !taken {
+            if !fits && !busy.contains(&commit.0.path) {
+                settled.push(commit);
+            }
+            continue;
+        }
+        rows += commit.1.iter().map(|f| f.rows).sum::<u64>();
+        run.push(commit);
+        if rows >= policy.old_target_rows {
+            let full = std::mem::take(&mut run);
+            if count(&full) > 1 {
+                groups.push(full);
+            }
+            rows = 0;
+        }
+    }
+    if what == Waiting::All && count(&run) > 1 {
+        groups.push(run);
+    }
+    (groups, settled)
+}
+
+/// [`plan`], for commits that are all of late rows or all of the others.
+/// `walls` are the files of gathered manifests among them.
+fn plan_alike(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, busy: &HashSet<String>, walls: &[Wall]) -> Vec<Task> {
+    let small = policy.target_rows / 2;
+    let rows_of = |commit: &Commit| commit.1.iter().map(|f| f.rows).sum::<u64>();
+    // Still to be merged: commits with files, none of them large. The rest
+    // are looked at for files of days long past.
+    let (mut waiting, rest): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(|(_, files)| files.iter().all(|f| f.rows < small));
+    waiting.retain(|(manifest, _)| !busy.contains(&manifest.path));
+    let mut groups: Vec<Vec<Commit>> = Vec::new();
+    loop {
+        let sizes: Vec<(u64, usize)> = waiting.iter().rev().map(|commit| (rows_of(commit), commit.1.len())).collect();
+        // The ranges count from the newest. Taken out from the newest end
+        // of the list backwards, each leaves the places of the others.
+        let count = waiting.len();
+        let mut due: Vec<Range<usize>> = policy.due(&sizes).into_iter().map(|range| count - range.end..count - range.start).collect();
+        if due.is_empty() {
+            break;
+        }
+        due.sort_by_key(|range| std::cmp::Reverse(range.start));
+        for range in due {
+            groups.push(waiting.drain(range).collect());
+        }
+    }
+    if what != Waiting::Wait {
+        let waiting = if what == Waiting::Settle { to_settle(waiting) } else { waiting };
+        let (mut run, mut rows): (Vec<Commit>, u64) = (Vec::new(), 0);
+        for commit in waiting {
+            rows += rows_of(&commit);
+            run.push(commit);
+            if rows >= policy.target_rows {
+                groups.push(std::mem::take(&mut run));
+                rows = 0;
+            }
+        }
+        if run.iter().map(|(_, files)| files.len()).sum::<usize>() > 1 {
+            groups.push(run);
+        }
+    }
+    let mut tasks: Vec<Task> = groups
+        .into_iter()
+        .map(|group| {
+            let outputs = divide(group.iter().flat_map(|(_, files)| files.iter().cloned()).collect(), policy.target_rows);
+            Task { manifests: group.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs, old: false, fold: false }
+        })
+        .collect();
+    tasks.extend(plan_old(rest, policy, what, newest_ns, busy, walls));
+    tasks
+}
+
+pub fn run_merge(args: MergeArgs) -> Result<()> {
+    let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if let Some(threads) = args.threads {
+        runtime.worker_threads(threads.max(1));
+    }
+    let report = runtime.enable_all().build()?.block_on(merge_table(store, &args))?;
+    println!("{report}");
+    Ok(())
+}
+
+/// Merge every run of commits whose files are all small. Returns what was
+/// done, as a line of JSON.
+pub async fn merge_table(store: Store, args: &MergeArgs) -> Result<serde_json::Value> {
+    let started = Instant::now();
+    // Whether indexes hold positions is the table's to say, and a merged
+    // index holds them when its sources do.
+    let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
+    let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
+    let before = (table.version(), table.manifests().len());
+
+    // Which commits to merge, as the policy has it, and what it would
+    // leave waiting unless told to.
+    let policy = Policy {
+        target_rows: args.target_rows,
+        merge_factor: args.merge_factor,
+        max_merge_factor: args.max_merge_factor,
+        min_level_rows: args.min_level_rows,
+        old_target_rows: args.old_target_rows,
+        old_after_ns: (args.old_after_secs * 1e9) as i64,
+        // What rows are written again by is their server's or a
+        // compactor's to know: this puts files together and no more.
+        fold_late: false,
+    };
+    let listed = table.list_files().await?;
+    let files_before: usize = listed.iter().map(|files| files.len()).sum();
+    let tasks: Vec<Task> = plan(table.manifests().iter().cloned().zip(listed).collect(), &policy, if args.no_leftovers { Waiting::Wait } else { Waiting::All });
+
+    let planned = json!({
+        "commits": tasks.iter().map(|t| t.manifests.len()).sum::<usize>(),
+        "files": tasks.iter().flat_map(|t| &t.outputs).map(Vec::len).sum::<usize>(),
+        "merged_files": tasks.iter().map(|t| t.outputs.len()).sum::<usize>(),
+        "rows": tasks.iter().flat_map(|t| &t.outputs).flatten().map(|f| f.rows).sum::<u64>(),
+        // Of those, the files of days long past put together again.
+        "old_merges": tasks.iter().filter(|t| t.old).count(),
+        "old_rows": tasks.iter().filter(|t| t.old).flat_map(|t| &t.outputs).flatten().map(|f| f.rows).sum::<u64>(),
+    });
+    if args.dry_run || tasks.is_empty() {
+        return Ok(json!({"table": store.url, "files_before": files_before, "planned": planned, "merged": false}));
+    }
+
+    let column_stats = !args.no_column_stats;
+    let (shape, fetches) = (args.shape, args.fetches.max(1));
+    let mut merging = stream::iter(tasks)
+        .map(|task| {
+            let store = store.clone();
+            async move {
+                let mut added = Vec::with_capacity(task.outputs.len());
+                for sources in &task.outputs {
+                    let sources = sources.iter().cloned().map(|file| MergeSource { file, kept: None }).collect();
+                    added.push(merge_files(&store, sources, shape, column_stats, fetches).await?);
+                }
+                anyhow::Ok((task, added))
+            }
+        })
+        .buffer_unordered(args.jobs.max(1));
+
+    let (mut merged_files, mut source_files, mut rows, mut bytes, mut index_bytes, mut terms, mut commits, mut conflicts) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut fetch_ns, mut splice_ns, mut index_ns, mut store_ns, mut commit_ns) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut file_list_ns, mut file_list_bytes) = (0u64, 0u64);
+    let mut again_rows = 0u64;
+    while let Some((task, added)) = merging.try_next().await? {
+        for m in &added {
+            merged_files += 1;
+            source_files += m.sources as u64;
+            rows += m.file.rows;
+            bytes += m.file.size;
+            index_bytes += m.index_bytes;
+            terms += m.terms;
+            fetch_ns += m.fetch_ns;
+            splice_ns += m.splice_ns;
+            again_rows += m.again_rows;
+            index_ns += m.index_ns;
+            store_ns += m.store_ns;
+        }
+        let files: Vec<DataFile> = added.into_iter().map(|m| m.file).collect();
+        let t = Instant::now();
+        let outcome = table.replace(&task.manifests, &files).await?;
+        commit_ns += t.elapsed().as_nanos() as u64;
+        commits += 1;
+        conflicts += u64::from(outcome.conflicts);
+        file_list_ns += outcome.file_list_ns;
+        file_list_bytes = outcome.file_list_bytes;
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    let secs = |ns: u64| (ns as f64 / 1e9 * 1000.0).round() / 1000.0;
+    Ok(json!({
+        "table": store.url,
+        "merged": true,
+        "target_rows": args.target_rows,
+        "old_target_rows": args.old_target_rows,
+        "jobs": args.jobs,
+        "version_before": before.0,
+        "version": table.version(),
+        "manifests_before": before.1,
+        "manifests": table.manifests().len(),
+        "files_before": files_before,
+        "files": files_before as u64 - source_files + merged_files,
+        "source_files": source_files,
+        "merged_files": merged_files,
+        "rows": rows,
+        "rows_per_s": (rows as f64 / seconds).round(),
+        "data_bytes": bytes,
+        "index_bytes": index_bytes,
+        "terms": terms,
+        "commits": commits,
+        "commit_conflicts": conflicts,
+        "seconds": (seconds * 1000.0).round() / 1000.0,
+        // Summed over the merges, which overlap.
+        "fetch_seconds": secs(fetch_ns),
+        "splice_seconds": secs(splice_ns),
+        "rows_written_again": again_rows,
+        "index_seconds": secs(index_ns),
+        "store_seconds": secs(store_ns),
+        "commit_seconds": secs(commit_ns),
+        // Of the commits: the list of the table's files, written after each,
+        // and the size of the last.
+        "file_list_seconds": secs(file_list_ns),
+        "file_list_bytes": file_list_bytes,
+    }))
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct FileListArgs {
+    /// The table: file:///dir or s3://bucket/prefix.
+    #[arg(long)]
+    pub table: SinkSpec,
+    #[arg(long, default_value = "us-west-2")]
+    pub region: String,
+    #[arg(long, default_value = "otel")]
+    pub shape: Shape,
+    #[arg(long, default_value = "none")]
+    pub partition: Partition,
+}
+
+/// Write the list of the files of the table's current version, which a
+/// commit writes after itself: for a table committed to before there was one.
+pub fn run_file_list(args: FileListArgs) -> Result<()> {
+    let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+        let started = Instant::now();
+        let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
+        let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
+        let files: usize = table.list_files().await?.iter().map(|files| files.len()).sum();
+        let bytes = table.put_file_list().await?;
+        Ok(json!({
+            "table": store.url,
+            "version": table.version(),
+            "manifests": table.manifests().len(),
+            "files": files,
+            "rows": table.total_rows(),
+            "file_list_bytes": bytes,
+            "seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        }))
+    })?;
+    println!("{report}");
+    Ok(())
+}
+
+/// Divide files into merged files of about `target` rows each: in time
+/// order, and never across days.
+fn divide(mut files: Vec<LiveFile>, target: u64) -> Vec<Vec<LiveFile>> {
+    files.sort_by(|a, b| (a.day, a.min_ts_ns, &a.path).cmp(&(b.day, b.min_ts_ns, &b.path)));
+    let mut out: Vec<Vec<LiveFile>> = Vec::new();
+    let mut start = 0;
+    while start < files.len() {
+        let day = files[start].day;
+        let end = start + files[start..].iter().take_while(|f| f.day == day).count();
+        let rows: u64 = files[start..end].iter().map(|f| f.rows).sum();
+        // As many files as come nearest the target, all about the same size:
+        // cut where the rows so far reach the next share of the whole.
+        let parts = ((rows as f64 / target.max(1) as f64).round() as u64).max(1);
+        let (mut taken, mut done, mut part) = (0u64, 0u64, Vec::new());
+        for file in &files[start..end] {
+            taken += file.rows;
+            part.push(file.clone());
+            if taken * parts >= rows * (done + 1) {
+                out.push(std::mem::take(&mut part));
+                done += 1;
+            }
+        }
+        if !part.is_empty() {
+            out.push(part);
+        }
+        start = end;
+    }
+    out
+}
+
+/// A source file and its index, fetched.
+struct Source {
+    file: LiveFile,
+    data: Bytes,
+    index: Option<Bytes>,
+}
+
+/// What [`build`] makes of its sources.
+struct Built {
+    data: Bytes,
+    metadata: ParquetMetaData,
+    /// The index file, with the number of terms it holds.
+    index: Option<(Vec<u8>, u64)>,
+    splice_ns: u64,
+    index_ns: u64,
+    again_rows: u64,
+}
+
+/// The key of an object of the table, given its full location.
+pub(crate) fn key_of(store: &Store, url: &str) -> Result<StorePath> {
+    let relative = url.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{url} is outside the table location"))?;
+    Ok(store.key(relative))
+}
+
+/// The bytes of an object of the table, given its full location.
+async fn fetch(store: &Store, url: &str) -> Result<Bytes> {
+    store.store.get(&key_of(store, url)?).await.with_context(|| format!("fetch {url}"))?.bytes().await.with_context(|| format!("read {url}"))
+}
+
+/// The footer of a data file whose bytes are at hand, with its page indexes.
+pub(crate) fn footer_of(data: &Bytes, path: &str) -> Result<ParquetMetaData> {
+    ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(data).with_context(|| format!("read the footer of {path}"))
+}
+
+/// What is read of a file's end before the length of its footer is known.
+pub(crate) const FOOTER_READ: u64 = 1 << 20;
+
+/// The footer of a data file in the store, with its page indexes, from the
+/// file's last bytes: nothing of its rows is read. `first_read` is how many
+/// of them are asked for before the footer's length is known.
+pub(crate) async fn fetch_footer(store: &Store, url: &str, size: u64, first_read: u64) -> Result<ParquetMetaData> {
+    let key = key_of(store, url)?;
+    let mut tail = first_read.max(8).min(size);
+    loop {
+        let bytes = store.store.get_range(&key, size - tail..size).await.with_context(|| format!("fetch the end of {url}"))?;
+        let mut reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
+        match reader.try_parse_sized(&bytes, size) {
+            Ok(()) => return reader.finish().with_context(|| format!("read the footer of {url}")),
+            // The footer, or the page indexes before it, begin further back.
+            Err(ParquetError::NeedMoreData(needed)) if needed as u64 > tail && needed as u64 <= size => tail = needed as u64,
+            Err(err) => return Err(err).with_context(|| format!("read the footer of {url}")),
+        }
+    }
+}
+
+/// Merge `sources` and store the merged file and its index.
+///
+/// Sources whose bytes are all at hand, as a server's own fresh files are,
+/// are merged in memory. Any other merge does not hold its rows: see
+/// [`merge_streamed`].
+pub(crate) async fn merge_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize) -> Result<Merged> {
+    if sources.iter().all(MergeSource::at_hand) {
+        return merge_at_hand(store, sources, shape, column_stats).await;
+    }
+    merge_streamed(store, sources, shape, column_stats, fetches, &Streaming::default()).await
+}
+
+/// How a merge reads the sources that are not at hand and writes the file
+/// it makes of them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Streaming {
+    /// A part of a source is read from the store in one request: row groups
+    /// that follow one another, until they are this many bytes. A row group
+    /// of more is a part by itself.
+    pub(crate) part_bytes: u64,
+    /// The bytes of its sources' rows a merge may hold, read from the store
+    /// and not yet written.
+    pub(crate) ahead_bytes: u64,
+    /// The merged file goes to the store in parts of this many bytes,
+    pub(crate) upload_bytes: usize,
+    /// this many of them at once.
+    pub(crate) uploads: usize,
+    /// The merged index goes in parts of this many bytes, this many at once.
+    pub(crate) index_upload_bytes: usize,
+    pub(crate) index_uploads: usize,
+    /// A source's index of this many bytes or fewer is fetched whole: of
+    /// one so small as much is at hand when it is read by parts, for many
+    /// more requests.
+    pub(crate) whole_index_bytes: u64,
+    /// A section of a source's index is asked of the store a sixteenth at a
+    /// time, in requests of no fewer bytes than the first of these and no
+    /// more than the second.
+    pub(crate) index_step_bytes: (u64, u64),
+    /// Which row groups are written again and not copied.
+    pub(crate) together: Together,
+    /// Where the sections of a merged index that cannot go out as they are
+    /// made wait their turn, in files that have no name. In memory when
+    /// there is no such place.
+    pub(crate) scratch: Option<&'static std::path::Path>,
+}
+
+impl Default for Streaming {
+    fn default() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        Streaming { part_bytes: 16 << 20, ahead_bytes: AHEAD_BYTES.load(Relaxed), upload_bytes: 16 << 20, uploads: UPLOADS.load(Relaxed), index_upload_bytes: 8 << 20, index_uploads: 4, whole_index_bytes: 4 << 20, index_step_bytes: (256 << 10, 4 << 20), together: Together::default(), scratch: scratch() }
+    }
+}
+
+/// What a merge of this process reads ahead of its sources' rows, and the
+/// parts of the file it makes that go to the store at once: see
+/// [`set_held`].
+static AHEAD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(64 << 20);
+static UPLOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(4);
+
+/// Change what this process's merges hold of rows ([`Streaming::held_bytes`]):
+/// the bytes read ahead (64 MiB) and the parts of 16 MiB sent at once (4).
+/// Less of either is less memory a merge under way, and the planner, which
+/// counts what its merges hold, lets as many more run at once as then fit;
+/// a merge may take longer, since less is on its way to and from the store
+/// at any moment. Counts when it is said before the first merge.
+///
+/// Measured with a compactor doing every merge of a billion rows as they
+/// were loaded: at 256 MiB and 8 parts it held 2,612 MiB at most, at
+/// 64 MiB and 4 parts 1,972, for no more processor time and with no rows
+/// left waiting any longer; at 16 MiB and 2 parts it held no less, more
+/// merges being under way at once.
+pub fn set_held(ahead_bytes: Option<u64>, uploads: Option<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(bytes) = ahead_bytes {
+        AHEAD_BYTES.store(bytes.max(1), Relaxed);
+    }
+    if let Some(uploads) = uploads {
+        UPLOADS.store(uploads.max(1), Relaxed);
+    }
+}
+
+/// Which of its sources' row groups a merge writes again.
+///
+/// A row group is copied as it is, which costs a merge nothing a row. But a
+/// table fed slowly is written in files of a few hundred or a few thousand
+/// rows, and copied they stay groups of that many for good: each with its
+/// own dictionaries and pages, which take more bytes a row, and its own
+/// entry in the footer. So small row groups that follow one another are
+/// read and written again as one, their rows in the order they had. That
+/// is the order the index numbers them in, so the index is merged as it
+/// would have been; the rows of such a group are no longer in the order
+/// of their columns, and the file does not say they are.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Together {
+    /// A row group of fewer rows than this is small. At 0 none is, and
+    /// every row group is copied.
+    pub(crate) small_rows: usize,
+    /// Small row groups become groups of about this many rows.
+    pub(crate) rows: usize,
+}
+
+impl Together {
+    /// Every row group copied as it is.
+    #[cfg(test)]
+    pub(crate) const NONE: Together = Together { small_rows: 0, rows: 0 };
+}
+
+impl Default for Together {
+    fn default() -> Self {
+        Together { small_rows: SMALL_GROUP_ROWS.load(std::sync::atomic::Ordering::Relaxed), rows: 1 << 18 }
+    }
+}
+
+/// See [`set_small_group_rows`].
+static SMALL_GROUP_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 16);
+
+/// Change the rows under which this process's merges take a row group to
+/// be small ([`Together`]; 65,536), or with 0 have them copy every row
+/// group as it is. Counts when it is said before the first merge.
+pub fn set_small_group_rows(rows: usize) {
+    SMALL_GROUP_ROWS.store(rows, std::sync::atomic::Ordering::Relaxed);
+}
+
+static SCRATCH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Name the directory this process's merges put by what they cannot send
+/// yet ([`Streaming::scratch`]), or say that there is none. Counts when it
+/// is said before the first merge; without it the directory is one in the
+/// system's place for temporary files, which on some systems is held in
+/// memory: there a directory on a disk is to be named.
+pub fn set_scratch(dir: Option<std::path::PathBuf>) {
+    let _ = SCRATCH.set(dir.and_then(usable));
+}
+
+pub(crate) fn scratch() -> Option<&'static std::path::Path> {
+    SCRATCH.get_or_init(|| usable(std::env::temp_dir().join("siglake-scratch"))).as_deref()
+}
+
+/// `dir` if a file can be made in it. If not there is no such place, and
+/// merges hold in memory what they would have put by: said once, here.
+fn usable(dir: std::path::PathBuf) -> Option<std::path::PathBuf> {
+    match index::can_put_by(&dir) {
+        Ok(()) => {
+            if in_memory(&dir) {
+                eprintln!("{} is held in memory by this system (tmpfs): what merges put by there is memory all the same. Name a directory on a disk with --scratch-dir", dir.display());
+            }
+            Some(dir)
+        }
+        Err(err) => {
+            eprintln!("merges will hold in memory what they would have put by in {}: {err:#}", dir.display());
+            None
+        }
+    }
+}
+
+/// Whether `dir` is on a file system the kernel keeps in memory, as far as
+/// can be told: what is written there is not on a disk at all.
+fn in_memory(dir: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+        // SAFETY: `path` is a C string, and `of` is a statfs for the call
+        // to fill, read only when the call says it did.
+        let mut of: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(path.as_ptr(), &mut of) } != 0 {
+            return false;
+        }
+        // tmpfs and ramfs, by the numbers the kernel names them with.
+        matches!(of.f_type as u32, 0x0102_1994 | 0x8584_58f6)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+impl Streaming {
+    /// The most a merge holds of rows at one time: what is read ahead, the
+    /// part being filled, the one waiting, and those on their way.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.ahead_bytes + (self.uploads as u64 + 2) * self.upload_bytes as u64
+    }
+
+    /// The most a merge is taken to hold of indexes, given the sizes of its
+    /// sources': the parts of the merged one being filled, waiting and on
+    /// their way; of each source all of a small one, and of a larger one
+    /// what is at hand and on its way of its four sections, taken as a
+    /// quarter of the index each; and, with nowhere to put them by, the
+    /// sections of the merged index that wait their turn, which are under
+    /// half of it. The buckets of a source's keys are read the same way,
+    /// before its sections and in steps no longer than theirs, and the
+    /// merged file's keys are put by and let go before a section waits.
+    pub(crate) fn index_held_bytes(&self, sources: impl Iterator<Item = u64>) -> u64 {
+        let (least, most) = self.index_step_bytes;
+        let (mut ahead, mut all) = (0u64, 0u64);
+        for size in sources {
+            let step = (size / 64).clamp(least.max(1), most.max(least).max(1));
+            ahead += if size <= self.whole_index_bytes { size } else { size.min(4 * (AHEAD as u64 + 1) * step) };
+            all += size;
+        }
+        let sent = if all > 0 { (self.index_uploads as u64 + 2) * self.index_upload_bytes as u64 } else { 0 };
+        sent + ahead + if self.scratch.is_some() { 0 } else { all / 2 }
+    }
+}
+
+/// A part of a source file's bytes: those from `base` on.
+pub(crate) struct Window {
+    base: u64,
+    bytes: Bytes,
+    /// Its room among the bytes a merge may read ahead, given back when the
+    /// part is let go.
+    _room: Option<OwnedSemaphorePermit>,
+}
+
+impl Window {
+    fn whole(bytes: Bytes) -> Window {
+        Window { base: 0, bytes, _room: None }
+    }
+
+    /// The bytes of a file from `base` on, as far as `bytes` go.
+    pub(crate) fn at(base: u64, bytes: Bytes) -> Window {
+        Window { base, bytes, _room: None }
+    }
+
+    /// The same bytes for another to read, their room still this one's.
+    fn view(&self) -> Window {
+        Window { base: self.base, bytes: self.bytes.clone(), _room: None }
+    }
+
+    /// The bytes from `start` on: `length` of them, or all there are.
+    fn from(&self, start: u64, length: Option<usize>) -> parquet::errors::Result<Bytes> {
+        let outside = || ParquetError::General(format!("byte {start} is outside the part of the file at hand, {} bytes from {}", self.bytes.len(), self.base));
+        let from = start.checked_sub(self.base).map(|from| from as usize).filter(|from| *from <= self.bytes.len()).ok_or_else(|| outside())?;
+        let to = match length {
+            Some(length) => from.checked_add(length).filter(|to| *to <= self.bytes.len()).ok_or_else(|| outside())?,
+            None => self.bytes.len(),
+        };
+        Ok(self.bytes.slice(from..to))
+    }
+}
+
+impl Length for Window {
+    fn len(&self) -> u64 {
+        self.base + self.bytes.len() as u64
+    }
+}
+
+impl ChunkReader for Window {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(self.from(start, None)?.reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.from(start, Some(length))
+    }
+}
+
+/// A source of a merge that does not hold its rows: its footer, and its
+/// index as far as it was read.
+struct Opened {
+    file: LiveFile,
+    /// Its bytes, when they were at hand.
+    data: Option<Bytes>,
+    footer: ParquetMetaData,
+    index: Option<IndexAt>,
+}
+
+/// A source's index as a merge is given it: all of it, or its end, with the
+/// rest in the store.
+enum IndexAt {
+    Whole(Bytes),
+    Store(Remote),
+}
+
+/// The end of an index file in the store: what says where the rest is.
+struct Remote {
+    key: StorePath,
+    /// What the file's footer says of the index, and where the index begins
+    /// in the file.
+    meta: serde_json::Value,
+    blob_at: u64,
+    trailer: Trailer,
+    directory: Bytes,
+    /// The keys' table and where their buckets lie in the file, when it
+    /// holds keys, and what its footer says they are of. The buckets stay
+    /// in the store: a merge reads them as it walks them.
+    keys: Option<(Bytes, Range<u64>)>,
+    keys_of: Option<(Option<String>, String)>,
+}
+
+/// What is read of an index file's end when the table does not say where
+/// its directory begins.
+const INDEX_END_READ: u64 = 1 << 20;
+
+/// What the last bytes of an index file say, `end` being those bytes of a
+/// file of `size`: the index's directory and where the keys are. When they
+/// do not reach back far enough, how many of the file's last bytes do; all
+/// of the file for an index that is not read by its sections.
+#[allow(clippy::type_complexity)]
+fn end_of_index(key: &StorePath, end: &Bytes, size: u64) -> Result<Result<(Remote, Option<(Range<u64>, Range<u64>)>), u64>> {
+    let n = end.len();
+    let first = size - n as u64;
+    ensure!(n >= 12 && end[n - 4..] == *b"PFA1", "not a Puffin file");
+    let footer_len = u64::from(u32::from_le_bytes(end[n - 12..n - 8].try_into().expect("four bytes")));
+    let footer_at = size.checked_sub(12 + footer_len).context("Puffin footer longer than the file")?;
+    if footer_at < first {
+        return Ok(Err(size - footer_at));
+    }
+    let within = |range: &Range<u64>| end.slice((range.start - first) as usize..(range.end - first) as usize);
+    let footer: serde_json::Value = serde_json::from_slice(&within(&(footer_at..size - 12)))?;
+    let blobs = footer["blobs"].as_array().context("Puffin file without blobs")?;
+    let place = |blob: &serde_json::Value| -> Result<Range<u64>> {
+        let offset = blob["offset"].as_u64().context("blob offset")?;
+        let end = offset.checked_add(blob["length"].as_u64().context("blob length")?).filter(|end| *end <= footer_at).context("blob outside the file")?;
+        Ok(offset..end)
+    };
+    let meta = blobs.first().context("Puffin file without a blob")?.clone();
+    let blob = place(&meta)?;
+    let kind = meta["type"].as_str().unwrap_or_default();
+    if ![SEG3_BLOB_TYPE, SEG4_BLOB_TYPE].contains(&kind) || meta.get("compression-codec").is_some() {
+        return Ok(Err(size));
+    }
+    ensure!(blob.end - blob.start >= TRAILER_LEN as u64, "index: too short");
+    let trailer_at = blob.end - TRAILER_LEN as u64;
+    if trailer_at < first {
+        return Ok(Err(size - trailer_at));
+    }
+    let trailer = Trailer::parse(&within(&(trailer_at..blob.end)))?;
+    let directory = blob.start.checked_add(trailer.dir_offset).and_then(|start| Some(start..start.checked_add(trailer.dir_len)?)).filter(|directory| directory.end <= trailer_at).context("index: the directory lies outside the index")?;
+    if directory.start < first {
+        return Ok(Err(size - directory.start));
+    }
+    let table = blobs.iter().find(|blob| blob["type"] == KEYS_TABLE_BLOB_TYPE);
+    let buckets = blobs.iter().find(|blob| blob["type"] == KEYS_BLOB_TYPE);
+    let keys_of = table.map(|table| {
+        let named = |name: &str| table["properties"][name].as_str().filter(|value| !value.is_empty()).map(str::to_string);
+        (named("column"), named(index::ATTRIBUTES_PROPERTY).unwrap_or_default())
+    });
+    let keys = match (table, buckets) {
+        (Some(table), Some(buckets)) => Some((place(table)?, place(buckets)?)),
+        _ => None,
+    };
+    let remote = Remote { key: key.clone(), meta, blob_at: blob.start, trailer, directory: within(&directory), keys: None, keys_of };
+    Ok(Ok((remote, keys)))
+}
+
+/// A source's index for a merge: all of it when it is `whole_bytes` or
+/// fewer, and otherwise its end, from where its directory begins.
+async fn open_index(store: &Store, index: &IndexFile, whole_bytes: u64) -> Result<IndexAt> {
+    if index.size <= whole_bytes {
+        return Ok(IndexAt::Whole(fetch(store, &index.path).await?));
+    }
+    let key = key_of(store, &index.path)?;
+    let size = index.size;
+    let get = |range: Range<u64>| {
+        let key = &key;
+        async move {
+            // The store has no answer for no bytes.
+            if range.start >= range.end {
+                return Ok(Bytes::new());
+            }
+            let bytes = store.store.get_range(key, range.clone()).await.with_context(|| format!("fetch bytes {} to {} of {}", range.start, range.end, index.path))?;
+            ensure!(bytes.len() as u64 == range.end - range.start, "{} gave {} bytes of the {} asked for", index.path, bytes.len(), range.end - range.start);
+            Ok(bytes)
+        }
+    };
+    let mut tail = if index.tail > 0 { index.tail } else { INDEX_END_READ }.clamp(12, size);
+    loop {
+        let end = get(size - tail..size).await?;
+        if tail == size {
+            return Ok(IndexAt::Whole(end));
+        }
+        match end_of_index(&key, &end, size).with_context(|| format!("read the end of {}", index.path))? {
+            Ok((mut remote, keys)) => {
+                if let Some((table, buckets)) = keys {
+                    let first = size - tail;
+                    let table = if table.start >= first { end.slice((table.start - first) as usize..(table.end - first) as usize) } else { get(table).await? };
+                    remote.keys = Some((table, buckets));
+                }
+                return Ok(IndexAt::Store(remote));
+            }
+            Err(needed) => tail = needed.max(tail + 1).min(size),
+        }
+    }
+}
+
+/// Where a part of a source's rows is: at hand, or these bytes of an object.
+enum PartFrom {
+    AtHand(Bytes),
+    InStore(StorePath, Range<u64>),
+}
+
+/// Row groups of one source that follow one another, taken together.
+struct Part {
+    source: usize,
+    /// The first of its row groups.
+    group: usize,
+    from: PartFrom,
+}
+
+/// The bytes row group `group` of a file takes: from the first of its
+/// column chunks' to the last.
+pub(crate) fn span_of(footer: &ParquetMetaData, group: usize) -> Range<u64> {
+    let (mut start, mut end) = (u64::MAX, 0);
+    for column in footer.row_group(group).columns() {
+        let (offset, length) = column.byte_range();
+        start = start.min(offset);
+        end = end.max(offset + length);
+    }
+    if start < end {
+        start..end
+    } else {
+        0..0
+    }
+}
+
+/// The sources' rows as the parts they are read in, in the order they are
+/// written: a source at hand whole, and one in the store by its row groups,
+/// as many together as make `part_bytes`.
+fn parts_of(store: &Store, opened: &[Opened], part_bytes: u64) -> Result<Vec<Part>> {
+    let mut parts = Vec::new();
+    for (source, opened) in opened.iter().enumerate() {
+        let groups = opened.footer.num_row_groups();
+        if groups == 0 {
+            continue;
+        }
+        if let Some(data) = &opened.data {
+            parts.push(Part { source, group: 0, from: PartFrom::AtHand(data.clone()) });
+            continue;
+        }
+        let key = key_of(store, &opened.file.path)?;
+        let mut open: Option<(usize, Range<u64>)> = None;
+        for group in 0..groups {
+            let span = span_of(&opened.footer, group);
+            open = Some(match open {
+                None => (group, span),
+                Some((first, held)) if held.end - held.start < part_bytes => {
+                    let both = if held.is_empty() {
+                        span
+                    } else if span.is_empty() {
+                        held
+                    } else {
+                        held.start.min(span.start)..held.end.max(span.end)
+                    };
+                    (first, both)
+                }
+                Some((first, held)) => {
+                    parts.push(Part { source, group: first, from: PartFrom::InStore(key.clone(), held) });
+                    (group, span)
+                }
+            });
+        }
+        if let Some((first, held)) = open {
+            parts.push(Part { source, group: first, from: PartFrom::InStore(key, held) });
+        }
+    }
+    Ok(parts)
+}
+
+/// A part being fetched, and not any further once nobody waits for it.
+struct Fetching(tokio::task::JoinHandle<Result<Window>>);
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A part on its way to whoever writes it.
+enum Coming {
+    Here(Window),
+    Fetching(Fetching),
+}
+
+/// Send the parts on in their order as they come from the store, `fetches`
+/// of them asked for at once, holding no more bytes that the taker has not
+/// let go than `ahead_bytes` (or one part, if one is more).
+async fn fetch_parts(store: Store, from: Vec<PartFrom>, ahead_bytes: u64, fetches: usize, to: mpsc::Sender<Result<Window>>) {
+    // Room is counted in kibibytes.
+    let all = u32::try_from((ahead_bytes >> 10).max(1)).unwrap_or(u32::MAX);
+    let room = Arc::new(Semaphore::new(all as usize));
+    let mut coming: VecDeque<Coming> = VecDeque::new();
+    let mut from = from.into_iter().peekable();
+    loop {
+        while coming.len() < fetches.max(1) {
+            let held = match from.peek() {
+                None => break,
+                Some(PartFrom::AtHand(_)) => None,
+                Some(PartFrom::InStore(_, range)) => {
+                    let wanted = u32::try_from(((range.end - range.start) >> 10) + 1).unwrap_or(u32::MAX).min(all);
+                    // The part next in line waits for its room, which comes
+                    // as the taker lets go of what it has written. One
+                    // behind others takes room only if there is some now:
+                    // room is given in the order of the parts, so none is
+                    // held by a part that cannot be taken yet.
+                    let held = if coming.is_empty() { room.clone().acquire_many_owned(wanted).await.ok() } else { room.clone().try_acquire_many_owned(wanted).ok() };
+                    match held {
+                        Some(held) => Some(held),
+                        None => break,
+                    }
+                }
+            };
+            match (from.next(), held) {
+                (Some(PartFrom::AtHand(bytes)), _) => coming.push_back(Coming::Here(Window::whole(bytes))),
+                (Some(PartFrom::InStore(_, range)), held) if range.is_empty() => coming.push_back(Coming::Here(Window { base: range.start, bytes: Bytes::new(), _room: held })),
+                (Some(PartFrom::InStore(key, range)), Some(held)) => {
+                    let store = store.clone();
+                    coming.push_back(Coming::Fetching(Fetching(tokio::spawn(async move {
+                        let bytes = store.store.get_range(&key, range.clone()).await.with_context(|| format!("fetch bytes {} to {} of {key}", range.start, range.end))?;
+                        ensure!(bytes.len() as u64 == range.end - range.start, "{key} gave {} bytes of the {} asked for", bytes.len(), range.end - range.start);
+                        Ok(Window { base: range.start, bytes, _room: Some(held) })
+                    }))));
+                }
+                _ => break,
+            }
+        }
+        let part = match coming.pop_front() {
+            None => break,
+            Some(Coming::Here(window)) => Ok(window),
+            Some(Coming::Fetching(mut task)) => (&mut task.0).await.unwrap_or_else(|err| Err(anyhow::anyhow!("a fetch stopped: {err}"))),
+        };
+        let failed = part.is_err();
+        if to.send(part).await.is_err() || failed {
+            break;
+        }
+    }
+}
+
+/// What a file's writer writes, handed on in parts of `part_bytes` as each
+/// fills.
+struct PartSink {
+    part: Vec<u8>,
+    part_bytes: usize,
+    to: mpsc::Sender<Bytes>,
+    written: u64,
+}
+
+impl PartSink {
+    fn new(part_bytes: usize, to: mpsc::Sender<Bytes>) -> PartSink {
+        let part_bytes = part_bytes.max(1);
+        PartSink { part: Vec::with_capacity(part_bytes), part_bytes, to, written: 0 }
+    }
+
+    fn send(&mut self, part: Vec<u8>) -> std::io::Result<()> {
+        self.to.blocking_send(Bytes::from(part)).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the upload stopped"))
+    }
+
+    /// Hand on what is left.
+    fn finish(&mut self) -> std::io::Result<()> {
+        let rest = std::mem::take(&mut self.part);
+        if rest.is_empty() {
+            return Ok(());
+        }
+        self.send(rest)
+    }
+}
+
+impl Write for PartSink {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let take = (self.part_bytes - self.part.len()).min(rest.len());
+            self.part.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.part.len() == self.part_bytes {
+                let full = std::mem::replace(&mut self.part, Vec::with_capacity(self.part_bytes));
+                self.send(full)?;
+            }
+        }
+        self.written += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Send the parts of an object to the store as they come, `uploads` at
+/// once. The object is not there until what this returns is finished.
+async fn put_parts(store: &Store, key: &StorePath, mut parts: mpsc::Receiver<Bytes>, part_bytes: usize, uploads: usize) -> Result<WriteMultipart> {
+    let upload = store.store.put_multipart(key).await?;
+    let mut writer = WriteMultipart::new_with_chunk_size(upload, part_bytes);
+    while let Some(part) = parts.recv().await {
+        if let Err(err) = writer.wait_for_capacity(uploads).await {
+            let _ = writer.abort().await;
+            return Err(err.into());
+        }
+        writer.put(part);
+    }
+    Ok(writer)
+}
+
+/// Merge `sources` without holding their rows, and store the merged file
+/// and its index.
+///
+/// Of a source in the store only the footer is read first. Its row groups
+/// are then read a part at a time, in the order they are written, each
+/// part's column chunks copied as they are into a file that goes to the
+/// store in parts as it is written. What the merge holds of rows is what
+/// [`Streaming`] allows, whatever the size of the file it makes.
+///
+/// The index is merged the same way. Of a source's index in the store its
+/// end is read first, where its directory is; its four sections are then
+/// each read forward a step at a time as the terms are walked, and the
+/// merged index goes to the store in parts as it is written: its long
+/// lists of rows as each term is added, its other three sections, put by
+/// until then in files that have no name ([`Streaming::scratch`]) or held
+/// where there is nowhere for them, after the last term. A small index is
+/// fetched whole. Keys, which a table of spans has, are merged before the
+/// terms and by parts too: see [`send_merged_index`].
+///
+/// Of what is timed, the fetch is the reading of footers and indexes, the
+/// splice runs from then until the last row group is written (the reading
+/// of the rows and the sending of most of them within it), and the store is
+/// what was left to send after that.
+async fn merge_streamed(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming) -> Result<Merged> {
+    let t = Instant::now();
+    let fetches = fetches.max(1);
+    // Futures that own what they use, behind one type: the caller's task
+    // may have to be `Send`.
+    let mut from_memory = 0;
+    let mut opens: Vec<BoxFuture<'static, Result<Opened>>> = Vec::with_capacity(sources.len());
+    for source in sources {
+        let at_hand = source.at_hand();
+        let MergeSource { file, kept } = source;
+        // Bytes at hand are the file's and its index's as they were stored.
+        if let (true, Some((data, index))) = (at_hand, kept) {
+            from_memory += 1;
+            opens.push(
+                async move {
+                    let footer = footer_of(&data, &file.path)?;
+                    Ok(Opened { file, data: Some(data), footer, index: index.map(IndexAt::Whole) })
+                }
+                .boxed(),
+            );
+            continue;
+        }
+        let (store, whole_index_bytes) = (store.clone(), how.whole_index_bytes);
+        opens.push(
+            async move {
+                let index = async {
+                    match &file.index {
+                        Some(index) => open_index(&store, index, whole_index_bytes).await.map(Some),
+                        None => Ok(None),
+                    }
+                };
+                let (footer, index) = tokio::try_join!(fetch_footer(&store, &file.path, file.size, FOOTER_READ), index)?;
+                Ok(Opened { file, data: None, footer, index })
+            }
+            .boxed(),
+        );
+    }
+    let mut opened: Vec<Opened> = stream::iter(opens).buffered(fetches).try_collect().await?;
+    let fetch_ns = t.elapsed().as_nanos() as u64;
+
+    let (rows, min_ts_ns, max_ts_ns, day, count) = (
+        opened.iter().map(|s| s.file.rows).sum::<u64>(),
+        opened.iter().map(|s| s.file.min_ts_ns).min().unwrap_or(0),
+        opened.iter().map(|s| s.file.max_ts_ns).max().unwrap_or(0),
+        opened.first().and_then(|s| s.file.day),
+        opened.len(),
+    );
+    ensure!(count > 0, "nothing to merge");
+    let in_footers = opened.iter().map(|s| s.footer.file_metadata().num_rows() as u64).sum::<u64>();
+    if in_footers != rows {
+        // Which of them, for whoever reads the log.
+        let other: Vec<String> = opened
+            .iter()
+            .filter(|s| s.footer.file_metadata().num_rows() as u64 != s.file.rows)
+            .take(4)
+            .map(|s| format!("{} has {} rows{} and the table says {}", s.file.path, s.footer.file_metadata().num_rows(), if s.data.is_some() { " as it is held here" } else { "" }, s.file.rows))
+            .collect();
+        bail!("the sources' footers count {in_footers} rows and the table {rows}: of {} sources, {}", opened.len(), other.join("; "));
+    }
+    // Late rows put together are late rows still, and are named so.
+    let name = format!("{}m-{}", crate::batch::merged_prefix(opened.iter().map(|s| s.file.path.as_str())), uuid::Uuid::now_v7().simple());
+    let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+    let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
+
+    let (starts, from): (Vec<(usize, usize)>, Vec<PartFrom>) = parts_of(store, &opened, how.part_bytes)?.into_iter().map(|part| ((part.source, part.group), part.from)).unzip();
+    // An index of every row, or none.
+    let indexes: Option<Vec<(IndexAt, u64)>> = opened.iter_mut().map(|s| s.index.take().map(|index| (index, s.file.rows))).collect();
+    let (footers, paths): (Vec<ParquetMetaData>, Vec<String>) = opened.into_iter().map(|s| (s.footer, s.file.path)).unzip();
+
+    let t = Instant::now();
+    // The index, on a thread of its own while the rows go by: read from its
+    // sources as their terms are walked, and sent as it is written.
+    let indexed = indexes.is_some();
+    let (index_tx, index_rx) = mpsc::channel::<Bytes>(1);
+    let (of_store, runtime, index_upload_bytes, step, scratch) = (store.clone(), tokio::runtime::Handle::current(), how.index_upload_bytes, how.index_step_bytes, how.scratch);
+    let indexing = tokio::task::spawn_blocking(move || -> Result<(Option<SentFile>, u64)> {
+        let t = Instant::now();
+        let sent = match &indexes {
+            Some(indexes) => {
+                let heads = indexes.iter().map(|(at, rows)| Head::of(at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
+                Some(send_merged_index(&heads, shape, Box::new(Ending(PartSink::new(index_upload_bytes, index_tx))), scratch)?)
+            }
+            None => None,
+        };
+        Ok((sent, t.elapsed().as_nanos() as u64))
+    });
+    let index_upload = async {
+        match indexed {
+            true => Some(put_parts(store, &index_key, index_rx, how.index_upload_bytes, how.index_uploads).await),
+            false => None,
+        }
+    };
+
+    // The rows: read by one task, written by a thread, sent by this one.
+    let (window_tx, mut window_rx) = mpsc::channel::<Result<Window>>(1);
+    let fetching = tokio::spawn(fetch_parts(store.clone(), from, how.ahead_bytes, fetches, window_tx));
+    let (part_tx, part_rx) = mpsc::channel::<Bytes>(1);
+    let (upload_bytes, together) = (how.upload_bytes, how.together);
+    let splicing = tokio::task::spawn_blocking(move || -> Result<(ParquetMetaData, u64, u64)> {
+        let (mut current, mut next): (Option<Arc<Window>>, usize) = (None, 0);
+        let mut window_of = |source: usize, group: usize| -> Result<Arc<Window>> {
+            if starts.get(next) == Some(&(source, group)) {
+                // The part before is let go first: what is read ahead is
+                // counted by what is held.
+                current = None;
+                let window = window_rx.blocking_recv().context("the sources' rows stopped coming")??;
+                current = Some(Arc::new(window));
+                next += 1;
+            }
+            current.clone().context("a row group with no part of its file at hand")
+        };
+        let mut sink = PartSink::new(upload_bytes, part_tx);
+        let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let (metadata, again_rows) = splice_into(&mut sink, &footers, &paths, shape, together, &mut window_of)?;
+        sink.finish()?;
+        Ok((metadata, sink.written, again_rows))
+    });
+    let spliced = async {
+        let spliced = splicing.await;
+        (spliced, t.elapsed().as_nanos() as u64)
+    };
+    let (uploaded, (spliced, splice_ns), indexing, index_uploaded) = tokio::join!(put_parts(store, &data_key, part_rx, how.upload_bytes, how.uploads), spliced, indexing, index_upload);
+    fetching.abort();
+    let t = Instant::now();
+
+    // The file and its index are in the store only when all of both is
+    // what it should be.
+    fn kept<T>(result: Result<T>, failed: &mut Option<anyhow::Error>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(err) => {
+                failed.get_or_insert(err);
+                None
+            }
+        }
+    }
+    let mut failed = None;
+    let upload = kept(uploaded.with_context(|| format!("store {data_path}")), &mut failed);
+    let index_upload = kept(index_uploaded.transpose().with_context(|| format!("store {index_path}")), &mut failed);
+    let spliced = spliced.context("the merge stopped").and_then(|spliced| spliced).and_then(|(metadata, size, again_rows)| {
+        ensure!(metadata.file_metadata().num_rows() as u64 == rows, "the merged file holds {} rows and its sources {rows}", metadata.file_metadata().num_rows());
+        Ok((metadata, size, again_rows))
+    });
+    let spliced = kept(spliced, &mut failed);
+    let sent = kept(indexing.context("the merge stopped").and_then(|sent| sent), &mut failed);
+    if let Some(err) = failed {
+        // What was begun in the store is given up.
+        if let Some(upload) = upload {
+            let _ = upload.abort().await;
+        }
+        if let Some(Some(index_upload)) = index_upload {
+            let _ = index_upload.abort().await;
+        }
+        return Err(err);
+    }
+    let (Some(upload), Some(index_upload), Some((metadata, size, again_rows)), Some((sent, index_ns))) = (upload, index_upload, spliced, sent) else { bail!("the merge stopped") };
+    let (index_wait_ns, index_pour_ns) = sent.as_ref().map_or((0, 0), |sent| (sent.wait_ns, sent.pour_ns));
+    let (index, index_bytes, terms) = match (index_upload, sent) {
+        // The index first: a data file in the store is one whose index is.
+        (Some(index_upload), Some(sent)) => {
+            if let Err(err) = index_upload.finish().await {
+                let _ = upload.abort().await;
+                return Err(err).with_context(|| format!("store {index_path}"));
+            }
+            (Some(IndexFile { path: store.url_for(&index_path), size: sent.size, tail: sent.tail }), sent.size, sent.terms)
+        }
+        (Some(index_upload), None) => {
+            let _ = index_upload.abort().await;
+            let _ = upload.abort().await;
+            bail!("the merge made no index of {index_path}");
+        }
+        (None, _) => (None, 0, 0),
+    };
+    upload.finish().await.with_context(|| format!("store {data_path}"))?;
+
+    let stats = column_stats.then(|| ColumnStats::from_footer(&metadata));
+    let file = DataFile { path: store.url_for(&data_path), size, rows, min_ts_ns, max_ts_ns, sorted: false, day, stats, index, index_blob: None };
+    Ok(Merged { file, sources: count, from_memory, index_bytes, terms, fetch_ns, splice_ns, again_rows, index_ns, index_wait_ns, index_pour_ns, store_ns: t.elapsed().as_nanos() as u64 })
+}
+
+/// Merge sources whose bytes are all at hand, in memory, and store the
+/// merged file and its index.
+async fn merge_at_hand(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool) -> Result<Merged> {
+    let fetched: Vec<Source> = sources.into_iter().filter_map(|MergeSource { file, kept }| kept.map(|(data, index)| Source { file, data, index })).collect();
+    let (from_memory, fetch_ns) = (fetched.len(), 0);
+
+    let (rows, min_ts_ns, max_ts_ns, day, count) = (
+        fetched.iter().map(|s| s.file.rows).sum::<u64>(),
+        fetched.iter().map(|s| s.file.min_ts_ns).min().unwrap_or(0),
+        fetched.iter().map(|s| s.file.max_ts_ns).max().unwrap_or(0),
+        fetched.first().and_then(|s| s.file.day),
+        fetched.len(),
+    );
+    // Late rows put together are late rows still, and are named so.
+    let prefix = crate::batch::merged_prefix(fetched.iter().map(|s| s.file.path.as_str()));
+    let built = tokio::task::spawn_blocking(move || build_as(&fetched, shape, Together::default())).await.context("the merge stopped")??;
+    ensure!(built.metadata.file_metadata().num_rows() as u64 == rows, "the merged file holds {} rows and its sources {rows}", built.metadata.file_metadata().num_rows());
+
+    let t = Instant::now();
+    let name = format!("{prefix}m-{}", uuid::Uuid::now_v7().simple());
+    let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+    let size = built.data.len() as u64;
+    let stats = column_stats.then(|| ColumnStats::from_footer(&built.metadata));
+    let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
+    let put_data = put_multipart(store, &data_key, built.data, 16 << 20, 8);
+    let (index, index_bytes, terms) = match built.index {
+        Some((file, terms)) => {
+            let (index_bytes, tail) = (file.len() as u64, crate::index::index_tail(&file));
+            let put_index = put_multipart(store, &index_key, Bytes::from(file), 16 << 20, 8);
+            let (data, index) = tokio::join!(put_data, put_index);
+            data.with_context(|| format!("store {data_path}"))?;
+            index.with_context(|| format!("store {index_path}"))?;
+            (Some(IndexFile { path: store.url_for(&index_path), size: index_bytes, tail }), index_bytes, terms)
+        }
+        None => {
+            put_data.await.with_context(|| format!("store {data_path}"))?;
+            (None, 0, 0)
+        }
+    };
+    let file = DataFile { path: store.url_for(&data_path), size, rows, min_ts_ns, max_ts_ns, sorted: false, day, stats, index, index_blob: None };
+    Ok(Merged { file, sources: count, from_memory, index_bytes, terms, fetch_ns, splice_ns: built.splice_ns, again_rows: built.again_rows, index_ns: built.index_ns, index_wait_ns: 0, index_pour_ns: 0, store_ns: t.elapsed().as_nanos() as u64 })
+}
+
+/// [`build_as`] with every row group copied as it is.
+#[cfg(test)]
+fn build(sources: &[Source], shape: Shape) -> Result<Built> {
+    build_as(sources, shape, Together::NONE)
+}
+
+/// Merge `sources`, which are in the order their rows are to have.
+fn build_as(sources: &[Source], shape: Shape, together: Together) -> Result<Built> {
+    let t = Instant::now();
+    let (data, metadata, again_rows) = splice(sources, shape, together)?;
+    let splice_ns = t.elapsed().as_nanos() as u64;
+    let t = Instant::now();
+    // An index of every row, or none.
+    let index = match sources.iter().map(|s| s.index.as_deref().map(|index| (index, s.file.rows))).collect::<Option<Vec<_>>>() {
+        Some(indexes) => Some(merged_index(&indexes, shape)?),
+        None => None,
+    };
+    Ok(Built { data, metadata, index, splice_ns, index_ns: t.elapsed().as_nanos() as u64, again_rows })
+}
+
+/// The index file of a merged file: its sources' index files, each given
+/// with the rows of its data file, merged in that order. Returns the file
+/// and the number of terms it holds.
+fn merged_index(indexes: &[(&[u8], u64)], shape: Shape) -> Result<(Vec<u8>, u64)> {
+    let heads = indexes.iter().map(|&(file, rows)| Head::of_file(file, rows)).collect::<Result<Vec<_>>>()?;
+    let (blob, terms) = merge_heads(&heads, CARRIED_POSITIONS_BYTES)?;
+    // With positions when its sources had them.
+    let positions = Trailer::parse(&blob)?.version >= 4;
+    let named = Named::of(&heads, shape)?;
+    let built = named.merged_keys(&heads, crate::keys::Held::default())?.map(MergedKeys::built).transpose()?;
+    let properties = named.properties(positions, terms, crc32fast::hash(&blob));
+    Ok((index::puffin_index_file(Named::blob_type(positions), named.text_field_id(), &blob, &properties, built.as_ref().and_then(|built| named.keyed(built)))?, terms))
+}
+
+/// Where a merge puts a file's keys by between walking its sources' and
+/// writing the buckets: a file that has no name, where merges have a
+/// directory for such, and memory where they have none.
+enum KeysTape {
+    Held(crate::keys::Held),
+    Writing(std::io::BufWriter<std::fs::File>),
+    Reading(std::io::BufReader<std::fs::File>),
+    /// Between the two, and after a failure.
+    Lost,
+}
+
+impl KeysTape {
+    fn in_dir(dir: Option<&std::path::Path>) -> Result<KeysTape> {
+        Ok(match dir {
+            Some(dir) => KeysTape::Writing(std::io::BufWriter::with_capacity(1 << 20, index::scratch_file(dir)?)),
+            None => KeysTape::Held(crate::keys::Held::default()),
+        })
+    }
+}
+
+impl Tape for KeysTape {
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        match self {
+            KeysTape::Held(held) => held.put(bytes),
+            KeysTape::Writing(file) => file.write_all(bytes).context("put a file's keys by"),
+            KeysTape::Reading(_) | KeysTape::Lost => bail!("keys put by after they were read"),
+        }
+    }
+
+    fn rewind(&mut self) -> Result<()> {
+        use std::io::Seek;
+        match std::mem::replace(self, KeysTape::Lost) {
+            KeysTape::Held(mut held) => {
+                held.rewind()?;
+                *self = KeysTape::Held(held);
+            }
+            KeysTape::Writing(file) => {
+                let mut file = file.into_inner().map_err(|err| err.into_error()).context("put a file's keys by")?;
+                file.seek(std::io::SeekFrom::Start(0)).context("read back a file's keys")?;
+                *self = KeysTape::Reading(std::io::BufReader::with_capacity(1 << 20, file));
+            }
+            KeysTape::Reading(mut file) => {
+                file.seek(std::io::SeekFrom::Start(0)).context("read back a file's keys")?;
+                *self = KeysTape::Reading(file);
+            }
+            KeysTape::Lost => bail!("the keys put by are lost"),
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, into: &mut [u8]) -> Result<usize> {
+        use std::io::Read;
+        match self {
+            KeysTape::Held(held) => held.take(into),
+            KeysTape::Reading(file) => file.read(into).context("read back a file's keys"),
+            KeysTape::Writing(_) | KeysTape::Lost => bail!("keys read back before they were all put by"),
+        }
+    }
+}
+
+/// An index file that went to the store as it was made: its length, the
+/// bytes at its end from its directory on, and the terms it holds.
+struct SentFile {
+    size: u64,
+    tail: u64,
+    terms: u64,
+    /// What the walk waited for its sources to come from the store.
+    wait_ns: u64,
+    /// What it took after the last term: the sections put by, the
+    /// directory and the file's end.
+    pour_ns: u64,
+}
+
+/// [`merged_index`] of sources that need not be at hand, written to `out`
+/// as it is made: the same file, byte for byte, of which the merge holds
+/// what it is reading and what it is sending. `out` is flushed once, when
+/// the file is whole.
+///
+/// The file's keys, if its sources have keys, are merged first, since their
+/// buckets lie before the index in the file. They are not held either: the
+/// sources' buckets are read as they are walked, what the walk makes of
+/// them is put by in `scratch`, and the buckets are sent from there
+/// ([`crate::keys::merge_by_parts`]).
+fn send_merged_index(heads: &[Head<'_>], shape: Shape, mut out: Box<dyn Write + Send>, scratch: Option<&std::path::Path>) -> Result<SentFile> {
+    let named = Named::of(heads, shape)?;
+    let positions = with_positions(heads)?;
+    out.write_all(b"PFA1").context("send an index")?;
+    let mut at = 4u64;
+    // The buckets' entry in the footer, and for the table's the table,
+    // the field and what the footer says of both.
+    let keyed = match named.merged_keys(heads, KeysTape::in_dir(scratch)?)? {
+        Some(merged) => {
+            let (field_id, of_keys) = named.keys_blob(merged.keys, merged.listed).context("keys of nothing a file names")?;
+            let (len, table) = (merged.len, merged.table.clone());
+            let blob = index::puffin_blob_entry(KEYS_BLOB_TYPE, field_id, at, len, of_keys.clone());
+            merged.write(&mut out).context("send an index's keys")?;
+            at += len;
+            Some((blob, table, field_id, of_keys))
+        }
+        None => None,
+    };
+    let blob_at = at;
+    let mut builder = Seg3Builder::sending(total_rows(heads)?, positions, out, scratch)?;
+    merge_terms(heads, &mut builder, CARRIED_POSITIONS_BYTES)?;
+    let pouring = Instant::now();
+    let sent = builder.finish_sent()?;
+    let mut out = sent.out;
+    at += sent.len;
+    let properties = named.properties(positions, sent.terms, sent.crc);
+    let mut blobs = vec![index::puffin_blob_entry(Named::blob_type(positions), named.text_field_id(), blob_at, sent.len, index::puffin_properties(&properties))];
+    if let Some((buckets_blob, table, field_id, of_keys)) = keyed {
+        blobs.push(buckets_blob);
+        blobs.push(index::puffin_blob_entry(KEYS_TABLE_BLOB_TYPE, field_id, at, table.len() as u64, of_keys));
+        out.write_all(&table).context("send an index's keys")?;
+        at += table.len() as u64;
+    }
+    let footer = index::puffin_footer(blobs);
+    out.write_all(&footer).context("send an index")?;
+    at += footer.len() as u64;
+    out.flush().context("send an index")?;
+    let wait_ns = heads.iter().map(|head| if let HeadFrom::Store(of) = &head.from { of.waited.load(std::sync::atomic::Ordering::Relaxed) } else { 0 }).sum();
+    Ok(SentFile { size: at, tail: at - (blob_at + sent.dir_offset), terms: sent.terms, wait_ns, pour_ns: pouring.elapsed().as_nanos() as u64 })
+}
+
+/// What the file of a merged index says of it besides the index: its rows,
+/// the columns whose values are among its terms, and its keys.
+struct Named {
+    shape: Shape,
+    rows: u64,
+    fields: Option<String>,
+    /// Whether every source says its words are of any script.
+    any_script: bool,
+    /// What the file's keys are of, their column and their maps, when
+    /// every source has keys of something they share.
+    keys: Option<(Option<String>, String)>,
+}
+
+impl Named {
+    fn of(heads: &[Head<'_>], shape: Shape) -> Result<Named> {
+        let rows: u64 = heads.iter().map(|head| head.rows).sum();
+        // The rows of each key, when every source lists them. The keys
+        // are of what every source's are of: a column's values are among
+        // them when every source's hold that column's, and the
+        // attributes of maps when every source's hold the same maps'.
+        let mut named: Option<(Option<String>, String)> = None;
+        for head in heads {
+            let Some((column, attributes)) = head.keys_of.clone() else {
+                named = None;
+                break;
+            };
+            named = Some(match named {
+                None => (column, attributes),
+                Some((seen, maps)) => (seen.filter(|seen| column.as_ref() == Some(seen)), if maps == attributes { maps } else { String::new() }),
+            });
+        }
+        let named = named.filter(|(column, attributes)| column.is_some() || !attributes.is_empty());
+        Ok(Named { shape, rows, fields: shared_fields(heads), any_script: all_any_script(heads), keys: named })
+    }
+
+    /// The keys of the file, its sources' walked together and put by on
+    /// `tape`: none when the file is to have none, or its sources' cannot
+    /// be put together.
+    fn merged_keys<T: Tape>(&self, heads: &[Head<'_>], tape: T) -> Result<Option<MergedKeys<T>>> {
+        if self.keys.is_none() {
+            return Ok(None);
+        }
+        let sources = heads
+            .iter()
+            .map(|head| {
+                let Some((table, buckets)) = &head.keys else { return Ok(None) };
+                let read: crate::keys::ReadBuckets<'_> = match (buckets, &head.from) {
+                    (KeysAt::Lent(buckets), _) => crate::keys::lent(buckets),
+                    (KeysAt::InStore(place), HeadFrom::Store(of)) => {
+                        let mut forward = Forward::new(place.clone(), of.step);
+                        forward.begin(of);
+                        let start = place.start;
+                        Box::new(move |range: Range<u64>, into: &mut Vec<u8>| {
+                            let bytes = forward.read(of, start + range.start..start + range.end)?;
+                            into.clear();
+                            into.extend_from_slice(&bytes);
+                            Ok(())
+                        })
+                    }
+                    (KeysAt::InStore(_), HeadFrom::Whole(_)) => bail!("keys in the store of an index that is at hand"),
+                };
+                Ok(Some(KeysOf { table: &**table, read, rows: head.rows }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        crate::keys::merge_by_parts(sources, tape)
+    }
+
+    fn blob_type(positions: bool) -> &'static str {
+        if positions {
+            SEG4_BLOB_TYPE
+        } else {
+            SEG3_BLOB_TYPE
+        }
+    }
+
+    fn text_field_id(&self) -> i32 {
+        self.shape.text_column().1
+    }
+
+    /// What the file says of an index of `terms` terms with this checksum.
+    fn properties(&self, positions: bool, terms: u64, crc: u32) -> Vec<(&'static str, String)> {
+        let (format, tokenizer) = (if positions { "seg4" } else { "seg3" }, index::tokenizer_name(positions, self.any_script));
+        let mut properties = vec![
+            ("column", self.shape.text_column().0.to_string()),
+            ("tokenizer", tokenizer.to_string()),
+            ("format", format.to_string()),
+            ("rows", self.rows.to_string()),
+            ("terms", terms.to_string()),
+            ("crc32", format!("{crc:08x}")),
+        ];
+        // The values of a column are terms of the merged index when they
+        // are terms of every source: only then is each row under one.
+        if let Some(fields) = &self.fields {
+            properties.push((index::FIELDS_PROPERTY, fields.clone()));
+        }
+        properties
+    }
+
+    /// The field the keys' blobs are of.
+    fn keys_field_id(&self, column: &Option<String>, attributes: &str) -> i32 {
+        // The first of the maps the sources' keys name, as a worker's file says it.
+        self.shape
+            .key_column()
+            .filter(|_| column.is_some())
+            .map(|(_, field_id)| field_id)
+            .or(attributes.split(',').next().and_then(|first| index::attribute_columns_of(self.shape, true).iter().find(|(map, _)| *map == first)).map(|(_, field_id)| *field_id))
+            .unwrap_or(self.text_field_id())
+    }
+
+    fn keyed<'a>(&'a self, built: &'a BuiltKeys) -> Option<index::Keyed<'a>> {
+        self.keys.as_ref().map(|(column, attributes)| index::Keyed { column: column.as_deref(), attributes, field_id: self.keys_field_id(column, attributes), built })
+    }
+
+    /// The field of the two blobs of this many keys listing this many
+    /// rows, and what the file's footer says of them.
+    fn keys_blob(&self, keys: u64, listed: u64) -> Option<(i32, serde_json::Map<String, serde_json::Value>)> {
+        self.keys.as_ref().map(|(column, attributes)| (self.keys_field_id(column, attributes), index::keys_properties(column.as_deref(), attributes, keys, listed)))
+    }
+}
+
+/// Whether every one of the indexes says its words are of letters and
+/// digits of any script. A table's files all say the same of their words:
+/// whoever writes rows of a table writes them as it was made.
+fn all_any_script(heads: &[Head<'_>]) -> bool {
+    heads.iter().all(|head| matches!(head.meta["properties"]["tokenizer"].as_str(), Some(index::ANY_SCRIPT_TOKENIZER | index::ANY_SCRIPT_WORDS_TOKENIZER)))
+}
+
+/// The columns whose values are terms of every one of the indexes, as their
+/// files' properties name them, when all name the same ones.
+fn shared_fields(heads: &[Head<'_>]) -> Option<String> {
+    let mut shared: Option<String> = None;
+    for head in heads {
+        let fields = head.meta["properties"][index::FIELDS_PROPERTY].as_str().filter(|fields| !fields.is_empty())?;
+        match &shared {
+            None => shared = Some(fields.to_string()),
+            Some(seen) if seen == fields => {}
+            Some(_) => return None,
+        }
+    }
+    shared
+}
+
+/// One Parquet file holding the row groups of every source, in order, their
+/// column chunks copied as they are but for the small ones `together`
+/// names. Returns the file, its footer, and the rows written again.
+fn splice(sources: &[Source], shape: Shape, together: Together) -> Result<(Bytes, ParquetMetaData, u64)> {
+    let footers: Vec<ParquetMetaData> = sources.iter().map(|s| footer_of(&s.data, &s.file.path)).collect::<Result<_>>()?;
+    let whole: Vec<Arc<Window>> = sources.iter().map(|s| Arc::new(Window::whole(s.data.clone()))).collect();
+    let mut out = Vec::with_capacity(sources.iter().map(|s| s.data.len()).sum());
+    let paths: Vec<&str> = sources.iter().map(|s| s.file.path.as_str()).collect();
+    let (_, again_rows) = splice_into(&mut out, &footers.iter().collect::<Vec<_>>(), &paths, shape, together, &mut |source, _| Ok(whole[source].clone()))?;
+    let out = Bytes::from(out);
+    let metadata = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional).parse_and_finish(&out).context("read the merged file's footer")?;
+    Ok((out, metadata, again_rows))
+}
+
+/// The columns of a file made of sources that do not all have the same:
+/// a file leaves out the maps of typed values none of its rows has
+/// ([`crate::batch::typed_fields`]), and the file made of several has each
+/// that one of them has.
+struct Joined {
+    /// The file's columns as Parquet has them, and as Arrow does.
+    root: parquet::schema::types::TypePtr,
+    arrow: arrow::datatypes::SchemaRef,
+    /// For each source, where each column of the file is among its own:
+    /// nowhere, for a map none of its rows has.
+    places: Vec<Vec<Option<usize>>>,
+}
+
+impl Joined {
+    /// None where every source has the same columns, as mostly they do.
+    fn of(footers: &[&ParquetMetaData], paths: &[&str], shape: Shape) -> Result<Option<Joined>> {
+        let first = footers[0].file_metadata();
+        if footers.iter().all(|footer| footer.file_metadata().schema() == first.schema()) {
+            return Ok(None);
+        }
+        let own: Vec<arrow::datatypes::Schema> = footers
+            .iter()
+            .zip(paths)
+            .map(|(footer, path)| parquet::arrow::parquet_to_arrow_schema(footer.file_metadata().schema_descr(), footer.file_metadata().key_value_metadata()).with_context(|| format!("read the columns of {path}")))
+            .collect::<Result<_>>()?;
+        let (mut fields, mut arrow_fields) = (Vec::new(), Vec::new());
+        let mut found = vec![0usize; footers.len()];
+        for field in shape.schema().fields() {
+            let name = field.name().as_str();
+            // The column as the first source that has it has it: the others
+            // that have it have the same, and all have it but for a map
+            // of typed values.
+            let mut held: Option<(usize, &parquet::schema::types::TypePtr)> = None;
+            for (s, footer) in footers.iter().enumerate() {
+                let Some(column) = footer.file_metadata().schema().get_fields().iter().find(|column| column.name() == name) else {
+                    ensure!(crate::batch::typed_base(name).is_some(), "{} is without its {name} column", paths[s]);
+                    continue;
+                };
+                found[s] += 1;
+                match held {
+                    None => held = Some((s, column)),
+                    Some((with, of)) => ensure!(of == column, "{} has another {name} column than {}", paths[s], paths[with]),
+                }
+            }
+            if let Some((s, column)) = held {
+                fields.push(column.clone());
+                arrow_fields.push(Arc::new(own[s].field_with_name(name).with_context(|| format!("the {name} column of {}", paths[s]))?.clone()));
+            }
+        }
+        for (s, footer) in footers.iter().enumerate() {
+            ensure!(found[s] == footer.file_metadata().schema().get_fields().len(), "{} has a column the table has not", paths[s]);
+        }
+        let root = Arc::new(parquet::schema::types::Type::group_type_builder(first.schema().name()).with_fields(fields).build()?);
+        let columns = parquet::schema::types::SchemaDescriptor::new(root.clone());
+        let places: Vec<Vec<Option<usize>>> = footers
+            .iter()
+            .map(|footer| columns.columns().iter().map(|column| footer.file_metadata().schema_descr().columns().iter().position(|own| own.path() == column.path())).collect())
+            .collect();
+        // What says how the rows of a row group lie names columns by where
+        // they are, which is the same in the file: the maps left out are
+        // the last of the table's columns.
+        for (s, footer) in footers.iter().enumerate() {
+            for sorted in footer.row_groups().iter().filter_map(|group| group.sorting_columns()).flatten() {
+                ensure!(places[s].get(sorted.column_idx as usize) == Some(&Some(sorted.column_idx as usize)), "{} is sorted by a column that is elsewhere in the merged file", paths[s]);
+            }
+        }
+        let arrow = Arc::new(arrow::datatypes::Schema::new_with_metadata(arrow_fields, own[0].metadata().clone()));
+        Ok(Some(Joined { root, arrow, places }))
+    }
+}
+
+/// A column chunk of `rows` rows none of which has the map it is of.
+fn write_none(column: &mut parquet::file::writer::SerializedColumnWriter<'_>, rows: usize) -> Result<()> {
+    use parquet::column::writer::ColumnWriter;
+    let levels = vec![0i16; rows];
+    let written = match column.untyped() {
+        ColumnWriter::BoolColumnWriter(writer) => writer.write_batch(&[], Some(&levels), Some(&levels))?,
+        ColumnWriter::Int64ColumnWriter(writer) => writer.write_batch(&[], Some(&levels), Some(&levels))?,
+        ColumnWriter::DoubleColumnWriter(writer) => writer.write_batch(&[], Some(&levels), Some(&levels))?,
+        ColumnWriter::ByteArrayColumnWriter(writer) => writer.write_batch(&[], Some(&levels), Some(&levels))?,
+        _ => bail!("a column of a kind no map of typed values has"),
+    };
+    ensure!(written == 0, "{written} values written for rows that have none");
+    Ok(())
+}
+
+/// Write to `out` one Parquet file holding the row groups of every source,
+/// in order, from the part of its file that `part` gives for a source's
+/// row group: their column chunks copied as they are, but for the small
+/// row groups that `together` has written again as one. `footers` and
+/// `paths` are the sources'. Returns the footer written and the rows
+/// written again. The sources have the same columns, but for the maps of
+/// typed values each left out ([`Joined`]).
+fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&str], shape: Shape, together: Together, part: &mut dyn FnMut(usize, usize) -> Result<Arc<Window>>) -> Result<(ParquetMetaData, u64)> {
+    let first = *footers.first().context("nothing to merge")?;
+    let joined = Joined::of(footers, paths, shape)?;
+    // The row groups in their order, and which of them are written again:
+    // a small one beside a small one. One alone would gain nothing.
+    let rows: Vec<usize> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.num_rows() as usize).collect();
+    let small = |i: usize| rows[i] < together.small_rows;
+    let again: Vec<bool> = (0..rows.len()).map(|i| small(i) && ((i > 0 && small(i - 1)) || (i + 1 < rows.len() && small(i + 1)))).collect();
+    // The rows written again that follow each row group with none copied
+    // between.
+    let mut left = vec![0usize; rows.len()];
+    for i in (0..rows.len().saturating_sub(1)).rev() {
+        left[i] = if again[i + 1] { rows[i + 1] + left[i + 1] } else { 0 };
+    }
+
+    // Each row group that is copied stays sorted as its file was; the
+    // footer says so only when every source did, and none was written
+    // again.
+    let sorting = first.row_groups().first().and_then(|g| g.sorting_columns().cloned());
+    let sorted_alike = footers.iter().flat_map(|f| f.row_groups()).all(|g| g.sorting_columns().is_some() == sorting.is_some());
+    let properties = match again.iter().any(|again| *again) {
+        false => WriterProperties::builder()
+            .set_created_by(concat!("siglake ", env!("CARGO_PKG_VERSION")).to_string())
+            .set_sorting_columns(if sorted_alike { sorting } else { None })
+            .build(),
+        // The row groups written again are encoded as a worker encodes
+        // them, with the compression of the first source.
+        true => {
+            let options = crate::parquet_out::ParquetOptions { order: crate::parquet_out::RowOrder::Arrival, ..Default::default() };
+            let mut properties = crate::parquet_out::writer_properties_builder(&options, shape)?;
+            if let Some(column) = first.row_groups().first().and_then(|g| g.columns().first()) {
+                properties = properties.set_compression(column.compression());
+            }
+            properties.build()
+        }
+    };
+
+    let root = match &joined {
+        Some(joined) => joined.root.clone(),
+        None => first.file_metadata().schema_descr().root_schema_ptr(),
+    };
+    let mut writer = SerializedFileWriter::new(out, root, Arc::new(properties))?;
+    // What reading a source's rows and writing them again takes: made when
+    // the first such row group comes.
+    let mut readers: Vec<Option<ArrowReaderMetadata>> = vec![None; footers.len()];
+    let mut encoders: Option<(ArrowRowGroupWriterFactory, arrow::datatypes::SchemaRef)> = None;
+    // The row group being put together: a writer a column, and its rows.
+    let mut open: Option<(Vec<ArrowColumnWriter>, usize)> = None;
+    let (mut i, mut again_rows) = (0usize, 0u64);
+    for (s, footer) in footers.iter().enumerate() {
+        let page_index = footer.page_index();
+        for (g, group) in footer.row_groups().iter().enumerate() {
+            let window = part(s, g)?;
+            if again[i] {
+                if readers[s].is_none() {
+                    readers[s] = Some(ArrowReaderMetadata::try_new(Arc::new(ParquetMetaData::clone(footer)), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {}", paths[s]))?);
+                }
+                let reader = readers[s].clone().context("a source with nothing to read it by")?;
+                if encoders.is_none() {
+                    let schema = joined.as_ref().map_or(reader.schema(), |joined| &joined.arrow).clone();
+                    encoders = Some((ArrowRowGroupWriterFactory::try_new(&writer, schema.clone())?, schema));
+                }
+                let (factory, schema) = encoders.as_ref().context("nothing to write rows again with")?;
+                if open.is_none() {
+                    open = Some((factory.create_column_writers(writer.flushed_row_groups().len())?, 0));
+                }
+                let (columns, held) = open.as_mut().context("no row group to write rows to")?;
+                let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window.view(), reader).with_row_groups(vec![g]).with_batch_size(8192).build()?;
+                for batch in batches {
+                    let batch = batch.with_context(|| format!("read row group {g} of {}", paths[s]))?;
+                    // The rows of a source without a map the file has
+                    // have none of it.
+                    let batch = if joined.is_some() { crate::batch::with_typed(&batch, schema)? } else { batch };
+                    let mut to = columns.iter_mut();
+                    for (field, column) in schema.fields().iter().zip(batch.columns()) {
+                        for leaf in compute_leaves(field, column)? {
+                            to.next().context("a column with no writer")?.write(&leaf)?;
+                        }
+                    }
+                }
+                *held += rows[i];
+                again_rows += rows[i] as u64;
+                // It ends where what follows is copied, and when it is
+                // full: unless what is left would itself be a small one.
+                if left[i] == 0 || (*held >= together.rows && left[i] >= together.small_rows) {
+                    let (columns, _) = open.take().context("no row group to end")?;
+                    let mut row_group = writer.next_row_group()?;
+                    for column in columns {
+                        column.close()?.append_to_row_group(&mut row_group)?;
+                    }
+                    row_group.close()?;
+                }
+            } else {
+                let mut row_group = writer.next_row_group()?;
+                // Each column of the file from where the source has it.
+                let all: Vec<Option<usize>>;
+                let places: &[Option<usize>] = match &joined {
+                    Some(joined) => &joined.places[s],
+                    None => {
+                        all = (0..group.columns().len()).map(Some).collect();
+                        &all
+                    }
+                };
+                for place in places {
+                    let Some(c) = *place else {
+                        let mut none = row_group.next_column()?.context("a column with no writer")?;
+                        write_none(&mut none, group.num_rows() as usize)?;
+                        none.close()?;
+                        continue;
+                    };
+                    let column = group.column(c);
+                    let close = ColumnCloseResult {
+                        bytes_written: column.compressed_size() as u64,
+                        rows_written: group.num_rows() as u64,
+                        metadata: column.clone(),
+                        bloom_filter: None,
+                        column_index: page_index.and_then(|index| index.column_index(g, c)).cloned(),
+                        offset_index: page_index.and_then(|index| index.offset_index(g, c)).cloned(),
+                    };
+                    row_group.append_column(&*window, close)?;
+                }
+                row_group.close()?;
+            }
+            i += 1;
+        }
+    }
+    ensure!(open.is_none(), "a row group was left unwritten");
+
+    // What the footers carry besides the rows: the Arrow schema, which is the
+    // same in each, and the counts, which add up.
+    let value_of = |footer: &ParquetMetaData, key: &str| -> Option<String> {
+        footer.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == key)?.value.clone()
+    };
+    let arrow_schema = match &joined {
+        Some(joined) => Some(parquet::arrow::encode_arrow_schema(&joined.arrow)),
+        None => value_of(first, parquet::arrow::ARROW_SCHEMA_META_KEY),
+    };
+    if let Some(arrow_schema) = arrow_schema {
+        writer.append_key_value_metadata(KeyValue::new(parquet::arrow::ARROW_SCHEMA_META_KEY.to_string(), arrow_schema));
+    }
+    if let Some(minutes) = footers.iter().map(|f| value_of(f, TIME_BUCKETS_KEY)).collect::<Option<Vec<_>>>() {
+        let mut sum: BTreeMap<i64, u64> = BTreeMap::new();
+        for minutes in &minutes {
+            for (start, rows) in index::decode_minutes(minutes)? {
+                *sum.entry(start).or_insert(0) += rows;
+            }
+        }
+        writer.append_key_value_metadata(KeyValue::new(TIME_BUCKETS_KEY.to_string(), index::minutes_json(&sum)));
+    }
+    if let Some(counts) = footers.iter().map(|f| value_of(f, GROUP_COUNTS_KEY)).collect::<Option<Vec<_>>>() {
+        let counts: Vec<BTreeMap<String, ColumnCounts>> = counts.iter().map(|c| index::decode_group_counts(c)).collect::<Result<_>>()?;
+        // A column is counted only where every source counted it and the
+        // values together are not too many: a partial count would be wrong.
+        let mut sum: BTreeMap<String, ColumnCounts> = BTreeMap::new();
+        for name in counts[0].keys().filter(|name| counts.iter().all(|c| c.contains_key(*name))) {
+            let mut column = ColumnCounts::default();
+            for source in &counts {
+                column.nulls += source[name].nulls;
+                for (value, rows) in &source[name].values {
+                    *column.values.entry(value.clone()).or_insert(0) += rows;
+                }
+            }
+            if column.values.len() <= GROUP_COUNT_CAP {
+                sum.insert(name.clone(), column);
+            }
+        }
+        if let Some(blob) = index::encode_group_counts(&sum)? {
+            writer.append_key_value_metadata(KeyValue::new(GROUP_COUNTS_KEY.to_string(), blob));
+        }
+    }
+    Ok((writer.close()?, again_rows))
+}
+
+/// Bytes of a source's index: lent from the whole of it, or read from the
+/// store for the asking.
+enum Taken<'a> {
+    Lent(&'a [u8]),
+    Read(Bytes),
+}
+
+impl std::ops::Deref for Taken<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Taken::Lent(bytes) => bytes,
+            Taken::Read(bytes) => bytes,
+        }
+    }
+}
+
+/// An index in the store, for a merge that reads it as it walks it.
+struct InStore {
+    store: Store,
+    key: StorePath,
+    /// Where the index begins in its file.
+    blob_at: u64,
+    /// The fewest and the most bytes one request asks for.
+    step: (u64, u64),
+    runtime: tokio::runtime::Handle,
+    /// The nanoseconds the walk has waited for bytes of it to come.
+    waited: std::sync::atomic::AtomicU64,
+}
+
+/// A request under way, and not any further once nobody waits for it.
+struct Asked(tokio::task::JoinHandle<Result<Bytes>>);
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Requests a [`Forward`] keeps under way beyond what was asked of it.
+const AHEAD: usize = 2;
+
+/// One section of a row group of an index in the store, read forward.
+///
+/// A merge walks a row group's terms in order, and what it wants of each of
+/// the row group's sections then lies after what it wanted before. So a
+/// section is asked of the store a step at a time, a little ahead of the
+/// walk, and what the walk has passed is let go: of a section of any length
+/// a few steps are held.
+struct Forward {
+    /// Where the section ends in the file: nothing is read ahead past it.
+    end: u64,
+    /// The bytes one request asks for.
+    step: u64,
+    /// What has come and is not let go: where each begins in the file, one
+    /// after another.
+    here: VecDeque<(u64, Bytes)>,
+    /// What is on its way, following that.
+    coming: VecDeque<(Range<u64>, Asked)>,
+    /// The first byte not asked for yet.
+    next: u64,
+}
+
+impl Forward {
+    /// Over `section` of the file, in requests of between `least` and
+    /// `most` bytes.
+    fn new(section: Range<u64>, (least, most): (u64, u64)) -> Forward {
+        let step = ((section.end - section.start) / 16).clamp(least.max(1), most.max(least).max(1));
+        Forward { end: section.end, step, here: VecDeque::new(), coming: VecDeque::new(), next: section.start }
+    }
+
+    /// Ask the store for what follows, as far as `to`.
+    fn ask(&mut self, of: &InStore, to: u64) {
+        let range = self.next..to;
+        let (store, key, asked) = (of.store.clone(), of.key.clone(), range.clone());
+        let fetch = of.runtime.spawn(async move {
+            let bytes = store.store.get_range(&key, asked.clone()).await.with_context(|| format!("fetch bytes {} to {} of {key}", asked.start, asked.end))?;
+            ensure!(bytes.len() as u64 == asked.end - asked.start, "{key} gave {} bytes of the {} asked for", bytes.len(), asked.end - asked.start);
+            Ok(bytes)
+        });
+        self.coming.push_back((range, Asked(fetch)));
+        self.next = to;
+    }
+
+    /// Ask for the section's first steps: a walk that begins need not wait
+    /// for each of its sources' sections in turn.
+    fn begin(&mut self, of: &InStore) {
+        while self.coming.len() < AHEAD && self.next < self.end {
+            let to = (self.next + self.step).min(self.end);
+            self.ask(of, to);
+        }
+    }
+
+    /// Ask now for bytes `range` of the file, which the walk is about to
+    /// read, as far as they are not asked for: nothing is waited for. A
+    /// term with a long list is in many sources, and each is then on its
+    /// way before the first is waited for.
+    fn want(&mut self, of: &InStore, range: Range<u64>) {
+        if range.start <= self.next && self.next < range.end {
+            self.ask(of, range.end);
+        }
+    }
+
+    /// Bytes `range` of the file. Not from a task of the runtime: it waits.
+    fn read(&mut self, of: &InStore, range: Range<u64>) -> Result<Bytes> {
+        if range.start >= range.end {
+            return Ok(Bytes::new());
+        }
+        // What lies before it is let go.
+        while self.here.front().is_some_and(|(at, bytes)| at + bytes.len() as u64 <= range.start) {
+            self.here.pop_front();
+        }
+        if self.here.is_empty() {
+            while self.coming.front().is_some_and(|(asked, _)| asked.end <= range.start) {
+                self.coming.pop_front();
+            }
+        }
+        // Before what is held, or past what was asked for: not what a walk
+        // in order wants next. Begin again from there.
+        let from = self.here.front().map(|(at, _)| *at).or(self.coming.front().map(|(asked, _)| asked.start)).unwrap_or(self.next);
+        if range.start < from || range.start > self.next {
+            self.here.clear();
+            self.coming.clear();
+            self.next = range.start;
+        }
+        while self.here.back().is_none_or(|(at, bytes)| at + (bytes.len() as u64) < range.end) {
+            // What is wanted and not asked for yet, in one request however
+            // long it is.
+            if self.next < range.end {
+                let to = range.end.max((self.next + self.step).min(self.end.max(range.end)));
+                self.ask(of, to);
+            }
+            let (asked, mut fetch) = self.coming.pop_front().context("index: nothing more of a section is on its way")?;
+            let waiting = Instant::now();
+            let bytes = of.runtime.block_on(&mut fetch.0).map_err(|err| anyhow::anyhow!("a fetch stopped: {err}"))??;
+            of.waited.fetch_add(waiting.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.here.push_back((asked.start, bytes));
+        }
+        while self.coming.len() < AHEAD && self.next < self.end {
+            let to = (self.next + self.step).min(self.end);
+            self.ask(of, to);
+        }
+        let (len, (at, first)) = ((range.end - range.start) as usize, self.here.front().context("index: nothing of a section is at hand")?);
+        let skip = (range.start - at) as usize;
+        if skip + len <= first.len() {
+            return Ok(first.slice(skip..skip + len));
+        }
+        // Across requests: put together.
+        let mut out = Vec::with_capacity(len);
+        for (at, bytes) in &self.here {
+            let (start, stop) = (range.start.max(*at), range.end.min(at + bytes.len() as u64));
+            if start < stop {
+                out.extend_from_slice(&bytes[(start - at) as usize..(stop - at) as usize]);
+            }
+        }
+        ensure!(out.len() == len, "index: {} bytes of a section were at hand of the {len} wanted", out.len());
+        Ok(Bytes::from(out))
+    }
+}
+
+/// The sections of a row group in the order they lie in the index: its long
+/// postings, its dictionary blocks with the short postings after each, its
+/// long positions, and its blocks' short positions.
+const LONG_POSTINGS: usize = 0;
+const DICTIONARY: usize = 1;
+const LONG_POSITIONS: usize = 2;
+const SHORT_POSITIONS: usize = 3;
+
+/// Where the sections of a row group lie in its index, as its blocks say.
+fn sections_of(group: &Group) -> [Range<u64>; 4] {
+    let mut sections = [u64::MAX..0, u64::MAX..0, u64::MAX..0, u64::MAX..0];
+    let mut widen = |section: usize, range: Range<u64>| {
+        if range.start < range.end {
+            sections[section] = sections[section].start.min(range.start)..sections[section].end.max(range.end);
+        }
+    };
+    for block in &group.blocks {
+        widen(LONG_POSTINGS, block.large.clone());
+        widen(DICTIONARY, block.dict.range());
+        widen(DICTIONARY, block.postings.range());
+        widen(LONG_POSITIONS, block.large_positions.clone());
+        widen(SHORT_POSITIONS, block.positions.range());
+    }
+    sections.map(|section| if section.start < section.end { section } else { 0..0 })
+}
+
+/// Where a segment's bytes come from.
+enum Reads<'a> {
+    /// The index, whole.
+    Whole(&'a [u8]),
+    /// The store, each section of the row group read forward.
+    Store(&'a InStore, Box<[Forward; 4]>),
+}
+
+impl<'a> Reads<'a> {
+    /// Bytes `range` of the index, which lie in `section` of the row group.
+    fn take(&mut self, section: usize, range: Range<u64>) -> Result<Taken<'a>> {
+        match self {
+            Reads::Whole(blob) => {
+                let blob: &'a [u8] = *blob;
+                Ok(Taken::Lent(blob.get(range.start as usize..range.end as usize).context("index: a section lies outside the index")?))
+            }
+            Reads::Store(of, forward) => Ok(Taken::Read(forward[section].read(of, of.blob_at + range.start..of.blob_at + range.end)?)),
+        }
+    }
+
+    /// Ask the store for the beginning of each section.
+    fn begin(&mut self) {
+        if let Reads::Store(of, forward) = self {
+            for section in forward.iter_mut() {
+                section.begin(of);
+            }
+        }
+    }
+
+    /// Ask the store now for bytes `range` of the index, in `section`,
+    /// which are about to be taken.
+    fn want(&mut self, section: usize, range: Range<u64>) {
+        if let Reads::Store(of, forward) = self {
+            forward[section].want(of, of.blob_at + range.start..of.blob_at + range.end);
+        }
+    }
+}
+
+/// What a merge has of a source's index before it walks it.
+struct Head<'a> {
+    /// The rows of its data file.
+    rows: u64,
+    /// What its file's footer says of the index.
+    meta: serde_json::Value,
+    directory: Directory,
+    /// Its keys' table and their buckets, when its file holds keys, and
+    /// what the file says they are of.
+    keys: Option<(Taken<'a>, KeysAt<'a>)>,
+    keys_of: Option<(Option<String>, String)>,
+    from: HeadFrom<'a>,
+}
+
+/// Where the buckets of a source's keys are: at hand, or these bytes of
+/// its index file in the store.
+enum KeysAt<'a> {
+    Lent(&'a [u8]),
+    InStore(Range<u64>),
+}
+
+/// Where the rest of an index is.
+enum HeadFrom<'a> {
+    /// At hand: the index, whole.
+    Whole(&'a [u8]),
+    Store(InStore),
+}
+
+impl<'a> Head<'a> {
+    /// Of an index file that is at hand, whose data file holds `rows` rows.
+    fn of_file(file: &'a [u8], rows: u64) -> Result<Head<'a>> {
+        let (meta, blob) = index::puffin_blob(file)?;
+        ensure!(blob.len() >= TRAILER_LEN, "index: too short");
+        let trailer = Trailer::parse(blob)?;
+        let directory = blob.get(trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize).context("index: the directory lies outside the index")?;
+        let directory = Self::directory(&meta, directory, &trailer, rows)?;
+        let keys = index::puffin_keys(file)?.map(|(table, buckets)| (Taken::Lent(table), KeysAt::Lent(buckets)));
+        Ok(Head { rows, meta, directory, keys, keys_of: index::puffin_keys_of(file)?, from: HeadFrom::Whole(blob) })
+    }
+
+    /// Of an index as a merge was given it.
+    fn of(at: &'a IndexAt, rows: u64, store: &Store, runtime: &tokio::runtime::Handle, step: (u64, u64)) -> Result<Head<'a>> {
+        match at {
+            IndexAt::Whole(file) => Self::of_file(file, rows),
+            IndexAt::Store(remote) => {
+                let directory = Self::directory(&remote.meta, &remote.directory, &remote.trailer, rows)?;
+                let keys = remote.keys.as_ref().map(|(table, buckets)| (Taken::Read(table.clone()), KeysAt::InStore(buckets.clone())));
+                let from = HeadFrom::Store(InStore { store: store.clone(), key: remote.key.clone(), blob_at: remote.blob_at, step, runtime: runtime.clone(), waited: Default::default() });
+                Ok(Head { rows, meta: remote.meta.clone(), directory, keys, keys_of: remote.keys_of.clone(), from })
+            }
+        }
+    }
+
+    /// The directory of an index a merge can walk, of a file of `rows` rows.
+    fn directory(meta: &serde_json::Value, directory: &[u8], trailer: &Trailer, rows: u64) -> Result<Directory> {
+        let kind = meta["type"].as_str().unwrap_or_default();
+        ensure!([SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE].contains(&kind) && meta.get("compression-codec").is_none(), "an index of type {kind:?} cannot be merged");
+        let directory = Directory::parse(directory, trailer)?;
+        ensure!(u64::from(directory.n_rows) == rows, "an index of {} rows for a file of {rows}", directory.n_rows);
+        Ok(directory)
+    }
+}
+
+#[cfg(test)]
+fn stored<'a>(blob: &'a [u8], span: &crate::seg2::Span) -> Result<&'a [u8]> {
+    blob.get(span.offset as usize..span.offset as usize + span.len as usize).context("index: a section lies outside the index")
+}
+
+/// One row group of one source index, walked term by term.
+struct Segment<'a> {
+    from: Reads<'a>,
+    version: u8,
+    group: &'a Group,
+    /// Rows of the merged file before this source's first.
+    base: u32,
+    next_block: usize,
+    block: usize,
+    terms: Option<Terms<Vec<u8>>>,
+    /// The open block's shared postings, once a term has needed them, and
+    /// its shared positions.
+    shared: Option<Vec<u8>>,
+    shared_positions: Option<Vec<u8>>,
+    entry: Option<Entry>,
+}
+
+/// Positions at least this long, all told, go into a merged index as the
+/// frames their sources stored; shorter ones are compressed again as one.
+const CARRIED_POSITIONS_BYTES: u64 = 64 << 10;
+
+/// Part of one term's positions, from one source or several in a row.
+enum Piece<'a> {
+    /// Short ones, as numbers: these bytes of [`Gathered::raw`].
+    Raw(std::ops::Range<usize>),
+    /// Long ones, as their source stores them: frames that decompress to
+    /// `raw_len` bytes with this checksum.
+    Stored { frames: Taken<'a>, raw_len: u32, crc: u32 },
+}
+
+/// One term's positions from every source that holds it, in the order of the
+/// sources, which is the order of its rows.
+#[derive(Default)]
+struct Gathered<'a> {
+    pieces: Vec<Piece<'a>>,
+    raw: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl<'a> Gathered<'a> {
+    fn clear(&mut self) {
+        self.pieces.clear();
+        self.raw.clear();
+        self.out.clear();
+    }
+
+    fn raw(&mut self, positions: &[u8]) {
+        let start = self.raw.len();
+        self.raw.extend_from_slice(positions);
+        match self.pieces.last_mut() {
+            Some(Piece::Raw(range)) => range.end = self.raw.len(),
+            _ => self.pieces.push(Piece::Raw(start..self.raw.len())),
+        }
+    }
+
+    fn stored(&mut self, frames: Taken<'a>, raw_len: u32, crc: u32) {
+        self.pieces.push(Piece::Stored { frames, raw_len, crc });
+    }
+
+    /// The term's positions for the merged index. Nothing in a term's
+    /// positions says which rows they are of, so one source's follow the
+    /// last one's as they are: as numbers when they are short, and otherwise
+    /// as the frames already stored, which is most of an index's bytes and
+    /// none of the work. A frame carried over is not opened here; its
+    /// checksum goes into the merged term's, so a reader still finds damage.
+    fn finish(&mut self, builder: &mut Seg3Builder, carried_bytes: u64) -> Result<Positions<'_>> {
+        if self.pieces.iter().all(|piece| matches!(piece, Piece::Raw(_))) {
+            return Ok(Positions::Raw(&self.raw));
+        }
+        let total: u64 = self
+            .pieces
+            .iter()
+            .map(|piece| match piece {
+                Piece::Raw(range) => range.len() as u64,
+                Piece::Stored { raw_len, .. } => u64::from(*raw_len),
+            })
+            .sum();
+        let raw_len = u32::try_from(total).context("the positions of one term take more than four gigabytes")?;
+        self.out.clear();
+        if total < carried_bytes {
+            for piece in &self.pieces {
+                match piece {
+                    Piece::Raw(range) => self.out.extend_from_slice(&self.raw[range.clone()]),
+                    Piece::Stored { frames, raw_len, crc } => {
+                        let raw = crate::seg2::unzstd(frames, *raw_len as usize).context("decompress a term's positions")?;
+                        ensure!(raw.len() == *raw_len as usize && crc32fast::hash(&raw) == *crc, "a term's positions do not match their checksum");
+                        self.out.extend_from_slice(&raw);
+                    }
+                }
+            }
+            return Ok(Positions::Raw(&self.out));
+        }
+        let mut crc = crc32fast::Hasher::new();
+        for piece in &self.pieces {
+            match piece {
+                Piece::Raw(range) => {
+                    let raw = &self.raw[range.clone()];
+                    crc.update(raw);
+                    self.out.extend_from_slice(&builder.frame(raw)?);
+                }
+                Piece::Stored { frames, raw_len, crc: theirs } => {
+                    crc.combine(&crc32fast::Hasher::new_with_initial_len(*theirs, u64::from(*raw_len)));
+                    self.out.extend_from_slice(frames);
+                }
+            }
+        }
+        Ok(Positions::Stored { frames: &self.out, raw_len, crc: crc.finalize() })
+    }
+}
+
+impl<'a> Segment<'a> {
+    /// Ask the store for what the term it is at has in the long sections,
+    /// without waiting for it.
+    fn want(&mut self, positions: bool) {
+        let Some(entry) = &self.entry else { return };
+        if let Place::Own { range, .. } = &entry.place {
+            self.from.want(LONG_POSTINGS, range.clone());
+        }
+        if let (true, Some(PositionsPlace::Own { range, .. })) = (positions, &entry.positions) {
+            self.from.want(LONG_POSITIONS, range.clone());
+        }
+    }
+
+    /// Step to the next term. Leaves `entry` empty after the last.
+    fn advance(&mut self) -> Result<()> {
+        loop {
+            if let Some(terms) = &mut self.terms {
+                if let Some(entry) = terms.next()? {
+                    self.entry = Some(entry);
+                    return Ok(());
+                }
+            }
+            self.entry = None;
+            self.terms = None;
+            let Some(block) = self.group.blocks.get(self.next_block) else { return Ok(()) };
+            let raw = block.dict.open(&self.from.take(DICTIONARY, block.dict.range())?)?;
+            self.terms = Some(Terms::new(raw, self.version, self.group, block)?);
+            self.shared = None;
+            self.shared_positions = None;
+            self.block = self.next_block;
+            self.next_block += 1;
+        }
+    }
+
+    /// The term it is at.
+    fn term(&self) -> Option<&[u8]> {
+        self.entry.as_ref()?;
+        self.terms.as_ref().map(Terms::term)
+    }
+
+    /// The rows of the term it is at, as ordinals in the merged file.
+    #[cfg(test)]
+    fn rows(&mut self, mut f: impl FnMut(u32)) -> Result<()> {
+        let entry = self.entry.as_ref().context("index: no term to read")?;
+        let (group, base) = (self.group, self.base);
+        let block = &group.blocks[self.block];
+        match &entry.place {
+            Place::Shared(_) => {
+                if self.shared.is_none() {
+                    self.shared = Some(block.postings.open(&self.from.take(DICTIONARY, block.postings.range())?)?);
+                }
+                entry.for_each_row(group, self.shared.as_deref().unwrap_or_default(), |row| f(base + row))
+            }
+            Place::Own { range, .. } => {
+                let bytes = self.from.take(LONG_POSTINGS, range.clone())?;
+                entry.for_each_row(group, &bytes, |row| f(base + row))
+            }
+        }
+    }
+
+    /// Add the rows of the term it is at to `postings` as differences, the
+    /// first from `last`: ordinals in the merged file. Returns how many.
+    fn append_rows(&mut self, postings: &mut Vec<u8>, last: &mut u32) -> Result<u32> {
+        let entry = self.entry.as_ref().context("index: no term to read")?;
+        let (group, base) = (self.group, self.base);
+        let block = &group.blocks[self.block];
+        let own;
+        let rows = match &entry.place {
+            Place::Shared(_) => {
+                if self.shared.is_none() {
+                    self.shared = Some(block.postings.open(&self.from.take(DICTIONARY, block.postings.range())?)?);
+                }
+                entry.open_rows(group, self.shared.as_deref().unwrap_or_default())?
+            }
+            Place::Own { range, .. } => {
+                own = self.from.take(LONG_POSTINGS, range.clone())?;
+                entry.open_rows(group, &own)?
+            }
+        };
+        rows.append_differences(base, postings, last)?;
+        Ok(rows.rows)
+    }
+
+    /// Add the positions of the term it is at to `into`.
+    fn positions(&mut self, into: &mut Gathered<'a>) -> Result<()> {
+        let entry = self.entry.as_ref().context("index: no term to read")?;
+        let block = &self.group.blocks[self.block];
+        match entry.positions.as_ref().context("index: a term without its positions")? {
+            PositionsPlace::Shared(range) => {
+                if self.shared_positions.is_none() {
+                    self.shared_positions = Some(block.positions.open(&self.from.take(SHORT_POSITIONS, block.positions.range())?)?);
+                }
+                let shared = self.shared_positions.as_deref().unwrap_or_default();
+                into.raw(shared.get(range.clone()).context("index: positions outside their block")?);
+            }
+            PositionsPlace::Own { range, raw_len, crc } => {
+                let frames = self.from.take(LONG_POSITIONS, range.clone())?;
+                into.stored(frames, *raw_len, *crc);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Merge index files, each given with the rows of its data file, into one
+/// index over the rows of all of them in that order. Returns the index and
+/// the number of terms it holds.
+pub fn merge_indexes(sources: &[(&[u8], u64)]) -> Result<(Vec<u8>, u64)> {
+    merge_indexes_carrying(sources, CARRIED_POSITIONS_BYTES)
+}
+
+/// [`merge_indexes`], carrying over as stored the positions that take
+/// `carried_bytes` or more.
+fn merge_indexes_carrying(sources: &[(&[u8], u64)], carried_bytes: u64) -> Result<(Vec<u8>, u64)> {
+    let heads = sources.iter().map(|&(file, rows)| Head::of_file(file, rows)).collect::<Result<Vec<_>>>()?;
+    merge_heads(&heads, carried_bytes)
+}
+
+/// The index of the rows of all of `heads` in that order, held whole, and
+/// the number of terms it holds.
+fn merge_heads(heads: &[Head<'_>], carried_bytes: u64) -> Result<(Vec<u8>, u64)> {
+    let mut builder = Seg3Builder::new(total_rows(heads)?, with_positions(heads)?)?;
+    merge_terms(heads, &mut builder, carried_bytes)?;
+    builder.finish()
+}
+
+/// The rows a merged index is over.
+fn total_rows(heads: &[Head<'_>]) -> Result<u32> {
+    u32::try_from(heads.iter().map(|head| head.rows).sum::<u64>()).context("a merged file holds more rows than an index can number")
+}
+
+/// Whether a merged index keeps positions: when every source has them.
+/// Sources that differ also differ in which words are terms, and do not
+/// make one index.
+fn with_positions(heads: &[Head<'_>]) -> Result<bool> {
+    let positions = heads.iter().all(|head| head.directory.positions());
+    ensure!(positions || heads.iter().all(|head| !head.directory.positions()), "indexes with and without positions cannot be merged");
+    Ok(positions)
+}
+
+/// Walk the terms of every one of `heads` in order and add each to
+/// `builder` with its rows in all of them, the sources' rows one after
+/// another.
+fn merge_terms<'a>(heads: &'a [Head<'a>], builder: &mut Seg3Builder, carried_bytes: u64) -> Result<()> {
+    let positions = with_positions(heads)?;
+    let mut segments: Vec<Segment<'a>> = Vec::new();
+    let mut base = 0u32;
+    for head in heads {
+        for group in &head.directory.groups {
+            let from = match &head.from {
+                HeadFrom::Whole(blob) => Reads::Whole(*blob),
+                // An index in siglake 0.5's layout has its sections otherwise.
+                HeadFrom::Store(of) => {
+                    ensure!(head.directory.version >= 3, "an index of version {} is merged whole", head.directory.version);
+                    Reads::Store(of, Box::new(sections_of(group).map(|section| Forward::new(of.blob_at + section.start..of.blob_at + section.end, of.step))))
+                }
+            };
+            segments.push(Segment { from, version: head.directory.version, group, base, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None });
+        }
+        base += head.rows as u32;
+    }
+    // Every source's sections are asked for before the first is waited for.
+    let in_store = heads.iter().any(|head| matches!(head.from, HeadFrom::Store(_)));
+    for segment in &mut segments {
+        segment.from.begin();
+    }
+    for segment in &mut segments {
+        segment.advance()?;
+    }
+
+    let mut gathered = Gathered::default();
+    let (mut term, mut postings): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    loop {
+        // The least term any source is at.
+        let mut least: Option<&[u8]> = None;
+        for segment in &segments {
+            if let Some(at) = segment.term() {
+                if least.is_none_or(|least| at < least) {
+                    least = Some(at);
+                }
+            }
+        }
+        let Some(least) = least else { break };
+        term.clear();
+        term.extend_from_slice(least);
+        // Its rows in each source that has it. Sources are in row order, so
+        // one source's rows follow the last one's.
+        postings.clear();
+        gathered.clear();
+        if in_store {
+            // What is long is asked of every source that has the term
+            // before any of it is waited for.
+            for segment in &mut segments {
+                if segment.term() == Some(term.as_slice()) {
+                    segment.want(positions);
+                }
+            }
+        }
+        let (mut count, mut last) = (0u32, 0u32);
+        for segment in &mut segments {
+            if segment.term() != Some(term.as_slice()) {
+                continue;
+            }
+            count += segment.append_rows(&mut postings, &mut last)?;
+            if positions {
+                segment.positions(&mut gathered)?;
+            }
+            segment.advance()?;
+        }
+        let held = if positions { Some(gathered.finish(builder, carried_bytes)?) } else { None };
+        builder.term(&term, count, &postings, held)?;
+    }
+    Ok(())
+}
+
+/// A [`PartSink`] that hands on what is left when it is flushed: for a
+/// writer that flushes once, when all is written.
+struct Ending(PartSink);
+
+impl Write for Ending {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{AsArray, RecordBatch, StringArray};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use super::*;
+    use crate::batch::{col, LogBatchBuilder};
+    use crate::index::{IndexSet, Scratch};
+    use crate::parquet_out::{encode, sort_by_time, writer_properties, ParquetOptions};
+
+    fn batch(first: usize, rows: usize) -> RecordBatch {
+        typed_batch(first, rows, 0, 0)
+    }
+
+    /// The same rows, every `numbers`th with a whole number among its own
+    /// attributes and every `truths`th with a boolean: none where nought.
+    fn typed_batch(first: usize, rows: usize, numbers: usize, truths: usize) -> RecordBatch {
+        let mut b = LogBatchBuilder::new();
+        for i in first..first + rows {
+            if numbers > 0 && i % numbers == 0 {
+                b.log_typed.ints.push(b"http.status", 200 + (i % 3) as i64);
+            }
+            if truths > 0 && i % truths == 0 {
+                b.log_typed.bools.push(b"cached", i % 2 == 0);
+            }
+            b.log_typed.end_row();
+            // Times of the sources overlap, as files of several workers do.
+            b.push_timestamp(1_700_000_000_000_000_000 + (i as i64 % 700) * 250_000_000);
+            b.observed_ns.push(0);
+            b.trace_id.push(&[(i % 250) as u8 + 1; 16]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(if i % 9 == 0 { b"ERROR" } else { b"INFO" });
+            b.sev_num.push(if i % 9 == 0 { 17 } else { 9 });
+            b.service.push(format!("svc-{}", i % 3).as_bytes());
+            b.body.push(format!("request {i:06} from host-{:03} took {}ms: Status_{} worker{} token{:06x}", i % 97, i * 7 % 1000, i % 5, i % 13, i.wrapping_mul(2_654_435_761) & 0xff_ffff).as_bytes());
+            b.res_schema_url.push(b"");
+            b.res_attrs.keys().push(b"host.name");
+            b.res_attrs.values().push(format!("host-{}", i % 4).as_bytes());
+            b.res_attrs.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(b"");
+            b.scope_version.push(b"");
+            b.scope_attrs.end_row();
+            b.log_attrs.end_row();
+            b.event_name.push(b"");
+        }
+        sort_by_time(&b.finish().0).unwrap()
+    }
+
+    /// A data file and its index as a worker writes them.
+    fn source(batch: &RecordBatch, index: &str) -> Source {
+        source_of_groups(batch, index, 1 << 20)
+    }
+
+    /// The same, in row groups of `row_group_rows`.
+    fn source_of_groups(batch: &RecordBatch, index: &str, row_group_rows: usize) -> Source {
+        let set: IndexSet = index.parse().unwrap();
+        let built = index::build(batch, Shape::Otel, &set, row_group_rows, &mut Scratch::default()).unwrap();
+        let props = writer_properties(&ParquetOptions { row_group_rows, ..ParquetOptions::default() }, Shape::Otel).unwrap();
+        let file = encode(batch, &props, 0, built.footer).unwrap();
+        let ts = batch.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<arrow::datatypes::Int64Type>().values().to_vec();
+        Source {
+            file: LiveFile {
+                path: "data/source.parquet".to_string(),
+                rows: batch.num_rows() as u64,
+                size: file.bytes.len() as u64,
+                min_ts_ns: *ts.iter().min().unwrap(),
+                max_ts_ns: *ts.iter().max().unwrap(),
+                sorted: true,
+                day: None,
+                index: None,
+            },
+            data: file.bytes,
+            index: built.sidecar,
+        }
+    }
+
+    fn bodies(batches: &[RecordBatch]) -> Vec<String> {
+        batches.iter().flat_map(|b| b.column_by_name(col::BODY).unwrap().as_string::<i32>().iter().map(|v| v.unwrap().to_string()).collect::<Vec<_>>()).collect()
+    }
+
+    /// Every term of an index with the rows holding it.
+    fn terms_of(file: &[u8]) -> BTreeMap<String, Vec<u32>> {
+        let (_, blob) = index::puffin_blob(file).unwrap();
+        let trailer = Trailer::parse(blob).unwrap();
+        let directory = Directory::parse(&blob[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap();
+        let mut out: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for group in &directory.groups {
+            let mut segment = Segment { from: Reads::Whole(blob), version: directory.version, group, base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
+            segment.advance().unwrap();
+            while let Some(term) = segment.term().map(|t| String::from_utf8(t.to_vec()).unwrap()) {
+                // The directory lists the terms stored on their own and
+                // those in enough of the rows, as their dictionary blocks
+                // have them, and no others.
+                let entry = segment.entry.clone().unwrap();
+                let apart = matches!(entry.place, crate::seg2::Place::Own { .. }) || matches!(entry.positions, Some(PositionsPlace::Own { .. }));
+                let listed = apart || index::listed_for_rows(term.as_bytes(), entry.rows, group.n_rows);
+                assert_eq!(group.own_entry(term.as_bytes()), (listed && directory.version >= 3).then_some(entry), "{term}");
+                // An attribute's rows are among its block's.
+                assert!(!apart || term.as_bytes()[0] != index::ATTRIBUTE_BYTE, "{term}");
+                let rows = out.entry(term).or_default();
+                segment.rows(|row| rows.push(row)).unwrap();
+                segment.advance().unwrap();
+            }
+        }
+        out
+    }
+
+    /// Every term of an index that keeps positions, with its positions in
+    /// each row holding it.
+    fn positions_of(file: &[u8]) -> BTreeMap<String, Vec<(u32, Vec<u32>)>> {
+        let (_, blob) = index::puffin_blob(file).unwrap();
+        let trailer = Trailer::parse(blob).unwrap();
+        let directory = Directory::parse(&blob[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap();
+        assert!(directory.positions());
+        let mut out: BTreeMap<String, Vec<(u32, Vec<u32>)>> = BTreeMap::new();
+        for group in &directory.groups {
+            let mut segment = Segment { from: Reads::Whole(blob), version: directory.version, group, base: 0, next_block: 0, block: 0, terms: None, shared: None, shared_positions: None, entry: None };
+            segment.advance().unwrap();
+            while let Some(term) = segment.term().map(|t| String::from_utf8(t.to_vec()).unwrap()) {
+                let mut rows = Vec::new();
+                segment.rows(|row| rows.push(row)).unwrap();
+                let block = &group.blocks[segment.block];
+                let place = segment.entry.as_ref().unwrap().positions.clone().unwrap();
+                let raw = match &place {
+                    PositionsPlace::Shared(_) => place.open(&block.positions.open(stored(blob, &block.positions).unwrap()).unwrap()).unwrap().into_owned(),
+                    PositionsPlace::Own { range, .. } => place.open(&blob[range.start as usize..range.end as usize]).unwrap().into_owned(),
+                };
+                let mut walk = crate::seg2::RowPositions::new(&raw);
+                let held = out.entry(term).or_default();
+                for row in rows {
+                    let mut positions = Vec::new();
+                    walk.row(|position| positions.push(position)).unwrap();
+                    held.push((row, positions));
+                }
+                assert!(walk.finished());
+                segment.advance().unwrap();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn merged_indexes_keep_where_each_word_stands() {
+        let batches = [batch(0, 9000), batch(9000, 300), batch(9300, 6000)];
+        let sources: Vec<Source> = batches.iter().map(|b| source(b, "time-buckets,group-counts,seg3,positions")).collect();
+        let expected = bodies(&batches);
+        // What the rows themselves say: each word of a row, however short,
+        // counted from the row's first.
+        let mut wanted: BTreeMap<String, Vec<(u32, Vec<u32>)>> = BTreeMap::new();
+        for (row, body) in expected.iter().enumerate() {
+            for (position, word) in body.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).enumerate() {
+                let held = wanted.entry(word.to_ascii_lowercase()).or_default();
+                match held.last_mut() {
+                    Some((last, positions)) if *last == row as u32 => positions.push(position as u32),
+                    _ => held.push((row as u32, vec![position as u32])),
+                }
+            }
+        }
+        assert!(wanted.contains_key("7ms") && wanted.contains_key("0") && wanted["request"].len() == 15_300);
+        let indexes: Vec<(&[u8], u64)> = sources.iter().map(|s| (s.index.as_deref().unwrap(), s.file.rows)).collect();
+        // Long positions carried over as their sources stored them, at the
+        // size the merger does it and for every term stored on its own; and
+        // none carried, every term's compressed again.
+        for carried_bytes in [CARRIED_POSITIONS_BYTES, 0, u64::MAX] {
+            let (blob, terms) = merge_indexes_carrying(&indexes, carried_bytes).unwrap();
+            assert_eq!(Trailer::parse(&blob).unwrap().version, 4);
+            let file = index::puffin_file(SEG4_BLOB_TYPE, 10, &blob, None, &[]).unwrap();
+            let found = positions_of(&file);
+            assert_eq!(found.len() as u64, terms);
+            assert!(found == wanted, "carrying positions of {carried_bytes} bytes or more");
+        }
+        // The same as indexing all the rows at once, and what `build` names it.
+        let whole = index::seg4_index(&StringArray::from(expected.clone()), 1 << 20, index::SEG3_BLOCK_BYTES).unwrap();
+        assert!(positions_of(&index::puffin_file(SEG4_BLOB_TYPE, 10, &whole, None, &[]).unwrap()) == wanted);
+        let built = build(&sources, Shape::Otel).unwrap();
+        let (file, _) = built.index.unwrap();
+        let (meta, _) = index::puffin_blob(&file).unwrap();
+        assert_eq!((meta["type"].as_str(), meta["properties"]["format"].as_str()), (Some(SEG4_BLOB_TYPE), Some("seg4")));
+        assert!(positions_of(&file) == wanted);
+
+        // An index with positions and one without do not make one index.
+        let plain = source(&batches[1], "time-buckets,group-counts,seg3");
+        let mixed = [indexes[0], (plain.index.as_deref().unwrap(), plain.file.rows)];
+        assert!(merge_indexes(&mixed).is_err());
+    }
+
+    #[test]
+    fn an_index_of_spans_holds_the_words_of_their_names_and_the_values_of_their_columns() {
+        let batch = crate::spangen::generated(3_000, 5);
+        let set: IndexSet = "time-buckets,group-counts,seg3,positions,fields,minutes".parse().unwrap();
+        let built = index::build(&batch, Shape::Traces, &set, 1 << 20, &mut Scratch::default()).unwrap();
+        // Counted by service, by name and by host, as log records are by
+        // service, severity and host.
+        let summary = built.summary.as_ref().expect("the file's counts");
+        assert_eq!(summary.rows, batch.num_rows() as u64);
+        for column in [col::SERVICE_NAME, crate::spans::col::SPAN_NAME, index::HOST_ATTRIBUTE] {
+            assert_eq!(summary.groups[column].values().flat_map(|hour| hour.values.values()).sum::<u64>(), summary.rows, "{column}");
+        }
+        assert_eq!(index::indexed_fields(Shape::Traces, true, true, index::Attributes::None), [col::SCOPE_NAME, col::SERVICE_NAME, crate::spans::col::SPAN_NAME, index::MINUTE_FIELD]);
+        let terms = terms_of(built.sidecar.as_deref().expect("an index file"));
+        // The rows of every value of the three columns.
+        for column in index::SPAN_FIELD_COLUMNS {
+            let values = batch.column_by_name(column).unwrap().as_string::<i32>();
+            let mut wanted: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+            for (row, value) in values.iter().enumerate() {
+                wanted.entry(String::from_utf8(index::field_term(column, value.unwrap().as_bytes())).unwrap()).or_default().push(row as u32);
+            }
+            assert!(wanted.len() >= 3, "{column}");
+            for (term, rows) in &wanted {
+                assert_eq!(terms.get(term), Some(rows), "{column} {term:?}");
+            }
+        }
+        // And the words of the names: every span a server made has a route
+        // under /api.
+        let kinds = batch.column_by_name(crate::spans::col::SPAN_KIND).unwrap().as_primitive::<arrow::datatypes::Int32Type>();
+        let served: Vec<u32> = (0..batch.num_rows() as u32).filter(|&row| kinds.value(row as usize) == 2).collect();
+        assert!(served.len() > 500);
+        assert_eq!(terms.get("api"), Some(&served));
+        // A span has no severity.
+        assert!(!terms.keys().any(|term| term.as_bytes().starts_with(&index::field_prefix(index::SEVERITY_FIELD))));
+    }
+
+    #[test]
+    fn the_rows_of_each_trace_are_listed_and_stay_listed_through_a_merge() {
+        use crate::keys::{Found, KeyTable};
+        let batches = [crate::spangen::generated(3_000, 5), crate::spangen::generated(2_000, 6), crate::spangen::generated(400, 7)];
+        let source = |batch: &RecordBatch, index: &str| {
+            let set: IndexSet = index.parse().unwrap();
+            let built = index::build(batch, Shape::Traces, &set, 1 << 20, &mut Scratch::default()).unwrap();
+            assert_eq!(built.stats.keys > 0 && built.stats.keys_bytes > 0, set.keys);
+            let props = writer_properties(&ParquetOptions::default(), Shape::Traces).unwrap();
+            let file = encode(batch, &props, 0, built.footer).unwrap();
+            let ts = batch.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<arrow::datatypes::Int64Type>().values().to_vec();
+            Source {
+                file: LiveFile {
+                    path: "data/source.parquet".to_string(),
+                    rows: batch.num_rows() as u64,
+                    size: file.bytes.len() as u64,
+                    min_ts_ns: *ts.iter().min().unwrap(),
+                    max_ts_ns: *ts.iter().max().unwrap(),
+                    sorted: true,
+                    day: None,
+                    index: None,
+                },
+                data: file.bytes,
+                index: built.sidecar,
+            }
+        };
+        // Every trace of `batches`, with its rows in them one after another.
+        let check = |file: &[u8], batches: &[RecordBatch]| {
+            let (table, buckets) = index::puffin_keys(file).unwrap().expect("a file with keys");
+            // What a reader asks for to have the directory holds the table.
+            assert!(index::index_tail(file) > table.len() as u64 && table.as_ptr() as usize > index::puffin_blob(file).unwrap().1.as_ptr() as usize);
+            let table = KeyTable::parse(table).unwrap();
+            let mut wanted: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+            let mut row = 0u32;
+            for batch in batches {
+                for id in batch.column_by_name(col::TRACE_ID).unwrap().as_fixed_size_binary().iter() {
+                    wanted.entry(id.unwrap().to_vec()).or_default().push(row);
+                    row += 1;
+                }
+            }
+            assert_eq!((table.rows, table.keys, table.listed), (u64::from(row), wanted.len() as u64, u64::from(row)));
+            assert!(wanted.len() > 50 && wanted.values().any(|rows| rows.len() > 3));
+            for (id, rows) in &wanted {
+                let key = table.key(id);
+                let bucket = table.bucket(key);
+                assert_eq!(table.find(key, &buckets[bucket.start as usize..bucket.end as usize]).unwrap(), Found::Rows(rows.clone()));
+            }
+        };
+        let keyed = "time-buckets,group-counts,seg3,positions,fields,minutes,keys";
+        let sources: Vec<Source> = batches.iter().map(|batch| source(batch, keyed)).collect();
+        check(sources[0].index.as_deref().unwrap(), &batches[..1]);
+        let built = build(&sources, Shape::Traces).unwrap();
+        let (file, _) = built.index.as_ref().expect("an index of every row");
+        check(file, &batches);
+        // The words are the merged file's as before.
+        let rows: u32 = batches.iter().map(|batch| batch.num_rows() as u32).sum();
+        assert!(terms_of(file)["api"].iter().all(|row| *row < rows) && terms_of(file)["api"].len() > 800);
+        // Merged again with another file, and with one that has no keys:
+        // that file is then one without them.
+        let again = Source { file: LiveFile { rows: u64::from(rows), ..sources[0].file.clone() }, data: built.data.clone(), index: Some(Bytes::from(file.clone())) };
+        let twice = build(&[again, source(&batches[2], keyed)], Shape::Traces).unwrap();
+        check(&twice.index.as_ref().unwrap().0, &[&batches[..], &batches[2..]].concat());
+        let unkeyed = build(&[source(&batches[0], keyed), source(&batches[1], "time-buckets,group-counts,seg3,positions,fields,minutes")], Shape::Traces).unwrap();
+        assert!(index::puffin_keys(&unkeyed.index.as_ref().unwrap().0).unwrap().is_none());
+        // A table of log records has no column to list its rows by.
+        let logs = self::source(&batch(0, 500), keyed);
+        assert!(index::puffin_keys(logs.index.as_deref().unwrap()).unwrap().is_none());
+    }
+
+    /// Log records with attributes: a resource's, repeated row after row,
+    /// and a record's own, some in many rows and some in one.
+    fn attributed(first: usize, rows: usize) -> RecordBatch {
+        fn put(map: &mut crate::batch::MapCol, key: &[u8], value: &[u8]) {
+            map.keys().push(key);
+            map.values().push(value);
+        }
+        let mut b = LogBatchBuilder::new();
+        for i in first..first + rows {
+            b.push_timestamp(1_700_000_000_000_000_000 + (i as i64 % 700) * 250_000_000);
+            b.observed_ns.push(0);
+            b.trace_id.push(&[(i % 250) as u8 + 1; 16]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(b"INFO");
+            b.sev_num.push(9);
+            b.service.push(format!("svc-{}", i % 3).as_bytes());
+            b.body.push(format!("request {i:06} took {}ms", i * 7 % 1000).as_bytes());
+            b.res_schema_url.push(b"");
+            // A host in a row or two is found by a key, the others by a term.
+            if i % 400 == 7 {
+                put(&mut b.res_attrs, b"host.name", format!("spare-{i}").as_bytes());
+            } else {
+                put(&mut b.res_attrs, b"host.name", format!("host-{}", i % 4).as_bytes());
+            }
+            put(&mut b.res_attrs, b"pod", format!("pod-{}", i % 37).as_bytes());
+            // Held by the maps that hold the pod, and by no other.
+            put(&mut b.res_attrs, b"rack", format!("rack-{}", i % 37).as_bytes());
+            put(&mut b.res_attrs, b"region", b"west");
+            if i % 50 == 0 {
+                // A key a second time, and one no term can hold.
+                put(&mut b.res_attrs, b"pod", b"another");
+                put(&mut b.res_attrs, b"odd\0key", b"x");
+            }
+            b.res_attrs.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(b"");
+            b.scope_version.push(b"");
+            if i % 3 == 0 {
+                put(&mut b.scope_attrs, b"build", b"abc");
+            }
+            b.scope_attrs.end_row();
+            if i % 7 != 0 {
+                put(&mut b.log_attrs, b"level", format!("lvl-{}", i % 3).as_bytes());
+                put(&mut b.log_attrs, b"request.id", format!("req-{i:06}").as_bytes());
+                put(&mut b.log_attrs, b"user", format!("user-{}", i / 5).as_bytes());
+            }
+            if i % 5 == 0 {
+                // In many rows, and longer than a term may be.
+                put(&mut b.log_attrs, b"note", if i % 2 == 0 { "x" } else { "y" }.repeat(300).as_bytes());
+            }
+            if i % 11 == 0 {
+                put(&mut b.log_attrs, b"empty", b"");
+            }
+            b.log_attrs.end_row();
+            b.event_name.push(b"");
+        }
+        sort_by_time(&b.finish().0).unwrap()
+    }
+
+    /// Every attribute of `batches`, as what its term would be, with the
+    /// rows holding it, the batches' rows one after another.
+    fn attributes_in(batches: &[RecordBatch], shape: Shape) -> BTreeMap<Vec<u8>, Vec<u32>> {
+        use arrow::array::Array;
+        let mut out: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        let mut row = 0u32;
+        for batch in batches {
+            for i in 0..batch.num_rows() {
+                for (name, _) in index::attribute_columns_of(shape, true) {
+                    let entries = batch.column_by_name(name).unwrap().as_map().value(i);
+                    let (keys, values) = (entries.column(0).as_string::<i32>(), entries.column(1).as_string::<i32>());
+                    let mut seen: Vec<&str> = Vec::new();
+                    for entry in 0..entries.len() {
+                        let key = keys.value(entry);
+                        if seen.contains(&key) {
+                            continue;
+                        }
+                        seen.push(key);
+                        if !key.contains('\0') {
+                            out.entry(index::attribute_term(name, key.as_bytes(), values.value(entry).as_bytes())).or_default().push(row);
+                        }
+                    }
+                    // What was sent as a number or a boolean under the map:
+                    // by its text, under the map of its type.
+                    for typed in crate::batch::typed_names(name) {
+                        let Some(map) = batch.column_by_name(&typed) else { continue };
+                        let map = map.as_map();
+                        let keys = crate::batch::map_keys(map);
+                        let mut seen: Vec<&str> = Vec::new();
+                        for entry in map.value_offsets()[i] as usize..map.value_offsets()[i + 1] as usize {
+                            let key = keys.value(entry);
+                            if seen.contains(&key) || key.contains('\0') {
+                                continue;
+                            }
+                            seen.push(key);
+                            let text = match map.values().data_type() {
+                                arrow::datatypes::DataType::Int64 => index::int_text(map.values().as_primitive::<arrow::datatypes::Int64Type>().value(entry)),
+                                arrow::datatypes::DataType::Float64 => index::double_text(map.values().as_primitive::<arrow::datatypes::Float64Type>().value(entry)),
+                                _ => index::bool_text(map.values().as_boolean().value(entry)).to_string(),
+                            };
+                            out.entry(index::attribute_term(&typed, key.as_bytes(), text.as_bytes())).or_default().push(row);
+                        }
+                    }
+                }
+                row += 1;
+            }
+        }
+        out
+    }
+
+    /// `batch` with the sources of its resource's and its scope's maps noted
+    /// as a decoder notes them: the rows of a source hold one map, and a map
+    /// came from three; or, not `repeating`, each row is a source of its own.
+    fn sources_noted(batch: &RecordBatch, repeating: bool) -> RecordBatch {
+        use arrow::array::Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        let mut fields: Vec<std::sync::Arc<Field>> = batch.schema().fields().iter().cloned().collect();
+        let mut columns = batch.columns().to_vec();
+        for name in [col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES] {
+            let maps = batch.column_by_name(name).unwrap().as_map();
+            let mut met: BTreeMap<String, u32> = BTreeMap::new();
+            let sources: Vec<u32> = (0..batch.num_rows())
+                .map(|i| {
+                    let entries = maps.value(i);
+                    let (keys, values) = (entries.column(0).as_string::<i32>(), entries.column(1).as_string::<i32>());
+                    let text: String = (0..entries.len()).map(|entry| format!("{:?}={:?};", keys.value(entry), values.value(entry))).collect();
+                    let next = met.len() as u32;
+                    if repeating { 7 + *met.entry(text).or_insert(next) * 3 + (i % 3) as u32 } else { i as u32 }
+                })
+                .collect();
+            fields.push(std::sync::Arc::new(Field::new(crate::batch::source_column(name), DataType::UInt32, false)));
+            columns.push(std::sync::Arc::new(arrow::array::UInt32Array::from(sources)));
+        }
+        RecordBatch::try_new(std::sync::Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    /// `batch` with the strings of its resource's and its scope's maps kept
+    /// once each and an entry the numbers of its two, as a decoder that
+    /// notes sources hands them on.
+    fn strings_kept_once(batch: &RecordBatch) -> RecordBatch {
+        use arrow::array::{Array, ArrayRef, MapArray, StructArray};
+        use arrow::datatypes::{DataType, Field, Fields, Schema};
+        use std::sync::Arc;
+        let kept = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let mut fields: Vec<Arc<Field>> = batch.schema().fields().iter().cloned().collect();
+        let mut columns = batch.columns().to_vec();
+        for name in [col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES] {
+            let at = batch.schema().index_of(name).unwrap();
+            let map = batch.column(at).as_map();
+            let DataType::Map(entries, sorted) = map.data_type() else { unreachable!() };
+            let DataType::Struct(of) = entries.data_type() else { unreachable!() };
+            let of: Fields = of.iter().map(|field| Arc::new(field.as_ref().clone().with_data_type(kept.clone()))).collect();
+            let strings: Vec<ArrayRef> = [map.keys(), map.values()].into_iter().map(|array| arrow::compute::cast(array, &kept).unwrap()).collect();
+            let entries = Arc::new(entries.as_ref().clone().with_data_type(DataType::Struct(of.clone())));
+            let column = MapArray::new(entries, map.offsets().clone(), StructArray::new(of, strings, None), None, *sorted);
+            fields[at] = Arc::new(fields[at].as_ref().clone().with_data_type(column.data_type().clone()));
+            columns[at] = Arc::new(column);
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    /// Checks that the index file of `batches`, each the rows of one file a
+    /// worker wrote, finds every row of every attribute: under a term or
+    /// under a key, by how many rows of its batch hold it. Returns how many
+    /// attributes have rows under a term and how many under a key.
+    fn check_attributes(file: &[u8], batches: &[RecordBatch], shape: Shape) -> (usize, usize) {
+        use crate::keys::{Found, KeyTable};
+        let wanted = attributes_in(batches, shape);
+        let terms = terms_of(file);
+        let (table, buckets) = index::puffin_keys(file).unwrap().expect("a file with keys");
+        let table = KeyTable::parse(table).unwrap();
+        let unknown: Vec<&String> = terms.keys().filter(|term| term.as_bytes()[0] == index::ATTRIBUTE_BYTE && !wanted.contains_key(term.as_bytes())).take(8).collect();
+        assert!(unknown.is_empty(), "terms of no attribute of the rows: {unknown:?}");
+        let (mut as_terms, mut as_keys) = (0, 0);
+        for (term, rows) in &wanted {
+            let text = String::from_utf8_lossy(term).into_owned();
+            let of_term = terms.get(&text).cloned().unwrap_or_default();
+            let key = table.key_of(index::attribute_hash(term));
+            let bucket = table.bucket(key);
+            let of_key = match table.find(key, &buckets[bucket.start as usize..bucket.end as usize]).unwrap() {
+                Found::Rows(rows) => rows,
+                Found::Absent => Vec::new(),
+                Found::Many => panic!("{text:?} is in more rows than a key lists"),
+            };
+            // Each row is in one of the two.
+            let mut all: Vec<u32> = of_term.iter().chain(&of_key).copied().collect();
+            all.sort_unstable();
+            assert_eq!(&all, rows, "{text:?}");
+            // And all the rows of one batch in the same one.
+            let value = term.len() - 1 - term.iter().rposition(|byte| *byte == 0).unwrap();
+            let mut start = 0u32;
+            for batch in batches {
+                let end = start + batch.num_rows() as u32;
+                let within = |rows: &[u32]| rows.iter().filter(|row| (start..end).contains(row)).count();
+                let (under_term, under_key) = (within(&of_term), within(&of_key));
+                let held = under_term + under_key;
+                let wanted = if held >= 16 && value <= index::ATTRIBUTE_VALUE_MAX { (held, 0) } else { (0, held) };
+                assert_eq!((under_term, under_key), wanted, "{text:?} in rows {start}..{end}");
+                start = end;
+            }
+            as_terms += usize::from(!of_term.is_empty());
+            as_keys += usize::from(!of_key.is_empty());
+        }
+        (as_terms, as_keys)
+    }
+
+    /// Whose attributes an index holds is the table's to say, and tables
+    /// of each kind are written and merged by one process.
+    #[test]
+    fn an_index_asked_for_the_resources_attributes_holds_those_and_the_scopes_alone() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes,resource-attributes";
+        let maps = "resource_attributes,scope_attributes";
+        let batches = [attributed(0, 9000), attributed(9000, 300)];
+        let sources: Vec<Source> = batches.iter().map(|batch| source(batch, set)).collect();
+        let term = |map: &str, key: &str, value: &str| String::from_utf8(index::attribute_term(map, key.as_bytes(), value.as_bytes())).unwrap();
+        let holds = |file: &[u8], rows: usize| {
+            assert_eq!(index::puffin_keys_of(file).unwrap(), Some((None, maps.to_string())));
+            let (meta, _) = index::puffin_blob(file).unwrap();
+            assert!(meta["properties"][index::FIELDS_PROPERTY].as_str().unwrap().ends_with(&format!("timestamp/minute,{maps}")));
+            let terms = terms_of(file);
+            assert_eq!(terms[&term("resource_attributes", "region", "west")].len(), rows);
+            assert!(terms.contains_key(&term("scope_attributes", "build", "abc")) && !terms.contains_key(&term("log_attributes", "empty", "")));
+        };
+        holds(sources[0].index.as_deref().unwrap(), 9000);
+        let merged = build(&sources, Shape::Otel).unwrap();
+        holds(&merged.index.as_ref().unwrap().0, terms_of(sources[1].index.as_deref().unwrap())[&term("resource_attributes", "region", "west")].len() + 9000);
+        // Beside it in the same process, an index of every attribute.
+        let all = source(&batches[0], "time-buckets,group-counts,seg3,positions,fields,minutes,attributes");
+        assert!(terms_of(all.index.as_deref().unwrap()).contains_key(&term("log_attributes", "empty", "")));
+        assert_eq!(index::Attributes::Resource.maps(Shape::Traces).len(), 2);
+        assert_eq!(index::Attributes::All.maps(Shape::Metrics).len(), 3);
+        assert!(index::Attributes::None.maps(Shape::Otel).is_empty() && index::Attributes::All.maps(Shape::Events).is_empty());
+    }
+
+    #[test]
+    fn the_rows_of_each_attribute_are_found_and_stay_found_through_a_merge() {
+        use crate::keys::{Found, KeyTable};
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes,attributes";
+        let maps = "log_attributes,resource_attributes,scope_attributes";
+        let batches = [attributed(0, 9000), attributed(9000, 300), attributed(9300, 6000)];
+        let sources: Vec<Source> = batches.iter().map(|batch| source(batch, set)).collect();
+        for (source, batch) in sources.iter().zip(&batches) {
+            let file = source.index.as_deref().unwrap();
+            let (as_terms, as_keys) = check_attributes(file, std::slice::from_ref(batch), Shape::Otel);
+            // Fewer rows hold each attribute in a file of fewer rows.
+            assert!(if batch.num_rows() >= 6000 { as_terms > 40 } else { as_terms == 10 } && as_keys > 250, "{as_terms} {as_keys}");
+            assert_eq!(index::puffin_keys_of(file).unwrap(), Some((None, maps.to_string())));
+            let (meta, _) = index::puffin_blob(file).unwrap();
+            assert_eq!(meta["properties"][index::FIELDS_PROPERTY].as_str(), Some(format!("scope_name,service_name,severity_text,severity_number/level,timestamp/minute,{maps}").as_str()));
+        }
+        // Told which rows had their maps from one message, the index reads a
+        // map once for each message, and finds the same rows; and what says
+        // so is no column of the file.
+        // The same with the strings of those maps kept once each, as the
+        // decoder hands them on: the index finds the same rows, and the
+        // data is the same file.
+        for repeating in [true, false] {
+            let noted = sources_noted(&batches[0], repeating);
+            let files: Vec<Source> = [noted.clone(), strings_kept_once(&noted)].iter().map(|batch| source(batch, set)).collect();
+            for noted in &files {
+                assert_eq!(check_attributes(noted.index.as_deref().unwrap(), &batches[..1], Shape::Otel), check_attributes(sources[0].index.as_deref().unwrap(), &batches[..1], Shape::Otel));
+                assert_eq!(noted.data.len(), sources[0].data.len());
+            }
+            assert!(files[1].data == sources[0].data, "the data of maps kept once differs");
+        }
+        // A second entry under a key is no attribute of its row, and neither
+        // is an entry under a key that holds a zero byte.
+        let terms = terms_of(sources[0].index.as_deref().unwrap());
+        let term = |map: &str, key: &str, value: &str| String::from_utf8(index::attribute_term(map, key.as_bytes(), value.as_bytes())).unwrap();
+        assert_eq!(terms[&term("resource_attributes", "region", "west")].len(), 9000);
+        assert_eq!(terms[&term("scope_attributes", "build", "abc")].len(), 3000);
+        assert_eq!(terms[&term("log_attributes", "empty", "")].len(), 9000usize.div_ceil(11));
+        assert!(!terms.contains_key(&term("resource_attributes", "pod", "another")) && !terms.keys().any(|term| term.contains("odd")));
+        // No word of the text is an attribute, and no attribute a word.
+        assert!(terms.keys().filter(|term| index::is_word(term.as_bytes())).all(|term| term.chars().all(|c| c.is_ascii_alphanumeric())));
+
+        // Merged, and merged again: each source's rows stay where they were.
+        let built = build(&sources, Shape::Otel).unwrap();
+        let (file, _) = built.index.as_ref().expect("an index of every row");
+        let (as_terms, as_keys) = check_attributes(file, &batches, Shape::Otel);
+        assert!(as_terms > 40 && as_keys > 400, "{as_terms} {as_keys}");
+        assert_eq!(index::puffin_keys_of(file).unwrap(), Some((None, maps.to_string())));
+        let (meta, _) = index::puffin_blob(file).unwrap();
+        assert!(meta["properties"][index::FIELDS_PROPERTY].as_str().unwrap().ends_with(maps));
+        let rows: u64 = batches.iter().map(|batch| batch.num_rows() as u64).sum();
+        let again = Source { file: LiveFile { rows, ..sources[0].file.clone() }, data: built.data.clone(), index: Some(Bytes::from(file.clone())) };
+        let more = attributed(20_000, 700);
+        let twice = build(&[again, source(&more, set)], Shape::Otel).unwrap();
+        check_attributes(&twice.index.as_ref().unwrap().0, &[&batches[..], std::slice::from_ref(&more)].concat(), Shape::Otel);
+        // With a file that holds no attributes, the merged file says it
+        // holds none: not every row would be found.
+        let without = build(&[source(&batches[0], set), source(&batches[1], "time-buckets,group-counts,seg3,positions,fields,minutes")], Shape::Otel).unwrap();
+        let file = &without.index.as_ref().unwrap().0;
+        assert!(index::puffin_keys(file).unwrap().is_none() && index::puffin_blob(file).unwrap().0["properties"].get(index::FIELDS_PROPERTY).is_none());
+
+        // A file of several row groups: a key gives a row's place in the
+        // file, whichever row group it is in.
+        let several = index::build(&batches[0], Shape::Otel, &set.parse().unwrap(), 1000, &mut Scratch::default()).unwrap();
+        assert!(several.stats.attribute_terms > 9 * 40 && several.stats.attribute_keyed_rows > 9000 && several.stats.attribute_rows > 9000 * 4);
+        let file = several.sidecar.as_deref().unwrap();
+        let (table, buckets) = index::puffin_keys(file).unwrap().unwrap();
+        let table = KeyTable::parse(table).unwrap();
+        for (term, rows) in attributes_in(&batches[..1], Shape::Otel).iter().filter(|(term, _)| term.starts_with(&index::attribute_term("log_attributes", b"request.id", b""))) {
+            let key = table.key_of(index::attribute_hash(term));
+            let bucket = table.bucket(key);
+            assert_eq!(table.find(key, &buckets[bucket.start as usize..bucket.end as usize]).unwrap(), Found::Rows(rows.clone()));
+        }
+
+        // Spans: the keys hold the rows of each trace and the attributes
+        // few rows hold, and say so.
+        let spans = [crate::spangen::generated(3_000, 5), crate::spangen::generated(2_000, 6)];
+        let keyed: IndexSet = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,attributes".parse().unwrap();
+        let built = index::build(&spans[0], Shape::Traces, &keyed, 1 << 20, &mut Scratch::default()).unwrap();
+        let file = built.sidecar.as_deref().unwrap();
+        assert_eq!(index::puffin_keys_of(file).unwrap(), Some((Some("trace_id".to_string()), "resource_attributes,scope_attributes,span_attributes".to_string())));
+        let (as_terms, as_keys) = check_attributes(file, &spans[..1], Shape::Traces);
+        assert!(as_terms > 20 && as_keys > 100, "{as_terms} {as_keys}");
+        let (table, buckets) = index::puffin_keys(file).unwrap().unwrap();
+        let table = KeyTable::parse(table).unwrap();
+        let mut traces: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for (row, id) in spans[0].column_by_name(col::TRACE_ID).unwrap().as_fixed_size_binary().iter().enumerate() {
+            traces.entry(id.unwrap().to_vec()).or_default().push(row as u32);
+        }
+        for (id, rows) in &traces {
+            let key = table.key(id);
+            let bucket = table.bucket(key);
+            assert_eq!(table.find(key, &buckets[bucket.start as usize..bucket.end as usize]).unwrap(), Found::Rows(rows.clone()));
+        }
+    }
+
+    #[test]
+    fn merged_indexes_keep_the_values_of_columns() {
+        let batches = [batch(0, 9000), batch(9000, 300), batch(9300, 6000)];
+        for set in ["time-buckets,group-counts,seg3,fields", "time-buckets,group-counts,seg3,positions,fields"] {
+            let sources: Vec<Source> = batches.iter().map(|b| source(b, set)).collect();
+            let built = build(&sources, Shape::Otel).unwrap();
+            let (file, terms) = built.index.unwrap();
+            let (meta, _) = index::puffin_blob(&file).unwrap();
+            assert_eq!(meta["properties"][index::FIELDS_PROPERTY].as_str(), Some("scope_name,service_name,severity_text,severity_number/level"), "{set}");
+            // Every row is under the term of its severity number, as the
+            // column has it.
+            let mut wanted: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+            let mut row = 0u32;
+            for batch in &batches {
+                for number in batch.column_by_name(col::SEVERITY_NUMBER).unwrap().as_primitive::<arrow::datatypes::Int32Type>().values() {
+                    let value = index::severity_value(i64::from(*number));
+                    wanted.entry(String::from_utf8(index::field_term(index::SEVERITY_FIELD, value.as_bytes())).unwrap()).or_default().push(row);
+                    row += 1;
+                }
+            }
+            let prefix = String::from_utf8(index::field_prefix(index::SEVERITY_FIELD)).unwrap();
+            let held: BTreeMap<String, Vec<u32>> = terms_of(&file).into_iter().filter(|(term, _)| term.starts_with(&prefix)).collect();
+            assert!(held == wanted && !wanted.is_empty(), "{set}");
+            let levels = wanted.len();
+            let found = terms_of(&file);
+            assert_eq!(found.len() as u64, terms);
+            // What the rows say, in the order the merged file has them.
+            for column in index::FIELD_COLUMNS {
+                let mut wanted: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+                let mut row = 0u32;
+                for batch in &batches {
+                    for value in batch.column_by_name(column).unwrap().as_string::<i32>().iter() {
+                        wanted.entry(String::from_utf8(index::field_term(column, value.unwrap().as_bytes())).unwrap()).or_default().push(row);
+                        row += 1;
+                    }
+                }
+                let prefix = String::from_utf8(index::field_prefix(column)).unwrap();
+                let held: BTreeMap<String, Vec<u32>> = found.iter().filter(|(term, _)| term.starts_with(&prefix)).map(|(term, rows)| (term.clone(), rows.clone())).collect();
+                assert!(held == wanted, "{column} with {set}");
+            }
+            // Three services, two severities, one scope, and the severity
+            // numbers: and the words as they are without the values.
+            assert_eq!(found.keys().filter(|term| term.starts_with('\0')).count(), 6 + levels);
+            let words: Vec<Source> = batches.iter().map(|b| source(b, set.trim_end_matches(",fields"))).collect();
+            let (file, _) = build(&words, Shape::Otel).unwrap().index.unwrap();
+            let (meta, _) = index::puffin_blob(&file).unwrap();
+            assert!(meta["properties"].get(index::FIELDS_PROPERTY).is_none());
+            let without: BTreeMap<String, Vec<u32>> = found.into_iter().filter(|(term, _)| !term.starts_with('\0')).collect();
+            assert!(without == terms_of(&file), "{set}");
+        }
+        // Sources that do not all hold the values: the merged index does not
+        // say that it does.
+        let mixed = [source(&batches[0], "time-buckets,group-counts,seg3,fields"), source(&batches[1], "time-buckets,group-counts,seg3")];
+        let (file, _) = build(&mixed, Shape::Otel).unwrap().index.unwrap();
+        let (meta, _) = index::puffin_blob(&file).unwrap();
+        assert!(meta["properties"].get(index::FIELDS_PROPERTY).is_none());
+    }
+
+    #[test]
+    fn merged_indexes_keep_the_rows_of_each_minute() {
+        // The rows of each source span the same three minutes and a little.
+        let batches = [batch(0, 9000), batch(9000, 300), batch(9300, 6000)];
+        for set in ["time-buckets,group-counts,seg3,minutes", "time-buckets,group-counts,seg3,positions,fields,minutes"] {
+            let sources: Vec<Source> = batches.iter().map(|b| source(b, set)).collect();
+            let (file, _) = build(&sources, Shape::Otel).unwrap().index.unwrap();
+            let (meta, _) = index::puffin_blob(&file).unwrap();
+            let named = index::indexed_fields(Shape::Otel, set.contains("fields"), true, index::Attributes::None).join(",");
+            assert_eq!(meta["properties"][index::FIELDS_PROPERTY].as_str(), Some(named.as_str()), "{set}");
+            // What the rows say, in the order the merged file has them.
+            let mut wanted: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+            let mut row = 0u32;
+            for batch in &batches {
+                for time in batch.column_by_name(col::TIMESTAMP).unwrap().as_primitive::<arrow::datatypes::TimestampMicrosecondType>().values() {
+                    let value = index::minute_value(index::minute_of(*time));
+                    wanted.entry(String::from_utf8(index::field_term(index::MINUTE_FIELD, value.as_bytes())).unwrap()).or_default().push(row);
+                    row += 1;
+                }
+            }
+            assert!(wanted.len() >= 3, "the rows span {} minutes", wanted.len());
+            let prefix = String::from_utf8(index::field_prefix(index::MINUTE_FIELD)).unwrap();
+            let found = terms_of(&file);
+            let held: BTreeMap<String, Vec<u32>> = found.iter().filter(|(term, _)| term.starts_with(&prefix)).map(|(term, rows)| (term.clone(), rows.clone())).collect();
+            assert!(held == wanted, "{set}");
+            // A minute's value names the minute, and the values are in time order.
+            let minutes: Vec<i64> = held.keys().map(|term| index::value_minute(&term[prefix.len()..]).unwrap()).collect();
+            assert!(minutes.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        // A comparison of the severity number is the terms of whole classes.
+        use index::Compare;
+        let values = |compare, number| index::severity_values(compare, number).map(|values| values.join(" "));
+        assert_eq!(values(Compare::Eq, 13).as_deref(), Some("13"));
+        assert_eq!(values(Compare::GtEq, 22).as_deref(), Some("22 23 24 >"));
+        assert_eq!(values(Compare::Gt, 22).as_deref(), Some("23 24 >"));
+        assert_eq!(values(Compare::Gt, 24).as_deref(), Some(">"));
+        assert_eq!(values(Compare::GtEq, 0).map(|v| v.split(' ').count()), Some(26));
+        assert_eq!(values(Compare::Lt, 2).as_deref(), Some("< 00 01"));
+        assert_eq!(values(Compare::LtEq, 1).as_deref(), Some("< 00 01"));
+        assert_eq!(values(Compare::Lt, 0).as_deref(), Some("<"));
+        assert_eq!(values(Compare::LtEq, 24).map(|v| v.split(' ').count()), Some(26));
+        // Not when it divides the numbers below 0 or above 24, which the
+        // index lists as one.
+        for (compare, number) in [(Compare::Eq, -1), (Compare::Eq, 25), (Compare::GtEq, -1), (Compare::Gt, 25), (Compare::GtEq, 26), (Compare::Lt, -1), (Compare::LtEq, 25), (Compare::Lt, 27), (Compare::Gt, i64::MAX), (Compare::Lt, i64::MIN)] {
+            assert_eq!(index::severity_values(compare, number), None, "{compare:?} {number}");
+        }
+        assert_eq!((index::severity_value(-7), index::severity_value(0), index::severity_value(24), index::severity_value(25)), ("<".to_string(), "00".to_string(), "24".to_string(), ">".to_string()));
+        assert_eq!(index::minute_of(-1), -1);
+        assert_eq!(index::value_minute(&index::minute_value(-1)), Some(-1));
+        assert_eq!(index::minute_value(28_333_333), "0028333333");
+    }
+
+    #[test]
+    fn merged_files_hold_the_rows_and_the_index_of_their_sources() {
+        // Three files of different sizes; the newer index layout and siglake 0.5's.
+        for layout in ["seg3", "seg2"] {
+            let batches = [batch(0, 9000), batch(9000, 300), batch(9300, 6000)];
+            let sources: Vec<Source> = batches.iter().map(|b| source(b, &format!("time-buckets,group-counts,{layout}"))).collect();
+            assert!(sources.iter().all(|s| s.index.is_some()));
+            let built = build(&sources, Shape::Otel).unwrap();
+
+            // The rows, in the order of the sources, a row group for each.
+            let merged = built.data;
+            assert_eq!(built.metadata.num_row_groups(), 3);
+            assert_eq!(built.metadata.file_metadata().num_rows(), 15_300);
+            let reader = ParquetRecordBatchReaderBuilder::try_new(merged.clone()).unwrap().with_batch_size(100_000).build().unwrap();
+            let read: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+            let expected = bodies(&batches);
+            assert_eq!(bodies(&read), expected);
+            assert_eq!(read.iter().map(|b| b.num_columns()).max(), Some(batches[0].num_columns()));
+            // Page indexes came along, so a reader can still skip pages.
+            assert!(built.metadata.page_index().is_some_and(|index| index.offset_index(0, 0).is_some() && index.offset_index(2, 0).is_some()));
+
+            // The index: what indexing all the rows at once gives.
+            let all = StringArray::from(expected.clone());
+            let whole = index::seg3_index(&all, 1 << 20, index::SEG3_BLOCK_BYTES).unwrap();
+            let whole = index::puffin_file(SEG3_BLOB_TYPE, 10, &whole, None, &[]).unwrap();
+            let (file, terms) = built.index.unwrap();
+            let found = terms_of(&file);
+            assert_eq!(found.len() as u64, terms);
+            assert_eq!(found, terms_of(&whole));
+            assert_eq!(found["request"], (0..15_300).collect::<Vec<u32>>());
+            let one = &found["009100"];
+            assert!(one.len() == 1 && expected[one[0] as usize].contains("request 009100 "), "{one:?}");
+
+            // The counts add up.
+            let kv = |key: &str| built.metadata.file_metadata().key_value_metadata().unwrap().iter().find(|kv| kv.key == key).unwrap().value.clone().unwrap();
+            let minutes = index::decode_minutes(&kv(TIME_BUCKETS_KEY)).unwrap();
+            assert_eq!(minutes.values().sum::<u64>(), 15_300);
+            let counts = index::decode_group_counts(&kv(GROUP_COUNTS_KEY)).unwrap();
+            assert_eq!(counts[col::SEVERITY_TEXT].values["ERROR"], 1700);
+            assert_eq!(counts[col::SERVICE_NAME].values.values().sum::<u64>(), 15_300);
+        }
+    }
+
+    #[test]
+    fn files_are_divided_by_size_and_never_across_days() {
+        let file = |n: u64, day: Option<i32>, rows: u64| LiveFile { path: format!("f{n}"), rows, size: 1, min_ts_ns: n as i64, max_ts_ns: n as i64, sorted: true, day, index: None };
+        let sizes = |parts: &[Vec<LiveFile>]| parts.iter().map(|p| p.iter().map(|f| f.rows).sum::<u64>()).collect::<Vec<_>>();
+        let files: Vec<LiveFile> = (0..39).map(|n| file(n, None, 550)).collect();
+        assert_eq!(sizes(&divide(files.clone(), 10_000)), [11_000, 10_450]);
+        assert_eq!(sizes(&divide(files.clone(), 100_000)), [21_450]);
+        assert_eq!(sizes(&divide(files[..3].to_vec(), 100)).iter().sum::<u64>(), 1650);
+        let mut days: Vec<LiveFile> = (0..10).map(|n| file(n, Some(1), 500)).collect();
+        days.extend((10..14).map(|n| file(n, Some(2), 500)));
+        let parts = divide(days, 4000);
+        assert_eq!(sizes(&parts), [5000, 2000]);
+        assert!(parts.iter().all(|p| p.iter().all(|f| f.day == p[0].day)));
+    }
+
+    #[test]
+    fn late_commits_are_merged_with_late_commits_only() {
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
+        let commit = |n: usize, late: bool| -> Commit {
+            let manifest = ManifestRef { path: format!("m{n}"), length: 0, sequence_number: n as i64, min_sequence_number: n as i64, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 100, existing_rows: 0, deleted_rows: 0, days: None };
+            let name = |k: usize| format!("s3://b/t/data/{}c{n}-{k}.parquet", if late { "late-" } else { "" });
+            (manifest, Arc::new((0..4).map(|k| LiveFile { path: name(k), rows: 25, size: 1, min_ts_ns: n as i64, max_ts_ns: n as i64, sorted: true, day: None, index: None }).collect()))
+        };
+        // Ten commits of each kind, turn about: a merge of each, and no
+        // merge of both.
+        let tasks = plan((0..20).map(|n| commit(n, n % 2 == 1)).collect(), &policy, Waiting::Wait);
+        assert_eq!(tasks.len(), 2);
+        for task in &tasks {
+            let late: Vec<bool> = task.manifests.iter().flat_map(|(_, files)| files.iter().map(|f| crate::batch::is_late(&f.path))).collect();
+            assert!(late.iter().all(|file| *file == late[0]));
+            assert_eq!((task.manifests.len(), task.outputs.len()), (10, 1));
+        }
+        assert_ne!(crate::batch::is_late(&tasks[0].outputs[0][0].path), crate::batch::is_late(&tasks[1].outputs[0][0].path));
+        // Nine of each wait, though eighteen commits of one kind would not.
+        assert!(plan((0..18).map(|n| commit(n, n % 2 == 1)).collect(), &policy, Waiting::Wait).is_empty());
+        assert_eq!(plan((0..18).map(|n| commit(n, false)).collect(), &policy, Waiting::Wait).len(), 1);
+    }
+
+    /// Where late rows are folded into their days, the late rows of a day
+    /// are put together with that day's and no other's; so are the late
+    /// rows of several days with one another, and those of thin days.
+    /// Where they are not folded, the late rows of a day go with those of
+    /// several days and of other days, and those of thin days stay apart.
+    #[test]
+    fn the_late_rows_of_a_day_are_merged_with_that_day_only_where_they_are_folded() {
+        const DAY: i64 = crate::batch::DAY_NS;
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
+        let manifest = |n: usize| ManifestRef { path: format!("m{n}"), length: 0, sequence_number: n as i64, min_sequence_number: n as i64, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None };
+        // Commit `n` of two files of the lane its number says: the late
+        // rows of day 3, of day 5, of both days, and of thin days.
+        let lanes = [Lane::Day(3), Lane::Day(5), Lane::Mixed, Lane::Thin];
+        let commit = |n: usize| -> Commit {
+            let (prefix, first, last) = match lanes[n % 4] {
+                Lane::Day(day) => ("late-", day, day),
+                Lane::Thin => ("late-thin-f-", 3, 5),
+                _ => ("late-", 3, 5),
+            };
+            let files = (0..2).map(|k| LiveFile { path: format!("s3://b/t/data/{prefix}c{n}-{k}.parquet"), rows: 25, size: 1, min_ts_ns: first * DAY + n as i64, max_ts_ns: last * DAY + n as i64, sorted: false, day: None, index: None });
+            (manifest(n), Arc::new(files.collect()))
+        };
+        let of = |task: &Task| -> Lane {
+            let all: Vec<Lane> = task.manifests.iter().flat_map(|(_, files)| files.iter().map(|f| crate::batch::lane(&f.path, f.min_ts_ns, f.max_ts_ns))).collect();
+            assert!(all.iter().all(|lane| *lane == all[0]), "{all:?}");
+            all[0]
+        };
+        {
+            let policy = Policy { fold_late: true, ..policy };
+            // Ten commits of each, turn about: a merge of each, of ten.
+            let tasks = plan((0..40).map(commit).collect(), &policy, Waiting::Wait);
+            let mut merged: Vec<Lane> = tasks.iter().map(of).collect();
+            merged.sort();
+            assert_eq!(merged, [Lane::Mixed, Lane::Thin, Lane::Day(3), Lane::Day(5)]);
+            assert!(tasks.iter().all(|task| task.manifests.len() == 10 && task.outputs.len() == 1 && !task.fold && !task.old));
+            // Nine of each wait, though thirty-six commits of one would not.
+            assert!(plan((0..36).map(commit).collect(), &policy, Waiting::Wait).is_empty());
+            // A table at rest puts each lane's together, and no two lanes'.
+            let tasks = plan((0..8).map(commit).collect(), &policy, Waiting::Settle);
+            assert_eq!((tasks.len(), tasks.iter().map(of).collect::<std::collections::BTreeSet<Lane>>().len()), (4, 4));
+        }
+        {
+            // Not folded: the late rows of day 3, of day 5 and of both are
+            // one another's company, thirty commits of them, and the ten
+            // of thin days are not theirs.
+            let policy = Policy { fold_late: false, ..policy };
+            let lanes_in = |task: &Task| -> std::collections::BTreeSet<Lane> { task.manifests.iter().flat_map(|(_, files)| files.iter().map(|f| crate::batch::lane(&f.path, f.min_ts_ns, f.max_ts_ns))).collect() };
+            let tasks = plan((0..40).map(commit).collect(), &policy, Waiting::Wait);
+            let mut taken: Vec<(usize, bool, usize)> = tasks.iter().map(|task| (task.manifests.len(), lanes_in(task).contains(&Lane::Thin), lanes_in(task).len())).collect();
+            taken.sort();
+            // The most a merge takes of thirty alike is twelve, twice, and
+            // the six left wait for four more.
+            assert_eq!(taken, [(10, true, 1), (12, false, 3), (12, false, 3)]);
+            assert!(tasks.iter().all(|task| task.outputs.len() == 1 && !task.fold && !task.old));
+            // Three commits of each wait: nine of late rows are not ten.
+            assert!(plan((0..12).map(commit).collect(), &policy, Waiting::Wait).is_empty());
+            // A table at rest is left a file of late rows and one of thin days.
+            let tasks = plan((0..8).map(commit).collect(), &policy, Waiting::Settle);
+            let mut taken: Vec<(usize, bool, usize)> = tasks.iter().map(|task| (task.manifests.len(), lanes_in(task).contains(&Lane::Thin), lanes_in(task).len())).collect();
+            taken.sort();
+            assert_eq!(taken, [(2, true, 1), (6, false, 3)]);
+        }
+        // What a merge names its file by: the files it took.
+        assert_eq!(crate::batch::merged_prefix(["s3://b/t/data/late-thin-f-1.parquet", "data/late-thin-m-2.parquet"]), "late-thin-");
+        assert_eq!(crate::batch::merged_prefix(["data/late-f-1.parquet", "data/late-ab-00-000001.parquet"]), "late-");
+        assert_eq!(crate::batch::merged_prefix(["data/late-f-1.parquet", "data/late-thin-f-1.parquet"]), "late-");
+        assert_eq!(crate::batch::merged_prefix(["data/ab-00-000001.parquet", "data/ab-00-000002.parquet"]), "");
+        assert!(was_merged("data/late-thin-m-0123456789abcdef0123456789abcdef.parquet") && !was_merged("data/late-f-0123456789abcdef0123456789abcdef.parquet") && !was_merged("data/late-thin-f-0123456789abcdef0123456789abcdef.parquet"));
+    }
+
+    /// Where late rows are folded into their days, a commit of late rows
+    /// of several days is written again once it holds a file that is not
+    /// small, or has waited as long as makes a file old; until then it is
+    /// put together with others like it.
+    #[test]
+    fn files_of_late_rows_of_several_days_are_folded_once_they_are_not_small_or_have_waited() {
+        const DAY: i64 = crate::batch::DAY_NS;
+        const HOUR_MS: i64 = 3_600_000;
+        let now_ms = 1_800_000_000_000i64;
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 100_000, old_after_ns: HOUR_MS * 1_000_000, fold_late: true };
+        // A commit written `ago_ms` before now, of late rows of days 3 to
+        // 5, in files of these rows. Its name says when it was written.
+        let commit = |n: usize, ago_ms: i64, rows: &[u64]| -> Commit {
+            let path = format!("s3://b/t/metadata/{:012x}7{n:019x}-w-m0.avro", now_ms - ago_ms);
+            assert_eq!(crate::iceberg::manifest_time_ms(&path), Some(now_ms - ago_ms));
+            let manifest = ManifestRef { path, length: 0, sequence_number: n as i64, min_sequence_number: n as i64, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None };
+            let files = rows.iter().enumerate().map(|(k, &rows)| LiveFile { path: format!("s3://b/t/data/late-c{n}-{k}.parquet"), rows, size: 1, min_ts_ns: 3 * DAY + n as i64, max_ts_ns: 5 * DAY + n as i64, sorted: false, day: None, index: None });
+            (manifest, Arc::new(files.collect()))
+        };
+        let none = HashSet::new();
+        let at = |commits: Vec<Commit>, policy: &Policy, what: Waiting, now_ms: i64, busy: &HashSet<String>| -> Vec<(Vec<i64>, bool, bool, usize)> {
+            let mut tasks: Vec<(Vec<i64>, bool, bool, usize)> = plan_but(commits, policy, what, 6 * DAY, now_ms, busy)
+                .into_iter()
+                .map(|task| {
+                    assert_eq!(task.outputs.iter().map(Vec::len).sum::<usize>(), task.manifests.iter().map(|(_, files)| files.len()).sum::<usize>());
+                    (task.manifests.iter().map(|(manifest, _)| manifest.sequence_number).collect(), task.fold, task.old, task.outputs.len())
+                })
+                .collect();
+            tasks.sort();
+            tasks
+        };
+        // Small ones wait, as late rows did: three of them, and ten are
+        // put together and not folded.
+        assert!(at((0..3).map(|n| commit(n, 0, &[100, 100])).collect(), &policy, Waiting::Wait, now_ms, &none).is_empty());
+        assert_eq!(at((0..10).map(|n| commit(n, 0, &[100, 100])).collect(), &policy, Waiting::Wait, now_ms, &none), [((0..10).collect::<Vec<i64>>(), false, false, 1)]);
+        // One with a file of half the target's rows is folded, its files
+        // together in one task, as work on files of days long past.
+        assert_eq!(at(vec![commit(0, 0, &[100, 100]), commit(1, 0, &[6000, 100])], &policy, Waiting::Wait, now_ms, &none), [(vec![1], true, true, 1)]);
+        // Such commits are folded together until they hold the target's
+        // rows, in the order of their rows' times.
+        let big = |count: usize| (0..count).rev().map(|n| commit(n, 0, &[6000])).collect::<Vec<Commit>>();
+        assert_eq!(at(big(2), &policy, Waiting::Wait, now_ms, &none), [(vec![0, 1], true, true, 1)]);
+        assert_eq!(at(big(3), &policy, Waiting::Wait, now_ms, &none), [(vec![0, 1], true, true, 1), (vec![2], true, true, 1)]);
+        // None that a merge is reading is planned again.
+        let busy: HashSet<String> = big(3).iter().filter(|(manifest, _)| manifest.sequence_number == 1).map(|(manifest, _)| manifest.path.clone()).collect();
+        assert_eq!(at(big(3), &policy, Waiting::Wait, now_ms, &busy), [(vec![0, 2], true, true, 1)]);
+        // A small one that has waited over an hour is folded too, by the
+        // clock: not where the clock is not given.
+        let waited = || vec![commit(0, 2 * HOUR_MS, &[100, 100]), commit(1, HOUR_MS / 2, &[100])];
+        assert_eq!(at(waited(), &policy, Waiting::Wait, now_ms, &none), [(vec![0], true, true, 1)]);
+        assert!(at(waited(), &policy, Waiting::Wait, i64::MIN, &none).is_empty());
+        // A table at rest puts the small ones together; told to leave
+        // nothing waiting, every one is folded.
+        assert_eq!(at(waited(), &policy, Waiting::Settle, i64::MIN, &none), [(vec![0, 1], false, false, 1)]);
+        assert_eq!(at(waited(), &policy, Waiting::All, i64::MIN, &none), [(vec![0, 1], true, true, 1)]);
+        // Where late rows are not folded, nothing is: the file that is not
+        // small is left as it is.
+        let plain = Policy { fold_late: false, ..policy };
+        assert!(at(vec![commit(0, 2 * HOUR_MS, &[100, 100]), commit(1, 0, &[6000, 100])], &plain, Waiting::Wait, now_ms, &none).is_empty());
+
+        // A fold is planned after what is due of the rows that came on time.
+        let own = |n: usize| -> Commit {
+            let files = (0..2).map(|k| LiveFile { path: format!("s3://b/t/data/c{n}-{k}.parquet"), rows: 100, size: 1, min_ts_ns: 3 * DAY + n as i64, max_ts_ns: 3 * DAY + n as i64, sorted: false, day: None, index: None });
+            (commit(n, 0, &[]).0, Arc::new(files.collect()))
+        };
+        let both: Vec<Commit> = (0..10).map(own).chain([commit(10, 0, &[6000])]).collect();
+        let tasks = plan_but(both, &policy, Waiting::Wait, 6 * DAY, now_ms, &none);
+        assert_eq!(tasks.iter().map(|task| (task.fold, task.manifests.len())).collect::<Vec<_>>(), [(false, 10), (true, 1)]);
+
+        // What is to be folded is not gathered, as what no merge takes
+        // again is: only where nothing is folded.
+        let commits = || vec![commit(0, 0, &[6000]), commit(1, 0, &[7000])];
+        assert!(settled(commits(), &policy, 6 * DAY, &none).is_empty());
+        let unfolded = Policy { fold_late: false, old_target_rows: 0, ..policy };
+        assert_eq!(settled(commits(), &unfolded, 6 * DAY, &none).len(), 2);
+    }
+
+    /// A table gone quiet has what waits put together, late rows apart; and
+    /// a file an earlier merge made is written again only with as many rows
+    /// beside it as it holds.
+    #[test]
+    fn a_quiet_table_merges_what_waits_and_a_merged_file_only_when_it_doubles() {
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
+        let manifest = |n: usize| ManifestRef { path: format!("m{n}"), length: 0, sequence_number: n as i64, min_sequence_number: n as i64, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None };
+        let live = |path: String, rows: u64, n: usize| LiveFile { path, rows, size: 1, min_ts_ns: n as i64, max_ts_ns: n as i64, sorted: true, day: None, index: None };
+        // A commit of ingest: `files` files of `rows` rows each.
+        let fresh = |n: usize, files: usize, rows: u64, late: bool| -> Commit {
+            (manifest(n), Arc::new((0..files).map(|k| live(format!("s3://b/t/data/{}ab-{n:02}-{k:06}.parquet", if late { "late-" } else { "" }), rows, n)).collect()))
+        };
+        // What a merge left: one file, named as merges name theirs.
+        let merged = |n: usize, rows: u64| -> Commit { (manifest(n), Arc::new(vec![live(format!("s3://b/t/data/m-{:032x}.parquet", n), rows, n)])) };
+        let merges = |commits: Vec<Commit>, what: Waiting| -> Vec<Vec<String>> {
+            let mut tasks: Vec<Vec<String>> = plan(commits, &policy, what).into_iter().map(|task| task.manifests.iter().map(|(m, _)| m.path.clone()).collect()).collect();
+            tasks.sort();
+            tasks
+        };
+        let named = |these: &[usize]| these.iter().map(|n| format!("m{n}")).collect::<Vec<String>>();
+        assert!(was_merged("s3://b/t/data/m-0123456789abcdef0123456789abcdef.parquet") && was_merged("data/late-m-0123456789abcdef0123456789abcdef.parquet"));
+        assert!(!was_merged("s3://b/t/data/m-01-000001.parquet") && !was_merged("data/ab-00-000001.parquet") && !was_merged("m-0123456789abcdef0123456789abcdeg.parquet"));
+
+        // Three commits wait while rows arrive, with two of late rows. Quiet,
+        // each kind is put together by itself.
+        let tail = || vec![fresh(0, 4, 25, false), fresh(1, 2, 10, true), fresh(2, 4, 25, false), fresh(3, 3, 10, true), fresh(4, 1, 25, false)];
+        assert!(merges(tail(), Waiting::Wait).is_empty());
+        assert_eq!(merges(tail(), Waiting::Settle), vec![named(&[0, 2, 4]), named(&[1, 3])]);
+        // One file alone is not copied.
+        assert!(merges(vec![fresh(0, 1, 25, false), fresh(1, 1, 10, true)], Waiting::Settle).is_empty());
+
+        // A merged file of 400 rows and 100 fresh ones: the fresh are put
+        // together and the file is left, where a table at rest would have
+        // both in one.
+        let trickle = |rows: u64| vec![merged(0, 400), fresh(1, 2, rows / 4, false), fresh(2, 2, rows / 4, false)];
+        assert_eq!(merges(trickle(100), Waiting::Settle), vec![named(&[1, 2])]);
+        assert_eq!(merges(trickle(100), Waiting::All), vec![named(&[0, 1, 2])]);
+        // With 400 fresh rows the file is written again, twice its size.
+        assert_eq!(merges(trickle(400), Waiting::Settle), vec![named(&[0, 1, 2])]);
+        // Smaller merged files go in first, and count towards a larger one:
+        // 100 fresh rows take the files of 100 and of 200 with them, and
+        // those 400 the file of 400, but not the one of 2000.
+        let pile = vec![merged(0, 2000), merged(1, 400), merged(2, 200), merged(3, 100), fresh(4, 4, 25, false)];
+        assert_eq!(merges(pile, Waiting::Settle), vec![named(&[1, 2, 3, 4])]);
+        // Merged files alone, however many, are left as they are.
+        assert!(merges(vec![merged(0, 400), merged(1, 200), merged(2, 100)], Waiting::Settle).is_empty());
+    }
+
+    #[test]
+    fn commits_are_put_together_as_quickwit_puts_splits() {
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
+        let commit = |n: usize, files: usize, rows: u64| -> Commit {
+            let manifest = ManifestRef { path: format!("m{n}"), length: 0, sequence_number: n as i64, min_sequence_number: n as i64, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None };
+            (manifest, Arc::new((0..files).map(|k| LiveFile { path: format!("c{n}-{k}"), rows, size: 1, min_ts_ns: n as i64, max_ts_ns: n as i64, sorted: true, day: None, index: None }).collect()))
+        };
+        let merges = |commits: Vec<Commit>, leftovers: bool| -> Vec<(Vec<String>, usize)> {
+            let mut tasks: Vec<(Vec<String>, usize)> = plan(commits, &policy, if leftovers { Waiting::All } else { Waiting::Wait }).into_iter().map(|task| (task.manifests.iter().map(|(m, _)| m.path.clone()).collect(), task.outputs.len())).collect();
+            tasks.sort();
+            tasks
+        };
+        let named = |range: std::ops::Range<usize>| range.map(|n| format!("m{n}")).collect::<Vec<String>>();
+
+        // Fast ingest: a commit holds twice the target in forty files, and
+        // each is merged by itself into two, the newest with the others.
+        let fast = merges((0..3).map(|n| commit(n, 40, 550)).collect(), false);
+        assert_eq!(fast, vec![(named(0..1), 2), (named(1..2), 2), (named(2..3), 2)]);
+
+        // Slow ingest: commits of a hundred rows wait until there are ten,
+        // and at most twelve go into one merge, the oldest ones.
+        assert!(merges((0..9).map(|n| commit(n, 4, 25)).collect(), false).is_empty());
+        assert_eq!(merges((0..10).map(|n| commit(n, 4, 25)).collect(), false), vec![(named(0..10), 1)]);
+        assert_eq!(merges((0..13).map(|n| commit(n, 4, 25)).collect(), false), vec![(named(0..12), 1)]);
+        // Twenty-four are two merges of twelve.
+        assert_eq!(merges((0..24).map(|n| commit(n, 4, 25)).collect(), false), vec![(named(0..12), 1), (named(12..24), 1)]);
+
+        // What a merge made is of another level than fresh commits: ten
+        // fresh ones are merged without it, and it waits for nine like it.
+        let mut levels: Vec<Commit> = vec![commit(0, 1, 1200)];
+        levels.extend((1..10).map(|n| commit(n, 4, 25)));
+        assert!(merges(levels.clone(), false).is_empty());
+        levels.push(commit(10, 4, 25));
+        assert_eq!(merges(levels, false), vec![(named(1..11), 1)]);
+
+        // Rows that reach the target do not wait for ten commits.
+        let large = |count: usize| (0..count).map(|n| commit(n, 3, 1000)).collect::<Vec<Commit>>();
+        assert!(merges(large(3), false).is_empty());
+        assert_eq!(merges(large(4), false), vec![(named(0..4), 1)]);
+        assert_eq!(merges(large(5), false), vec![(named(0..4), 1)]);
+        // Asked to leave nothing small, the one left over is merged too.
+        assert_eq!(merges(large(5), true), vec![(named(0..4), 1), (named(4..5), 1)]);
+        // But not a commit of one file, which a merge would only copy.
+        let mut single = large(4);
+        single.push(commit(4, 1, 1000));
+        assert_eq!(merges(single, true), vec![(named(0..4), 1)]);
+
+        // A commit with a file of half the target or more is done, and an
+        // empty one has nothing: neither is merged nor counted.
+        let mut done: Vec<Commit> = vec![commit(0, 2, 5000), commit(1, 0, 0)];
+        done.extend((2..11).map(|n| commit(n, 4, 25)));
+        assert!(merges(done.clone(), false).is_empty());
+        done.push(commit(11, 4, 25));
+        assert_eq!(merges(done, false), vec![(named(2..12), 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_table_is_merged_in_place_and_reads_the_same() {
+        let dir = std::env::temp_dir().join(format!("siglake-merge-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Three commits of two files each.
+        let mut expected = Vec::new();
+        for commit in 0..3usize {
+            let mut files = Vec::new();
+            for worker in 0..2usize {
+                let batch = batch(commit * 2000 + worker * 1000, 1000);
+                expected.push(batch.clone());
+                let source = source(&batch, "time-buckets,group-counts,seg3");
+                let name = format!("{commit}-{worker}");
+                let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                files.push(DataFile {
+                    path: store.url_for(&data),
+                    size: source.data.len() as u64,
+                    rows: 1000,
+                    min_ts_ns: source.file.min_ts_ns,
+                    max_ts_ns: source.file.max_ts_ns,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                    index_blob: None,
+                });
+            }
+            table.append(&files, None).await.unwrap();
+        }
+        let args = MergeArgs { table: spec, region: "us-west-2".to_string(), shape: Shape::Otel, partition: Partition::None, target_rows: 4000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_secs: 86_400.0, no_leftovers: false, jobs: 2, fetches: 4, no_column_stats: false, dry_run: false, threads: None };
+        let report = merge_table(store.clone(), &args).await.unwrap();
+        assert_eq!((report["files_before"].as_u64(), report["files"].as_u64(), report["rows"].as_u64()), (Some(6), Some(2), Some(6000)), "{report}");
+
+        // A reader sees the merged files and nothing else, with every row.
+        let snapshot = crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.rows, snapshot.files.len()), (6000, 2));
+        let mut read = Vec::new();
+        for file in &snapshot.files {
+            assert!(!file.sorted && file.index.is_some());
+            let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).unwrap().trim_start_matches('/');
+            let bytes = store.store.get(&store.key(relative)).await.unwrap().bytes().await.unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().with_batch_size(100_000).build().unwrap();
+            read.extend(reader.collect::<Result<Vec<RecordBatch>, _>>().unwrap());
+        }
+        let (mut found, mut wanted) = (bodies(&read), bodies(&expected));
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        // Nothing small is left: a second pass has nothing to do.
+        let again = merge_table(store.clone(), &args).await.unwrap();
+        assert_eq!(again["merged"], json!(false), "{again}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What a server does once its ingest is quiet: the commits its policy
+    /// would have wait are merged into one file, and that file is written
+    /// again only when as many new rows wait beside it as it holds.
+    #[tokio::test]
+    async fn a_quiet_server_merges_what_its_policy_would_have_wait() {
+        use crate::merger::{MergeConfig, Merger};
+        let dir = std::env::temp_dir().join(format!("siglake-quiet-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut expected = Vec::new();
+        // The files of commits of two files each, of `rows` rows a file.
+        let mut next = 0usize;
+        let mut commits = |count: usize, rows: usize, expected: &mut Vec<RecordBatch>| -> Vec<Vec<(String, String, Source)>> {
+            (0..count)
+                .map(|_| {
+                    (0..2)
+                        .map(|_| {
+                            let batch = batch(next * 10_000, rows);
+                            expected.push(batch.clone());
+                            let name = format!("ab-00-{next:06}");
+                            next += 1;
+                            (format!("data/{name}.parquet"), format!("index/{name}.puffin"), source(&batch, "time-buckets,group-counts,seg3"))
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        async fn append(store: &Store, table: &mut Table, commits: Vec<Vec<(String, String, Source)>>) {
+            for commit in commits {
+                let mut files = Vec::new();
+                for (data, index, source) in commit {
+                    store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                    let sidecar = source.index.clone().unwrap();
+                    store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                    files.push(DataFile {
+                        path: store.url_for(&data),
+                        size: source.data.len() as u64,
+                        rows: source.file.rows,
+                        min_ts_ns: source.file.min_ts_ns,
+                        max_ts_ns: source.file.max_ts_ns,
+                        sorted: true,
+                        day: None,
+                        stats: None,
+                        index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                        index_blob: None,
+                    });
+                }
+                table.append(&files, None).await.unwrap();
+            }
+        }
+        async fn rows_of_files(table: &mut Table) -> Vec<(u64, bool)> {
+            let mut files: Vec<(u64, bool)> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| (f.rows, was_merged(&f.path)))).collect();
+            files.sort();
+            files
+        }
+        let policy = Policy { target_rows: 100_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: Some(std::time::Duration::from_secs(30)), runtime: tokio::runtime::Handle::current(), fold: None };
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, Arc::new(crate::metrics::Metrics::default()), None);
+
+        // Three commits of two files: while rows arrive they wait for more.
+        append(&store, &mut table, commits(3, 1000, &mut expected)).await;
+        merger.plan(&mut table).await;
+        assert!(merger.idle());
+        // Quiet, the six files become one, and then there is no more to do.
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(true));
+        merger.drain(&mut table).await;
+        assert_eq!(rows_of_files(&mut table).await, [(6000, true)]);
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(false));
+
+        // A trickle of 2000 rows, and quiet again: its two files become one
+        // and the file of 6000 is not written again.
+        append(&store, &mut table, commits(1, 1000, &mut expected)).await;
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(true));
+        merger.drain(&mut table).await;
+        assert_eq!(rows_of_files(&mut table).await, [(2000, true), (6000, true)]);
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(false));
+
+        // 4000 more: with the file of 2000 they hold 6000, as many as the
+        // large one, and all of it becomes one file.
+        append(&store, &mut table, commits(1, 2000, &mut expected)).await;
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(true));
+        merger.drain(&mut table).await;
+        assert_eq!(rows_of_files(&mut table).await, [(12_000, true)]);
+
+        // Every row is there once.
+        let snapshot = crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.rows, snapshot.files.len()), (12_000, 1));
+        let mut read = Vec::new();
+        for file in &snapshot.files {
+            let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).unwrap().trim_start_matches('/');
+            let bytes = store.store.get(&store.key(relative)).await.unwrap().bytes().await.unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().with_batch_size(100_000).build().unwrap();
+            read.extend(reader.collect::<Result<Vec<RecordBatch>, _>>().unwrap());
+        }
+        let (mut found, mut wanted) = (bodies(&read), bodies(&expected));
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Merged files of days long past are put together into larger ones in
+    /// the order of their rows' times, the newest day's are left as they
+    /// are, late rows stay apart, and a file so made is not taken again.
+    #[test]
+    fn the_commits_no_merge_takes_again_are_told_and_a_gathered_manifest_is_left_alone() {
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 40_000, old_after_ns: 1000, fold_late: false };
+        let file = |at: i64, rows: u64| LiveFile { path: format!("s3://b/t/data/m-{at:032x}.parquet"), rows, size: 1, min_ts_ns: at, max_ts_ns: at, sorted: false, day: None, index: None };
+        let manifest = |name: &str| ManifestRef { path: name.to_string(), length: 0, sequence_number: 0, min_sequence_number: 0, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None };
+        let commit = |name: &str, at: i64, rows: u64| -> Commit { (manifest(name), Arc::new(vec![file(at, rows)])) };
+        let names = |tasks: &[Task]| -> Vec<Vec<String>> { tasks.iter().map(|task| task.manifests.iter().map(|(m, _)| m.path.clone()).collect()).collect() };
+        let told = |commits: &[Commit], policy: &Policy| -> Vec<String> { settled(commits.to_vec(), policy, newest_ns(commits), &HashSet::new()).into_iter().map(|m| m.path).collect() };
+        // In the order of their rows' times: a file put together before, one
+        // left beside it, another put together, three that wait for a
+        // fourth; and of the newest day a commit that waits to be merged
+        // and a large file.
+        let commits = vec![commit("m00", 0, 40_000), commit("m01", 1, 10_000), commit("m02", 2, 40_000), commit("m03", 3, 10_000), commit("m04", 4, 10_000), commit("m05", 5, 10_000), commit("m06", 6000, 100), commit("m07", 6001, 40_000)];
+        // The large files are settled whatever their age, and so is the
+        // one between two of them that are old. The three that wait may
+        // yet be joined by a fourth: what ends their run is not old.
+        assert_eq!(told(&commits, &policy), ["m00", "m01", "m02", "m07"]);
+        // Once it is, nothing comes between, and they are settled too.
+        let later: Vec<Commit> = commits.iter().cloned().chain([commit("m08", 9000, 40_000)]).collect();
+        assert_eq!(told(&later, &policy), ["m00", "m01", "m02", "m03", "m04", "m05", "m07", "m08"]);
+        // A commit a merge is reading is none of them.
+        let busy: HashSet<String> = ["m01".to_string()].into();
+        assert_eq!(settled(commits.clone(), &policy, newest_ns(&commits), &busy).into_iter().map(|m| m.path).collect::<Vec<_>>(), ["m00", "m02", "m07"]);
+        // Where files of days long past are not put together, every commit
+        // that is not small is settled.
+        assert_eq!(told(&commits, &Policy { old_target_rows: 0, ..policy }), ["m00", "m01", "m02", "m03", "m04", "m05", "m07"]);
+
+        // The first three gathered into one manifest: no plan takes it or
+        // any file of it, whatever is to wait, and nothing of it is told
+        // again.
+        let gathered: Commit = (manifest("s3://b/t/metadata/0-0000-g0.avro"), Arc::new(vec![file(0, 40_000), file(1, 10_000), file(2, 40_000)]));
+        let after: Vec<Commit> = [gathered].into_iter().chain(commits[3..].iter().cloned()).collect();
+        assert!(plan(after.clone(), &policy, Waiting::Wait).is_empty());
+        assert_eq!(names(&plan(after.clone(), &policy, Waiting::All)), [["m03", "m04", "m05"]]);
+        assert_eq!(told(&after, &policy), ["m07"]);
+        assert_eq!(told(&after, &Policy { old_target_rows: 0, ..policy }), ["m03", "m04", "m05", "m07"]);
+
+        // A file of a gathered manifest between files that wait ends the
+        // run before it, as the commit it came from did: the four around
+        // it are not put together across it. The two before it are
+        // settled, with something old that stays where it is after them;
+        // the two after it wait for the files that are not old yet.
+        let around = vec![commit("a", 1, 10_000), commit("b", 2, 10_000), commit("c", 4, 10_000), commit("d", 5, 10_000), commit("e", 6000, 10_000)];
+        assert_eq!(names(&plan(around.clone(), &policy, Waiting::Wait)), [["a", "b", "c", "d"]]);
+        let wall: Commit = (manifest("s3://b/t/metadata/1-0000-g0.avro"), Arc::new(vec![file(3, 40_000)]));
+        let around: Vec<Commit> = around.into_iter().chain([wall]).collect();
+        assert!(plan(around.clone(), &policy, Waiting::Wait).is_empty());
+        assert_eq!(names(&plan(around.clone(), &policy, Waiting::All)), [["a", "b"], ["c", "d"]]);
+        assert_eq!(told(&around, &policy), ["a", "b"]);
+    }
+
+    #[test]
+    fn old_files_are_put_together_and_the_newest_day_is_left() {
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 40_000, old_after_ns: 1000, fold_late: false };
+        // A commit of one file of `rows` rows, all of the time `at`.
+        let commit = |n: usize, at: i64, rows: u64, late: bool| -> Commit {
+            let manifest = ManifestRef { path: format!("m{n:02}"), length: 0, sequence_number: n as i64, min_sequence_number: n as i64, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 100, existing_rows: 0, deleted_rows: 0, days: None };
+            let path = format!("s3://b/t/data/{}m-{n:032x}.parquet", if late { "late-" } else { "" });
+            (manifest, Arc::new(vec![LiveFile { path, rows, size: 1, min_ts_ns: at, max_ts_ns: at, sorted: false, day: None, index: None }]))
+        };
+        let names = |tasks: &[Task]| -> Vec<Vec<String>> { tasks.iter().map(|task| task.manifests.iter().map(|(m, _)| m.path.clone()).collect()).collect() };
+        // Ten files of old times, given newest first, and two of the newest day.
+        let mut commits: Vec<Commit> = (0..10).rev().map(|n| commit(n, n as i64, 10_000, false)).collect();
+        commits.extend([commit(10, 5000, 10_000, false), commit(11, 6000, 10_000, false)]);
+        let tasks = plan(commits.clone(), &policy, Waiting::Wait);
+        assert_eq!(names(&tasks), [["m00", "m01", "m02", "m03"], ["m04", "m05", "m06", "m07"]]);
+        for task in &tasks {
+            assert!(task.old);
+            assert_eq!(task.outputs.len(), 1);
+            assert_eq!(task.outputs[0].iter().map(|f| f.rows).sum::<u64>(), 40_000);
+            assert!(task.outputs[0].windows(2).all(|pair| pair[0].min_ts_ns <= pair[1].min_ts_ns));
+        }
+        // A quiet server has the two left over wait as well; the command
+        // that leaves nothing waiting puts them together.
+        assert_eq!(names(&plan(commits.clone(), &policy, Waiting::Settle)).len(), 2);
+        let all = plan(commits.clone(), &policy, Waiting::All);
+        assert_eq!(names(&all), [vec!["m00", "m01", "m02", "m03"], vec!["m04", "m05", "m06", "m07"], vec!["m08", "m09"]]);
+        // Beside a table whose newest row is no later than theirs, none is old.
+        assert!(plan_at(commits.clone(), &policy, Waiting::Wait, 9).is_empty());
+        // Never, when there is no target for old files.
+        assert!(plan(commits.clone(), &Policy { old_target_rows: 0, ..policy }, Waiting::All).is_empty());
+        // A file a merge of old files made is not taken again.
+        let made: Vec<Commit> = (0..4).map(|n| commit(n, n as i64, 40_000, false)).chain([commit(9, 6000, 10_000, false)]).collect();
+        assert!(plan(made, &policy, Waiting::All).is_empty());
+        // A file left between two that were put together before it came
+        // is not put with the files that wait weeks after it.
+        let mut left: Vec<Commit> = vec![commit(0, 0, 40_000, false), commit(1, 1, 10_000, false), commit(2, 2, 40_000, false)];
+        left.extend((3..7).map(|n| commit(n, n as i64, 10_000, false)));
+        left.push(commit(7, 6000, 10_000, false));
+        assert_eq!(names(&plan(left.clone(), &policy, Waiting::Wait)), [["m03", "m04", "m05", "m06"]]);
+        assert_eq!(names(&plan(left, &policy, Waiting::All)), [["m03", "m04", "m05", "m06"]]);
+        // Late rows' files are put together with late rows' files only.
+        let mut mixed: Vec<Commit> = (0..4).map(|n| commit(n, n as i64, 10_000, false)).collect();
+        mixed.extend((4..8).map(|n| commit(n, n as i64, 10_000, true)));
+        mixed.push(commit(8, 6000, 10_000, false));
+        assert_eq!(names(&plan(mixed, &policy, Waiting::Wait)), [["m00", "m01", "m02", "m03"], ["m04", "m05", "m06", "m07"]]);
+        // A commit that holds a late rows' file beside another is left as
+        // it is, wherever the late file's times place it, and ends the run.
+        let both = |n: usize, at: i64| -> Commit {
+            let (manifest, files) = commit(n, at, 10_000, false);
+            let mut files = files.as_ref().clone();
+            files.push(LiveFile { path: format!("s3://b/t/data/late-m-{n:032x}.parquet"), rows: 10_000, size: 1, min_ts_ns: 0, max_ts_ns: at, sorted: false, day: None, index: None });
+            (manifest, Arc::new(files))
+        };
+        let mut beside: Vec<Commit> = (0..3).map(|n| commit(n, n as i64, 10_000, false)).collect();
+        beside.push(both(3, 3));
+        beside.extend((4..8).map(|n| commit(n, n as i64, 10_000, false)));
+        beside.push(commit(8, 6000, 10_000, false));
+        assert_eq!(names(&plan(beside.clone(), &policy, Waiting::Wait)), [["m01", "m02", "m04", "m05"]]);
+        assert_eq!(names(&plan(beside, &policy, Waiting::All)), [vec!["m01", "m02", "m04", "m05"], vec!["m06", "m07"]]);
+        // A commit a merge is reading is not planned again and ends the
+        // run before it: with the first four under way the next plan gives
+        // the four after them.
+        let under_way = |names: &[&str]| -> HashSet<String> { names.iter().map(|name| name.to_string()).collect() };
+        let first = under_way(&["m00", "m01", "m02", "m03"]);
+        assert_eq!(names(&plan_but(commits.clone(), &policy, Waiting::Wait, newest_ns(&commits), i64::MIN, &first)), [["m04", "m05", "m06", "m07"]]);
+        assert_eq!(names(&plan_but(commits.clone(), &policy, Waiting::All, newest_ns(&commits), i64::MIN, &first)), [vec!["m04", "m05", "m06", "m07"], vec!["m08", "m09"]]);
+        // One busy commit in the middle: what lies on either side of it
+        // is not put together across it.
+        assert_eq!(names(&plan_but(commits.clone(), &policy, Waiting::Wait, newest_ns(&commits), i64::MIN, &under_way(&["m03"]))), [["m04", "m05", "m06", "m07"]]);
+        assert_eq!(names(&plan_but(commits.clone(), &policy, Waiting::Wait, newest_ns(&commits), i64::MIN, &under_way(&["m00", "m01", "m02", "m03", "m05"]))), [["m06", "m07", "m08", "m09"]]);
+    }
+
+    /// A file leaves out the maps of typed values none of its rows has,
+    /// and the file made of several has each map that one of them has:
+    /// the rows of a source without it have none.
+    #[test]
+    fn sources_that_left_other_maps_of_typed_values_out_are_put_together() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        // No row with a typed value; every other row with a number; every
+        // row with a number and every third with a boolean; and booleans
+        // alone.
+        let batches = [typed_batch(0, 3000, 0, 0), typed_batch(3000, 3000, 2, 0), typed_batch(6000, 3000, 1, 3), typed_batch(9000, 3000, 0, 3)];
+        let sources: Vec<Source> = batches.iter().map(|batch| source_of_groups(batch, set, 1000)).collect();
+        let read = |data: &Bytes| -> RecordBatch {
+            let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap().with_batch_size(100_000).build().unwrap().map(|batch| batch.unwrap()).collect();
+            arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
+        };
+        let typed = |rows: &RecordBatch| -> Vec<(String, usize)> {
+            rows.schema().fields().iter().zip(rows.columns()).filter(|(field, _)| crate::batch::typed_base(field.name()).is_some()).map(|(field, column)| (field.name().clone(), column.null_count())).collect()
+        };
+        let named = |maps: &[(&str, usize)]| -> Vec<(String, usize)> { maps.iter().map(|(name, nulls)| (name.to_string(), *nulls)).collect() };
+        // Each source has the maps its rows have, a row without one none.
+        assert_eq!(typed(&read(&sources[0].data)), []);
+        assert_eq!(typed(&read(&sources[1].data)), named(&[("log_attributes_int", 1500)]));
+        assert_eq!(typed(&read(&sources[2].data)), named(&[("log_attributes_int", 0), ("log_attributes_bool", 2000)]));
+        assert_eq!(typed(&read(&sources[3].data)), named(&[("log_attributes_bool", 2000)]));
+
+        // Whichever source is first, whether one has every map or none
+        // has, and whether row groups are copied or written again.
+        for order in [vec![0usize, 1, 2], vec![2, 1, 0], vec![1, 3], vec![3, 0, 1], vec![0, 0], vec![1, 1]] {
+            let of: Vec<Source> = order.iter().map(|&s| Source { file: sources[s].file.clone(), data: sources[s].data.clone(), index: sources[s].index.clone() }).collect();
+            let numbers = order.iter().any(|&s| s == 1 || s == 2);
+            let truths = order.iter().any(|&s| s >= 2);
+            for together in [Together::NONE, Together { small_rows: 2000, rows: 3000 }] {
+                let built = build_as(&of, Shape::Otel, together).unwrap();
+                let said = format!("sources {order:?}, small under {}", together.small_rows);
+                assert_eq!(built.again_rows, if together.small_rows == 0 { 0 } else { 3000 * order.len() as u64 }, "{said}");
+                let merged = read(&built.data);
+                assert_eq!(typed(&merged).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [("log_attributes_int", numbers), ("log_attributes_bool", truths)].iter().filter(|(_, held)| *held).map(|(name, _)| *name).collect::<Vec<_>>(), "{said}");
+                // The rows are the sources' rows in their order, each with
+                // the maps it had.
+                let own: Vec<RecordBatch> = order.iter().map(|&s| crate::batch::with_typed(&read(&sources[s].data), &merged.schema()).unwrap()).collect();
+                assert_eq!(merged, arrow::compute::concat_batches(&merged.schema(), &own).unwrap(), "{said}");
+                // And what the table is told of the file's columns is of
+                // the columns it has: the keys of a map have the id after
+                // the map's own.
+                let stats = ColumnStats::from_footer(&built.metadata);
+                for (id, held) in [(25, numbers), (31, truths), (28, false)] {
+                    assert_eq!(stats.sizes.iter().any(|(of, _)| *of == id + 1), held, "{said}: the keys of the map with id {id}");
+                    assert_eq!(stats.values.iter().any(|(of, values)| *of == id + 2 && *values >= merged.num_rows() as i64), held, "{said}: the values of the map with id {id}");
+                }
+            }
+        }
+    }
+
+    /// Merges of old files under way at once: one, and one more for every
+    /// two processors the server leaves idle, up to the most allowed.
+    #[test]
+    fn small_row_groups_are_written_again_as_one_in_their_order() {
+        // Sources of small row groups, of one that is not small, and of
+        // small ones again.
+        let batches = [batch(0, 5000), batch(5000, 4000), batch(9000, 2500)];
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let sources = [source_of_groups(&batches[0], set, 1000), source_of_groups(&batches[1], set, 4000), source_of_groups(&batches[2], set, 500)];
+        let copied = build(&sources, Shape::Otel).unwrap();
+        assert_eq!((copied.metadata.num_row_groups(), copied.again_rows), (11, 0));
+
+        // With a row group under 2,000 rows small and 3,000 rows a full
+        // one: the first source's five become two, the second source's is
+        // copied, and the third's five become one.
+        let built = build_as(&sources, Shape::Otel, Together { small_rows: 2000, rows: 3000 }).unwrap();
+        let groups = |built: &Built| -> Vec<i64> { built.metadata.row_groups().iter().map(|g| g.num_rows()).collect() };
+        assert_eq!((groups(&built), built.again_rows), (vec![3000, 2000, 4000, 2500], 7500));
+        // With 4,000 a full one, what would be left of the first source
+        // is a small group by itself, and goes with the rest.
+        let fuller = build_as(&sources, Shape::Otel, Together { small_rows: 2000, rows: 4000 }).unwrap();
+        assert_eq!((groups(&fuller), fuller.again_rows), (vec![5000, 4000, 2500], 7500));
+
+        // The rows are the same rows in the same order, whichever way.
+        let rows_of = |data: &Bytes| -> RecordBatch {
+            let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap().with_batch_size(100_000).build().unwrap().map(|batch| batch.unwrap()).collect();
+            arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
+        };
+        let wanted = rows_of(&copied.data);
+        assert_eq!(wanted.num_rows(), 11_500);
+        assert!(rows_of(&built.data) == wanted && rows_of(&fuller.data) == wanted);
+        // So the index, which numbers them, is the one made when all are
+        // copied, and so is what the footer says of the file as a whole.
+        assert!(built.index == copied.index && fuller.index == copied.index);
+        assert_eq!(built.metadata.file_metadata().key_value_metadata(), copied.metadata.file_metadata().key_value_metadata());
+        // The row group that was copied is its source's, byte for byte.
+        let sizes = |group: &parquet::file::metadata::RowGroupMetaData| -> Vec<i64> { group.columns().iter().map(|c| c.compressed_size()).collect() };
+        assert_eq!(sizes(built.metadata.row_group(2)), sizes(footer_of(&sources[1].data, "").unwrap().row_group(0)));
+        // A row group written again has what a reader looks for in one:
+        // the least and greatest of its times, and where its pages are.
+        let ts = built.metadata.row_group(0).columns().iter().position(|c| c.column_path().string() == col::TIMESTAMP_NS).unwrap();
+        assert!(built.metadata.row_group(0).column(ts).statistics().is_some_and(|s| s.min_bytes_opt().is_some() && s.max_bytes_opt().is_some()));
+        let pages = built.metadata.page_index().expect("where the pages are");
+        assert!((0..4).all(|g| pages.offset_index(g, ts).is_some() && pages.column_index(g, ts).is_some()));
+        // Its rows are in no order of their columns, and the file says of
+        // none that they are.
+        assert!(copied.metadata.row_groups().iter().all(|g| g.sorting_columns().is_some()));
+        assert!(built.metadata.row_groups().iter().all(|g| g.sorting_columns().is_none()));
+        // Fewer and larger groups take fewer bytes.
+        assert!(built.data.len() < copied.data.len() && fuller.data.len() < built.data.len(), "{}, {} and {} bytes", copied.data.len(), built.data.len(), fuller.data.len());
+
+        // A small row group with none beside it is copied: writing it
+        // again would gain nothing.
+        let lone = [source_of_groups(&batches[1], set, 4000), source_of_groups(&batches[2], set, 2500), source_of_groups(&batches[1], set, 4000)];
+        let built = build_as(&lone, Shape::Otel, Together { small_rows: 3000, rows: 3000 }).unwrap();
+        assert_eq!((built.metadata.num_row_groups(), built.again_rows), (3, 0));
+        assert!(built.data == build(&lone, Shape::Otel).unwrap().data);
+    }
+
+    #[test]
+    fn a_directory_held_in_memory_is_known() {
+        // Linux keeps /dev/shm in memory; /proc is no disk either, but
+        // nothing can be put by there and it is not what is looked for.
+        if cfg!(target_os = "linux") && std::path::Path::new("/dev/shm").is_dir() {
+            assert!(in_memory(std::path::Path::new("/dev/shm")));
+        }
+        assert!(!in_memory(std::path::Path::new("/proc")));
+        assert!(!in_memory(std::path::Path::new("/no/such/place")));
+    }
+
+    #[test]
+    fn old_merges_at_once_follow_the_idle_processors() {
+        use crate::merger::old_room;
+        // A server told one at a time has one, whatever is idle.
+        assert_eq!(old_room(1, 16.0, 0.0), 1);
+        // Ingest on every processor: one. At rest: as many as allowed.
+        assert_eq!(old_room(4, 16.0, 15.6), 1);
+        assert_eq!(old_room(4, 16.0, 16.4), 1);
+        assert_eq!(old_room(4, 16.0, 1.0), 4);
+        // In between, by the processors left.
+        assert_eq!(old_room(4, 16.0, 13.0), 2);
+        assert_eq!(old_room(4, 16.0, 11.5), 3);
+        assert_eq!(old_room(8, 4.0, 0.0), 3);
+        // What a merge needs: what it holds of rows for each file it makes,
+        // and of indexes the parts of the merged one on their way and what
+        // is at hand of each source's.
+        let file = |size: u64, index: Option<u64>| LiveFile { path: String::new(), rows: 1, size, min_ts_ns: 0, max_ts_ns: 0, sorted: true, day: None, index: index.map(|size| crate::iceberg::IndexFile { path: String::new(), size, tail: 0 }) };
+        let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)]], old: true, fold: false };
+        let held = Streaming::default().held_bytes();
+        assert_eq!(held, 160 << 20);
+        let sent = 48 << 20;
+        assert_eq!(crate::merger::need_of(&task), held + sent + 20);
+        let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)], vec![file(7, Some(3))]], old: true, fold: false };
+        assert_eq!(crate::merger::need_of(&task), 2 * (held + sent) + 23);
+        // With nowhere to put them by, the sections that wait are held.
+        let holding = Streaming { scratch: None, ..Streaming::default() };
+        assert_eq!(holding.index_held_bytes([20 << 20, 5 << 20].into_iter()), sent + 12 * ((20 << 20) / 64) + 12 * (256 << 10) + (25 << 20) / 2);
+        assert_eq!(Streaming::default().index_held_bytes([700 << 20].into_iter()), sent + (48 << 20));
+    }
+
+    /// A merge that reads its sources from the store a part at a time makes
+    /// the file and the index that one holding them whole makes, byte for
+    /// byte, whatever the sizes of the parts it reads and sends, and with
+    /// some of its sources at hand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_that_does_not_hold_its_sources_makes_the_same_files() {
+        let dir = std::env::temp_dir().join(format!("siglake-merge-streamed-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        // Sources of five row groups, of one and of three: with an index of
+        // words alone, and with one that holds keys besides.
+        let batches = [batch(0, 9000), batch(9000, 300), batch(9300, 6000)];
+        let scratch: &'static std::path::Path = Box::leak(dir.join("scratch").into_boxed_path());
+        #[allow(unused_assignments)]
+        let (mut sources, mut whole_size): (Vec<Source>, u64) = (Vec::new(), 0);
+        for (set, keyed) in [("time-buckets,group-counts,seg3,positions,fields,minutes,attributes", true), ("time-buckets,group-counts,seg3,positions,fields,minutes", false)] {
+        sources = batches.iter().map(|b| source_of_groups(b, set, 2000)).collect();
+        for (i, source) in sources.iter_mut().enumerate() {
+            let (data, index) = (format!("data/s{i}.parquet"), format!("index/s{i}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            let sidecar = source.index.clone().unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            source.file.path = store.url_for(&data);
+            source.file.index = Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) });
+        }
+        let whole = build(&sources, Shape::Otel).unwrap();
+        assert_eq!(whole.metadata.num_row_groups(), 9);
+        let (whole_index, whole_terms) = whole.index.clone().unwrap();
+        assert_eq!(index::puffin_keys(&whole_index).unwrap().is_some(), keyed);
+        whole_size = whole.data.len() as u64;
+
+        // An index's end is found however little the table says of where
+        // its directory begins, and a small index is fetched whole.
+        let (listed, file) = (sources[0].file.index.clone().unwrap(), sources[0].index.clone().unwrap());
+        for tail in [0, 12, 100, listed.tail] {
+            match open_index(&store, &IndexFile { tail, ..listed.clone() }, 0).await.unwrap() {
+                IndexAt::Store(remote) => {
+                    let (_, blob) = index::puffin_blob(&file).unwrap();
+                    let trailer = Trailer::parse(blob).unwrap();
+                    assert_eq!((remote.trailer, remote.keys.is_some()), (trailer, keyed), "after a first read of {tail} bytes");
+                    assert!(remote.directory.as_ref() == &blob[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize]);
+                }
+                // All of it, when what was read first was all of it.
+                IndexAt::Whole(all) => assert!(tail == 0 && all == file),
+            }
+        }
+        assert!(matches!(open_index(&store, &listed, u64::MAX).await.unwrap(), IndexAt::Whole(_)));
+
+        // A footer is read from the file's end, however little of it is
+        // asked for first, and is the one read from the whole file.
+        for first_read in [1, 64, 4096, 64 << 20] {
+            let (file, data) = (&sources[0].file, &sources[0].data);
+            let footer = fetch_footer(&store, &file.path, file.size, first_read).await.unwrap();
+            let wanted = footer_of(data, &file.path).unwrap();
+            assert!(format!("{footer:?}") == format!("{wanted:?}"), "the footer after a first read of {first_read} bytes");
+            assert!(footer.page_index().is_some());
+        }
+        assert!(fetch_footer(&store, &sources[0].file.path, sources[0].file.size - 1, 64).await.is_err());
+
+        // Indexes read from the store a few bytes at a time and a few
+        // thousand, and whole; the sections that wait held in memory and
+        // put by in files.
+        let tiny = Streaming { part_bytes: 1, ahead_bytes: 1, upload_bytes: 1000, uploads: 2, index_upload_bytes: 1000, index_uploads: 2, whole_index_bytes: 0, index_step_bytes: (1, 300), together: Together::NONE, scratch: None };
+        let small = Streaming { part_bytes: 96 << 10, ahead_bytes: 200 << 10, upload_bytes: 64 << 10, uploads: 3, index_upload_bytes: 64 << 10, index_uploads: 3, whole_index_bytes: 0, index_step_bytes: (4 << 10, 16 << 10), together: Together::NONE, scratch: Some(scratch) };
+        for (how, kept) in [(tiny, [false, false, false]), (small, [false, false, false]), (Streaming { together: Together::NONE, ..Streaming::default() }, [false, false, false]), (small, [false, true, false]), (tiny, [true, false, true])] {
+            let named = format!("{how:?} with {kept:?} at hand");
+            let merging: Vec<MergeSource> = sources.iter().zip(kept).map(|(s, kept)| MergeSource { file: s.file.clone(), kept: kept.then(|| (s.data.clone(), s.index.clone())) }).collect();
+            let merged = merge_streamed(&store, merging, Shape::Otel, true, 4, &how).await.unwrap();
+            let data = fetch(&store, &merged.file.path).await.unwrap();
+            assert!(data == whole.data, "the file of {named}");
+            let index = merged.file.index.as_ref().expect("an index");
+            let stored = fetch(&store, &index.path).await.unwrap();
+            assert!(stored.as_ref() == whole_index.as_slice(), "the index of {named}");
+            assert_eq!((index.size, index.tail), (whole_index.len() as u64, crate::index::index_tail(&whole_index)), "{named}");
+            // What the table is told of the file is what its footer says.
+            assert!(merged.file.stats == Some(ColumnStats::from_footer(&whole.metadata)), "the statistics of {named}");
+            assert_eq!(
+                (merged.file.rows, merged.file.size, merged.sources, merged.from_memory, merged.index_bytes, merged.terms),
+                (15_300, whole.data.len() as u64, 3, kept.iter().filter(|kept| **kept).count(), whole_index.len() as u64, whole_terms),
+                "{named}"
+            );
+        }
+        }
+        // Nothing put by is left behind.
+        assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
+
+        // On the defaults those row groups, of 2,000 rows, are small, and
+        // are written again as one: the same file whether its sources are
+        // at hand, which does not go to the store for them, or not.
+        let again = build_as(&sources, Shape::Otel, Together::default()).unwrap();
+        assert_eq!((again.metadata.num_row_groups(), again.again_rows), (1, 15_300));
+        assert!((again.data.len() as u64) < whole_size, "one row group of {} bytes and nine of {whole_size}", again.data.len());
+        let at_hand: Vec<MergeSource> = sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: Some((s.data.clone(), s.index.clone())) }).collect();
+        let merged = merge_files(&store, at_hand, Shape::Otel, true, 4).await.unwrap();
+        assert_eq!((merged.from_memory, merged.file.size, merged.again_rows), (3, again.data.len() as u64, 15_300));
+        let not_at_hand: Vec<MergeSource> = sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: None }).collect();
+        let merged = merge_streamed(&store, not_at_hand, Shape::Otel, true, 4, &Streaming::default()).await.unwrap();
+        assert!(fetch(&store, &merged.file.path).await.unwrap() == again.data);
+        assert_eq!((merged.file.size, merged.again_rows), (again.data.len() as u64, 15_300));
+        // A merge whose index cannot be made leaves no file, though its rows
+        // had all been sent; nor does one whose sources are not all there.
+        let files = || (std::fs::read_dir(dir.join("data")).unwrap().count(), std::fs::read_dir(dir.join("index")).unwrap().count());
+        let before = files();
+        let in_store = || -> Vec<MergeSource> { sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: None }).collect() };
+        std::fs::write(dir.join("index/s2.puffin"), b"not an index of anything").unwrap();
+        assert!(merge_files(&store, in_store(), Shape::Otel, true, 4).await.is_err());
+        assert_eq!(files(), before);
+        std::fs::remove_file(dir.join("data/s1.parquet")).unwrap();
+        assert!(merge_files(&store, in_store(), Shape::Otel, true, 4).await.is_err());
+        assert_eq!(files(), (before.0 - 1, before.1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A section of an index in the store is read forward a step at a time
+    /// and gives the bytes asked for, whatever is asked: within a step,
+    /// across steps, more than is read ahead, after a gap, past the
+    /// section's end, and back where it has been.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_section_read_forward_gives_the_bytes_asked_for() {
+        let dir = std::env::temp_dir().join(format!("siglake-forward-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let bytes: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let key = store.key("index/section.bin");
+        store.store.put(&key, Bytes::from(bytes.clone()).into()).await.unwrap();
+        let of = InStore { store: store.clone(), key, blob_at: 0, step: (1, 1000), runtime: tokio::runtime::Handle::current(), waited: Default::default() };
+        tokio::task::spawn_blocking(move || {
+            let mut forward = Forward::new(10_000..150_000, of.step);
+            assert_eq!(forward.step, 1000);
+            // Its first steps are asked for before anything is read.
+            forward.begin(&of);
+            assert_eq!((forward.coming.len(), forward.next), (AHEAD, 12_000));
+            for range in [10_000..10_010, 10_010..10_990, 10_995..13_500, 13_500..13_500, 20_000..20_001, 20_001..60_000, 60_000..60_500, 149_990..150_000, 150_000..150_050, 12_000..12_100, 12_100..12_300u64] {
+                // What is long is asked for whole before it is read, as a
+                // term's long lists are; what is asked for already is not
+                // asked for again.
+                if range.end - range.start > 5000 {
+                    forward.want(&of, range.clone());
+                    assert!(forward.next >= range.end && forward.coming.len() <= AHEAD + 1);
+                    let next = forward.next;
+                    forward.want(&of, range.clone());
+                    assert_eq!(forward.next, next);
+                }
+                let got = forward.read(&of, range.clone()).unwrap();
+                assert!(got.as_ref() == &bytes[range.start as usize..range.end as usize], "bytes {range:?}");
+                // It holds what was asked for and a step either side, with
+                // no more than a few requests under way, none past the end.
+                let held: u64 = forward.here.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+                assert!(range.is_empty() || held <= range.end - range.start + 2 * forward.step, "{held} bytes held after {range:?}");
+                assert!(forward.coming.len() <= AHEAD && forward.next <= forward.end.max(range.end));
+            }
+            // What the file does not hold is not given.
+            assert!(forward.read(&of, 199_990..200_010).is_err());
+            assert!(of.waited.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A server puts its merged files of days long past together again, one
+    /// merge at a time and counted apart from the merges behind ingest, and
+    /// every row is still there once.
+    #[tokio::test]
+    async fn a_server_puts_old_merged_files_together() {
+        use crate::merger::{MergeConfig, Merger};
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("siglake-old-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Sixteen commits of two files of a thousand rows.
+        let mut expected = Vec::new();
+        for commit in 0..16usize {
+            let mut files = Vec::new();
+            for file in 0..2usize {
+                let batch = batch((2 * commit + file) * 10_000, 1000);
+                let source = source(&batch, "time-buckets,group-counts,seg3");
+                expected.push(batch);
+                let name = format!("ab-00-{:06}", 2 * commit + file);
+                let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                files.push(DataFile {
+                    path: store.url_for(&data),
+                    size: source.data.len() as u64,
+                    rows: source.file.rows,
+                    min_ts_ns: source.file.min_ts_ns,
+                    max_ts_ns: source.file.max_ts_ns,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                    index_blob: None,
+                });
+            }
+            table.append(&files, None).await.unwrap();
+        }
+        // The test's rows are all of one hour, so every file counts as old:
+        // a file is old here whatever its rows' times.
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg.clone(), store.clone(), Shape::Otel, false, metrics.clone(), None);
+        async fn rows_of_files(table: &mut Table) -> Vec<u64> {
+            let mut files: Vec<u64> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+            files.sort();
+            files
+        }
+
+        // With a store that fails every read, a merge fails and none
+        // begins at once after it: after a while one does, and fails again.
+        let failing = Store { store: crate::faults::failing(store.store.clone(), "get=1"), ..store.clone() };
+        let failed = Arc::new(crate::metrics::Metrics::default());
+        let mut unlucky = Merger::new(cfg.clone(), failing, Shape::Otel, false, failed.clone(), None);
+        unlucky.plan(&mut table).await;
+        assert!(!unlucky.idle());
+        unlucky.drain(&mut table).await;
+        let failures = failed.merge_failures.load(Relaxed);
+        assert!(failures >= 1 && unlucky.idle() && !unlucky.waits().is_zero());
+        unlucky.plan(&mut table).await;
+        assert!(unlucky.idle(), "a merge began at once after one that failed");
+        assert_eq!(unlucky.plan_quiet(&mut table).await, None);
+        tokio::time::sleep(unlucky.waits()).await;
+        unlucky.plan(&mut table).await;
+        assert!(!unlucky.idle());
+        unlucky.drain(&mut table).await;
+        assert!(failed.merge_failures.load(Relaxed) > failures);
+        assert_eq!((failed.merges.load(Relaxed), rows_of_files(&mut table).await.len()), (0, 32));
+        drop(unlucky);
+
+        // A table closed while its merges wait for a place they share with
+        // other tables: they are given up, nothing has failed, nothing is
+        // waited for and the table is as it was.
+        let places = crate::merger::Places::new(1, 1);
+        let place = places.taken().await;
+        let closing = Arc::new(crate::metrics::Metrics::default());
+        let mut closed = Merger::new(cfg.clone(), store.clone(), Shape::Otel, false, closing.clone(), None);
+        closed.share(&places);
+        closed.plan(&mut table).await;
+        assert!(!closed.idle());
+        closed.leave();
+        tokio::time::timeout(std::time::Duration::from_secs(10), closed.drain(&mut table)).await.expect("a merge that had not begun was waited for");
+        assert!(closed.idle() && closed.waits().is_zero());
+        assert_eq!((closing.merge_failures.load(Relaxed), closing.merges.load(Relaxed), rows_of_files(&mut table).await.len()), (0, 0, 32));
+        drop((closed, place));
+
+        // Behind ingest: the commits become files of four thousand rows.
+        merger.plan(&mut table).await;
+        merger.drain(&mut table).await;
+        assert_eq!(rows_of_files(&mut table).await, [4000; 8]);
+        assert_eq!((metrics.rows_merged.load(Relaxed), metrics.old_merges.load(Relaxed)), (32_000, 0));
+
+        // A merge of old files that has begun and has no place, another
+        // table of the process having it: its rows wait as those of a merge
+        // that has not begun do, and are counted with them until it has
+        // the place or is given up.
+        let places = crate::merger::Places::new(1, 1);
+        let place = places.old_taken().await;
+        let behind = Arc::new(crate::metrics::Metrics::default());
+        let mut queued = Merger::new(cfg.clone(), store.clone(), Shape::Otel, false, behind.clone(), None);
+        queued.share(&places);
+        queued.plan(&mut table).await;
+        let (begun, waiting) = (behind.merge_rows_under_way.load(Relaxed), behind.old_rows_waiting.load(Relaxed));
+        assert_eq!(behind.old_merges_in_flight.load(Relaxed), 1);
+        assert!(begun > 0 && waiting >= begun, "{begun} rows of a merge without a place, {waiting} said to wait");
+        queued.leave();
+        tokio::time::timeout(std::time::Duration::from_secs(10), queued.drain_all(&mut table)).await.expect("a merge of old files that had not begun was waited for");
+        assert_eq!(behind.old_rows_waiting.load(Relaxed), waiting - begun);
+        drop((queued, place));
+        assert_eq!((behind.old_rows_waiting.load(Relaxed), behind.merge_failures.load(Relaxed), rows_of_files(&mut table).await), (0, 0, vec![4000; 8]));
+
+        // Then the old files, one merge at a time. A server that stops does
+        // not wait for such a merge.
+        merger.plan(&mut table).await;
+        assert_eq!((metrics.old_merges_in_flight.load(Relaxed), metrics.merges_in_flight.load(Relaxed)), (1, 0));
+        // This one has its place: it is at work, and its rows wait no longer.
+        assert_eq!(metrics.merge_rows_under_way.load(Relaxed), begun);
+        let had = std::time::Instant::now();
+        while metrics.old_rows_waiting.load(Relaxed) != waiting - begun {
+            assert!(had.elapsed() < std::time::Duration::from_secs(10), "{} rows wait, of a merge with its place", metrics.old_rows_waiting.load(Relaxed));
+            tokio::task::yield_now().await;
+        }
+        merger.drain(&mut table).await;
+        assert!(!merger.idle());
+        let mut merges = 0;
+        while !merger.idle() {
+            merger.drain_all(&mut table).await;
+            merges += 1;
+            let files = rows_of_files(&mut table).await;
+            assert_eq!(files.iter().sum::<u64>(), 32_000, "{files:?}");
+            merger.plan(&mut table).await;
+            assert!(metrics.old_merges_in_flight.load(Relaxed) <= 1);
+        }
+        // What is left under half the target is less than one more merge's worth.
+        let files = rows_of_files(&mut table).await;
+        assert!(files.iter().any(|&rows| rows >= 16_000), "{files:?}");
+        assert!(files.iter().filter(|&&rows| rows < 8000).sum::<u64>() < 16_000, "{files:?}");
+        assert_eq!(metrics.old_merges.load(Relaxed), merges);
+        assert_eq!(metrics.old_rows_merged.load(Relaxed), files.iter().filter(|&&rows| rows >= 16_000).sum::<u64>());
+        assert_eq!((metrics.rows_merged.load(Relaxed), metrics.merge_failures.load(Relaxed)), (32_000, 0));
+
+        // Every row is there once.
+        let snapshot = crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.rows, snapshot.files.len()), (32_000, files.len()));
+        let mut read = Vec::new();
+        for file in &snapshot.files {
+            assert!(was_merged(&file.path) && file.index.is_some());
+            let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).unwrap().trim_start_matches('/');
+            let bytes = store.store.get(&store.key(relative)).await.unwrap().bytes().await.unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().with_batch_size(100_000).build().unwrap();
+            read.extend(reader.collect::<Result<Vec<RecordBatch>, _>>().unwrap());
+        }
+        let (mut found, mut wanted) = (bodies(&read), bodies(&expected));
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn two_writers_of_one_table_each_merge_their_own_commits() {
+        use crate::iceberg::manifest_writer;
+        use crate::merger::{MergeConfig, Merger};
+        let dir = std::env::temp_dir().join(format!("siglake-writers-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        a.write_as(Some("a"));
+        b.write_as(Some("b"));
+        // Two commits of two files from each, turn about: each handle finds
+        // the other's commit in its way and tries again on top of it.
+        let mut expected = Vec::new();
+        for commit in 0..4usize {
+            let mut files = Vec::new();
+            for worker in 0..2usize {
+                let batch = batch(commit * 2000 + worker * 1000, 1000);
+                expected.push(batch.clone());
+                let source = source(&batch, "time-buckets,group-counts,seg3");
+                let name = format!("{commit}-{worker}");
+                let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                files.push(DataFile {
+                    path: store.url_for(&data),
+                    size: source.data.len() as u64,
+                    rows: 1000,
+                    min_ts_ns: source.file.min_ts_ns,
+                    max_ts_ns: source.file.max_ts_ns,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                    index_blob: None,
+                });
+            }
+            let table = if commit % 2 == 0 { &mut a } else { &mut b };
+            let outcome = table.append(&files, None).await.unwrap();
+            // Each loses once to the other's commit, and from then on looks
+            // for the other's versions before it commits.
+            assert_eq!(outcome.conflicts, u32::from(commit == 1 || commit == 2), "commit {commit}");
+        }
+        let writers = |table: &Table| table.manifests().iter().map(|m| manifest_writer(&m.path).map(str::to_owned)).collect::<Vec<_>>();
+        let (wa, wb) = (Some("a".to_string()), Some("b".to_string()));
+        assert_eq!(writers(&b), [wa.clone(), wb.clone(), wa.clone(), wb.clone()]);
+
+        // Two commits of one size are due. `a` merges its two and leaves
+        // the two of `b` where they are, though it sees all four.
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100_000, ..Policy::default() };
+        let merger = |writer: &str| {
+            let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+            Merger::new(cfg, store.clone(), Shape::Otel, false, Arc::new(crate::metrics::Metrics::default()), Some(writer.to_string()))
+        };
+        a.refresh().await.unwrap();
+        let before: Vec<String> = a.manifests().iter().map(|m| m.path.clone()).collect();
+        let mut merger_a = merger("a");
+        merger_a.plan(&mut a).await;
+        merger_a.drain(&mut a).await;
+        let after: Vec<String> = a.manifests().iter().map(|m| m.path.clone()).collect();
+        assert_eq!(writers(&a), [wa.clone(), wb.clone(), wb.clone()]);
+        assert_eq!(after[1..], [before[1].clone(), before[3].clone()]);
+        // What it made is its own, and at the target: nothing more is due.
+        merger_a.plan(&mut a).await;
+        merger_a.drain(&mut a).await;
+        assert_eq!(a.manifests().iter().map(|m| m.path.clone()).collect::<Vec<_>>(), after);
+
+        // `b` has not looked at the table since its last commit. Its merge
+        // lands on top of the merge of `a`.
+        let mut merger_b = merger("b");
+        merger_b.plan(&mut b).await;
+        merger_b.drain(&mut b).await;
+        assert_eq!(writers(&b), [wa.clone(), wb.clone()]);
+        assert_eq!(b.manifests()[0].path, after[0]);
+
+        // A reader finds two files and every row.
+        let snapshot = crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.rows, snapshot.files.len()), (8000, 2));
+        let mut read = Vec::new();
+        for file in &snapshot.files {
+            let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).unwrap().trim_start_matches('/');
+            let bytes = store.store.get(&store.key(relative)).await.unwrap().bytes().await.unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().with_batch_size(100_000).build().unwrap();
+            read.extend(reader.collect::<Result<Vec<RecordBatch>, _>>().unwrap());
+        }
+        let (mut found, mut wanted) = (bodies(&read), bodies(&expected));
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+
+        // Four commits found another in their way, and each took back the
+        // manifest list it had stored for the attempt: there is one for
+        // each of the six commits that landed.
+        let lists = std::fs::read_dir(dir.join("metadata")).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().starts_with("snap-")).count();
+        assert_eq!(lists, 6);
+
+        // The handle of `a` is a version behind. Brought up to date, it
+        // finds the fixed name already holding the newest list.
+        assert!(a.refresh().await.unwrap());
+        assert!(!a.refresh().await.unwrap());
+        assert!(!a.republish().await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A writer has left when its newest manifest is older than it is
+    /// waited for. One without a name, and the asker, never have.
+    #[test]
+    fn a_writer_has_left_when_its_newest_manifest_is_old() {
+        let commit = |ms: i64, writer: Option<&str>| -> Commit {
+            let path = format!("s3://b/t/metadata/{ms:012x}7{:019x}{}-m0.avro", 0, writer.map(|w| format!("-{w}")).unwrap_or_default());
+            (ManifestRef { path, length: 0, sequence_number: 0, min_sequence_number: 0, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None }, Arc::new(Vec::new()))
+        };
+        let commits = [commit(1_000, Some("a")), commit(5_000, Some("b")), commit(9_000, Some("a")), commit(2_000, Some("c")), commit(1_000, None), commit(3_000, Some("me"))];
+        // `a` wrote a second ago, `b` five, `c` eight: after three, `b` and `c` have left.
+        assert_eq!(left_writers(&commits, "me", 10_000, 3_000), ["b", "c"]);
+        assert_eq!(left_writers(&commits, "me", 10_000, 6_000), ["c"]);
+        assert_eq!(left_writers(&commits, "me", 10_000, 8_000), Vec::<String>::new());
+        assert_eq!(left_writers(&commits, "b", 20_000, 3_000), ["a", "c", "me"]);
+        // A manifest that does not say when it was written says nothing.
+        let unnamed = [(ManifestRef { path: "s3://b/t/metadata/m0.avro".to_string(), ..commits[0].0.clone() }, Arc::new(Vec::new()))];
+        assert_eq!(left_writers(&unnamed, "me", 10_000, 0), Vec::<String>::new());
+    }
+
+    /// The server that keeps the table merges what a writer that has left
+    /// had waiting, and no other server does.
+    #[tokio::test]
+    async fn the_keeper_of_a_table_merges_what_a_writer_that_left_had_waiting() {
+        use crate::iceberg::manifest_writer;
+        use crate::merger::{MergeConfig, Merger};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("siglake-left-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        a.write_as(Some("a"));
+        b.write_as(Some("b"));
+        // Four commits of two files from `a`, then one from `b`.
+        let mut expected = Vec::new();
+        for commit in 0..5usize {
+            let mut files = Vec::new();
+            for worker in 0..2usize {
+                let batch = batch(commit * 2000 + worker * 1000, 1000);
+                expected.push(batch.clone());
+                let source = source(&batch, "time-buckets,group-counts,seg3");
+                let name = format!("{commit}-{worker}");
+                let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                files.push(DataFile {
+                    path: store.url_for(&data),
+                    size: source.data.len() as u64,
+                    rows: 1000,
+                    min_ts_ns: source.file.min_ts_ns,
+                    max_ts_ns: source.file.max_ts_ns,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                    index_blob: None,
+                });
+            }
+            let table = if commit < 4 { &mut a } else { &mut b };
+            table.append(&files, None).await.unwrap();
+        }
+        let writers = |table: &Table| table.manifests().iter().map(|m| manifest_writer(&m.path).unwrap_or("").to_string()).collect::<Vec<_>>();
+        async fn rows_of_files(table: &mut Table) -> Vec<u64> {
+            let mut files: Vec<u64> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+            files.sort();
+            files
+        }
+        assert_eq!(writers(&b), ["a", "a", "a", "a", "b"]);
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100_000, ..Policy::default() };
+        let merger = |left_after: Option<Duration>| {
+            let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            (Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), Some("b".to_string())), metrics)
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // `b` does not keep the table: the commits of `a` are not its own.
+        let (mut other, metrics) = merger(Some(Duration::ZERO));
+        other.plan(&mut b).await;
+        other.drain(&mut b).await;
+        assert_eq!(writers(&b), ["a", "a", "a", "a", "b"]);
+        assert_eq!((metrics.left_writers.load(Relaxed), metrics.left_merges.load(Relaxed)), (0, 0));
+
+        // It keeps the table, and `a` committed a moment ago: not yet.
+        let (mut early, metrics) = merger(Some(Duration::from_secs(3600)));
+        early.keeps(true);
+        early.plan(&mut b).await;
+        early.drain(&mut b).await;
+        assert_eq!(writers(&b), ["a", "a", "a", "a", "b"]);
+        assert_eq!((metrics.left_writers.load(Relaxed), metrics.left_merges.load(Relaxed)), (0, 0));
+        // Nor ever, when it is told not to.
+        let (mut never, _) = merger(None);
+        never.keeps(true);
+        never.plan(&mut b).await;
+        never.drain(&mut b).await;
+        assert_eq!(rows_of_files(&mut b).await, [1000; 10]);
+
+        // `a` has been gone for longer than it is waited for: its commits
+        // become files at the target, under the name of `b`.
+        let (mut keeper, metrics) = merger(Some(Duration::ZERO));
+        keeper.keeps(true);
+        keeper.plan(&mut b).await;
+        assert_eq!(metrics.left_writers.load(Relaxed), 1);
+        assert!(metrics.left_merges.load(Relaxed) >= 1);
+        keeper.drain(&mut b).await;
+        assert!(writers(&b).iter().all(|writer| writer == "b"), "{:?}", writers(&b));
+        assert_eq!(rows_of_files(&mut b).await, [1000, 1000, 4000, 4000]);
+        let begun = metrics.left_merges.load(Relaxed);
+        // Nobody has left now, and nothing more is due.
+        keeper.plan(&mut b).await;
+        keeper.drain(&mut b).await;
+        assert_eq!((metrics.left_writers.load(Relaxed), metrics.left_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (0, begun, 0));
+        assert_eq!(rows_of_files(&mut b).await, [1000, 1000, 4000, 4000]);
+
+        // `a` comes back to a table whose files are not those it left, and
+        // finds nothing of its own to merge. A reader finds every row once.
+        a.refresh().await.unwrap();
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let mut back = Merger::new(cfg, store.clone(), Shape::Otel, false, Arc::new(crate::metrics::Metrics::default()), Some("a".to_string()));
+        back.plan(&mut a).await;
+        back.drain(&mut a).await;
+        let snapshot = crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.rows, snapshot.files.len()), (10_000, 4));
+        let mut read = Vec::new();
+        for file in &snapshot.files {
+            let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).unwrap().trim_start_matches('/');
+            let bytes = store.store.get(&store.key(relative)).await.unwrap().bytes().await.unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().with_batch_size(100_000).build().unwrap();
+            read.extend(reader.collect::<Result<Vec<RecordBatch>, _>>().unwrap());
+        }
+        let (mut found, mut wanted) = (bodies(&read), bodies(&expected));
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compactor puts the old files of every writer together, as many
+    /// merges at once as it was told, and leaves the writers' fresh commits
+    /// to them unless it was told to take every merge.
+    #[tokio::test]
+    async fn a_compactor_takes_the_old_files_of_every_writer() {
+        use crate::iceberg::manifest_writer;
+        use crate::merger::{MergeConfig, Merger, Scope};
+        use std::sync::atomic::Ordering::Relaxed;
+        async fn commit_of(store: &Store, table: &mut Table, name: &str, first: usize, files: usize, rows: usize, expected: &mut Vec<RecordBatch>) {
+            let mut added = Vec::new();
+            for file in 0..files {
+                let batch = batch(first + file * rows, rows);
+                let source = source(&batch, "time-buckets,group-counts,seg3");
+                let name = format!("{name}-{file}");
+                let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                added.push(DataFile {
+                    path: store.url_for(&data),
+                    size: source.data.len() as u64,
+                    rows: source.file.rows,
+                    min_ts_ns: source.file.min_ts_ns,
+                    max_ts_ns: source.file.max_ts_ns,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                    index_blob: None,
+                });
+                expected.push(batch);
+            }
+            table.append(&added, None).await.unwrap();
+        }
+        async fn rows_of_files(table: &mut Table) -> Vec<u64> {
+            let mut files: Vec<u64> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+            files.sort();
+            files
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-scope-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut a = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut b = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        a.write_as(Some("a"));
+        b.write_as(Some("b"));
+        // Eight commits of one file at the target, as two servers' merges
+        // behind ingest leave them, turn about; then two fresh commits of
+        // two small files from `a`.
+        let mut expected = Vec::new();
+        for at in 0..8usize {
+            let table = if at % 2 == 0 { &mut a } else { &mut b };
+            commit_of(&store, table, &format!("merged-{at}"), at * 10_000, 1, 4000, &mut expected).await;
+        }
+        for at in 8..10usize {
+            commit_of(&store, &mut a, &format!("fresh-{at}"), at * 10_000, 2, 1000, &mut expected).await;
+        }
+        let writers = |table: &Table| table.manifests().iter().map(|m| manifest_writer(&m.path).unwrap_or("").to_string()).collect::<Vec<_>>();
+        // The test's rows are all of one hour: a file is old here whatever
+        // its rows' times.
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 2, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let mut c = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        c.write_as(Some("c"));
+        assert_eq!(writers(&c), ["a", "b", "a", "b", "a", "b", "a", "b", "a", "a"]);
+
+        // Beside servers that merge their own: the old files, both merges
+        // at once, and nothing of the fresh commits.
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut old = Merger::new(cfg.clone(), store.clone(), Shape::Otel, false, metrics.clone(), Some("c".to_string()));
+        old.take(Scope::Old, u64::MAX);
+        old.keeps(true);
+        old.plan(&mut c).await;
+        assert_eq!((metrics.old_merges_in_flight.load(Relaxed), metrics.merges_in_flight.load(Relaxed), metrics.merge_rows_under_way.load(Relaxed)), (2, 0, 32_000));
+        old.drain_all(&mut c).await;
+        assert_eq!(rows_of_files(&mut c).await, [1000, 1000, 1000, 1000, 16_000, 16_000]);
+        assert_eq!(writers(&c).iter().filter(|writer| *writer == "a").count(), 2, "{:?}", writers(&c));
+        assert!(writers(&c).iter().all(|writer| writer == "a" || writer == "c"), "{:?}", writers(&c));
+        assert_eq!((metrics.old_merges.load(Relaxed), metrics.old_rows_merged.load(Relaxed), metrics.merges.load(Relaxed)), (2, 32_000, 0));
+        assert_eq!((metrics.merge_rows_under_way.load(Relaxed), metrics.merge_failures.load(Relaxed)), (0, 0));
+        // Nothing more is due to it.
+        old.plan(&mut c).await;
+        assert!(old.idle());
+
+        // Beside servers that merge nothing: the fresh commits too.
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut all = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), Some("c".to_string()));
+        all.take(Scope::All, u64::MAX);
+        all.plan(&mut c).await;
+        all.drain_all(&mut c).await;
+        assert_eq!(rows_of_files(&mut c).await, [4000, 16_000, 16_000]);
+        assert!(writers(&c).iter().all(|writer| writer == "c"), "{:?}", writers(&c));
+        assert_eq!((metrics.merges.load(Relaxed), metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (1, 0, 0));
+
+        // A reader finds every row once.
+        let snapshot = crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((snapshot.rows, snapshot.files.len()), (36_000, 3));
+        let mut read = Vec::new();
+        for file in &snapshot.files {
+            let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).unwrap().trim_start_matches('/');
+            let bytes = store.store.get(&store.key(relative)).await.unwrap().bytes().await.unwrap();
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().with_batch_size(100_000).build().unwrap();
+            read.extend(reader.collect::<Result<Vec<RecordBatch>, _>>().unwrap());
+        }
+        let (mut found, mut wanted) = (bodies(&read), bodies(&expected));
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

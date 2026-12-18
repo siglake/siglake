@@ -1,0 +1,23 @@
+# The allocator (mimalloc) is built without its 4 MiB pages. With them, every
+# block of 98 to 512 KiB is carved from a 4 MiB page that belongs to the
+# thread which asked and to one size of block: a thread that keeps one such
+# block of a size keeps the page, and a server of many tables has a thread
+# for each. Without them a block over 64 KiB has room of its own, given back
+# when it is freed. docs/running.md, "Memory", has what this was measured as.
+[env]
+CFLAGS = "-DMI_ENABLE_LARGE_PAGES=0"
+
+# The x86-64 programs are built for the level x86-64-v3: AVX2, BMI2, FMA and
+# what goes with them, which Intel's processors have since Haswell (2013) and
+# AMD's since Excavator (2015). docs/benchmarks.md, "A build for newer
+# processors only", has what it was measured as. A program says so and ends
+# on a processor without them (src/processor.rs). The C in the programs
+# keeps the baseline: the line above is all it is given.
+#
+# A RUSTFLAGS in the environment takes this setting's place whole: a build
+# that sets one is built for the baseline unless it says the level itself.
+# More flags are added without that by a setting such as
+#   cargo build --config "target.'cfg(all())'.rustflags=['-Dwarnings']"
+# which cargo joins to this one.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

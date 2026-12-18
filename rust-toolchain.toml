@@ -1,3 +1,6 @@
+# The compiler every build uses: a test machine's, a release's and the image's
+# (deploy/Dockerfile), so that what is tested and what is shipped are
+# compiled by the same one. Raised on purpose, with the lock files.
 [toolchain]
-channel = "1.95.0"
-components = ["rustfmt", "clippy"]
+channel = "1.100.1"
+profile = "minimal"

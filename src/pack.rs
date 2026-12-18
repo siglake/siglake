@@ -1,0 +1,1494 @@
+//! A term pack: the rows of a table's common terms, gathered from the index
+//! of every file into one object.
+//!
+//! Each data file has an index of its own, and a question about a word asks
+//! every one of them: a request for its directory, and one or more for the
+//! word's rows. Over a hundred files that is some hundreds of requests, and
+//! the slowest of them sets the time. siglake 0.5 answers its benchmark from one
+//! object that packs summaries counted when the files were written. This is
+//! the same one object, holding not counts but the index itself for the
+//! terms that matter: the terms in many rows, which every index stores on
+//! their own ([`crate::seg2::SECTION_OWN`]), and every value of the indexed
+//! columns.
+//!
+//! Nothing is decoded to make it. A term's rows in a file are a frame of
+//! bytes in that file's index; the pack copies the frames, laid out term by
+//! term where the indexes have them file by file:
+//!
+//! ```text
+//! "KTPK" 2
+//! per term, in order:  what each file holds of it: its rows there, and how
+//!                      its postings and positions are stored
+//!                      its postings in each file, as stored there
+//!                      its positions in each file, as stored there
+//! tally:               the rows of each file by the sets of the commonest
+//!                      terms they hold ([`crate::tally`]), when one was made
+//! directory (zstd):    the index files gathered from and their rows; the
+//!                      columns whose values they hold; the terms, each
+//!                      with its rows over all files and the lengths of its
+//!                      three parts; the length of the tally
+//! trailer:             directory offset, stored length, length, checksum,
+//!                      2, "KTPK"
+//! ```
+//!
+//! A pack of version 1 is the same without a tally.
+//!
+//! A reader asks for the end of the pack, which is the directory, and then
+//! for one stretch of bytes per term of the question: two rounds, and as
+//! many requests as the question has terms, however many files the table
+//! has. From there it works file by file exactly as it does with the files'
+//! own indexes, on the same bytes, so the answers are the same answers.
+//!
+//! The tally is made here, from the postings gathered, and answers a count
+//! over common terms in one round: the table names where it is, beside the
+//! pack's name, so a reader asks for it before it has seen the directory.
+//!
+//! A word is in the pack when every file gathered from stores its rows on
+//! their own: a word some file holds in a few rows only, or not at all, is
+//! left out, and a question that names it goes to the files. A file of few
+//! rows stores few words so, and would leave the pack few: it has no say
+//! ([`SAY_ROWS`]). Its index is read whole, and what it holds of the words
+//! the other files agree on is brought out of the blocks they share there
+//! and framed as the others store theirs ([`source_whole`]). A value of a
+//! column is in the pack when any file holds it, and a file that does not
+//! list it holds it in no row; that needs every index to list every value
+//! ([`crate::seg2::VALUES_LISTED`]), and without it the pack holds no values.
+//!
+//! The pack names the index files it was gathered from. A file merged away
+//! since is no longer asked about, and a file added since is asked itself:
+//! a pack that has fallen behind the table is still right about the rest.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::time::Instant;
+
+use anyhow::{bail, ensure, Context, Result};
+use bytes::Bytes;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use object_store::ObjectStoreExt;
+use serde_json::json;
+
+use crate::batch::{Partition, Shape};
+use crate::iceberg::{IndexFile, LiveFile, Table, TableOptions};
+use crate::index::{self, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE};
+use crate::iceberg::PackRef;
+use crate::seg2::{Directory, Entry, Group, OwnTerm, Place, PositionsPlace, Span, Trailer, BITMAP, ROWS, TRAILER_LEN};
+use crate::sink::{put_multipart, SinkSpec, Store};
+use crate::tally::{TallyFile, TallyTerm};
+
+pub const MAGIC: &[u8; 4] = b"KTPK";
+pub const VERSION: u8 = 2;
+/// The version before packs had tallies: still read.
+const VERSION_WITHOUT_TALLY: u8 = 1;
+/// The most terms a tally tells apart, unless asked otherwise.
+pub const TALLY_TERMS: usize = 512;
+/// The most bytes a tally may take in a pack, unless asked otherwise: what a
+/// reader fetches whole for a count. Every count answered from it pays for
+/// its size, about two milliseconds for each hundred kilobytes on S3, and
+/// the words that cost few sets fit in little: on a billion rows of the
+/// Hippodrome logs 241 words take 110 KB and 300 take 199 KB, and the 57
+/// questions run as fast with either; 372 words take 1 MB and run slower.
+pub const TALLY_BYTES: usize = 256 << 10;
+/// Files whose rows a tally's words are chosen by, spread over the table's.
+const TALLY_SAMPLE_FILES: usize = 3;
+/// What one set of one file takes of a tally's bytes, roughly: what the
+/// first choice of words is sized by.
+const TALLY_SET_BYTES: usize = 2;
+/// Times a tally is made again with fewer words before it is given up.
+const TALLY_TRIES: u32 = 8;
+/// A column with more values than this is left out of a tally: every value
+/// of a column is a term, and each splits the sets its rows are in.
+const TALLY_COLUMN_VALUES: usize = 64;
+/// Fewer words than this are not worth a tally.
+const TALLY_WORDS_LEAST: usize = 8;
+/// Bytes of the trailer at the end of a pack.
+pub const PACK_TRAILER_LEN: usize = 8 + 4 + 4 + 4 + 1 + 4;
+/// A file of fewer rows than this has no say in which words a pack holds,
+/// when the table has files of more: see [`source_whole`].
+pub const SAY_ROWS: u64 = 1_000_000;
+/// The largest index file read whole for that. One larger is gathered from
+/// as the files of many rows are, and has its say.
+const WHOLE_BYTES: u64 = 64 << 20;
+/// Where the first term's part starts: after the magic and the version.
+const HEAD_LEN: u64 = 5;
+/// A reader goes to a pack only for a question that asks this many files
+/// or more: for fewer, asking the files themselves is as quick. So a table
+/// with fewer files to gather from gets no pack, unless told otherwise:
+/// it would be stored and never read. A table of six files of access logs
+/// was given one of 1.56 GB, as large as its six indexes together.
+pub const FILES_LEAST: usize = 8;
+
+/// In what a file holds of a term: it holds the term.
+const HOLDS: u8 = 1;
+/// In what a file holds of a term: its positions are in the pack.
+const POSITIONS: u8 = 2;
+/// In a pack's flags: a value of a column that the pack lacks is in no row of
+/// the files gathered from.
+const VALUES_WHOLE: u64 = 1;
+/// In what a directory lists of a term: its positions are in the pack.
+const LISTED_POSITIONS: u8 = 1;
+/// In what a directory lists of a term: it is a term of the pack's tally.
+const LISTED_TALLIED: u8 = 2;
+
+fn put_uvarint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_uvarint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn uvarint(&mut self) -> Result<u64> {
+        let (mut value, mut shift) = (0u64, 0);
+        loop {
+            let byte = *self.bytes.get(self.pos).context("pack: truncated number")?;
+            self.pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+            ensure!(shift <= 63, "pack: number too long");
+        }
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        u32::try_from(self.uvarint()?).context("pack: number out of range")
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(len).filter(|&end| end <= self.bytes.len()).context("pack: truncated bytes")?;
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn le_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
+    }
+}
+
+/// One index file a pack was gathered from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackFile {
+    /// As the table gives the paths of its files: under its location.
+    pub path: String,
+    pub n_rows: u32,
+}
+
+/// One term of a pack, as its directory lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackTerm {
+    pub term: Box<[u8]>,
+    /// The rows holding it, over every file.
+    pub rows: u64,
+    /// Where its part of the pack starts.
+    pub offset: u64,
+    pub header_len: u64,
+    pub postings_len: u64,
+    pub positions_len: u64,
+    /// Its positions are in the pack, for every file that holds it.
+    pub positions: bool,
+    /// It is one of the terms of the pack's tally.
+    pub tallied: bool,
+}
+
+impl PackTerm {
+    /// What each file holds of the term.
+    pub fn header(&self) -> Range<u64> {
+        self.offset..self.offset + self.header_len
+    }
+
+    /// Its postings, file after file.
+    pub fn postings(&self) -> Range<u64> {
+        let start = self.offset + self.header_len;
+        start..start + self.postings_len
+    }
+
+    /// Its positions, file after file.
+    pub fn positions(&self) -> Range<u64> {
+        let start = self.offset + self.header_len + self.postings_len;
+        start..start + self.positions_len
+    }
+}
+
+/// What a reader keeps of a pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackDirectory {
+    pub files: Vec<PackFile>,
+    /// The columns whose values every file's index holds as terms.
+    pub fields: Vec<String>,
+    /// A value of those columns that the pack lacks is in no row.
+    pub values_whole: bool,
+    /// In byte order.
+    pub terms: Vec<PackTerm>,
+    /// Where the pack's tally is, when it has one.
+    pub tally: Option<Range<u64>>,
+}
+
+/// Where a pack's directory is, by its trailer: the last
+/// [`PACK_TRAILER_LEN`] bytes of the pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackTrailer {
+    pub dir_offset: u64,
+    pub dir_stored: u32,
+    pub dir_len: u32,
+    pub dir_crc: u32,
+    pub version: u8,
+}
+
+impl PackTrailer {
+    pub fn parse(tail: &[u8]) -> Result<PackTrailer> {
+        ensure!(tail.len() >= PACK_TRAILER_LEN, "a term pack ends with a {PACK_TRAILER_LEN}-byte trailer");
+        let t = &tail[tail.len() - PACK_TRAILER_LEN..];
+        ensure!(&t[21..] == MAGIC && (t[20] == VERSION || t[20] == VERSION_WITHOUT_TALLY), "not a term pack of version {VERSION} or {VERSION_WITHOUT_TALLY}");
+        Ok(PackTrailer {
+            dir_offset: u64::from_le_bytes(t[..8].try_into().expect("eight bytes")),
+            dir_stored: u32::from_le_bytes(t[8..12].try_into().expect("four bytes")),
+            dir_len: u32::from_le_bytes(t[12..16].try_into().expect("four bytes")),
+            dir_crc: u32::from_le_bytes(t[16..20].try_into().expect("four bytes")),
+            version: t[20],
+        })
+    }
+
+    /// The directory's bytes within the pack.
+    pub fn directory(&self) -> Range<u64> {
+        self.dir_offset..self.dir_offset + u64::from(self.dir_stored)
+    }
+}
+
+impl PackDirectory {
+    /// Read a directory from its stored bytes.
+    pub fn parse(stored: &[u8], trailer: &PackTrailer) -> Result<PackDirectory> {
+        ensure!(stored.len() == trailer.dir_stored as usize, "a pack directory of {} bytes was read as {}", trailer.dir_stored, stored.len());
+        let raw = zstd::bulk::decompress(stored, trailer.dir_len as usize).context("decompress a pack directory")?;
+        ensure!(raw.len() == trailer.dir_len as usize && crc32fast::hash(&raw) == trailer.dir_crc, "a pack directory does not match its checksum");
+        let mut c = Cursor { bytes: &raw, pos: 0 };
+        let n_files = c.uvarint()? as usize;
+        let mut files = Vec::with_capacity(n_files.min(1 << 20));
+        for _ in 0..n_files {
+            let len = c.uvarint()? as usize;
+            let path = String::from_utf8(c.take(len)?.to_vec()).context("pack: a path that is not text")?;
+            files.push(PackFile { path, n_rows: c.u32()? });
+        }
+        let n_fields = c.uvarint()? as usize;
+        let mut fields = Vec::with_capacity(n_fields.min(1 << 10));
+        for _ in 0..n_fields {
+            let len = c.uvarint()? as usize;
+            fields.push(String::from_utf8(c.take(len)?.to_vec()).context("pack: a column name that is not text")?);
+        }
+        let flags = c.uvarint()?;
+        let n_terms = c.uvarint()? as usize;
+        let mut terms: Vec<PackTerm> = Vec::with_capacity(n_terms.min(1 << 22));
+        let mut term: Vec<u8> = Vec::new();
+        let mut offset = HEAD_LEN;
+        for _ in 0..n_terms {
+            let shared = c.uvarint()? as usize;
+            ensure!(shared <= term.len(), "pack: a term shares more than the term before it has");
+            let len = c.uvarint()? as usize;
+            let rest = c.take(len)?;
+            ensure!(terms.is_empty() || rest.first().is_some_and(|&next| term.get(shared).is_none_or(|&before| before < next)), "a pack directory lists terms out of order");
+            term.truncate(shared);
+            term.extend_from_slice(rest);
+            let rows = c.uvarint()?;
+            let (header_len, postings_len, positions_len) = (c.uvarint()?, c.uvarint()?, c.uvarint()?);
+            let flags = c.byte()?;
+            terms.push(PackTerm { term: term.as_slice().into(), rows, offset, header_len, postings_len, positions_len, positions: flags & LISTED_POSITIONS != 0, tallied: flags & LISTED_TALLIED != 0 });
+            offset = offset.checked_add(header_len).and_then(|at| at.checked_add(postings_len)).and_then(|at| at.checked_add(positions_len)).context("pack: a term too long")?;
+        }
+        // The tally lies between the last term and the directory.
+        let tally_len = if trailer.version == VERSION_WITHOUT_TALLY { 0 } else { c.uvarint()? };
+        let tally = offset..offset.checked_add(tally_len).context("pack: a tally too long")?;
+        ensure!(c.pos == raw.len() && tally.end == trailer.dir_offset, "a pack directory does not cover its pack");
+        Ok(PackDirectory { files, fields, values_whole: flags & VALUES_WHOLE != 0, terms, tally: (tally_len > 0).then_some(tally) })
+    }
+
+    /// The pack's entry for `term`, when it holds it.
+    pub fn term(&self, term: &[u8]) -> Option<&PackTerm> {
+        let at = self.terms.binary_search_by(|listed| (*listed.term).cmp(term)).ok()?;
+        Some(&self.terms[at])
+    }
+
+    /// The terms of the pack that start with `prefix`: they lie together.
+    pub fn with_prefix(&self, prefix: &[u8]) -> &[PackTerm] {
+        let start = self.terms.partition_point(|listed| &*listed.term < prefix);
+        let end = start + self.terms[start..].partition_point(|listed| listed.term.starts_with(prefix));
+        &self.terms[start..end]
+    }
+
+    /// Bytes this directory holds in memory, roughly.
+    pub fn resident_bytes(&self) -> usize {
+        self.terms.iter().map(|t| t.term.len() + std::mem::size_of::<PackTerm>()).sum::<usize>() + self.files.iter().map(|f| f.path.len() + std::mem::size_of::<PackFile>()).sum::<usize>()
+    }
+
+    /// What each file holds of `term`, from the term's header: for a file
+    /// that holds it, the entry its own index would give, with its postings
+    /// and positions placed where they are in the pack. With `positions`
+    /// unset the positions are left out, as for a term the pack has none of.
+    pub fn entries(&self, term: &PackTerm, header: &[u8], positions: bool) -> Result<Vec<Option<Entry>>> {
+        ensure!(header.len() as u64 == term.header_len, "pack: what the files hold of a term was read short");
+        let mut c = Cursor { bytes: header, pos: 0 };
+        let (mut at, mut positions_at) = (term.postings().start, term.positions().start);
+        let mut out = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let flags = c.byte()?;
+            if flags & HOLDS == 0 {
+                ensure!(flags == 0, "pack: a file without a term has nothing of it");
+                out.push(None);
+                continue;
+            }
+            let rows = c.u32()?;
+            let encoding = c.byte()?;
+            let (bytes, stored, crc) = (c.uvarint()?, c.uvarint()?, c.le_u32()?);
+            let raw_len = match encoding {
+                ROWS => u32::try_from(bytes).context("pack: postings too long")?,
+                BITMAP => file.n_rows.div_ceil(8),
+                other => bail!("pack: postings encoded in a way this reader does not know ({other})"),
+            };
+            let end = at.checked_add(stored).filter(|&end| end <= term.postings().end).context("pack: postings outside their term")?;
+            let place = Place::Own { range: std::mem::replace(&mut at, end)..end, encoding, raw_len, crc };
+            let mut held = PositionsPlace::Shared(0..0);
+            if flags & POSITIONS != 0 {
+                let (raw_len, stored, crc) = (c.u32()?, c.uvarint()?, c.le_u32()?);
+                let end = positions_at.checked_add(stored).filter(|&end| end <= term.positions().end).context("pack: positions outside their term")?;
+                let range = std::mem::replace(&mut positions_at, end)..end;
+                if positions {
+                    held = PositionsPlace::Own { range, raw_len, crc };
+                }
+            }
+            out.push(Some(Entry { rows, place, positions: Some(held) }));
+        }
+        ensure!(c.pos == header.len() && at == term.postings().end && positions_at == term.positions().end, "pack: a term's parts do not add up");
+        Ok(out)
+    }
+}
+
+/// What a pack takes from one index file.
+pub struct PackSource {
+    /// As the table gives the paths of its files.
+    pub path: String,
+    pub n_rows: u32,
+    /// The columns whose values the index holds as terms.
+    pub fields: Vec<String>,
+    /// Whether it lists every value of them ([`crate::seg2::VALUES_LISTED`]).
+    pub values_listed: bool,
+    /// The terms it stores on their own, in order.
+    pub own: Vec<OwnTerm>,
+    /// Whether a word it does not list is in none of its rows: so for a
+    /// source made by [`source_whole`], of the words it was made for, which
+    /// are to be the words every other source stores on its own.
+    pub whole: bool,
+    /// The stretch of the index that holds the postings stored on their own:
+    /// where it starts in the index, and its bytes. The same for positions.
+    pub postings: (u64, Bytes),
+    pub positions: (u64, Bytes),
+}
+
+/// A pack, and what went into it.
+pub struct Packed {
+    pub bytes: Vec<u8>,
+    pub files: usize,
+    pub rows: u64,
+    /// Words and values in the pack, and how many of the words have their
+    /// positions there.
+    pub words: u64,
+    pub values: u64,
+    pub with_positions: u64,
+    /// Words some file stores on their own and not every file does.
+    pub left_out: u64,
+    pub values_whole: bool,
+    pub postings_bytes: u64,
+    pub positions_bytes: u64,
+    pub directory_bytes: u64,
+    /// The bytes at the end of the pack that hold its directory and trailer.
+    pub tail: u64,
+    pub tally: Option<TallyMade>,
+}
+
+/// The tally of a pack, as it was made.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TallyMade {
+    /// Where it is in the pack.
+    pub place: Range<u64>,
+    /// Its terms, how many of them are words, and the columns whose values
+    /// the rest are.
+    pub terms: usize,
+    pub words: usize,
+    /// The pack's words that are not its terms: they cost more sets than
+    /// there was room for, or are in none of the files they were chosen by.
+    pub words_left: usize,
+    pub fields: Vec<String>,
+    /// The sets of terms it tells apart, and the sets the files hold, summed.
+    pub sets: usize,
+    pub held: usize,
+    /// How many times it was made before it fit, and the time that took.
+    pub tries: u32,
+    pub seconds: f64,
+}
+
+/// How a pack is gathered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackOptions {
+    /// The most terms the tally tells apart: none, and no tally, at 0.
+    pub tally_terms: usize,
+    /// The most bytes the tally may take.
+    pub tally_bytes: usize,
+    /// Files tallied at once.
+    pub threads: usize,
+}
+
+impl Default for PackOptions {
+    fn default() -> Self {
+        PackOptions { tally_terms: TALLY_TERMS, tally_bytes: TALLY_BYTES, threads: std::thread::available_parallelism().map_or(4, |n| n.get()).min(8) }
+    }
+}
+
+/// A term a pack holds, and what each source holds of it.
+struct Kept<'a> {
+    term: Vec<u8>,
+    rows: u64,
+    parts: Vec<Option<&'a Entry>>,
+    /// Where the directory's flags of it are, in what the directory lists.
+    flags_at: usize,
+}
+
+/// The column a term is a value of: a value's term is a zero byte, the
+/// column's name, a zero byte and the value, and the term for the values too
+/// long to be terms ends in a one byte after the name.
+fn column_of(term: &[u8]) -> Option<&[u8]> {
+    let rest = term.strip_prefix(&[0])?;
+    let end = rest.iter().position(|&byte| byte <= 1)?;
+    Some(&rest[..end])
+}
+
+/// The tally of `sources` over terms of `kept`, which are in order: its
+/// frame, and what it is. Every value of a column of few values is a term
+/// of it, when the pack speaks for values at all. Words go in by what they
+/// cost, see [`crate::tally::pick`], the ones in the most rows first, up to
+/// `options.tally_terms` terms and as many sets as `options.tally_bytes`
+/// are reckoned to hold. A tally that comes out too large is made again
+/// with fewer sets allowed: first without the minutes, which split every
+/// set by the time of its rows.
+fn tally_of(sources: &[PackSource], kept: &[Kept], fields: &[String], values_whole: bool, options: &PackOptions) -> Result<Option<(Vec<u8>, TallyMade, Vec<bool>)>> {
+    let started = Instant::now();
+    let files: Vec<TallyFile> = sources.iter().map(|source| TallyFile { n_rows: source.n_rows, postings: &source.postings }).collect();
+    // The columns whose values go in: few values, every one of them held.
+    let mut columns: Vec<&String> = Vec::new();
+    if values_whole {
+        for field in fields {
+            let values = kept.iter().filter(|term| column_of(&term.term) == Some(field.as_bytes())).count();
+            if values > 0 && values <= TALLY_COLUMN_VALUES {
+                columns.push(field);
+            }
+        }
+    }
+    // The words, those in the most rows first.
+    let mut words: Vec<(u64, usize)> = kept.iter().enumerate().filter(|(_, term)| crate::index::is_word(&term.term)).map(|(i, term)| (term.rows, i)).collect();
+    words.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let candidates: Vec<TallyTerm> = words.iter().map(|(_, i)| TallyTerm { term: &kept[*i].term, parts: kept[*i].parts.clone() }).collect();
+    let mut sample: Vec<usize> = (0..TALLY_SAMPLE_FILES).map(|i| i * (files.len() - 1) / (TALLY_SAMPLE_FILES - 1)).collect();
+    sample.dedup();
+    let mut sets_most = (options.tally_bytes / TALLY_SET_BYTES).saturating_mul(sample.len()) / files.len();
+    let mut tries = 0u32;
+    loop {
+        tries += 1;
+        let mut chosen = vec![false; kept.len()];
+        for (i, term) in kept.iter().enumerate() {
+            if column_of(&term.term).is_some_and(|column| columns.iter().any(|name| name.as_bytes() == column)) {
+                chosen[i] = true;
+            }
+        }
+        let values: Vec<TallyTerm> = kept.iter().zip(&chosen).filter(|(_, chosen)| **chosen).map(|(term, _)| TallyTerm { term: &term.term, parts: term.parts.clone() }).collect();
+        let picked = crate::tally::pick(&files, &sample, &values, &candidates, sets_most, options.tally_terms.saturating_sub(values.len()))?;
+        let n_words = picked.taken.iter().filter(|taken| **taken).count();
+        for ((_, i), _) in words.iter().zip(&picked.taken).filter(|(_, taken)| **taken) {
+            chosen[*i] = true;
+        }
+        let terms: Vec<TallyTerm> = kept.iter().zip(&chosen).filter(|(_, chosen)| **chosen).map(|(term, _)| TallyTerm { term: &term.term, parts: term.parts.clone() }).collect();
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let named: Vec<String> = columns.iter().map(|name| name.to_string()).collect();
+        let made = crate::tally::build(&files, &terms, named.clone(), options.threads)?;
+        let frame = match &made {
+            Some(tally) => Some(tally.frame()?),
+            None => None,
+        };
+        let too_large = frame.as_ref().map(|frame| frame.len());
+        if let (Some(tally), Some(frame)) = (made, frame) {
+            if frame.len() <= options.tally_bytes {
+                let made = TallyMade {
+                    place: 0..frame.len() as u64,
+                    terms: terms.len(),
+                    words: n_words,
+                    words_left: words.len() - n_words,
+                    fields: named,
+                    sets: tally.n_sets(),
+                    held: tally.files.iter().map(|(_, sets)| sets.len()).sum(),
+                    tries,
+                    seconds: started.elapsed().as_secs_f64(),
+                };
+                return Ok(Some((frame, made, chosen)));
+            }
+        }
+        // Too many sets: fewer terms tell fewer apart.
+        if let Some(minutes) = columns.iter().position(|name| name.as_str() == index::MINUTE_FIELD) {
+            columns.remove(minutes);
+        } else if n_words < TALLY_WORDS_LEAST.min(words.len()) || tries == TALLY_TRIES {
+            return Ok(None);
+        } else {
+            // As many fewer as the tally was too large by, and a tenth for
+            // what the sampled files do not show: of the sets the words
+            // made, which may be fewer than were allowed.
+            let part = too_large.map_or(0.5, |len| options.tally_bytes as f64 / len as f64);
+            sets_most = (picked.sets.min(sets_most) as f64 * part * 0.9) as usize;
+        }
+    }
+}
+
+fn slice<'a>(stretch: &'a (u64, Bytes), range: &Range<u64>) -> Result<&'a [u8]> {
+    let start = range.start.checked_sub(stretch.0).context("pack: a term's bytes lie before what was read of its index")?;
+    stretch.1.get(start as usize..(start + (range.end - range.start)) as usize).context("pack: a term's bytes lie past what was read of its index")
+}
+
+/// Gather `sources`, which are in the order the pack is to list them.
+pub fn build(sources: &[PackSource]) -> Result<Packed> {
+    build_with(sources, &PackOptions::default())
+}
+
+/// [`build`], with the tally as `options` say.
+pub fn build_with(sources: &[PackSource], options: &PackOptions) -> Result<Packed> {
+    ensure!(!sources.is_empty(), "a pack is gathered from at least one index");
+    let mut kept: Vec<Kept> = Vec::new();
+    let fields = sources[0].fields.clone();
+    // Values are whole only when every index lists every value of the same
+    // columns: then a value a file does not list is in none of its rows.
+    let mut values_whole = sources.iter().all(|source| source.values_listed && source.fields == fields);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION);
+    let mut listed: Vec<u8> = Vec::new();
+    let mut previous: Vec<u8> = Vec::new();
+    let mut at = vec![0usize; sources.len()];
+    let (mut words, mut values, mut with_positions, mut left_out) = (0u64, 0u64, 0u64, 0u64);
+    let (mut postings_bytes, mut positions_bytes) = (0u64, 0u64);
+    let mut header: Vec<u8> = Vec::new();
+    let mut term: Vec<u8> = Vec::new();
+    let mut parts: Vec<Option<&Entry>> = Vec::with_capacity(sources.len());
+    loop {
+        // The least term any source is at.
+        let mut least: Option<&[u8]> = None;
+        for (source, &i) in sources.iter().zip(&at) {
+            if let Some(next) = source.own.get(i) {
+                if least.is_none_or(|least| &*next.term < least) {
+                    least = Some(&next.term);
+                }
+            }
+        }
+        let Some(least) = least else { break };
+        term.clear();
+        term.extend_from_slice(least);
+        parts.clear();
+        for (source, i) in sources.iter().zip(&mut at) {
+            match source.own.get(*i).filter(|next| *next.term == *term) {
+                Some(next) => {
+                    parts.push(Some(&next.entry));
+                    *i += 1;
+                }
+                None => parts.push(None),
+            }
+        }
+        let alone = |entry: &&Entry| matches!(entry.place, Place::Own { .. });
+        let value = term.first() == Some(&0);
+        let held = if value {
+            // A value listed with its rows among its block's is one the
+            // pack cannot carry, and then it cannot speak for values.
+            let all = parts.iter().flatten().all(|entry| alone(entry));
+            values_whole &= all;
+            all
+        } else {
+            // Every file stores it on its own; one that is whole and does
+            // not list it holds it in no row. The files that are not whole
+            // are the ones that say which words these are.
+            parts.iter().zip(sources).all(|(part, source)| match part {
+                Some(entry) => alone(entry),
+                None => source.whole,
+            }) && parts.iter().zip(sources).any(|(part, source)| part.is_some() && !source.whole)
+        };
+        if !held {
+            left_out += u64::from(!value);
+            continue;
+        }
+        let positions = !value && parts.iter().flatten().all(|entry| matches!(entry.positions, Some(PositionsPlace::Own { .. })));
+        header.clear();
+        let (mut rows, mut postings_len, mut positions_len) = (0u64, 0u64, 0u64);
+        for part in &parts {
+            let Some(entry) = part else {
+                header.push(0);
+                continue;
+            };
+            let Place::Own { range, encoding, raw_len, crc } = &entry.place else { unreachable!("a term held has its rows apart") };
+            header.push(if positions { HOLDS | POSITIONS } else { HOLDS });
+            put_uvarint(&mut header, u64::from(entry.rows));
+            header.push(*encoding);
+            // What a directory says of postings is the bytes they take as
+            // differences; a bitmap's length follows from the rows.
+            put_uvarint(&mut header, if *encoding == ROWS { u64::from(*raw_len) } else { 0 });
+            put_uvarint(&mut header, range.end - range.start);
+            header.extend_from_slice(&crc.to_le_bytes());
+            rows += u64::from(entry.rows);
+            postings_len += range.end - range.start;
+            if positions {
+                let Some(PositionsPlace::Own { range, raw_len, crc }) = &entry.positions else { unreachable!("positions held are apart") };
+                put_uvarint(&mut header, u64::from(*raw_len));
+                put_uvarint(&mut header, range.end - range.start);
+                header.extend_from_slice(&crc.to_le_bytes());
+                positions_len += range.end - range.start;
+            }
+        }
+        out.extend_from_slice(&header);
+        for (source, part) in sources.iter().zip(&parts) {
+            if let Some(Entry { place: Place::Own { range, .. }, .. }) = part {
+                out.extend_from_slice(slice(&source.postings, range)?);
+            }
+        }
+        if positions {
+            for (source, part) in sources.iter().zip(&parts) {
+                if let Some(Entry { positions: Some(PositionsPlace::Own { range, .. }), .. }) = part {
+                    out.extend_from_slice(slice(&source.positions, range)?);
+                }
+            }
+        }
+        let shared = previous.iter().zip(&term).take_while(|(x, y)| x == y).count();
+        put_uvarint(&mut listed, shared as u64);
+        put_bytes(&mut listed, &term[shared..]);
+        put_uvarint(&mut listed, rows);
+        put_uvarint(&mut listed, header.len() as u64);
+        put_uvarint(&mut listed, postings_len);
+        put_uvarint(&mut listed, positions_len);
+        let flags_at = listed.len();
+        listed.push(if positions { LISTED_POSITIONS } else { 0 });
+        previous.clear();
+        previous.extend_from_slice(&term);
+        if value {
+            values += 1;
+        } else {
+            words += 1;
+            with_positions += u64::from(positions);
+        }
+        postings_bytes += postings_len;
+        positions_bytes += positions_len;
+        kept.push(Kept { term: term.clone(), rows, parts: parts.clone(), flags_at });
+    }
+
+    let mut tally = match options.tally_terms {
+        0 => None,
+        _ => tally_of(sources, &kept, &fields, values_whole, options)?,
+    };
+    if let Some((frame, made, chosen)) = &mut tally {
+        made.place = out.len() as u64..(out.len() + frame.len()) as u64;
+        out.extend_from_slice(frame);
+        for (term, _) in kept.iter().zip(chosen.iter()).filter(|(_, chosen)| **chosen) {
+            listed[term.flags_at] |= LISTED_TALLIED;
+        }
+    }
+    let tally = tally.map(|(_, made, _)| made);
+
+    let mut dir: Vec<u8> = Vec::new();
+    put_uvarint(&mut dir, sources.len() as u64);
+    for source in sources {
+        put_bytes(&mut dir, source.path.as_bytes());
+        put_uvarint(&mut dir, u64::from(source.n_rows));
+    }
+    put_uvarint(&mut dir, fields.len() as u64);
+    for field in &fields {
+        put_bytes(&mut dir, field.as_bytes());
+    }
+    put_uvarint(&mut dir, if values_whole { VALUES_WHOLE } else { 0 });
+    put_uvarint(&mut dir, words + values);
+    dir.extend_from_slice(&listed);
+    put_uvarint(&mut dir, tally.as_ref().map_or(0, |made| made.place.end - made.place.start));
+    let stored = zstd::bulk::compress(&dir, 3).context("compress a pack directory")?;
+    let dir_offset = out.len() as u64;
+    out.extend_from_slice(&stored);
+    out.extend_from_slice(&dir_offset.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(stored.len()).context("a pack directory too long")?.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(dir.len()).context("a pack directory too long")?.to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&dir).to_le_bytes());
+    out.push(VERSION);
+    out.extend_from_slice(MAGIC);
+    Ok(Packed {
+        files: sources.len(),
+        rows: sources.iter().map(|source| u64::from(source.n_rows)).sum(),
+        words,
+        values,
+        with_positions,
+        left_out,
+        values_whole,
+        postings_bytes,
+        positions_bytes,
+        directory_bytes: stored.len() as u64,
+        tail: out.len() as u64 - dir_offset,
+        tally,
+        bytes: out,
+    })
+}
+
+/// What `index`, the bytes of a whole index file, gives a pack: `None` when
+/// it is not of one row group that lists the terms it stores on their own.
+pub fn source_of(path: &str, file: &Bytes) -> Result<Option<PackSource>> {
+    let (meta, blob) = index::puffin_blob(file)?;
+    let offset = meta["offset"].as_u64().context("blob offset")?;
+    let Some(opened) = open_blob(path, &meta, blob.len() as u64, |range| Ok(blob.get(range.start as usize..range.end as usize).context("index: a range outside the index")?.to_vec()))? else { return Ok(None) };
+    let (source, postings, positions) = opened;
+    let stretch = |range: Range<u64>| (range.start, file.slice((offset + range.start) as usize..(offset + range.end) as usize));
+    Ok(Some(PackSource { postings: stretch(postings), positions: stretch(positions), ..source }))
+}
+
+/// The directory of an index blob of `length` bytes, read through `read`
+/// (ranges within the blob), as the start of a [`PackSource`]: its stretches
+/// are returned beside it, still to be read.
+fn open_blob(path: &str, meta: &serde_json::Value, length: u64, read: impl Fn(Range<u64>) -> Result<Vec<u8>>) -> Result<Option<(PackSource, Range<u64>, Range<u64>)>> {
+    let kind = meta["type"].as_str().unwrap_or_default();
+    if ![SEG3_BLOB_TYPE, SEG4_BLOB_TYPE].contains(&kind) || meta.get("compression-codec").is_some() || length < TRAILER_LEN as u64 {
+        return Ok(None);
+    }
+    let trailer = Trailer::parse(&read(length - TRAILER_LEN as u64..length)?)?;
+    ensure!(trailer.directory().end <= length - TRAILER_LEN as u64, "the index directory of {path} is outside the index");
+    let directory = Directory::parse(&read(trailer.directory())?, &trailer).with_context(|| format!("the index directory of {path}"))?;
+    let [group] = directory.groups.as_slice() else { return Ok(None) };
+    let Some(own) = group.own.clone() else { return Ok(None) };
+    // What is stored on its own lies in the order of the terms, postings in
+    // one stretch and positions in another.
+    let (mut postings, mut positions): (Option<Range<u64>>, Option<Range<u64>>) = (None, None);
+    let cover = |stretch: &mut Option<Range<u64>>, range: &Range<u64>| {
+        *stretch = Some(match stretch.take() {
+            Some(so_far) => so_far.start.min(range.start)..so_far.end.max(range.end),
+            None => range.clone(),
+        })
+    };
+    for listed in &own {
+        if let Place::Own { range, .. } = &listed.entry.place {
+            cover(&mut postings, range);
+        }
+        if let Some(PositionsPlace::Own { range, .. }) = &listed.entry.positions {
+            cover(&mut positions, range);
+        }
+    }
+    let fields = meta["properties"][index::FIELDS_PROPERTY].as_str().unwrap_or_default().split(',').filter(|name| !name.is_empty()).map(str::to_string).collect();
+    let source = PackSource {
+        path: path.to_string(),
+        n_rows: directory.n_rows,
+        fields,
+        values_listed: directory.values_listed,
+        own,
+        whole: false,
+        postings: (0, Bytes::new()),
+        positions: (0, Bytes::new()),
+    };
+    Ok(Some((source, postings.unwrap_or(0..0), positions.unwrap_or(0..0))))
+}
+
+/// The words every one of `sources` stores on its own, in order.
+pub fn common_words(sources: &[&PackSource]) -> Vec<Box<[u8]>> {
+    let Some((first, rest)) = sources.split_first() else { return Vec::new() };
+    let alone = |listed: &OwnTerm| crate::index::is_word(&listed.term) && matches!(listed.entry.place, Place::Own { .. });
+    first
+        .own
+        .iter()
+        .filter(|listed| alone(listed))
+        .filter(|listed| rest.iter().all(|source| source.own.binary_search_by(|other| other.term.cmp(&listed.term)).is_ok_and(|at| alone(&source.own[at]))))
+        .map(|listed| listed.term.clone())
+        .collect()
+}
+
+/// The sections of one dictionary block, decompressed.
+struct Opened {
+    dict: Vec<u8>,
+    postings: Vec<u8>,
+    positions: Vec<u8>,
+}
+
+fn opened<'a>(blocks: &'a mut HashMap<usize, Opened>, blob: &[u8], group: &Group, at: usize) -> Result<&'a Opened> {
+    if !blocks.contains_key(&at) {
+        let block = &group.blocks[at];
+        let section = |span: &Span| span.open(blob.get(span.range().start as usize..span.range().end as usize).context("index: a section outside the index")?);
+        blocks.insert(at, Opened { dict: section(&block.dict)?, postings: section(&block.postings)?, positions: section(&block.positions)? });
+    }
+    Ok(&blocks[&at])
+}
+
+/// What a pack takes from `file`, the bytes of the whole index file of a
+/// data file of few rows, for `words`: in order, the words every other
+/// source stores on its own. What this index stores on its own goes as it
+/// is. A word of `words` it holds among the postings of a block is brought
+/// out and framed as if it were stored on its own, its positions too, and a
+/// word it holds in no row is not listed: so the source is whole. `None` as
+/// for [`source_of`].
+pub fn source_whole(path: &str, file: &Bytes, words: &[Box<[u8]>]) -> Result<Option<PackSource>> {
+    let (meta, blob) = index::puffin_blob(file)?;
+    let within = |range: &Range<u64>| blob.get(range.start as usize..range.end as usize).context("index: a range outside the index");
+    let Some((source, _, _)) = open_blob(path, &meta, blob.len() as u64, |range| Ok(within(&range)?.to_vec()))? else { return Ok(None) };
+    let trailer = Trailer::parse(&blob[blob.len() - TRAILER_LEN..])?;
+    let directory = Directory::parse(within(&trailer.directory())?, &trailer).with_context(|| format!("the index directory of {path}"))?;
+    let [group] = directory.groups.as_slice() else { return Ok(None) };
+    let mut blocks: HashMap<usize, Opened> = HashMap::new();
+    let (mut postings, mut positions): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+    let frame = |out: &mut Vec<u8>, raw: &[u8]| -> Result<(Range<u64>, u32, u32)> {
+        let at = out.len() as u64;
+        out.extend_from_slice(&zstd::bulk::compress(raw, 3).context("compress what a term holds")?);
+        Ok((at..out.len() as u64, u32::try_from(raw.len()).context("a term holds too much")?, crc32fast::hash(raw)))
+    };
+    let mut own: Vec<OwnTerm> = Vec::with_capacity(source.own.len() + words.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    loop {
+        // The next term, of what the index lists and the words asked for.
+        let (term, listed): (Box<[u8]>, Option<Entry>) = match (source.own.get(i), words.get(j)) {
+            (None, None) => break,
+            (Some(listed), Some(word)) if listed.term == *word => {
+                (i, j) = (i + 1, j + 1);
+                (listed.term.clone(), Some(listed.entry.clone()))
+            }
+            (Some(listed), word) if word.is_none_or(|word| listed.term < *word) => {
+                i += 1;
+                (listed.term.clone(), Some(listed.entry.clone()))
+            }
+            (_, Some(word)) => {
+                j += 1;
+                (word.clone(), None)
+            }
+            (Some(_), None) => unreachable!("a listed term with no word left comes before it"),
+        };
+        let block = group.block_for(&term);
+        let entry = match listed {
+            Some(entry) => entry,
+            // A word it does not list is in its block's dictionary, or in
+            // no row.
+            None => {
+                let Some(at) = block else { continue };
+                let Some(entry) = crate::seg2::find(&opened(&mut blocks, blob, group, at)?.dict, directory.version, group, &group.blocks[at], &term)? else { continue };
+                entry
+            }
+        };
+        let place = match &entry.place {
+            Place::Own { range, encoding, raw_len, crc } => {
+                let at = postings.len() as u64;
+                postings.extend_from_slice(within(range)?);
+                Place::Own { range: at..postings.len() as u64, encoding: *encoding, raw_len: *raw_len, crc: *crc }
+            }
+            Place::Shared(range) => {
+                let shared = &opened(&mut blocks, blob, group, block.context("index: a term before every block")?)?.postings;
+                let (range, raw_len, crc) = frame(&mut postings, shared.get(range.clone()).context("index: postings outside their block")?)?;
+                Place::Own { range, encoding: ROWS, raw_len, crc }
+            }
+        };
+        let its_positions = match &entry.positions {
+            None => None,
+            Some(PositionsPlace::Own { range, raw_len, crc }) => {
+                let at = positions.len() as u64;
+                positions.extend_from_slice(within(range)?);
+                Some(PositionsPlace::Own { range: at..positions.len() as u64, raw_len: *raw_len, crc: *crc })
+            }
+            Some(PositionsPlace::Shared(range)) => {
+                let shared = &opened(&mut blocks, blob, group, block.context("index: a term before every block")?)?.positions;
+                let (range, raw_len, crc) = frame(&mut positions, shared.get(range.clone()).context("index: positions outside their block")?)?;
+                Some(PositionsPlace::Own { range, raw_len, crc })
+            }
+        };
+        own.push(OwnTerm { term, entry: Entry { rows: entry.rows, place, positions: its_positions } });
+    }
+    Ok(Some(PackSource { own, whole: true, postings: (0, Bytes::from(postings)), positions: (0, Bytes::from(positions)), ..source }))
+}
+
+/// The most of an index file read to find its directory, before the
+/// directory's size is known.
+const TAIL_BYTES: u64 = 1 << 20;
+
+/// Read the whole of the index file `file` from the store, and take from it
+/// what a pack takes of a file of few rows: see [`source_whole`].
+async fn fetch_whole(store: &Store, file: &IndexFile, words: &[Box<[u8]>]) -> Result<Option<PackSource>> {
+    let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{} is outside the table location", file.path))?;
+    let bytes = store.store.get(&store.key(relative)).await.with_context(|| format!("read {relative}"))?.bytes().await.with_context(|| format!("read {relative}"))?;
+    source_whole(relative, &bytes, words)
+}
+
+/// Read from the store what a pack takes of the index file `file`.
+async fn fetch_source(store: &Store, file: &IndexFile) -> Result<Option<PackSource>> {
+    let relative = file.path.strip_prefix(store.url.trim_end_matches('/')).map(|r| r.trim_start_matches('/')).with_context(|| format!("{} is outside the table location", file.path))?;
+    let key = store.key(relative);
+    let size = file.size;
+    let tail_start = size.saturating_sub(TAIL_BYTES.max(size / 128));
+    let tail = store.store.get_range(&key, tail_start..size).await.with_context(|| format!("read the end of {relative}"))?;
+    let n = tail.len();
+    ensure!(n >= 16 && &tail[n - 4..] == b"PFA1", "{relative} is not a Puffin file");
+    let footer_len = u32::from_le_bytes(tail[n - 12..n - 8].try_into().expect("four bytes")) as usize;
+    let footer_start = (n - 12).checked_sub(footer_len).with_context(|| format!("the footer of {relative} is longer than what was read"))?;
+    let footer: serde_json::Value = serde_json::from_slice(&tail[footer_start..n - 12]).with_context(|| format!("the footer of {relative}"))?;
+    let meta = footer["blobs"].get(0).context("Puffin file without a blob")?.clone();
+    let (offset, length) = (meta["offset"].as_u64().context("blob offset")?, meta["length"].as_u64().context("blob length")?);
+    ensure!(offset + length <= size, "the index of {relative} is outside its file");
+    // The directory is at the end of the index: within what was read, or
+    // not, and then it is not gathered from this way.
+    let read = |range: Range<u64>| -> Result<Vec<u8>> {
+        let start = (offset + range.start).checked_sub(tail_start).with_context(|| format!("the index directory of {relative} is longer than what was read"))?;
+        Ok(tail.get(start as usize..(start + (range.end - range.start)) as usize).with_context(|| format!("the index of {relative} ends past what was read"))?.to_vec())
+    };
+    let Some((source, postings, positions)) = open_blob(relative, &meta, length, read)? else { return Ok(None) };
+    let get = |range: Range<u64>| {
+        let (store, key) = (store.clone(), key.clone());
+        async move {
+            if range.is_empty() {
+                return Ok((range.start, Bytes::new()));
+            }
+            let bytes = store.store.get_range(&key, offset + range.start..offset + range.end).await.with_context(|| format!("read what {key} stores on its own"))?;
+            Ok::<_, anyhow::Error>((range.start, bytes))
+        }
+    };
+    let (postings, positions) = tokio::try_join!(get(postings), get(positions))?;
+    Ok(Some(PackSource { postings, positions, ..source }))
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct PackArgs {
+    /// The table: file:///dir or s3://bucket/prefix.
+    #[arg(long)]
+    pub table: SinkSpec,
+    #[arg(long, default_value = "us-west-2")]
+    pub region: String,
+    #[arg(long, default_value = "otel")]
+    pub shape: Shape,
+    #[arg(long, default_value = "none")]
+    pub partition: Partition,
+    /// Files of fewer rows than this are not gathered from, and are asked
+    /// themselves. Unless told otherwise every file is gathered from: a
+    /// count answered from the pack's tally takes one round of requests
+    /// only when the pack speaks for every file, and two as soon as one
+    /// file has to be asked itself. For a table being written to, a number
+    /// above the size of a newly written file leaves out the files that are
+    /// about to be merged away.
+    #[arg(long, default_value_t = 0)]
+    pub min_rows: u64,
+    /// With fewer files than this to gather from, gather no pack and name
+    /// none: a reader asks so few files themselves and would never read it.
+    #[arg(long, default_value_t = FILES_LEAST)]
+    pub min_files: usize,
+    /// Index files being read at once.
+    #[arg(long, default_value_t = 8)]
+    pub fetches: usize,
+    /// The most terms the pack's tally tells apart: the values of the
+    /// columns of few values, and the words in the most rows. 0 for a pack
+    /// without a tally.
+    #[arg(long, default_value_t = TALLY_TERMS)]
+    pub tally_terms: usize,
+    /// The most bytes the tally may take: one that comes out larger is made
+    /// again with fewer terms.
+    #[arg(long, default_value_t = TALLY_BYTES)]
+    pub tally_bytes: usize,
+    /// Take the table's packs out of its metadata and gather none.
+    #[arg(long)]
+    pub remove: bool,
+}
+
+pub fn run_pack(args: PackArgs) -> Result<()> {
+    let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(pack_table(store, &args))?;
+    println!("{report}");
+    Ok(())
+}
+
+/// Gather a pack from the index of every file of the table that has
+/// `min_rows` rows or more, store it, and name it as the table's one pack.
+/// Returns what was done, as a line of JSON.
+pub async fn pack_table(store: Store, args: &PackArgs) -> Result<serde_json::Value> {
+    let started = Instant::now();
+    let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
+    let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
+    if args.remove {
+        let outcome = table.set_term_packs(&[]).await?;
+        return Ok(json!({"table": store.url, "version": table.version(), "removed": outcome.is_some()}));
+    }
+    let files: Vec<LiveFile> = table.list_files().await?.iter().flat_map(|files| files.iter().cloned()).collect();
+    let chosen: Vec<(u64, IndexFile)> = files.iter().filter(|file| file.rows >= args.min_rows).filter_map(|file| file.index.clone().map(|index| (file.rows, index))).collect();
+    ensure!(!chosen.is_empty(), "no file of {} has {} rows or more and an index", store.url, args.min_rows);
+    let index_bytes: u64 = chosen.iter().map(|(_, index)| index.size).sum();
+    if chosen.len() < args.min_files {
+        // No reader would go to a pack of so few files. One named earlier,
+        // when the table had more, is no more use: name none.
+        let outcome = table.set_term_packs(&[]).await?;
+        return Ok(json!({
+            "table": store.url,
+            "version": table.version(),
+            "pack": null,
+            "pack_bytes": 0,
+            "files": chosen.len(),
+            "table_files": files.len(),
+            "index_bytes": index_bytes,
+            "least_files": args.min_files,
+            "removed": outcome.is_some(),
+            "seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+        }));
+    }
+    // The files of many rows say which words the pack holds; a file of few
+    // is read whole afterwards, for those words.
+    let few = |(rows, index): &(u64, IndexFile)| *rows < SAY_ROWS && index.size <= WHOLE_BYTES;
+    let some_many = chosen.iter().any(|file| !few(file));
+    let fetched: Vec<Option<PackSource>> = stream::iter(chosen.iter().map(|file| {
+        let (store, later) = (&store, some_many && few(file));
+        async move {
+            match later {
+                true => Ok(None),
+                false => fetch_source(store, &file.1).await,
+            }
+        }
+    }))
+    .buffered(args.fetches.max(1))
+    .try_collect()
+    .await?;
+    let words = common_words(&fetched.iter().flatten().collect::<Vec<_>>());
+    let brought: Vec<Option<PackSource>> = stream::iter(chosen.iter().map(|file| {
+        let (store, words, now) = (&store, &words, some_many && few(file));
+        async move {
+            match now {
+                true => fetch_whole(store, &file.1, words).await,
+                false => Ok(None),
+            }
+        }
+    }))
+    .buffered(args.fetches.max(1))
+    .try_collect()
+    .await?;
+    let fetch_seconds = started.elapsed().as_secs_f64();
+    let files_whole = brought.iter().flatten().count();
+    let sources: Vec<PackSource> = fetched.into_iter().zip(brought).filter_map(|(many, few)| many.or(few)).collect();
+    ensure!(!sources.is_empty(), "no index of {} lists the terms it stores on their own", store.url);
+    let read_bytes: u64 = sources.iter().map(|source| (source.postings.1.len() + source.positions.1.len()) as u64).sum();
+    let t = Instant::now();
+    let options = PackOptions { tally_terms: args.tally_terms, tally_bytes: args.tally_bytes, ..Default::default() };
+    let packed = tokio::task::spawn_blocking(move || build_with(&sources, &options)).await.context("the gathering stopped")??;
+    let build_seconds = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let path = format!("index/pack-{}.ktp", uuid::Uuid::now_v7().simple());
+    let size = packed.bytes.len() as u64;
+    let (files_in, rows, words, values, with_positions, left_out, values_whole) = (packed.files, packed.rows, packed.words, packed.values, packed.with_positions, packed.left_out, packed.values_whole);
+    let (postings_bytes, positions_bytes, directory_bytes) = (packed.postings_bytes, packed.positions_bytes, packed.directory_bytes);
+    let (tail, tally) = (packed.tail, packed.tally.clone());
+    put_multipart(&store, &store.key(&path), Bytes::from(packed.bytes), 16 << 20, 8).await.with_context(|| format!("store {path}"))?;
+    let store_seconds = t.elapsed().as_secs_f64();
+    let named = PackRef { path: path.clone(), size, tail, tally: tally.as_ref().map(|made| (made.place.start, made.place.end - made.place.start)), least: args.min_rows };
+    let outcome = table.set_term_packs(&[named]).await?;
+    let round = |seconds: f64| (seconds * 1000.0).round() / 1000.0;
+    Ok(json!({
+        "table": store.url,
+        "version": table.version(),
+        "pack": path,
+        "pack_bytes": size,
+        "index_bytes": index_bytes,
+        "files": files_in,
+        "files_whole": files_whole,
+        "table_files": files.len(),
+        "rows": rows,
+        "words": words,
+        "words_with_positions": with_positions,
+        "words_left_out": left_out,
+        "values": values,
+        "values_whole": values_whole,
+        "postings_bytes": postings_bytes,
+        "positions_bytes": positions_bytes,
+        "directory_bytes": directory_bytes,
+        "tail_bytes": tail,
+        "tally": tally.map(|made| json!({
+            "bytes": made.place.end - made.place.start,
+            "terms": made.terms,
+            "words": made.words,
+            "columns": made.fields,
+            "sets": made.sets,
+            "sets_held": made.held,
+            "words_left": made.words_left,
+            "tries": made.tries,
+            "seconds": round(made.seconds),
+        })),
+        "read_bytes": read_bytes,
+        "fetch_seconds": round(fetch_seconds),
+        "build_seconds": round(build_seconds),
+        "store_seconds": round(store_seconds),
+        "commit_conflicts": outcome.map_or(0, |outcome| outcome.conflicts),
+        "seconds": round(started.elapsed().as_secs_f64()),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::RecordBatch;
+
+    use super::*;
+    use crate::batch::LogBatchBuilder;
+    use crate::index::{IndexSet, Scratch};
+    use crate::parquet_out::sort_by_time;
+    use crate::tally::Tally;
+
+    /// Rows whose words are common, rare, or in one file only, from two
+    /// services and two severities.
+    fn batch(first: usize, rows: usize, only: &str) -> RecordBatch {
+        let mut b = LogBatchBuilder::new();
+        for i in first..first + rows {
+            b.push_timestamp(1_700_000_000_000_000_000 + i as i64 * 1_000_000);
+            b.observed_ns.push(0);
+            b.trace_id.push(&[(i % 250) as u8 + 1; 16]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(if i % 9 == 0 { b"ERROR" } else { b"INFO" });
+            b.sev_num.push(if i % 9 == 0 { 17 } else { 9 });
+            b.service.push(format!("svc-{}", i % 3).as_bytes());
+            let rare = if i % 997 == 0 { " seldom" } else { "" };
+            let here = if i % 2 == 0 { only } else { "" };
+            b.body.push(format!("request {i:06} failed to place order {} {here}{rare}", i % 7).as_bytes());
+            b.res_schema_url.push(b"");
+            b.res_attrs.keys().push(b"host.name");
+            b.res_attrs.values().push(b"h");
+            b.res_attrs.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(if i % 4 == 0 { b"a".as_slice() } else { b"b".as_slice() });
+            b.scope_version.push(b"");
+            b.scope_attrs.end_row();
+            b.log_attrs.end_row();
+            b.event_name.push(b"");
+        }
+        sort_by_time(&b.finish().0).unwrap()
+    }
+
+    fn index_of(batch: &RecordBatch) -> Bytes {
+        let set: IndexSet = "seg3,positions,fields,minutes".parse().unwrap();
+        Bytes::from(index::build(batch, Shape::Otel, &set, 1 << 20, &mut Scratch::default()).unwrap().sidecar.expect("an index file"))
+    }
+
+    /// The rows of an entry, through the bytes of `held` its place names.
+    fn rows_of(entry: &Entry, n_rows: u32, held: &[u8]) -> Vec<u32> {
+        let Place::Own { range, .. } = &entry.place else { panic!("rows apart") };
+        let group = crate::seg2::Group { first_row: 0, n_rows, blocks: Vec::new(), own: None, last_term: None };
+        let mut rows = Vec::new();
+        entry.for_each_row(&group, &held[range.start as usize..range.end as usize], |row| rows.push(row)).unwrap();
+        rows
+    }
+
+    #[test]
+    fn a_pack_holds_what_the_indexes_hold_of_their_common_terms() {
+        let batches = [batch(0, 6000, "alpha"), batch(6000, 5000, "beta"), batch(11000, 7000, "alpha")];
+        let files: Vec<Bytes> = batches.iter().map(index_of).collect();
+        let sources: Vec<PackSource> = files.iter().enumerate().map(|(i, file)| source_of(&format!("index/{i}.puffin"), file).unwrap().expect("an index that lists its terms")).collect();
+        assert!(sources.iter().all(|source| source.values_listed));
+        let packed = build(&sources).unwrap();
+        let pack = packed.bytes.as_slice();
+        let trailer = PackTrailer::parse(pack).unwrap();
+        let directory = PackDirectory::parse(&pack[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
+        assert_eq!(directory.files.iter().map(|f| (f.path.as_str(), f.n_rows)).collect::<Vec<_>>(), [("index/0.puffin", 6000), ("index/1.puffin", 5000), ("index/2.puffin", 7000)]);
+        assert!(directory.values_whole && packed.values_whole);
+        assert_eq!(directory.terms.len() as u64, packed.words + packed.values);
+
+        // A word of every row is there with its positions; one in a file or
+        // two only, and one too rare to be stored on its own, are not.
+        for word in ["failed", "order", "to", "request"] {
+            assert!(directory.term(word.as_bytes()).is_some_and(|term| term.positions), "{word}");
+        }
+        for word in ["alpha", "beta", "seldom", "nowhere"] {
+            assert!(directory.term(word.as_bytes()).is_none(), "{word}");
+        }
+        assert!(packed.left_out >= 2);
+
+        // Every term of the pack, in every file: the rows its own index gives.
+        for term in &directory.terms {
+            let header = &pack[term.header().start as usize..term.header().end as usize];
+            let entries = directory.entries(term, header, true).unwrap();
+            let mut total = 0u64;
+            for ((entry, source), file) in entries.iter().zip(&sources).zip(&directory.files) {
+                let own = source.own.iter().find(|listed| listed.term == term.term);
+                assert_eq!(entry.is_some(), own.is_some(), "{:?}", term.term);
+                let (Some(entry), Some(own)) = (entry, own) else { continue };
+                assert_eq!(entry.rows, own.entry.rows);
+                total += u64::from(entry.rows);
+                let Place::Own { range, .. } = &own.entry.place else { panic!("rows apart") };
+                let theirs = {
+                    let stretch = &source.postings;
+                    let group = crate::seg2::Group { first_row: 0, n_rows: file.n_rows, blocks: Vec::new(), own: None, last_term: None };
+                    let mut rows = Vec::new();
+                    own.entry.for_each_row(&group, slice(stretch, range).unwrap(), |row| rows.push(row)).unwrap();
+                    rows
+                };
+                assert_eq!(rows_of(entry, file.n_rows, pack), theirs, "{:?}", term.term);
+                assert_eq!(theirs.len() as u32, entry.rows);
+                // Positions: the same bytes, where the pack has them.
+                match (&entry.positions, &own.entry.positions) {
+                    (Some(PositionsPlace::Own { range, raw_len, crc }), Some(PositionsPlace::Own { range: from, raw_len: their_len, crc: their_crc })) => {
+                        assert!(term.positions);
+                        assert_eq!((raw_len, crc), (their_len, their_crc));
+                        assert_eq!(&pack[range.start as usize..range.end as usize], slice(&source.positions, from).unwrap());
+                    }
+                    (Some(PositionsPlace::Shared(none)), _) => assert!(!term.positions && none.is_empty()),
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(total, term.rows, "{:?}", term.term);
+        }
+
+        // Values: every service, severity and scope any file holds, with the
+        // rows of each. A value is a term that begins with a zero byte.
+        assert_eq!(directory.with_prefix(&[0]).len() as u64, packed.values);
+        assert_eq!(directory.with_prefix(b"fail").iter().map(|term| &*term.term).collect::<Vec<_>>(), [b"failed"]);
+        assert!(directory.with_prefix(b"zzz").is_empty());
+        assert!(packed.values >= 3 + 2 + 2);
+        // Without positions asked for, none are given.
+        let failed = directory.term(b"failed").unwrap();
+        let entries = directory.entries(failed, &pack[failed.header().start as usize..failed.header().end as usize], false).unwrap();
+        assert!(entries.iter().flatten().all(|entry| entry.positions == Some(PositionsPlace::Shared(0..0))));
+        assert_eq!(failed.rows, 18000);
+    }
+
+    #[test]
+    fn a_pack_tallies_its_files_by_the_terms_their_rows_hold() {
+        let batches = [batch(0, 6000, "alpha"), batch(6000, 5000, "beta"), batch(11000, 7000, "alpha")];
+        let files: Vec<Bytes> = batches.iter().map(index_of).collect();
+        let sources: Vec<PackSource> = files.iter().enumerate().map(|(i, file)| source_of(&format!("index/{i}.puffin"), file).unwrap().expect("an index that lists its terms")).collect();
+        let packed = build(&sources).unwrap();
+        let made = packed.tally.clone().expect("a tally");
+        let pack = packed.bytes.as_slice();
+        let trailer = PackTrailer::parse(pack).unwrap();
+        assert_eq!((trailer.version, packed.tail), (VERSION, pack.len() as u64 - trailer.dir_offset));
+        let directory = PackDirectory::parse(&pack[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
+        // The tally lies between the last term and the directory, and the
+        // directory says which terms are its terms.
+        assert_eq!(directory.tally, Some(made.place.clone()));
+        assert_eq!(made.place.end, trailer.dir_offset);
+        let tally = Tally::parse(&pack[made.place.start as usize..made.place.end as usize]).unwrap();
+        assert_eq!((tally.terms.len(), tally.n_sets(), tally.files.len()), (made.terms, made.sets, 3));
+        assert!(made.words >= 5 && made.terms > made.words && made.tries == 1);
+        for term in &directory.terms {
+            assert_eq!(term.tallied, tally.bit(&term.term).is_some(), "{:?}", term.term);
+        }
+        for word in ["failed", "order", "to", "request"] {
+            assert!(tally.bit(word.as_bytes()).is_some(), "{word}");
+        }
+        // Every value of the columns of few values is a term of it.
+        for field in &tally.fields {
+            assert!(directory.with_prefix(&index::field_prefix(field)).iter().all(|term| term.tallied), "{field}");
+        }
+        assert!(["service_name", "severity_text", "scope_name"].iter().all(|name| tally.fields.iter().any(|field| field == name)), "{:?}", tally.fields);
+
+        // The rows of each of its terms in each file, as the pack has them.
+        let rows: Vec<Vec<Option<std::collections::HashSet<u32>>>> = tally
+            .terms
+            .iter()
+            .map(|term| {
+                let listed = directory.term(term).expect("a term of the pack");
+                let entries = directory.entries(listed, &pack[listed.header().start as usize..listed.header().end as usize], false).unwrap();
+                entries.iter().zip(&directory.files).map(|(entry, file)| entry.as_ref().map(|entry| rows_of(entry, file.n_rows, pack).into_iter().collect())).collect()
+            })
+            .collect();
+        let count = |chosen: &[bool], file: usize| -> u64 { tally.files[file].1.iter().filter(|(set, _)| chosen[*set as usize]).map(|(_, rows)| u64::from(*rows)).sum() };
+        let none = std::collections::HashSet::new();
+        for (a, of_a) in rows.iter().enumerate() {
+            // One term: as many rows as hold it.
+            let alone = tally.choose(|held| held(a));
+            for (file, held) in of_a.iter().enumerate() {
+                assert_eq!(count(&alone, file), held.as_ref().map_or(0, |rows| rows.len() as u64), "{:?} in file {file}", tally.terms[a]);
+            }
+            // Two: both, either, and one without the other.
+            for (b, of_b) in rows.iter().enumerate().skip(a + 1) {
+                let (both, either, without) = (tally.choose(|held| held(a) && held(b)), tally.choose(|held| held(a) || held(b)), tally.choose(|held| held(a) && !held(b)));
+                for file in 0..3 {
+                    let (x, y) = (of_a[file].as_ref().unwrap_or(&none), of_b[file].as_ref().unwrap_or(&none));
+                    let name = || format!("{:?} and {:?} in file {file}", tally.terms[a], tally.terms[b]);
+                    assert_eq!(count(&both, file), x.intersection(y).count() as u64, "{}", name());
+                    assert_eq!(count(&either, file), x.union(y).count() as u64, "{}", name());
+                    assert_eq!(count(&without, file), x.difference(y).count() as u64, "{}", name());
+                }
+            }
+        }
+        // Every row is in one set, and holds one value of each column.
+        for (file, (n_rows, sets)) in tally.files.iter().enumerate() {
+            assert_eq!((*n_rows, sets.iter().map(|(_, rows)| rows).sum::<u32>()), (directory.files[file].n_rows, directory.files[file].n_rows));
+        }
+        for field in &tally.fields {
+            assert!(tally.one_of(tally.bits_with_prefix(&index::field_prefix(field))).iter().all(Option::is_some), "{field}");
+        }
+
+        // A tally that does not fit is made with fewer terms, and not at all
+        // when few are still too many. A pack asked for none has none.
+        let fewer = build_with(&sources, &PackOptions { tally_bytes: made.place.end as usize - made.place.start as usize - 1, ..Default::default() }).unwrap();
+        assert!(fewer.tally.as_ref().is_none_or(|fewer| fewer.terms < made.terms), "{:?} and {made:?}", fewer.tally);
+        for options in [PackOptions { tally_bytes: 16, ..Default::default() }, PackOptions { tally_terms: 0, ..Default::default() }] {
+            let without = build_with(&sources, &options).unwrap();
+            assert!(without.tally.is_none());
+            let trailer = PackTrailer::parse(&without.bytes).unwrap();
+            let directory = PackDirectory::parse(&without.bytes[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
+            assert!(directory.tally.is_none() && directory.terms.iter().all(|term| !term.tallied));
+            assert_eq!(directory.terms.len() as u64, without.words + without.values);
+        }
+        // Room for few sets: the words that split none go in, and of the
+        // others only as many as there is room for.
+        let tight = build_with(&sources, &PackOptions { tally_bytes: (made.place.end - made.place.start) as usize * 3 / 4, ..Default::default() }).unwrap();
+        if let Some(tight) = &tight.tally {
+            assert!(tight.words_left > 0 || tight.fields.len() < made.fields.len(), "{tight:?} and {made:?}");
+            assert!(tight.place.end - tight.place.start <= (made.place.end - made.place.start) * 3 / 4);
+        }
+        // Fewer terms asked for: the values, and the words in the most rows.
+        let few = build_with(&sources, &PackOptions { tally_terms: tally.terms.len() - made.words + 2, ..Default::default() }).unwrap().tally.expect("a tally");
+        assert_eq!((few.words, few.terms), (2, tally.terms.len() - made.words + 2));
+    }
+
+    #[test]
+    fn a_file_of_few_rows_is_brought_into_a_pack_whole() {
+        // Two files of many rows, one of few that holds "alpha" in every
+        // other row, and one of few that holds it in none.
+        let batches = [batch(0, 6000, "alpha"), batch(6000, 7000, "alpha"), batch(13000, 300, "alpha"), batch(13300, 200, "")];
+        let files: Vec<Bytes> = batches.iter().map(index_of).collect();
+        let of = |i: usize| source_of(&format!("index/{i}.puffin"), &files[i]).unwrap().expect("an index that lists its terms");
+        // By what they store on their own, the files of few rows leave the
+        // pack few words.
+        let narrow = build(&[of(0), of(1), of(2), of(3)]).unwrap();
+        let (many_0, many_1) = (of(0), of(1));
+        let words = common_words(&[&many_0, &many_1]);
+        let has = |word: &str| words.iter().any(|held| **held == *word.as_bytes());
+        assert!(has("failed") && has("order") && has("alpha") && !has("seldom") && !has("nowhere"), "{words:?}");
+        let whole = |i: usize| source_whole(&format!("index/{i}.puffin"), &files[i], &words).unwrap().expect("an index of one row group");
+        let sources = [many_0, many_1, whole(2), whole(3)];
+        assert!(sources[2].whole && sources[3].whole && !sources[0].whole);
+        let packed = build(&sources).unwrap();
+        assert!(narrow.words < packed.words, "{} and {}", narrow.words, packed.words);
+        assert_eq!((packed.words, packed.with_positions, packed.files, packed.rows), (words.len() as u64, words.len() as u64, 4, 13500));
+        let pack = packed.bytes.as_slice();
+        let trailer = PackTrailer::parse(pack).unwrap();
+        let directory = PackDirectory::parse(&pack[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
+        assert!(directory.values_whole);
+        let entries = |word: &str| {
+            let term = directory.term(word.as_bytes()).expect("a word of the pack");
+            assert!(term.positions, "{word}");
+            directory.entries(term, &pack[term.header().start as usize..term.header().end as usize], true).unwrap()
+        };
+        let rows = |word: &str, file: usize| entries(word)[file].as_ref().map(|entry| rows_of(entry, directory.files[file].n_rows, pack));
+        // A file's rows are in the order of their times, which is the order
+        // they were made in.
+        assert_eq!(rows("failed", 2), Some((0..300).collect()));
+        assert_eq!(rows("failed", 3), Some((0..200).collect()));
+        assert_eq!(rows("alpha", 0), Some((0..6000).filter(|row| row % 2 == 0).collect()));
+        assert_eq!(rows("alpha", 2), Some((0..300).filter(|row| row % 2 == 0).collect()));
+        assert_eq!(rows("alpha", 3), None);
+        assert_eq!(directory.term(b"alpha").unwrap().rows, 3000 + 3500 + 150);
+        // Positions: where a word stands is the same in every row here, in
+        // the file of few rows as in one of many.
+        let positions = |entry: &Entry| -> Vec<Vec<u32>> {
+            let Some(place @ PositionsPlace::Own { range, .. }) = &entry.positions else { panic!("positions apart") };
+            let raw = place.open(&pack[range.start as usize..range.end as usize]).unwrap();
+            let mut walk = crate::seg2::RowPositions::new(&raw);
+            let by_row = (0..entry.rows)
+                .map(|_| {
+                    let mut at = Vec::new();
+                    walk.row(|position| at.push(position)).unwrap();
+                    at
+                })
+                .collect();
+            assert!(walk.finished());
+            by_row
+        };
+        for word in ["failed", "order", "alpha"] {
+            let entries = entries(word);
+            let (many, few) = (positions(entries[0].as_ref().unwrap()), positions(entries[2].as_ref().unwrap()));
+            assert_eq!(few.len() as u32, entries[2].as_ref().unwrap().rows, "{word}");
+            assert!(few.iter().all(|at| *at == many[0]), "{word}");
+        }
+        // The tally counts the same rows.
+        let made = packed.tally.clone().expect("a tally");
+        let tally = Tally::parse(&pack[made.place.start as usize..made.place.end as usize]).unwrap();
+        let count = |word: &str, file: usize| -> u64 {
+            let at = tally.terms.iter().position(|term| term[..] == *word.as_bytes()).expect("a word of the tally");
+            let chosen = tally.choose(|held| held(at));
+            tally.files[file].1.iter().filter(|(set, _)| chosen[*set as usize]).map(|(_, rows)| u64::from(*rows)).sum()
+        };
+        assert_eq!((count("alpha", 0), count("alpha", 2), count("alpha", 3)), (3000, 150, 0));
+        assert_eq!((count("failed", 2), count("failed", 3)), (300, 200));
+        // With no file of many rows to say which words, none is held.
+        let alone = build(&[whole(2), whole(3)]).unwrap();
+        assert_eq!(alone.words, 0);
+    }
+
+    #[test]
+    fn a_term_says_which_column_it_is_a_value_of() {
+        assert_eq!(column_of(&index::field_term("service_name", b"checkout")), Some(b"service_name".as_slice()));
+        assert_eq!(column_of(&index::field_term("scope_name", b"")), Some(b"scope_name".as_slice()));
+        assert_eq!(column_of(&index::field_rest_term("service_name")), Some(b"service_name".as_slice()));
+        assert_eq!(column_of(b"checkout"), None);
+    }
+
+    #[test]
+    fn a_pack_of_indexes_that_do_not_list_their_values_holds_none() {
+        let batches = [batch(0, 3000, ""), batch(3000, 3000, "")];
+        let files: Vec<Bytes> = batches.iter().map(index_of).collect();
+        let mut sources: Vec<PackSource> = files.iter().enumerate().map(|(i, file)| source_of(&format!("index/{i}.puffin"), file).unwrap().unwrap()).collect();
+        sources[1].values_listed = false;
+        let packed = build(&sources).unwrap();
+        assert!(!packed.values_whole);
+        let trailer = PackTrailer::parse(&packed.bytes).unwrap();
+        let directory = PackDirectory::parse(&packed.bytes[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
+        assert!(!directory.values_whole);
+        assert!(directory.term(b"failed").is_some());
+    }
+
+    /// A table of fewer files than a reader would go to a pack for gets
+    /// none, and loses one it was given when it had more.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_of_few_files_is_given_no_pack() {
+        use crate::iceberg::DataFile;
+        use clap::Parser;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: PackArgs,
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-pack-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let files: Vec<DataFile> = (1..FILES_LEAST as u64)
+            .map(|n| DataFile {
+                path: store.url_for(&format!("data/f{n}.parquet")),
+                size: 1000 + n,
+                rows: 10 * n,
+                min_ts_ns: 1_700_000_000_000_000_000,
+                max_ts_ns: 1_700_000_001_000_000_000,
+                sorted: true,
+                day: None,
+                stats: None,
+                index: Some(IndexFile { path: store.url_for(&format!("index/f{n}.puffin")), size: 500 + n, tail: 0 }),
+                index_blob: None,
+            })
+            .collect();
+        table.append(&files, None).await.unwrap();
+        let earlier = PackRef { path: "index/pack-1.ktp".to_string(), size: 1234, tail: 0, tally: None, least: 0 };
+        table.set_term_packs(std::slice::from_ref(&earlier)).await.unwrap().expect("a commit");
+
+        // No index file exists: nothing is fetched before the files are counted.
+        let args = Cli::parse_from(["pack", "--table", &format!("file://{}", dir.display())]).args;
+        assert_eq!(args.min_files, FILES_LEAST);
+        let report = pack_table(store.clone(), &args).await.unwrap();
+        assert_eq!((report["pack"].is_null(), report["pack_bytes"].as_u64(), report["files"].as_u64()), (true, Some(0), Some(FILES_LEAST as u64 - 1)));
+        assert_eq!((report["removed"].as_bool(), report["index_bytes"].as_u64()), (Some(true), Some(files.iter().map(|file| file.index.as_ref().unwrap().size).sum())));
+        let table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert!(table.term_packs().is_empty());
+        // Asked again there is nothing to take away.
+        assert_eq!(pack_table(store.clone(), &args).await.unwrap()["removed"].as_bool(), Some(false));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

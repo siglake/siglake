@@ -1,0 +1,19 @@
+# Which pods give way when machines are short. An ingest pod takes most of a
+# machine, and the scheduler, left to itself, spreads the smaller pods one to
+# a machine first and leaves none with room for it: tried on a cluster, the
+# ingest pods waited unscheduled. With these the scheduler moves a reader or
+# a compactor out of an ingest pod's way, and a compactor out of a reader's.
+# A sender waits on ingest and an asker on a reader; a merge can wait.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: siglake-ingest
+value: 1000
+description: Ingest pods of siglake, which acknowledge what senders send.
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: siglake-query
+value: 500
+description: Query pods of siglake.

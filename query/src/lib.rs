@@ -1,0 +1,1366 @@
+//! The read path over the tables siglake writes.
+//!
+//! SQL is DataFusion's. The table is the Iceberg table as siglake commits it:
+//! its manifests list the data files, the time each covers, and each file's
+//! index file. Text search (`word_terms` and its relatives, see [`text`]) is
+//! answered from those index files where they can answer it, and what reaches
+//! Parquet is the rows they chose. Where the index files hold the values of a
+//! column, a filter on it is answered the same way, and rows are counted by
+//! its values without reading any (see [`counts`]).
+
+// The counts of one table are one `json!` object of more keys than the
+// macro takes within the default limit.
+#![recursion_limit = "256"]
+
+pub mod counts;
+pub mod held;
+pub mod index;
+pub mod kept;
+pub mod newest;
+pub mod pack;
+pub mod parquet_io;
+pub mod program;
+pub mod provider;
+pub mod server;
+pub mod store;
+pub mod text;
+pub mod udf;
+
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use arrow::array::RecordBatch;
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use object_store::ObjectStore;
+use serde_json::{json, Value};
+use siglake::sink::{SinkSpec, Store, StoreOptions};
+
+use crate::counts::{CountByMinute, CountByValues};
+use crate::newest::NewestFirst;
+use crate::index::Indexes;
+use crate::kept::Registry;
+use crate::parquet_io::Footers;
+use crate::provider::{LogsTable, ScanOptions};
+use crate::store::{Counted, Reads, Slices};
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub region: String,
+    /// Streams a scan reads its row groups in.
+    pub scan_partitions: usize,
+    /// Index files asked at once.
+    pub lookups: usize,
+    /// The least bytes read from the end of an index file to open it.
+    pub index_tail_bytes: u64,
+    /// Bytes read from the end of a data file for its footer.
+    pub footer_hint_bytes: usize,
+    /// DataFusion's partitions: the cores a query's operators use.
+    pub target_partitions: usize,
+    /// Send a ranged read of the store again when it has not finished after
+    /// this many milliseconds, and use whichever finishes first. 0: never.
+    pub second_request_ms: u64,
+    /// One ranged read in this many may be sent a second time.
+    pub second_request_share: u64,
+    /// A read is sent again once it has taken longer than this many in a
+    /// hundred of the recent reads did. 0: after `second_request_ms` always.
+    pub second_request_percent: u64,
+    /// Times the S3 client sends a failed request again before the query
+    /// fails.
+    pub store_retries: usize,
+    /// Threads that do nothing but talk to the store. 0: requests are made
+    /// on the threads that compute the answer.
+    pub io_threads: usize,
+    /// The bytes all the questions under way may hold together for what
+    /// they work with: the groups they count, the rows they sort or join.
+    /// One that needs more is given up, and nothing is put on a disk to
+    /// hold more. What is read of the tables' files is not counted. 0: no
+    /// most. The program gives a share of its memory unless told
+    /// ([`held::most_for`]).
+    pub questions_memory_bytes: usize,
+    /// The bytes the scans of all the questions under way may hold together
+    /// of the row groups they are reading: what is fetched of each, the
+    /// pages opened and the batches of rows on their way. A row group
+    /// waits for room, and no question is given up for want of it
+    /// ([`parquet_io::ScanRoom`]). 0: no bound. The program gives a share
+    /// of its memory unless told ([`held::scans_most_for`]).
+    pub scans_memory_bytes: usize,
+    /// The bytes of memory the reader holds past which its scans start no
+    /// row group while another is being read: they wait for memory to be
+    /// given back, whatever holds it. 0: no such mark. It goes with the
+    /// scans' room and is nothing without it. The program gives a share of
+    /// its memory unless told ([`held::high_for`]).
+    pub memory_high_bytes: u64,
+    /// The bytes of memory the reader holds past which no question is
+    /// counted more for what it works with: the one that asks for more is
+    /// given up (507, kind `memory`), so that the reader is not ended with
+    /// every question it has under way. 0: no such mark. The program gives
+    /// a share of its memory unless told ([`held::full_for`]).
+    pub memory_full_bytes: u64,
+    /// The bytes a row group's reader may keep of the columns a pushed
+    /// filter looked at, so as not to read them a second time for the
+    /// answer. `None`: the Parquet reader's own, 100 MB a row group being
+    /// read, which nothing counts: a question for the newest rows with long
+    /// text, 128 row groups read at once, held 6.1 GiB with it and 2.2 GiB
+    /// without, and took as long either way.
+    pub predicate_cache_bytes: Option<usize>,
+    /// Milliseconds the store's addresses are kept before they are asked
+    /// for again. 0: they are asked for with each connection.
+    pub addresses_kept_ms: u64,
+    /// Connections to the store kept open with nothing to do.
+    pub idle_connections: usize,
+    /// Requests one read of an index file's ranges keeps out at once.
+    pub ranges_at_once: usize,
+    /// Ranged reads of the store out at once, over every question. 0: as
+    /// many as are asked for. A read is a connection, and one past the
+    /// idle connections kept is a connection made: a question that asks
+    /// three thousand ranges at once took twice as long unbounded as bound
+    /// to the connections kept.
+    pub gets_at_once: usize,
+    /// Take a table's files from the file list its commits write, two
+    /// rounds of requests, and not from its manifests, four.
+    pub file_list: bool,
+    /// For a query that keeps the rows with the latest times or the
+    /// earliest, read only the files that can hold them.
+    pub newest_first: bool,
+    /// For such a query, read of those files only the row groups whose
+    /// times reach the rows it keeps.
+    pub row_group_times: bool,
+    /// And of those row groups only the pages whose times reach them.
+    pub page_times: bool,
+    /// Read a table for the first time from the file list its writer keeps
+    /// under a fixed name, in one round of requests.
+    pub first_list: bool,
+    /// Ask for the footers of a few files beside their indexes, when their
+    /// rows will be read.
+    pub footers_ahead: bool,
+    /// Ask the index of a file a time range cuts through which of its rows
+    /// lie in the range's minutes, where the table's indexes list rows by
+    /// the minute, and do not read their times.
+    pub minute_ranges: bool,
+    /// Count rows by minute, hour or day from the indexes of a table that
+    /// lists its rows by minute, without reading the time column.
+    pub minute_counts: bool,
+    /// Answer a comparison of the severity number with a constant from the
+    /// indexes of a table that lists its rows by severity number.
+    pub severity_index: bool,
+    /// Pass by the dictionary blocks whose words lack a character a prefix
+    /// or pattern names, in an index that says which characters each holds.
+    pub block_characters: bool,
+    /// Find a term an index's directory lists, with where its postings are,
+    /// from the directory and not from its dictionary block.
+    pub own_terms: bool,
+    /// Answer from a table's term packs the questions they hold the terms
+    /// of, and not from each file's index.
+    pub term_packs: bool,
+    /// Count from the packs' tallies where they answer, and not from the
+    /// terms' rows.
+    pub tallies: bool,
+    /// Open an index file with one request for the bytes the table says
+    /// hold its directory, and not with a guess at how many those are.
+    pub index_tails: bool,
+    /// Bytes of dictionary blocks kept in memory between questions. 0: none.
+    pub dictionary_cache_bytes: usize,
+    /// Bytes of the other ranges questions read of index and data files
+    /// kept in memory between questions. 0: none.
+    pub storage_cache_bytes: u64,
+    /// The longest range of a data file kept among them, see
+    /// [`parquet_io::Footers::keeping_ranges_up_to`]. 0: of any length.
+    pub storage_cache_range_bytes: u64,
+    /// Keep between questions what a question reads of the contents of a
+    /// table's data and index files: byte ranges and dictionary blocks.
+    /// Without it a question asked again reads again from the store what
+    /// it read of them the first time.
+    pub keep_data: bool,
+    /// Bytes of the files' metadata, which is index directories and Parquet
+    /// footers, kept in memory between questions, whatever `keep_data`
+    /// says: past it, those asked for longest ago are let go. 0: none, and
+    /// only the table's version and its list of files outlive a question.
+    pub metadata_cache_bytes: u64,
+    /// Read with a data file's footer what the file says of the values in
+    /// each page, its column index, and let a scan pass pages by with it.
+    pub column_index: bool,
+    /// Hold of every index directory the blocks as runs from the start,
+    /// and not only once the metadata held is more than is allowed.
+    pub index_runs: bool,
+    /// Read every footer with all it says of every column, and keep none
+    /// packed: what is held of a footer is let go whole when memory is short
+    /// and read from the store again.
+    pub whole_footers: bool,
+    /// Open index files by the first level of their directories (`true`) or
+    /// by their whole directories (`false`). `None`: by the first level
+    /// when the table's directories are together more than
+    /// `index_first_past_bytes`.
+    pub index_first: Option<bool>,
+    /// How many bytes of index directories a table may have, together,
+    /// and still have them read whole when `index_first` does not say.
+    pub index_first_past_bytes: u64,
+    /// The names of the tables that hold spans, and of those that hold
+    /// metric data points. The others hold log records.
+    pub traces_tables: Vec<String>,
+    pub metrics_tables: Vec<String>,
+    /// Bytes a second ranged reads are asked of the store at, and the bytes
+    /// that may be asked for at once after a quiet spell. 0: unpaced.
+    pub store_bytes_a_second: u64,
+    pub store_burst_bytes: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, store_bytes_a_second: 1200 << 20, store_burst_bytes: 16 << 20 }
+    }
+}
+
+/// A column's type as DESCRIBE says it: what a question can do with the
+/// column, without the names and marks that Parquet and Iceberg keep
+/// inside a map or a list, which are most of what the type is written as
+/// otherwise.
+fn type_said(data_type: &arrow::datatypes::DataType) -> String {
+    use arrow::datatypes::DataType;
+    match data_type {
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) if fields.len() == 2 => format!("Map({}, {})", type_said(fields[0].data_type()), type_said(fields[1].data_type())),
+            other => format!("Map({})", type_said(other)),
+        },
+        DataType::List(field) | DataType::LargeList(field) => format!("List({})", type_said(field.data_type())),
+        DataType::Struct(fields) => {
+            let fields: Vec<String> = fields.iter().map(|field| format!("{} {}", field.name(), type_said(field.data_type()))).collect();
+            format!("Struct({})", fields.join(", "))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// What DESCRIBE answers for a table of this schema: a row a column, with
+/// its name, its type and whether a row may be without it.
+fn described(schema: &arrow::datatypes::Schema) -> datafusion::error::Result<RecordBatch> {
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    let names: StringArray = schema.fields().iter().map(|field| Some(field.name().as_str())).collect();
+    let types: StringArray = schema.fields().iter().map(|field| Some(type_said(field.data_type()))).collect();
+    let nullable: StringArray = schema.fields().iter().map(|field| Some(if field.is_nullable() { "YES" } else { "NO" })).collect();
+    let said = Schema::new(vec![Field::new("column_name", DataType::Utf8, false), Field::new("data_type", DataType::Utf8, false), Field::new("is_nullable", DataType::Utf8, false)]);
+    let columns: Vec<ArrayRef> = vec![Arc::new(names), Arc::new(types), Arc::new(nullable)];
+    Ok(RecordBatch::try_new(Arc::new(said), columns)?)
+}
+
+/// One query's result and what it cost.
+pub struct Answer {
+    pub batches: Vec<RecordBatch>,
+    pub columns: Vec<String>,
+    /// The answer has more rows than the question might have
+    /// ([`Within::rows`]): these are its first.
+    pub truncated: bool,
+    pub stats: Value,
+}
+
+/// What a question may take.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Within {
+    /// It is given up once it has run this long.
+    pub time: Option<Duration>,
+    /// Rows of its answer beyond this many are left out, and the answer
+    /// says so. The rows are not read: the question ends at the last it
+    /// may have.
+    pub rows: Option<usize>,
+}
+
+/// Why a question was not answered.
+#[derive(Debug)]
+pub enum Unanswered {
+    /// For the question itself: it does not parse, names what is not there,
+    /// is no question, or asks what cannot be worked out of the rows, as a
+    /// division by zero.
+    Question(anyhow::Error),
+    /// It ran as long as it might.
+    Time(Duration),
+    /// It needed more than the questions under way may hold together
+    /// ([`Options::questions_memory_bytes`]).
+    Memory(anyhow::Error),
+    /// The answering failed: the reader itself.
+    Failed(anyhow::Error),
+    /// The store did not give what was read from it, after as many tries
+    /// as its client makes. Nothing is wrong with the question, and it may
+    /// be answered when it is asked again.
+    Store(anyhow::Error),
+    /// The catalog could not be reached to find or to read a table the
+    /// question names. Nothing is wrong with the question, and it may be
+    /// answered in a moment.
+    Away(anyhow::Error),
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unanswered::Question(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) => write!(f, "{why:#}"),
+            Unanswered::Time(limit) => write!(f, "the question was given up after {} ms, as long as it might take", limit.as_millis()),
+        }
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
+/// Whether `cause` is the store's: what its client says when a request
+/// failed, also where that was handed on as a failure of input and output.
+fn of_the_store(cause: &(dyn std::error::Error + 'static)) -> bool {
+    let within = |cause: &std::io::Error| cause.get_ref().is_some_and(|within| within.is::<object_store::Error>());
+    cause.is::<object_store::Error>() || cause.downcast_ref::<std::io::Error>().is_some_and(within)
+}
+
+impl Unanswered {
+    /// Whose doing a failure of DataFusion's is: the asker's when the
+    /// question could not be read, planned or worked out; the reader's or
+    /// the store's otherwise.
+    fn of(err: datafusion::error::DataFusionError) -> Unanswered {
+        use arrow::error::ArrowError;
+        use datafusion::error::DataFusionError as E;
+        let askers = match err.find_root() {
+            E::SQL(..) | E::Plan(..) | E::SchemaError(..) | E::NotImplemented(..) | E::Execution(..) => true,
+            E::ArrowError(arrow, _) => matches!(
+                arrow.as_ref(),
+                ArrowError::CastError(_) | ArrowError::ParseError(_) | ArrowError::DivideByZero | ArrowError::ArithmeticOverflow(_) | ArrowError::InvalidArgumentError(_) | ArrowError::ComputeError(_)
+            ),
+            _ => false,
+        };
+        // What it says of itself names what it was caused by: once, where
+        // the chain of causes would say it again.
+        let said = anyhow::Error::msg(err.to_string());
+        let causes = || std::iter::successors(Some(&err as &(dyn std::error::Error + 'static)), |cause| cause.source());
+        if causes().any(|cause| cause.is::<siglake::catalog::Away>()) {
+            return Unanswered::Away(said);
+        }
+        if causes().any(of_the_store) {
+            return Unanswered::Store(said);
+        }
+        if matches!(err.find_root(), E::ResourcesExhausted(..)) {
+            return Unanswered::Memory(said);
+        }
+        match askers {
+            true => Unanswered::Question(said),
+            false => Unanswered::Failed(said),
+        }
+    }
+}
+
+impl Unanswered {
+    /// A failure that is not DataFusion's: the reader's or the store's,
+    /// unless it is the catalog that could not be reached.
+    pub(crate) fn failed(err: anyhow::Error) -> Unanswered {
+        match siglake::catalog::away(&err) {
+            true => Unanswered::Away(err),
+            false if err.chain().any(|cause| cause.is::<held::NoRoom>()) => Unanswered::Memory(err),
+            false if err.chain().any(of_the_store) => Unanswered::Store(err),
+            false => Unanswered::Failed(err),
+        }
+    }
+}
+
+/// What is known of a question when its rows begin to be read.
+struct Begun {
+    /// The reader's sums before it.
+    before: Value,
+    started: Instant,
+    /// Until the tables' versions were read, the question was held as
+    /// DataFusion first holds it, and its plan was made.
+    loaded: Duration,
+    framed: Duration,
+    planned: Duration,
+    /// How often it was begun again for a table that had moved on.
+    again: u64,
+}
+
+/// A question answered a batch at a time: see [`Engine::rows_within`].
+pub struct Rows {
+    pub columns: Vec<String>,
+    /// Let go once the answer has ended, been cut or failed.
+    stream: Option<datafusion::execution::SendableRecordBatchStream>,
+    /// The rows it may still give, when there is a most.
+    left: Option<usize>,
+    /// When it is given up, and how long that was from its beginning.
+    until: Option<(tokio::time::Instant, Duration)>,
+    /// The answer has more rows than it might give.
+    pub truncated: bool,
+    /// The rows given so far.
+    pub rows: usize,
+    begun: Begun,
+}
+
+impl Rows {
+    /// The next rows of the answer, never none of them. `None` once it has
+    /// ended or been cut at the most rows it might give; after a failure
+    /// too, which is given once.
+    pub async fn next(&mut self) -> Option<Result<RecordBatch, Unanswered>> {
+        use futures::StreamExt;
+        loop {
+            let stream = self.stream.as_mut()?;
+            let next = match self.until {
+                // Rows that are ready are given without the clock being
+                // looked at by the wait for them: so it is looked at here.
+                Some((at, limit)) if tokio::time::Instant::now() >= at => {
+                    self.stream = None;
+                    return Some(Err(Unanswered::Time(limit)));
+                }
+                Some((at, limit)) => match tokio::time::timeout_at(at, stream.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        self.stream = None;
+                        return Some(Err(Unanswered::Time(limit)));
+                    }
+                },
+                None => stream.next().await,
+            };
+            let batch = match next {
+                Some(Ok(batch)) => batch,
+                Some(Err(err)) => {
+                    self.stream = None;
+                    return Some(Err(Unanswered::of(err)));
+                }
+                None => {
+                    self.stream = None;
+                    return None;
+                }
+            };
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if let Some(left) = self.left {
+                if batch.num_rows() > left {
+                    // Letting the stream go ends the reading for it.
+                    (self.stream, self.truncated, self.left) = (None, true, Some(0));
+                    self.rows += left;
+                    return (left > 0).then(|| Ok(batch.slice(0, left)));
+                }
+                self.left = Some(left - batch.num_rows());
+            }
+            self.rows += batch.num_rows();
+            return Some(Ok(batch));
+        }
+    }
+
+    /// What answering took so far, as [`Answer::stats`] has it.
+    pub fn stats(&self, engine: &Engine) -> Value {
+        engine.stats(&self.begun)
+    }
+}
+
+/// The batches of `plan`, and whether they were cut at `rows`.
+async fn gathered(plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, rows: Option<usize>) -> datafusion::error::Result<(Vec<RecordBatch>, bool)> {
+    use futures::StreamExt;
+    let Some(most) = rows else { return Ok((datafusion::physical_plan::collect(plan, context).await?, false)) };
+    let mut stream = datafusion::physical_plan::execute_stream(plan, context)?;
+    let (mut batches, mut have) = (Vec::new(), 0usize);
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        if have + batch.num_rows() > most {
+            // Letting the stream go ends the reading for it.
+            if most > have {
+                batches.push(batch.slice(0, most - have));
+            }
+            return Ok((batches, true));
+        }
+        have += batch.num_rows();
+        batches.push(batch);
+    }
+    Ok((batches, false))
+}
+
+impl Answer {
+    pub fn rows(&self) -> usize {
+        self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// The reply the HTTP endpoint gives.
+    pub fn to_json(&self) -> Result<String> {
+        let mut writer = arrow::json::ArrayWriter::new(Vec::new());
+        writer.write_batches(&self.batches.iter().collect::<Vec<_>>())?;
+        writer.finish()?;
+        let rows = String::from_utf8(writer.into_inner())?;
+        let rows = if rows.is_empty() { "[]".to_string() } else { rows };
+        Ok(format!(r#"{{"columns":{},"row_count":{},"truncated":{},"stats":{},"rows":{}}}"#, json!(self.columns), self.rows(), self.truncated, self.stats, rows))
+    }
+}
+
+/// A table a question may name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    /// How a question names it: `workspace.table` for a table of the
+    /// catalog, and the name alone for one the reader was started with.
+    pub name: String,
+    pub workspace: String,
+    pub table: String,
+}
+
+/// Of the row groups a reader's scans are reading ([`Engine::scans_memory`]).
+#[derive(Debug, Clone, Copy)]
+pub struct ScansHeld {
+    /// The bytes room is taken for now, the most there is room for, and the
+    /// most taken at once since the reader started.
+    pub held: u64,
+    pub most: u64,
+    pub peak: u64,
+    /// How many row groups waited for room, and for how many seconds
+    /// together.
+    pub waited: (u64, f64),
+    /// The bytes of memory the reader holds past which no row group is
+    /// started while another is read (0: no such mark), how many waited
+    /// for it to hold less, and for how many seconds together.
+    pub high: u64,
+    pub eased: (u64, f64),
+}
+
+pub struct Engine {
+    ctx: SessionContext,
+    reads: Arc<Reads>,
+    /// The tables it was started with, and those found in a catalog since.
+    registry: Arc<Registry>,
+    /// The names of the tables it was started with.
+    started_with: Vec<String>,
+    /// The catalog a question's `namespace.table` is found in, with one.
+    catalog: Option<Arc<siglake::catalog::Catalog>>,
+    started: Instant,
+    /// What questions have read of the tables' files, kept for later ones.
+    slices: Option<Arc<Slices>>,
+    /// Whether anything read of the contents of a table's files outlives a
+    /// question.
+    keep_data: bool,
+    /// The bytes of index directories and footers that do.
+    metadata_cache_bytes: u64,
+    /// Set once [`Engine::read_tables`] has read every table.
+    tables_read: std::sync::atomic::AtomicBool,
+    /// The threads the store's requests run on, when they have their own.
+    io: Option<tokio::runtime::Runtime>,
+    /// What the questions under way hold together, the most they may and
+    /// the most they have.
+    held: Arc<held::Watched>,
+    /// The room the scans have for the row groups they are reading, where
+    /// it is bounded.
+    scan_room: Option<Arc<parquet_io::ScanRoom>>,
+}
+
+/// What a reader makes a table with: its settings, what its tables share,
+/// and where their stores are registered.
+pub(crate) struct Maker {
+    options: Options,
+    reads: Arc<Reads>,
+    slices: Option<Arc<Slices>>,
+    store_options: StoreOptions,
+    env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    /// The room its tables' scans share for the row groups they read.
+    room: Option<Arc<parquet_io::ScanRoom>>,
+    /// How many tables it has made: each has a store address of its own.
+    made: std::sync::atomic::AtomicUsize,
+}
+
+impl Maker {
+    /// The store of the table at `location`.
+    pub(crate) fn store(&self, location: &str) -> Result<Store> {
+        let spec: SinkSpec = location.parse()?;
+        Store::open_with(&spec, &self.options.region, &self.store_options)?.with_context(|| format!("{location} is not a table location"))
+    }
+
+    /// The table of `shape` in `store`. Nothing of it is read yet.
+    pub(crate) fn make(&self, store: Store, shape: siglake::batch::Shape) -> Result<Arc<LogsTable>> {
+        let (options, reads, slices) = (&self.options, &self.reads, &self.slices);
+        let i = self.made.fetch_add(1, Relaxed);
+        let second_after = (options.second_request_ms > 0).then(|| std::time::Duration::from_millis(options.second_request_ms));
+        let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(store.store.clone(), reads.clone()).with_second_after(second_after).with_second_share(options.second_request_share).with_second_sooner(options.second_request_percent).with_pace(Some(options.store_bytes_a_second), options.store_burst_bytes).with_at_once(options.gets_at_once));
+        let plain = store.clone();
+        let store = Store { store: counted.clone(), ..store };
+        let url = ObjectStoreUrl::parse(format!("siglake://table{i}"))?;
+        self.env.register_object_store(url.as_ref(), counted);
+        let table = Arc::new(LogsTable::new(
+            store,
+            plain,
+            url,
+            shape,
+            Arc::new(
+                match (options.block_characters, options.own_terms, options.index_runs) {
+                    (true, true, false) => Indexes::new(options.index_tail_bytes),
+                    (false, true, false) => Indexes::new(options.index_tail_bytes).without_block_characters(),
+                    (true, false, false) => Indexes::new(options.index_tail_bytes).without_own_terms(),
+                    (false, false, false) => Indexes::new(options.index_tail_bytes).without_block_characters().without_own_terms(),
+                    (true, true, true) => Indexes::new(options.index_tail_bytes).in_runs(),
+                    (false, true, true) => Indexes::new(options.index_tail_bytes).without_block_characters().in_runs(),
+                    (true, false, true) => Indexes::new(options.index_tail_bytes).without_own_terms().in_runs(),
+                    (false, false, true) => Indexes::new(options.index_tail_bytes).without_block_characters().without_own_terms().in_runs(),
+                }
+                .opening(match options.index_first {
+                    Some(true) => index::Open::First,
+                    Some(false) => index::Open::Whole,
+                    None => index::Open::FirstPast(options.index_first_past_bytes),
+                })
+                .keeping_dictionary_blocks(if options.keep_data { options.dictionary_cache_bytes } else { 0 })
+                .keeping_slices(slices.clone())
+                .counting(self.env.memory_pool.clone()),
+            ),
+            Arc::new({
+                let footers = Footers::new(options.footer_hint_bytes);
+                let footers = if options.column_index { footers } else { footers.without_column_index() };
+                let footers = if options.whole_footers { footers } else { footers.compact(parquet_io::narrowing_leaves(&shape.schema(), shape.text_column().0)) };
+                footers.keeping_slices(slices.clone()).keeping_ranges_up_to(options.storage_cache_range_bytes)
+            }),
+            Arc::new(pack::Packs::new().keeping_slices(slices.clone())),
+            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
+        ));
+        Ok(table)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // An engine may be dropped on a runtime's thread, where a runtime
+        // may not be waited for.
+        if let Some(io) = self.io.take() {
+            io.shutdown_background();
+        }
+    }
+}
+
+impl Engine {
+    /// The tables it has now, each with its name.
+    pub(crate) fn tables(&self) -> Vec<(String, Arc<LogsTable>)> {
+        self.registry.all()
+    }
+
+    /// An engine over `tables`, each a name and a location (`s3://bucket/prefix`
+    /// or `file:///dir`) or the name a catalog keeps it under. No table is
+    /// read until the first query.
+    pub fn new(tables: &[(String, String)], options: &Options) -> Result<Engine> {
+        Engine::with_catalog(tables, options, siglake::catalog::Catalog::from_env()?)
+    }
+
+    /// The same with the catalog given, where [`Engine::new`] takes the one
+    /// the environment names. With one, a question may name any table it
+    /// keeps as `namespace.table`: see [`kept`].
+    pub fn with_catalog(tables: &[(String, String)], options: &Options, catalog: Option<Arc<siglake::catalog::Catalog>>) -> Result<Engine> {
+        let reads = Arc::new(Reads::default());
+        let mut config = SessionConfig::new().with_target_partitions(options.target_partitions.max(1)).with_information_schema(false);
+        config.options_mut().execution.parquet.pushdown_filters = true;
+        // The table deals its row groups to the streams itself, more streams
+        // than cores: DataFusion would gather them into one stream a core.
+        config.options_mut().optimizer.repartition_file_scans = false;
+        config.options_mut().execution.parquet.schema_force_view_types = false;
+        // What the questions hold is counted with a most and without one,
+        // and the most they have held is remembered.
+        let held = {
+            use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, TrackConsumersPool, UnboundedMemoryPool};
+            let pool: Arc<dyn MemoryPool> = match options.questions_memory_bytes {
+                0 => Arc::new(UnboundedMemoryPool::default()),
+                most => Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(most), std::num::NonZeroUsize::new(5).expect("five"))),
+            };
+            Arc::new(held::Watched::watching(pool, options.memory_full_bytes, siglake::metrics::rss_bytes))
+        };
+        let ctx = {
+            use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+            let env = datafusion::execution::runtime_env::RuntimeEnvBuilder::new().with_memory_pool(held.clone());
+            // With a most, a reader keeps nothing on a disk: a question
+            // that needs more than there is to hold is given up, not spilt.
+            let env = match options.questions_memory_bytes {
+                0 => env,
+                _ => env.with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)),
+            };
+            SessionContext::new_with_config_rt(config, env.build_arc()?)
+        };
+        for function in udf::all() {
+            ctx.register_udf(function);
+        }
+        {
+            use datafusion::execution::FunctionRegistry;
+            let mut ctx = ctx.clone();
+            ctx.register_function_rewrite(Arc::new(udf::AttributeMaps))?;
+        }
+        let io = match options.io_threads {
+            0 => None,
+            threads => Some(tokio::runtime::Builder::new_multi_thread().worker_threads(threads).thread_name("siglake-io").enable_all().build()?),
+        };
+        let store_options = StoreOptions {
+            retries: options.store_retries,
+            io: io.as_ref().map(|io| io.handle().clone()),
+            addresses_kept: (options.addresses_kept_ms > 0).then(|| std::time::Duration::from_millis(options.addresses_kept_ms)),
+            idle_connections: options.idle_connections,
+        };
+        let slices = (options.keep_data && options.storage_cache_bytes > 0).then(|| Arc::new(Slices::new(options.storage_cache_bytes, reads.clone())));
+        crate::store::ranges_at_once(options.ranges_at_once);
+        let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
+        let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
+        let registry = Arc::new(Registry::default());
+        for (name, location) in tables {
+            // A table is told by where it is, or by the name a catalog
+            // keeps it under: the catalog then says where it is.
+            let store = match location.contains("://") {
+                true => maker.store(location)?,
+                false => {
+                    let catalog = catalog.clone().with_context(|| format!("{location} names a table of a catalog, and SIGLAKE_CATALOG names none"))?;
+                    let table = siglake::catalog::TableName::parse(location)?;
+                    maker.store(&siglake::catalog::located(&catalog, &table)?)?.in_catalog(catalog, table)
+                }
+            };
+            let shape = if options.traces_tables.contains(name) {
+                siglake::batch::Shape::Traces
+            } else if options.metrics_tables.contains(name) {
+                siglake::batch::Shape::Metrics
+            } else {
+                siglake::batch::Shape::Otel
+            };
+            let table = maker.make(store, shape)?;
+            ctx.register_table(name.as_str(), table.clone())?;
+            registry.add(name.clone(), table);
+        }
+        let started_with = tables.iter().map(|(name, _)| name.clone()).collect();
+        let listed_in = catalog.clone();
+        // With a catalog, a question may also name any table it keeps, as
+        // namespace.table: see [`kept`].
+        if let Some(catalog) = catalog {
+            let default = ctx.state().config_options().catalog.default_catalog.clone();
+            let inner = ctx.catalog(&default).with_context(|| format!("no catalog {default}"))?;
+            ctx.register_catalog(default, Arc::new(kept::Namespaces::new(inner, catalog, maker.clone(), registry.clone())));
+        }
+        ctx.add_optimizer_rule(Arc::new(CountByValues::over(registry.clone())));
+        if options.minute_counts {
+            ctx.add_optimizer_rule(Arc::new(CountByMinute::over(registry.clone())));
+        }
+        if options.newest_first {
+            ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
+        }
+        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held })
+    }
+
+    /// Let go of what is held of index files and footers until it is within
+    /// the bytes allowed, what was asked for longest ago first, and of each
+    /// kind what costs a question least to be without:
+    ///
+    /// 1. the entries of an index directory's blocks, which are then held
+    ///    as runs: a question reads the entries it needs beside the blocks,
+    ///    in the same round, and the directory is held in a quarter less;
+    /// 2. the directories' lists of terms, without which a term is found in
+    ///    its block, a round before its rows, and footers as a scan reads
+    ///    them, which are then held packed and made again when asked for,
+    ///    with no request: both by when they were asked for;
+    /// 3. what is left of the directories, a fortieth of what they were, and
+    ///    of the footers, a ninth: without it a file's data is read a round
+    ///    later.
+    fn trim_metadata(&self) {
+        type Paths = std::collections::HashSet<object_store::path::Path>;
+        // (when asked for, table, whether an index, path, bytes, of them entries of blocks, of them lists)
+        // A footer's bytes are of both its forms, and in the place of the
+        // lists are those of the form a scan reads.
+        let mut held: Vec<(u64, usize, bool, object_store::path::Path, usize, usize, usize)> = Vec::new();
+        let tables = self.tables();
+        for (n, (_, table)) in tables.iter().enumerate() {
+            held.extend(table.indexes.asked().into_iter().map(|(asked, path, bytes, blocks, lists)| (asked, n, true, path, bytes, blocks, lists)));
+            held.extend(table.footers.asked().into_iter().map(|(asked, path, whole, packed)| (asked, n, false, path, whole + packed, 0, whole)));
+        }
+        let mut bytes: u64 = held.iter().map(|h| h.4 as u64).sum();
+        if bytes <= self.metadata_cache_bytes {
+            return;
+        }
+        held.sort_unstable_by_key(|h| h.0);
+        // What goes of each table: blocks' entries, lists, footers as a scan
+        // reads them, directories, footers.
+        let mut gone: Vec<[Paths; 5]> = tables.iter().map(|_| Default::default()).collect();
+        for step in 0..3 {
+            for (_, table, index, path, size, blocks, lists) in &held {
+                if bytes <= self.metadata_cache_bytes {
+                    break;
+                }
+                let (goes, what) = match (step, *index) {
+                    (0, true) => (*blocks, 0),
+                    (1, true) => (*lists, 1),
+                    (1, false) => (*lists, 2),
+                    // What the steps before left of it.
+                    (2, true) => (size - blocks - lists, 3),
+                    (2, false) => (size - lists, 4),
+                    _ => (0, 0),
+                };
+                if goes > 0 {
+                    bytes -= goes as u64;
+                    gone[*table][what].insert(path.clone());
+                }
+            }
+        }
+        for ((_, table), [runs, lists, whole, indexes, footers]) in tables.iter().zip(&gone) {
+            table.indexes.retain(|path| !indexes.contains(path));
+            table.indexes.hold_less(|path| runs.contains(path), |path| lists.contains(path));
+            table.footers.hold_packed(|path| whole.contains(path));
+            table.footers.retain(|path| !footers.contains(path));
+        }
+    }
+
+    /// See that each table's store can be reached, [`LogsTable::reach`],
+    /// all at once. Returns the time it took, and what a store said that
+    /// could not be asked.
+    pub async fn reach_stores(&self) -> (std::time::Duration, Vec<String>) {
+        let started = Instant::now();
+        let tables = self.tables();
+        let said = futures::future::join_all(tables.iter().map(|(name, table)| async move { table.reach().await.map(|said| format!("table {name}: {said}")) })).await;
+        (started.elapsed(), said.into_iter().flatten().collect())
+    }
+
+    /// From now on, look every `every` whether a table has a newer version
+    /// and answer from it when it has, see [`LogsTable::follow`]. Call it on
+    /// the runtime that is to do the looking.
+    ///
+    /// The tables kept in a catalog are asked after together, one
+    /// statement for all of them each time ([`Engine::moved`]): a reader of
+    /// hundreds of tables asks the catalog twice a second, not twice a
+    /// second for each, and only a table that has moved on is looked at.
+    pub fn follow(&self, every: std::time::Duration) -> tokio::task::JoinHandle<()> {
+        let tables = self.registry.clone();
+        tokio::spawn(async move {
+            // A table that could not be looked at is said once, and then
+            // once a minute while that lasts: a catalog away for an hour
+            // is looked for seven thousand times, for each table.
+            let mut unseen: std::collections::HashMap<String, Instant> = Default::default();
+            loop {
+                tokio::time::sleep(every).await;
+                let all = tables.all();
+                let moved = Engine::moved(&all).await;
+                for ((name, table), moved) in all.iter().zip(moved) {
+                    let looked = match moved {
+                        Ok(true) => table.follow().await,
+                        Ok(false) => Ok(None),
+                        Err(err) => Err(err),
+                    };
+                    match looked {
+                        Ok(_) => {
+                            if unseen.remove(name.as_str()).is_some() {
+                                eprintln!("table {name}: looked for a newer version again");
+                            }
+                        }
+                        Err(err) => {
+                            if unseen.get(name.as_str()).is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+                                eprintln!("table {name}: could not look for a newer version, and looks again each time: {err:#}");
+                                unseen.insert(name.to_string(), Instant::now());
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// Whether each of `tables` may have a version after the one it
+    /// answers from, in their order. A table that is in no catalog, or
+    /// that no question has read, says for itself when it is looked at.
+    /// Those kept in a catalog are asked after with one statement for each
+    /// catalog, which names their namespaces: one whose version there is
+    /// the one held has not moved, and is not looked at. Where the catalog
+    /// could not be asked, each of its tables is told what it said, and
+    /// none of them is asked after one by one.
+    pub(crate) async fn moved(tables: &[(String, Arc<LogsTable>)]) -> Vec<anyhow::Result<bool>> {
+        use std::collections::{HashMap, HashSet};
+        let mut catalogs: Vec<(Arc<siglake::catalog::Catalog>, HashSet<String>)> = Vec::new();
+        for (_, table) in tables {
+            let Some((_, pointer)) = table.followed() else { continue };
+            let at = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)).unwrap_or_else(|| {
+                catalogs.push((pointer.catalog.clone(), HashSet::new()));
+                catalogs.len() - 1
+            });
+            if !catalogs[at].1.contains(&pointer.table.namespace) {
+                catalogs[at].1.insert(pointer.table.namespace.clone());
+            }
+        }
+        let mut newest: Vec<Result<HashMap<siglake::catalog::TableName, u64>, String>> = Vec::new();
+        for (catalog, namespaces) in &catalogs {
+            let namespaces: Vec<String> = namespaces.iter().cloned().collect();
+            newest.push(match catalog.currents(&namespaces).await {
+                Ok(all) => Ok(all.into_iter().filter_map(|(name, location)| Some((name, siglake::catalog::version_of(&location)?))).collect()),
+                Err(err) => Err(format!("{err:#}")),
+            });
+        }
+        tables
+            .iter()
+            .map(|(_, table)| {
+                let Some((held, pointer)) = table.followed() else { return Ok(true) };
+                let Some(at) = catalogs.iter().position(|(catalog, _)| Arc::ptr_eq(catalog, &pointer.catalog)) else { return Ok(true) };
+                match &newest[at] {
+                    // One the catalog no longer has says so itself.
+                    Ok(newest) => Ok(newest.get(&pointer.table).is_none_or(|version| *version > held)),
+                    Err(said) => Err(anyhow::anyhow!("{said}")),
+                }
+            })
+            .collect()
+    }
+
+    /// What is held of each table's files, and what that is made of. It is
+    /// counted when asked for, which copies the footers: not for every question.
+    pub fn held(&self) -> Value {
+        let mut tables = serde_json::Map::new();
+        for (name, table) in &self.tables() {
+            let (directories, directory_bytes) = table.indexes.held();
+            let (in_runs, list_bytes) = table.indexes.held_parts();
+            let [stored, groups, blocks, first_term_bytes, listed, listed_term_bytes] = table.indexes.shape();
+            let [footer_bytes, footer_bytes_without_pages, row_groups, column_chunks, pages] = table.footers.shape();
+            let (footers_packed, footer_packed_bytes) = table.footers.packed();
+            tables.insert(
+                name.clone(),
+                json!({
+                    "directories": directories, "directory_bytes": directory_bytes, "directory_bytes_stored": stored, "directories_in_runs": in_runs, "list_bytes": list_bytes,
+                    "index_row_groups": groups, "blocks": blocks, "first_term_bytes": first_term_bytes, "listed_terms": listed, "listed_term_bytes": listed_term_bytes,
+                    "footers": table.footers.held(), "footer_bytes": footer_bytes, "footer_bytes_without_pages": footer_bytes_without_pages,
+                    "footers_packed": footers_packed, "footer_packed_bytes": footer_packed_bytes,
+                    "row_groups": row_groups, "column_chunks": column_chunks, "pages": pages,
+                }),
+            );
+        }
+        json!({"tables": tables})
+    }
+
+    /// What the process has done so far.
+    pub fn totals(&self) -> Value {
+        let (gets, bytes) = self.reads.snapshot();
+        let mut tables = serde_json::Map::new();
+        for (name, table) in &self.tables() {
+            let (index_files, directory_bytes) = table.indexes.held();
+            let (work, index, packs) = (&table.work, &table.indexes.work, &table.packs.work);
+            tables.insert(
+                name.clone(),
+                json!({
+                    "snapshot": table.snapshot().map(|(version, rows, files)| json!({"metadata_version": version, "rows": rows, "files": files})),
+                    "scans": work.scans.load(Relaxed),
+                    "files_in_range": work.files_in_range.load(Relaxed),
+                    "files_asked": work.files_asked.load(Relaxed),
+                    "files_by_minute": work.files_by_minute.load(Relaxed),
+                    "files_to_read": work.files_to_read.load(Relaxed),
+                    "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
+                    "rows_from_index": work.rows_from_index.load(Relaxed),
+                    "rows_to_read": work.rows_to_read.load(Relaxed),
+                    "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
+                    "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
+                    "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
+                    "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
+                    "footers_us": work.footers_ns.load(Relaxed) / 1000,
+                    "versions_followed": work.versions_followed.load(Relaxed),
+                    "index_files_opened": index.opened.load(Relaxed),
+                    "index_files_opened_first": index.opened_first.load(Relaxed),
+                    "index_first_levels_read_in_two": index.first_more.load(Relaxed),
+                    "index_open_us": index.open_ns.load(Relaxed) / 1000,
+                    "index_lookups": index.lookups.load(Relaxed),
+                    "dictionary_blocks": index.dictionary_blocks.load(Relaxed),
+                    "dictionary_blocks_kept": index.dictionary_blocks_kept.load(Relaxed),
+                    "postings_blocks": index.postings_blocks.load(Relaxed),
+                    "postings_rows": index.rows.load(Relaxed),
+                    "index_directories_held": index_files,
+                    "index_directory_bytes": directory_bytes,
+                    "pack_answered": packs.answered.load(Relaxed),
+                    "pack_passed": packs.passed.load(Relaxed),
+                    "pack_directories_read": packs.directories.load(Relaxed),
+                    "pack_terms": packs.terms.load(Relaxed),
+                    "pack_directory_us": packs.directory_ns.load(Relaxed) / 1000,
+                    "pack_read_us": packs.read_ns.load(Relaxed) / 1000,
+                    "tally_answered": packs.tallied.load(Relaxed),
+                    "tally_passed": packs.tally_passed.load(Relaxed),
+                    "tallies_read": packs.tallies.load(Relaxed),
+                    "tally_us": packs.tally_ns.load(Relaxed) / 1000,
+                    "pack_terms_us": packs.terms_ns.load(Relaxed) / 1000,
+                    "footers_read": table.footers.read.load(Relaxed),
+                    "footers_held": table.footers.held(),
+                    "footer_bytes": table.footers.asked().iter().map(|held| (held.2 + held.3) as u64).sum::<u64>(),
+                    "footers_unpacked": table.footers.unpacked.load(Relaxed),
+                    "footer_pack_us": table.footers.pack_ns.load(Relaxed) / 1000,
+                    "footer_unpack_us": table.footers.unpack_ns.load(Relaxed) / 1000,
+                    "scan_reads": table.footers.scan_reads.load(Relaxed),
+                    "scan_read_us": table.footers.scan_read_ns.load(Relaxed) / 1000,
+                }),
+            );
+        }
+        let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": tables});
+        totals["body_wait_us"] = json!(self.reads.body_ns.load(Relaxed) / 1000);
+        totals["pace_wait_us"] = json!(self.reads.pace_ns.load(Relaxed) / 1000);
+        for ((limit, count), body) in store::SLOW_MS.iter().zip(&self.reads.slow).zip(&self.reads.slow_body) {
+            totals[format!("gets_over_{limit}ms")] = json!(count.load(Relaxed));
+            totals[format!("bodies_over_{limit}ms")] = json!(body.load(Relaxed));
+        }
+        totals["kept_reads"] = json!(self.reads.kept_reads.load(Relaxed));
+        totals["kept_bytes"] = json!(self.reads.kept_bytes.load(Relaxed));
+        if let Some(slices) = &self.slices {
+            let (ranges, bytes) = slices.held();
+            totals["ranges_held"] = json!(ranges);
+            totals["range_bytes_held"] = json!(bytes);
+        }
+        totals["second_requests"] = json!(self.reads.second.load(Relaxed));
+        totals["second_requests_first"] = json!(self.reads.second_won.load(Relaxed));
+        // Faults put into the store's answers, when the environment asks
+        // for them (`siglake::faults`): none otherwise.
+        totals["store_faults"] = json!(siglake::faults::total());
+        // What the allocator holds of the system's memory, and the bytes
+        // allocated and not freed when those are counted (`siglake::heap`).
+        totals["heap_committed_bytes"] = json!(siglake::heap::committed_bytes());
+        totals["heap_live_bytes"] = json!(siglake::heap::live_bytes());
+        totals
+    }
+
+    /// Read each table's snapshot unless that is done. A query is planned
+    /// with what a table says its indexes hold, so this comes before planning.
+    async fn load(&self) -> Result<()> {
+        for (_, table) in &self.tables() {
+            table.load().await?;
+        }
+        Ok(())
+    }
+
+    /// Read each table's version and its list of files, unless that is done:
+    /// what a server does before it says it is ready. Nothing of the files
+    /// themselves is read.
+    pub async fn read_tables(&self) -> Result<()> {
+        self.load().await?;
+        // A list of files names its version, and whether a later one has
+        // come since is looked for apart: the first question would wait
+        // for that look, so it is waited for here.
+        for (_, table) in &self.tables() {
+            table.settle().await?;
+        }
+        // With a catalog, the tables a question may name are found in it:
+        // a reader that has never reached it can answer for none of them,
+        // and one that has goes on answering for those it found.
+        if let Some(catalog) = &self.catalog {
+            catalog.reached().await?;
+        }
+        self.tables_read.store(true, Relaxed);
+        Ok(())
+    }
+
+    /// Whether [`Engine::read_tables`] has read every table.
+    pub fn tables_read(&self) -> bool {
+        self.tables_read.load(Relaxed)
+    }
+
+    /// The tables a question may name, in the order of their names: those
+    /// the reader was started with, which are of the default workspace and
+    /// named alone, and with a catalog every table it keeps, named
+    /// `namespace.table`. Given `of`, only those of the workspaces it
+    /// names, which is what an asker's token is for. The catalog is asked
+    /// each time, so a table made a moment ago is among them, and no table
+    /// is read for it.
+    pub async fn listed(&self, of: Option<&[String]>) -> std::result::Result<Vec<Listed>, Unanswered> {
+        let may = |workspace: &str| of.is_none_or(|of| of.iter().any(|named| named == workspace));
+        let mut listed = Vec::new();
+        if may(siglake::server::DEFAULT_WORKSPACE) {
+            listed.extend(self.started_with.iter().map(|name| Listed { name: name.clone(), workspace: siglake::server::DEFAULT_WORKSPACE.to_string(), table: name.clone() }));
+        }
+        if let Some(catalog) = &self.catalog {
+            let kept = match of {
+                None => catalog.every_table().await.map_err(Unanswered::failed)?,
+                Some(of) => {
+                    let mut kept = Vec::new();
+                    for workspace in of {
+                        kept.extend(catalog.tables(workspace).await.map_err(Unanswered::failed)?.into_iter().map(|(table, _)| table));
+                    }
+                    kept
+                }
+            };
+            listed.extend(kept.into_iter().map(|table| Listed { name: table.to_string(), workspace: table.namespace, table: table.table }));
+        }
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        listed.dedup();
+        Ok(listed)
+    }
+
+    /// The workspaces whose tables a question names: the namespace of each
+    /// table named as `namespace.table`, and the default workspace for one
+    /// named alone, which is a table the reader was started with. What a
+    /// token has to be for, for the question to be asked with it.
+    pub fn workspaces_asked(&self, sql: &str) -> Result<Vec<String>> {
+        let state = self.ctx.state();
+        let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
+        let mut workspaces: Vec<String> = state.resolve_table_references(&statement)?.iter().map(|table| table.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE).to_string()).collect();
+        workspaces.sort();
+        workspaces.dedup();
+        Ok(workspaces)
+    }
+
+    /// A question as DataFusion holds it. A question reads: one that would
+    /// make, change or set anything is refused.
+    async fn asked(&self, sql: &str) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
+        let frame = self.ctx.sql_with_options(sql, reads).await?;
+        // DESCRIBE, of a table or of a question, says a column's type as
+        // a question meets it. Nothing else of SHOW's kind is answered:
+        // SHOW TABLES would say the tables of every workspace this reader
+        // has read to whoever asked, and the others name a table where
+        // `workspaces_asked` does not look for one.
+        use datafusion::logical_expr::logical_plan::information_schema::ColumnsDetail;
+        use datafusion::logical_expr::{LogicalPlan, Show, ShowKind};
+        let said = match frame.logical_plan() {
+            LogicalPlan::Show(Show { kind: ShowKind::Describe { schema }, .. }) => Some(described(schema)?),
+            LogicalPlan::Show(Show { kind: ShowKind::Columns { table_ref, detail: ColumnsDetail::Describe }, .. }) => {
+                Some(described(&self.ctx.table_provider(table_ref.clone()).await?.schema())?)
+            }
+            LogicalPlan::Show(_) => {
+                return Err(datafusion::error::DataFusionError::Plan(
+                    "SHOW is off: GET /api/v1/tables lists the tables there are, and DESCRIBE <table> gives a table's columns".to_string(),
+                ));
+            }
+            _ => None,
+        };
+        match said {
+            Some(batch) => self.ctx.read_batch(batch),
+            None => Ok(frame),
+        }
+    }
+
+    /// The bytes the questions under way hold for what they work with,
+    /// as [`Options::questions_memory_bytes`] counts them.
+    pub fn questions_memory(&self) -> usize {
+        self.ctx.runtime_env().memory_pool.reserved()
+    }
+
+    /// The most they may hold together; 0 where there is no most.
+    pub fn questions_memory_limit(&self) -> usize {
+        self.held.limit()
+    }
+
+    /// The most they have held together since the reader started.
+    pub fn questions_memory_peak(&self) -> usize {
+        self.held.peak()
+    }
+
+    /// The bytes of memory the reader holds past which a question is given
+    /// no more ([`Options::memory_full_bytes`]; 0: no such mark), and how
+    /// many times more was asked for past it.
+    pub fn memory_full(&self) -> (u64, usize) {
+        self.held.full()
+    }
+
+    /// What the scans hold of the row groups they are reading, and how
+    /// they have waited. `None` where their room is not bounded
+    /// ([`Options::scans_memory_bytes`]).
+    pub fn scans_memory(&self) -> Option<ScansHeld> {
+        let room = self.scan_room.as_ref()?;
+        let seconds = |ns: &std::sync::atomic::AtomicU64| ns.load(Relaxed) as f64 / 1e9;
+        Some(ScansHeld {
+            held: room.held(),
+            most: room.most(),
+            peak: room.held_most(),
+            waited: (room.waits.load(Relaxed), seconds(&room.wait_ns)),
+            high: room.high(),
+            eased: (room.eased.load(Relaxed), seconds(&room.eased_ns)),
+        })
+    }
+
+    /// Read the version and the list of files of each table `sql` names,
+    /// unless that is done: a question is planned with what a table says
+    /// its indexes hold. A table the question does not name is left alone,
+    /// so that one that cannot be read fails the questions about it and no
+    /// others. A question that does not parse names none here, and is told
+    /// so when it is planned.
+    async fn load_named(&self, sql: &str) -> Result<()> {
+        let state = self.ctx.state();
+        let Ok(statement) = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect) else { return Ok(()) };
+        let Ok(named) = state.resolve_table_references(&statement) else { return Ok(()) };
+        // As the tables are kept: a name alone for one the reader was told,
+        // `namespace.table` for one found in a catalog.
+        let named: Vec<String> = named
+            .iter()
+            .map(|table| match table.schema() {
+                Some(namespace) => format!("{namespace}.{}", table.table()),
+                None => table.table().to_string(),
+            })
+            .collect();
+        for (name, table) in &self.tables() {
+            if named.contains(name) {
+                table.load().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The plan DataFusion would run for `sql`.
+    pub async fn explain(&self, sql: &str) -> Result<String> {
+        self.load_named(sql).await?;
+        let plan = self.asked(sql).await?.create_physical_plan().await?;
+        let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        Ok(text)
+    }
+
+    /// The answer to `sql`, however long it takes and however many rows it has.
+    pub async fn run(&self, sql: &str) -> Result<Answer> {
+        self.run_within(sql, Within::default()).await.map_err(|why| match why {
+            Unanswered::Question(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) => err,
+            time => anyhow::anyhow!("{time}"),
+        })
+    }
+
+    /// The answer to `sql` within what a question may take, or why there is none.
+    pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
+        match within.time {
+            // Letting the question go ends the reading for it; what it has
+            // asked of a file's index by then is answered and kept or let go.
+            Some(limit) => tokio::time::timeout(limit, self.answer(sql, within.rows)).await.unwrap_or(Err(Unanswered::Time(limit))),
+            None => self.answer(sql, within.rows).await,
+        }
+    }
+
+    /// What a question's figures are counted from. Nothing of the files'
+    /// contents is carried from the question before, and of their metadata
+    /// no more than is allowed.
+    fn begin(&self) -> Begun {
+        for (_, table) in &self.tables() {
+            table.indexes.work.take_longest();
+            if !self.keep_data {
+                table.packs.forget();
+            }
+            if self.metadata_cache_bytes == 0 {
+                table.indexes.retain(|_| false);
+                table.footers.retain(|_| false);
+            }
+        }
+        self.trim_metadata();
+        self.reads.take_longest_gap();
+        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0 }
+    }
+
+    async fn answer(&self, sql: &str, rows: Option<usize>) -> Result<Answer, Unanswered> {
+        let mut begun = self.begin();
+        let started = begun.started;
+        self.load_named(sql).await.map_err(Unanswered::failed)?;
+        begun.loaded = started.elapsed();
+        let (columns, batches, truncated) = loop {
+            let answer = async {
+                let frame = self.asked(sql).await.map_err(Unanswered::of)?;
+                let framed = started.elapsed();
+                let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
+                let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
+                let planned = started.elapsed();
+                let (batches, truncated) = gathered(plan, self.ctx.task_ctx(), rows).await.map_err(Unanswered::of)?;
+                Ok::<_, Unanswered>((columns, batches, truncated, framed, planned))
+            }
+            .await;
+            // A table read for the first time may have been read a commit
+            // behind, see [`LogsTable::settle`]: then the newest version is
+            // held by now, and the answer, or the failure, is not kept.
+            let mut moved = false;
+            for (_, table) in &self.tables() {
+                moved |= table.settle().await.map_err(Unanswered::failed)?;
+            }
+            if !moved {
+                let (columns, batches, truncated, framed, planned) = answer?;
+                (begun.framed, begun.planned) = (framed, planned);
+                break (columns, batches, truncated);
+            }
+            begun.again += 1;
+        };
+        Ok(Answer { batches, columns, truncated, stats: self.stats(&begun) })
+    }
+
+    /// The answer to `sql` a batch at a time, within what a question may
+    /// take: the time is counted to the last row, and of the rows no more
+    /// than the most are given. What can be told of the question before any
+    /// row is read is told here: that it does not parse, or names what is
+    /// not there.
+    pub async fn rows_within(&self, sql: &str, within: Within) -> Result<Rows, Unanswered> {
+        let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
+        let begin = async {
+            let mut begun = self.begin();
+            let started = begun.started;
+            self.load_named(sql).await.map_err(Unanswered::failed)?;
+            begun.loaded = started.elapsed();
+            let (columns, plan) = loop {
+                let frame = self.asked(sql).await.map_err(Unanswered::of)?;
+                begun.framed = started.elapsed();
+                let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
+                let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
+                begun.planned = started.elapsed();
+                // The look for a later version of a table read for the
+                // first time is waited for before any row is given: a row
+                // given cannot be taken back.
+                let mut moved = false;
+                for (_, table) in &self.tables() {
+                    moved |= table.settle().await.map_err(Unanswered::failed)?;
+                }
+                if !moved {
+                    break (columns, plan);
+                }
+                begun.again += 1;
+            };
+            let stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx()).map_err(Unanswered::of)?;
+            Ok(Rows { columns, stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun })
+        };
+        match until {
+            Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),
+            None => begin.await,
+        }
+    }
+
+    /// What answering a question took, from what was counted when it began.
+    fn stats(&self, begun: &Begun) -> Value {
+        let Begun { before, started, loaded, framed, planned, again } = begun;
+        let (loaded, framed, planned, again) = (*loaded, *framed, *planned, *again);
+        let elapsed = started.elapsed();
+        let after = self.totals();
+
+        // What changed while the query ran. With one query at a time, that is
+        // what the query did.
+        let delta = |path: &[&str]| -> Value {
+            let get = |root: &Value| path.iter().fold(Some(root), |v, key| v?.get(key)).and_then(Value::as_u64).unwrap_or(0);
+            json!(get(&after).saturating_sub(get(before)))
+        };
+        let mut stats = serde_json::Map::new();
+        stats.insert("elapsed_ms".into(), json!(elapsed.as_secs_f64() * 1e3));
+        stats.insert("plan_ms".into(), json!(planned.as_secs_f64() * 1e3));
+        // Reading the tables' snapshots, which the first query does.
+        stats.insert("load_ms".into(), json!(loaded.as_secs_f64() * 1e3));
+        // From there to the query as DataFusion first holds it, before any
+        // file is asked anything.
+        stats.insert("logical_ms".into(), json!(framed.saturating_sub(loaded).as_secs_f64() * 1e3));
+        if again > 0 {
+            stats.insert("answered_again".into(), json!(again));
+        }
+        // Whether every table's files came from its file list.
+        stats.insert("file_list".into(), json!(self.tables().iter().all(|(_, table)| table.listed() == Some(true))));
+        stats.insert("gets".into(), delta(&["gets"]));
+        stats.insert("bytes".into(), delta(&["bytes"]));
+        // Time waiting for response headers, summed over the requests, and
+        // from there to the end of each body.
+        stats.insert("get_wait_us".into(), delta(&["get_wait_us"]));
+        stats.insert("body_wait_us".into(), delta(&["body_wait_us"]));
+        if delta(&["pace_wait_us"]) != json!(0) {
+            stats.insert("pace_wait_us".into(), delta(&["pace_wait_us"]));
+        }
+        // The longest a body stood still part way.
+        stats.insert("longest_body_gap_ms".into(), json!(self.reads.take_longest_gap() as f64 / 1e6));
+        // Each ranged read, when they are listed: its bytes, when it was
+        // sent and how long it took in microseconds, when it was sent a
+        // second time (0: it was not) and whether the second finished first.
+        let listed = self.reads.take_listed();
+        if !listed.is_empty() {
+            let first = listed.iter().map(|read| read.sent_us).min().unwrap_or(0);
+            let reads: Vec<Value> = listed.iter().map(|read| json!([read.bytes, read.sent_us - first, read.took_us, read.second_us.unwrap_or(0), read.second_won as u8])).collect();
+            stats.insert("reads".into(), json!(reads));
+        }
+        // Requests slow to answer or to finish, and reads sent a second time
+        // for it.
+        let slow = store::SLOW_MS.iter().flat_map(|limit| [format!("gets_over_{limit}ms"), format!("bodies_over_{limit}ms")]);
+        for key in slow.chain(["second_requests".to_string(), "second_requests_first".to_string(), "kept_reads".to_string(), "kept_bytes".to_string()]) {
+            let value = delta(&[&key]);
+            if value != json!(0) {
+                stats.insert(key, value);
+            }
+        }
+        // The slowest file's lookup, and the slowest of each of its parts.
+        let mut longest = [0u64; index::PARTS.len()];
+        for (_, table) in &self.tables() {
+            for (longest, took) in longest.iter_mut().zip(table.indexes.work.take_longest()) {
+                *longest = (*longest).max(took);
+            }
+        }
+        if longest[0] > 0 {
+            for (part, took) in index::PARTS.iter().zip(longest) {
+                stats.insert(format!("longest_{part}_ms"), json!(took as f64 / 1e6));
+            }
+        }
+        let tables = self.tables();
+        for (name, _) in &tables {
+            for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
+                let value = delta(&["tables", name, key]);
+                if value != json!(0) {
+                    let key = if tables.len() == 1 { key.to_string() } else { format!("{name}.{key}") };
+                    stats.insert(key, value);
+                }
+            }
+        }
+        Value::Object(stats)
+    }
+}

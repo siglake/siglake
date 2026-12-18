@@ -1,0 +1,40 @@
+# The catalog's database outside the cluster, with a certificate the
+# machine's own authorities do not vouch for: a managed database's is signed
+# by its provider's authority, and one of your own by yours.
+# Added to an overlay of the base (`components: [../../components/catalog-ca]`):
+#
+#   every pod   is told the file of authorities to check the database's
+#               certificate against (SIGLAKE_CATALOG_CA), beside the
+#               machine's own: the key `ca.pem` of the Secret
+#               `siglake-catalog`, which the base mounts at /catalog when it
+#               is there
+#
+# The Secret's `url` then says `sslmode=require`, which is what has the
+# programs use TLS and check the certificate and the name it is for:
+#
+#   kubectl -n siglake create secret generic siglake-catalog \
+#     --from-literal=url='postgres://user:password@host:5432/db?sslmode=require' \
+#     --from-file=ca.pem=the-providers-authorities.pem
+#
+# A database whose certificate a public authority signed needs none of
+# this: `sslmode=require` in the URL is enough. With this component and no
+# `ca.pem` in the Secret a pod does not reach the catalog, and says which
+# file it could not read.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: StatefulSet, name: siglake-ingest}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SIGLAKE_CATALOG_CA, value: /catalog/ca.pem}
+  - target: {kind: Deployment, name: siglake-compactor}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SIGLAKE_CATALOG_CA, value: /catalog/ca.pem}
+  - target: {kind: Deployment, name: siglake-query}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SIGLAKE_CATALOG_CA, value: /catalog/ca.pem}

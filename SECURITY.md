@@ -14,21 +14,20 @@ disclosure.
 
 Reports we care about most:
 
-- Ingest-path input handling (OTLP/HTTP decoding, WAL segment parsing)
-- Query-path injection or resource-exhaustion beyond the documented
-  breakers (`/api/v1/sql` and the distributed fan-out endpoints)
-- Auth bypass of the bearer-token layer (`--auth-tokens`) or of tenant
-  isolation: a request reaching a tenant the deployment's configuration says
-  it may not, on any transport. Note the default: ingest is single-tenant
-  unless `--oidc-tenant-claim` or `--trust-scope-header` is set, so an
-  `X-Scope-OrgID` honoured without one of those is a report.
-- Object-store and catalog credential handling
+- The ingest path's handling of what it is sent: OTLP over HTTP (protobuf
+  and JSON) and gRPC, compressed bodies, and the write-ahead log read back
+  at start.
+- The SQL endpoint (`/api/v1/sql`): a question that changes anything, reads
+  what it should not, or takes more of a reader than the documented limits
+  on time, rows, memory and questions at once allow.
+- Tokens (`--tokens`) and workspaces: a request that sends to or asks of a
+  workspace its token is not for, or learns of one, on any endpoint.
+- How credentials for the object store and the catalog are handled.
 
-Out of scope: denial-of-service findings that require already-authenticated
-access and are bounded by the documented backpressure/breaker limits, and
-issues in vendored dependencies already fixed upstream (report those
-upstream; we pick them up on the periodic fork rebase).
+Out of scope: denial of service by a holder of a valid token within the
+documented limits, and issues in dependencies already fixed upstream.
 
 ## Supported versions
 
-Pre-1.0, only the latest release line receives security fixes.
+Only the latest release line receives security fixes. Siglake 0.x is no
+longer maintained.

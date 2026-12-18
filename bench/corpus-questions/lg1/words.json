@@ -1,0 +1,60 @@
+{
+ "table": "s3://<test bucket>/runs/lg1-12131649",
+ "rows": 98466115,
+ "from": "2024-01-01 00:00:00",
+ "to": "2024-01-01 06:50:16",
+ "sampled_rows": 300000,
+ "distinct_words_in_sample": 52056,
+ "words_by_band": {
+  "common": 38,
+  "middling": 542,
+  "rare": 9850
+ },
+ "common": {
+  "get": 0.145673,
+  "completed": 0.09728,
+  "check": 0.096863,
+  "from": 0.09598
+ },
+ "middling": {
+  "484": 0.0009,
+  "153": 0.00082,
+  "326": 0.000787,
+  "365": 0.000743
+ },
+ "rare": {
+  "2538ms": 5.7e-05,
+  "3766ms": 4e-05,
+  "3262": 2.3e-05,
+  "48873": 1e-05
+ },
+ "common_pair": [
+  "api",
+  "v1"
+ ],
+ "middling_pair": [
+  "result",
+  "301"
+ ],
+ "four_words": [
+  "completed",
+  "method",
+  "post",
+  "path"
+ ],
+ "prefixes": [
+  "que",
+  "prod"
+ ],
+ "suffix": "ucts",
+ "service": "payments",
+ "services": 10,
+ "last": [
+  "2024-01-01 06:09:14",
+  "2024-01-01 06:50:17"
+ ],
+ "mid": [
+  "2024-01-01 03:25:08",
+  "2024-01-01 03:29:15"
+ ]
+}

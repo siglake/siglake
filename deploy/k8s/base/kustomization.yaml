@@ -1,0 +1,43 @@
+# One table served by three kinds of process, each scaled by its own measure:
+#
+#   ingest      StatefulSet  `siglake serve`        a volume each for its log
+#   compactor   Deployment   `siglake compact`      one at work on a table at a time
+#   query       Deployment   `siglake-query serve`  holds nothing that is not in the store
+#
+# There is nothing in front of them but a Service each: a sender or an asker
+# reaches any pod, and no process routes for another yet.
+#
+# This base names no storage class and no image registry. An overlay gives
+# both, and the table's location:
+#
+#   kubectl apply -k deploy/k8s/overlays/single-node   # one machine, a local volume
+#   kubectl apply -k deploy/k8s/overlays/aws           # EBS gp3 volumes
+#
+# The aws overlay has run on an EKS cluster under load, beneath the test
+# rig's own overlay (15 December); the single-node overlay renders (kubectl
+# kustomize) and has not been applied to a cluster.
+#
+# The table is kept by the names in its own directory unless there is a
+# Secret `siglake-catalog` in the namespace, whose key `url` names a Postgres
+# database: then every process finds the table's current metadata there, and
+# commits by a swap of it (src/catalog.rs). All three kinds of process are
+# given the Secret or none is.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: siglake
+resources:
+  - namespace.yaml
+  - priority.yaml
+  - ingest.yaml
+  - compactor.yaml
+  - query.yaml
+configMapGenerator:
+  # Where the table is. Every process is given both.
+  - name: siglake
+    literals:
+      - SIGLAKE_TABLE=s3://CHANGE-ME/tables/logs
+      - AWS_REGION=us-west-2
+images:
+  - name: siglake
+    newName: siglake
+    newTag: dev

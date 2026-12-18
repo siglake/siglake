@@ -1,0 +1,300 @@
+# The OTLP endpoints
+
+What `siglake serve` takes and what it answers. This is what the program
+promises: it is checked as written against a running server by
+`scripts/otlp_contract_check.sh`.
+
+## Where
+
+One port (`--listen`, 4318 by default) takes OTLP over HTTP and over gRPC,
+HTTP/1.1 and HTTP/2 without TLS. TLS is left to what stands in front.
+
+| kind | OTLP/HTTP | OTLP/gRPC |
+|---|---|---|
+| logs | `POST /v1/logs` | `/opentelemetry.proto.collector.logs.v1.LogsService/Export` |
+| traces | `POST /v1/traces` | `/opentelemetry.proto.collector.trace.v1.TraceService/Export` |
+| metrics | `POST /v1/metrics` | `/opentelemetry.proto.collector.metrics.v1.MetricsService/Export` |
+
+The endpoint says which kind of telemetry a request is. A server started
+with `--tables-root` takes all three; a server of one table (`--sink`) takes
+its table's kind and answers the other two endpoints 404.
+
+## Which table
+
+Two request headers, the same over HTTP and gRPC:
+
+| header | the rows go to |
+|---|---|
+| `siglake-workspace: acme` | the workspace's table of the endpoint's kind: `acme.logs`, `acme.traces` or `acme.metrics` |
+| `siglake-table: acme.audit` | that table; `siglake-table: audit` is `default.audit`. It wins over a workspace named beside it |
+| neither | the server's own table when it has one of the endpoint's kind, and otherwise the workspace `default` |
+
+A name is of lower-case letters, digits and `_`, begins with a letter and is
+at most 64 long. A table takes its own kind alone: log records sent to a
+table of spans are refused. A table has to be there (`siglake make-table`,
+`siglake make-workspace`) unless the server was started with `--new-tables`,
+which has a request make the table it names.
+
+## The body
+
+Over HTTP: the export request of the endpoint's kind, as protobuf
+(`content-type: application/x-protobuf`) or as JSON
+(`content-type: application/json`), as it is or compressed, with
+`content-encoding: gzip` or `zstd`. Over gRPC: one message, as it is or
+compressed with `grpc-encoding: gzip` or `zstd`.
+
+**As JSON** a request is what the OTLP specification lays down for it:
+
+```bash
+curl -s host:4318/v1/logs -H 'content-type: application/json' -H 'siglake-workspace: acme' -d '{
+  "resourceLogs": [{
+    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "cart"}}]},
+    "scopeLogs": [{"logRecords": [{
+      "timeUnixNano": "1797524338159618965", "severityNumber": 17, "severityText": "ERROR",
+      "body": {"stringValue": "charge failed: card declined"},
+      "attributes": [{"key": "http.response.status_code", "value": {"intValue": "402"}}],
+      "traceId": "4bf92f3577b34da6a3ce929d0e0e4736", "spanId": "00f067aa0ba902b7"}]}]}]}'
+```
+
+- A key is a field's name in lowerCamelCase (`timeUnixNano`); the name the
+  .proto file has (`time_unix_nano`) is taken too. A key that names no
+  field is passed over.
+- `traceId`, `spanId` and `parentSpanId` are hexadecimal; other bytes are
+  base64.
+- A 64-bit whole number is a string of digits or a number. An enum is its
+  number; its name (`SPAN_KIND_SERVER`) is taken too.
+- A decimal is a number, or one of `"NaN"`, `"Infinity"` and `"-Infinity"`.
+
+The server rewrites the JSON as the protobuf it says and takes that: the
+rows are the rows a protobuf sender's would be, and the write-ahead log
+holds the protobuf. The limits below are for the JSON, as it arrives and
+decompressed; what `/metrics` counts of a request's bytes is the protobuf.
+JSON costs a server more to take than protobuf does, so a sender that can
+send protobuf should: the rewriting, on the thread that reads the request,
+takes one processor 161 MiB of JSON a second, which is 55 MiB of the
+protobuf it becomes and 169,000 records of ten attributes each
+(`rate_of_rewriting` in `src/otlp_json.rs`, on an m8gd.4xlarge), before
+anything else is done with them. A server of sixteen processors takes
+2,400 MiB of protobuf a second through all it does.
+
+| | most | setting |
+|---|---|---|
+| an HTTP body as it arrives | 10 MiB | `--max-body-mb` |
+| an HTTP body decompressed | 256 MiB | `--max-decompressed-mb` |
+| a gRPC message, as it arrives and decompressed | 20 MiB | `--max-grpc-message-mb` |
+
+A body said to be longer than it may be (`content-length`) is refused before
+it is read.
+
+## What is checked, and what is mended
+
+Before a request is acknowledged, and all of it or none of it:
+
+- its kind, by the path; its content type and its encoding (415); its
+  length as it arrives and decompressed (413); that it decompresses (400);
+- the workspace or the table it names (400, 404), and its token (401, 403);
+- as protobuf, its framing from the request down to each record, every tag
+  and every length (400). The door reads no value of a record, which is
+  part of how it takes what it does;
+- as JSON, all of it, since it is read whole to be rewritten: a value of
+  the wrong kind, an id that is not hexadecimal, a number that is not one
+  are 400, with the line and the column.
+
+What is inside a protobuf record is read after the acknowledgement, and a
+record with something malformed inside it is a row all the same:
+
+| what is wrong | what is kept | counted at `/metrics` as |
+|---|---|---|
+| text that is not UTF-8 | the text, its bad bytes replaced (U+FFFD) | `siglake_repaired_text` |
+| a field cut short, or not protobuf | what was read before it of the message it is in | `siglake_repaired_cut` |
+| a trace id that is there and is not 16 bytes, a span id that is not 8 | no value | `siglake_repaired_ids` |
+
+The three count for the whole server, since it started. The server also
+says so in its log, at most once a minute for each of its workers; nothing
+tells the sender, whose request was acknowledged before its records were
+read (partial success is under "Not there yet"). An id of zeros is no id, as
+OTLP has it, and is not counted. A record with no time takes the time it
+says it was observed, or else the server's own. Whether a time is one a
+clock could show is not checked.
+
+Counting costs a load nothing that shows: a billion rows of the hard corpus,
+loaded turn about by the release before the counters and by a build with
+them, were acknowledged at 2.89 and 2.95 million rows a second (2,270 and
+2,315 MiB/s) without, 2.90 and 2.93 million (2,275 and 2,297 MiB/s) with,
+on the same processor time.
+
+## What is kept of an attribute's value
+
+Its type. An attribute of a record, a span or a data point, of its resource
+or of its scope is kept in the map of the type it was sent as:
+
+| sent as | kept in | as |
+|---|---|---|
+| `string_value` | `<set>` | text |
+| `int_value` | `<set>_int` | a 64-bit whole number |
+| `double_value` | `<set>_double` | a 64-bit decimal |
+| `bool_value` | `<set>_bool` | a boolean |
+| `array_value`, `kvlist_value` | `<set>` | text: the value as JSON |
+| `bytes_value` | `<set>` | text: base64 |
+
+`<set>` is `log_attributes`, `span_attributes` or `point_attributes` for
+the record's own, `resource_attributes` and `scope_attributes`. The
+attributes of a span's events and links and of a data point's exemplars
+are kept with them as text. How they are asked for is in
+[sql-endpoint.md](sql-endpoint.md).
+
+A record sent no value of a type has no map of that type (null), and a
+file none of whose records has one is written without the column: what is
+sent strings only is stored as it was before values kept their types.
+
+Every table a server makes is so. A table made by a release before this
+one (`0.1.0-test.5` and earlier) has every value as text in the one map; a
+reader reads it as it is, and a server or a compactor of this release
+refuses to add to it and says why: make a new table for what is sent from
+now on.
+
+## The answer
+
+A request is taken whole or not at all: there is no partial success. Its
+framing is checked down to each record, span or data point before anything
+of it is kept.
+
+**Taken** is 200 with an empty protobuf body (gRPC status `OK`; `{}` as
+JSON for a request sent as JSON), sent once
+the request is synced to the server's write-ahead log (`--wal-sync data`, the
+default). From then on the server may be killed: it reads the request back
+from the log when it starts again and writes its rows to the table. The rows
+are in the table, and can be asked, within a commit or two (five seconds a
+commit by default).
+
+What is acknowledged is in the table **at least once**. A request the server
+had synced and not yet answered when it was killed is in the table twice if
+its sender, having had no answer, sends it again.
+
+A request with no records in it is answered 200 and nothing is written.
+
+**Not taken**, with a line of text that says why:
+
+| HTTP | gRPC | when | send again? |
+|---|---|---|---|
+| 400 | `INVALID_ARGUMENT` | the body is not an export request, as protobuf or as JSON, or does not decompress; a header's name is not a name; the table named holds another kind | no |
+| 401 | `UNAUTHENTICATED` | the server has tokens and the request bears none it knows (with `WWW-Authenticate: Bearer`) | no |
+| 403 | `PERMISSION_DENIED` | its token may not send to the request's workspace | no |
+| 404 | `NOT_FOUND` | no table of that name; a server of one table asked for a named one; any other path | no |
+| 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed | no |
+| 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd | no |
+| 429 | `UNAVAILABLE` | the server is well and has had no room for the request for as long as one may wait (`--max-wait-secs`); over HTTP with `Retry-After: 1` | yes |
+| 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1` | yes |
+
+A token is checked before the body is read, for the workspace the headers
+name.
+
+A request sent as JSON is refused in JSON: the body is the `Status` message
+the OTLP specification asks for, `{"code": 5, "message": "..."}`, with the
+code its refusal has over gRPC (3 for `INVALID_ARGUMENT`, 5 for
+`NOT_FOUND`, and so on down the table) and the line of text as its
+message. JSON that is no export request is told what is wrong and where:
+
+```json
+{"code":3,"message":"the body is not an export request as JSON: time_unix_nano takes a whole number that is not negative, or one as a string at line 4 column 28"}
+```
+
+A server whose memory for requests is all taken lets a request wait for
+room, which is how a sender is slowed to what the server can take: in a
+billion rows sent without pause the longest such wait was 0.63 s. A request
+that has waited four seconds (`--max-wait-secs`; 0 for however long it
+takes) is refused with 429, and nothing of it has been taken. That is a
+server that is full and not one that is busy: its workers hold what they
+have, because the store or the catalog does not answer and as much waits
+for a commit as may (`--max-uncommitted-mb`). Four seconds is inside the
+five that the OpenTelemetry Collector's exporters give one attempt unless
+told (`timeout`; its OTLP/HTTP exporter gives thirty, and the SDKs' ten
+for a batch), so that a sender is answered and does not give the request
+up without knowing what became of it.
+
+It is 429 and not 503 because the server is well and is asking its senders
+to slow down, where the other refusals for now are of a server that cannot
+take the request. A sender does the same with both: the OTLP specification
+has it try again on either, and the OpenTelemetry Collector's OTLP/HTTP
+exporter reads `Retry-After` from both. What watches the server can tell
+them apart: a 5xx is a server that could not serve, and a 429 is one that
+is slowing its senders as it is meant to. Over gRPC both are `UNAVAILABLE`,
+the status OTLP has a server answer when its senders are to back off;
+`RESOURCE_EXHAUSTED` is tried again only when the answer says it may be.
+
+A request whose sender has gone before its answer is either taken whole or
+not at all, and what other requests had sent is not touched by it.
+
+## Connections
+
+A server asks each sender to open another connection when one is five
+minutes old (`--max-connection-age-secs`; a tenth either side, so that they
+do not all end together): the request under way is answered, and HTTP/2 is
+told GOAWAY and HTTP/1.1 `Connection: close`. Behind a Kubernetes Service,
+which spreads connections and not requests, that is what gives a server just
+added its share.
+
+Told to stop (SIGTERM), a server takes no more connections, asks the same of
+those it has, answers the requests under way on them, writes what its log
+holds to the table and ends.
+
+## The other paths
+
+| | |
+|---|---|
+| `GET /healthz` | 200 while the process listens |
+| `GET /readyz` | 200 once the server can open a table: at once without a catalog, and with one once it has answered and the tables an earlier run left rows of in the log are open; 503 until then. It stays 200 when the catalog goes away later |
+| `GET /metrics` | for Prometheus, under `siglake_`; with `--tables-root` also `siglake_table_requests`, `siglake_table_records_in`, `siglake_table_bytes_in` and `siglake_table_wire_bytes_in` for each table, labelled by workspace and table |
+| `GET /stats` | the same counters as JSON |
+
+They are open with or without tokens.
+
+## Senders it has been tried with
+
+Beside siglake's own load generator: the OpenTelemetry Collector (the contrib
+distribution, 0.167.0) and the OpenTelemetry project's `telemetrygen`, each
+run from the project's own image against release `0.1.0-test.10`
+(`scripts/senders_check.sh`). The Collector sent the same batches of logs,
+spans and metric points by four exporters at once, each to a workspace of
+its own:
+
+```yaml
+exporters:
+  otlphttp/proto:                    # protobuf, gzip: the exporter's defaults
+    endpoint: http://siglake:4318
+    headers: {siglake-workspace: acme}
+  otlphttp/json:
+    endpoint: http://siglake:4318
+    headers: {siglake-workspace: acme}
+    encoding: json
+  otlphttp/zstd:
+    endpoint: http://siglake:4318
+    headers: {siglake-workspace: acme}
+    compression: zstd
+  otlp/grpc:
+    endpoint: siglake:4318
+    headers: {siglake-workspace: acme}
+    tls: {insecure: true}
+```
+
+Each workspace's tables held what the Collector says it sent that exporter
+(5,000 log records, 4,000 spans, 6,000 points of gauges, sums and
+histograms), the four held the same rows in every column, and the Collector
+reported no export failed. Its `hostmetrics` receiver's points arrived as
+the gauges and sums they are. `telemetrygen` by itself, over gRPC
+(`--otlp-header 'siglake-workspace="acme"'`) and over HTTP (`--otlp-http`),
+left the same counts.
+
+One thing of the sender's own to know when counting: `telemetrygen` sends
+spans through the SDK's queue, and told not to pace itself (`--rate 0`) it
+delivered 1,074 to 1,674 of 2,000 traces, to the Collector as to the
+server. Paced at 400 traces a second it delivered every one.
+
+## Not there yet
+
+- For a request sent as protobuf, the refusal's body as the protobuf
+  `Status` message the OTLP specification asks for: it is a line of text,
+  and the status says what a sender needs. A request sent as JSON has it.
+- Partial success.
+- Limits a workspace: what it may send a second.
+- De-duplication of a request sent twice.

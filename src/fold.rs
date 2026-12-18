@@ -1,0 +1,821 @@
+//! Late rows written again, each day's to files of its own.
+//!
+//! A worker writes the late rows of a batch, those of other days than
+//! nearly all of the batch, to a file of their own
+//! ([`crate::batch::late_rows`]), and merges put such files together with
+//! one another only. That keeps the files of the rows that came on time to
+//! short spans. The files of late rows are left spanning whatever days
+//! their rows are of: a table whose senders are weeks late has files of
+//! late rows that each cover weeks, a question about one day opens every
+//! one of them that covers the day, and a table that keeps its rows for a
+//! time cannot let such a file go until its newest row is past that time.
+//!
+//! A fold reads files of late rows of several days
+//! ([`crate::batch::Lane::Mixed`]) and writes their rows again, each day's
+//! to files of its own, in the place of the files read, in one snapshot.
+//! It is the one work of the merges that reads rows: the rows of a day lie
+//! all through its sources, so nothing can be copied. A file is built as a
+//! worker builds one, the rows in the table's order and the index made of
+//! them again. A day's files are then put together by merges that take
+//! the late rows of that day and no others
+//! ([`crate::batch::Lane::Day`]), which copy as every merge does.
+//!
+//! What it holds: the rows of a source are read a row group at a time and
+//! put by on the scratch disk by their days, compressed, in files that
+//! have no names and are gone with the fold; a day's are then read back a
+//! file's worth at a time. With no scratch disk what is put by is held in
+//! memory.
+
+use std::collections::BTreeMap;
+use std::io::{BufReader, BufWriter, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{ensure, Context, Result};
+use arrow::array::{AsArray, RecordBatch, UInt32Array};
+use arrow::compute::{concat_batches, take_record_batch};
+use arrow::datatypes::{Int64Type, SchemaRef};
+use arrow::ipc::reader::StreamReader;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::ipc::CompressionType;
+use bytes::Bytes;
+use object_store::ObjectStoreExt;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::basic::Compression;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::properties::WriterProperties;
+use tokio::sync::mpsc;
+
+use crate::batch::{col, Shape, DAY_NS, THIN_PREFIX};
+use crate::iceberg::{ColumnStats, DataFile, IndexFile};
+use crate::index::{self, IndexSet};
+use crate::merge::{fetch_footer, footer_of, key_of, scratch, span_of, MergeSource, Merged, Window, FOOTER_READ};
+use crate::parquet_out::{encode, in_order, writer_properties_builder, ParquetOptions};
+use crate::sink::{put_multipart, Store};
+
+/// How the rows of a table are written again: what a worker of the table
+/// builds a file by.
+#[derive(Debug, Clone)]
+pub struct Fold {
+    /// What the index of each file holds, as the table says
+    /// ([`crate::iceberg::INDEX_LIST_PROPERTY`]).
+    pub index: IndexSet,
+    /// How a file is encoded, and with `order` the order of its rows. The
+    /// compression is that of the files read, whatever this says.
+    pub parquet: ParquetOptions,
+    /// The late rows a day a table is to hold for its late rows to be
+    /// folded ([`crate::merge::late_rows_a_day`]). A day of fewer makes a
+    /// small file, and a question about every day opens one more file for
+    /// each day. On the hard corpus's billion rows, where a day has 390,000
+    /// late rows, folding them all the same left 147 files where there
+    /// were 32: the twenty questions bounded in time were answered 7 to
+    /// 14% sooner together, warm, and the other 37 took 22 to 42% longer.
+    pub day_rows: u64,
+}
+
+/// The sizes a fold goes by.
+#[derive(Debug, Clone, Copy)]
+struct Sizes {
+    /// The days one fold gives files of their own, at most: the first it
+    /// meets. The rows of any others go together into files of thin days
+    /// ([`crate::batch::Lane::Thin`]), which are not written again. Late
+    /// rows are of a few days, or of some weeks; a sender whose clock
+    /// gives every row a day of its own is not to leave a file a row.
+    days_most: usize,
+    /// Rows of a file a fold writes, about: a day's are cut into as many.
+    /// One such file is built at a time and held whole while it is.
+    file_rows: usize,
+    /// Rows read at a time of a source.
+    read_rows: usize,
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Sizes { days_most: 128, file_rows: 1 << 18, read_rows: 1 << 15 }
+    }
+}
+
+/// What a fold puts by of one day, or of the thin days together: in a
+/// file of the scratch disk that has no name and is gone when it is let
+/// go ([`index::scratch_file`]), or in memory where there is no such disk.
+enum Put {
+    Disk(StreamWriter<BufWriter<std::fs::File>>),
+    Memory(Vec<RecordBatch>),
+}
+
+struct Spill {
+    put: Put,
+    rows: usize,
+}
+
+impl Spill {
+    fn new(dir: Option<&Path>, schema: &SchemaRef) -> Result<Spill> {
+        let put = match dir {
+            Some(dir) => {
+                // Compressed lightly: text is most of a row, and the disk
+                // is slower than the processor that packs it.
+                let options = IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME))?;
+                let file = BufWriter::with_capacity(256 << 10, index::scratch_file(dir)?);
+                Put::Disk(StreamWriter::try_new_with_options(file, schema, options)?)
+            }
+            None => Put::Memory(Vec::new()),
+        };
+        Ok(Spill { put, rows: 0 })
+    }
+
+    fn write(&mut self, batch: RecordBatch) -> Result<()> {
+        self.rows += batch.num_rows();
+        match &mut self.put {
+            Put::Disk(writer) => writer.write(&batch).context("put rows by on the scratch disk"),
+            Put::Memory(batches) => {
+                batches.push(batch);
+                Ok(())
+            }
+        }
+    }
+
+    /// What was put by, to be read back in the order it was written.
+    fn read(self) -> Result<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>> {
+        match self.put {
+            Put::Disk(mut writer) => {
+                writer.finish().context("put rows by on the scratch disk")?;
+                let mut file = writer.into_inner()?.into_inner().map_err(|err| anyhow::anyhow!("put rows by on the scratch disk: {}", err.error()))?;
+                file.seek(SeekFrom::Start(0)).context("read back what was put by")?;
+                let reader = StreamReader::try_new(BufReader::with_capacity(256 << 10, file), None)?;
+                Ok(Box::new(reader.map(|batch| batch.context("read back what was put by"))))
+            }
+            Put::Memory(batches) => Ok(Box::new(batches.into_iter().map(Ok))),
+        }
+    }
+}
+
+/// A row group of a source, for whoever puts its rows by.
+struct Read {
+    reader: ArrowReaderMetadata,
+    group: usize,
+    window: Window,
+    path: Arc<str>,
+}
+
+/// One file of a fold, built and not yet stored.
+struct Built {
+    thin: bool,
+    data: Bytes,
+    metadata: Arc<ParquetMetaData>,
+    sidecar: Option<Bytes>,
+    rows: u64,
+    min_ts_ns: i64,
+    max_ts_ns: i64,
+    index_ns: u64,
+    build_ns: u64,
+}
+
+/// The rows of the sources put by, each day's apart: the days in their
+/// order, and last the thin days together, when any row is of one.
+fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, sizes: Sizes) -> Result<Vec<(Option<i64>, Spill)>> {
+    let columns = shape.schema();
+    let mut days: BTreeMap<i64, Spill> = BTreeMap::new();
+    let mut thin: Option<Spill> = None;
+    while let Some(Read { reader, group, window, path }) = from.blocking_recv() {
+        let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window, reader).with_row_groups(vec![group]).with_batch_size(sizes.read_rows).build().with_context(|| format!("read row group {group} of {path}"))?;
+        for batch in batches {
+            let batch = batch.with_context(|| format!("read row group {group} of {path}"))?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            // The files do not all have the same maps of typed values: the
+            // rows are put by with each the table has, and the files
+            // made of them leave out what none of their rows has.
+            let batch = crate::batch::with_typed(&batch, &columns)?;
+            let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
+            // Mostly a stretch of rows is of few days.
+            let first = ts[0].div_euclid(DAY_NS);
+            let mut pieces: Vec<(i64, RecordBatch)> = Vec::new();
+            if ts.iter().all(|t| t.div_euclid(DAY_NS) == first) {
+                pieces.push((first, batch.clone()));
+            } else {
+                let mut rows: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+                for (row, t) in ts.iter().enumerate() {
+                    rows.entry(t.div_euclid(DAY_NS)).or_default().push(row as u32);
+                }
+                for (day, rows) in rows {
+                    pieces.push((day, take_record_batch(&batch, &UInt32Array::from(rows))?));
+                }
+            }
+            for (day, piece) in pieces {
+                let schema = piece.schema();
+                let spill = match days.contains_key(&day) || days.len() < sizes.days_most {
+                    true => match days.entry(day) {
+                        std::collections::btree_map::Entry::Occupied(spill) => spill.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(place) => place.insert(Spill::new(dir, &schema)?),
+                    },
+                    false => match &mut thin {
+                        Some(spill) => spill,
+                        None => thin.insert(Spill::new(dir, &schema)?),
+                    },
+                };
+                spill.write(piece)?;
+            }
+        }
+    }
+    Ok(days.into_iter().map(|(day, spill)| (Some(day), spill)).chain(thin.map(|spill| (None, spill))).collect())
+}
+
+/// The files of what was put by, built one at a time and handed on: a
+/// day's rows read back a file's worth at a time, put in the table's
+/// order, their index made and the file encoded, as a worker does.
+fn build(spills: Vec<(Option<i64>, Spill)>, shape: Shape, how: &Fold, properties: &WriterProperties, sizes: Sizes, to: &mpsc::Sender<Built>) -> Result<()> {
+    let mut buffers = index::Scratch::default();
+    for (day, spill) in spills {
+        let mut left = spill.rows;
+        let mut held: Vec<RecordBatch> = Vec::new();
+        let mut rows = 0usize;
+        let mut batches = spill.read()?.peekable();
+        while let Some(batch) = batches.next() {
+            let batch = batch?;
+            rows += batch.num_rows();
+            left = left.saturating_sub(batch.num_rows());
+            held.push(batch);
+            // A file is full at its rows, unless what is left of the day
+            // would be a small one by itself.
+            let full = rows >= sizes.file_rows && left >= sizes.file_rows / 4;
+            if !(full || batches.peek().is_none()) {
+                continue;
+            }
+            let started = Instant::now();
+            let batch = concat_batches(&held[0].schema(), &held)?;
+            held.clear();
+            rows = 0;
+            let batch = in_order(&batch, shape, how.parquet.order)?;
+            let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
+            let (min_ts_ns, max_ts_ns) = ts.iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
+            let indexing = Instant::now();
+            let indexes = index::build(&batch, shape, &how.index, how.parquet.row_group_rows, &mut buffers)?;
+            let index_ns = indexing.elapsed().as_nanos() as u64;
+            let file = encode(&batch, properties, batch.num_rows() * 256, indexes.footer)?;
+            let built = Built {
+                thin: day.is_none(),
+                data: file.bytes,
+                metadata: file.metadata,
+                sidecar: indexes.sidecar,
+                rows: batch.num_rows() as u64,
+                min_ts_ns,
+                max_ts_ns,
+                index_ns,
+                build_ns: started.elapsed().as_nanos() as u64,
+            };
+            if to.blocking_send(built).is_err() {
+                // Whoever stores the files has stopped, and says why.
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the rows of `sources` again, each day's to files of its own, and
+/// store the files and their indexes: what is put in the sources' place.
+/// The files hold the sources' rows, every one once.
+pub(crate) async fn fold_files(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, how: &Fold) -> Result<Vec<Merged>> {
+    fold_as(store, sources, shape, column_stats, how, Sizes::default()).await
+}
+
+/// [`fold_files`], by `sizes`.
+async fn fold_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, how: &Fold, sizes: Sizes) -> Result<Vec<Merged>> {
+    let rows: u64 = sources.iter().map(|source| source.file.rows).sum();
+    let (count, from_memory) = (sources.len(), sources.iter().filter(|source| source.kept.is_some()).count());
+    // The sources' rows, read a row group at a time and put by.
+    let fetching = Instant::now();
+    let (to, from) = mpsc::channel::<Read>(2);
+    let putting = tokio::task::spawn_blocking(move || put_by(from, shape, scratch(), sizes));
+    let mut compression: Option<Compression> = None;
+    'sources: for source in &sources {
+        let path: Arc<str> = Arc::from(source.file.path.as_str());
+        let footer = match &source.kept {
+            Some((data, _)) => footer_of(data, &path)?,
+            None => fetch_footer(store, &path, source.file.size, FOOTER_READ).await?,
+        };
+        ensure!(footer.file_metadata().num_rows() as u64 == source.file.rows, "{path} has {} rows as it is held here and the table says {}", footer.file_metadata().num_rows(), source.file.rows);
+        if compression.is_none() {
+            compression = footer.row_groups().first().and_then(|group| group.columns().first()).map(|column| column.compression());
+        }
+        let footer = Arc::new(footer);
+        let reader = ArrowReaderMetadata::try_new(footer.clone(), ArrowReaderOptions::new()).with_context(|| format!("read the columns of {path}"))?;
+        let key = key_of(store, &path)?;
+        for group in 0..footer.num_row_groups() {
+            let span = span_of(&footer, group);
+            let bytes = match &source.kept {
+                Some((data, _)) => data.slice(span.start as usize..span.end as usize),
+                None => store.store.get_range(&key, span.clone()).await.with_context(|| format!("fetch row group {group} of {path}"))?,
+            };
+            if to.send(Read { reader: reader.clone(), group, window: Window::at(span.start, bytes), path: path.clone() }).await.is_err() {
+                // Whoever puts the rows by has stopped, and says why.
+                break 'sources;
+            }
+        }
+    }
+    drop(to);
+    let spills = putting.await.context("the fold stopped")??;
+    let fetch_ns = fetching.elapsed().as_nanos() as u64;
+    let put_by: u64 = spills.iter().map(|(_, spill)| spill.rows as u64).sum();
+    ensure!(put_by == rows, "the fold read {put_by} rows of its sources and the table says {rows}");
+
+    // The files, built one at a time and stored as they come.
+    let mut properties = writer_properties_builder(&how.parquet, shape)?;
+    if let Some(compression) = compression {
+        properties = properties.set_compression(compression);
+    }
+    let properties = properties.build();
+    let (to, mut from) = mpsc::channel::<Built>(1);
+    let building = tokio::task::spawn_blocking({
+        let how = how.clone();
+        move || build(spills, shape, &how, &properties, sizes, &to)
+    });
+    let mut files: Vec<Merged> = Vec::new();
+    while let Some(built) = from.recv().await {
+        let storing = Instant::now();
+        let name = format!("{}f-{}", if built.thin { THIN_PREFIX } else { "late-" }, uuid::Uuid::now_v7().simple());
+        let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+        let size = built.data.len() as u64;
+        let stats = column_stats.then(|| ColumnStats::from_footer(&built.metadata));
+        let (data_key, index_key) = (store.key(&data_path), store.key(&index_path));
+        let (index, index_bytes) = match built.sidecar {
+            Some(sidecar) => {
+                let (index_bytes, tail) = (sidecar.len() as u64, index::index_tail(&sidecar));
+                // The index first, as a worker's files are stored.
+                put_multipart(store, &index_key, sidecar, 16 << 20, 8).await.with_context(|| format!("store {index_path}"))?;
+                (Some(IndexFile { path: store.url_for(&index_path), size: index_bytes, tail }), index_bytes)
+            }
+            None => (None, 0),
+        };
+        put_multipart(store, &data_key, built.data, 16 << 20, 8).await.with_context(|| format!("store {data_path}"))?;
+        let file = DataFile { path: store.url_for(&data_path), size, rows: built.rows, min_ts_ns: built.min_ts_ns, max_ts_ns: built.max_ts_ns, sorted: false, day: None, stats, index, index_blob: None };
+        // The first file answers for what was read.
+        let first = files.is_empty();
+        files.push(Merged {
+            file,
+            sources: if first { count } else { 0 },
+            from_memory: if first { from_memory } else { 0 },
+            index_bytes,
+            terms: 0,
+            fetch_ns: if first { fetch_ns } else { 0 },
+            splice_ns: built.build_ns.saturating_sub(built.index_ns),
+            again_rows: built.rows,
+            index_ns: built.index_ns,
+            index_wait_ns: 0,
+            index_pour_ns: 0,
+            store_ns: storing.elapsed().as_nanos() as u64,
+        });
+    }
+    building.await.context("the fold stopped")??;
+    let written: u64 = files.iter().map(|file| file.file.rows).sum();
+    ensure!(written == rows, "the fold wrote {written} rows and its sources hold {rows}");
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use super::*;
+    use crate::batch::{lane, Lane, LogBatchBuilder};
+    use crate::iceberg::{LiveFile, Table, TableOptions};
+    use crate::merge::Policy;
+    use crate::merger::{MergeConfig, Merger};
+    use crate::parquet_out::{writer_properties, RowOrder};
+    use crate::sink::SinkSpec;
+
+    const DAY0: i64 = 20_000;
+
+    /// The day of row `i`: of each 101 rows, 60 are of one day, 40 of the
+    /// next and one of the third after it.
+    fn day_of(i: usize) -> i64 {
+        DAY0 + match i % 101 {
+            0..=59 => 0,
+            60..=99 => 1,
+            _ => 3,
+        }
+    }
+
+    fn batch(first: usize, rows: usize) -> RecordBatch {
+        numbered_batch(first, rows, false)
+    }
+
+    /// The same rows, every fourth with its number among its own
+    /// attributes, as a whole number, when `numbered`.
+    fn numbered_batch(first: usize, rows: usize, numbered: bool) -> RecordBatch {
+        let mut b = LogBatchBuilder::new();
+        for i in first..first + rows {
+            if numbered && i % 4 == 0 {
+                b.log_typed.ints.push(b"row", i as i64);
+            }
+            b.log_typed.end_row();
+            b.push_timestamp(day_of(i) * DAY_NS + (i as i64 * 1_000_000_007).rem_euclid(DAY_NS));
+            b.observed_ns.push(0);
+            b.trace_id.push(&[(i % 250) as u8 + 1; 16]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(if i % 9 == 0 { b"ERROR" } else { b"INFO" });
+            b.sev_num.push(if i % 9 == 0 { 17 } else { 9 });
+            b.service.push(format!("svc-{}", i % 3).as_bytes());
+            b.body.push(format!("request {i:06} from host-{:03} took {}ms: Status_{} worker{}", i % 97, i * 7 % 1000, i % 5, i % 13).as_bytes());
+            b.res_schema_url.push(b"");
+            b.res_attrs.keys().push(b"host.name");
+            b.res_attrs.values().push(format!("host-{}", i % 4).as_bytes());
+            b.res_attrs.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(b"");
+            b.scope_version.push(b"");
+            b.scope_attrs.end_row();
+            if i % 5 == 0 {
+                b.log_attrs.keys().push(b"attempt");
+                b.log_attrs.values().push(format!("{}", i % 7).as_bytes());
+            }
+            b.log_attrs.end_row();
+            b.event_name.push(b"");
+        }
+        b.finish().0
+    }
+
+    fn how() -> Fold {
+        let index: IndexSet = format!("{},resource-attributes", crate::engine::DEFAULT_INDEX).parse().unwrap();
+        Fold { index, parquet: ParquetOptions { order: RowOrder::ServiceSeverityBody, ..ParquetOptions::default() }, day_rows: 0 }
+    }
+
+    fn a_store() -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("siglake-fold-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        (dir, store)
+    }
+
+    /// A file and its index as a worker writes them, with what the index's
+    /// build left for the footer.
+    fn written(batch: &RecordBatch, how: &Fold) -> (Bytes, Option<Bytes>, Vec<(String, String)>) {
+        written_of(batch, how, Shape::Otel)
+    }
+
+    /// [`written`], of a table of `shape`.
+    fn written_of(batch: &RecordBatch, how: &Fold, shape: Shape) -> (Bytes, Option<Bytes>, Vec<(String, String)>) {
+        let batch = in_order(batch, shape, how.parquet.order).unwrap();
+        let built = index::build(&batch, shape, &how.index, how.parquet.row_group_rows, &mut index::Scratch::default()).unwrap();
+        let properties = writer_properties(&how.parquet, shape).unwrap();
+        let file = encode(&batch, &properties, 0, built.footer.clone()).unwrap();
+        (file.bytes, built.sidecar, built.footer)
+    }
+
+    fn read(data: &Bytes) -> RecordBatch {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap().with_batch_size(1 << 20).build().unwrap();
+        let batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    }
+
+    fn bodies(batch: &RecordBatch) -> Vec<String> {
+        let mut bodies: Vec<String> = batch.column_by_name(col::BODY).unwrap().as_string::<i32>().iter().map(|body| body.unwrap().to_string()).collect();
+        bodies.sort();
+        bodies
+    }
+
+    /// The rows of `batch` that are of `day`, in their order.
+    fn of_day(batch: &RecordBatch, day: i64) -> RecordBatch {
+        let ts = batch.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<Int64Type>().values();
+        let rows: Vec<u32> = ts.iter().enumerate().filter(|(_, t)| t.div_euclid(DAY_NS) == day).map(|(row, _)| row as u32).collect();
+        take_record_batch(batch, &UInt32Array::from(rows)).unwrap()
+    }
+
+    /// What a fold builds its files from is what a worker built them from:
+    /// rows read back from a file give the index, and the file, they were
+    /// written as.
+    #[test]
+    fn rows_read_back_from_a_file_give_the_index_it_was_written_with() {
+        let how = how();
+        let (data, sidecar, footer) = written(&batch(0, 5050), &how);
+        let back = read(&data);
+        assert_eq!(back.num_rows(), 5050);
+        let again = index::build(&back, Shape::Otel, &how.index, how.parquet.row_group_rows, &mut index::Scratch::default()).unwrap();
+        assert!(sidecar.is_some() || !footer.is_empty());
+        assert_eq!(again.sidecar, sidecar);
+        assert_eq!(again.footer, footer);
+        let properties = writer_properties(&how.parquet, Shape::Otel).unwrap();
+        let file = encode(&back, &properties, 0, again.footer).unwrap();
+        assert_eq!(file.metadata.file_metadata().schema(), footer_of(&data, "the file").unwrap().file_metadata().schema());
+        assert_eq!(read(&file.bytes), back);
+    }
+
+    /// The rows of `batch` as a file of late rows a worker wrote, stored
+    /// in the table's directory under `name`: the file as a table lists
+    /// it, its rows as they lie in it, and its bytes with its index's.
+    async fn stored_file(store: &Store, how: &Fold, name: &str, batch: &RecordBatch) -> (DataFile, RecordBatch, (Bytes, Option<Bytes>)) {
+        stored_file_of(store, how, Shape::Otel, name, batch).await
+    }
+
+    /// [`stored_file`], of a table of `shape`.
+    async fn stored_file_of(store: &Store, how: &Fold, shape: Shape, name: &str, batch: &RecordBatch) -> (DataFile, RecordBatch, (Bytes, Option<Bytes>)) {
+        let (data, sidecar, _) = written_of(batch, how, shape);
+        let (data_path, index_path) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+        store.store.put(&store.key(&data_path), data.clone().into()).await.unwrap();
+        let index = match &sidecar {
+            Some(sidecar) => {
+                store.store.put(&store.key(&index_path), sidecar.clone().into()).await.unwrap();
+                Some(IndexFile { path: store.url_for(&index_path), size: sidecar.len() as u64, tail: index::index_tail(sidecar) })
+            }
+            None => None,
+        };
+        let back = read(&data);
+        let ts = back.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<Int64Type>().values().to_vec();
+        let (min_ts_ns, max_ts_ns) = (*ts.iter().min().unwrap(), *ts.iter().max().unwrap());
+        let file = DataFile { path: store.url_for(&data_path), size: data.len() as u64, rows: back.num_rows() as u64, min_ts_ns, max_ts_ns, sorted: false, day: None, stats: None, index, index_blob: None };
+        (file, back, (data, sidecar))
+    }
+
+    /// Two files as a worker writes them, each of rows of three days: the
+    /// sources of a fold, the first with its bytes at hand.
+    async fn sources(store: &Store, how: &Fold) -> (Vec<MergeSource>, Vec<RecordBatch>) {
+        let (mut sources, mut rows) = (Vec::new(), Vec::new());
+        for (n, first) in [0usize, 5050].into_iter().enumerate() {
+            let (file, back, kept) = stored_file(store, how, &format!("late-ab12-{n:02}-000000"), &batch(first, 5050)).await;
+            assert_eq!(lane(&file.path, file.min_ts_ns, file.max_ts_ns), Lane::Mixed);
+            let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
+            sources.push(MergeSource { file, kept: (n == 0).then_some(kept) });
+            rows.push(back);
+        }
+        (sources, rows)
+    }
+
+    async fn stored(store: &Store, url: &str) -> Bytes {
+        store.store.get(&key_of(store, url).unwrap()).await.unwrap().bytes().await.unwrap()
+    }
+
+    /// The sources of a fold need not have the same maps of typed values:
+    /// each file made has the maps its rows have, and every row what it had.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_rows_of_files_with_other_maps_of_typed_values_are_folded() {
+        let (dir, store) = a_store();
+        let how = how();
+        let mut sources = Vec::new();
+        for (n, numbered) in [false, true, false].into_iter().enumerate() {
+            let (file, back, _) = stored_file(&store, &how, &format!("late-cd34-{n:02}-000000"), &numbered_batch(n * 3030, 3030, numbered)).await;
+            assert_eq!(back.column_by_name("log_attributes_int").is_some(), numbered);
+            let file = LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index };
+            sources.push(MergeSource { file, kept: None });
+        }
+        use arrow::array::Array;
+        let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+        assert_eq!(files.iter().map(|f| f.file.rows).collect::<Vec<_>>(), [5400, 3600, 90]);
+        let mut seen = 0usize;
+        for file in &files {
+            let rows = read(&stored(&store, &file.file.path).await);
+            let typed: Vec<&str> = rows.schema().fields().iter().map(|f| f.name().as_str()).filter(|name| crate::batch::typed_base(name).is_some()).map(|name| if name == "log_attributes_int" { "log_attributes_int" } else { "another" }).collect();
+            assert_eq!(typed, ["log_attributes_int"]);
+            let (bodies, numbers) = (rows.column_by_name(col::BODY).unwrap().as_string::<i32>(), rows.column_by_name("log_attributes_int").unwrap().as_map());
+            let (keys, values) = (numbers.keys().as_string::<i32>(), numbers.values().as_primitive::<Int64Type>());
+            for row in 0..rows.num_rows() {
+                let i: usize = bodies.value(row)[8..14].parse().unwrap();
+                let held: Vec<(&str, i64)> = (numbers.value_offsets()[row] as usize..numbers.value_offsets()[row + 1] as usize).map(|entry| (keys.value(entry), values.value(entry))).collect();
+                match (3030..6060).contains(&i) && i % 4 == 0 {
+                    true => assert_eq!((held, numbers.is_null(row)), (vec![("row", i as i64)], false)),
+                    false => assert!(held.is_empty() && numbers.is_null(row), "row {i}"),
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 9090);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_rows_of_several_days_are_written_again_a_day_to_a_file() {
+        let (dir, store) = a_store();
+        let how = how();
+        let (sources, rows) = sources(&store, &how).await;
+        let schema = footer_of(&stored(&store, &sources[0].file.path).await, "a source").unwrap();
+
+        let files = fold_files(&store, sources, Shape::Otel, true, &how).await.unwrap();
+        // A file a day, the days in their order, with every row of the day.
+        let days: Vec<(Lane, u64)> = files.iter().map(|f| (lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns), f.file.rows)).collect();
+        assert_eq!(days, [(Lane::Day(DAY0), 6000), (Lane::Day(DAY0 + 1), 4000), (Lane::Day(DAY0 + 3), 100)]);
+        assert_eq!((files[0].sources, files[1].sources, files[0].from_memory), (2, 0, 1));
+        for (file, day) in files.iter().zip([DAY0, DAY0 + 1, DAY0 + 3]) {
+            let name = file.file.path.rsplit('/').next().unwrap();
+            assert!(name.starts_with("late-f-") && crate::batch::is_late(&file.file.path) && !crate::merge::was_merged(&file.file.path), "{name}");
+            assert!(file.file.stats.is_some() && !file.file.sorted && file.file.day.is_none());
+            let data = stored(&store, &file.file.path).await;
+            assert_eq!(data.len() as u64, file.file.size);
+            let footer = footer_of(&data, name).unwrap();
+            // The columns of the table's other files, so that merges take
+            // it with them, and their compression.
+            assert_eq!(footer.file_metadata().schema(), schema.file_metadata().schema());
+            assert_eq!(footer.row_group(0).column(0).compression(), schema.row_group(0).column(0).compression());
+            // The day's rows of the first source and then of the second,
+            // put in the table's order, and the index a worker makes of them.
+            let of_the_day = concat_batches(&rows[0].schema(), &[of_day(&rows[0], day), of_day(&rows[1], day)]).unwrap();
+            let back = read(&data);
+            assert_eq!(bodies(&back), bodies(&of_the_day));
+            let ordered = in_order(&of_the_day, Shape::Otel, how.parquet.order).unwrap();
+            assert_eq!(back, ordered);
+            let built = index::build(&ordered, Shape::Otel, &how.index, how.parquet.row_group_rows, &mut index::Scratch::default()).unwrap();
+            match (&file.file.index, built.sidecar) {
+                (Some(index), Some(sidecar)) => {
+                    assert_eq!(stored(&store, &index.path).await, sidecar);
+                    assert_eq!((index.size, index.tail), (sidecar.len() as u64, index::index_tail(&sidecar)));
+                }
+                (None, None) => {}
+                (index, sidecar) => panic!("{name}: an index file {} and a worker's {}", index.is_some(), sidecar.is_some()),
+            }
+            let said: Vec<(String, String)> = footer.file_metadata().key_value_metadata().unwrap().iter().filter(|kv| built.footer.iter().any(|(key, _)| *key == kv.key)).map(|kv| (kv.key.clone(), kv.value.clone().unwrap())).collect();
+            assert_eq!(said, built.footer);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Spans and data points are folded as log records are: rows read back
+    /// from a file of either give the index it was written with, and a
+    /// fold writes a day's as a worker would have.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spans_and_data_points_are_folded_as_log_records_are() {
+        // Row `i` moved on by `i % 3` days: rows of three days. Only the
+        // nanoseconds say which day a row is of.
+        fn over_three_days(batch: &RecordBatch) -> RecordBatch {
+            let schema = batch.schema();
+            let at = schema.index_of(col::TIMESTAMP_NS).unwrap();
+            let moved: Vec<i64> = batch.column(at).as_primitive::<Int64Type>().values().iter().enumerate().map(|(i, t)| t + (i % 3) as i64 * DAY_NS).collect();
+            let mut columns = batch.columns().to_vec();
+            columns[at] = Arc::new(arrow::array::Int64Array::from(moved));
+            RecordBatch::try_new(schema, columns).unwrap()
+        }
+        let spans = (Shape::Traces, over_three_days(&crate::spangen::generated(3_000, 5)), "resource-attributes");
+        let points = (Shape::Metrics, over_three_days(&crate::pointgen::generated(3_000, 3).0), "attributes");
+        for (shape, batch, attributes) in [spans, points] {
+            let (dir, store) = a_store();
+            let index: IndexSet = format!("{},{attributes}", crate::engine::DEFAULT_INDEX).parse().unwrap();
+            let how = Fold { index, parquet: ParquetOptions { order: RowOrder::ServiceSeverityBody, record_map_pages: index.attributes_of() != crate::index::Attributes::Resource, ..ParquetOptions::default() }, day_rows: 0 };
+            let rows = batch.num_rows() as u64;
+
+            // What a worker wrote, read back, gives the same index again.
+            let (data, sidecar, footer) = written_of(&batch, &how, shape);
+            let back = read(&data);
+            let again = index::build(&back, shape, &how.index, how.parquet.row_group_rows, &mut index::Scratch::default()).unwrap();
+            assert!(again.sidecar == sidecar, "{shape:?}: the index of rows read back is another");
+            assert_eq!(again.footer, footer, "{shape:?}");
+
+            let (file, back, _) = stored_file_of(&store, &how, shape, "late-ab12-00-000000", &batch).await;
+            let first = file.min_ts_ns.div_euclid(DAY_NS);
+            assert_eq!(lane(&file.path, file.min_ts_ns, file.max_ts_ns), Lane::Mixed);
+            let schema = footer_of(&data, "the source").unwrap();
+            let source = MergeSource { file: LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index }, kept: None };
+            let files = fold_files(&store, vec![source], shape, true, &how).await.unwrap();
+            assert_eq!(files.iter().map(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns)).collect::<Vec<_>>(), [Lane::Day(first), Lane::Day(first + 1), Lane::Day(first + 2)], "{shape:?}");
+            assert_eq!(files.iter().map(|f| f.file.rows).sum::<u64>(), rows);
+            for (file, day) in files.iter().zip(first..) {
+                let data = stored(&store, &file.file.path).await;
+                let footer = footer_of(&data, "a day's file").unwrap();
+                assert_eq!(footer.file_metadata().schema(), schema.file_metadata().schema(), "{shape:?}");
+                let ordered = in_order(&of_day(&back, day), shape, how.parquet.order).unwrap();
+                assert!(read(&data) == ordered, "{shape:?}: the rows of day {day} are others, or in another order");
+                let built = index::build(&ordered, shape, &how.index, how.parquet.row_group_rows, &mut index::Scratch::default()).unwrap();
+                match (&file.file.index, built.sidecar) {
+                    (Some(index), Some(sidecar)) => assert!(stored(&store, &index.path).await == sidecar, "{shape:?}: the index of day {day} is another"),
+                    (None, None) => {}
+                    (index, sidecar) => panic!("{shape:?}: an index file {} and a worker's {}", index.is_some(), sidecar.is_some()),
+                }
+                let said: Vec<(String, String)> = footer.file_metadata().key_value_metadata().unwrap().iter().filter(|kv| built.footer.iter().any(|(key, _)| *key == kv.key)).map(|kv| (kv.key.clone(), kv.value.clone().unwrap())).collect();
+                assert_eq!(said, built.footer, "{shape:?}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A day of more rows than a file's is cut into several, none of them
+    /// a small one at the end, and the days past those a fold gives files
+    /// go together into files named for thin days.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_day_is_cut_into_files_and_the_days_past_the_most_go_together() {
+        let (dir, store) = a_store();
+        let how = how();
+        let (sources, rows) = sources(&store, &how).await;
+        let sizes = Sizes { days_most: 1, file_rows: 1000, read_rows: 512 };
+        let files = fold_as(&store, sources, Shape::Otel, false, &how, sizes).await.unwrap();
+        let lanes: Vec<Lane> = files.iter().map(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns)).collect();
+        let of = |lane: Lane| files.iter().zip(&lanes).filter(|(_, of)| **of == lane).map(|(f, _)| f.file.rows).collect::<Vec<u64>>();
+        // The first day met has files of its own: of about a thousand rows.
+        let first = of(Lane::Day(DAY0));
+        assert_eq!(first.iter().sum::<u64>(), 6000);
+        assert!(first.len() >= 4 && first.iter().all(|rows| (250..=2000).contains(rows)), "{first:?}");
+        // The other two days go together, and say so.
+        let thin = of(Lane::Thin);
+        assert_eq!(thin.iter().sum::<u64>(), 4100);
+        assert_eq!(first.len() + thin.len(), files.len());
+        let mut found = Vec::new();
+        for (file, lane) in files.iter().zip(&lanes) {
+            let name = file.file.path.rsplit('/').next().unwrap();
+            assert_eq!(name.starts_with("late-thin-f-"), *lane == Lane::Thin, "{name}");
+            assert!(file.file.stats.is_none());
+            found.extend(bodies(&read(&stored(&store, &file.file.path).await)));
+        }
+        let mut wanted: Vec<String> = rows.iter().flat_map(bodies).collect();
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A table's merger folds its files of late rows of several days once
+    /// they are not small, puts what is small of a day together with that
+    /// day's and no other's, a worker's file of one day's late rows among
+    /// them, and leaves every row in the table once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_folds_its_late_rows_into_their_days_and_merges_a_day_with_itself() {
+        let (dir, store) = a_store();
+        let how = how();
+        let mut table = Table::open_or_create(store.clone(), TableOptions { index: Some(how.index), ..TableOptions::default() }).await.unwrap();
+        // What a compactor goes by is what the table says.
+        assert_eq!(table.index_said(), Some(how.index));
+        let mut expected: Vec<String> = Vec::new();
+        // Commits of one file of late rows of three days each.
+        async fn late(store: &Store, how: &Fold, table: &mut Table, expected: &mut Vec<String>, n: usize) {
+            let (file, back, _) = stored_file(store, how, &format!("late-ab12-{n:02}-000000"), &batch(n * 10_100, 10_100)).await;
+            expected.extend(bodies(&back));
+            table.append(&[file], None).await.unwrap();
+        }
+        late(&store, &how, &mut table, &mut expected, 0).await;
+        late(&store, &how, &mut table, &mut expected, 1).await;
+        // And one of a file a worker wrote of one day's late rows.
+        let (file, back, _) = stored_file(&store, &how, "late-ab12-09-000000", &of_day(&batch(90_900, 10_100), DAY0 + 3)).await;
+        assert_eq!((lane(&file.path, file.min_ts_ns, file.max_ts_ns), file.rows), (Lane::Day(DAY0 + 3), 100));
+        expected.extend(bodies(&back));
+        table.append(&[file], None).await.unwrap();
+        expected.sort();
+
+        // Files of half 16,000 rows are not small. A file is old an hour
+        // behind the table's newest row.
+        let policy = Policy { target_rows: 16_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 1_000_000, old_after_ns: 3_600_000_000_000, fold_late: true };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
+        async fn lanes_of(table: &mut Table) -> Vec<(Lane, u64, bool)> {
+            let mut files: Vec<(Lane, u64, bool)> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| (lane(&f.path, f.min_ts_ns, f.max_ts_ns), f.rows, crate::merge::was_merged(&f.path))).collect::<Vec<_>>()).collect();
+            files.sort();
+            files
+        }
+
+        // Without the means to write rows again nothing is folded.
+        let mut plain = Merger::new(MergeConfig { fold: None, ..cfg.clone() }, store.clone(), Shape::Otel, false, Arc::new(crate::metrics::Metrics::default()), None);
+        plain.plan(&mut table).await;
+        assert!(plain.idle());
+        drop(plain);
+        // Nor in a table with fewer late rows a day than it is to have:
+        // this one has 20,300 over four days.
+        let listed = table.list_files().await.unwrap();
+        let commits: Vec<crate::merge::Commit> = table.manifests().iter().cloned().zip(listed).collect();
+        assert_eq!(crate::merge::late_rows_a_day(&commits), 5075);
+        let mut sparse = Merger::new(MergeConfig { fold: Some(Fold { day_rows: 5076, ..how.clone() }), ..cfg.clone() }, store.clone(), Shape::Otel, false, Arc::new(crate::metrics::Metrics::default()), None);
+        sparse.plan(&mut table).await;
+        assert!(sparse.idle());
+        drop(sparse);
+
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let cfg = MergeConfig { fold: Some(Fold { day_rows: 5075, ..how.clone() }), ..cfg };
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        merger.plan(&mut table).await;
+        assert!(!merger.idle());
+        merger.drain_all(&mut table).await;
+        assert_eq!((metrics.folds.load(Relaxed), metrics.fold_rows.load(Relaxed), metrics.fold_files.load(Relaxed), metrics.merge_failures.load(Relaxed)), (1, 20_200, 3, 0));
+        assert_eq!((metrics.merges.load(Relaxed), metrics.old_merges.load(Relaxed)), (0, 0));
+        assert_eq!(lanes_of(&mut table).await, [(Lane::Day(DAY0), 12_000, false), (Lane::Day(DAY0 + 1), 8000, false), (Lane::Day(DAY0 + 3), 100, false), (Lane::Day(DAY0 + 3), 200, false)]);
+        // Each lane's files in a manifest of their own, and nothing more
+        // to do while rows may come.
+        assert_eq!(table.manifests().len(), 4);
+        merger.plan(&mut table).await;
+        assert!(merger.idle());
+
+        // Two more such files come and are folded in their turn.
+        late(&store, &how, &mut table, &mut expected, 2).await;
+        late(&store, &how, &mut table, &mut expected, 3).await;
+        expected.sort();
+        merger.plan(&mut table).await;
+        merger.drain_all(&mut table).await;
+        assert_eq!((metrics.folds.load(Relaxed), metrics.fold_rows.load(Relaxed), metrics.fold_files.load(Relaxed)), (2, 40_400, 6));
+        // The table at rest: the small files of the third day are put
+        // together, a worker's and the folds', and the days stay apart.
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(true));
+        merger.drain_all(&mut table).await;
+        assert_eq!((metrics.merges.load(Relaxed), metrics.rows_merged.load(Relaxed), metrics.merge_failures.load(Relaxed)), (1, 500, 0));
+        assert_eq!(lanes_of(&mut table).await, [(Lane::Day(DAY0), 12_000, false), (Lane::Day(DAY0), 12_000, false), (Lane::Day(DAY0 + 1), 8000, false), (Lane::Day(DAY0 + 1), 8000, false), (Lane::Day(DAY0 + 3), 500, true)]);
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(false));
+
+        // Every row is in the table, once.
+        assert_eq!(table.total_rows(), 40_500);
+        let mut found: Vec<String> = Vec::new();
+        for files in table.list_files().await.unwrap() {
+            for file in files.iter() {
+                let name = file.path.rsplit('/').next().unwrap();
+                assert!(name.starts_with("late-") && !name.starts_with("late-thin-"), "{name}");
+                found.extend(bodies(&read(&stored(&store, &file.path).await)));
+            }
+        }
+        found.sort();
+        assert_eq!(found.len(), expected.len());
+        assert!(found == expected);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

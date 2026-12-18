@@ -1,0 +1,163 @@
+[
+ {
+   "id": "T01",
+   "name": "status_equal",
+   "what": "How many spans ended with one status code: a whole number, compared for equality.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes_int['http.response.status_code'] = 500",
+   "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes_int['http.response.status_code'] = 500"
+ },
+ {
+   "id": "T02",
+   "name": "status_from_500",
+   "what": "How many spans ended with a status code of 500 or more: a whole number, compared as a number.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes_int['http.response.status_code'] >= 500",
+   "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes_int['http.response.status_code'] >= 500"
+ },
+ {
+   "id": "T03",
+   "name": "by_status",
+   "what": "Spans by status code.",
+   "sql": "SELECT span_attributes_int['http.response.status_code'] AS status, count(*) AS n FROM spans WHERE span_attributes_int['http.response.status_code'] IS NOT NULL GROUP BY 1 ORDER BY 1",
+   "duckdb": "SELECT span_attributes_int['http.response.status_code'] AS status, count(*) AS n FROM {T} WHERE span_attributes_int['http.response.status_code'] IS NOT NULL GROUP BY 1 ORDER BY 1"
+ },
+ {
+   "id": "T04",
+   "name": "rows_returned",
+   "what": "The rows that database calls returned, added up, and the most one returned.",
+   "sql": "SELECT sum(span_attributes_int['db.response.returned_rows']) AS total, max(span_attributes_int['db.response.returned_rows']) AS most FROM spans",
+   "duckdb": "SELECT sum(span_attributes_int['db.response.returned_rows']) AS total, max(span_attributes_int['db.response.returned_rows']) AS most FROM {T}"
+ },
+ {
+   "id": "T05",
+   "name": "one_user",
+   "what": "How many spans carry one user's id: a string.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['user.id'] = 'u-1156592'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['user.id'] = 'u-1156592'"
+ },
+ {
+   "id": "T06",
+   "name": "by_route",
+   "what": "Spans by route: a string.",
+   "sql": "SELECT span_attributes['http.route'] AS route, count(*) AS n FROM spans WHERE span_attributes['http.route'] IS NOT NULL GROUP BY 1 ORDER BY n DESC, route LIMIT 20",
+   "duckdb": "SELECT span_attributes['http.route'] AS route, count(*) AS n FROM {T} WHERE span_attributes['http.route'] IS NOT NULL GROUP BY 1 ORDER BY n DESC, route LIMIT 20"
+ },
+ {
+   "id": "T07",
+   "name": "status_in_time",
+   "what": "A status code of 500 or more within five minutes.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes_int['http.response.status_code'] >= 500 AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:10:30'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes_int['http.response.status_code'] >= 500 AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:10:30'"
+ },
+ {
+   "id": "T08",
+   "name": "user_in_time",
+   "what": "One user's spans within five minutes.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['user.id'] = 'u-1156592' AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:10:30'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['user.id'] = 'u-1156592' AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:10:30'"
+ },
+ {
+   "id": "T09",
+   "name": "status_in_list",
+   "what": "Either of two status codes.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes_int['http.response.status_code'] IN (500, 503)",
+   "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes_int['http.response.status_code'] IN (500, 503)"
+ },
+ {
+   "id": "T10",
+   "name": "status_as_text",
+   "what": "The status code asked for as text: no span holds it as text, and none is to be found.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['http.response.status_code'] = '500'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['http.response.status_code'] = '500'"
+ },
+ {
+   "id": "T11",
+   "name": "any_status_equal",
+   "what": "One status code, whichever type it was sent as.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE attribute(span_attributes, 'http.response.status_code') = '500'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE COALESCE(span_attributes['http.response.status_code'], CAST(span_attributes_int['http.response.status_code'] AS VARCHAR), CAST(span_attributes_double['http.response.status_code'] AS VARCHAR), CAST(span_attributes_bool['http.response.status_code'] AS VARCHAR)) = '500'"
+ },
+ {
+   "id": "T12",
+   "name": "any_by_status",
+   "what": "Spans by status code, whichever type it was sent as.",
+   "sql": "SELECT attribute(span_attributes, 'http.response.status_code') AS status, count(*) AS n FROM spans WHERE attribute(span_attributes, 'http.response.status_code') IS NOT NULL GROUP BY 1 ORDER BY 1",
+   "duckdb": "SELECT COALESCE(span_attributes['http.response.status_code'], CAST(span_attributes_int['http.response.status_code'] AS VARCHAR), CAST(span_attributes_double['http.response.status_code'] AS VARCHAR), CAST(span_attributes_bool['http.response.status_code'] AS VARCHAR)) AS status, count(*) AS n FROM {T} WHERE COALESCE(span_attributes['http.response.status_code'], CAST(span_attributes_int['http.response.status_code'] AS VARCHAR), CAST(span_attributes_double['http.response.status_code'] AS VARCHAR), CAST(span_attributes_bool['http.response.status_code'] AS VARCHAR)) IS NOT NULL GROUP BY 1 ORDER BY 1"
+ },
+ {
+   "id": "T13",
+   "name": "any_user",
+   "what": "One user's id, whichever type it was sent as: it was sent as a string.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE attribute(span_attributes, 'user.id') = 'u-1156592'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE COALESCE(span_attributes['user.id'], CAST(span_attributes_int['user.id'] AS VARCHAR), CAST(span_attributes_double['user.id'] AS VARCHAR), CAST(span_attributes_bool['user.id'] AS VARCHAR)) = 'u-1156592'"
+ },
+ {
+   "id": "T14",
+   "name": "any_status_in_time",
+   "what": "One status code of either type within five minutes.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE attribute(span_attributes, 'http.response.status_code') = '500' AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:10:30'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE COALESCE(span_attributes['http.response.status_code'], CAST(span_attributes_int['http.response.status_code'] AS VARCHAR), CAST(span_attributes_double['http.response.status_code'] AS VARCHAR), CAST(span_attributes_bool['http.response.status_code'] AS VARCHAR)) = '500' AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:10:30'"
+ },
+ {
+   "id": "T15",
+   "name": "one_pid",
+   "what": "The spans of the processes with one pid: a whole number of the resource.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes_int['process.pid'] = 17",
+   "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes_int['process.pid'] = 17"
+ },
+ {
+   "id": "T16",
+   "name": "restarted",
+   "what": "Spans by service, of containers that have restarted.",
+   "sql": "SELECT service_name, count(*) AS n FROM spans WHERE resource_attributes_int['k8s.container.restart_count'] > 0 GROUP BY 1 ORDER BY n DESC, service_name LIMIT 20",
+   "duckdb": "SELECT service_name, count(*) AS n FROM {T} WHERE resource_attributes_int['k8s.container.restart_count'] > 0 GROUP BY 1 ORDER BY n DESC, service_name LIMIT 20"
+ },
+ {
+   "id": "T17",
+   "name": "cpu_limit",
+   "what": "The spans of the processes with one limit: a decimal of the resource.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes_double['process.cpu.limit'] = 0.25",
+   "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes_double['process.cpu.limit'] = 0.25"
+ },
+ {
+   "id": "T18",
+   "name": "spot",
+   "what": "The spans from spot nodes: a boolean of the resource.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes_bool['k8s.node.spot'] = true",
+   "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes_bool['k8s.node.spot'] = true"
+ },
+ {
+   "id": "T19",
+   "name": "not_spot",
+   "what": "The spans from nodes that are not spot nodes.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes_bool['k8s.node.spot'] = false",
+   "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes_bool['k8s.node.spot'] = false"
+ },
+ {
+   "id": "T20",
+   "name": "any_spot",
+   "what": "The spans from spot nodes, whichever type it was sent as.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE attribute(resource_attributes, 'k8s.node.spot') = 'true'",
+   "duckdb": "SELECT count(*) FROM {T} WHERE COALESCE(resource_attributes['k8s.node.spot'], CAST(resource_attributes_int['k8s.node.spot'] AS VARCHAR), CAST(resource_attributes_double['k8s.node.spot'] AS VARCHAR), CAST(resource_attributes_bool['k8s.node.spot'] AS VARCHAR)) = 'true'"
+ },
+ {
+   "id": "T21",
+   "name": "pid_status",
+   "what": "One pid's spans with one status code: a number of the resource and one of the span.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes_int['process.pid'] = 17 AND span_attributes_int['http.response.status_code'] = 500",
+   "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes_int['process.pid'] = 17 AND span_attributes_int['http.response.status_code'] = 500"
+ },
+ {
+   "id": "T22",
+   "name": "by_build",
+   "what": "Spans by the build of their scope: a whole number of the scope.",
+   "sql": "SELECT scope_attributes_int['build'] AS build, count(*) AS n FROM spans GROUP BY 1 ORDER BY 1",
+   "duckdb": "SELECT scope_attributes_int['build'] AS build, count(*) AS n FROM {T} GROUP BY 1 ORDER BY 1"
+ },
+ {
+   "id": "T23",
+   "name": "one_build",
+   "what": "The spans of one build.",
+   "sql": "SELECT count(*) AS n FROM spans WHERE scope_attributes_int['build'] = 1003",
+   "duckdb": "SELECT count(*) FROM {T} WHERE scope_attributes_int['build'] = 1003"
+ }
+]

@@ -1,0 +1,638 @@
+{
+ "source": "the benchmark repository's trials (trials/records), one run of three rounds an engine, each on a machine of its own with its table in S3",
+ "protocol": "Each query: the engine's process stopped, the host page cache dropped, the engine started and ready, then one cold request and five warm ones; three rounds. Medians of the 3 cold and of the 15 warm requests.",
+ "engines": [
+  {
+   "engine": "ClickHouse 26.10.2.103",
+   "machine": "m8gd.4xlarge",
+   "record": "hard-1b-clickhouse.json",
+   "source": "siglake-benchmarks trials/hard (run cmpc1b, 2026-12-17): the table set up by SearchBench's clickhouse adapter at commit 1c980fe with the settings of its published Hippodrome run, loaded with the hard corpus",
+   "rows": 1000000000,
+   "load": {
+    "searchable_seconds": 460.4,
+    "rows_per_second": 2172054,
+    "live_bytes": 106014749010
+   },
+   "queries": [
+    {
+     "id": "H01",
+     "name": "all_rows",
+     "status": "passed",
+     "cold_ms": 18.4,
+     "warm_ms": 2.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H02",
+     "name": "scattered_word",
+     "status": "passed",
+     "cold_ms": 268.1,
+     "warm_ms": 103.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H03",
+     "name": "clustered_word",
+     "status": "passed",
+     "cold_ms": 221.5,
+     "warm_ms": 100.8,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H04",
+     "name": "exact_phrase",
+     "status": "passed",
+     "cold_ms": 1222.4,
+     "warm_ms": 595.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H05",
+     "name": "hot_tenant_scattered",
+     "status": "passed",
+     "cold_ms": 2354.0,
+     "warm_ms": 1949.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H06",
+     "name": "archived_hour",
+     "status": "passed",
+     "cold_ms": 2812.2,
+     "warm_ms": 2693.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H07",
+     "name": "recent_hour",
+     "status": "passed",
+     "cold_ms": 2531.8,
+     "warm_ms": 2281.8,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H08",
+     "name": "archived_tenant_day",
+     "status": "passed",
+     "cold_ms": 4741.4,
+     "warm_ms": 4287.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H09",
+     "name": "recent_tenant_day",
+     "status": "passed",
+     "cold_ms": 4711.6,
+     "warm_ms": 4284.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H10",
+     "name": "historical_backfill",
+     "status": "passed",
+     "cold_ms": 3938.1,
+     "warm_ms": 3192.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H11",
+     "name": "last_day_phrase",
+     "status": "passed",
+     "cold_ms": 3253.7,
+     "warm_ms": 2727.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H12",
+     "name": "long_document_tail",
+     "status": "passed",
+     "cold_ms": 330.8,
+     "warm_ms": 118.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H13",
+     "name": "absent_word",
+     "status": "passed",
+     "cold_ms": 247.7,
+     "warm_ms": 105.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H14",
+     "name": "distinct_tenants",
+     "status": "passed",
+     "cold_ms": 3430.7,
+     "warm_ms": 3186.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H15",
+     "name": "top_services",
+     "status": "passed",
+     "cold_ms": 451.4,
+     "warm_ms": 401.3,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H16",
+     "name": "latest_25",
+     "status": "passed",
+     "cold_ms": 2841.0,
+     "warm_ms": 2472.6,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    }
+   ]
+  },
+  {
+   "engine": "DuckDB 2.0.0 over Parquet",
+   "machine": "m8gd.4xlarge",
+   "record": "hard-1b-duckdb.json",
+   "source": "siglake-benchmarks trials/hard (run cmpd1b, 2026-12-17): the table set up by SearchBench's duckdb adapter at commit 1c980fe with the settings of its published Hippodrome run, loaded with the hard corpus",
+   "rows": 1000000000,
+   "load": {
+    "searchable_seconds": 1676.2,
+    "rows_per_second": 596600,
+    "live_bytes": 51606234893
+   },
+   "queries": [
+    {
+     "id": "H01",
+     "name": "all_rows",
+     "status": "passed",
+     "cold_ms": 427.2,
+     "warm_ms": 64.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H02",
+     "name": "scattered_word",
+     "status": "passed",
+     "cold_ms": 11541.7,
+     "warm_ms": 11067.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H03",
+     "name": "clustered_word",
+     "status": "passed",
+     "cold_ms": 10693.4,
+     "warm_ms": 10746.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H04",
+     "name": "exact_phrase",
+     "status": "passed",
+     "cold_ms": 11243.6,
+     "warm_ms": 10911.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H05",
+     "name": "hot_tenant_scattered",
+     "status": "passed",
+     "cold_ms": 22272.5,
+     "warm_ms": 21856.8,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H06",
+     "name": "archived_hour",
+     "status": "passed",
+     "cold_ms": 2754.5,
+     "warm_ms": 2231.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H07",
+     "name": "recent_hour",
+     "status": "passed",
+     "cold_ms": 2649.6,
+     "warm_ms": 2203.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H08",
+     "name": "archived_tenant_day",
+     "status": "passed",
+     "cold_ms": 15513.4,
+     "warm_ms": 16248.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H09",
+     "name": "recent_tenant_day",
+     "status": "passed",
+     "cold_ms": 16741.7,
+     "warm_ms": 17318.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H10",
+     "name": "historical_backfill",
+     "status": "passed",
+     "cold_ms": 13125.8,
+     "warm_ms": 11975.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H11",
+     "name": "last_day_phrase",
+     "status": "passed",
+     "cold_ms": 8404.9,
+     "warm_ms": 8192.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H12",
+     "name": "long_document_tail",
+     "status": "passed",
+     "cold_ms": 12714.1,
+     "warm_ms": 11875.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H13",
+     "name": "absent_word",
+     "status": "passed",
+     "cold_ms": 11862.9,
+     "warm_ms": 11647.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H14",
+     "name": "distinct_tenants",
+     "status": "passed",
+     "cold_ms": 5928.6,
+     "warm_ms": 3814.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H15",
+     "name": "top_services",
+     "status": "passed",
+     "cold_ms": 5470.4,
+     "warm_ms": 4075.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H16",
+     "name": "latest_25",
+     "status": "passed",
+     "cold_ms": 3522.7,
+     "warm_ms": 2919.8,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    }
+   ]
+  },
+  {
+   "engine": "OpenSearch 3.8.0",
+   "machine": "m8gd.4xlarge",
+   "record": "hard-1b-opensearch.json",
+   "source": "siglake-benchmarks trials/hard (run cmpo1b, 2026-12-17): the table set up by SearchBench's opensearch adapter at commit 1c980fe with the settings of its published Hippodrome run, loaded with the hard corpus",
+   "rows": 1000000000,
+   "load": {
+    "searchable_seconds": 10421.8,
+    "rows_per_second": 95953,
+    "live_bytes": 129336720591
+   },
+   "queries": [
+    {
+     "id": "H01",
+     "name": "all_rows",
+     "status": "passed",
+     "cold_ms": 119.1,
+     "warm_ms": 20.3,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H02",
+     "name": "scattered_word",
+     "status": "passed",
+     "cold_ms": 1113.1,
+     "warm_ms": 22.3,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H03",
+     "name": "clustered_word",
+     "status": "passed",
+     "cold_ms": 1126.8,
+     "warm_ms": 21.0,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H04",
+     "name": "exact_phrase",
+     "status": "passed",
+     "cold_ms": 1916.1,
+     "warm_ms": 203.0,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H05",
+     "name": "hot_tenant_scattered",
+     "status": "passed",
+     "cold_ms": 7328.6,
+     "warm_ms": 28.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H06",
+     "name": "archived_hour",
+     "status": "passed",
+     "cold_ms": 772.7,
+     "warm_ms": 22.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H07",
+     "name": "recent_hour",
+     "status": "passed",
+     "cold_ms": 897.2,
+     "warm_ms": 22.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H08",
+     "name": "archived_tenant_day",
+     "status": "passed",
+     "cold_ms": 5577.1,
+     "warm_ms": 115.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H09",
+     "name": "recent_tenant_day",
+     "status": "passed",
+     "cold_ms": 5350.5,
+     "warm_ms": 110.8,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H10",
+     "name": "historical_backfill",
+     "status": "passed",
+     "cold_ms": 27371.2,
+     "warm_ms": 123.8,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H11",
+     "name": "last_day_phrase",
+     "status": "passed",
+     "cold_ms": 3301.2,
+     "warm_ms": 157.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H12",
+     "name": "long_document_tail",
+     "status": "passed",
+     "cold_ms": 1105.8,
+     "warm_ms": 22.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H13",
+     "name": "absent_word",
+     "status": "passed",
+     "cold_ms": 699.4,
+     "warm_ms": 22.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H14",
+     "name": "distinct_tenants",
+     "status": "passed",
+     "cold_ms": 8475.2,
+     "warm_ms": 2797.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H15",
+     "name": "top_services",
+     "status": "passed",
+     "cold_ms": 2275.5,
+     "warm_ms": 127.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H16",
+     "name": "latest_25",
+     "status": "unsupported",
+     "cold_ms": null,
+     "warm_ms": null,
+     "answers_equal_to_oracle": null,
+     "requests": null
+    }
+   ]
+  },
+  {
+   "engine": "Quickwit 0.9.3",
+   "machine": "m8gd.4xlarge",
+   "record": "hard-1b-quickwit.json",
+   "source": "siglake-benchmarks trials/hard/quickwit.sh (run cmpq1b, 2026-12-18): the hard corpus's own harness (bench/hippodrome_stress scale_load*.py, scale_query_run.py) on the official release image quickwit/quickwit:0.9.3 (Apache-2.0)",
+   "rows": 1000000000,
+   "load": {
+    "searchable_seconds": 2172.7,
+    "rows_per_second": 460251,
+    "live_bytes": 95664969438
+   },
+   "queries": [
+    {
+     "id": "H01",
+     "name": "all_rows",
+     "status": "passed",
+     "cold_ms": 49.6,
+     "warm_ms": 1.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H02",
+     "name": "scattered_word",
+     "status": "passed",
+     "cold_ms": 516.9,
+     "warm_ms": 73.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H03",
+     "name": "clustered_word",
+     "status": "passed",
+     "cold_ms": 459.6,
+     "warm_ms": 83.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H04",
+     "name": "exact_phrase",
+     "status": "passed",
+     "cold_ms": 518.0,
+     "warm_ms": 104.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H05",
+     "name": "hot_tenant_scattered",
+     "status": "passed",
+     "cold_ms": 1213.6,
+     "warm_ms": 996.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H06",
+     "name": "archived_hour",
+     "status": "passed",
+     "cold_ms": 2280.6,
+     "warm_ms": 1942.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H07",
+     "name": "recent_hour",
+     "status": "passed",
+     "cold_ms": 1137.3,
+     "warm_ms": 1043.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H08",
+     "name": "archived_tenant_day",
+     "status": "passed",
+     "cold_ms": 2558.6,
+     "warm_ms": 2401.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H09",
+     "name": "recent_tenant_day",
+     "status": "passed",
+     "cold_ms": 1203.6,
+     "warm_ms": 1098.0,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H10",
+     "name": "historical_backfill",
+     "status": "passed",
+     "cold_ms": 2255.1,
+     "warm_ms": 1873.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H11",
+     "name": "last_day_phrase",
+     "status": "passed",
+     "cold_ms": 1126.2,
+     "warm_ms": 1040.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H12",
+     "name": "long_document_tail",
+     "status": "passed",
+     "cold_ms": 295.9,
+     "warm_ms": 70.8,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H13",
+     "name": "absent_word",
+     "status": "passed",
+     "cold_ms": 239.3,
+     "warm_ms": 33.6,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H14",
+     "name": "distinct_tenants",
+     "status": "passed",
+     "cold_ms": 1354.0,
+     "warm_ms": 1031.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H15",
+     "name": "top_services",
+     "status": "passed",
+     "cold_ms": 1527.8,
+     "warm_ms": 1240.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H16",
+     "name": "latest_25",
+     "status": "passed",
+     "cold_ms": 3234.9,
+     "warm_ms": 3032.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    }
+   ]
+  }
+ ]
+}

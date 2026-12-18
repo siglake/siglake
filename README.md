@@ -1,123 +1,268 @@
 # Siglake
 
-**Open-source log and trace analytics on your object storage.**
+**OpenTelemetry logs, traces and metrics on your own object storage, with SQL.**
 
-Siglake collects telemetry through OpenTelemetry, stores it as Apache Parquet
-in Apache Iceberg tables, and lets you explore it with SQL. Built in Rust on
-DataFusion, it separates ingestion, compaction, and querying so each can scale
-independently.
+Siglake takes telemetry over OTLP, stores it as Apache Parquet in Apache
+Iceberg tables in your bucket, and answers SQL over it. As it ingests, it
+writes an index beside every data file: the words of each log line, the
+values of the columns and attributes you filter by, the spans of each trace.
+A search reads a few byte ranges from the store instead of scanning files.
 
-**Designed for agents.** Siglake gives agents direct access to telemetry through
-SQL, a command-line client, and a [read-only MCP server](integrations/mcp/README.md).
-Tools such as Claude and Codex can discover schemas, estimate query costs, and
-work with structured results to investigate incidents and answer operational
-questions.
+It is three programs that share nothing but the bucket and a Postgres
+catalog, so ingest, compaction and query run and scale apart:
 
-[Full-text SQL search](docs/FULL_TEXT_SEARCH.md) supports token, phrase and
-prefix predicates alongside structured filters. The reference describes the
-current analyzers, token limits and fresh-data visibility boundaries.
+| program | what it does | add more when |
+|---|---|---|
+| `siglake serve` | Takes OTLP over HTTP and gRPC on one port. Acknowledges a request once it is synced to a local write-ahead log, then writes Parquet and index files and commits them to the table. | senders need more throughput: any server takes any request |
+| `siglake compact` | Merges small files into large ones, expires old table versions, applies retention. | merges fall behind: compactors divide a workspace's tables among themselves |
+| `siglake-query serve` | Answers SQL over HTTP. Keeps nothing that is not in the store. | questions queue: readers are interchangeable |
 
-**An open stream for your detection pipelines.** Siglake's write-ahead log (WAL)
-is also a supported integration point. External services can consume sealed
-Arrow batches through the [Rust consumer interface](docs/CONSUMING_SEGMENTS.md),
-with durable cursors and at-least-once delivery. Build your own detectors,
-alerting pipelines, or routers alongside Siglake's storage pipeline.
+The tables are plain Iceberg, with no Siglake process needed to read them:
+pyiceberg opens one by its name through the same catalog, DuckDB by
+`iceberg_scan` of its metadata file, and both are what the checks here count
+rows with.
 
-[Documentation](https://docs.siglake.dev/) ·
-[Benchmarks](https://benchmarks.siglake.dev/) ·
-[Releases](https://github.com/siglake/siglake/releases) ·
-[Changelog](CHANGELOG.md)
+## How fast
 
-- **Use your existing collectors.** Ingest logs and traces over OTLP/HTTP or
-  OTLP/gRPC, or send logs through the Elasticsearch-compatible bulk API.
-- **Keep your data open.** Read committed Iceberg snapshots directly with
-  [DuckDB, Spark, Trino, and other compatible engines](https://docs.siglake.dev/guides/external-engines/).
-- **Run it on your infrastructure.** Start locally with Docker Compose, or
-  deploy on Kubernetes with Helm, the operator, and AWS deployment tooling.
+One 16-core Graviton machine (m8gd.4xlarge) writing to S3:
 
-## Try it locally
+| | Hippodrome logs, 1 billion rows | hard 90-day corpus, 1 billion rows | the same corpus, 10 billion rows |
+|---|---|---|---|
+| ingest, to a fully merged table | 5.53M rows/s (2,267 MiB/s of OTLP) | 3.07M rows/s (2,407 MiB/s) | 3.10M rows/s (2,430 MiB/s) |
+| stored, data and index together | 29.8 bytes a row | 54.1 bytes a row | 53.0 bytes a row |
+| benchmark questions: cold / warm / fully cached | 169 / 77 / 20 ms | 132 / 30 / 6.7 ms | 236 / 95 / 11.5 ms |
 
-You'll need Git, Bash, curl, and Docker with the Compose plugin. Clone the
-repository and start the local stack:
+Times are geometric means over a benchmark's questions: 57 for Hippodrome,
+16 operations for the hard corpus. Cold is the first ask of a reader that
+has just started; warm is asked again with data caches off; fully cached
+keeps everything. [docs/benchmarks.md](docs/benchmarks.md) has every
+question, the published figures of other systems they are set beside, the
+same release on an x86 machine, and the commands to run each benchmark
+again.
 
-```sh
-git clone https://github.com/siglake/siglake.git
-cd siglake
-scripts/up.sh
+## Try it
+
+One table of logs in a local directory. No bucket and no catalog:
+
+```bash
+siglake serve --sink file:///var/lib/siglake/logs --wal-dir /var/lib/siglake/wal &
+siglake-query serve --table logs=file:///var/lib/siglake/logs --listen 127.0.0.1:7280 &
 ```
 
-The first run builds the images from source, then starts the ingester,
-compactor, query server, PostgreSQL catalog, and MinIO object store.
+Send a record, as an OTLP exporter would or with `curl`:
 
-Send a log record over OTLP/HTTP:
-
-```sh
-curl -fsS http://localhost:8088/v1/logs \
-  -H 'Content-Type: application/json' \
-  --data-binary @- <<EOF
-{
+```bash
+curl -s localhost:4318/v1/logs -H 'content-type: application/json' -d '{
   "resourceLogs": [{
-    "scopeLogs": [{
-      "logRecords": [{
-        "timeUnixNano": "$(date +%s)000000000",
-        "severityText": "INFO",
-        "body": {"stringValue": "hello siglake"}
-      }]
-    }]
-  }]
-}
-EOF
+    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "cart"}}]},
+    "scopeLogs": [{"logRecords": [{
+      "timeUnixNano": "'"$(date +%s)"'000000000", "severityNumber": 17, "severityText": "ERROR",
+      "body": {"stringValue": "charge failed: card declined"},
+      "attributes": [{"key": "http.response.status_code", "value": {"intValue": "402"}}],
+      "traceId": "4bf92f3577b34da6a3ce929d0e0e4736", "spanId": "00f067aa0ba902b7"}]}]}]}'
 ```
 
-Query it with SQL:
+Ask for it. A record sent by itself can be asked ten seconds after it is
+acknowledged: a server holds rows up to five seconds before it writes their
+file, and commits every five (`--max-batch-age-secs`,
+`--commit-interval-secs`).
 
-```sh
-curl -fsS http://localhost:8089/api/v1/sql \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"SELECT timestamp, raw FROM events ORDER BY timestamp DESC LIMIT 10"}'
+```bash
+curl -s localhost:7280/api/v1/sql -H 'content-type: application/json' -d '{
+  "query": "select timestamp, service_name, body, log_attributes_int from logs where word_terms(body, '\''declined'\'')"}'
 ```
 
-Events become queryable asynchronously; if the first query returns no rows,
-try it again shortly. The [quickstart guide](https://docs.siglake.dev/getting-started/quickstart/)
-covers sending more data and exploring it.
-
-Stop the local stack while keeping its data:
-
-```sh
-scripts/down.sh --keep-volumes
+```json
+{"columns": ["timestamp", "service_name", "body", "log_attributes_int"], "row_count": 1, "truncated": false,
+ "rows": [{"timestamp": "2026-12-17T16:43:13Z", "service_name": "cart", "body": "charge failed: card declined",
+           "log_attributes_int": {"http.response.status_code": 402}}]}
 ```
 
-## Deploy and connect
+## Run it
 
-- [Helm](https://docs.siglake.dev/operations/helm/) and the
-  [Kubernetes operator](https://docs.siglake.dev/operations/operator/)
-- [AWS deployment](deploy/aws/README.md)
-- [HTTP API](https://docs.siglake.dev/reference/http-api/)
-- [Claude and Codex via MCP](integrations/mcp/README.md)
-- [Grafana and Prometheus monitoring](https://docs.siglake.dev/operations/monitoring/)
+Logs, traces and metrics together need a Postgres database for the catalog
+and, for anything but a trial, a bucket:
 
-## Benchmarks
+```bash
+export SIGLAKE_CATALOG=postgres://user:password@host/database
+ROOT=s3://my-bucket/tables
 
-See [benchmarks.siglake.dev](https://benchmarks.siglake.dev/) for query results,
-engine comparisons, and resource measurements. The
-[methodology](https://benchmarks.siglake.dev/methodology.html) explains datasets,
-hardware, cache settings, and comparison limits so you can evaluate the results
-in context.
+# A workspace is three tables: acme.logs, acme.traces, acme.metrics.
+siglake make-workspace acme --tables-root $ROOT
 
-## Learn more and contribute
+siglake serve --sink null --tables-root $ROOT --compactor --wal-dir /var/lib/siglake/wal &
+siglake compact --all-namespaces --listen 0.0.0.0:9090 &
+siglake-query serve --listen 0.0.0.0:7280 &
+```
 
-The [architecture guide](docs/ARCHITECTURE.md) explains how ingestion, the
-write-ahead log, Iceberg storage, and distributed queries fit together.
-[Design notes](docs/) cover individual subsystems, and
-[scope and limitations](docs/LIMITATIONS.md) describe supported behavior and
-tradeoffs.
+Point any OTLP exporter at port 4318, over HTTP (protobuf or JSON) or gRPC,
+with one header that names the workspace. In an OpenTelemetry Collector:
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) to build from source or submit a change,
-[SECURITY.md](SECURITY.md) to report a vulnerability, and the
-[code of conduct](CODE_OF_CONDUCT.md) for community guidelines.
+```yaml
+exporters:
+  otlphttp:
+    endpoint: http://siglake:4318
+    headers:
+      siglake-workspace: acme
+```
+
+With no header, rows go to the workspace `default`. The Collector's
+OTLP/HTTP exporter as protobuf and as JSON, with gzip and with zstd, and
+its OTLP/gRPC exporter have each been checked against the server
+([docs/otlp-endpoint.md](docs/otlp-endpoint.md)).
+
+On Kubernetes, `deploy/k8s` is a kustomize base with components for several
+tables, tokens and autoscaling by each program's own measure, and an overlay
+for AWS. [docs/running.md](docs/running.md) covers it, along with what each
+program needs, every setting that matters and what it costs, memory, tokens,
+retention, and what happens when the catalog or the store is away.
+
+## Asking questions
+
+`POST /api/v1/sql` with `{"query": "..."}`. The SQL is DataFusion's, read
+only.
+
+```sql
+-- Full-text search, answered from the index: words, any of, prefix, pattern, phrase.
+select timestamp, service_name, body from acme.logs
+where word_terms(body, 'connection refused') and timestamp > now() - interval '1 hour'
+order by timestamp_ns desc limit 50;
+
+-- Attributes are maps. A value keeps the type it was sent as.
+select count(*) from acme.traces
+where resource_attributes['service.name'] = 'checkout'
+  and span_attributes_int['http.response.status_code'] >= 500;
+
+-- A trace by its id.
+select span_name, service_name, duration_ns from acme.traces
+where trace_id = X'4bf92f3577b34da6a3ce929d0e0e4736' order by timestamp_ns;
+
+-- Metrics are a row a data point.
+select metric_name, avg(value_double) from acme.metrics
+where metric_type = 'gauge' and timestamp > now() - interval '5 minutes' group by 1;
+```
+
+[docs/sql-endpoint.md](docs/sql-endpoint.md) is the endpoint's contract:
+the answer whole or streamed a line at a time, limits on time, rows and
+memory, and a machine-readable kind for every reply that is not an answer.
+
+## For agents
+
+Everything an agent needs is over HTTP on the reader, and nothing it can
+send changes data.
+
+1. **Find the tables.** `GET /api/v1/tables` lists what may be asked:
+   `{"tables": [{"name": "acme.logs", "workspace": "acme", "table": "logs"}, ...]}`.
+   `information_schema` and `SHOW` are off.
+2. **Read a table's columns.** `{"query": "describe acme.logs"}` answers a
+   row a column, with its type as SQL meets it (`Utf8`, `Int64`,
+   `Map(Utf8, Int64)`). Every
+   table has `timestamp`, `timestamp_ns`, `service_name`,
+   `resource_attributes` and `scope_attributes`. Logs add `body`,
+   `severity_text`, `severity_number`, `trace_id`, `span_id`,
+   `log_attributes`. Traces add `trace_id`, `span_id`, `parent_span_id`,
+   `span_name`, `span_kind`, `duration_ns`, `status_code`,
+   `span_attributes`, `events`, `links`. Metrics add `metric_name`,
+   `metric_type`, `value_int`, `value_double`, the histogram columns and
+   `point_attributes`.
+3. **Bound every question.** Give a time range
+   (`timestamp > now() - interval '15 minutes'`), a `limit`, and in the
+   request `"max_rows"` and `"timeout_ms"`. An answer cut short says
+   `"truncated": true`.
+4. **Search text with the word functions**, not `LIKE`:
+   `word_terms(body, 'failed order')`, `word_any`, `word_prefix`,
+   `word_pattern`, `word_phrase`. They are answered from the index; `LIKE`
+   reads every row in range.
+5. **Read attribute values by their type.** A number sent as a number is in
+   `span_attributes_int['http.response.status_code']`, not in
+   `span_attributes[...]`. When the type is unknown,
+   `attribute(span_attributes, 'http.response.status_code')` reads the key
+   from whichever map holds it, as text.
+6. **Check cost before a large question.** `POST /api/v1/explain` takes the
+   same body, returns the plan and reads no rows. Every answer's `stats`
+   says how long it took and what was read from the store.
+7. **Act on the `kind` of a refusal**, not its words:
+
+   | status | `kind` | do |
+   |---|---|---|
+   | 400 | `question` | fix the SQL: the message names the table or column |
+   | 401, 403 | `token` | the token is missing or not for that workspace |
+   | 503 | `busy`, `catalog`, `store` | ask again after `Retry-After` |
+   | 504 | `time` | narrow the time range or the columns |
+   | 507 | `memory` | narrow the question: fewer groups, fewer rows sorted |
+
+Three things that surprise: `trace_id` and `span_id` come back as lowercase
+hex and are compared as `X'...'`; a column a row has no value of is left out
+of that row, not sent as `null`; and `timestamp_ns` is larger than a JSON
+number holds exactly in some languages, so sort by it and read `timestamp`.
+
+To send a test record, use the `curl` under [Try it](#try-it).
+
+## What 1.0 is, and is not
+
+1.0 is a new codebase. Nothing of Siglake 0.x is kept compatible: not its
+tables, endpoints, settings or upgrade path. The 0.x source is at the tag
+`v0.5.0`.
+
+Measured and supported today:
+
+- Linux on arm64 and on x86-64 (processors of the level `x86-64-v3`: Intel
+  since Haswell, AMD since Excavator), against Amazon S3; the figures above are
+  Graviton's. `file://` is there for a trial on one machine. Other stores
+  have not been run.
+- Delivery is at least once: what is acknowledged is in the table, and a
+  request re-sent after a crash may be there twice.
+- Rows leave a table by retention only. There is no delete by query yet.
+
+Not in 1.0, from 0.x: the MCP server and the command-line client, which
+come back in 1.0.1, a live tail, planned for 1.0.2, and further out the
+events table and the SigNoz integration, reading the write-ahead log from
+outside, Elasticsearch bulk ingest, the Jaeger API, managed indexes, SQL
+jobs and the audit table, OIDC, bulk import of Parquet, the operator and
+the Helm chart. [CHANGELOG.md](CHANGELOG.md) keeps the list of what is
+planned and for which release.
+
+## Building
+
+Two programs, each with its own lock file; the reader is in `query/`:
+
+```bash
+cargo build --release --locked && cargo test --release --locked
+(cd query && cargo build --release --locked && cargo test --release --locked)
+docker build -f deploy/Dockerfile -t siglake:dev .
+```
+
+Some tests want a Postgres to try the catalog against and are skipped
+without one (`SIGLAKE_TEST_CATALOG`). `scripts/readme_check.py` tries what
+this page shows against a build: the commands, the record, every question
+and each step under [For agents](#for-agents).
+
+| path | what |
+|---|---|
+| `src/` | `siglake`: ingest, the indexes, merges, compaction, the catalog |
+| `query/` | `siglake-query`: the reader |
+| `deploy/` | the image and the Kubernetes manifests |
+| `docs/` | running it, the two endpoints' contracts, the benchmarks |
+| `bench/` | the benchmarks' questions and the published figures they are set beside |
+| `scripts/` | the checks and measurements the docs name, as they were run |
+
+## Releases
+
+A release is a tag `v<version>` on a commit whose packages say that version
+(`scripts/set_version.py`) and whose changelog has its entry. The tag starts
+`.github/workflows/publish.yml`, which builds the image for arm64 and for
+x86-64, each on a machine of its own kind, and pushes them to
+`ghcr.io/siglake/siglake:<version>`: one name, and a machine pulls its own.
+It then publishes the release on GitHub, with the changelog's entry as its
+notes and the image's two programs as a tarball for each architecture, for
+a machine without containers. A version with a suffix (`1.0.0-rc.1`) is a
+pre-release and goes the same way.
+Before a tag, the commit is built, tested, run end to end from its image
+and measured on the project's test machines (`scripts/release_node.sh`,
+`scripts/image_check.sh`, `scripts/release_bench.sh`).
+
+1.0.0 is not yet released. Until it is, build the image as above.
 
 ## License
 
-[Apache License 2.0](LICENSE). Vendored dependencies retain their upstream
-licenses and notices; see [third_party/README.md](third_party/README.md) and
-[NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE).

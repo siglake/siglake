@@ -1,0 +1,272 @@
+//! The text search functions, as SQL sees them.
+//!
+//! A table scan answers them from the index where it can, and then these are
+//! never called. They run for rows the index could not decide: a phrase, a
+//! word shorter than the index keeps, or a table without an index.
+
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
+use arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature, Volatility};
+
+use crate::text::{Text, ATTRIBUTE, FUNCTIONS};
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct TextFunction {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl TextFunction {
+    fn new(name: &'static str) -> Self {
+        TextFunction { name, signature: Signature::any(2, Volatility::Immutable) }
+    }
+}
+
+/// Every text search function, and the one that reads an attribute
+/// whichever type it was sent as.
+pub fn all() -> Vec<ScalarUDF> {
+    FUNCTIONS.iter().map(|name| ScalarUDF::new_from_impl(TextFunction::new(name))).chain([attribute()]).collect()
+}
+
+/// `attribute(map, 'key')`: the value a row holds under `key` among the
+/// attributes of `map`, as text, whichever type it was sent as. `map` is a
+/// table's own column of attributes (`span_attributes`,
+/// `resource_attributes`, and so on); a value sent as a string is read from
+/// it, and one sent as a whole number, a decimal or a boolean from the map
+/// of its type beside it ([`siglake::batch::TYPED_ENDINGS`]) and written as
+/// text: `500`, `0.25`, `true`. A row that holds the key under several
+/// types gives the string, then the whole number, the decimal, the
+/// boolean. Null where the row holds no such key.
+///
+/// The function is given the map alone, and [`AttributeMaps`] gives it the
+/// three beside it where the question reads the table.
+pub fn attribute() -> ScalarUDF {
+    ScalarUDF::new_from_impl(AttributeFunction { signature: Signature::one_of(vec![TypeSignature::Any(2), TypeSignature::Any(5)], Volatility::Immutable) })
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct AttributeFunction {
+    signature: Signature,
+}
+
+/// For each row of `map`, the entry that holds its value under `key`: the
+/// first with a value. `None` for every row of an array that is no map of
+/// string keys, which is what stands for a column a table's files lack.
+fn entries_under(map: &ArrayRef, key: &str) -> Vec<Option<usize>> {
+    let rows = map.len();
+    let Some(map) = map.as_map_opt() else { return vec![None; rows] };
+    if map.values().is_empty() {
+        return vec![None; rows];
+    }
+    // A table's keys are strings as these are; those of a map a question
+    // makes itself may be strings of another kind.
+    let cast;
+    let keys = match map.keys().as_string_opt::<i32>() {
+        Some(keys) => keys,
+        None => match arrow::compute::cast(map.keys(), &DataType::Utf8) {
+            Ok(keys) => {
+                cast = keys;
+                cast.as_string::<i32>()
+            }
+            Err(_) => return vec![None; rows],
+        },
+    };
+    let (offsets, values, key) = (map.value_offsets(), map.values(), key.as_bytes());
+    (0..rows)
+        .map(|row| {
+            if map.is_null(row) {
+                return None;
+            }
+            (offsets[row] as usize..offsets[row + 1] as usize).find(|&entry| keys.value(entry).as_bytes() == key && values.is_valid(entry))
+        })
+        .collect()
+}
+
+impl ScalarUDFImpl for AttributeFunction {
+    fn name(&self) -> &str {
+        ATTRIBUTE
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let rows = args.number_rows;
+        let Some((key, maps)) = args.args.split_last() else { return Err(DataFusionError::Plan(format!("{ATTRIBUTE}: a map of attributes and a key"))) };
+        let key = match key {
+            ColumnarValue::Scalar(key) => literal_string(key),
+            ColumnarValue::Array(_) => None,
+        }
+        .ok_or_else(|| DataFusionError::Plan(format!("{ATTRIBUTE}: the key must be a string literal")))?;
+        // The map alone: the three beside it were not in reach where the
+        // function was written, and half an answer is none.
+        let [strings, ints, doubles, bools] = maps else {
+            return Err(DataFusionError::Plan(format!(
+                "{ATTRIBUTE}: its first argument is to be a table's own column of attributes, where the table is read: in the WHERE, SELECT or GROUP BY of the query that names the table"
+            )));
+        };
+        let arrays = [strings, ints, doubles, bools].map(|map| map.to_array(rows));
+        let [strings, ints, doubles, bools] = arrays;
+        let (strings, ints, doubles, bools) = (strings?, ints?, doubles?, bools?);
+        let found = [&strings, &ints, &doubles, &bools].map(|map| entries_under(map, key));
+        // The values of each map, as the type its name says: a table's are.
+        let values = |map: &ArrayRef, of: &DataType| map.as_map_opt().and_then(|map| arrow::compute::cast(map.values(), of).ok());
+        let texts = values(&strings, &DataType::Utf8).map(|values| values.as_string::<i32>().clone());
+        let numbers = values(&ints, &DataType::Int64).map(|values| values.as_primitive::<arrow::datatypes::Int64Type>().clone());
+        let decimals = values(&doubles, &DataType::Float64).map(|values| values.as_primitive::<arrow::datatypes::Float64Type>().clone());
+        let truths = values(&bools, &DataType::Boolean).map(|values| values.as_boolean().clone());
+        let mut out = arrow::array::StringBuilder::with_capacity(rows, rows * 8);
+        for row in 0..rows {
+            match (found[0][row].zip(texts.as_ref()), found[1][row].zip(numbers.as_ref()), found[2][row].zip(decimals.as_ref()), found[3][row].zip(truths.as_ref())) {
+                (Some((entry, texts)), ..) => out.append_value(texts.value(entry)),
+                (None, Some((entry, numbers)), ..) => out.append_value(siglake::index::int_text(numbers.value(entry))),
+                (None, None, Some((entry, decimals)), _) => out.append_value(siglake::index::double_text(decimals.value(entry))),
+                (None, None, None, Some((entry, truths))) => out.append_value(siglake::index::bool_text(truths.value(entry))),
+                (None, None, None, None) => out.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(out.finish())))
+    }
+}
+
+/// Gives [`attribute`] the maps of typed values that stand beside the map
+/// it was written with, where the question reads a table that has them:
+/// `attribute(span_attributes, 'k')` becomes the function of the four maps
+/// and the key.
+#[derive(Debug)]
+pub struct AttributeMaps;
+
+impl datafusion::logical_expr::expr_rewriter::FunctionRewrite for AttributeMaps {
+    fn name(&self) -> &str {
+        "attribute_maps"
+    }
+
+    fn rewrite(&self, expr: datafusion::logical_expr::Expr, schema: &datafusion::common::DFSchema, _config: &datafusion::config::ConfigOptions) -> Result<datafusion::common::tree_node::Transformed<datafusion::logical_expr::Expr>> {
+        use datafusion::common::tree_node::Transformed;
+        use datafusion::logical_expr::Expr;
+        let Expr::ScalarFunction(call) = &expr else { return Ok(Transformed::no(expr)) };
+        let (ATTRIBUTE, [Expr::Column(map), key]) = (call.func.name(), call.args.as_slice()) else { return Ok(Transformed::no(expr)) };
+        let beside: Vec<Expr> = siglake::batch::typed_names(&map.name)
+            .into_iter()
+            .map(|name| datafusion::common::Column::new(map.relation.clone(), name))
+            .filter(|column| schema.has_column(column))
+            .map(Expr::Column)
+            .collect();
+        if beside.len() != 3 {
+            return Ok(Transformed::no(expr));
+        }
+        let args: Vec<Expr> = [Expr::Column(map.clone())].into_iter().chain(beside).chain([key.clone()]).collect();
+        Ok(Transformed::yes(Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(call.func.clone(), args))))
+    }
+}
+
+/// The string a literal argument holds.
+pub fn literal_string(value: &ScalarValue) -> Option<&str> {
+    match value {
+        ScalarValue::Utf8(Some(s)) | ScalarValue::LargeUtf8(Some(s)) | ScalarValue::Utf8View(Some(s)) => Some(s),
+        _ => None,
+    }
+}
+
+fn matches(text: &Text, rows: &ArrayRef) -> Result<BooleanArray> {
+    fn each<'a>(text: &Text, rows: impl Iterator<Item = Option<&'a str>>) -> BooleanArray {
+        // A row without text matches nothing.
+        rows.map(|row| Some(row.is_some_and(|row| text.matches(row.as_bytes())))).collect()
+    }
+    match rows.data_type() {
+        DataType::Utf8 => Ok(each(text, rows.as_string::<i32>().iter())),
+        DataType::LargeUtf8 => Ok(each(text, rows.as_string::<i64>().iter())),
+        DataType::Utf8View => Ok(each(text, rows.as_string_view().iter())),
+        other => Err(DataFusionError::Plan(format!("text search needs a string column, got {other}"))),
+    }
+}
+
+impl ScalarUDFImpl for TextFunction {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let ColumnarValue::Scalar(argument) = &args.args[1] else {
+            return Err(DataFusionError::Plan(format!("{}: the second argument must be a string literal", self.name)));
+        };
+        let argument = literal_string(argument).ok_or_else(|| DataFusionError::Plan(format!("{}: the second argument must be a string literal", self.name)))?;
+        let text = Text::parse(self.name, argument)?;
+        match &args.args[0] {
+            ColumnarValue::Array(rows) => Ok(ColumnarValue::Array(Arc::new(matches(&text, rows)?))),
+            ColumnarValue::Scalar(row) => {
+                let hit = literal_string(row).is_some_and(|row| text.matches(row.as_bytes()));
+                Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(hit))))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Rows a question makes itself, with the four maps a table of spans
+    /// keeps a span's attributes in.
+    const SPANS: &str = "WITH spans AS (\
+        SELECT 1 AS i, map(['http.method', 'n'], ['GET', '7']) AS span_attributes, map(['http.status'], [500]) AS span_attributes_int, \
+               map(['ratio'], [0.25]) AS span_attributes_double, map(['ok'], [true]) AS span_attributes_bool \
+        UNION ALL \
+        SELECT 2, map(['http.status'], ['200']), map(['n', 'http.status'], [7, 204]), map(['whole'], [2.0]), map(['ok'], [false]))";
+
+    async fn asked(sql: &str) -> anyhow::Result<String> {
+        let engine = crate::Engine::with_catalog(&[], &crate::Options::default(), None)?;
+        engine.run(&format!("{SPANS} {sql}")).await?.to_json()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attribute_is_read_whichever_type_it_was_sent_as() {
+        // A string as it is, a number and a boolean as text; a key held
+        // under two types gives the string; and a key no map holds, null.
+        let rows = asked(
+            "SELECT i, attribute(span_attributes, 'http.status') AS status, attribute(span_attributes, 'n') AS n, attribute(span_attributes, 'ratio') AS ratio, \
+             attribute(span_attributes, 'whole') AS whole, attribute(span_attributes, 'ok') AS ok, attribute(span_attributes, 'none') AS none FROM spans ORDER BY i",
+        )
+        .await
+        .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&rows).unwrap();
+        let rows = rows.as_array().or_else(|| rows["rows"].as_array()).expect("rows").clone();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let of = |row: usize, name: &str| rows[row][name].clone();
+        assert_eq!((of(0, "status"), of(0, "n"), of(0, "ratio"), of(0, "whole"), of(0, "ok"), of(0, "none")), ("500".into(), "7".into(), "0.25".into(), serde_json::Value::Null, "true".into(), serde_json::Value::Null));
+        assert_eq!((of(1, "status"), of(1, "n"), of(1, "ratio"), of(1, "whole"), of(1, "ok"), of(1, "none")), ("200".into(), "7".into(), serde_json::Value::Null, "2.0".into(), "false".into(), serde_json::Value::Null));
+
+        // Where it filters and where it groups.
+        let counted = |sql: &'static str| async move { asked(sql).await.unwrap() };
+        assert!(counted("SELECT count(*) AS n FROM spans WHERE attribute(span_attributes, 'http.status') = '500'").await.contains(r#""n":1"#));
+        assert!(counted("SELECT count(*) AS n FROM spans WHERE attribute(span_attributes, 'n') = '7'").await.contains(r#""n":2"#));
+        assert!(counted("SELECT count(*) AS n FROM spans WHERE attribute(span_attributes, 'http.status') IN ('200', '500') AND attribute(span_attributes, 'ok') = 'false'").await.contains(r#""n":1"#));
+        let grouped = counted("SELECT attribute(span_attributes, 'n') AS n, count(*) AS spans FROM spans GROUP BY 1").await;
+        assert!(grouped.contains(r#""spans":2"#), "{grouped}");
+        // As a number: the text cast, or the map of the type itself.
+        assert!(counted("SELECT sum(CAST(attribute(span_attributes, 'http.status') AS BIGINT)) AS n FROM spans").await.contains(r#""n":700"#));
+        assert!(counted("SELECT sum(span_attributes_int['http.status']) AS n FROM spans").await.contains(r#""n":704"#));
+
+        // Given a map that is not a table's own column where the table is
+        // read, it says so and gives no half of an answer.
+        let said = format!("{:#}", asked("SELECT attribute(m, 'n') FROM (SELECT span_attributes AS m FROM spans)").await.unwrap_err());
+        assert!(said.contains("a table's own column of attributes"), "{said}");
+        let said = format!("{:#}", asked("SELECT attribute(span_attributes, i) FROM spans").await.unwrap_err());
+        assert!(said.contains("string literal"), "{said}");
+    }
+}

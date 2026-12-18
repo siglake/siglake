@@ -1,0 +1,458 @@
+[
+ {
+  "id": "Q01",
+  "family": "count",
+  "description": "task=count filter=term freq=hi",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_term(Body, 'error');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_terms(\"Body\", 'error');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'error')"
+ },
+ {
+  "id": "Q02",
+  "family": "count",
+  "description": "task=count filter=term freq=lo",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_term(Body, 'payment');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_terms(\"Body\", 'payment');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'payment')"
+ },
+ {
+  "id": "Q03",
+  "family": "count",
+  "description": "task=count filter=and freq=hi (AND, 2 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_all(Body, ['failed', 'order']);",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_terms(\"Body\", 'failed order');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'failed order')"
+ },
+ {
+  "id": "Q04",
+  "family": "count",
+  "description": "task=count filter=and freq=hi (AND, 4 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_all(Body, ['failed', 'charge', 'card', 'cache']);",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_terms(\"Body\", 'failed charge card cache');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'failed charge card cache')"
+ },
+ {
+  "id": "Q05",
+  "family": "count",
+  "description": "task=count filter=and freq=lo (AND, 8 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_all(Body, ['failed', 'send', 'order', 'confirmation', 'email', 'service', 'expected', 'post']);",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_terms(\"Body\", 'failed send order confirmation email service expected post');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'failed send order confirmation email service expected post')"
+ },
+ {
+  "id": "Q06",
+  "family": "count",
+  "description": "task=count filter=or freq=hi (OR, 2 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_any(Body, ['error', 'failed']);",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_any(\"Body\", 'error failed');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'error failed')"
+ },
+ {
+  "id": "Q07",
+  "family": "count",
+  "description": "task=count filter=or freq=hi (OR, 4 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_any(Body, ['connection', 'request', 'conversion', 'post']);",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_any(\"Body\", 'connection request conversion post');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'connection request conversion post')"
+ },
+ {
+  "id": "Q08",
+  "family": "count",
+  "description": "task=count filter=or freq=mid (OR, 8 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_any(Body, ['payment', 'exception', 'refused', 'send', 'confirmation', 'email', 'expected', 'deadline']);",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_any(\"Body\", 'payment exception refused send confirmation email expected deadline');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'payment exception refused send confirmation email expected deadline')"
+ },
+ {
+  "id": "Q09",
+  "family": "count",
+  "description": "task=count filter=or,minmatch freq=hi (>=2 of 4)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE (sb_all(Body, ['error', 'failed']) OR sb_all(Body, ['error', 'charge']) OR sb_all(Body, ['error', 'cache']) OR sb_all(Body, ['failed', 'charge']) OR sb_all(Body, ['failed', 'cache']) OR sb_all(Body, ['charge', 'cache']));",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE (word_terms(\"Body\", 'error failed') OR word_terms(\"Body\", 'error charge') OR word_terms(\"Body\", 'error cache') OR word_terms(\"Body\", 'failed charge') OR word_terms(\"Body\", 'failed cache') OR word_terms(\"Body\", 'charge cache'));",
+  "sql": "SELECT count(*) FROM hippo WHERE (word_terms(body, 'error failed') OR word_terms(body, 'error charge') OR word_terms(body, 'error cache') OR word_terms(body, 'failed charge') OR word_terms(body, 'failed cache') OR word_terms(body, 'charge cache'))"
+ },
+ {
+  "id": "Q10",
+  "family": "count",
+  "description": "task=count filter=phrase freq=mid (phrase, 2 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_phrase(Body, 'place order');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_phrase(\"Body\", 'place order');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'place order')"
+ },
+ {
+  "id": "Q11",
+  "family": "count",
+  "description": "task=count filter=phrase freq=mid (phrase, 4 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_phrase(Body, 'failed to place order');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_phrase(\"Body\", 'failed to place order');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'failed to place order')"
+ },
+ {
+  "id": "Q12",
+  "family": "count",
+  "description": "task=count filter=phrase freq=lo (phrase, 8 tokens)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_phrase(Body, 'post to email service expected 200 got 500');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_phrase(\"Body\", 'post to email service expected 200 got 500');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'post to email service expected 200 got 500')"
+ },
+ {
+  "id": "Q14",
+  "family": "count",
+  "description": "task=count filter=phrase,or freq=hi (phrase OR term)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_phrase(Body, 'failed to place order') OR sb_term(Body, 'charge');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_phrase(\"Body\", 'failed to place order') OR word_terms(\"Body\", 'charge');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'failed to place order') OR word_terms(body, 'charge')"
+ },
+ {
+  "id": "Q15",
+  "family": "count",
+  "description": "task=count filter=phrase,and freq=mid (phrase AND term)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_phrase(Body, 'failed to place order') AND sb_term(Body, 'charge');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_phrase(\"Body\", 'failed to place order') AND word_terms(\"Body\", 'charge');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'failed to place order') AND word_terms(body, 'charge')"
+ },
+ {
+  "id": "Q16",
+  "family": "count",
+  "description": "task=count filter=regexp freq=hi (charg.*)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_prefix(Body, 'charg');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_prefix(\"Body\", 'charg');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'charg')"
+ },
+ {
+  "id": "Q17",
+  "family": "count",
+  "description": "task=count filter=regexp freq=hi (ord.*)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_prefix(Body, 'ord');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_prefix(\"Body\", 'ord');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'ord')"
+ },
+ {
+  "id": "Q18",
+  "family": "count",
+  "description": "task=count filter=regexp freq=mid (conn.*)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_prefix(Body, 'conn');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_prefix(\"Body\", 'conn');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'conn')"
+ },
+ {
+  "id": "Q19",
+  "family": "count",
+  "description": "task=count filter=regexp freq=hi (single-char wildcard mid: c.che -> cache)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_has(Body, 'che') AND sb_token_re(Body, '[cC]' || sb_alnum() || '[cC][hH][eE]');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_pattern(\"Body\", 'c?che');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_pattern(body, 'c?che')"
+ },
+ {
+  "id": "Q20",
+  "family": "count",
+  "description": "task=count filter=prefix freq=mid (conn)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_prefix(Body, 'conn');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_prefix(\"Body\", 'conn');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'conn')"
+ },
+ {
+  "id": "Q21",
+  "family": "count",
+  "description": "task=count filter=prefix freq=hi (charg)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_prefix(Body, 'charg');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_prefix(\"Body\", 'charg');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'charg')"
+ },
+ {
+  "id": "Q25",
+  "family": "count",
+  "description": "task=count filter=like freq=mid (prefix wildcard conn%)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_prefix(Body, 'conn');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_prefix(\"Body\", 'conn');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'conn')"
+ },
+ {
+  "id": "Q26",
+  "family": "count",
+  "description": "task=count filter=like freq=hi (suffix wildcard %tion)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_suffix(Body, 'tion');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_pattern(\"Body\", '*tion');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_pattern(body, '*tion')"
+ },
+ {
+  "id": "Q27",
+  "family": "count",
+  "description": "task=count filter=like freq=mid (middle wildcard %nnec%)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_infix(Body, 'nnec');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_pattern(\"Body\", '*nnec*');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_pattern(body, '*nnec*')"
+ },
+ {
+  "id": "Q28",
+  "family": "count",
+  "description": "task=count filter=and,negation freq=hi (error but NOT cache)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_term(Body, 'error') AND NOT sb_term(Body, 'cache');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_terms(\"Body\", 'error') AND NOT word_terms(\"Body\", 'cache');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'error') AND NOT word_terms(body, 'cache')"
+ },
+ {
+  "id": "Q29",
+  "family": "count",
+  "description": "task=count filter=or,negation freq=hi (error/failed, excluding charge)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_any(Body, ['error', 'failed']) AND NOT sb_term(Body, 'charge');",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_any(\"Body\", 'error failed') AND NOT word_terms(\"Body\", 'charge');",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'error failed') AND NOT word_terms(body, 'charge')"
+ },
+ {
+  "id": "Q30",
+  "family": "count",
+  "description": "task=count filter=term,window freq=hi (term + Timestamp BETWEEN 6h)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_term(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00';",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_terms(\"Body\", 'error') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00';",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'error') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'"
+ },
+ {
+  "id": "Q31",
+  "family": "count",
+  "description": "task=count filter=and,window freq=hi (term + service + Timestamp BETWEEN 6h)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE ServiceName = 'frontend' AND sb_term(Body, 'failed') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00';",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE \"ServiceName\" = 'frontend' AND word_terms(\"Body\", 'failed') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00';",
+  "sql": "SELECT count(*) FROM hippo WHERE service_name = 'frontend' AND word_terms(body, 'failed') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'"
+ },
+ {
+  "id": "Q32",
+  "family": "count",
+  "description": "task=count filter=or,window freq=mid (8-token OR within a BETWEEN 6h window)",
+  "source_sql": "SELECT count() FROM otel_logs WHERE sb_any(Body, ['payment', 'exception', 'refused', 'send', 'confirmation', 'email', 'expected', 'deadline']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00';",
+  "siglake_sql": "SELECT count(*) FROM hippo WHERE word_any(\"Body\", 'payment exception refused send confirmation email expected deadline') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00';",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'payment exception refused send confirmation email expected deadline') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00'"
+ },
+ {
+  "id": "Q54",
+  "family": "group_by",
+  "description": "task=group_by filter=or freq=hi (key=SeverityText, ordered)",
+  "source_sql": "SELECT SeverityText, count() AS cnt FROM otel_logs WHERE sb_any(Body, ['error', 'failed']) GROUP BY SeverityText ORDER BY cnt DESC;",
+  "siglake_sql": "SELECT \"SeverityText\", count(*) AS cnt FROM hippo WHERE word_any(\"Body\", 'error failed') GROUP BY \"SeverityText\" ORDER BY cnt DESC;",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE word_any(body, 'error failed') GROUP BY severity_text ORDER BY cnt DESC"
+ },
+ {
+  "id": "Q55",
+  "family": "group_by",
+  "description": "task=group_by filter=term freq=hi (key=SeverityText, ordered)",
+  "source_sql": "SELECT SeverityText, count() AS cnt FROM otel_logs WHERE sb_term(Body, 'charge') GROUP BY SeverityText ORDER BY cnt DESC;",
+  "siglake_sql": "SELECT \"SeverityText\", count(*) AS cnt FROM hippo WHERE word_terms(\"Body\", 'charge') GROUP BY \"SeverityText\" ORDER BY cnt DESC;",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE word_terms(body, 'charge') GROUP BY severity_text ORDER BY cnt DESC"
+ },
+ {
+  "id": "Q56",
+  "family": "group_by",
+  "description": "task=group_by filter=and freq=hi (key=SeverityText, NO order by)",
+  "source_sql": "SELECT SeverityText, count() AS cnt FROM otel_logs WHERE sb_all(Body, ['failed', 'order']) GROUP BY SeverityText;",
+  "siglake_sql": "SELECT \"SeverityText\", count(*) AS cnt FROM hippo WHERE word_terms(\"Body\", 'failed order') GROUP BY \"SeverityText\";",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE word_terms(body, 'failed order') GROUP BY severity_text"
+ },
+ {
+  "id": "Q57",
+  "family": "group_by",
+  "description": "task=group_by filter=or freq=hi (key=ScopeName, top 20 ordered)",
+  "source_sql": "SELECT ScopeName, count() AS cnt FROM otel_logs WHERE sb_any(Body, ['error', 'failed']) GROUP BY ScopeName ORDER BY cnt DESC LIMIT 20;",
+  "siglake_sql": "SELECT \"ScopeName\", count(*) AS cnt FROM hippo WHERE word_any(\"Body\", 'error failed') GROUP BY \"ScopeName\" ORDER BY cnt DESC LIMIT 20;",
+  "sql": "SELECT scope_name, count(*) AS cnt FROM hippo WHERE word_any(body, 'error failed') GROUP BY scope_name ORDER BY cnt DESC LIMIT 20"
+ },
+ {
+  "id": "Q58",
+  "family": "group_by",
+  "description": "task=group_by filter=regexp freq=hi (key=ScopeName)",
+  "source_sql": "SELECT ScopeName, count() AS cnt FROM otel_logs WHERE sb_prefix(Body, 'charg') GROUP BY ScopeName ORDER BY cnt DESC LIMIT 20;",
+  "siglake_sql": "SELECT \"ScopeName\", count(*) AS cnt FROM hippo WHERE word_prefix(\"Body\", 'charg') GROUP BY \"ScopeName\" ORDER BY cnt DESC LIMIT 20;",
+  "sql": "SELECT scope_name, count(*) AS cnt FROM hippo WHERE word_prefix(body, 'charg') GROUP BY scope_name ORDER BY cnt DESC LIMIT 20"
+ },
+ {
+  "id": "Q60",
+  "family": "group_by",
+  "description": "task=group_by filter=or freq=hi (key=ScopeName, NO order by)",
+  "source_sql": "SELECT ScopeName, count() AS cnt FROM otel_logs WHERE sb_any(Body, ['error', 'failed']) GROUP BY ScopeName;",
+  "siglake_sql": "SELECT \"ScopeName\", count(*) AS cnt FROM hippo WHERE word_any(\"Body\", 'error failed') GROUP BY \"ScopeName\";",
+  "sql": "SELECT scope_name, count(*) AS cnt FROM hippo WHERE word_any(body, 'error failed') GROUP BY scope_name"
+ },
+ {
+  "id": "Q61",
+  "family": "group_by",
+  "description": "task=group_by filter=term freq=hi (key=minute)",
+  "source_sql": "SELECT make_timestamptz(epoch_ns(Timestamp) // 60000000000 * 60000000) AS minute, count() AS cnt FROM otel_logs WHERE sb_term(Body, 'error') GROUP BY minute ORDER BY minute;",
+  "siglake_sql": "SELECT date_trunc('minute', \"Timestamp\") AS minute, count(*) AS cnt FROM hippo WHERE word_terms(\"Body\", 'error') GROUP BY minute ORDER BY minute;",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_terms(body, 'error') GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "Q62",
+  "family": "group_by",
+  "description": "task=group_by filter=and freq=hi (key=minute)",
+  "source_sql": "SELECT make_timestamptz(epoch_ns(Timestamp) // 60000000000 * 60000000) AS minute, count() AS cnt FROM otel_logs WHERE sb_all(Body, ['failed', 'order']) GROUP BY minute ORDER BY minute;",
+  "siglake_sql": "SELECT date_trunc('minute', \"Timestamp\") AS minute, count(*) AS cnt FROM hippo WHERE word_terms(\"Body\", 'failed order') GROUP BY minute ORDER BY minute;",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_terms(body, 'failed order') GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "Q63",
+  "family": "group_by",
+  "description": "task=group_by filter=phrase freq=mid (key=minute)",
+  "source_sql": "SELECT make_timestamptz(epoch_ns(Timestamp) // 60000000000 * 60000000) AS minute, count() AS cnt FROM otel_logs WHERE sb_phrase(Body, 'failed to place order') GROUP BY minute ORDER BY minute;",
+  "siglake_sql": "SELECT date_trunc('minute', \"Timestamp\") AS minute, count(*) AS cnt FROM hippo WHERE word_phrase(\"Body\", 'failed to place order') GROUP BY minute ORDER BY minute;",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_phrase(body, 'failed to place order') GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "Q64",
+  "family": "group_by",
+  "description": "task=group_by filter=or freq=hi (key=minute)",
+  "source_sql": "SELECT make_timestamptz(epoch_ns(Timestamp) // 60000000000 * 60000000) AS minute, count() AS cnt FROM otel_logs WHERE sb_any(Body, ['error', 'failed', 'charge']) GROUP BY minute ORDER BY minute;",
+  "siglake_sql": "SELECT date_trunc('minute', \"Timestamp\") AS minute, count(*) AS cnt FROM hippo WHERE word_any(\"Body\", 'error failed charge') GROUP BY minute ORDER BY minute;",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_any(body, 'error failed charge') GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "Q65",
+  "family": "group_by",
+  "description": "task=group_by filter=term freq=hi (key=minute, NO order by)",
+  "source_sql": "SELECT make_timestamptz(epoch_ns(Timestamp) // 60000000000 * 60000000) AS minute, count() AS cnt FROM otel_logs WHERE sb_term(Body, 'error') GROUP BY minute;",
+  "siglake_sql": "SELECT date_trunc('minute', \"Timestamp\") AS minute, count(*) AS cnt FROM hippo WHERE word_terms(\"Body\", 'error') GROUP BY minute;",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_terms(body, 'error') GROUP BY minute"
+ },
+ {
+  "id": "Q66",
+  "family": "group_by",
+  "description": "task=group_by filter=and freq=hi (key=SeverityText, Body term + indexed service)",
+  "source_sql": "SELECT SeverityText, count() AS cnt FROM otel_logs WHERE ServiceName = 'frontend' AND sb_term(Body, 'failed') GROUP BY SeverityText ORDER BY cnt DESC;",
+  "siglake_sql": "SELECT \"SeverityText\", count(*) AS cnt FROM hippo WHERE \"ServiceName\" = 'frontend' AND word_terms(\"Body\", 'failed') GROUP BY \"SeverityText\" ORDER BY cnt DESC;",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE service_name = 'frontend' AND word_terms(body, 'failed') GROUP BY severity_text ORDER BY cnt DESC"
+ },
+ {
+  "id": "Q67",
+  "family": "group_by",
+  "description": "task=group_by filter=or freq=hi (two keys: SeverityText, ScopeName)",
+  "source_sql": "SELECT SeverityText, ScopeName, count() AS cnt FROM otel_logs WHERE sb_any(Body, ['error', 'failed']) GROUP BY SeverityText, ScopeName ORDER BY cnt DESC LIMIT 20;",
+  "siglake_sql": "SELECT \"SeverityText\", \"ScopeName\", count(*) AS cnt FROM hippo WHERE word_any(\"Body\", 'error failed') GROUP BY \"SeverityText\", \"ScopeName\" ORDER BY cnt DESC LIMIT 20;",
+  "sql": "SELECT severity_text, scope_name, count(*) AS cnt FROM hippo WHERE word_any(body, 'error failed') GROUP BY severity_text, scope_name ORDER BY cnt DESC LIMIT 20"
+ },
+ {
+  "id": "Q68",
+  "family": "recent",
+  "description": "task=recent filter=and,window freq=hi (recent failed-order logs from checkout)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE ServiceName = 'checkout' AND sb_all(Body, ['failed', 'order']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE \"ServiceName\" = 'checkout' AND word_terms(\"Body\", 'failed order') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'checkout' AND word_terms(body, 'failed order') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q69",
+  "family": "recent",
+  "description": "task=recent filter=or,window freq=hi (recent error/failed/charge, severity>=warn)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_any(Body, ['error', 'failed', 'charge']) AND SeverityNumber >= 13 AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_any(\"Body\", 'error failed charge') AND \"SeverityNumber\" >= 13 AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_any(body, 'error failed charge') AND severity_number >= 13 AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q70",
+  "family": "recent",
+  "description": "task=recent filter=term,window freq=hi (recent error logs in a 6h window)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_term(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_terms(\"Body\", 'error') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'error') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q71",
+  "family": "recent",
+  "description": "task=recent filter=phrase,window freq=mid (recent 'failed to place order')",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_phrase(Body, 'failed to place order') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_phrase(\"Body\", 'failed to place order') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_phrase(body, 'failed to place order') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q72",
+  "family": "recent",
+  "description": "task=recent filter=and,window freq=hi (recent payment charges)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE ServiceName = 'payment' AND sb_term(Body, 'charge') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE \"ServiceName\" = 'payment' AND word_terms(\"Body\", 'charge') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'payment' AND word_terms(body, 'charge') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q73",
+  "family": "recent",
+  "description": "task=recent filter=window (pure time-series tail: recent cart logs, no text search)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE ServiceName = 'cart' AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE \"ServiceName\" = 'cart' AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'cart' AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q74",
+  "family": "recent",
+  "description": "task=recent filter=regexp,window freq=hi (recent charg* logs in a 6h window)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_prefix(Body, 'charg') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_prefix(\"Body\", 'charg') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_prefix(body, 'charg') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q75",
+  "family": "recent",
+  "description": "task=recent filter=or,window freq=mid (recent connection/request/conversion logs)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_any(Body, ['connection', 'request', 'conversion']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY Timestamp DESC LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_any(\"Body\", 'connection request conversion') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY \"Timestamp\" DESC LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_any(body, 'connection request conversion') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "Q76",
+  "family": "recent",
+  "description": "task=recent filter=and,window freq=hi (checkout failed&order, NO order by)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE ServiceName = 'checkout' AND sb_all(Body, ['failed', 'order']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE \"ServiceName\" = 'checkout' AND word_terms(\"Body\", 'failed order') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'checkout' AND word_terms(body, 'failed order') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100"
+ },
+ {
+  "id": "Q77",
+  "family": "recent",
+  "description": "task=recent filter=or,window freq=hi (error/failed/charge sev>=warn, NO order by)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_any(Body, ['error', 'failed', 'charge']) AND SeverityNumber >= 13 AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_any(\"Body\", 'error failed charge') AND \"SeverityNumber\" >= 13 AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_any(body, 'error failed charge') AND severity_number >= 13 AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100"
+ },
+ {
+  "id": "Q78",
+  "family": "recent",
+  "description": "task=recent filter=term,window freq=hi (error 6h, NO order by)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_term(Body, 'error') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_terms(\"Body\", 'error') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'error') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100"
+ },
+ {
+  "id": "Q79",
+  "family": "recent",
+  "description": "task=recent filter=phrase,window freq=mid (failed to place order 6h, NO order by)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_phrase(Body, 'failed to place order') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_phrase(\"Body\", 'failed to place order') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_phrase(body, 'failed to place order') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100"
+ },
+ {
+  "id": "Q80",
+  "family": "recent",
+  "description": "task=recent filter=and,window freq=hi (payment charges, NO order by)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE ServiceName = 'payment' AND sb_term(Body, 'charge') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE \"ServiceName\" = 'payment' AND word_terms(\"Body\", 'charge') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'payment' AND word_terms(body, 'charge') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100"
+ },
+ {
+  "id": "Q81",
+  "family": "recent",
+  "description": "task=recent filter=window (cart tail, NO order by, no text search)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE ServiceName = 'cart' AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE \"ServiceName\" = 'cart' AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'cart' AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100"
+ },
+ {
+  "id": "Q82",
+  "family": "recent",
+  "description": "task=recent filter=regexp,window freq=hi (charg.* 6h, NO order by)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_prefix(Body, 'charg') AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_prefix(\"Body\", 'charg') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_prefix(body, 'charg') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 06:00:00' LIMIT 100"
+ },
+ {
+  "id": "Q83",
+  "family": "recent",
+  "description": "task=recent filter=or,window freq=mid (connection/request/conversion, NO order by)",
+  "source_sql": "SELECT Timestamp, ServiceName, SeverityText, Body FROM otel_logs WHERE sb_any(Body, ['connection', 'request', 'conversion']) AND Timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "siglake_sql": "SELECT \"Timestamp\", \"ServiceName\", \"SeverityText\", \"Body\" FROM hippo WHERE word_any(\"Body\", 'connection request conversion') AND \"Timestamp\" BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100;",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_any(body, 'connection request conversion') AND timestamp BETWEEN '2025-09-23 00:00:00' AND '2025-09-23 00:30:00' LIMIT 100"
+ }
+]

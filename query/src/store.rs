@@ -1,0 +1,988 @@
+//! The object store, with every read counted.
+//!
+//! Both the index lookups and DataFusion's Parquet reads go through this, so
+//! the requests and bytes a query cost are one pair of numbers.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::ops::Range;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    Result,
+};
+
+/// Requests made and bytes asked for since the process started.
+#[derive(Debug, Default)]
+pub struct Reads {
+    pub gets: AtomicU64,
+    pub bytes: AtomicU64,
+    /// Time from sending a request to its response's headers, summed.
+    pub wait_ns: AtomicU64,
+    /// Requests whose headers took longer than each of [`SLOW_MS`].
+    pub slow: [AtomicU64; SLOW_MS.len()],
+    /// Time from a ranged read's headers to the end of its body, summed,
+    /// and the bodies that took longer than each of [`SLOW_MS`].
+    pub body_ns: AtomicU64,
+    pub slow_body: [AtomicU64; SLOW_MS.len()],
+    /// The longest a body went without a byte arriving, since
+    /// [`Reads::take_longest_gap`].
+    pub longest_gap_ns: AtomicU64,
+    /// Reads sent a second time because the first was slow, and how many of
+    /// those the second finished first. Each is also in `gets`.
+    pub second: AtomicU64,
+    pub second_won: AtomicU64,
+    /// Time ranged reads waited their turn to be sent, summed, when reads
+    /// are paced.
+    pub pace_ns: AtomicU64,
+    /// Ranges answered from memory, see [`Slices`], and their bytes. None
+    /// of them is in `gets` or `bytes`.
+    pub kept_reads: AtomicU64,
+    pub kept_bytes: AtomicU64,
+    /// Each ranged read since [`Reads::take_listed`], for looking into what
+    /// a question waited for: listed only when the reader is started with
+    /// SIGLAKE_LIST_READS=1.
+    pub listed: Mutex<Vec<Listed>>,
+}
+
+/// One ranged read as [`Reads::listed`] holds it.
+#[derive(Clone, Copy, Debug)]
+pub struct Listed {
+    pub bytes: u64,
+    /// When it was sent, in microseconds since the first read listed.
+    pub sent_us: u64,
+    /// From there to the end of its body.
+    pub took_us: u64,
+    /// When it was sent a second time, if it was, in microseconds after the
+    /// first, and whether the second finished first.
+    pub second_us: Option<u64>,
+    pub second_won: bool,
+}
+
+/// Whether ranged reads are listed, and what their times are counted from.
+fn listing() -> Option<Instant> {
+    static LISTING: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    *LISTING.get_or_init(|| std::env::var("SIGLAKE_LIST_READS").is_ok_and(|v| v == "1").then(Instant::now))
+}
+
+/// The waits a request is counted as slow beyond, in milliseconds. A query
+/// that makes hundreds of requests takes as long as its slowest chain of
+/// them, so the few slow ones decide its time.
+pub const SLOW_MS: [u64; 4] = [50, 100, 200, 400];
+
+impl Reads {
+    pub fn snapshot(&self) -> (u64, u64) {
+        (self.gets.load(Relaxed), self.bytes.load(Relaxed))
+    }
+
+    pub fn take_longest_gap(&self) -> u64 {
+        self.longest_gap_ns.swap(0, Relaxed)
+    }
+
+    pub fn take_listed(&self) -> Vec<Listed> {
+        std::mem::take(&mut *self.listed.lock().expect("listed reads"))
+    }
+
+    fn count(total: &AtomicU64, slow: &[AtomicU64; SLOW_MS.len()], took: Duration) {
+        total.fetch_add(took.as_nanos() as u64, Relaxed);
+        for (limit, count) in SLOW_MS.iter().zip(slow) {
+            if took.as_millis() as u64 > *limit {
+                count.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+/// What questions have read of objects that never change, kept in memory
+/// for the questions after them: the exact byte ranges, by object and range.
+/// A data file or an index file is written once under a name of its own, so
+/// a range of one is the same bytes for as long as the name exists. When
+/// what is kept passes the budget, the ranges unused longest are let go.
+///
+/// What is kept is memory of its own, of the range's size: a range cut from
+/// a longer read would hold the whole read in memory for as long as it is
+/// kept, counted as its own bytes only, so it is kept as a copy.
+///
+/// Quickwit's searcher keeps the same: its `storage_cache` holds exact
+/// slices of split files in memory, 1500 MB of them unless told otherwise.
+#[derive(Debug)]
+pub struct Slices {
+    limit: u64,
+    reads: Arc<Reads>,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Debug, Default)]
+struct Kept {
+    bytes: u64,
+    /// Every use of a range takes the next turn, and the range whose turn
+    /// is longest ago is the first to go.
+    turn: u64,
+    by_object: HashMap<Arc<str>, HashMap<(u64, u64), (Bytes, u64)>>,
+    by_turn: BTreeMap<u64, (Arc<str>, u64, u64)>,
+}
+
+/// What a kept range is counted as taking beside its bytes.
+const SLICE_OVERHEAD: u64 = 96;
+
+impl Slices {
+    pub fn new(limit: u64, reads: Arc<Reads>) -> Self {
+        Slices { limit, reads, kept: Mutex::default() }
+    }
+
+    /// How many ranges are kept, and what they are counted as taking.
+    pub fn held(&self) -> (usize, u64) {
+        let kept = self.kept.lock().expect("kept ranges");
+        (kept.by_turn.len(), kept.bytes)
+    }
+
+    fn get(&self, object: &str, range: &Range<u64>) -> Option<Bytes> {
+        let mut kept = self.kept.lock().expect("kept ranges");
+        let kept = &mut *kept;
+        let name = kept.by_object.get_key_value(object)?.0.clone();
+        let (bytes, turn) = kept.by_object.get_mut(object)?.get_mut(&(range.start, range.end))?;
+        kept.by_turn.remove(turn);
+        kept.turn += 1;
+        *turn = kept.turn;
+        kept.by_turn.insert(kept.turn, (name, range.start, range.end));
+        self.reads.kept_reads.fetch_add(1, Relaxed);
+        self.reads.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
+        Some(bytes.clone())
+    }
+
+    /// Keep `bytes` as `range` of `object`: as they are where `whole` says
+    /// they are all of the memory they were read into, and as a copy
+    /// otherwise.
+    fn keep(&self, object: &str, range: &Range<u64>, bytes: &Bytes, whole: bool) {
+        let size = bytes.len() as u64 + SLICE_OVERHEAD;
+        if size > self.limit {
+            return;
+        }
+        let bytes = match whole {
+            true => bytes.clone(),
+            false => {
+                // Nothing is copied that is kept already.
+                let kept = self.kept.lock().expect("kept ranges");
+                if kept.by_object.get(object).is_some_and(|ranges| ranges.contains_key(&(range.start, range.end))) {
+                    return;
+                }
+                drop(kept);
+                Bytes::copy_from_slice(bytes)
+            }
+        };
+        let mut kept = self.kept.lock().expect("kept ranges");
+        let kept = &mut *kept;
+        let name = match kept.by_object.get_key_value(object) {
+            Some((name, _)) => name.clone(),
+            None => Arc::from(object),
+        };
+        let ranges = kept.by_object.entry(name.clone()).or_default();
+        if ranges.contains_key(&(range.start, range.end)) {
+            return;
+        }
+        kept.turn += 1;
+        ranges.insert((range.start, range.end), (bytes, kept.turn));
+        kept.by_turn.insert(kept.turn, (name, range.start, range.end));
+        kept.bytes += size;
+        while kept.bytes > self.limit {
+            let Some((_, (name, start, end))) = kept.by_turn.pop_first() else { break };
+            let Some(ranges) = kept.by_object.get_mut(&name) else { continue };
+            if let Some((gone, _)) = ranges.remove(&(start, end)) {
+                kept.bytes -= gone.len() as u64 + SLICE_OVERHEAD;
+            }
+            if ranges.is_empty() {
+                kept.by_object.remove(&name);
+            }
+        }
+    }
+
+    /// The bytes of `range` of `object`, when they are kept.
+    pub(crate) fn kept(&self, object: &str, range: &Range<u64>) -> Option<Bytes> {
+        self.get(object, range)
+    }
+
+    /// Keep `bytes` as `range` of `object`, for a reader that reads the
+    /// store its own way: as they are where `whole` says they are all of
+    /// the memory they were read into, and as a copy otherwise.
+    pub(crate) fn hold(&self, object: &str, range: &Range<u64>, bytes: &Bytes, whole: bool) {
+        self.keep(object, range, bytes, whole)
+    }
+
+    /// `ranges` of the object at `location`, each from memory when it is
+    /// kept. The others are read from `store`, neighbours within `gap`
+    /// bytes of each other in one request, and those `keep` says yes to, by
+    /// their place in `ranges`, are kept.
+    pub async fn read(&self, store: &dyn ObjectStore, location: &Path, ranges: &[Range<u64>], gap: u64, keep: impl Fn(usize) -> bool) -> Result<Vec<Bytes>> {
+        let object: &str = location.as_ref();
+        let mut out: Vec<Option<Bytes>> = ranges.iter().map(|range| self.get(object, range)).collect();
+        // The others in file order, so that neighbours are read together.
+        let mut missing: Vec<usize> = (0..ranges.len()).filter(|i| out[*i].is_none()).collect();
+        if missing.is_empty() {
+            return Ok(out.into_iter().flatten().collect());
+        }
+        missing.sort_by_key(|i| ranges[*i].start);
+        let wanted: Vec<Range<u64>> = missing.iter().map(|i| ranges[*i].clone()).collect();
+        let fetched = read_ranges(&wanted, |range| store.get_range(location, range), gap).await?;
+        // A range cut from a longer read holds the whole read in memory for
+        // as long as it is kept, and the ranges of one read are not let go
+        // together: one of a few bytes that is used again and again would
+        // hold a megabyte. So such a range is kept as a copy of its own,
+        // and only a range that was a read by itself is kept as it came.
+        let reads: HashSet<(u64, u64)> = merged_ranges(&wanted, gap, READ_BYTES).into_iter().map(|read| (read.start, read.end)).collect();
+        for (i, bytes) in missing.into_iter().zip(fetched) {
+            if keep(i) {
+                self.keep(object, &ranges[i], &bytes, reads.contains(&(ranges[i].start, ranges[i].end)));
+            }
+            out[i] = Some(bytes);
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+}
+
+/// Requests [`read_ranges`] has out at once for one object, unless
+/// [`ranges_at_once`] has said otherwise.
+static RANGES_AT_ONCE: AtomicUsize = AtomicUsize::new(64);
+
+/// Have [`read_ranges`] keep `n` requests out at once for one object.
+pub fn ranges_at_once(n: usize) {
+    RANGES_AT_ONCE.store(n.max(1), Relaxed);
+}
+
+/// About the most one request of [`read_ranges`] asks for: neighbours that
+/// would make a longer read are asked for apart, side by side. One request
+/// brings a megabyte in about the time its first byte takes to come, and
+/// eight megabytes in several times that.
+pub(crate) const READ_BYTES: u64 = 1 << 20;
+
+/// `ranges` of one object, neighbours within `gap` bytes of each other read
+/// in one request by `fetch`: `object_store::coalesce_ranges` with more
+/// requests out at once and none much longer than [`READ_BYTES`]. That one
+/// keeps ten out, so a question that wants a hundred dictionary blocks of
+/// one index waited ten rounds of requests for what one round brings, and
+/// it reads a run of neighbours in one request however long the run is.
+pub(crate) async fn read_ranges<F, Fut>(ranges: &[Range<u64>], fetch: F, gap: u64) -> Result<Vec<Bytes>>
+where
+    F: FnMut(Range<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<Bytes>>,
+{
+    let reads = merged_ranges(ranges, gap, READ_BYTES);
+    let read: Vec<Bytes> = futures::stream::iter(reads.iter().cloned()).map(fetch).buffered(RANGES_AT_ONCE.load(Relaxed)).try_collect().await?;
+    Ok(ranges
+        .iter()
+        .map(|range| {
+            // The read a range lies in is the last that starts at or before it.
+            let i = reads.partition_point(|read| read.start <= range.start) - 1;
+            let (from, bytes) = (reads[i].start, &read[i]);
+            bytes.slice(((range.start - from) as usize).min(bytes.len())..((range.end - from) as usize).min(bytes.len()))
+        })
+        .collect())
+}
+
+/// The reads that cover `ranges`, a gap of up to `gap` bytes between two of
+/// them read through, and a range that would make a read longer than `most`
+/// bytes starting a read of its own unless it overlaps the one before: in
+/// order, none overlapping the next, each range whole in one of them.
+fn merged_ranges(ranges: &[Range<u64>], gap: u64, most: u64) -> Vec<Range<u64>> {
+    let mut sorted: Vec<Range<u64>> = ranges.to_vec();
+    sorted.sort_unstable_by_key(|range| range.start);
+    let mut reads: Vec<Range<u64>> = Vec::with_capacity(sorted.len());
+    for range in sorted {
+        match reads.last_mut() {
+            Some(last) if range.start < last.end || (range.start <= last.end.saturating_add(gap) && range.end - last.start <= most) => last.end = last.end.max(range.end),
+            _ => reads.push(range),
+        }
+    }
+    reads
+}
+
+/// What a second request takes from the allowance, and what each read adds
+/// to it: one read in ten may be sent twice.
+const SECOND_COSTS: i64 = 100;
+const READ_EARNS: i64 = 10;
+/// The most the allowance holds: second requests that may go out at once
+/// after a quiet spell. Where a slow read is told from recent reads
+/// ([`Sooner`]) it holds more: a question that sends a thousand reads at
+/// once has a hundred of them past what nine in ten took, and with twenty
+/// second requests to share the slowest went without (three of
+/// Hippodrome's questions took half as long again).
+const ALLOWANCE_MAX: i64 = 20 * SECOND_COSTS;
+const ALLOWANCE_MAX_SOONER: i64 = 100 * SECOND_COSTS;
+/// The bytes of a read that earn it a millisecond more before it is sent
+/// again: a long body is not a slow one.
+const BYTES_A_MS: u64 = 64 << 10;
+
+/// The recent ranged reads a slow one is told from, and how many of them
+/// there must be before they say anything.
+const RECENT: usize = 256;
+const RECENT_MIN: usize = 64;
+/// Reads that ended this long ago are counted in though others are still
+/// out: a reader that is never without a read out still learns.
+const WAVE_LONGEST: Duration = Duration::from_secs(2);
+/// A read is not sent again sooner than this, however fast the store.
+const SOONEST: Duration = Duration::from_millis(5);
+
+/// Tells a slow read from what recent reads took: one that has taken longer
+/// than `percent` in a hundred of them did, and a quarter longer than the
+/// usual one. S3's reads from the same region mostly end in 25 to 30 ms with
+/// one in ten past 40, but another store, region or hour has other times,
+/// and a wait fixed for one of them sends too many reads twice in another
+/// or too few.
+///
+/// A question's reads go out together and the fastest of them end first.
+/// Told from those, every read of the question still out would be a slow
+/// one, and the second requests would be spent before the slowest reads
+/// were known: with what reads took counted in as each ended, three of
+/// Hippodrome's questions, of a thousand reads and more, took half as long
+/// again. So what reads took is counted in when none is out, all of a wave
+/// together.
+#[derive(Debug)]
+struct Sooner {
+    percent: usize,
+    /// Reads sent that have not ended.
+    out: AtomicUsize,
+    recent: Mutex<Recent>,
+    /// The wait worked out last, in microseconds; 0 before there is one.
+    after_us: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct Recent {
+    /// What the last reads counted in took, and which of them the next
+    /// replaces once there are [`RECENT`].
+    times: Vec<u32>,
+    next: usize,
+    /// What the reads that have ended since took, and when the first of
+    /// them ended.
+    wave: Vec<u32>,
+    since: Option<Instant>,
+}
+
+/// A read that is out: counted until it is dropped, ended or not.
+struct Out<'a>(&'a Sooner);
+
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        let last = self.0.out.fetch_sub(1, Relaxed) == 1;
+        self.0.count_in(last);
+    }
+}
+
+impl Sooner {
+    fn new(percent: u64) -> Self {
+        Sooner { percent: percent.min(99) as usize, out: AtomicUsize::new(0), recent: Mutex::new(Recent::default()), after_us: AtomicU64::new(0) }
+    }
+
+    /// How long to wait for a read before it is sent again: `most` at most.
+    fn after(&self, most: Duration) -> Duration {
+        match self.after_us.load(Relaxed) {
+            0 => most,
+            us => Duration::from_micros(us).clamp(SOONEST.min(most), most),
+        }
+    }
+
+    /// A read is sent.
+    fn sent(&self) -> Out<'_> {
+        self.out.fetch_add(1, Relaxed);
+        Out(self)
+    }
+
+    /// A read took `took`, less what its bytes allowed it.
+    fn note(&self, took: Duration) {
+        let mut recent = self.recent.lock().expect("recent reads");
+        recent.since.get_or_insert_with(Instant::now);
+        recent.wave.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
+    }
+
+    /// Count in what the reads that have ended took, if none is out
+    /// (`quiet`) or they have waited long enough.
+    fn count_in(&self, quiet: bool) {
+        let mut recent = self.recent.lock().expect("recent reads");
+        let Recent { times, next, wave, since } = &mut *recent;
+        if wave.is_empty() || !(quiet || since.is_some_and(|since| since.elapsed() >= WAVE_LONGEST)) {
+            return;
+        }
+        *since = None;
+        if wave.len() >= RECENT {
+            // More than are kept: as many of them, evenly from the fastest
+            // to the slowest.
+            wave.sort_unstable();
+            times.clear();
+            times.extend((0..RECENT).map(|i| wave[i * (wave.len() - 1) / (RECENT - 1)]));
+            *next = 0;
+        } else {
+            for &took in wave.iter() {
+                match times.len() < RECENT {
+                    true => times.push(took),
+                    false => {
+                        times[*next] = took;
+                        *next = (*next + 1) % RECENT;
+                    }
+                }
+            }
+        }
+        wave.clear();
+        if times.len() >= RECENT_MIN {
+            let mut sorted = times.clone();
+            sorted.sort_unstable();
+            let usual = u64::from(sorted[sorted.len() / 2]);
+            let slow = u64::from(sorted[(sorted.len() * self.percent / 100).min(sorted.len() - 1)]);
+            self.after_us.store(slow.max(usual + usual / 4).max(1), Relaxed);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Counted {
+    inner: Arc<dyn ObjectStore>,
+    reads: Arc<Reads>,
+    /// A ranged read that has not finished after this long, and a
+    /// millisecond more for each of [`BYTES_A_MS`], is sent again, and
+    /// whichever finishes first is used. S3 finishes most reads in 25 ms;
+    /// one in a hundred or so takes 100 ms or more to answer or stops part
+    /// way through its body, and a query waits for the slowest of its
+    /// hundreds. Never, when `None`.
+    second_after: Option<Duration>,
+    /// What second requests may still spend, so that a store slow for every
+    /// read is not asked twice for all of them.
+    allowance: AtomicI64,
+    /// What a read adds to the allowance: [`READ_EARNS`] unless told.
+    earns: i64,
+    /// The most the allowance holds.
+    most: i64,
+    /// Sends a read again sooner than `second_after` where recent reads
+    /// say it is slow already. `None`: after `second_after` always.
+    sooner: Option<Sooner>,
+    pace: Option<Pace>,
+    /// Ranged reads out at once, over every question: a read past so many
+    /// waits for one of them to finish. `None`: as many as are asked for.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+/// Sends ranged reads no faster than so many bytes a second, after a first
+/// burst.
+///
+/// A question about a hundred files asks for all its postings in the same
+/// millisecond, and the store answers every request at once: tens of
+/// megabytes arrive faster than the machine's network allowance lets in, the
+/// packets over it are dropped, and a read whose last packets were among
+/// them stands still for a fifth of a second before they are sent again.
+/// Asked for at the rate the machine can take, the same bytes arrive sooner.
+#[derive(Debug)]
+struct Pace {
+    bytes_a_second: f64,
+    /// How far behind now the line may fall: what may be asked for at once
+    /// after a quiet spell, as time at the rate.
+    burst: Duration,
+    /// When the bytes asked for so far have all had their turn.
+    line: Mutex<Instant>,
+}
+
+impl Pace {
+    /// When a read of `bytes` may be sent.
+    fn turn(&self, bytes: u64, now: Instant) -> Instant {
+        let mut line = self.line.lock().expect("pace");
+        let at = (*line).max(now.checked_sub(self.burst).unwrap_or(now));
+        *line = at + Duration::from_secs_f64(bytes as f64 / self.bytes_a_second);
+        at
+    }
+}
+
+impl Counted {
+    pub fn new(inner: Arc<dyn ObjectStore>, reads: Arc<Reads>) -> Self {
+        Counted { inner, reads, second_after: None, allowance: AtomicI64::new(ALLOWANCE_MAX), earns: READ_EARNS, most: ALLOWANCE_MAX, sooner: None, pace: None, gate: None }
+    }
+
+    /// Send ranged reads no faster than `bytes_a_second`, after a first
+    /// `burst` bytes. `None`: as they are asked for.
+    pub fn with_pace(self, bytes_a_second: Option<u64>, burst: u64) -> Self {
+        let pace = bytes_a_second.filter(|rate| *rate > 0).map(|rate| Pace {
+            bytes_a_second: rate as f64,
+            burst: Duration::from_secs_f64(burst as f64 / rate as f64),
+            line: Mutex::new(Instant::now()),
+        });
+        Counted { pace, ..self }
+    }
+
+    /// Keep no more than `reads` ranged reads out at once. 0: no bound.
+    pub fn with_at_once(self, reads: usize) -> Self {
+        Counted { gate: (reads > 0).then(|| Arc::new(tokio::sync::Semaphore::new(reads))), ..self }
+    }
+
+    /// Send a ranged read again when it has not finished after `after`.
+    pub fn with_second_after(self, after: Option<Duration>) -> Self {
+        Counted { second_after: after, ..self }
+    }
+
+    /// Send a read again once it has taken longer than `percent` in a
+    /// hundred of the recent reads did, and no later than after the wait
+    /// [`Counted::with_second_after`] sets. 0: after that wait always.
+    pub fn with_second_sooner(self, percent: u64) -> Self {
+        Counted { sooner: (percent > 0).then(|| Sooner::new(percent)), most: if percent > 0 { ALLOWANCE_MAX_SOONER } else { ALLOWANCE_MAX }, ..self }
+    }
+
+    /// Let one read in `reads` be sent twice, where one in ten may be.
+    pub fn with_second_share(self, reads: u64) -> Self {
+        Counted { earns: (SECOND_COSTS / reads.clamp(1, SECOND_COSTS as u64) as i64).max(1), ..self }
+    }
+
+    /// One read's headers, timed.
+    async fn headers(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let started = Instant::now();
+        let result = self.inner.get_opts(location, options).await?;
+        Reads::count(&self.reads.wait_ns, &self.reads.slow, started.elapsed());
+        Ok(result)
+    }
+
+    /// One ranged read with its body, which every caller of one waits for:
+    /// the time to its headers and the time through its body are counted
+    /// apart, and so is the longest the body stood still.
+    async fn whole(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        let mut result = self.headers(location, options).await?;
+        let mut stream = match std::mem::replace(&mut result.payload, GetResultPayload::Stream(futures::stream::empty().boxed())) {
+            GetResultPayload::Stream(stream) => stream,
+            file => {
+                result.payload = file;
+                return Ok(result);
+            }
+        };
+        let started = Instant::now();
+        let (mut last, mut gap) = (started, Duration::ZERO);
+        let mut parts: Vec<Bytes> = Vec::new();
+        while let Some(part) = stream.next().await {
+            let now = Instant::now();
+            gap = gap.max(now - last);
+            last = now;
+            parts.push(part?);
+        }
+        Reads::count(&self.reads.body_ns, &self.reads.slow_body, started.elapsed());
+        self.reads.longest_gap_ns.fetch_max(gap.as_nanos() as u64, Relaxed);
+        // The body in memory of its own size, also where it came in one
+        // part: a part is cut from the buffer the connection reads into,
+        // which may be many times as long and stays in memory for as long
+        // as the part is held, and what is read here may be kept.
+        let body = {
+            let mut body = BytesMut::with_capacity(parts.iter().map(Bytes::len).sum());
+            parts.iter().for_each(|part| body.extend_from_slice(part));
+            body.freeze()
+        };
+        result.payload = GetResultPayload::Stream(futures::stream::once(async move { Ok(body) }).boxed());
+        Ok(result)
+    }
+
+    /// One ranged read, sent a second time if the first is slow to finish
+    /// and the allowance has room. The slower of the two is dropped, which
+    /// closes it.
+    async fn get_twice(&self, location: &Path, options: GetOptions, after: Duration) -> Result<GetResult> {
+        let _ = self.allowance.try_update(Relaxed, Relaxed, |left| Some((left + self.earns).min(self.most)));
+        let bytes = match &options.range {
+            Some(GetRange::Bounded(range)) => range.end.saturating_sub(range.start),
+            Some(GetRange::Suffix(bytes)) => *bytes,
+            _ => 0,
+        };
+        let allowed = Duration::from_millis(bytes / BYTES_A_MS);
+        let after = self.sooner.as_ref().map_or(after, |sooner| sooner.after(after)) + allowed;
+        let _out = self.sooner.as_ref().map(Sooner::sent);
+        let sent = Instant::now();
+        // The read has ended: what it took, for telling later ones slow, and for the list of reads.
+        let ended = |second: Option<Duration>, second_won: bool| {
+            if let Some(sooner) = &self.sooner {
+                sooner.note(sent.elapsed().saturating_sub(allowed));
+            }
+            if let Some(since) = listing() {
+                let listed = Listed { bytes, sent_us: sent.saturating_duration_since(since).as_micros() as u64, took_us: sent.elapsed().as_micros() as u64, second_us: second.map(|at| at.as_micros() as u64), second_won };
+                self.reads.listed.lock().expect("listed reads").push(listed);
+            }
+        };
+        let first = self.whole(location, options.clone());
+        tokio::pin!(first);
+        if let Ok(result) = tokio::time::timeout(after, &mut first).await {
+            ended(None, false);
+            return result;
+        }
+        if self.allowance.try_update(Relaxed, Relaxed, |left| (left >= SECOND_COSTS).then(|| left - SECOND_COSTS)).is_err() {
+            let result = first.await;
+            ended(None, false);
+            return result;
+        }
+        self.reads.gets.fetch_add(1, Relaxed);
+        self.reads.second.fetch_add(1, Relaxed);
+        let second_at = sent.elapsed();
+        let second = self.whole(location, options);
+        tokio::pin!(second);
+        // If one fails the other may still answer.
+        let (result, second_won) = tokio::select! {
+            result = &mut first => match result {
+                Ok(result) => (Ok(result), false),
+                Err(_) => (second.await, true),
+            },
+            result = &mut second => match result {
+                Ok(result) => {
+                    self.reads.second_won.fetch_add(1, Relaxed);
+                    (Ok(result), true)
+                }
+                Err(_) => (first.await, false),
+            },
+        };
+        ended(Some(second_at), second_won);
+        result
+    }
+}
+
+impl fmt::Display for Counted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "counted({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Counted {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    // Ranges are read through the default `get_ranges`, which merges
+    // neighbours and then comes here once per request it makes.
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+        self.reads.gets.fetch_add(1, Relaxed);
+        let ranged = options.range.is_some() && !options.head;
+        if let (Some(pace), true) = (&self.pace, ranged) {
+            let bytes = match &options.range {
+                Some(GetRange::Bounded(range)) => range.end.saturating_sub(range.start),
+                Some(GetRange::Suffix(bytes)) => *bytes,
+                _ => 0,
+            };
+            let now = Instant::now();
+            let at = pace.turn(bytes, now);
+            if at > now {
+                tokio::time::sleep_until(at.into()).await;
+                self.reads.pace_ns.fetch_add((at - now).as_nanos() as u64, Relaxed);
+            }
+        }
+        let _turn = match &self.gate {
+            Some(gate) if ranged => gate.acquire().await.ok(),
+            _ => None,
+        };
+        let result = match self.second_after {
+            Some(after) if ranged => self.get_twice(location, options, after).await?,
+            _ if ranged => self.whole(location, options).await?,
+            _ => self.headers(location, options).await?,
+        };
+        self.reads.bytes.fetch_add(result.range.end - result.range.start, Relaxed);
+        Ok(result)
+    }
+
+    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.reads.gets.fetch_add(1, Relaxed);
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.reads.gets.fetch_add(1, Relaxed);
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ranges_are_read_through_small_gaps_and_cut_out_again() {
+        let object: Vec<u8> = (0..=255u8).cycle().take(4000).collect();
+        let ranges = [1000..1100u64, 10..20, 25..40, 1090..1200, 3000..3001, 40..41, 500..500];
+        let far = u64::MAX;
+        assert_eq!(merged_ranges(&ranges, 8, far), vec![10..41, 500..500, 1000..1200, 3000..3001]);
+        assert_eq!(merged_ranges(&ranges, 0, far), vec![10..20, 25..41, 500..500, 1000..1200, 3000..3001]);
+        assert_eq!(merged_ranges(&[], 8, far), Vec::<Range<u64>>::new());
+        // No read much longer than asked: a neighbour starts its own, but
+        // not one that overlaps the read before it.
+        assert_eq!(merged_ranges(&ranges, 8, 20), vec![10..20, 25..41, 500..500, 1000..1200, 3000..3001]);
+        assert_eq!(merged_ranges(&[0..600, 600..900, 900..1100, 1100..1101], 64, 1000), vec![0..900, 900..1101]);
+        for gap in [0, 8, 600, 10_000] {
+            let asked = std::sync::Mutex::new(Vec::new());
+            let read = read_ranges(
+                &ranges,
+                |range| {
+                    asked.lock().unwrap().push(range.clone());
+                    let bytes = Bytes::copy_from_slice(&object[range.start as usize..range.end as usize]);
+                    async move { Ok(bytes) }
+                },
+                gap,
+            )
+            .await
+            .unwrap();
+            assert_eq!(asked.into_inner().unwrap(), merged_ranges(&ranges, gap, READ_BYTES));
+            for (range, bytes) in ranges.iter().zip(read) {
+                assert_eq!(&bytes[..], &object[range.start as usize..range.end as usize], "{range:?} with a gap of {gap}");
+            }
+        }
+    }
+    use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn ranges_read_once_are_answered_from_memory_until_newer_ones_push_them_out() {
+        let reads = Arc::new(Reads::default());
+        let store = Counted::new(Arc::new(InMemory::new()), reads.clone());
+        let key = Path::from("t/index/a.puffin");
+        let body: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        store.put(&key, body.clone().into()).await.unwrap();
+        let slices = Slices::new(300_000, reads.clone());
+        let gets = || reads.gets.load(Relaxed);
+        let same = |ranges: &[Range<u64>], got: &[Bytes]| ranges.iter().zip(got).all(|(range, bytes)| bytes[..] == body[range.start as usize..range.end as usize]);
+
+        // Three ranges, given out of file order: the two near each other
+        // come in one request, the third in another.
+        let ranges = [500_000..600_000, 0..1000, 5000..6000];
+        let before = gets();
+        let got = slices.read(&store, &key, &ranges, 64 << 10, |_| true).await.unwrap();
+        assert!(same(&ranges, &got));
+        assert_eq!((gets() - before, slices.held()), (2, (3, 102_000 + 3 * SLICE_OVERHEAD)));
+        // Asked again, and one of them alone: nothing is asked of the store.
+        let got = slices.read(&store, &key, &ranges, 64 << 10, |_| true).await.unwrap();
+        assert!(same(&ranges, &got));
+        let got = slices.read(&store, &key, &ranges[2..], 0, |_| true).await.unwrap();
+        assert!(same(&ranges[2..], &got));
+        assert_eq!((gets() - before, reads.kept_reads.load(Relaxed), reads.kept_bytes.load(Relaxed)), (2, 4, 103_000));
+        // The same range of another file is another range.
+        let other = Path::from("t/index/b.puffin");
+        store.put(&other, vec![7u8; 2000].into()).await.unwrap();
+        let got = slices.read(&store, &other, &[0..1000], 0, |_| false).await.unwrap();
+        assert_eq!((got[0].len(), got[0][0], gets() - before, slices.held().0), (1000, 7, 3, 3));
+
+        // A range that does not fit beside the others pushes out the one
+        // unused longest: the hundred thousand bytes, asked for before the
+        // two short ranges the second time round.
+        let large = [100_000..300_000];
+        let got = slices.read(&store, &key, &large, 0, |_| true).await.unwrap();
+        assert!(same(&large, &got));
+        assert_eq!(slices.held(), (3, 202_000 + 3 * SLICE_OVERHEAD));
+        let before = gets();
+        slices.read(&store, &key, &[0..1000, 5000..6000, 100_000..300_000], 0, |_| true).await.unwrap();
+        assert_eq!(gets() - before, 0);
+        let got = slices.read(&store, &key, &[500_000..600_000], 0, |_| false).await.unwrap();
+        assert!(same(&[500_000..600_000], &got));
+        assert_eq!(gets() - before, 1);
+        // And one longer than everything that may be kept is read and not kept.
+        let held = slices.held();
+        slices.read(&store, &key, &[0..400_000], 0, |_| true).await.unwrap();
+        assert_eq!(slices.held(), held);
+    }
+
+    #[tokio::test]
+    async fn a_range_kept_is_memory_of_its_own() {
+        let reads = Arc::new(Reads::default());
+        let store = Counted::new(Arc::new(InMemory::new()), reads.clone());
+        let key = Path::from("t/data/a.parquet");
+        let body: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        store.put(&key, body.clone().into()).await.unwrap();
+        let slices = Slices::new(600_000, reads.clone());
+        let object: &str = key.as_ref();
+        let within = |part: &Bytes, of: &Bytes| of.as_ptr_range().contains(&part.as_ptr());
+
+        // Two ranges read in one request are handed over as parts of the
+        // one read, and kept as copies: neither kept range holds the read.
+        let near = [0..1000, 5000..6000];
+        let got = slices.read(&store, &key, &near, 64 << 10, |_| true).await.unwrap();
+        assert_eq!((got[1].as_ptr() as usize).wrapping_sub(got[0].as_ptr() as usize), 5000, "the two are parts of one read");
+        let kept: Vec<Bytes> = near.iter().map(|range| slices.kept(object, range).expect("kept")).collect();
+        assert!(kept.iter().zip(&near).all(|(kept, range)| kept[..] == body[range.start as usize..range.end as usize]));
+        assert_ne!((kept[1].as_ptr() as usize).wrapping_sub(kept[0].as_ptr() as usize), 5000, "the kept ranges are parts of one read");
+        assert!(!within(&kept[0], &got[0]) && !within(&kept[1], &got[1]));
+        // A range that was a read by itself is kept as it came: nothing
+        // else is held with it.
+        let alone = [500_000..600_000];
+        let got = slices.read(&store, &key, &alone, 64 << 10, |_| true).await.unwrap();
+        let kept = slices.kept(object, &alone[0]).expect("kept");
+        assert_eq!((kept.as_ptr(), kept.len()), (got[0].as_ptr(), 100_000));
+        // And what the store hands over for one read is not a part of
+        // something longer: here, of the object as the store has it.
+        let stored = store.inner.get(&key).await.unwrap().bytes().await.unwrap();
+        let read = store.get_range(&key, 200..300).await.unwrap();
+        assert!(within(&store.inner.get_range(&key, 200..300).await.unwrap(), &stored), "this store hands over parts of what it holds");
+        assert!(!within(&read, &stored));
+        // A reader that reads the store its own way says which it is.
+        let piece = Bytes::from(body[700_000..800_000].to_vec());
+        slices.hold(object, &(700_000..700_100), &piece.slice(0..100), false);
+        slices.hold(object, &(700_000..800_000), &piece, true);
+        assert!(!within(&slices.kept(object, &(700_000..700_100)).expect("kept"), &piece));
+        assert_eq!(slices.kept(object, &(700_000..800_000)).expect("kept").as_ptr(), piece.as_ptr());
+        assert_eq!(slices.held(), (5, 202_100 + 5 * SLICE_OVERHEAD));
+    }
+
+    /// A store whose first read takes `slow`, or fails if `fails`.
+    #[derive(Debug)]
+    struct SlowFirst {
+        inner: InMemory,
+        reads: AtomicU64,
+        slow: Duration,
+        fails: bool,
+    }
+
+    impl fmt::Display for SlowFirst {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "slow first({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for SlowFirst {
+        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+            if self.reads.fetch_add(1, Relaxed) == 0 {
+                tokio::time::sleep(self.slow).await;
+                if self.fails {
+                    return Err(object_store::Error::NotImplemented { operation: "the first read".into(), implementer: "this test".into() });
+                }
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    async fn counted(slow: Duration, fails: bool, second_after: Option<Duration>) -> (Counted, Arc<Reads>, Path) {
+        let (inner, key) = (InMemory::new(), Path::from("a"));
+        inner.put(&key, PutPayload::from_static(b"0123456789")).await.unwrap();
+        let reads = Arc::new(Reads::default());
+        let slow = SlowFirst { inner, reads: AtomicU64::new(0), slow, fails };
+        (Counted::new(Arc::new(slow), reads.clone()).with_second_after(second_after), reads, key)
+    }
+
+    #[tokio::test]
+    async fn a_slow_read_is_sent_again_and_the_first_to_finish_used() {
+        let (store, reads, key) = counted(Duration::from_secs(30), false, Some(Duration::from_millis(20))).await;
+        let started = Instant::now();
+        assert_eq!(&store.get_range(&key, 2..6).await.unwrap()[..], b"2345");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!((reads.gets.load(Relaxed), reads.second.load(Relaxed), reads.second_won.load(Relaxed)), (2, 1, 1));
+        // A read that is in time is sent once.
+        assert_eq!(&store.get_range(&key, 0..3).await.unwrap()[..], b"012");
+        assert_eq!((reads.gets.load(Relaxed), reads.second.load(Relaxed), reads.bytes.load(Relaxed)), (3, 1, 7));
+    }
+
+    #[test]
+    fn a_slow_read_is_told_from_what_recent_reads_took() {
+        let (ms, most) = (Duration::from_millis, Duration::from_millis(60));
+        let sooner = Sooner::new(90);
+        // Reads that go out together and take so long each, in microseconds.
+        let wave = |took: &[u64]| {
+            let out: Vec<Out> = took.iter().map(|_| sooner.sent()).collect();
+            took.iter().for_each(|us| sooner.note(Duration::from_micros(*us)));
+            drop(out);
+        };
+        // Nothing is known yet: the longest wait.
+        assert_eq!(sooner.after(most), most);
+        wave(&vec![20_000; RECENT_MIN - 1]);
+        assert_eq!(sooner.after(most), most);
+        // Reads that all take the same: a quarter longer than the usual one.
+        wave(&[20_000]);
+        assert_eq!(sooner.after(most), ms(25));
+        // One in five slow: what nine in ten took less than.
+        wave(&(0..RECENT).map(|n| if n % 5 == 0 { 45_000 } else { 20_000 }).collect::<Vec<u64>>());
+        assert_eq!(sooner.after(most), ms(45));
+        // A store slow for every read: never later than the longest wait.
+        wave(&vec![500_000; RECENT]);
+        assert_eq!(sooner.after(most), most);
+        // And a store in memory: never sooner than the soonest.
+        wave(&vec![30; RECENT]);
+        assert_eq!(sooner.after(most), SOONEST);
+        assert_eq!(sooner.after(ms(2)), ms(2));
+    }
+
+    #[test]
+    fn the_fastest_reads_of_a_wave_do_not_make_the_rest_of_it_slow() {
+        let (ms, most) = (Duration::from_millis, Duration::from_millis(60));
+        let sooner = Sooner::new(90);
+        let mut out: Vec<Out> = (0..RECENT).map(|_| sooner.sent()).collect();
+        (0..RECENT).for_each(|_| sooner.note(ms(32)));
+        out.clear();
+        assert_eq!(sooner.after(most), ms(40));
+        // A thousand reads go out together. Nine hundred end in 10 ms: with
+        // the rest still out, a slow read is what it was.
+        out.extend((0..1000).map(|_| sooner.sent()));
+        (0..900).for_each(|_| sooner.note(ms(10)));
+        out.truncate(100);
+        assert_eq!(sooner.after(most), ms(40));
+        // The rest end in 50 ms and none is out: of the thousand, nine in
+        // ten took less.
+        (0..100).for_each(|_| sooner.note(ms(50)));
+        out.clear();
+        assert_eq!(sooner.after(most), ms(50));
+        // A read dropped before it ended is no longer out either.
+        let dropped = sooner.sent();
+        wave_of(&sooner, &[20_000; RECENT]);
+        assert_eq!(sooner.after(most), ms(50));
+        drop(dropped);
+        assert_eq!(sooner.after(most), ms(25));
+    }
+
+    fn wave_of(sooner: &Sooner, took: &[u64]) {
+        let out: Vec<Out> = took.iter().map(|_| sooner.sent()).collect();
+        took.iter().for_each(|us| sooner.note(Duration::from_micros(*us)));
+        drop(out);
+    }
+
+    #[tokio::test]
+    async fn a_second_request_answers_when_the_first_fails_late() {
+        let (store, reads, key) = counted(Duration::from_millis(100), true, Some(Duration::from_millis(20))).await;
+        assert_eq!(&store.get_range(&key, 0..4).await.unwrap()[..], b"0123");
+        assert_eq!((reads.gets.load(Relaxed), reads.second.load(Relaxed)), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn without_a_second_request_a_read_waits_and_a_failure_is_the_callers() {
+        let (store, reads, key) = counted(Duration::from_millis(60), false, None).await;
+        let started = Instant::now();
+        assert_eq!(&store.get_range(&key, 0..4).await.unwrap()[..], b"0123");
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert_eq!((reads.gets.load(Relaxed), reads.second.load(Relaxed), reads.slow[0].load(Relaxed)), (1, 0, 1));
+
+        let (store, _, key) = counted(Duration::ZERO, true, None).await;
+        assert!(store.get_range(&key, 0..4).await.is_err());
+        // Nor is a whole object read twice, which a second request is not for.
+        let (store, reads, key) = counted(Duration::from_millis(60), false, Some(Duration::from_millis(20))).await;
+        assert_eq!(&store.get(&key).await.unwrap().bytes().await.unwrap()[..], b"0123456789");
+        assert_eq!((reads.gets.load(Relaxed), reads.second.load(Relaxed)), (1, 0));
+    }
+}

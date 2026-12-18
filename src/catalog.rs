@@ -1,0 +1,1199 @@
+//! A catalog: where a table's current metadata is, kept outside the table.
+//!
+//! A table by itself needs none. Its directory is its catalog, and a commit
+//! is a create-if-absent put of the next metadata version (see
+//! [`crate::iceberg`]). A catalog keeps, for a table known by a name, the
+//! location of its current metadata file, and a commit is the swap of that
+//! location for the next, made only if it is still the one the committer
+//! built on. Other engines find the table there by its name, and commit to
+//! it by the same swap.
+//!
+//! The first catalog is a Postgres database holding the two tables that
+//! Iceberg's JDBC catalog keeps, as pyiceberg's SQL catalog and
+//! iceberg-rust's do: `iceberg_tables`, a row a table, and
+//! `iceberg_namespace_properties`. A table written through it is one those
+//! engines open by name. The rest of the program asks three things of a
+//! catalog (where a table's metadata is, the swap, and the tables of a
+//! namespace), so that another store can stand behind them; a catalog held
+//! in memory does, for tests and for a program run by itself.
+//!
+//! A catalog also says which writer keeps a table for now (the one that
+//! does its merges and upkeep, see [`crate::iceberg::Table::keep_as`]), in a
+//! table of its own, `siglake_keepers`: by the table's own directory that is
+//! a property of the table, and every renewal of it a new metadata version.
+//!
+//! Under a catalog a metadata file is named as Iceberg's catalogs name it,
+//! `metadata/<version>-<uuid>.metadata.json`: two committers trying for one
+//! version write two files, and the swap says which of them the table is.
+//!
+//! A program is given its catalog by the environment, so that every one of
+//! them reads the same: `SIGLAKE_CATALOG`, a `postgres://` URL, and
+//! optionally `SIGLAKE_CATALOG_TABLE`, the table's `namespace.name`, which is
+//! otherwise `default.` and the last part of the table's location. A URL
+//! that says `sslmode=require` is reached over TLS, with the server's
+//! certificate checked against the machine's authorities and those of the
+//! file `SIGLAKE_CATALOG_CA` names, which is how a database whose
+//! certificate is signed by its provider's own authority is reached.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Args, Subcommand};
+use serde_json::json;
+use tokio::sync::RwLock;
+use tokio_postgres::{Client, NoTls};
+
+use object_store::ObjectStoreExt;
+
+use crate::sink::{SinkSpec, Store};
+
+/// The name every table and namespace row is kept under: one database may
+/// hold several catalogs.
+pub const CATALOG_NAME: &str = "siglake";
+
+/// A table's name in a catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableName {
+    pub namespace: String,
+    pub table: String,
+}
+
+impl TableName {
+    /// `namespace.name`; the namespace may itself have dots.
+    pub fn parse(name: &str) -> Result<TableName> {
+        match name.rsplit_once('.') {
+            Some((namespace, table)) if !namespace.is_empty() && !table.is_empty() => Ok(TableName { namespace: namespace.to_string(), table: table.to_string() }),
+            _ => bail!("a table in a catalog is named namespace.name, not {name:?}"),
+        }
+    }
+
+    /// The name a table has when none is given: `default.` and the last
+    /// part of its location.
+    pub fn of_location(url: &str) -> Result<TableName> {
+        let last = url.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        let table: String = last.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        if table.is_empty() {
+            bail!("the location {url} has no last part to name its table by");
+        }
+        Ok(TableName { namespace: "default".to_string(), table })
+    }
+}
+
+impl std::fmt::Display for TableName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.namespace, self.table)
+    }
+}
+
+/// The location of the table whose current metadata is at `metadata`: what
+/// the file is under the `metadata/` of.
+pub fn location_of(metadata: &str) -> Option<&str> {
+    let (location, file) = metadata.rsplit_once("/metadata/")?;
+    (!location.is_empty() && !file.contains('/')).then_some(location)
+}
+
+/// Where the table the catalog keeps as `table` is, for a program that is
+/// told a table by its name and not by its location. Asked on a runtime of
+/// its own, for callers that have none yet: not for one that runs on one.
+pub fn located(catalog: &Catalog, table: &TableName) -> Result<String> {
+    let asking = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let Some(metadata) = asking.block_on(catalog.current(table))? else { bail!("the catalog at {} has no table {table}", catalog.place()) };
+    match location_of(&metadata) {
+        Some(location) => Ok(location.to_string()),
+        None => bail!("the catalog names {metadata} for {table}, which is under no table's metadata/"),
+    }
+}
+
+/// Where a table's current metadata is, and the version its name says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct At {
+    pub version: u64,
+    pub location: String,
+}
+
+/// The version a metadata file's name says: 12 for
+/// `00012-<uuid>.metadata.json`, and for `v12.metadata.json`.
+pub fn version_of(location: &str) -> Option<u64> {
+    let name = location.rsplit('/').next()?.strip_suffix(".metadata.json")?;
+    match name.strip_prefix('v') {
+        Some(digits) => digits.parse().ok(),
+        None => {
+            let (digits, id) = name.split_once('-')?;
+            uuid::Uuid::parse_str(id).ok()?;
+            digits.parse().ok()
+        }
+    }
+}
+
+/// A name for the metadata file of `version` that no other attempt at it
+/// has, relative to the table's location.
+pub fn metadata_name(version: u64) -> String {
+    format!("metadata/{version:05}-{}.metadata.json", uuid::Uuid::now_v7())
+}
+
+enum Kept {
+    /// A Postgres database. The connection is made when first needed and
+    /// again when it is lost.
+    Postgres { url: String, client: RwLock<Option<Arc<Client>>> },
+    Memory { tables: Mutex<HashMap<TableName, String>>, keepers: Mutex<HashMap<TableName, (String, i64)>>, compactors: Mutex<HashMap<(String, String), i64>> },
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// The catalog could not be reached. Nothing is said by that of any table,
+/// and it may be otherwise in a moment: who asked is to ask again.
+#[derive(Debug)]
+pub struct Away(String);
+
+impl Away {
+    /// For what was said of it, where that is all that is carried on.
+    pub fn said(what: impl Into<String>) -> Away {
+        Away(what.into())
+    }
+}
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Away {}
+
+/// Whether `err` is of the catalog being away, or was caused by it: its
+/// database not reached, the connection to it lost, or the database
+/// stopping or starting. Not what the URL says wrongly, who it says we
+/// are, or what the database answers.
+pub fn away(err: &anyhow::Error) -> bool {
+    let lost = |of: &tokio_postgres::Error| {
+        of.is_closed()
+            || std::error::Error::source(of).is_some_and(|cause| cause.is::<std::io::Error>())
+            || of.code().is_some_and(|state| matches!(state.code(), "57P01" | "57P02" | "57P03"))
+    };
+    err.chain().any(|cause| cause.is::<Away>() || cause.downcast_ref::<tokio_postgres::Error>().is_some_and(lost))
+}
+
+/// A catalog of tables.
+pub struct Catalog {
+    kept: Kept,
+    /// When a try to connect to its database last ran out of time.
+    silent: Mutex<Option<std::time::Instant>>,
+}
+
+/// How long the database may take over a connection, and over an answer
+/// once it is asked. A database that refuses is known at once. One that
+/// takes a connection and says nothing, or whose answers stop coming, as
+/// behind a network that drops what it is sent, is known by the clock
+/// alone: past these the connection is let go and whoever asked is told
+/// the catalog is away ([`Away`]), which every one of them knows what to do
+/// about. What a catalog is asked is a row by its key, answered in
+/// milliseconds.
+const CONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 5 } else { 10 });
+/// After a try to connect that ran out of time, none tries for this long.
+const TRY_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the database answers, unless that takes longer than it may.
+async fn answered<T>(asked: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T> {
+    match tokio::time::timeout(ANSWER_WITHIN, asked).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => Err(anyhow::Error::new(Away::said(format!("the catalog did not answer in {} s", ANSWER_WITHIN.as_secs())))),
+    }
+}
+
+/// The connection as a catalog asks it: each answer within its time, and
+/// the connection let go when one is not, so that the next to ask makes
+/// another and does not wait on this one.
+struct Asked<'a> {
+    client: Arc<Client>,
+    slot: &'a RwLock<Option<Arc<Client>>>,
+}
+
+type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
+
+impl Asked<'_> {
+    async fn within<T>(&self, asked: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>) -> Result<T> {
+        let answer = answered(asked).await;
+        if answer.as_ref().is_err_and(|err| err.is::<Away>()) {
+            let mut slot = self.slot.write().await;
+            // Unless another has taken its place already.
+            if slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, &self.client)) {
+                eprintln!("the catalog did not answer in {} s: its connection is let go", ANSWER_WITHIN.as_secs());
+                *slot = None;
+            }
+        }
+        answer
+    }
+
+    async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<tokio_postgres::Row>> {
+        self.within(self.client.query(sql, params)).await
+    }
+
+    async fn query_opt(&self, sql: &str, params: &[Param<'_>]) -> Result<Option<tokio_postgres::Row>> {
+        self.within(self.client.query_opt(sql, params)).await
+    }
+
+    async fn execute(&self, sql: &str, params: &[Param<'_>]) -> Result<u64> {
+        self.within(self.client.execute(sql, params)).await
+    }
+
+    async fn batch_execute(&self, sql: &str) -> Result<()> {
+        self.within(self.client.batch_execute(sql)).await
+    }
+}
+
+impl std::fmt::Debug for Catalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Catalog({})", self.place())
+    }
+}
+
+/// Where the program's connections to the database live: a thread of their
+/// own, for as long as the program runs. A connection is one for all of a
+/// program's tables, and each table of a server has runtimes of its own
+/// that end when the table is closed. A connection made on one of those
+/// would end with it, under whatever another table was asking the catalog
+/// at that moment; and a commit the catalog cannot be asked about stops
+/// the server.
+fn home() -> &'static tokio::runtime::Handle {
+    static HOME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(1).thread_name("catalog").enable_all().build().expect("a thread for the catalog's connections"))
+        .handle()
+}
+
+/// A connection to the database at `url`: in the clear unless the URL asks
+/// for more than `sslmode=prefer`, and then over TLS with the server's
+/// certificate and name checked. Its socket belongs to the runtime this is
+/// run on, so it is run at [`home`].
+async fn connect(url: &str) -> Result<Client> {
+    use tokio_postgres::config::SslMode;
+    let mut config: tokio_postgres::Config = url.parse().context("read the catalog's URL")?;
+    // Unless the URL says: a machine that does not answer is given up, the
+    // connection is asked after when it has been quiet for ten seconds,
+    // and what was sent and not acknowledged ends it.
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(CONNECT_WITHIN);
+    }
+    if config.get_tcp_user_timeout().is_none() {
+        config.tcp_user_timeout(ANSWER_WITHIN);
+    }
+    config.keepalives_idle(std::time::Duration::from_secs(10)).keepalives_interval(std::time::Duration::from_secs(5)).keepalives_retries(2);
+    let lost = |err: tokio_postgres::Error| eprintln!("the connection to the catalog was lost: {err}");
+    if matches!(config.get_ssl_mode(), SslMode::Disable | SslMode::Prefer) {
+        let (client, connection) = config.connect(NoTls).await?;
+        tokio::spawn(async move {
+            if let Err(err) = connection.await {
+                lost(err);
+            }
+        });
+        return Ok(client);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for authority in rustls_native_certs::load_native_certs().certs {
+        // One the machine holds that cannot be read is not the database's.
+        let _ = roots.add(authority);
+    }
+    if let Ok(path) = std::env::var("SIGLAKE_CATALOG_CA") {
+        use rustls::pki_types::pem::PemObject;
+        let authorities = rustls::pki_types::CertificateDer::pem_file_iter(&path).map_err(|err| anyhow!("read the authorities in {path}: {err}"))?;
+        for authority in authorities {
+            roots.add(authority.map_err(|err| anyhow!("read the authorities in {path}: {err}"))?).with_context(|| format!("an authority in {path}"))?;
+        }
+    }
+    // rustls deprecates this provider because it has no post-quantum key exchange. It is the one the lock files
+    // name and every release was tested with, and it is changed on purpose, with them, not by the way.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .context("the TLS versions")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let (client, connection) = config.connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls)).await?;
+    tokio::spawn(async move {
+        if let Err(err) = connection.await {
+            lost(err);
+        }
+    });
+    Ok(client)
+}
+
+/// A database URL as it may be printed.
+fn without_password(url: &str) -> String {
+    match (url.find("://"), url.rfind('@')) {
+        (Some(scheme), Some(at)) if at > scheme => format!("{}{}", &url[..scheme + 3], &url[at + 1..]),
+        _ => url.to_string(),
+    }
+}
+
+const CREATE: &str = "
+CREATE TABLE IF NOT EXISTS iceberg_tables (
+    catalog_name VARCHAR(255) NOT NULL,
+    table_namespace VARCHAR(255) NOT NULL,
+    table_name VARCHAR(255) NOT NULL,
+    metadata_location VARCHAR(1000),
+    previous_metadata_location VARCHAR(1000),
+    iceberg_type VARCHAR(5),
+    PRIMARY KEY (catalog_name, table_namespace, table_name));
+CREATE TABLE IF NOT EXISTS iceberg_namespace_properties (
+    catalog_name VARCHAR(255) NOT NULL,
+    namespace VARCHAR(255) NOT NULL,
+    property_key VARCHAR(255),
+    property_value VARCHAR(1000),
+    PRIMARY KEY (catalog_name, namespace, property_key));
+CREATE TABLE IF NOT EXISTS siglake_keepers (
+    catalog_name VARCHAR(255) NOT NULL,
+    table_namespace VARCHAR(255) NOT NULL,
+    table_name VARCHAR(255) NOT NULL,
+    writer VARCHAR(255) NOT NULL,
+    until_ms BIGINT NOT NULL,
+    PRIMARY KEY (catalog_name, table_namespace, table_name));";
+
+/// The compactors at work on the catalog's tables, each with a namespace it
+/// works on (the empty name: every namespace) until a time by the
+/// database's clock. Made by the first compactor that says it is at work:
+/// a program that only reads the catalog is asked for nothing of it.
+const COMPACTORS: &str = "
+CREATE TABLE IF NOT EXISTS siglake_compactors (
+    catalog_name VARCHAR(255) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    table_namespace VARCHAR(255) NOT NULL,
+    until_ms BIGINT NOT NULL,
+    PRIMARY KEY (catalog_name, name, table_namespace));";
+
+/// Asks nothing but whether the three tables are there.
+const THERE: &str = "SELECT 1 FROM iceberg_tables LIMIT 0; SELECT 1 FROM iceberg_namespace_properties LIMIT 0; SELECT 1 FROM siglake_keepers LIMIT 0";
+
+/// The database's clock in milliseconds: the one clock every writer's claim
+/// is measured by.
+const DB_NOW_MS: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint";
+
+impl Catalog {
+    /// A catalog in the Postgres database at `url`. Nothing is asked of the
+    /// database until the catalog is first used.
+    pub fn postgres(url: &str) -> Arc<Catalog> {
+        Arc::new(Catalog { kept: Kept::Postgres { url: url.to_string(), client: RwLock::new(None) }, silent: Default::default() })
+    }
+
+    /// A catalog that lives and dies with the program.
+    pub fn memory() -> Arc<Catalog> {
+        Arc::new(Catalog { kept: Kept::Memory { tables: Mutex::new(HashMap::new()), keepers: Mutex::new(HashMap::new()), compactors: Mutex::new(HashMap::new()) }, silent: Default::default() })
+    }
+
+    /// The same catalog over a connection of its own, as another program
+    /// has it. One held in memory is itself.
+    pub fn another(self: &Arc<Catalog>) -> Arc<Catalog> {
+        match &self.kept {
+            Kept::Postgres { url, .. } => Catalog::postgres(url),
+            Kept::Memory { .. } => self.clone(),
+        }
+    }
+
+    /// Where the catalog is, as it may be printed.
+    pub fn place(&self) -> String {
+        match &self.kept {
+            Kept::Postgres { url, .. } => without_password(url),
+            Kept::Memory { .. } => "memory".to_string(),
+        }
+    }
+
+    /// The catalog tests run against: the Postgres database that
+    /// `SIGLAKE_TEST_CATALOG` names, and one held in memory without it.
+    #[cfg(test)]
+    pub fn for_tests() -> Arc<Catalog> {
+        match std::env::var("SIGLAKE_TEST_CATALOG") {
+            Ok(url) if !url.trim().is_empty() => Catalog::postgres(url.trim()),
+            _ => Catalog::memory(),
+        }
+    }
+
+    /// The catalog the environment names, when it names one.
+    pub fn from_env() -> Result<Option<Arc<Catalog>>> {
+        static NAMED: std::sync::OnceLock<Option<Arc<Catalog>>> = std::sync::OnceLock::new();
+        let url = match std::env::var("SIGLAKE_CATALOG") {
+            Ok(url) if !url.trim().is_empty() => url,
+            _ => return Ok(None),
+        };
+        if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+            bail!("SIGLAKE_CATALOG is a postgres:// URL, not {:?}", without_password(&url));
+        }
+        // One for the program: its tables share the connection.
+        Ok(NAMED.get_or_init(|| Some(Catalog::postgres(&url))).clone())
+    }
+
+    async fn client<'a>(&self, url: &str, slot: &'a RwLock<Option<Arc<Client>>>) -> Result<Asked<'a>> {
+        if let Some(client) = slot.read().await.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(Asked { client: client.clone(), slot });
+        }
+        let mut held = slot.write().await;
+        if let Some(client) = held.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(Asked { client: client.clone(), slot });
+        }
+        // One connects at a time, and for a second after a try that ran out
+        // of time none tries: whoever asks then is told what it found. With
+        // a database that takes a connection and says nothing each try is
+        // seconds long, and the last of many waiting would wait for them
+        // all. One that refuses is known at once, and is tried each time.
+        let last = *self.silent.lock().expect("the catalog's last try");
+        if last.is_some_and(|at| at.elapsed() < TRY_AGAIN_AFTER) {
+            return Err(anyhow::Error::new(Away::said(format!("the catalog at {} could not be reached a moment ago", without_password(url)))));
+        }
+        let began = std::time::Instant::now();
+        let made = async {
+            let to = url.to_string();
+            let client = home()
+                .spawn(async move { tokio::time::timeout(CONNECT_WITHIN, connect(&to)).await })
+                .await
+                .context("the catalog's thread")?
+                .unwrap_or_else(|_| Err(anyhow::Error::new(Away::said(format!("no connection in {} s", CONNECT_WITHIN.as_secs())))))
+                .with_context(|| format!("connect to the catalog at {}", without_password(url)))?;
+            // The tables are made by the first program to find them missing, and
+            // only then: one that may read the catalog and nothing else is not
+            // asked to make anything. Two making them at once: one of them is
+            // told they are there already, and they are.
+            if let Err(missing) = answered(client.batch_execute(THERE)).await {
+                if missing.is::<Away>() {
+                    return Err(missing.context(format!("ask the catalog at {}", without_password(url))));
+                }
+                if let Err(first) = answered(client.batch_execute(CREATE)).await {
+                    answered(client.batch_execute(CREATE)).await.map_err(|_| first).context("make the catalog's tables")?;
+                }
+            }
+            anyhow::Ok(Arc::new(client))
+        };
+        match made.await {
+            Ok(client) => {
+                *held = Some(client.clone());
+                Ok(Asked { client, slot })
+            }
+            Err(err) => {
+                if began.elapsed() >= TRY_AGAIN_AFTER {
+                    *self.silent.lock().expect("the catalog's last try") = Some(std::time::Instant::now());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Whether the catalog answers now: what a program that takes requests
+    /// waits for before it says it is ready, as without it there is no
+    /// table it could find.
+    pub async fn reached(&self) -> Result<()> {
+        match &self.kept {
+            Kept::Memory { .. } => Ok(()),
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                client.query("SELECT 1", &[]).await.context("ask the catalog whether it is there")?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Where the table's current metadata is. `None`: the catalog has no
+    /// such table.
+    pub async fn current(&self, table: &TableName) -> Result<Option<String>> {
+        match &self.kept {
+            Kept::Memory { tables, .. } => Ok(tables.lock().expect("the catalog").get(table).cloned()),
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let row = client
+                    .query_opt(
+                        "SELECT metadata_location FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL)",
+                        &[&CATALOG_NAME, &table.namespace, &table.table],
+                    )
+                    .await
+                    .with_context(|| format!("ask the catalog for {table}"))?;
+                Ok(row.and_then(|row| row.get::<_, Option<String>>(0)))
+            }
+        }
+    }
+
+    /// Make `next` the table's metadata if it is still `expected`; with no
+    /// `expected`, if the catalog has no such table yet. Says whether it
+    /// did: `false` is another committer's swap having come first.
+    pub async fn swap(&self, table: &TableName, expected: Option<&str>, next: &str) -> Result<bool> {
+        match &self.kept {
+            Kept::Memory { tables, .. } => {
+                let mut tables = tables.lock().expect("the catalog");
+                if tables.get(table).map(String::as_str) != expected {
+                    return Ok(false);
+                }
+                tables.insert(table.clone(), next.to_string());
+                Ok(true)
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let changed = match expected {
+                    Some(expected) => client
+                        .execute(
+                            "UPDATE iceberg_tables SET metadata_location = $1, previous_metadata_location = $2 WHERE catalog_name = $3 AND table_namespace = $4 AND table_name = $5 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location = $2",
+                            &[&next, &expected, &CATALOG_NAME, &table.namespace, &table.table],
+                        )
+                        .await,
+                    None => {
+                        client
+                            .execute(
+                                "INSERT INTO iceberg_namespace_properties (catalog_name, namespace, property_key, property_value) VALUES ($1, $2, 'exists', 'true') ON CONFLICT DO NOTHING",
+                                &[&CATALOG_NAME, &table.namespace],
+                            )
+                            .await
+                            .with_context(|| format!("note the namespace of {table} in the catalog"))?;
+                        client
+                            .execute(
+                                "INSERT INTO iceberg_tables (catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location, iceberg_type) VALUES ($1, $2, $3, $4, NULL, 'TABLE') ON CONFLICT DO NOTHING",
+                                &[&CATALOG_NAME, &table.namespace, &table.table, &next],
+                            )
+                            .await
+                    }
+                };
+                Ok(changed.with_context(|| format!("swap the metadata of {table} in the catalog"))? == 1)
+            }
+        }
+    }
+
+    /// The namespaces that have a table, in order.
+    pub async fn namespaces(&self) -> Result<Vec<String>> {
+        match &self.kept {
+            Kept::Memory { tables, .. } => {
+                let all: std::collections::BTreeSet<String> = tables.lock().expect("the catalog").keys().map(|name| name.namespace.clone()).collect();
+                Ok(all.into_iter().collect())
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let rows = client
+                    .query(
+                        "SELECT DISTINCT table_namespace FROM iceberg_tables WHERE catalog_name = $1 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL ORDER BY table_namespace",
+                        &[&CATALOG_NAME],
+                    )
+                    .await
+                    .context("list the namespaces of the catalog")?;
+                Ok(rows.iter().map(|row| row.get(0)).collect())
+            }
+        }
+    }
+
+    /// Where the metadata of every table of `namespaces` is: one statement,
+    /// however many the tables. What a program that follows many tables
+    /// asks each time it looks, where a statement for each would be as
+    /// many a second as it has tables, twice over.
+    pub async fn currents(&self, namespaces: &[String]) -> Result<Vec<(TableName, String)>> {
+        match &self.kept {
+            Kept::Memory { tables, .. } => Ok(tables.lock().expect("the catalog").iter().filter(|(name, _)| namespaces.contains(&name.namespace)).map(|(name, at)| (name.clone(), at.clone())).collect()),
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let rows = client
+                    .query(
+                        "SELECT table_namespace, table_name, metadata_location FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = ANY($2) AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL",
+                        &[&CATALOG_NAME, &namespaces],
+                    )
+                    .await
+                    .context("ask the catalog where its tables are")?;
+                Ok(rows.iter().map(|row| (TableName { namespace: row.get(0), table: row.get(1) }, row.get(2))).collect())
+            }
+        }
+    }
+
+    /// The tables of a namespace, each with where its metadata is.
+    pub async fn tables(&self, namespace: &str) -> Result<Vec<(TableName, String)>> {
+        match &self.kept {
+            Kept::Memory { tables, .. } => {
+                let mut all: Vec<_> = tables.lock().expect("the catalog").iter().filter(|(name, _)| name.namespace == namespace).map(|(name, at)| (name.clone(), at.clone())).collect();
+                all.sort_by(|a, b| a.0.table.cmp(&b.0.table));
+                Ok(all)
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let rows = client
+                    .query(
+                        "SELECT table_name, metadata_location FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL ORDER BY table_name",
+                        &[&CATALOG_NAME, &namespace],
+                    )
+                    .await
+                    .with_context(|| format!("list the tables of {namespace} in the catalog"))?;
+                Ok(rows.iter().map(|row| (TableName { namespace: namespace.to_string(), table: row.get(0) }, row.get(1))).collect())
+            }
+        }
+    }
+
+    /// Every table the catalog keeps, by namespace and then by name.
+    pub async fn every_table(&self) -> Result<Vec<TableName>> {
+        match &self.kept {
+            Kept::Memory { tables, .. } => {
+                let mut all: Vec<TableName> = tables.lock().expect("the catalog").keys().cloned().collect();
+                all.sort_by(|a, b| (&a.namespace, &a.table).cmp(&(&b.namespace, &b.table)));
+                Ok(all)
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let rows = client
+                    .query(
+                        "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = $1 AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL) AND metadata_location IS NOT NULL",
+                        &[&CATALOG_NAME],
+                    )
+                    .await
+                    .context("list the tables of the catalog")?;
+                // Put in order here: the database's own order is its collation's.
+                let mut all: Vec<TableName> = rows.iter().map(|row| TableName { namespace: row.get(0), table: row.get(1) }).collect();
+                all.sort_by(|a, b| (&a.namespace, &a.table).cmp(&(&b.namespace, &b.table)));
+                Ok(all)
+            }
+        }
+    }
+
+    /// Take the table's row out of the catalog. Its files stay where they
+    /// are. Says whether there was one.
+    pub async fn forget(&self, table: &TableName) -> Result<bool> {
+        match &self.kept {
+            Kept::Memory { tables, keepers, .. } => {
+                keepers.lock().expect("the catalog").remove(table);
+                Ok(tables.lock().expect("the catalog").remove(table).is_some())
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                client
+                    .execute("DELETE FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[&CATALOG_NAME, &table.namespace, &table.table])
+                    .await
+                    .with_context(|| format!("take the keeper of {table} out of the catalog"))?;
+                let gone = client
+                    .execute("DELETE FROM iceberg_tables WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3", &[&CATALOG_NAME, &table.namespace, &table.table])
+                    .await
+                    .with_context(|| format!("take {table} out of the catalog"))?;
+                Ok(gone == 1)
+            }
+        }
+    }
+
+    /// Ask that `writer` be the one that keeps the table for `lease_ms`
+    /// from now, and say who keeps it after the asking and for how many
+    /// milliseconds more: `writer`, when nobody did, when it did already
+    /// (and now for the whole of `lease_ms` again) or when another's time
+    /// had run out; otherwise the other, left as it was. The time is the
+    /// catalog's own, so that the clocks of two writers do not come into it.
+    pub async fn keep(&self, table: &TableName, writer: &str, lease_ms: i64) -> Result<Option<(String, i64)>> {
+        match &self.kept {
+            Kept::Memory { keepers, .. } => {
+                let mut keepers = keepers.lock().expect("the catalog");
+                let now = now_ms();
+                if keepers.get(table).is_none_or(|(holder, until)| holder == writer || *until <= now) {
+                    keepers.insert(table.clone(), (writer.to_string(), now + lease_ms));
+                }
+                Ok(keepers.get(table).map(|(holder, until)| (holder.clone(), until - now)))
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                client
+                    .execute(
+                        &format!(
+                            "INSERT INTO siglake_keepers AS k (catalog_name, table_namespace, table_name, writer, until_ms) VALUES ($1, $2, $3, $4, {DB_NOW_MS} + $5) \
+                             ON CONFLICT (catalog_name, table_namespace, table_name) DO UPDATE SET writer = EXCLUDED.writer, until_ms = EXCLUDED.until_ms \
+                             WHERE k.writer = EXCLUDED.writer OR k.until_ms <= {DB_NOW_MS}"
+                        ),
+                        &[&CATALOG_NAME, &table.namespace, &table.table, &writer, &lease_ms],
+                    )
+                    .await
+                    .with_context(|| format!("ask the catalog to keep {table}"))?;
+                let row = client
+                    .query_opt(
+                        &format!("SELECT writer, until_ms - {DB_NOW_MS} FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3"),
+                        &[&CATALOG_NAME, &table.namespace, &table.table],
+                    )
+                    .await
+                    .with_context(|| format!("ask the catalog who keeps {table}"))?;
+                Ok(row.map(|row| (row.get(0), row.get(1))))
+            }
+        }
+    }
+
+    /// Say that the compactor `name` is at work on the tables of
+    /// `namespaces`, or of every namespace where none is named, for
+    /// `lease_ms` more, and ask which compactors are at work: every one
+    /// that has said so and whose time has not run out, `name` among them,
+    /// each with a namespace it works on, the empty name standing for
+    /// every namespace. The compactors of a namespace deal its tables among
+    /// themselves by this list ([`crate::compact::owner`]), so each says it
+    /// again well within its time. The database keeps the list in a table
+    /// of its own, which the first compactor to ask makes.
+    pub async fn compactors(&self, name: &str, namespaces: &[String], lease_ms: i64) -> Result<Vec<(String, String)>> {
+        let of: Vec<String> = if namespaces.is_empty() { vec![String::new()] } else { namespaces.to_vec() };
+        match &self.kept {
+            Kept::Memory { compactors, .. } => {
+                let mut compactors = compactors.lock().expect("the catalog");
+                let now = now_ms();
+                for namespace in of {
+                    compactors.insert((name.to_string(), namespace), now + lease_ms);
+                }
+                compactors.retain(|_, until| *until > now);
+                let mut all: Vec<(String, String)> = compactors.keys().cloned().collect();
+                all.sort();
+                Ok(all)
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let said = format!(
+                    "INSERT INTO siglake_compactors (catalog_name, name, table_namespace, until_ms) \
+                     SELECT $1::varchar, $2::varchar, namespace, {DB_NOW_MS} + $4::bigint FROM unnest($3::text[]) AS namespace \
+                     ON CONFLICT (catalog_name, name, table_namespace) DO UPDATE SET until_ms = EXCLUDED.until_ms"
+                );
+                if client.execute(&said, &[&CATALOG_NAME, &name, &of, &lease_ms]).await.is_err() {
+                    // The table is not there yet, as far as can be told: made, and said again.
+                    // Two compactors that start together both make it, and the database
+                    // tells one of them so: by then it is there.
+                    if let Err(first) = client.batch_execute(COMPACTORS).await {
+                        client.batch_execute(COMPACTORS).await.map_err(|_| anyhow!(first)).context("make the catalog's table of compactors")?;
+                    }
+                    client.execute(&said, &[&CATALOG_NAME, &name, &of, &lease_ms]).await.context("tell the catalog of this compactor")?;
+                }
+                client
+                    .execute(&format!("DELETE FROM siglake_compactors WHERE catalog_name = $1 AND until_ms <= {DB_NOW_MS}"), &[&CATALOG_NAME])
+                    .await
+                    .context("forget the compactors that are gone")?;
+                let rows = client
+                    .query("SELECT name, table_namespace FROM siglake_compactors WHERE catalog_name = $1 ORDER BY name, table_namespace", &[&CATALOG_NAME])
+                    .await
+                    .context("ask the catalog for its compactors")?;
+                Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+            }
+        }
+    }
+
+    /// Take the compactor `name` off that list as it leaves, so that the
+    /// others have its tables at their next ask and not when its time runs
+    /// out.
+    pub async fn compactor_gone(&self, name: &str) -> Result<()> {
+        match &self.kept {
+            Kept::Memory { compactors, .. } => {
+                compactors.lock().expect("the catalog").retain(|(compactor, _), _| compactor != name);
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                // No table of compactors is no compactor to take off it.
+                let _ = client.execute("DELETE FROM siglake_compactors WHERE catalog_name = $1 AND name = $2", &[&CATALOG_NAME, &name]).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give the table up as `writer` leaves, so that the next to ask has it
+    /// at once. Says whether `writer` was the one that kept it.
+    pub async fn give_up(&self, table: &TableName, writer: &str) -> Result<bool> {
+        match &self.kept {
+            Kept::Memory { keepers, .. } => {
+                let mut keepers = keepers.lock().expect("the catalog");
+                let held = keepers.get(table).is_some_and(|(holder, _)| holder == writer);
+                if held {
+                    keepers.remove(table);
+                }
+                Ok(held)
+            }
+            Kept::Postgres { url, client } => {
+                let client = self.client(url, client).await?;
+                let gone = client
+                    .execute(
+                        "DELETE FROM siglake_keepers WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND writer = $4",
+                        &[&CATALOG_NAME, &table.namespace, &table.table, &writer],
+                    )
+                    .await
+                    .with_context(|| format!("give up {table} in the catalog"))?;
+                Ok(gone == 1)
+            }
+        }
+    }
+}
+
+/// One table's place in a catalog: what a store of the table's files carries
+/// when the table's current metadata is recorded there.
+#[derive(Debug)]
+pub struct Pointer {
+    pub catalog: Arc<Catalog>,
+    pub table: TableName,
+    /// The metadata file of each version this program has met, relative to
+    /// the table's location: its own commits, the versions it has loaded,
+    /// and those a walk back from the current one has found.
+    files: Mutex<HashMap<u64, String>>,
+}
+
+impl Pointer {
+    pub fn new(catalog: Arc<Catalog>, table: TableName) -> Arc<Pointer> {
+        Arc::new(Pointer { catalog, table, files: Mutex::new(HashMap::new()) })
+    }
+
+    /// Say, the first time a program asks the catalog for a table, that it
+    /// is kept there and under which name: the name is the one the table
+    /// is asked for by, whatever its store was first opened as.
+    fn say(&self) {
+        static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+        let mut said = SAID.lock().expect("the tables said");
+        if matches!(self.catalog.kept, Kept::Postgres { .. }) && said.get_or_insert_with(Default::default).insert(self.table.to_string()) {
+            eprintln!("the table {} is kept in the catalog at {}", self.table, self.catalog.place());
+        }
+    }
+
+    /// Where the table's current metadata is, with its version. `None`: the
+    /// catalog has no such table.
+    pub async fn current(&self) -> Result<Option<At>> {
+        self.say();
+        let Some(location) = self.catalog.current(&self.table).await? else { return Ok(None) };
+        let version = version_of(&location).with_context(|| format!("the catalog names {location} for {}, which is not named as a metadata file is", self.table))?;
+        Ok(Some(At { version, location }))
+    }
+
+    pub async fn swap(&self, expected: Option<&str>, next: &str) -> Result<bool> {
+        self.catalog.swap(&self.table, expected, next).await
+    }
+
+    /// Remember where the metadata of `version` is.
+    pub fn note(&self, version: u64, relative: &str) {
+        self.files.lock().expect("the versions met").insert(version, relative.to_string());
+    }
+
+    /// Where the metadata of `version` is, if this program has met it.
+    pub fn file(&self, version: u64) -> Option<String> {
+        self.files.lock().expect("the versions met").get(&version).cloned()
+    }
+}
+
+/// `siglake catalog`: what the catalog that `SIGLAKE_CATALOG` names says, and
+/// the two changes to it that are not a commit.
+#[derive(Args, Debug)]
+pub struct CatalogArgs {
+    #[command(subcommand)]
+    pub action: CatalogAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CatalogAction {
+    /// The tables of a namespace, each with where its metadata is.
+    List {
+        #[arg(default_value = "default")]
+        namespace: String,
+    },
+    /// The namespaces that have a table.
+    Namespaces,
+    /// Where one table's metadata is: what another engine is given to read
+    /// the table without the catalog.
+    Where {
+        /// namespace.name
+        name: String,
+    },
+    /// Put into the catalog a table that is kept by the names in its own
+    /// directory, at its newest version and as it is: that version's
+    /// metadata is written once more under a name such as a catalog gives
+    /// (another engine tells the next version's name from it), and nothing
+    /// else of the table is written. From then on its writers go through
+    /// the catalog, all of them: one left going by the directory would make
+    /// versions that no reader of the catalog sees.
+    Register {
+        /// The table's location, s3://bucket/prefix or file:///dir.
+        #[arg(long)]
+        sink: SinkSpec,
+        #[arg(long, default_value = "us-west-2")]
+        region: String,
+        /// namespace.name; `default.` and the last part of the location when not given.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Take a table out of the catalog. Its files stay where they are.
+    Forget {
+        /// namespace.name
+        name: String,
+    },
+}
+
+pub fn run_catalog(args: CatalogArgs) -> Result<()> {
+    let Some(catalog) = Catalog::from_env()? else { bail!("SIGLAKE_CATALOG names no catalog") };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async {
+        match args.action {
+            CatalogAction::List { namespace } => {
+                for (table, location) in catalog.tables(&namespace).await? {
+                    println!("{}", json!({"table": table.to_string(), "metadata_location": location, "version": version_of(&location)}));
+                }
+            }
+            CatalogAction::Namespaces => {
+                for namespace in catalog.namespaces().await? {
+                    println!("{}", json!({"namespace": namespace}));
+                }
+            }
+            CatalogAction::Where { name } => {
+                let table = TableName::parse(&name)?;
+                let Some(location) = catalog.current(&table).await? else { bail!("the catalog at {} has no table {table}", catalog.place()) };
+                println!("{}", json!({"table": table.to_string(), "metadata_location": location, "version": version_of(&location)}));
+            }
+            CatalogAction::Register { sink, region, name } => {
+                let Some(store) = Store::open(&sink, &region)? else { bail!("give the table's location, not null") };
+                // The table as its directory has it, whatever the catalog says.
+                let store = Store { pointer: None, ..store };
+                let table = match name {
+                    Some(name) => TableName::parse(&name)?,
+                    None => TableName::of_location(&store.url)?,
+                };
+                let Some(newest) = crate::iceberg::versions(&store).await?.last().copied() else { bail!("{} holds no table kept by its own directory", store.url) };
+                if catalog.current(&table).await?.is_some() {
+                    bail!("the catalog at {} has a table {table} already", catalog.place());
+                }
+                let from = store.key(&format!("metadata/v{newest}.metadata.json"));
+                let document = store.store.get(&from).await.with_context(|| format!("get {from}"))?.bytes().await?;
+                let relative = metadata_name(newest);
+                store.store.put(&store.key(&relative), document.into()).await.with_context(|| format!("put {relative}"))?;
+                let location = store.url_for(&relative);
+                if !catalog.swap(&table, None, &location).await? {
+                    let _ = store.store.delete(&store.key(&relative)).await;
+                    bail!("the catalog at {} has a table {table} already", catalog.place());
+                }
+                println!("{}", json!({"table": table.to_string(), "metadata_location": location, "version": newest}));
+            }
+            CatalogAction::Forget { name } => {
+                let table = TableName::parse(&name)?;
+                println!("{}", json!({"table": table.to_string(), "forgotten": catalog.forget(&table).await?}));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_metadata_file_says_its_version() {
+        assert_eq!(version_of("s3://b/t/metadata/v12.metadata.json"), Some(12));
+        assert_eq!(version_of("s3://b/t/metadata/00012-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json"), Some(12));
+        assert_eq!(version_of("metadata/1234567-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json"), Some(1234567));
+        assert_eq!(version_of("metadata/00012-not-a-uuid.metadata.json"), None);
+        assert_eq!(version_of("metadata/v12.files.json.zst"), None);
+        let name = metadata_name(7);
+        assert!(name.starts_with("metadata/00007-"));
+        assert_eq!(version_of(&name), Some(7));
+        assert_ne!(name, metadata_name(7));
+    }
+
+    #[test]
+    fn a_table_is_where_its_metadata_is_under() {
+        assert_eq!(location_of("s3://bucket/root/acme/logs/metadata/00012-0192f3a1.metadata.json"), Some("s3://bucket/root/acme/logs"));
+        assert_eq!(location_of("file:///data/t/metadata/v3.metadata.json"), Some("file:///data/t"));
+        assert_eq!(location_of("s3://bucket/root/acme/logs/00012.metadata.json"), None);
+        assert_eq!(location_of("s3://bucket/metadata/old/00012.metadata.json"), None);
+    }
+
+    #[test]
+    fn a_table_is_named_by_its_namespace() {
+        assert_eq!(TableName::parse("a.b.logs").unwrap(), TableName { namespace: "a.b".into(), table: "logs".into() });
+        assert!(TableName::parse("logs").is_err());
+        assert_eq!(TableName::of_location("s3://bucket/runs/h1b-12131934/").unwrap().to_string(), "default.h1b_12131934");
+        assert_eq!(without_password("postgres://siglake:secret@db:5432/catalog"), "postgres://db:5432/catalog");
+    }
+
+    /// A name no other test, and no earlier run of this one, has used: the
+    /// database the tests may be given outlives them.
+    pub(crate) fn fresh(namespace: &str) -> TableName {
+        TableName { namespace: namespace.to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) }
+    }
+
+    async fn swaps(catalog: Arc<Catalog>) {
+        let namespace = format!("ns_{}", uuid::Uuid::now_v7().simple());
+        let table = fresh(&namespace);
+        assert_eq!(catalog.current(&table).await.unwrap(), None);
+        assert!(!catalog.swap(&table, Some("a"), "b").await.unwrap());
+        assert!(catalog.swap(&table, None, "a").await.unwrap());
+        assert!(!catalog.swap(&table, None, "b").await.unwrap());
+        assert!(catalog.swap(&table, Some("a"), "b").await.unwrap());
+        assert!(!catalog.swap(&table, Some("a"), "c").await.unwrap());
+        assert_eq!(catalog.current(&table).await.unwrap().as_deref(), Some("b"));
+        assert_eq!(catalog.tables(&namespace).await.unwrap(), vec![(table.clone(), "b".to_string())]);
+        // Asked of several namespaces at once, one of them without tables.
+        let other = fresh(&format!("{namespace}_other"));
+        assert!(catalog.swap(&other, None, "o").await.unwrap());
+        let mut all = catalog.currents(&[namespace.clone(), other.namespace.clone(), format!("{namespace}_none")]).await.unwrap();
+        all.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(all, vec![(table.clone(), "b".to_string()), (other.clone(), "o".to_string())]);
+        assert_eq!(catalog.currents(&[]).await.unwrap(), vec![]);
+        assert!(catalog.forget(&other).await.unwrap());
+        let every = catalog.every_table().await.unwrap();
+        assert!(every.contains(&table) && every.windows(2).all(|pair| (&pair[0].namespace, &pair[0].table) <= (&pair[1].namespace, &pair[1].table)), "{every:?}");
+
+        // Thirty-two at once for the place after `b`, each over a
+        // connection of its own: one of them has it.
+        let tries: Vec<_> = (0..32)
+            .map(|n| {
+                let (catalog, table) = (catalog.another(), table.clone());
+                tokio::spawn(async move { catalog.swap(&table, Some("b"), &format!("c{n}")).await.unwrap().then_some(n) })
+            })
+            .collect();
+        let mut won = Vec::new();
+        for attempt in tries {
+            won.extend(attempt.await.unwrap());
+        }
+        assert_eq!(won.len(), 1, "{won:?}");
+        assert_eq!(catalog.current(&table).await.unwrap(), Some(format!("c{}", won[0])));
+
+        assert!(catalog.forget(&table).await.unwrap());
+        assert!(!catalog.forget(&table).await.unwrap());
+        assert_eq!(catalog.current(&table).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_swap_lands_only_on_what_was_expected() {
+        swaps(Catalog::memory()).await;
+        // And in the database the tests are given, when they are given one.
+        if std::env::var("SIGLAKE_TEST_CATALOG").is_ok_and(|url| !url.trim().is_empty()) {
+            swaps(Catalog::for_tests()).await;
+        }
+    }
+
+    async fn keeps(catalog: Arc<Catalog>) {
+        let table = fresh("keepers");
+        let holder = |held: Option<(String, i64)>| held.map(|(holder, left)| (holder, left > 0));
+        // Nobody keeps it: the first to ask does.
+        assert_eq!(holder(catalog.keep(&table, "a", 60_000).await.unwrap()), Some(("a".to_string(), true)));
+        // Another asking is told who has it, and how long is left of that.
+        let (name, left) = catalog.another().keep(&table, "b", 60_000).await.unwrap().unwrap();
+        assert!(name == "a" && left > 50_000 && left <= 60_000, "{name} {left}");
+        // Its own asking again is the whole of the time again.
+        let (name, left) = catalog.keep(&table, "a", 300_000).await.unwrap().unwrap();
+        assert!(name == "a" && left > 290_000, "{name} {left}");
+        // Only the one that keeps it gives it up, and then it is anyone's.
+        assert!(!catalog.give_up(&table, "b").await.unwrap());
+        assert!(catalog.give_up(&table, "a").await.unwrap());
+        // (Half a second: on a machine busy with the other tests, the
+        // answer itself has taken longer than forty milliseconds.)
+        assert_eq!(holder(catalog.keep(&table, "b", 500).await.unwrap()), Some(("b".to_string(), true)));
+        // And a time that has run out is anyone's.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert_eq!(holder(catalog.keep(&table, "a", 60_000).await.unwrap()), Some(("a".to_string(), true)));
+        assert!(catalog.give_up(&table, "a").await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_database_that_cannot_be_reached_is_away() {
+        // Nothing listens there.
+        let refused = Catalog::postgres("postgres://127.0.0.1:1/none").current(&fresh("away")).await.unwrap_err();
+        assert!(away(&refused), "{refused:#}");
+        assert!(away(&anyhow::Error::new(Away::said("refused")).context("w.logs")));
+        // A URL that cannot be read, and what is none of the catalog's.
+        let unread = Catalog::postgres("postgres://127.0.0.1:port/none").current(&fresh("away")).await.unwrap_err();
+        assert!(!away(&unread), "{unread:#}");
+        assert!(!away(&anyhow!("the store")));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_database_that_takes_a_connection_and_says_nothing_is_away() {
+        // The system takes connections for a listener nobody accepts from,
+        // and nothing is ever said on them.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let catalog = Catalog::postgres(&format!("postgres://siglake@127.0.0.1:{}/none", listener.local_addr().unwrap().port()));
+        let began = std::time::Instant::now();
+        let table = fresh("silent");
+        let (one, other) = tokio::join!(catalog.current(&table), catalog.current(&table));
+        let took = began.elapsed();
+        for answer in [one, other] {
+            let err = answer.unwrap_err();
+            assert!(away(&err), "{err:#}");
+        }
+        // Both in the time of one try: the one that waited behind the
+        // other was told what it found, and so is one that asks just after.
+        assert!(took >= CONNECT_WITHIN && took < CONNECT_WITHIN * 2 - std::time::Duration::from_millis(200), "{took:?}");
+        let just_after = std::time::Instant::now();
+        assert!(away(&catalog.reached().await.unwrap_err()));
+        assert!(just_after.elapsed() < std::time::Duration::from_millis(200), "{:?}", just_after.elapsed());
+        // And asked a second later, it tries again.
+        tokio::time::sleep(TRY_AGAIN_AFTER).await;
+        let again = std::time::Instant::now();
+        assert!(away(&catalog.current(&table).await.unwrap_err()));
+        assert!(again.elapsed() >= CONNECT_WITHIN, "{:?}", again.elapsed());
+        // A catalog that is there is reached.
+        Catalog::memory().reached().await.unwrap();
+        if std::env::var("SIGLAKE_TEST_CATALOG").is_ok_and(|url| !url.trim().is_empty()) {
+            Catalog::for_tests().reached().await.unwrap();
+        }
+        drop(listener);
+    }
+
+    /// Over TLS, when the tests are given a database that speaks it:
+    /// `SIGLAKE_TEST_CATALOG_TLS`, a URL with `sslmode=require`, and
+    /// `SIGLAKE_CATALOG_CA` for the authority that signed its certificate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_catalog_is_reached_over_tls() {
+        let Ok(url) = std::env::var("SIGLAKE_TEST_CATALOG_TLS") else { return };
+        assert!(url.contains("sslmode=require"), "the URL does not ask for TLS");
+        swaps(Catalog::postgres(&url)).await;
+        // And not by a program that does not know the authority.
+        if let Ok(ca) = std::env::var("SIGLAKE_CATALOG_CA") {
+            std::env::remove_var("SIGLAKE_CATALOG_CA");
+            let unknown = Catalog::postgres(&url).current(&fresh("tls")).await;
+            std::env::set_var("SIGLAKE_CATALOG_CA", ca);
+            assert!(unknown.is_err(), "a certificate nobody vouches for was taken");
+        }
+    }
+
+    async fn lists(catalog: Arc<Catalog>) {
+        // Namespaces of this test's own: the database may have compactors
+        // of other namespaces at work, which are none of its business.
+        let ns = |name: &str| format!("{name}_{}", uuid::Uuid::now_v7().simple());
+        let (one, two) = (ns("one"), ns("two"));
+        let of = |all: Vec<(String, String)>, namespace: &str| -> Vec<String> { all.into_iter().filter(|(_, of)| of == namespace).map(|(name, _)| name).collect() };
+        let (a, b, c) = (ns("a"), ns("b"), ns("c"));
+        let said = catalog.compactors(&b, &[one.clone(), two.clone()], 60_000).await.unwrap();
+        assert_eq!((of(said.clone(), &one), of(said, &two)), (vec![b.clone()], vec![b.clone()]));
+        // Another, of one of the two namespaces, as another program says it.
+        let said = catalog.another().compactors(&a, std::slice::from_ref(&one), 150).await.unwrap();
+        assert_eq!((of(said.clone(), &one), of(said, &two)), (vec![a.clone(), b.clone()], vec![b.clone()]));
+        // Its time runs out, and it is on the list no longer.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let said = catalog.compactors(&b, &[one.clone(), two.clone()], 60_000).await.unwrap();
+        assert_eq!(of(said, &one), vec![b.clone()]);
+        // One that leaves is off it at once, for every namespace it had.
+        let said = catalog.compactors(&c, std::slice::from_ref(&two), 60_000).await.unwrap();
+        assert_eq!((of(said.clone(), &one), of(said, &two)), (vec![b.clone()], vec![b.clone(), c.clone()]));
+        catalog.compactor_gone(&b).await.unwrap();
+        let said = catalog.compactors(&c, std::slice::from_ref(&two), 60_000).await.unwrap();
+        assert_eq!((of(said.clone(), &one), of(said, &two)), (vec![], vec![c.clone()]));
+        catalog.compactor_gone(&c).await.unwrap();
+    }
+
+    /// A table of a server has runtimes of its own, which end when it is
+    /// closed: the catalog's connection, which the server's tables share,
+    /// is the same one afterwards.
+    #[test]
+    fn a_connection_outlives_the_runtime_it_was_first_asked_from() {
+        let catalog = Catalog::for_tests();
+        let table = TableName::parse(&format!("outlives_{}.t", uuid::Uuid::now_v7().simple())).unwrap();
+        let held = |rt: &tokio::runtime::Runtime| match &catalog.kept {
+            Kept::Postgres { client, .. } => rt.block_on(client.read()).clone(),
+            Kept::Memory { .. } => None,
+        };
+        let first = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        assert_eq!(first.block_on(catalog.current(&table)).unwrap(), None);
+        let before = held(&first);
+        drop(first);
+        let second = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert_eq!(second.block_on(catalog.current(&table)).unwrap(), None);
+        match (before, held(&second)) {
+            (Some(before), Some(after)) => assert!(Arc::ptr_eq(&before, &after) && !after.is_closed(), "the connection was made again"),
+            (None, None) => {}
+            _ => panic!("a connection came or went"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_compactor_is_listed_until_its_time_runs_out_or_it_leaves() {
+        lists(Catalog::memory()).await;
+        // One of every namespace is listed under the empty name.
+        let catalog = Catalog::memory();
+        assert_eq!(catalog.compactors("all", &[], 60_000).await.unwrap(), [("all".to_string(), String::new())]);
+        if std::env::var("SIGLAKE_TEST_CATALOG").is_ok_and(|url| !url.trim().is_empty()) {
+            lists(Catalog::for_tests()).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_writer_at_a_time_keeps_a_table() {
+        keeps(Catalog::memory()).await;
+        if std::env::var("SIGLAKE_TEST_CATALOG").is_ok_and(|url| !url.trim().is_empty()) {
+            keeps(Catalog::for_tests()).await;
+        }
+    }
+}

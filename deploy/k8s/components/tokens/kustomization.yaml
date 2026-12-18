@@ -1,0 +1,54 @@
+# Tokens: who may send to a workspace and who may ask of it (src/tokens.rs).
+# Added to an overlay of the base (`components: [../../components/tokens]`):
+#
+#   ingest   takes a request only if it bears a token of the file
+#            (Authorization: Bearer <token>) that may send to the workspace
+#            the request is for: 401 without one, 403 with one that is not
+#            for it; over gRPC, UNAUTHENTICATED and PERMISSION_DENIED
+#   query    answers a question only if it bears one that may ask of every
+#            workspace whose tables the question names
+#
+# The file is the key `tokens.json` of the Secret `siglake-tokens`, which has
+# to be there: a pod without it does not start.
+#
+#   kubectl -n siglake create secret generic siglake-tokens --from-file=tokens.json
+#
+#   {"tokens": [
+#     {"name": "acme-collector", "token": "...", "send": ["acme"]},
+#     {"name": "acme-dashboards", "sha256": "...", "ask": ["acme"]},
+#     {"name": "operators", "token": "...", "send": ["*"], "ask": ["*"]}
+#   ]}
+#
+# A token is added or taken away by changing the Secret: a pod reads the
+# file again within seconds of the kubelet bringing the change to it, and
+# is not started again. /healthz, /readyz, /metrics and /stats stay open,
+# for the kubelet and for Prometheus. The compactor takes no requests.
+#
+# The processes have run this way on one machine.
+# The component renders (kubectl kustomize) and has not been applied to a
+# cluster.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: StatefulSet, name: siglake-ingest}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SIGLAKE_TOKENS, value: /tokens/tokens.json}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: tokens, mountPath: /tokens, readOnly: true}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: tokens, secret: {secretName: siglake-tokens}}
+  - target: {kind: Deployment, name: siglake-query}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SIGLAKE_TOKENS, value: /tokens/tokens.json}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: tokens, mountPath: /tokens, readOnly: true}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: tokens, secret: {secretName: siglake-tokens}}

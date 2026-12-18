@@ -5,56 +5,59 @@ Please follow our [Code of Conduct](CODE_OF_CONDUCT.md) when participating.
 
 ## Getting started
 
-Check [existing issues](https://github.com/siglake/siglake/issues) before opening
-one. For a bug, include the Siglake version, a small reproduction, and the
-expected and actual behavior. Remove credentials and sensitive data from logs.
-Report security vulnerabilities privately using [SECURITY.md](SECURITY.md).
+Check [existing issues](https://github.com/siglake/siglake/issues) before
+opening one. For a bug, include the Siglake version (`siglake --version`), a
+small reproduction, and the expected and actual behavior. Remove credentials
+and sensitive data from logs. Report security vulnerabilities privately
+using [SECURITY.md](SECURITY.md).
 
-For a substantial feature or architectural change, open an issue to discuss the
-approach before investing in an implementation. Small fixes can go straight to
-a pull request.
+For a substantial feature or a change of design, open an issue to discuss
+the approach before investing in an implementation. Small fixes can go
+straight to a pull request.
 
 ## Build and test
 
 Fork the repository and create a branch from `main`. Install Rust with
 [rustup](https://rustup.rs/); it selects the toolchain pinned in
-[`rust-toolchain.toml`](rust-toolchain.toml).
+[`rust-toolchain.toml`](rust-toolchain.toml). There are two packages, each
+with its own lock file: the ingest and compaction program at the root, and
+the reader in `query/`.
 
 ```sh
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+cargo build --release --locked && cargo test --release --locked
+(cd query && cargo build --release --locked && cargo test --release --locked)
 ```
 
-The workspace tests need no cloud credentials or external services. To run the
-local service stack with Docker Compose, follow the
-[README quickstart](README.md#try-it-locally).
+The tests need no network and no cloud credentials. Those that try the
+catalog against a real Postgres are skipped unless `SIGLAKE_TEST_CATALOG` holds a
+`postgres://` URL of a database they may write to.
 
-[`scripts/ci-local.sh`](scripts/ci-local.sh) runs the combined local checks and
-reports any missing tools. Use `--all --strict` for the full integration gate;
-this also requires Docker, kind, and the external-reader dependencies described
-in the script. Include the checks you ran and any skips in your pull request.
+Siglake is built, tested and measured on Linux, on arm64 and on x86-64. A
+report of how it builds and behaves elsewhere is a welcome contribution in
+itself.
 
-The Python MCP adapter has separate tests and setup instructions in
-[`integrations/mcp/README.md`](integrations/mcp/README.md).
+[`scripts/readme_check.py`](scripts/readme_check.py) starts the programs
+you built and tries everything the README shows against them. The pages
+under [`docs/`](docs/) name the script behind each check and measurement
+they describe.
 
 ## Submit a pull request
 
-Keep changes focused, explain the problem and resulting behavior, and add or
-update tests for behavior changes. Update documentation when an interface or
-configuration changes, and record new limitations in
-[`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
+Keep changes focused, explain the problem and the resulting behavior, and
+add or update tests for behavior changes. When an endpoint, a setting or a
+default changes, change the page that describes it
+([`docs/otlp-endpoint.md`](docs/otlp-endpoint.md),
+[`docs/sql-endpoint.md`](docs/sql-endpoint.md),
+[`docs/running.md`](docs/running.md)) and the check that tries it in the
+same pull request. A change that could move a published figure should say
+what was measured.
 
-Follow the surrounding code's conventions. The
-[architecture guide](docs/ARCHITECTURE.md) explains the main components;
-[`third_party/README.md`](third_party/README.md) describes the vendored forks
-and their additional checks.
-
-Sign off each commit and open a pull request against `main`. Address review
-feedback and make sure the relevant CI checks pass before merging. CI for a
-fork's pull request may wait for maintainer approval, including after a new
-push; this does not mean your change failed.
+Follow the surrounding code's conventions. Sign off each commit and open a
+pull request against `main`. A pull request's run builds both packages with
+warnings refused and runs every test on both architectures, the catalog's
+against a Postgres made for the run (`.github/workflows/ci.yml`). Where the
+repository's settings ask for it, a first-time contributor's run waits for
+a maintainer to approve it.
 
 ### Licensing and sign-off
 
@@ -63,8 +66,8 @@ Contributor License Agreement (CLA).
 
 Every commit must include a `Signed-off-by:` trailer certifying the
 [Developer Certificate of Origin 1.1](https://developercertificate.org/): you
-wrote the change or have the right to contribute it under the project's license.
-Add the trailer using your configured name and email:
+wrote the change or have the right to contribute it under the project's
+license. Add the trailer using your configured name and email:
 
 ```sh
 git commit -s

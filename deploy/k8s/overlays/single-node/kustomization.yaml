@@ -1,0 +1,56 @@
+# One of each on one machine of 16 processors and 64 GiB, for trying the
+# pieces together: a single-machine cluster with a local volume provisioner
+# (the class is named local-path, as k3s names its own), the image loaded
+# into the node by hand, the node's own role toward the store. The table's
+# location is the one line of table.env. NOT TRIED YET: nothing here has
+# been applied to a cluster.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+configMapGenerator:
+  - name: siglake
+    behavior: merge
+    envs:
+      - table.env
+patches:
+  - target: {kind: StatefulSet, name: siglake-ingest}
+    patch: |-
+      - op: add
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: local-path
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: {cpu: "9", memory: 32Gi}
+          limits: {cpu: "9", memory: 32Gi}
+  - target: {kind: Deployment, name: siglake-compactor}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: {cpu: "3", memory: 6Gi}
+          limits: {cpu: "3", memory: 6Gi}
+  - target: {kind: Deployment, name: siglake-query}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests: {cpu: "2", memory: 6Gi}
+          limits: {memory: 6Gi}
+  # One machine has no room for a second ingest pod of this size.
+  - target: {kind: HorizontalPodAutoscaler, name: siglake-ingest}
+    patch: |-
+      $patch: delete
+      apiVersion: autoscaling/v2
+      kind: HorizontalPodAutoscaler
+      metadata:
+        name: siglake-ingest
+  - target: {kind: HorizontalPodAutoscaler, name: siglake-query}
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+      - op: replace
+        path: /spec/maxReplicas
+        value: 2

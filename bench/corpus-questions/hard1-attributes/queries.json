@@ -1,0 +1,58 @@
+[
+ {
+  "id": "A01",
+  "family": "count",
+  "description": "one user's rows in the last tenth of the time: a value of a record's attribute few rows hold",
+  "source_sql": "SELECT count(*) FROM logs WHERE log_attributes['userId'] = '02eb4c0a-974b-11f0-aa16-ba2277eb1212' AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE log_attributes['userId'] = '02eb4c0a-974b-11f0-aa16-ba2277eb1212' AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00'"
+ },
+ {
+  "id": "A02",
+  "family": "count",
+  "description": "one product's rows in one day: a value many rows hold",
+  "source_sql": "SELECT count(*) FROM logs WHERE log_attributes['productId'] = '0PUK6V6EV0' AND \"timestamp\" >= '2025-12-17 00:00:00' AND \"timestamp\" < '2025-12-18 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE log_attributes['productId'] = '0PUK6V6EV0' AND timestamp >= '2025-12-17 00:00:00' AND timestamp < '2025-12-18 00:00:00'"
+ },
+ {
+  "id": "A03",
+  "family": "rows",
+  "description": "the rows that name one trace in an attribute, in one day",
+  "source_sql": "SELECT service_name, body, \"timestamp\" FROM logs WHERE log_attributes['trace_id'] = '47e99d9ba25086a427350cc333ba5a67' AND \"timestamp\" >= '2025-12-17 00:00:00' AND \"timestamp\" < '2025-12-18 00:00:00' ORDER BY \"timestamp\"",
+  "sql": "SELECT service_name, body, timestamp FROM hippo WHERE log_attributes['trace_id'] = '47e99d9ba25086a427350cc333ba5a67' AND timestamp >= '2025-12-17 00:00:00' AND timestamp < '2025-12-18 00:00:00' ORDER BY timestamp"
+ },
+ {
+  "id": "A04",
+  "family": "group",
+  "description": "one day's rows by an attribute of few values",
+  "source_sql": "SELECT log_attributes['level'] AS level, count(*) AS n FROM logs WHERE \"timestamp\" >= '2025-12-17 00:00:00' AND \"timestamp\" < '2025-12-18 00:00:00' GROUP BY 1 ORDER BY n DESC",
+  "sql": "SELECT log_attributes['level'] AS level, count(*) AS n FROM hippo WHERE timestamp >= '2025-12-17 00:00:00' AND timestamp < '2025-12-18 00:00:00' GROUP BY 1 ORDER BY n DESC"
+ },
+ {
+  "id": "A05",
+  "family": "count",
+  "description": "how many users one day's rows name: every value of an attribute of many",
+  "source_sql": "SELECT count(DISTINCT log_attributes['userId']) FROM logs WHERE \"timestamp\" >= '2025-12-17 00:00:00' AND \"timestamp\" < '2025-12-18 00:00:00'",
+  "sql": "SELECT count(DISTINCT log_attributes['userId']) FROM hippo WHERE timestamp >= '2025-12-17 00:00:00' AND timestamp < '2025-12-18 00:00:00'"
+ },
+ {
+  "id": "A06",
+  "family": "recent",
+  "description": "latest rows of one service with two of their attributes, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body, log_attributes['log.file.path'] AS path, log_attributes['userId'] AS user_id FROM logs WHERE service_name = 'svc-stable-2759' AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body, log_attributes['log.file.path'] AS path, log_attributes['userId'] AS user_id FROM hippo WHERE service_name = 'svc-stable-2759' AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "A07",
+  "family": "recent",
+  "description": "latest rows with a rare word, with two of their attributes, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body, log_attributes['log.file.path'] AS path, log_attributes['userId'] AS user_id FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])36772(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body, log_attributes['log.file.path'] AS path, log_attributes['userId'] AS user_id FROM hippo WHERE word_terms(body, '36772') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "A08",
+  "family": "recent",
+  "description": "latest rows with a middling word, with two of their attributes, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body, log_attributes['log.file.path'] AS path, log_attributes['userId'] AS user_id FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body, log_attributes['log.file.path'] AS path, log_attributes['userId'] AS user_id FROM hippo WHERE word_terms(body, 'read') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY timestamp DESC LIMIT 100"
+ }
+]

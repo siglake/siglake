@@ -1,0 +1,93 @@
+# Compaction: `siglake compact`. It puts the files of days long past together
+# again, merges what a writer that left had waiting, takes old versions and
+# the files they alone named out of the store, and lets go of the rows past
+# the table's retention.
+#
+# One compactor works on a table at a time, and the table names it. A second
+# pod waits and takes over when the first gives the table up, which it does
+# when told to stop, or when the name of one that was lost has run out
+# (--lease-secs, two minutes). So with the one table of this base more
+# replicas are spares, not more work done: how far behind the one at work is
+# shows in `siglake_old_rows_waiting` and `siglake_merge_rows_under_way` of
+# its /metrics. Told namespaces in place of a table (components/tables), the
+# replicas deal the tables among themselves, and more of them are more work
+# done.
+#
+# It reads its sources by parts and sends what it makes as it is written, so
+# what it holds does not grow with the files: about a gigabyte with one merge
+# of old files under way, measured. Half of its memory limit is what its
+# merges of old files may need together, which bounds how many run at once.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: siglake-compactor
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: compactor}
+spec:
+  # One, unless an autoscaler says more (components/tables has one): a
+  # number here would be put back each time the manifests are applied.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: compactor}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: compactor}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: siglake
+      # The merges of fresh commits under way are finished before it ends,
+      # and a merge of old files is left for the next compactor: seconds, not
+      # minutes. A pod of more weight that wants this one's machine waits
+      # out whatever is given here, so it is not generous.
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: compactor
+          image: siglake
+          command: [/usr/bin/tini, --, /usr/local/bin/siglake]
+          args:
+            - compact
+            - --table=$(SIGLAKE_TABLE)
+            - --region=$(AWS_REGION)
+            - --take=old
+            - --listen=0.0.0.0:9090
+            - --scratch-dir=/scratch
+          envFrom:
+            - configMapRef: {name: siglake}
+          env:
+            # The catalog the table is kept in, when there is one: a Secret
+            # `siglake-catalog` whose key `url` is a postgres:// URL. Without
+            # the Secret the table is kept by the names in its own directory.
+            - name: SIGLAKE_CATALOG
+              valueFrom:
+                secretKeyRef: {name: siglake-catalog, key: url, optional: true}
+          ports:
+            - name: metrics
+              containerPort: 9090
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: "4", memory: 8Gi}
+            limits: {memory: 8Gi}
+          volumeMounts:
+            - {name: scratch, mountPath: /scratch}
+            - {name: catalog, mountPath: /catalog, readOnly: true}
+      volumes:
+        # Under half of each index being merged waits here until its last
+        # term. Without it that waits in memory.
+        - name: scratch
+          emptyDir: {sizeLimit: 20Gi}
+        # The authority that signed the catalog database's certificate, when
+        # the Secret `siglake-catalog` has one as its key `ca.pem`
+        # (components/catalog-ca); with no Secret, or none there, nothing.
+        - name: catalog
+          secret: {secretName: siglake-catalog, optional: true, items: [{key: ca.pem, path: ca.pem}]}

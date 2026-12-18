@@ -1,0 +1,401 @@
+[
+ {
+  "id": "G01",
+  "family": "count",
+  "description": "a common word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'valkeycartstore')"
+ },
+ {
+  "id": "G02",
+  "family": "count",
+  "description": "a middling word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'read')"
+ },
+ {
+  "id": "G03",
+  "family": "count",
+  "description": "a rare word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])36772(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, '36772')"
+ },
+ {
+  "id": "G04",
+  "family": "count",
+  "description": "a word no row holds",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zzqxv7kj(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'zzqxv7kj')"
+ },
+ {
+  "id": "G05",
+  "family": "count",
+  "description": "two common words together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])rb(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'valkeycartstore rb')"
+ },
+ {
+  "id": "G06",
+  "family": "count",
+  "description": "a common and a middling word together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'valkeycartstore read')"
+ },
+ {
+  "id": "G07",
+  "family": "count",
+  "description": "two middling words together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])116(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'read 116')"
+ },
+ {
+  "id": "G08",
+  "family": "count",
+  "description": "a middling and a rare word together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])116(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])079(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, '116 079')"
+ },
+ {
+  "id": "G09",
+  "family": "count",
+  "description": "either of two common words",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])rb(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'valkeycartstore rb')"
+ },
+ {
+  "id": "G10",
+  "family": "count",
+  "description": "any of three middling words",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])116(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])9e812adb6070(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'read 116 9e812adb6070')"
+ },
+ {
+  "id": "G11",
+  "family": "count",
+  "description": "any of three rare words",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])36772(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])079(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])4545(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, '36772 079 4545')"
+ },
+ {
+  "id": "G12",
+  "family": "count",
+  "description": "the commonest pair of words, as a phrase",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])called[^A-Za-z0-9]+with(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'called with')"
+ },
+ {
+  "id": "G13",
+  "family": "count",
+  "description": "a middling pair of words, as a phrase",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])49[^A-Za-z0-9]+u003cnil(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, '49 u003cnil')"
+ },
+ {
+  "id": "G14",
+  "family": "count",
+  "description": "four words of one row, as a phrase",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])09[^A-Za-z0-9]+23[^A-Za-z0-9]+00[^A-Za-z0-9]+24(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, '09 23 00 24')"
+ },
+ {
+  "id": "G15",
+  "family": "count",
+  "description": "words that begin like a common word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])cal', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'cal')"
+ },
+ {
+  "id": "G16",
+  "family": "count",
+  "description": "words that begin like a middling word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])appl', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'appl')"
+ },
+ {
+  "id": "G17",
+  "family": "count",
+  "description": "words that end like a middling word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, 'tion(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_pattern(body, '*tion')"
+ },
+ {
+  "id": "G18",
+  "family": "count",
+  "description": "a common word without another",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') AND NOT (regexp_matches(body, '(?:^|[^A-Za-z0-9])rb(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'valkeycartstore') AND NOT word_terms(body, 'rb')"
+ },
+ {
+  "id": "G19",
+  "family": "count",
+  "description": "either of two words without a third",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i')) AND NOT (regexp_matches(body, '(?:^|[^A-Za-z0-9])116(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'valkeycartstore read') AND NOT word_terms(body, '116')"
+ },
+ {
+  "id": "G20",
+  "family": "count",
+  "description": "a common word in the last tenth of the time",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'valkeycartstore') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00'"
+ },
+ {
+  "id": "G21",
+  "family": "count",
+  "description": "a middling word in a hundredth of the time",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-11-06 23:59:59' AND '2025-11-07 21:36:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'read') AND timestamp BETWEEN '2025-11-06 23:59:59' AND '2025-11-07 21:36:00'"
+ },
+ {
+  "id": "G22",
+  "family": "count",
+  "description": "any of three words in the last tenth of the time",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])116(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])36772(?:[^A-Za-z0-9]|$)', 'i')) AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'read 116 36772') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00'"
+ },
+ {
+  "id": "G23",
+  "family": "count",
+  "description": "a middling word in one service",
+  "source_sql": "SELECT count(*) FROM logs WHERE service_name = 'svc-stable-2759' AND regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE service_name = 'svc-stable-2759' AND word_terms(body, 'read')"
+ },
+ {
+  "id": "G24",
+  "family": "group_by",
+  "description": "by severity: either of two words",
+  "source_sql": "SELECT severity_text, count(*) AS cnt FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i')) GROUP BY severity_text ORDER BY cnt DESC",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE word_any(body, 'valkeycartstore read') GROUP BY severity_text ORDER BY cnt DESC"
+ },
+ {
+  "id": "G25",
+  "family": "group_by",
+  "description": "by service: a middling word",
+  "source_sql": "SELECT service_name, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') GROUP BY service_name",
+  "sql": "SELECT service_name, count(*) AS cnt FROM hippo WHERE word_terms(body, 'read') GROUP BY service_name"
+ },
+ {
+  "id": "G26",
+  "family": "group_by",
+  "description": "by scope: a common word, the twenty largest",
+  "source_sql": "SELECT scope_name, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') GROUP BY scope_name ORDER BY cnt DESC LIMIT 20",
+  "sql": "SELECT scope_name, count(*) AS cnt FROM hippo WHERE word_terms(body, 'valkeycartstore') GROUP BY scope_name ORDER BY cnt DESC LIMIT 20"
+ },
+ {
+  "id": "G27",
+  "family": "group_by",
+  "description": "by minute: a common word",
+  "source_sql": "SELECT date_trunc('minute', \"timestamp\") AS minute, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' GROUP BY minute ORDER BY minute",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_terms(body, 'valkeycartstore') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "G28",
+  "family": "group_by",
+  "description": "by minute: a middling word",
+  "source_sql": "SELECT date_trunc('minute', \"timestamp\") AS minute, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' GROUP BY minute ORDER BY minute",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_terms(body, 'read') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "G29",
+  "family": "group_by",
+  "description": "by minute: a phrase",
+  "source_sql": "SELECT date_trunc('minute', \"timestamp\") AS minute, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])49[^A-Za-z0-9]+u003cnil(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' GROUP BY minute ORDER BY minute",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_phrase(body, '49 u003cnil') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "G30",
+  "family": "group_by",
+  "description": "by severity and service: either of two common words",
+  "source_sql": "SELECT severity_text, service_name, count(*) AS cnt FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])rb(?:[^A-Za-z0-9]|$)', 'i')) GROUP BY severity_text, service_name",
+  "sql": "SELECT severity_text, service_name, count(*) AS cnt FROM hippo WHERE word_any(body, 'valkeycartstore rb') GROUP BY severity_text, service_name"
+ },
+ {
+  "id": "G31",
+  "family": "group_by",
+  "description": "by severity: a common word in one service",
+  "source_sql": "SELECT severity_text, count(*) AS cnt FROM logs WHERE service_name = 'svc-stable-2759' AND regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') GROUP BY severity_text ORDER BY cnt DESC",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE service_name = 'svc-stable-2759' AND word_terms(body, 'valkeycartstore') GROUP BY severity_text ORDER BY cnt DESC"
+ },
+ {
+  "id": "G32",
+  "family": "recent",
+  "description": "latest rows with a common word, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'valkeycartstore') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G33",
+  "family": "recent",
+  "description": "latest rows with a middling word",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'read') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G34",
+  "family": "recent",
+  "description": "latest rows with a rare word",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])36772(?:[^A-Za-z0-9]|$)', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, '36772') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G35",
+  "family": "recent",
+  "description": "latest rows with a phrase",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])49[^A-Za-z0-9]+u003cnil(?:[^A-Za-z0-9]|$)', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_phrase(body, '49 u003cnil') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G36",
+  "family": "recent",
+  "description": "latest rows with words that begin alike",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])appl', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_prefix(body, 'appl') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G37",
+  "family": "recent",
+  "description": "latest rows with any of three words, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])rb(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])116(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])079(?:[^A-Za-z0-9]|$)', 'i')) AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_any(body, 'rb 116 079') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G38",
+  "family": "recent",
+  "description": "latest rows of one service, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE service_name = 'svc-stable-2759' AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'svc-stable-2759' AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G39",
+  "family": "recent",
+  "description": "any hundred rows with a common word, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])valkeycartstore(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'valkeycartstore') AND timestamp BETWEEN '2025-12-12 23:59:59' AND '2025-12-22 00:00:00' LIMIT 100"
+ },
+ {
+  "id": "G40",
+  "family": "recent",
+  "description": "any hundred rows with a middling word",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])read(?:[^A-Za-z0-9]|$)', 'i') LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'read') LIMIT 100"
+ },
+ {
+  "id": "G41",
+  "family": "recent",
+  "description": "any hundred rows with a phrase",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])49[^A-Za-z0-9]+u003cnil(?:[^A-Za-z0-9]|$)', 'i') LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_phrase(body, '49 u003cnil') LIMIT 100"
+ },
+ {
+  "id": "H01",
+  "family": "count",
+  "description": "90-day workload: every row",
+  "source_sql": "SELECT count(*) FROM logs",
+  "sql": "SELECT count(*) FROM hippo"
+ },
+ {
+  "id": "H02",
+  "family": "count",
+  "description": "90-day workload: a word scattered through the table",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zxscatter(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'zxscatter')"
+ },
+ {
+  "id": "H03",
+  "family": "count",
+  "description": "90-day workload: a word that comes in bursts",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zxburst(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'zxburst')"
+ },
+ {
+  "id": "H04",
+  "family": "count",
+  "description": "90-day workload: an exact phrase",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zxamber[^A-Za-z0-9]+zxriver(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'zxamber zxriver')"
+ },
+ {
+  "id": "H05",
+  "family": "count",
+  "description": "90-day workload: a scattered word in the largest tenant",
+  "source_sql": "SELECT count(*) FROM logs WHERE scope_name = 'tenant-0000' AND regexp_matches(body, '(?:^|[^A-Za-z0-9])zxscatter(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE scope_name = 'tenant-0000' AND word_terms(body, 'zxscatter')"
+ },
+ {
+  "id": "H06",
+  "family": "count",
+  "description": "90-day workload: every row of an hour long past",
+  "source_sql": "SELECT count(*) FROM logs WHERE \"timestamp\" >= '2025-09-30 12:00:00' AND \"timestamp\" < '2025-09-30 13:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE timestamp >= '2025-09-30 12:00:00' AND timestamp < '2025-09-30 13:00:00'"
+ },
+ {
+  "id": "H07",
+  "family": "count",
+  "description": "90-day workload: every row of a recent hour",
+  "source_sql": "SELECT count(*) FROM logs WHERE \"timestamp\" >= '2025-12-21 12:00:00' AND \"timestamp\" < '2025-12-21 13:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE timestamp >= '2025-12-21 12:00:00' AND timestamp < '2025-12-21 13:00:00'"
+ },
+ {
+  "id": "H08",
+  "family": "count",
+  "description": "90-day workload: the largest tenant on a day long past",
+  "source_sql": "SELECT count(*) FROM logs WHERE scope_name = 'tenant-0000' AND \"timestamp\" >= '2025-09-30 00:00:00' AND \"timestamp\" < '2025-10-01 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE scope_name = 'tenant-0000' AND timestamp >= '2025-09-30 00:00:00' AND timestamp < '2025-10-01 00:00:00'"
+ },
+ {
+  "id": "H09",
+  "family": "count",
+  "description": "90-day workload: the largest tenant on the last day",
+  "source_sql": "SELECT count(*) FROM logs WHERE scope_name = 'tenant-0000' AND \"timestamp\" >= '2025-12-21 00:00:00' AND \"timestamp\" < '2025-12-22 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE scope_name = 'tenant-0000' AND timestamp >= '2025-12-21 00:00:00' AND timestamp < '2025-12-22 00:00:00'"
+ },
+ {
+  "id": "H10",
+  "family": "count",
+  "description": "90-day workload: backfilled rows in the first 45 days",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zxbackfill(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" >= '2025-09-23 00:00:00' AND \"timestamp\" < '2025-11-07 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'zxbackfill') AND timestamp >= '2025-09-23 00:00:00' AND timestamp < '2025-11-07 00:00:00'"
+ },
+ {
+  "id": "H11",
+  "family": "count",
+  "description": "90-day workload: a phrase on the last day",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zxamber[^A-Za-z0-9]+zxriver(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" >= '2025-12-21 00:00:00' AND \"timestamp\" < '2025-12-22 00:00:00'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'zxamber zxriver') AND timestamp >= '2025-12-21 00:00:00' AND timestamp < '2025-12-22 00:00:00'"
+ },
+ {
+  "id": "H12",
+  "family": "count",
+  "description": "90-day workload: a word at the end of a long row",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zxtailword(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'zxtailword')"
+ },
+ {
+  "id": "H13",
+  "family": "count",
+  "description": "90-day workload: a word no row holds",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zxunobservedlattice(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'zxunobservedlattice')"
+ },
+ {
+  "id": "H14",
+  "family": "count",
+  "description": "90-day workload: how many tenants",
+  "source_sql": "SELECT count(DISTINCT scope_name) FROM logs",
+  "sql": "SELECT count(DISTINCT scope_name) FROM hippo"
+ },
+ {
+  "id": "H15",
+  "family": "group_by",
+  "description": "90-day workload: the twenty largest services",
+  "source_sql": "SELECT service_name, count(*) AS cnt FROM logs GROUP BY service_name ORDER BY cnt DESC, service_name LIMIT 20",
+  "sql": "SELECT service_name, count(*) AS cnt FROM hippo GROUP BY service_name ORDER BY cnt DESC, service_name LIMIT 20"
+ },
+ {
+  "id": "H16",
+  "family": "recent",
+  "description": "90-day workload: the latest 25 rows",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs ORDER BY \"timestamp\" DESC LIMIT 25",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo ORDER BY timestamp DESC LIMIT 25"
+ }
+]

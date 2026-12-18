@@ -1,0 +1,614 @@
+//! The write-ahead log: one append-only file per segment, one writer thread
+//! per ingest thread.
+//!
+//! A server of several tables keeps a log for each table an ingest thread
+//! has taken requests for, in a directory of its own, and that thread's
+//! writer writes them all ([`WalThread`]): the server has as many writer
+//! threads as a server of one table, however many tables it has open. Where
+//! one round of requests went to several logs, their files are synced up to
+//! [`SYNCS_AT_ONCE`] at a time.
+//!
+//! The log holds each acknowledged request body exactly as it arrived on the
+//! wire, still compressed if the sender compressed it, framed as
+//! `[u32 length][u32 crc32][u8 encoding][body]`. Nothing is re-encoded on the
+//! way in, a compressed request costs the disk only its compressed size, and
+//! a segment file is deleted once the rows it holds are committed to the
+//! table.
+//!
+//! The ingest thread never touches the disk. It sends the payload to its
+//! writer thread and, when durability is on, waits for that thread to report
+//! the sync that covers it. Every request that arrives during one sync rides
+//! the next one, so the sync rate stays flat as the request rate rises.
+//!
+//! A server that stops reads what its log holds back in when it starts. What
+//! it had committed and not yet deleted it does not read again: every commit
+//! of rows says in the table which segments of the log it covers
+//! ([`record`]), under the log's own name ([`log_name`]), and the files of
+//! one batch go into the table in one commit, so a segment's rows are in the
+//! table whole or not at all. A request the server made durable and could
+//! not answer is another matter: its sender sends it again, OTLP gives a
+//! request no name to know it by, and its rows are then in the table twice.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use bytes::Bytes;
+use tokio::sync::watch;
+
+use crate::metrics::Metrics;
+use crate::pipeline::Segment;
+use crate::wire::{inflate, Encoding};
+
+/// When a request may be acknowledged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalSync {
+    /// After the payload is handed to the writer thread. Survives nothing by
+    /// itself; the page cache write follows within microseconds.
+    None,
+    /// After `fdatasync` covers the payload. Survives a process or OS crash.
+    Data,
+}
+
+impl std::str::FromStr for WalSync {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s {
+            "none" => WalSync::None,
+            "data" => WalSync::Data,
+            other => bail!("unknown wal sync mode {other:?}: use none or data"),
+        })
+    }
+}
+
+/// A segment of one of a writer thread's logs: the log's number with the
+/// thread, and the segment's with the log.
+type SegmentId = (u64, u64);
+
+enum Msg {
+    Open { id: SegmentId, path: PathBuf },
+    Append { id: SegmentId, body: Bytes, encoding: Encoding, seq: u64 },
+    Close { id: SegmentId },
+    /// The log is let go of: whatever segments it left open are closed.
+    Gone { log: u64 },
+}
+
+/// What the logs of one writer thread have together.
+struct Thread {
+    sync: WalSync,
+    tx: flume::Sender<Msg>,
+    durable: watch::Receiver<u64>,
+    /// The number of the next append. Held while an append is numbered and
+    /// queued, so that the numbers are in the order of the queue whichever
+    /// thread appends: what is durable is told by the last number synced.
+    next_seq: std::sync::Mutex<u64>,
+    next_log: std::sync::atomic::AtomicU64,
+}
+
+/// One writer thread, for the logs of one ingest shard: the server's own
+/// and, where requests name their tables, one for each table the shard has
+/// taken requests for. The thread ends when the last of its logs and of
+/// these handles is dropped.
+#[derive(Clone)]
+pub struct WalThread(Arc<Thread>);
+
+/// One log: a directory of segment files, written by a [`WalThread`]. Owned
+/// by one ingest shard, for one table.
+pub struct WalWriter {
+    dir: PathBuf,
+    boot: u64,
+    /// The log's number with its thread.
+    log: u64,
+    thread: WalThread,
+}
+
+pub(crate) const FRAME_HEADER: usize = 9;
+/// Largest body a recovered frame may inflate to.
+const RECOVER_LIMIT: usize = 1 << 30;
+/// Appends handled per sync at most, so one burst cannot delay acks without
+/// bound.
+const MAX_GROUP: usize = 512;
+/// Files synced at once at the most, where one round of appends went to
+/// the logs of several tables: the writer thread and up to three beside
+/// it, which begin with the first such round and stay. A request waits
+/// for every file of its round, so a shard that takes requests for
+/// sixteen tables at once answers after four rounds of syncs and not
+/// sixteen.
+pub const SYNCS_AT_ONCE: usize = 4;
+
+impl WalThread {
+    /// The writer thread of ingest shard `shard`.
+    pub fn spawn(shard: usize, sync: WalSync, metrics: Arc<Metrics>) -> Result<WalThread> {
+        let (tx, rx) = flume::unbounded::<Msg>();
+        let (durable_tx, durable) = watch::channel(0u64);
+        std::thread::Builder::new()
+            .name(format!("wal-{shard}"))
+            .spawn(move || {
+                if let Err(err) = writer_loop(rx, durable_tx, sync, shard, &metrics) {
+                    // An acknowledged write may not be durable. There is no
+                    // safe way to keep serving.
+                    eprintln!("wal writer {shard} failed: {err:#}");
+                    std::process::abort();
+                }
+            })
+            .context("spawn wal writer")?;
+        Ok(WalThread(Arc::new(Thread { sync, tx, durable, next_seq: std::sync::Mutex::new(1), next_log: Default::default() })))
+    }
+
+    /// A log in `dir`, which this thread writes.
+    pub fn writer(&self, dir: PathBuf) -> Result<WalWriter> {
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        Ok(WalWriter { dir, boot: crate::metrics::unix_ms(), log: self.0.next_log.fetch_add(1, Relaxed), thread: self.clone() })
+    }
+}
+
+impl WalWriter {
+    /// A log in `dir` with a writer thread to itself.
+    pub fn spawn(dir: PathBuf, shard: usize, sync: WalSync, metrics: Arc<Metrics>) -> Result<WalWriter> {
+        WalThread::spawn(shard, sync, metrics)?.writer(dir)
+    }
+
+    /// Start the file for segment `id` and return its path.
+    pub fn open_segment(&self, id: u64) -> PathBuf {
+        let path = self.dir.join(format!("{:013}-{:08}.wal", self.boot, id));
+        let _ = self.thread.0.tx.send(Msg::Open { id: (self.log, id), path: path.clone() });
+        path
+    }
+
+    /// Queue a request body, as it arrived, for segment `id`. Returns the
+    /// sequence number to pass to [`WalWriter::wait_durable`].
+    pub fn append(&self, id: u64, body: Bytes, encoding: Encoding) -> u64 {
+        let mut next = self.thread.0.next_seq.lock().expect("the log's numbers");
+        let seq = *next;
+        *next += 1;
+        let _ = self.thread.0.tx.send(Msg::Append { id: (self.log, id), body, encoding, seq });
+        seq
+    }
+
+    pub fn close_segment(&self, id: u64) {
+        let _ = self.thread.0.tx.send(Msg::Close { id: (self.log, id) });
+    }
+
+    /// Resolve once the append with this sequence number is as durable as the
+    /// sync mode promises.
+    pub async fn wait_durable(&self, seq: u64) -> Result<()> {
+        if self.thread.0.sync == WalSync::None {
+            return Ok(());
+        }
+        let mut durable = self.thread.0.durable.clone();
+        durable.wait_for(|&d| d >= seq).await.map(|_| ()).map_err(|_| anyhow::anyhow!("wal writer stopped"))
+    }
+}
+
+impl Drop for WalWriter {
+    fn drop(&mut self) {
+        let _ = self.thread.0.tx.send(Msg::Gone { log: self.log });
+    }
+}
+
+/// A file to sync, and where to say how that went.
+type Sync = (Arc<File>, flume::Sender<std::io::Result<()>>);
+
+/// The threads that sync beside a writer thread ([`SYNCS_AT_ONCE`]). They
+/// end when the writer does.
+struct Syncers {
+    shard: usize,
+    tx: flume::Sender<Sync>,
+    rx: flume::Receiver<Sync>,
+    threads: usize,
+}
+
+impl Syncers {
+    fn new(shard: usize) -> Syncers {
+        let (tx, rx) = flume::unbounded();
+        Syncers { shard, tx, rx, threads: 0 }
+    }
+
+    /// Sync every one of `files`: one by this thread alone, more by this
+    /// thread and those beside it together.
+    fn sync(&mut self, files: &[Arc<File>]) -> Result<()> {
+        if let [one] = files {
+            return Ok(one.sync_data()?);
+        }
+        let (done_tx, done_rx) = flume::unbounded();
+        for file in files {
+            let _ = self.tx.send((file.clone(), done_tx.clone()));
+        }
+        drop(done_tx);
+        while self.threads + 1 < files.len().min(SYNCS_AT_ONCE) {
+            let rx = self.rx.clone();
+            let beside = std::thread::Builder::new().name(format!("wal-sync-{}", self.shard)).spawn(move || {
+                while let Ok((file, done)) = rx.recv() {
+                    let _ = done.send(file.sync_data());
+                }
+            });
+            // Without it the writer syncs what it would have.
+            if beside.is_err() {
+                break;
+            }
+            self.threads += 1;
+        }
+        while let Ok((file, done)) = self.rx.try_recv() {
+            let _ = done.send(file.sync_data());
+        }
+        for _ in files {
+            done_rx.recv().context("a sync of the log was not made")??;
+        }
+        Ok(())
+    }
+}
+
+fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalSync, shard: usize, metrics: &Metrics) -> Result<()> {
+    let mut files: HashMap<SegmentId, Arc<File>> = HashMap::new();
+    let mut dirty: Vec<SegmentId> = Vec::new();
+    let mut closing: Vec<SegmentId> = Vec::new();
+    let mut gone: Vec<u64> = Vec::new();
+    let mut syncers = Syncers::new(shard);
+    while let Ok(first) = rx.recv() {
+        dirty.clear();
+        closing.clear();
+        gone.clear();
+        let mut last_seq = None;
+        let mut next = Some(first);
+        let mut handled = 0;
+        while let Some(msg) = next {
+            match msg {
+                Msg::Open { id, path } => {
+                    let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+                    files.insert(id, Arc::new(file));
+                }
+                Msg::Append { id, body, encoding, seq } => {
+                    let mut file: &File = files.get(&id).context("append to a segment that is not open")?;
+                    let mut header = [0u8; FRAME_HEADER];
+                    header[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
+                    header[4..8].copy_from_slice(&crc32fast::hash(&body).to_le_bytes());
+                    header[8] = encoding.to_byte();
+                    file.write_all(&header)?;
+                    file.write_all(&body)?;
+                    metrics.wal_bytes.fetch_add((FRAME_HEADER + body.len()) as u64, Relaxed);
+                    if !dirty.contains(&id) {
+                        dirty.push(id);
+                    }
+                    last_seq = Some(seq);
+                }
+                Msg::Close { id } => closing.push(id),
+                Msg::Gone { log } => gone.push(log),
+            }
+            handled += 1;
+            next = if handled < MAX_GROUP { rx.try_recv().ok() } else { None };
+        }
+        if sync == WalSync::Data && !dirty.is_empty() {
+            let syncing: Vec<Arc<File>> = dirty.iter().filter_map(|id| files.get(id).cloned()).collect();
+            syncers.sync(&syncing)?;
+            metrics.wal_syncs.fetch_add(syncing.len() as u64, Relaxed);
+        }
+        for id in &closing {
+            files.remove(id);
+        }
+        if !gone.is_empty() {
+            files.retain(|(log, _), _| !gone.contains(log));
+        }
+        if let Some(seq) = last_seq {
+            let _ = durable.send(seq);
+        }
+    }
+    Ok(())
+}
+
+/// The size of the disk the log in `wal_dir` is on, where it can be told:
+/// what the log may hold of rows not yet committed is a share of it.
+pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    // The directory may not be made yet: the disk is that of the nearest
+    // one above it that is there.
+    let there = wal_dir.ancestors().find(|dir| dir.exists())?;
+    let path = std::ffi::CString::new(there.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `path` is a C string, and `of` is a statvfs for the call to
+    // fill, read only when the call says it did.
+    let mut of: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut of) } != 0 {
+        return None;
+    }
+    Some(of.f_blocks as u64 * of.f_frsize as u64).filter(|&bytes| bytes > 0)
+}
+
+/// The name a write-ahead log goes by in the table its rows are committed
+/// to ([`record`]): kept in the log's directory, and made when the
+/// directory is first used.
+pub fn log_name(wal_dir: &Path) -> Result<String> {
+    let path = wal_dir.join("log-name");
+    if let Ok(name) = std::fs::read_to_string(&path) {
+        if !name.trim().is_empty() {
+            return Ok(name.trim().to_string());
+        }
+    }
+    std::fs::create_dir_all(wal_dir).with_context(|| format!("create {}", wal_dir.display()))?;
+    let name = uuid::Uuid::now_v7().simple().to_string();
+    let mut file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
+    file.write_all(name.as_bytes())?;
+    file.sync_all()?;
+    // The name is in the directory before a commit bears it.
+    File::open(wal_dir).and_then(|dir| dir.sync_all()).with_context(|| format!("sync {}", wal_dir.display()))?;
+    Ok(name)
+}
+
+/// A segment file's place in its log: its shard, and the start and the
+/// number its name bears.
+pub type SegmentName = (u32, u64, u64);
+
+fn segment_name(path: &Path) -> Option<SegmentName> {
+    let shard = path.parent()?.file_name()?.to_str()?.strip_prefix("shard-")?.parse().ok()?;
+    let (boot, id) = path.file_stem()?.to_str()?.split_once('-')?;
+    Some((shard, boot.parse().ok()?, id.parse().ok()?))
+}
+
+/// What a commit says of the log segments whose rows it puts in the table:
+/// the time, then for each shard and start the numbers of the segments, runs
+/// of them as `first-last`. A server that stops between a commit and letting
+/// go of the segments behind it finds them named here when it starts, and
+/// does not read their rows into the table a second time.
+pub fn record(unix_ms: u64, paths: impl IntoIterator<Item = PathBuf>) -> String {
+    let mut segments: Vec<SegmentName> = paths.into_iter().filter_map(|path| segment_name(&path)).collect();
+    segments.sort_unstable();
+    segments.dedup();
+    let mut out = format!("{unix_ms}|");
+    let mut group: Option<(u32, u64)> = None;
+    let mut at = 0;
+    while at < segments.len() {
+        let (shard, boot, first) = segments[at];
+        let mut last = first;
+        while at + 1 < segments.len() && segments[at + 1] == (shard, boot, last + 1) {
+            last += 1;
+            at += 1;
+        }
+        at += 1;
+        if group == Some((shard, boot)) {
+            out.push(',');
+        } else {
+            if group.is_some() {
+                out.push(';');
+            }
+            out.push_str(&format!("{shard}/{boot}:"));
+            group = Some((shard, boot));
+        }
+        match first == last {
+            true => out.push_str(&first.to_string()),
+            false => out.push_str(&format!("{first}-{last}")),
+        }
+    }
+    out
+}
+
+/// The segments a [`record`] names. What cannot be read names none: its
+/// segments are then read again, which loses no row.
+pub fn recorded(record: &str) -> HashSet<SegmentName> {
+    let mut segments = HashSet::new();
+    let groups = record.split_once('|').map_or("", |(_, groups)| groups);
+    for group in groups.split(';') {
+        let Some((shard, rest)) = group.split_once('/') else { continue };
+        let Some((boot, runs)) = rest.split_once(':') else { continue };
+        let (Ok(shard), Ok(boot)) = (shard.parse::<u32>(), boot.parse::<u64>()) else { continue };
+        for run in runs.split(',') {
+            let (first, last) = run.split_once('-').unwrap_or((run, run));
+            let (Ok(first), Ok(last)) = (first.parse::<u64>(), last.parse::<u64>()) else { continue };
+            // One commit's segments: a run is never long.
+            segments.extend((first..=last.min(first.saturating_add(1 << 20))).map(|id| (shard, boot, id)));
+        }
+    }
+    segments
+}
+
+/// Make the removal of these segment files last: their directories are
+/// synced. Until then a machine that stops may show them again when it
+/// starts, and by then a later commit's record no longer names them.
+pub fn sync_dirs(paths: &[PathBuf]) {
+    let dirs: HashSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
+    for dir in dirs {
+        if let Err(err) = File::open(dir).and_then(|dir| dir.sync_all()) {
+            eprintln!("sync {}: {err}", dir.display());
+        }
+    }
+}
+
+/// The segment files left under `wal_dir` by an earlier run, oldest first
+/// in each shard. A segment among `committed` is in the table already
+/// ([`record`]): its file is deleted and is not among them. Returns the
+/// files to replay ([`read_segment`]) and how many were let go so.
+pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<PathBuf>, usize)> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if !wal_dir.exists() {
+        return Ok((Vec::new(), 0));
+    }
+    for shard_dir in std::fs::read_dir(wal_dir)? {
+        let shard_dir = shard_dir?.path();
+        if !shard_dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&shard_dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "wal") {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    let mut gone: Vec<PathBuf> = Vec::new();
+    paths.retain(|path| {
+        let committed = segment_name(path).is_some_and(|name| committed.contains(&name));
+        if committed {
+            gone.push(path.clone());
+        }
+        !committed
+    });
+    for path in &gone {
+        std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    sync_dirs(&gone);
+    Ok((paths, gone.len()))
+}
+
+/// Read back one segment file an earlier run left, for replaying it: one at
+/// a time, so a long log is never in memory whole.
+///
+/// A frame that is cut short or fails its checksum ends the file: it is the
+/// torn tail of a write that was never acknowledged as durable. `shape` says
+/// how the rows of a request are counted. A file without one whole frame
+/// holds nothing acknowledged: it is deleted, and the answer is `None`.
+pub fn read_segment(path: &Path, shape: crate::batch::Shape) -> Result<Option<Segment>> {
+    let data = Bytes::from(std::fs::read(path).with_context(|| format!("read {}", path.display()))?);
+    let mut payloads = Vec::new();
+    let (mut pos, mut bytes, mut records) = (0usize, 0usize, 0u64);
+    while pos + FRAME_HEADER <= data.len() {
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        let (start, end) = (pos + FRAME_HEADER, pos + FRAME_HEADER + len);
+        if end > data.len() || crc32fast::hash(&data[start..end]) != crc {
+            break;
+        }
+        let Ok(encoding) = Encoding::from_byte(data[pos + 8]) else { break };
+        let Ok(payload) = inflate(encoding, data.slice(start..end), RECOVER_LIMIT) else { break };
+        let Ok(n) = shape.count_rows(&payload) else { break };
+        records += n;
+        bytes += payload.len();
+        payloads.push(payload);
+        pos = end;
+    }
+    if payloads.is_empty() {
+        std::fs::remove_file(path).ok();
+        return Ok(None);
+    }
+    Ok(Some(Segment { payloads, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None }))
+}
+
+/// Every segment an earlier run left under `wal_dir`, read at once.
+#[cfg(test)]
+fn recover(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<SegmentName>) -> Result<(Vec<Segment>, usize)> {
+    let (paths, let_go) = left(wal_dir, committed)?;
+    let mut segments = Vec::new();
+    for path in paths {
+        segments.extend(read_segment(&path, shape)?);
+    }
+    Ok((segments, let_go))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pb::put_bytes;
+
+    fn request(records: usize) -> Bytes {
+        // ResourceLogs { scope_logs: [ScopeLogs { log_records: [..] }] }
+        let mut scope = Vec::new();
+        for i in 0..records {
+            put_bytes(&mut scope, 2, format!("record-{i}").as_bytes());
+        }
+        let mut resource = Vec::new();
+        put_bytes(&mut resource, 2, &scope);
+        let mut req = Vec::new();
+        put_bytes(&mut req, 1, &resource);
+        Bytes::from(req)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_logs_of_several_tables_are_written_by_one_thread_and_each_comes_back_whole() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-shared-{}", uuid::Uuid::now_v7().simple()));
+        let metrics = Arc::new(Metrics::default());
+        let thread = WalThread::spawn(0, WalSync::Data, metrics.clone()).unwrap();
+        // Six tables' logs, each with a segment of the same number.
+        let logs: Vec<WalWriter> = (0..6).map(|n| thread.writer(dir.join(format!("tables/t{n}/shard-00"))).unwrap()).collect();
+        let paths: Vec<PathBuf> = logs.iter().map(|log| log.open_segment(0)).collect();
+        let mut last = 0;
+        for round in 0..3 {
+            for (n, log) in logs.iter().enumerate() {
+                last = log.append(0, request(n + round + 1), Encoding::Identity);
+            }
+        }
+        logs[5].wait_durable(last).await.unwrap();
+        // Eighteen appends in the order they were made, a sync a file a
+        // round of them at the most, and no file left out of its round.
+        assert_eq!(last, 18);
+        let syncs = metrics.wal_syncs.load(Relaxed);
+        assert!((6..=18).contains(&syncs), "{syncs}");
+        for (n, path) in paths.iter().enumerate() {
+            let segment = read_segment(path, crate::batch::Shape::Otel).unwrap().unwrap();
+            assert_eq!(segment.payloads, (0..3).map(|round| request(n + round + 1)).collect::<Vec<_>>());
+        }
+        // A log that is let go of with its segment open leaves the others
+        // as they were: theirs are appended to and closed as before.
+        let mut logs = logs;
+        drop(logs.remove(0));
+        let seq = logs[0].append(0, request(9), Encoding::Identity);
+        logs[0].wait_durable(seq).await.unwrap();
+        logs[0].close_segment(0);
+        let next = logs[0].open_segment(1);
+        let seq = logs[0].append(1, request(4), Encoding::Identity);
+        logs[0].wait_durable(seq).await.unwrap();
+        assert_eq!(read_segment(&paths[1], crate::batch::Shape::Otel).unwrap().unwrap().payloads.len(), 4);
+        assert_eq!(read_segment(&next, crate::batch::Shape::Otel).unwrap().unwrap().payloads, vec![request(4)]);
+        assert_eq!(read_segment(&paths[0], crate::batch::Shape::Otel).unwrap().unwrap().payloads.len(), 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn appended_payloads_come_back_after_a_torn_tail() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-test-{}", uuid::Uuid::now_v7().simple()));
+        let shard_dir = dir.join("shard-00");
+        let wal = WalWriter::spawn(shard_dir, 0, WalSync::Data, Arc::new(Metrics::default())).unwrap();
+        let path = wal.open_segment(7);
+        let (a, b) = (request(3), request(2));
+        wal.append(7, a.clone(), Encoding::Identity);
+        let zipped = Bytes::from(crate::bench::compress(Encoding::Zstd, &b).unwrap());
+        let seq = wal.append(7, zipped, Encoding::Zstd);
+        wal.wait_durable(seq).await.unwrap();
+        wal.close_segment(7);
+
+        // A crash mid-write leaves a partial frame at the end of the file.
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&[200, 0, 0, 0, 1, 2, 3, 4, 0, 9, 9]).unwrap();
+        drop(file);
+
+        let (segments, let_go) = recover(&dir, crate::batch::Shape::Otel, &HashSet::new()).unwrap();
+        assert_eq!((segments.len(), let_go), (1, 0));
+        assert_eq!(segments[0].payloads, vec![a, b]);
+        assert_eq!(segments[0].records, 5);
+        assert_eq!(segments[0].wal_path.as_deref(), Some(path.as_path()));
+
+        // A commit that names the segment: it is not read again, and its file goes.
+        let committed = recorded(&record(1, [path.clone()]));
+        assert_eq!(committed.len(), 1);
+        let (segments, let_go) = recover(&dir, crate::batch::Shape::Otel, &committed).unwrap();
+        assert_eq!((segments.len(), let_go), (0, 1));
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_commits_record_names_its_segments() {
+        let path = |shard: u32, boot: u64, id: u64| PathBuf::from(format!("/wal/shard-{shard:02}/{boot:013}-{id:08}.wal"));
+        let paths = vec![path(1, 1765693000123, 7), path(0, 1765693000123, 3), path(0, 1765693000123, 4), path(0, 1765693000123, 5), path(0, 1765693000123, 9), path(0, 1765690000000, 44), path(1, 1765693000123, 7)];
+        let text = record(1765693009999, paths.clone());
+        assert_eq!(text, "1765693009999|0/1765690000000:44;0/1765693000123:3-5,9;1/1765693000123:7");
+        let named = recorded(&text);
+        assert_eq!(named.len(), 6);
+        assert!(paths.iter().all(|p| named.contains(&segment_name(p).unwrap())));
+        assert!(!named.contains(&(0, 1765693000123, 6)));
+        // Nothing to name, and what is not a record.
+        assert_eq!(record(5, Vec::<PathBuf>::new()), "5|");
+        assert!(recorded("5|").is_empty() && recorded("").is_empty() && recorded("not a record").is_empty() && recorded("5|0/x:1;;1/2:a-b,3").len() == 1);
+    }
+
+    #[test]
+    fn a_log_keeps_its_name() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-test-{}", uuid::Uuid::now_v7().simple()));
+        let name = log_name(&dir).unwrap();
+        assert_eq!(name.len(), 32);
+        assert_eq!(log_name(&dir).unwrap(), name);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

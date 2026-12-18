@@ -1,84 +1,146 @@
 name: publish
 
-# Release images to the public registry — TAG-TRIGGERED ONLY (a tag is the
-# deliberate release act; CI pushes to the internal registry on every main
-# commit separately).
+# A release's image, for arm64 and x86-64, to ghcr.io/siglake/siglake. Only a
+# tag starts it: v1.2.3 publishes 1.2.3, and the checkout must say that
+# version. Each architecture is built on a machine of its own kind and pushed
+# as <version>-arm64 or <version>-amd64; the name <version> is then a list of
+# the two, and a machine pulls its own by it. A version with no suffix is
+# also named latest.
+#
+# The two programs are taken out of each image as it was pushed and kept as
+# siglake-<version>-linux-<arch>.tar.gz with its sha256, for a machine
+# without containers. The last job publishes the release on GitHub with the
+# four files attached and the changelog's entry for the version as its
+# notes; a version with a suffix (1.2.3-rc.1) is marked a pre-release and
+# takes the entry of the version it is a candidate for. So the commit is
+# measured before it is tagged, not after: see "Releases" in README.md.
 on:
   push:
     tags: ["v*"]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to publish (e.g. v0.1.0)"
-        required: true
 
-# Serialize rebuilds so two releases cannot race over mutable registry tags.
 concurrency:
   group: publish
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/siglake/siglake
+
 jobs:
-  publish:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+  image:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: The version the tag says, and the commit
+        run: |
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "COMMIT=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+      - name: The checkout says the version
+        run: |
+          grep -q "^version = \"$VERSION\"$" Cargo.toml
+          grep -q "^version = \"$VERSION\"$" query/Cargo.toml
       - uses: docker/setup-buildx-action@v3
-      - name: Login to GHCR
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # The git tag is `v0.1.0`; the image tag must be what an install asks
-      # for, and both charts request their numeric appVersion when image.tag is
-      # left empty. Strip one leading v here -- the checkout above still uses
-      # the original ref, which is the git ref that exists.
-      # scripts/check-release-tags.py evaluates this step against the charts.
-      - name: Resolve tag
-        run: |
-          REF="${{ github.event.inputs.tag || github.ref_name }}"
-          echo "TAG=${REF#v}" >> "$GITHUB_ENV"
-      # The commit the checkout above selected, which is not github.sha: a
-      # manual dispatch runs the workflow from its own revision and publishes a
-      # different one. Neither Dockerfile copies Git metadata, so without this
-      # value crates/siglake-core/build.rs records `unknown` and a released
-      # binary cannot be told from a later fix by `--version` or
-      # siglake_build_info. Must stay after the checkout, and must not be the
-      # tag: the tag is what the image is called, the commit is what is in it.
-      # scripts/check-release-provenance.py executes this step against a
-      # synthetic release checkout under both triggers.
-      - name: Resolve release revision
-        run: echo "REVISION=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-      - name: Build and push siglake
-        uses: docker/build-push-action@v7
+      - name: The image, built here and not yet pushed
+        uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/Dockerfile
-          push: true
-          build-args: SIGLAKE_GIT_SHA=${{ env.REVISION }}
-          tags: |
-            ghcr.io/siglake/siglake:${{ env.TAG }}
+          load: true
+          provenance: false
+          build-args: SIGLAKE_COMMIT=${{ env.COMMIT }}
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/siglake/siglake
-            org.opencontainers.image.revision=${{ env.REVISION }}
-          cache-from: type=gha,scope=siglake
-          cache-to: type=gha,scope=siglake,mode=max
-      - name: Build and push siglake-operator
-        uses: docker/build-push-action@v7
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+      - name: Its programs say the version and the commit
+        run: |
+          test "$(docker run --rm "$IMAGE:$VERSION-${{ matrix.arch }}" --version)" = "siglake $VERSION ($COMMIT)"
+          test "$(docker run --rm --entrypoint /usr/local/bin/siglake-query "$IMAGE:$VERSION-${{ matrix.arch }}" --version)" = "siglake-query $VERSION ($COMMIT)"
+      - name: Pushed under its architecture
+        run: docker push "$IMAGE:$VERSION-${{ matrix.arch }}"
+      - name: Its two programs as a tarball
+        run: |
+          TAR="siglake-$VERSION-linux-${{ matrix.arch }}.tar.gz"
+          mkdir bin
+          CID="$(docker create "$IMAGE:$VERSION-${{ matrix.arch }}")"
+          docker cp "$CID:/usr/local/bin/siglake" bin/siglake
+          docker cp "$CID:/usr/local/bin/siglake-query" bin/siglake-query
+          docker rm "$CID" > /dev/null
+          test "$(bin/siglake --version)" = "siglake $VERSION ($COMMIT)"
+          test "$(bin/siglake-query --version)" = "siglake-query $VERSION ($COMMIT)"
+          tar -C bin -czf "$TAR" siglake siglake-query
+          sha256sum "$TAR" > "$TAR.sha256"
+      - uses: actions/upload-artifact@v4
         with:
-          context: .
-          file: deploy/Dockerfile.operator
-          push: true
-          build-args: SIGLAKE_GIT_SHA=${{ env.REVISION }}
-          tags: |
-            ghcr.io/siglake/siglake-operator:${{ env.TAG }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/siglake/siglake
-            org.opencontainers.image.revision=${{ env.REVISION }}
-          cache-from: type=gha,scope=siglake-operator
-          cache-to: type=gha,scope=siglake-operator,mode=max
+          name: programs-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            siglake-*.tar.gz
+            siglake-*.tar.gz.sha256
+
+  list:
+    needs: image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: One name for both
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker buildx imagetools create -t "$IMAGE:$VERSION" "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          case "$VERSION" in
+            *-*) ;;
+            *) docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$VERSION" ;;
+          esac
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+  release:
+    needs: list
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: programs-*
+          merge-multiple: true
+          path: dist
+      - name: The release, with the programs and the changelog's entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum -c "siglake-$VERSION-linux-amd64.tar.gz.sha256" "siglake-$VERSION-linux-arm64.tar.gz.sha256")
+          case "$VERSION" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
+          # The entry of the version, or of the one this is a candidate for: from its heading to the next.
+          awk -v head="## ${VERSION%%-*}" 'index($0, head) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md > entry.md
+          test -s entry.md
+          {
+            echo "Image: \`$IMAGE:$VERSION\`, for arm64 and x86-64. For a machine without containers the two programs are attached, one tarball an architecture, each with its sha256."
+            cat entry.md
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $PRE \
+            --title "Siglake $VERSION" --notes-file notes.md \
+            "dist/siglake-$VERSION-linux-amd64.tar.gz" "dist/siglake-$VERSION-linux-amd64.tar.gz.sha256" \
+            "dist/siglake-$VERSION-linux-arm64.tar.gz" "dist/siglake-$VERSION-linux-arm64.tar.gz.sha256"

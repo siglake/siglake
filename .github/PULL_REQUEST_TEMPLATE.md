@@ -4,10 +4,7 @@
 
 ## Testing
 
-- [ ] `cargo test --workspace` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` clean
-- [ ] `cargo fmt --all -- --check` clean
+- [ ] `cargo test --release --locked` passes at the root and in `query/`
 - [ ] New behavior is covered by tests
+- [ ] The page under `docs/` that describes it says what it now does
 - [ ] Every commit is signed off (`git commit -s`; see CONTRIBUTING.md "Licensing and sign-off")
-
-<!-- If this defers something user-visible, add it to docs/LIMITATIONS.md. -->

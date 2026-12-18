@@ -1,0 +1,19 @@
+# For senders outside the cluster: a network load balancer that passes
+# connections straight to the ingest pods. It is the cloud's, and scales by
+# itself; nothing of ours sits between a sender and a pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: siglake-ingest-external
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: external
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+spec:
+  type: LoadBalancer
+  selector: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+  ports:
+    - name: otlp
+      port: 4318
+      targetPort: otlp

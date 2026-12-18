@@ -1,0 +1,356 @@
+{
+ "source": "Datadog's Hippodrome benchmark as its publisher gives it (https://hippodrome.datadoghq.com/): CloudPrem v0.1.36 on one m8gd.4xlarge with its table in S3, measured 2026-11-04. The figures are from the result files of quickwit-oss/searchbench at revision 1c980fe76da93132c3010d974e5746df7d276b10; nothing in this file was measured by this project.",
+ "result_file": "https://raw.githubusercontent.com/quickwit-oss/searchbench/1c980fe76da93132c3010d974e5746df7d276b10/runs/hippo-20261105/datadog-byoc/results/datadog-byoc_s3-cloudprem0136-ingestapi-c30-64s-public_otel_logs_1b.json",
+ "load_file": "https://raw.githubusercontent.com/quickwit-oss/searchbench/1c980fe76da93132c3010d974e5746df7d276b10/runs/hippo-20261105/datadog-byoc/results/load/otel_logs_1b.ingestapi-cloudprem0136-rust16-shards48-stl20mb-commit30-split10m-stablelog-m8gd4x-64g-s3-1b-20261106T-cloudprem-0136-ingestapi-1b-c30-v2.json",
+ "statistic": "cold_ms: the first try after the engine was started again and the page cache dropped, the median across the published rounds. hot_ms: the faster of tries two and three, each the median across the rounds.",
+ "rows": 1000000000,
+ "load": {
+  "seconds_through_final_merge": 2363.68,
+  "rows_per_second": 423069,
+  "live_bytes": 45221338141
+ },
+ "queries": [
+  {
+   "id": "Q01",
+   "family": "count",
+   "cold_ms": 423.564,
+   "hot_ms": 117.63600000000001
+  },
+  {
+   "id": "Q02",
+   "family": "count",
+   "cold_ms": 313.262,
+   "hot_ms": 127.54099999999998
+  },
+  {
+   "id": "Q03",
+   "family": "count",
+   "cold_ms": 473.74100000000004,
+   "hot_ms": 132.75400000000002
+  },
+  {
+   "id": "Q04",
+   "family": "count",
+   "cold_ms": 476.27000000000004,
+   "hot_ms": 330.927
+  },
+  {
+   "id": "Q05",
+   "family": "count",
+   "cold_ms": 369.019,
+   "hot_ms": 204.568
+  },
+  {
+   "id": "Q06",
+   "family": "count",
+   "cold_ms": 236.32600000000002,
+   "hot_ms": 138.52999999999997
+  },
+  {
+   "id": "Q07",
+   "family": "count",
+   "cold_ms": 369.347,
+   "hot_ms": 212.558
+  },
+  {
+   "id": "Q08",
+   "family": "count",
+   "cold_ms": 290.465,
+   "hot_ms": 156.86700000000002
+  },
+  {
+   "id": "Q09",
+   "family": "count",
+   "cold_ms": 541.805,
+   "hot_ms": 479.782
+  },
+  {
+   "id": "Q10",
+   "family": "count",
+   "cold_ms": 540.396,
+   "hot_ms": 219.546
+  },
+  {
+   "id": "Q11",
+   "family": "count",
+   "cold_ms": 544.0970000000001,
+   "hot_ms": 437.149
+  },
+  {
+   "id": "Q12",
+   "family": "count",
+   "cold_ms": 690.3359999999999,
+   "hot_ms": 362.931
+  },
+  {
+   "id": "Q14",
+   "family": "count",
+   "cold_ms": 545.1460000000001,
+   "hot_ms": 466.291
+  },
+  {
+   "id": "Q15",
+   "family": "count",
+   "cold_ms": 450.308,
+   "hot_ms": 400.835
+  },
+  {
+   "id": "Q16",
+   "family": "count",
+   "cold_ms": 306.86400000000003,
+   "hot_ms": 127.997
+  },
+  {
+   "id": "Q17",
+   "family": "count",
+   "cold_ms": 224.119,
+   "hot_ms": 129.802
+  },
+  {
+   "id": "Q18",
+   "family": "count",
+   "cold_ms": 224.089,
+   "hot_ms": 153.003
+  },
+  {
+   "id": "Q19",
+   "family": "count",
+   "cold_ms": 565.329,
+   "hot_ms": 369.311
+  },
+  {
+   "id": "Q20",
+   "family": "count",
+   "cold_ms": 423.842,
+   "hot_ms": 148.52499999999998
+  },
+  {
+   "id": "Q21",
+   "family": "count",
+   "cold_ms": 204.33399999999997,
+   "hot_ms": 120.95
+  },
+  {
+   "id": "Q25",
+   "family": "count",
+   "cold_ms": 230.208,
+   "hot_ms": 140.157
+  },
+  {
+   "id": "Q26",
+   "family": "count",
+   "cold_ms": 3450.568,
+   "hot_ms": 3390.2000000000003
+  },
+  {
+   "id": "Q27",
+   "family": "count",
+   "cold_ms": 3370.662,
+   "hot_ms": 3177.618
+  },
+  {
+   "id": "Q28",
+   "family": "count",
+   "cold_ms": 295.062,
+   "hot_ms": 285.647
+  },
+  {
+   "id": "Q29",
+   "family": "count",
+   "cold_ms": 205.861,
+   "hot_ms": 317.414
+  },
+  {
+   "id": "Q30",
+   "family": "count",
+   "cold_ms": 210.917,
+   "hot_ms": 118.658
+  },
+  {
+   "id": "Q31",
+   "family": "count",
+   "cold_ms": 356.614,
+   "hot_ms": 136.91
+  },
+  {
+   "id": "Q32",
+   "family": "count",
+   "cold_ms": 232.21,
+   "hot_ms": 141.83100000000002
+  },
+  {
+   "id": "Q54",
+   "family": "group_by",
+   "cold_ms": 369.027,
+   "hot_ms": 174.187
+  },
+  {
+   "id": "Q55",
+   "family": "group_by",
+   "cold_ms": 307.33,
+   "hot_ms": 137.504
+  },
+  {
+   "id": "Q56",
+   "family": "group_by",
+   "cold_ms": 265.015,
+   "hot_ms": 149.809
+  },
+  {
+   "id": "Q57",
+   "family": "group_by",
+   "cold_ms": 223.11800000000002,
+   "hot_ms": 338.041
+  },
+  {
+   "id": "Q58",
+   "family": "group_by",
+   "cold_ms": 388.658,
+   "hot_ms": 156.242
+  },
+  {
+   "id": "Q60",
+   "family": "group_by",
+   "cold_ms": 230.971,
+   "hot_ms": 141.087
+  },
+  {
+   "id": "Q61",
+   "family": "group_by",
+   "cold_ms": 1426.75,
+   "hot_ms": 1277.455
+  },
+  {
+   "id": "Q62",
+   "family": "group_by",
+   "cold_ms": 1334.6260000000002,
+   "hot_ms": 1279.742
+  },
+  {
+   "id": "Q63",
+   "family": "group_by",
+   "cold_ms": 1512.6399999999999,
+   "hot_ms": 1452.592
+  },
+  {
+   "id": "Q64",
+   "family": "group_by",
+   "cold_ms": 1424.8639999999998,
+   "hot_ms": 1391.637
+  },
+  {
+   "id": "Q65",
+   "family": "group_by",
+   "cold_ms": 1396.7179999999998,
+   "hot_ms": 1280.791
+  },
+  {
+   "id": "Q66",
+   "family": "group_by",
+   "cold_ms": 408.231,
+   "hot_ms": 202.839
+  },
+  {
+   "id": "Q67",
+   "family": "group_by",
+   "cold_ms": 273.705,
+   "hot_ms": 193.19
+  },
+  {
+   "id": "Q68",
+   "family": "recent",
+   "cold_ms": 1616.0149999999999,
+   "hot_ms": 1381.8790000000001
+  },
+  {
+   "id": "Q69",
+   "family": "recent",
+   "cold_ms": 1496.012,
+   "hot_ms": 1411.733
+  },
+  {
+   "id": "Q70",
+   "family": "recent",
+   "cold_ms": 1472.556,
+   "hot_ms": 1374.258
+  },
+  {
+   "id": "Q71",
+   "family": "recent",
+   "cold_ms": 1568.4080000000001,
+   "hot_ms": 1502.2340000000002
+  },
+  {
+   "id": "Q72",
+   "family": "recent",
+   "cold_ms": 1462.371,
+   "hot_ms": 1377.688
+  },
+  {
+   "id": "Q73",
+   "family": "recent",
+   "cold_ms": 1399.777,
+   "hot_ms": 1304.386
+  },
+  {
+   "id": "Q74",
+   "family": "recent",
+   "cold_ms": 1421.278,
+   "hot_ms": 1370.111
+  },
+  {
+   "id": "Q75",
+   "family": "recent",
+   "cold_ms": 1417.158,
+   "hot_ms": 1355.083
+  },
+  {
+   "id": "Q76",
+   "family": "recent",
+   "cold_ms": 431.41400000000004,
+   "hot_ms": 210.434
+  },
+  {
+   "id": "Q77",
+   "family": "recent",
+   "cold_ms": 419.80600000000004,
+   "hot_ms": 373.14300000000003
+  },
+  {
+   "id": "Q78",
+   "family": "recent",
+   "cold_ms": 299.174,
+   "hot_ms": 226.59699999999998
+  },
+  {
+   "id": "Q79",
+   "family": "recent",
+   "cold_ms": 492.197,
+   "hot_ms": 409.978
+  },
+  {
+   "id": "Q80",
+   "family": "recent",
+   "cold_ms": 359.383,
+   "hot_ms": 161.265
+  },
+  {
+   "id": "Q81",
+   "family": "recent",
+   "cold_ms": 243.647,
+   "hot_ms": 158.723
+  },
+  {
+   "id": "Q82",
+   "family": "recent",
+   "cold_ms": 335.399,
+   "hot_ms": 171.86100000000002
+  },
+  {
+   "id": "Q83",
+   "family": "recent",
+   "cold_ms": 339.148,
+   "hot_ms": 207.686
+  }
+ ]
+}

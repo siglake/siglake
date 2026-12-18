@@ -1,0 +1,137 @@
+# Query: `siglake-query serve`. A reader holds nothing that is not in the
+# store, so one can be added or taken away at any time: told to stop it takes
+# no more connections, sends the answers under way and ends. It says ready
+# once it has read the table's version and its list of files.
+apiVersion: v1
+kind: Service
+metadata:
+  name: siglake-query
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+spec:
+  selector: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+  ports:
+    - name: http
+      port: 7280
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: siglake-query
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+spec:
+  # How many pods is the autoscaler's to say (below, two at the least): a
+  # number here would be put back each time the manifests are applied.
+  selector:
+    matchLabels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "7280"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: siglake
+      priorityClassName: siglake-query
+      # Thirty seconds for the answers under way, and the moment before.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+      containers:
+        - name: query
+          image: siglake
+          command: [/usr/bin/tini, --, /usr/local/bin/siglake-query]
+          args:
+            - serve
+            - --table=logs=$(SIGLAKE_TABLE)
+            - --region=$(AWS_REGION)
+            - --listen=0.0.0.0:7280
+          envFrom:
+            - configMapRef: {name: siglake}
+          env:
+            # The catalog the table is kept in, when there is one: a Secret
+            # `siglake-catalog` whose key `url` is a postgres:// URL. Without
+            # the Secret the table is kept by the names in its own directory.
+            - name: SIGLAKE_CATALOG
+              valueFrom:
+                secretKeyRef: {name: siglake-catalog, key: url, optional: true}
+            # The allocator's memory is kept out of transparent huge pages.
+            # A container is counted as holding a huge page until all of it
+            # is given back, and is killed by that count: with them a
+            # reader of 8 GiB under 96 askers was counted at 7.0 to 7.8
+            # GiB, without them at 5.7. The benchmarks' questions take as
+            # long under the warm rule and a twentieth longer with all
+            # that they read kept.
+            - name: MIMALLOC_ALLOW_THP
+              value: "0"
+          ports:
+            - name: http
+              containerPort: 7280
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              exec: {command: [sleep, "5"]}
+          # What it keeps between questions is bounded by its own settings:
+          # 500 MiB of the files' metadata, 1,500 of the ranges it has read
+          # and 256 of dictionary blocks. What its questions hold together
+          # is bounded at half of the rest (2,968 MiB), and a question past
+          # that is given up, not the pod.
+          resources:
+            requests: {cpu: "8", memory: 8Gi}
+            limits: {memory: 8Gi}
+          volumeMounts:
+            - {name: catalog, mountPath: /catalog, readOnly: true}
+      volumes:
+        # The authority that signed the catalog database's certificate, when
+        # the Secret `siglake-catalog` has one as its key `ca.pem`
+        # (components/catalog-ca); with no Secret, or none there, nothing.
+        - name: catalog
+          secret: {secretName: siglake-catalog, optional: true, items: [{key: ca.pem, path: ca.pem}]}
+---
+# What tells how loaded a reader is is the questions it has under way
+# (`siglake_query_questions_under_way`). Growing on that needs an adapter
+# that gives the autoscaler the pods' own metrics; until a cluster has one,
+# the set grows on processor use, which every cluster can read.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: siglake-query
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: siglake-query
+  minReplicas: 2
+  maxReplicas: 32
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 60}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: siglake-query
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}

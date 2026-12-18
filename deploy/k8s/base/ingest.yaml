@@ -1,0 +1,201 @@
+# Ingest: `siglake serve`. A pod acknowledges a request once it is in its
+# write-ahead log, which is on a volume of the pod's own, so a pod that is
+# stopped or lost has its acknowledged rows when it comes back under the same
+# name. That is why this is a StatefulSet: the pod's name is its name among
+# the table's writers, and its volume follows the name.
+#
+# Told to stop (SIGTERM) a pod takes no more connections, asks its senders to
+# end the ones they have and answers the requests under way on them, writes
+# what its log holds to the table and ends. Its volume is kept when the set
+# is scaled down: a pod that was stopped before it had finished has its rows
+# when the set grows to that name again.
+#
+# A table has a compactor (compactor.yaml), so the pods are started with
+# --compactor: each merges the commits it has just made, whose bytes it still
+# holds, and leaves the rest of the table's upkeep to the compactor.
+apiVersion: v1
+kind: Service
+metadata:
+  name: siglake-ingest
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+spec:
+  # OTLP/HTTP and OTLP/gRPC are answered on the one port. The Service spreads
+  # connections, not requests, and a sender that keeps its connections would
+  # stay with the pods it first reached: so a pod asks each sender to open
+  # another connection every minute or so (--max-connection-age-secs), and a
+  # pod added to the set has its share within that time. It matters most at
+  # a rollout: the pods are replaced in turn, each one's senders go to the
+  # others, and the first replaced stands empty until connections end again.
+  # Tried on a cluster with the program's own five minutes, one pod of two
+  # carried the whole load for as long as the trial ran. Ending connections
+  # every twenty seconds cost a full-rate load nothing that was measurable.
+  selector: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+  ports:
+    - name: otlp
+      port: 4318
+      targetPort: otlp
+---
+# The name each pod of the set is reached by.
+apiVersion: v1
+kind: Service
+metadata:
+  name: siglake-ingest-pods
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+spec:
+  clusterIP: None
+  selector: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+  ports:
+    - name: otlp
+      port: 4318
+      targetPort: otlp
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: siglake-ingest
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+spec:
+  serviceName: siglake-ingest-pods
+  # How many pods is the autoscaler's to say (below, two at the least): a
+  # number here would be put back each time the manifests are applied, and
+  # take away under load the pods the autoscaler had added.
+  # No pod waits for another: they share nothing but the table.
+  podManagementPolicy: Parallel
+  persistentVolumeClaimRetentionPolicy:
+    whenScaled: Retain
+    whenDeleted: Retain
+  selector:
+    matchLabels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "4318"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: siglake
+      priorityClassName: siglake-ingest
+      # What its log holds is written to the table before it ends.
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+      containers:
+        - name: ingest
+          image: siglake
+          command: [/usr/bin/tini, --, /usr/local/bin/siglake]
+          args:
+            - serve
+            - --listen=0.0.0.0:4318
+            - --sink=$(SIGLAKE_TABLE)
+            - --region=$(AWS_REGION)
+            - --wal-dir=/wal
+            - --scratch-dir=/scratch
+            - --compactor
+            - --max-connection-age-secs=60
+          envFrom:
+            - configMapRef: {name: siglake}
+          env:
+            # The catalog the table is kept in, when there is one: a Secret
+            # `siglake-catalog` whose key `url` is a postgres:// URL. Without
+            # the Secret the table is kept by the names in its own directory.
+            - name: SIGLAKE_CATALOG
+              valueFrom:
+                secretKeyRef: {name: siglake-catalog, key: url, optional: true}
+          ports:
+            - name: otlp
+              containerPort: 4318
+          # A pod that comes back reads its log first and listens after.
+          startupProbe:
+            httpGet: {path: /healthz, port: otlp}
+            periodSeconds: 2
+            failureThreshold: 300
+          # Alive is not ready: a pod started while the catalog is away
+          # can open no table, and is sent nothing until it has answered.
+          readinessProbe:
+            httpGet: {path: /readyz, port: otlp}
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: otlp}
+            periodSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            # The Service stops naming the pod a moment after it is told to
+            # stop: it listens that moment longer.
+            preStop:
+              exec: {command: [sleep, "5"]}
+          # Sized for a machine of 16 processors and 64 GiB with the pod to
+          # itself, which is what the published loads were measured
+          # on. The threads follow the processor limit and the merges the
+          # memory limit.
+          resources:
+            requests: {cpu: "14", memory: 48Gi}
+            limits: {cpu: "14", memory: 48Gi}
+          volumeMounts:
+            - {name: wal, mountPath: /wal}
+            - {name: scratch, mountPath: /scratch}
+            - {name: catalog, mountPath: /catalog, readOnly: true}
+      volumes:
+        # What a merge puts by of the index it is making.
+        - name: scratch
+          emptyDir: {}
+        # The authority that signed the catalog database's certificate, when
+        # the Secret `siglake-catalog` has one as its key `ca.pem`
+        # (components/catalog-ca); with no Secret, or none there, nothing.
+        - name: catalog
+          secret: {secretName: siglake-catalog, optional: true, items: [{key: ca.pem, path: ca.pem}]}
+  volumeClaimTemplates:
+    - metadata:
+        name: wal
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 100Gi}
+---
+# Ingest is bound by its processors: a pod at its full rate has them all
+# busy, and past that its requests wait. So the set grows on processor use.
+# It shrinks slowly, a pod at a time: a pod that leaves writes its log out
+# first, and the senders it had move to the others.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: siglake-ingest
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: siglake-ingest
+  minReplicas: 2
+  maxReplicas: 16
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 65}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600
+      policies:
+        - {type: Pods, value: 1, periodSeconds: 300}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: siglake-ingest
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: ingest}

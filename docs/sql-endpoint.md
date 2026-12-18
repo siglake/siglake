@@ -1,0 +1,349 @@
+# The SQL endpoint
+
+What a reader (`siglake-query serve`) promises to whoever asks it questions
+over HTTP. Everything here is checked: by the tests of `query/src/server.rs`,
+and against a real table through the program itself by
+`scripts/sql_contract_check.sh`.
+
+## Asking
+
+```
+POST /api/v1/sql
+Content-Type: application/json
+Authorization: Bearer <token>        only where the reader has tokens
+
+{"query": "select count(*) from acme.logs", "max_rows": 1000, "timeout_ms": 5000}
+```
+
+| key | | |
+|---|---|---|
+| `query` | text, required | one SQL statement |
+| `max_rows` | whole number, 0 or more | the most rows of the answer; the rest are left out and the answer says so |
+| `timeout_ms` | whole number above 0 | give the question up after this long |
+
+`max_rows` and `timeout_ms` take less than the reader gives, never more: a
+value above the reader's own is the reader's own. A key that is not one of
+the three is refused, and not passed over: a limit misspelt would be no
+limit.
+
+`POST /api/v1/explain` takes the same body and replies with the plan as
+text. It reads no row.
+
+## The answer, whole
+
+```json
+{
+  "columns": ["service_name", "n"],
+  "row_count": 2,
+  "truncated": false,
+  "stats": {"elapsed_ms": 12.4, "gets": 3, "bytes": 51234},
+  "rows": [{"service_name": "cart", "n": 41}, {"service_name": "pay", "n": 7}]
+}
+```
+
+- `columns`: the answer's columns in their order. A row is an object, whose
+  keys have no order.
+- `row_count`: the rows in `rows`.
+- `truncated`: true when the answer has more rows than it was allowed
+  (`max_rows`, or the reader's `--max-rows`). The rows that are there are
+  the first the question gave; without an `ORDER BY` that is any of them.
+- `stats`: what answering took. `elapsed_ms` is always there; the other
+  keys say what was read of the store and may change between versions.
+
+The reader holds a whole answer in memory before it sends it, which is why
+there is a most to its rows.
+
+## The answer, a line at a time
+
+Asked with `Accept: application/x-ndjson`, the answer comes as lines of
+JSON, sent as the rows are read:
+
+```
+{"columns":["timestamp_ns","body"]}
+{"rows":[{"timestamp_ns":1766286889111324000,"body":"..."},{"timestamp_ns":...}]}
+{"rows":[...]}
+{"row_count":3798537,"truncated":false,"stats":{"elapsed_ms":981.2}}
+```
+
+- The first line names the columns. Each line of `rows` holds as many rows
+  as were read together, never none. The last line counts the rows.
+- **An answer is whole only if its last line has `row_count`.** The status
+  is sent before the rows, so what goes wrong after the first of them
+  cannot change it: the last line is then `{"error": "...", "kind": "..."}`
+  as below, and the rows before it are not the whole answer. A reply that
+  ends with neither is one the reader did not finish.
+- What can be told before any row is sent is told with a status, as for an
+  answer sent whole: the reply does not begin until the first rows are
+  read.
+- The reader holds a batch of the answer, not the whole, and waits for the
+  asker to take what it has sent before it reads more. So the reader's
+  `--max-rows` does not apply here; the question's own `max_rows` does.
+- An asker who closes the connection ends the question.
+
+## What a question may take
+
+| | set with | default | past it |
+|---|---|---|---|
+| bytes of the body | `--max-question-bytes` | 1 MiB | 413, kind `size` |
+| time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends |
+| rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
+| questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
+| memory the questions under way hold together | `--questions-memory-mib` | half of the reader's memory beside what it keeps | 507, kind `memory` |
+| memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it |
+
+0 for any of the reader's own means no most.
+
+- **Time** is counted from when the reader begins on the question to its
+  last row, sending included for an answer sent a line at a time. A question given up
+  stops asking the store; what it had already asked for is taken and let
+  go.
+- **Memory** counts what questions hold to work with: the groups they
+  count, the rows they sort or join, and what a file's index holds for
+  them: a set of the file's rows, a bit a row, for each word, value or
+  pattern asked for and each step of putting those together, two bytes a
+  row where two columns are counted by, the places of a phrase's words,
+  and the set of rows chosen for as long as the file is read by it. It
+  does not count an answer being sent, and nothing is put on a disk to
+  hold more: a question that needs more is given up, and the others go on.
+  What scans read of the tables' files has a room of its own
+  (`--scans-memory-mib`), in which a row group waits for room and no
+  question is given up: a question that reads every row of a large table
+  is slower beside others like it. And since a reader holds more than it
+  counts, a question that asks for more while the reader holds nearly all
+  its memory (`--memory-full-mib`) is given up the same way, whatever the
+  counts say ([what a reader holds](running.md#what-a-reader-holds)).
+  The most is for all of them together, so a question may be given up for
+  what others hold; what a question given up held is given back within a
+  moment of its reply, not before it.
+  Unless told, the most is half of the memory the reader may count on
+  beside what it keeps between questions (`--storage-cache-mb`,
+  `--dictionary-cache-mb` and `--metadata-cache-mb`: 2,256 MiB unless
+  told), and never under a quarter of it. What it may count on is the
+  machine's memory, or the limit of the container it runs in, which is
+  what Kubernetes gives it: a reader given 8 GiB lets its questions hold
+  2,968 MiB. The rest is for what is being read, for the answers being
+  sent and for what the allocator holds beyond what is in use. With no most (0) a question that needs more than the
+  machine has ends the reader. The reader says at `/metrics` the most its
+  questions may hold and the most they have held since it started, which
+  is what to set another figure from.
+- **Questions at once** is four for each thread the reader answers with
+  unless told (64 on 16 processors; 0 is no most). Measured on 16
+  processors with the 57 questions of a benchmark asked without pause of a
+  table of a billion rows (`scripts/questions_at_once.py`). With no most,
+  the answers a second rose to 39 with 16 askers and were 34 and 40 with 32
+  and 64, where half the answers came within 0.65 s and all but one in a
+  hundred within 12 s; with 128 askers they fell to 31 a second and that
+  one in a hundred waited 25 s. Nothing failed, and the reader held 12.5 GiB
+  at the most. With the default most, 128 and 256 askers got 35 and 39
+  answers a second, all but one in a hundred within 14 s, and the
+  questions past the most were told to come back.
+  `siglake_query_questions_under_way` is what to scale readers on.
+
+Measured on 16 December 2026 against a table of ten billion log records
+(`scripts/sql_contract_check.sh`, on 16 cores with 61 GiB): an answer of 3.8
+million rows (717 MB of JSON) took 1.0 s either way; the reader grew by 2.9
+to 3.0 GiB to send it whole and by 0.3 GiB or less to send it a line at a
+time. A question given up at 2 s had stopped asking the store 1.5 s later.
+With 4 GiB for what questions hold, a count of distinct bodies over the
+whole table was given up after 1.5 s and what it held was given back within
+0.1 s; without a most, two of them running for 4 s took the reader to 26
+GiB, which it gave back within five seconds of giving them up.
+
+## When there is no answer
+
+The reply is `{"error": "<what went wrong, in words>", "kind": "<kind>"}`.
+The kind is what a program reads; the words are for a person and may
+change.
+
+| status | kind | |
+|---|---|---|
+| 400 | `request` | the body is not what is described above |
+| 400 | `question` | the SQL: it does not parse, names a table or column that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero) |
+| 401 | `token` | the reader has tokens and the question bears none it knows |
+| 403 | `token` | the token is not for every workspace the question names |
+| 404 | `request` | no such path |
+| 413 | `size` | the body is longer than it may be |
+| 503 | `busy` | as many questions are under way as may be; ask again (`Retry-After: 1`) |
+| 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
+| 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
+| 504 | `time` | the question ran as long as it may |
+| 507 | `memory` | the question needs more than questions may hold |
+| 500 | `failed` | the reader itself failed |
+
+A body that says it is too long (`Content-Length`) is refused before it is
+read, and before it is sent by a sender that waits to be told to
+(`Expect: 100-continue`, as curl does above 1 MiB).
+
+## What a question may say
+
+The SQL is DataFusion's (version 56), and a question only reads: `SELECT`,
+`WITH`, `EXPLAIN` and `DESCRIBE`. Anything that would make, change or set
+something is refused: `CREATE`, `DROP`, `INSERT`, `COPY`, `SET`.
+
+**Tables.** A table kept in the catalog is named `workspace.table`, as
+`acme.logs`. A table the reader was started with (`--table name=location`)
+is named by that name alone. `DESCRIBE acme.logs` gives a table's columns
+and their types, a row a column, and `GET /api/v1/tables` the tables there
+are (below):
+
+```json
+{"column_name": "timestamp", "data_type": "Timestamp(µs, \"UTC\")", "is_nullable": "NO"}
+{"column_name": "trace_id", "data_type": "FixedSizeBinary(16)", "is_nullable": "YES"}
+{"column_name": "resource_attributes", "data_type": "Map(Utf8, Utf8)", "is_nullable": "NO"}
+{"column_name": "log_attributes_int", "data_type": "Map(Utf8, Int64)", "is_nullable": "YES"}
+```
+
+**Text.** A row's words are its runs of letters and digits, of any script,
+compared without regard to case: `Ошибка` and `ОШИБКА` are one word, as are
+`Zürich` and `zürich`. A letter or digit is what Unicode has as alphabetic
+or as a number, and a word is lowercased a character at a time (Unicode
+18.0.0, as Rust's `char::is_alphanumeric` and `char::to_lowercase` have
+it). Everything else stands between words, so `194.44µs` is the words `194`
+and `44µs`. Text written without spaces between its words, as Chinese and
+Japanese are, is one word from one mark of punctuation to the next:
+`word_pattern(body, '*失败*')` finds a part of it, and
+`word_terms(body, '失败')` finds it only where it stands alone. A word is
+kept whole however long it is.
+
+| | true when |
+|---|---|
+| `word_terms(body, 'failed order')` | every word is a word of the row |
+| `word_any(body, 'error failed')` | at least one is |
+| `word_prefix(body, 'charg')` | some word of the row starts with it |
+| `word_pattern(body, '*tion')` | some word of the row matches: `?` is one letter or digit of any script, `*` any number |
+| `word_phrase(body, 'place order')` | the words follow one another in the row |
+
+They are answered from the table's index where it can decide, and from the
+rows where it cannot. The second argument is a literal.
+
+A table made by `0.1.0-test.6` or an earlier release has indexes built of
+ASCII letters and digits alone, every other character standing between
+words. It is read as it is, and what its index decides it decides by those
+words: a word with any other letter may not be found there, and `44` finds
+the row that says `44µs`. Make the table again for words of any script.
+
+**Attributes** are maps from a key to a value:
+`resource_attributes['service.name'] = 'cart'`. A row has three sets of
+them: its own (`log_attributes` in a table of logs, `span_attributes` of
+spans, `point_attributes` of data points), its resource's
+(`resource_attributes`) and its scope's (`scope_attributes`).
+
+A value keeps the type it was sent as. Each set is four maps, the one of the
+set's name and three beside it:
+
+| map | holds what was sent as | its values are |
+|---|---|---|
+| `span_attributes` | a string; and an array, a list of keys and values or bytes, written as text | text |
+| `span_attributes_int` | a whole number | `BIGINT` |
+| `span_attributes_double` | a decimal | `DOUBLE` |
+| `span_attributes_bool` | a boolean | `BOOLEAN` |
+
+and so for every set: `resource_attributes_int`, `log_attributes_bool`,
+`point_attributes_double`. A number is compared and added up as a number,
+with nothing cast:
+
+```sql
+select count(*) from acme.traces where span_attributes_int['http.response.status_code'] >= 500
+select sum(span_attributes_int['db.response.returned_rows']) from acme.traces
+select count(*) from acme.traces where resource_attributes_bool['k8s.node.spot'] = true
+```
+
+A row that was sent no value of a type has no map of that type: its
+`span_attributes_bool` is null, and so is every key asked of it. That is
+so in every file and after every merge, and a file none of whose rows has
+a map of a type is stored without the column.
+
+A key is in the map of the type its sender gave it and in no other:
+`span_attributes['http.response.status_code'] = '500'` finds nothing where
+the code was sent as a number. Where a question cannot know which it was,
+`attribute(span_attributes, 'http.response.status_code')` reads the key
+from whichever of the four holds it, as text: `500`, `0.25`, `true`. Its
+first argument is the column of the set's name, in the query that reads the
+table; the second is a literal. A row that holds the key under several
+types gives the string, then the whole number, the decimal, the boolean,
+and a row that holds it under none gives null.
+
+```sql
+select attribute(span_attributes, 'http.response.status_code') as status, count(*)
+from acme.traces group by 1
+```
+
+Equality with a constant (`=`, `IN`) is answered from the table's index for
+the sets the index holds: the resource's and the scope's for logs and
+spans, and all three for data points, unless the table's server was told
+otherwise (`--index`). That is so for each of the four maps, the constant
+being of the map's type (`resource_attributes_int['process.pid'] = 4711`),
+and for `attribute(...) = '4711'`, which asks for the rows that hold the
+text and for those that hold the number it is. Every other comparison
+reads the rows.
+
+A table made by a release before values kept their types (`0.1.0-test.5`
+and earlier) is read as it is: its numbers and booleans are text in the map
+of the set's name, the three maps beside it are null, and `attribute()`
+reads it like any other.
+
+## Which tables there are
+
+`GET /api/v1/tables` lists the tables a question may name, in the order of
+their names:
+
+```json
+{"tables": [
+  {"name": "acme.logs", "workspace": "acme", "table": "logs"},
+  {"name": "acme.metrics", "workspace": "acme", "table": "metrics"},
+  {"name": "acme.traces", "workspace": "acme", "table": "traces"}
+]}
+```
+
+`name` is how a question says the table. With tokens the request bears one
+as a question does, and the list is of the workspaces the token may ask of:
+401 with no token the file names, and an empty list for a token that may
+only send. The catalog is asked each time, so a table made a moment ago is
+there, and no table is read for the list; while the catalog is away the
+answer is 503 with the kind `catalog`. `information_schema` and every
+`SHOW` statement (`SHOW TABLES`, `SHOW COLUMNS`, `SHOW ALL`) are off, 400
+with the kind `question`: they would say every table to anyone. `DESCRIBE`
+is asked of a table or of a question, and of a workspace as any question
+is.
+
+## Values in rows
+
+| column type | in JSON |
+|---|---|
+| text | a string |
+| whole numbers and decimals | a number, written in full |
+| `Timestamp` | a string, `"2025-12-21T03:14:49.111324Z"` |
+| binary (`trace_id`, `span_id`) | a string of lowercase hex |
+| map | an object |
+| no value | the key is left out of the row |
+
+`timestamp_ns` and the other counts of nanoseconds are whole numbers larger
+than a JavaScript number holds exactly. A program that reads JSON numbers
+as doubles should ask for `cast(timestamp_ns as varchar)`, or use
+`timestamp`.
+
+## The other paths
+
+Open with or without tokens: they are what Kubernetes and Prometheus read.
+
+| | |
+|---|---|
+| `GET /readyz` | 200 once each table's version and list of files are read, and with a catalog once it has answered; 503 until then. It stays 200 when the catalog goes away later |
+| `GET /metrics` | for Prometheus, under `siglake_query_` |
+| `GET /stats` | what the process has read so far, as JSON |
+| `GET /held` | what is held of the tables' files |
+
+Of `/metrics`, about questions: `questions_under_way`, `questions` (ended,
+answered or not), `questions_failed`, `questions_out_of_time`,
+`questions_out_of_memory`, `questions_refused` (told to come back, and not
+counted as ended), `question_seconds` (a histogram),
+`questions_memory_bytes` (held now), `questions_memory_limit_bytes` (the
+most they may hold, 0 for none) and `questions_memory_peak_bytes` (the most
+they have held since the reader started).
+
+## Not there yet
+
+- A workspace a request's unqualified table names are read in.
+- Limits a token or a workspace: every question takes from the same reader.
+- A most for one question's memory, apart from all of them together.
+- An answer in a form other than JSON.

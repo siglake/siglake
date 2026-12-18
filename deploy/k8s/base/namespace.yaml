@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: siglake
+---
+# The pods' identity toward the store. On EKS an overlay binds it to a role
+# that may read and write the table's location; where the node's own role is
+# used it needs nothing more.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: siglake

@@ -1,0 +1,1090 @@
+# Running siglake
+
+> Paths under `infra/`, `results/` and `dashboard/`, the manifests under `deploy/k8s/overlays/eks-*` and the
+> scripts that drive them (`release.sh`, `eks_*.sh`, `cluster_writers.sh`) are the project's test rig on AWS,
+> which is kept outside this repository. They are named here as the record of how a figure was measured.
+
+What it needs, how the three programs are started, how telemetry is sent and
+asked, and what each setting that matters does and costs. Every setting has
+its default and its cost in the program's own help (`siglake serve --help`,
+`siglake compact --help`, `siglake-query serve --help`); the defaults are the
+configuration the published measurements were made with, unless a measurement
+says otherwise.
+
+This describes Siglake as of the commit it is in. The test releases
+`0.1.0-test.1` to `0.1.0-test.11` named on these pages were cut from the
+prototype's repository, before the code moved here.
+
+## What it needs
+
+- **An object store.** S3 (`s3://bucket/prefix`) is what it is measured
+  against; `file:///dir` is there for a trial on one machine. Credentials
+  come from the environment as the AWS SDK finds them: a role of the
+  machine or the pod is what the tests use.
+- **A disk for each ingest server's write-ahead log** (`--wal-dir`). A
+  request is acknowledged once it is synced there, so the disk's sync rate
+  bounds the ingest rate. Measured on local NVMe and on EBS gp3 at 8,000 IOPS
+  and 350 MiB/s, which is what the Kubernetes manifests ask for. The log is
+  small: it holds what is not yet committed to the table.
+- **A scratch disk for merges** (`--scratch-dir`), for the server and the
+  compactor: a merge puts parts of an index there in place of holding them in
+  memory. Without the setting it is the system's place for temporary files,
+  which must not be one held in memory.
+- **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
+  more than one table. It holds a row a table (the two tables Iceberg's JDBC
+  catalog keeps, and one of siglake's own that says which program keeps each
+  table), and other engines open the tables by name through it. One table by
+  itself needs no catalog.
+- **Machines.** Linux on arm64 or x86-64; a release holds both. The figures
+  on these pages are measured on Graviton (arm64) with 16 processors and
+  64 GiB.
+  The programs size themselves by the processors and memory their container
+  is held to.
+  The arm64 programs run on any ARMv8 processor. The x86-64 programs are
+  built for the level `x86-64-v3` (AVX2, BMI2, FMA and what goes with
+  them): Intel's processors since Haswell of 2013 and AMD's since Excavator
+  of 2015, every Zen among them. On an older processor a program says what
+  it was built for and ends. Where a cloud's machine type may be placed on
+  processors of several generations, ask for Haswell or newer.
+
+## The programs
+
+The image `ghcr.io/siglake/siglake:<version>` holds both programs; it starts
+`siglake`, and the reader is at `/usr/local/bin/siglake-query`. The name is a
+list of two images, one for arm64 and one for x86-64 (the same name with
+`-arm64` or `-amd64` after the version), and a machine pulls its own by it.
+The same two programs are attached to the release on GitHub as tarballs,
+for a machine without containers (`siglake-<version>-linux-arm64.tar.gz`,
+`siglake-<version>-linux-amd64.tar.gz`, each with its `.sha256`).
+
+```
+siglake serve          ingest: OTLP in, files and commits out
+siglake compact        compaction, upkeep and retention, apart from ingest
+siglake-query serve    SQL over the tables
+
+siglake make-workspace <name> --tables-root <root>    a workspace's three tables
+siglake make-table [namespace.]name --tables-root <root>
+siglake retention [namespace.]name --tables-root <root> [--retention-secs N | --forever | --as-told]
+siglake catalog list|namespaces|where|register|forget
+```
+
+Each says which release it is with `--version` and in `siglake_build_info`
+(`siglake_query_build_info` for the reader) at `/metrics`.
+
+### Workspaces, with a catalog
+
+A workspace is a namespace of the catalog with a table of each kind: `logs`,
+`traces` and `metrics`. Tables are made ahead of time, under one root:
+
+```bash
+export SIGLAKE_CATALOG=postgres://user:password@host/database
+ROOT=s3://my-bucket/tables
+
+siglake make-workspace acme --tables-root $ROOT                      # acme.logs, acme.traces, acme.metrics
+siglake make-table acme.audit --tables-root $ROOT --retention-secs 31536000   # one more table of logs
+
+siglake serve --sink null --tables-root $ROOT --compactor \
+    --wal-dir /var/lib/siglake/wal --scratch-dir /var/lib/siglake/scratch
+siglake compact --all-namespaces --scratch-dir /var/lib/siglake/scratch --listen 0.0.0.0:9090
+siglake-query serve --listen 0.0.0.0:7280
+```
+
+- `--sink null` with `--tables-root`: the server has no table of its own and
+  writes the tables requests name. `--compactor` says a compactor is beside
+  it: the server then merges only the commits it has just made, whose bytes
+  it still holds, and leaves old files, upkeep and retention to the
+  compactor.
+- The compactor finds the catalog's tables, those made later among them
+  (`--namespace acme` keeps it to one namespace). Several compactors deal a
+  namespace's tables among themselves.
+- The reader is told no table: a question names any table of the catalog as
+  `namespace.table`, and the reader finds it then.
+- With `--new-tables` a server makes the table a request names when it is
+  not there. That is off by default: nothing then bounds how many tables
+  senders can make.
+
+A server has up to 16 named tables open at once (`--max-tables`); one that no
+request has named for five minutes is closed and opened again by the next
+request for it.
+
+### Many small tables on one server
+
+A server opens a table when a request first names it, and can have hundreds
+open when `--max-tables` says so. What an open table costs its server,
+measured between 50 tables and 1,000:
+
+- **Threads**: one worker to begin with. The others of `--workers` begin
+  when the table's rows wait for them, and end when none have for thirty
+  seconds. The rest are the server's, whatever the number of its tables:
+  the threads uploads and commits run on (`--io-threads`, 4), those of
+  merges (`--merge-threads`, 2), and for each ingest thread one writer of
+  the log, with up to three beside it that sync a round's files with it.
+- **Memory**: about 20 MiB resident: what the table's decoder remembers of
+  the shapes of its requests, the batch it is building, and the files kept
+  for its next merge (those of all the tables together within
+  `--merge-keep-mb`).
+- **Commits**: a table that has rows is committed every five seconds
+  (`--commit-interval-secs`), however few they are: about eight objects
+  written to the store, and about seven statements at the catalog's
+  database, the compactor's and the readers' among them.
+
+One server of 16 processors and 61 GiB, a compactor and a reader beside it,
+the catalog on a Postgres of the same machine, and 150,000 log records a
+second sent among all the tables for three to five minutes
+(`scripts/many_tables.sh`). The reader counted every acknowledged row of
+every run, and no request was refused or left without an answer:
+
+| tables | threads | memory, resident | commits a second | statements a second at the database | slowest request | the server stopped in |
+|---|---|---|---|---|---|---|
+| 50 | 137 | 3.3 GiB | 9.7 | 82 | 0.6 s | 0.2 s |
+| 300 | 412 | 8.9 GiB | 57.9 | 423 | 1.5 s | 1.5 s |
+| 600 | 702 | 14.0 GiB | 114.8 | 817 | 2.9 s | 1.7 s |
+| 1,000 | 1,105 | 21.6 GiB | 194.2 | 1,358 | 5.0 s | 2.4 s |
+
+- A table more is a thread and about 20 MiB. Before a server's tables shared
+  its writers of the log and its upload and merge threads, the same four
+  runs had 518, 2,767, 5,221 and 8,541 threads and 4.1, 15.8, 24.7 and
+  36.6 GiB resident (5.9 GiB of the 15.8 in use by the allocator's count,
+  which these runs did not take).
+- After each run DuckDB read the end of every file the tables name, 28,673
+  in all: each under a name of its own with the rows its table says
+  (`scripts/files_check.py`).
+- The slowest request is a table's first, which waits while the table is
+  opened (and here made, with `--new-tables`). Tables are opened side by
+  side: a request for one does not wait for another's.
+- A server of 300 tables that was killed under that load was ready again
+  3.4 s after it was started, the tables its log held rows of opened
+  sixteen at a time. The 102 requests refused meanwhile were sent again, and
+  the reader counted every acknowledged row once.
+- A reader asks the catalog once a look (`--follow-ms`) for all the tables
+  it has read, whatever their number, and reads again only those that have
+  a newer version.
+- What grows with the tables is the catalog's work and the store's: at
+  1,000 tables 1,358 statements a second, for 150,000 records. Where the
+  tables are that small, a longer `--commit-interval-secs` is fewer of both,
+  and rows that can be asked that much later.
+- A table no request has named for `--table-idle-secs` is closed, and its
+  threads and memory go with it.
+
+An hour of 300 such tables (`scripts/many_tables.sh mt300n 300 60`): all
+540,044,850 rows acknowledged were counted and no request was refused;
+the server had 403 threads and 10.0 GiB resident at seven minutes and 408
+and 11.3 GiB at the hour (with a table's own threads, 2,876 and 16.5 GiB, then
+4,910 and 20.9 GiB). DuckDB then read the end of each of the 65,212 files
+the tables name: every one under a name of its own with the rows its table
+says (`scripts/files_check.py`). The store told the compactor to slow down
+on the way, as it does with so many small tables under one prefix:
+deletes were refused in 643 of its 1,799 looks over the tables, and
+what was left of a table's old versions waited for the next look.
+
+What sharing the writers of the log costs a request, measured with the
+program before and after in turn, the hard corpus at full rate for a minute
+(`scripts/tables_latency.sh`):
+
+| tables and connections | | taken | median request | 99th percentile |
+|---|---|---|---|---|
+| 1 table, 16 connections | before | 3.37M rows/s (2,633 MiB/s) | 2.4 ms | 133 ms |
+| 1 table, 16 connections | after | 3.40M rows/s (2,661 MiB/s) | 2.6 ms | 147 ms |
+| 16 tables, 64 connections | before | 2.99M rows/s (2,340 MiB/s) | 19.6 ms | 952 ms |
+| 16 tables, 64 connections | before | 3.35M rows/s (2,619 MiB/s) | 17.6 ms | 979 ms |
+| 16 tables, 64 connections | after | 3.32M rows/s (2,597 MiB/s) | 18.4 ms | 1,034 ms |
+| 16 tables, 64 connections | after | 3.35M rows/s (2,615 MiB/s) | 17.9 ms | 893 ms |
+| 16 tables, 256 connections | before | 3.31M rows/s (2,583 MiB/s) | 73.7 ms | 1,351 ms |
+| 16 tables, 256 connections | after | 3.32M rows/s (2,595 MiB/s) | 73.4 ms | 1,331 ms |
+
+No difference that is more than the difference between two runs.
+
+### One table, no catalog
+
+```bash
+siglake serve --sink s3://my-bucket/tables/logs --wal-dir /var/lib/siglake/wal
+siglake-query serve --table logs=s3://my-bucket/tables/logs --listen 0.0.0.0:7280
+```
+
+The server takes the table's kind of telemetry alone (`--shape`, logs by
+default), does every merge itself, and keeps the table by the names in its
+own directory. A compactor can still be put beside it (`siglake compact
+--table s3://...` and `--compactor` on the server).
+
+## Sending
+
+One port (4318 by default, `--listen`) takes OTLP over HTTP and over gRPC:
+
+| kind | HTTP | gRPC |
+|---|---|---|
+| logs | `POST /v1/logs` | `opentelemetry.proto.collector.logs.v1.LogsService/Export` |
+| traces | `POST /v1/traces` | `opentelemetry.proto.collector.trace.v1.TraceService/Export` |
+| metrics | `POST /v1/metrics` | `opentelemetry.proto.collector.metrics.v1.MetricsService/Export` |
+
+Over HTTP the body is protobuf (`content-type: application/x-protobuf`) or
+JSON (`application/json`), plain or compressed with gzip or zstd
+(`content-encoding`). JSON is rewritten as the protobuf it says, which costs
+the server more than protobuf does: a sender that can send protobuf should.
+
+Which table a request is for is said in a header:
+
+- `siglake-workspace: acme` sends the request to `acme.logs`, `acme.traces`
+  or `acme.metrics`, by the endpoint it came to. One header serves a sender
+  of all three kinds; in an OpenTelemetry Collector it is one line of the
+  exporter's `headers`.
+- `siglake-table: [namespace.]name` names one table. A table takes its own
+  kind alone.
+- With neither, a request goes to the server's own table if it has one of
+  that kind, and otherwise to the workspace `default`.
+
+Names are of lower-case letters, digits and `_`, begin with a letter and are
+at most 64 long. Everything the endpoints take and answer is in
+[otlp-endpoint.md](otlp-endpoint.md).
+
+An attribute keeps the type it was sent as: a whole number, a decimal and a
+boolean go each to a map of that type beside the map of strings
+(`span_attributes_int` beside `span_attributes`, and so for a record's, a
+resource's and a scope's), and a question compares and adds them as what
+they are ([sql-endpoint.md](sql-endpoint.md)). There is no setting for it.
+What is sent as strings only is stored as before and loads within 2% of
+the rate it had; spans whose every resource carries numbers load 6.5%
+slower than when they were kept as text ([benchmarks.md](benchmarks.md)).
+A table made by `0.1.0-test.5` or an earlier release has every value as
+text; it is read as it is, and a server or a compactor of a later release
+does not add to it: make a new table for what is sent from then on.
+
+A request is answered once it is synced to the write-ahead log (200, an
+empty body), and its rows are in the table within a commit or two (a commit
+every five seconds, `--commit-interval-secs`). What is acknowledged is in the
+table at least once. A request a server had taken into its log and not yet
+answered when it was killed is in the table twice if its sender sends it
+again.
+
+| reply | when |
+|---|---|
+| 200 | taken, and synced to the log |
+| 400 | the body is not an export request or does not decompress, a header's name is not a name, or the table named holds another kind |
+| 401, 403 | with tokens: no token, or one that may not send to the workspace |
+| 404 | no table of that name (make it, or start the server with `--new-tables`) |
+| 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`) |
+| 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none |
+| 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`) |
+| 503 | send again: the server has as many tables open as it may, cannot open the table now, or is stopping |
+
+Over gRPC the same are `INVALID_ARGUMENT`, `UNAUTHENTICATED`,
+`PERMISSION_DENIED`, `NOT_FOUND`, `RESOURCE_EXHAUSTED`, `UNIMPLEMENTED` and,
+for 429 and 503 alike, `UNAVAILABLE`. A server whose memory for requests is all taken lets the
+request wait, for four seconds at the most (`--max-wait-secs`): a busy
+server has room again in well under one.
+
+A server asks each sender to open a new connection now and then
+(`--max-connection-age-secs`, 300; the manifests say 60), so that senders
+spread again when servers are added or replaced behind something that
+spreads connections and not requests. Told to stop (SIGTERM), a server takes
+no more connections, answers what is under way, writes what its log holds to
+the table and ends.
+
+## Asking
+
+`POST /api/v1/sql` on the reader, with `{"query": "..."}`. What it promises is
+in [sql-endpoint.md](sql-endpoint.md): the answer whole or a line at a time,
+what a question may take, and a kind for every reply that is no answer.
+
+```bash
+curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{
+  "query": "select timestamp, service_name, body from acme.logs where word_terms(body, '\''timeout'\'') order by timestamp_ns desc limit 20"}'
+curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{"query": "describe acme.traces"}'
+curl -s host:7280/api/v1/tables
+```
+
+The last lists the tables a question may name: with tokens, those of the
+workspaces the request's token may ask of.
+
+A reader looks for a newer version of each table every second
+(`--follow-ms`), so rows can be asked a few seconds after they were
+acknowledged.
+
+## Tokens
+
+Without a file of tokens every request is taken and every question answered,
+as on a network of its own. With one (`--tokens <file>`, or `SIGLAKE_TOKENS`)
+a server takes a request only with a token that may send to its workspace,
+and a reader answers a question only with one that may ask of every
+workspace whose tables the question names (`Authorization: Bearer <token>`):
+
+```json
+{"tokens": [
+  {"name": "acme-collector", "token": "...", "send": ["acme"]},
+  {"name": "acme-dashboards", "sha256": "...", "ask": ["acme", "shared"]},
+  {"name": "operators", "token": "...", "send": ["*"], "ask": ["*"]}
+]}
+```
+
+`sha256` is the token's SHA-256 in hex, for a file kept where the tokens
+themselves should not be. The file is read again within seconds of a change,
+so a token is added or taken away without a restart. `/healthz`, `/readyz`,
+`/metrics` and `/stats` stay open.
+
+## How long rows are kept
+
+A table keeps its rows for ever unless told otherwise. `--retention-secs N`
+when the table or workspace is made, or `siglake retention` afterwards, writes
+it down with the table; `--retention-secs` on the compactor (or on a server
+that keeps its own table) is what tables that say nothing are held to.
+Retention drops whole files once the newest row of each is older, at the
+program's next look over the store (`--upkeep-interval-secs`, ten minutes),
+so a changed retention can take that long to be followed.
+
+Rows are not deleted any other way yet.
+
+## Rows that come late
+
+Nearly all the rows of a batch are of one day or two. The rows of other
+days, days that hold under a twentieth of the batch, are its late rows, and
+a worker writes them to a file of their own (`late-...`; `--late-files`, on),
+listed and merged apart from the rest: the files of rows that came on time
+each keep to a short span of time. Files of late rows are merged with one
+another, and what is left of them spans the days their rows came from. On
+the hard corpus, whose rows are late by up to weeks, a billion rows leave
+35 million late rows in six or seven files of 16 to 61 days each, and a
+question about one day opens three or four of them beside two files of rows
+that came on time.
+
+A table with enough late rows a day has them **folded into their days**. A
+file of late rows of several days is written again once it is not small
+(half of `--merge-target-rows`: 5,000,000 rows) or has waited a day
+(`--merge-old-after-secs`): each day's rows to files of that day alone,
+about 262,144 rows a file, with the index a worker would build of them. A
+day's files are then merged with one another only, and with them what a
+worker writes of a batch whose late rows are all of that day. A question
+about a day opens that day's late rows and no other day's, and a table that
+keeps its rows for a time lets late rows go with their days, where a file
+of sixty days' late rows stays until its newest row is past.
+
+- **Who folds**: whoever puts the table's old files together. A server that
+  keeps its own table folds in the room it has for merges of old files, and
+  after them: beside an ingest that fills the machine that is one at a time,
+  so the folds of a load wait for its end. A compactor folds for the servers
+  started with `--compactor` (`--fold-late`, on). It writes the files with
+  what the table says its indexes hold (`siglake.index.list`) and in the row
+  order a server uses by default; a table that does not say is left as it
+  is.
+- **Enough late rows a day**: 2,500,000 (`--merge-fold-day-rows`, the
+  compactor's `--fold-day-rows`), counted as the table's rows in files of
+  late rows over the days from the oldest of those rows to the newest. In a
+  table with fewer nothing is folded and the files of late rows are merged
+  with one another as above, because a day's few late rows make a small
+  file and a question about every day opens one more file for each day: the
+  measurement below. 0 folds whatever the table holds.
+- **What it costs**: the late rows are read, put in order, indexed and
+  written once more, and wait meanwhile on the scratch disk
+  (`--scratch-dir`), compressed.
+- A fold gives files to 128 days at the most; the rows of other days it
+  meets go together into a file that is not written again
+  (`late-thin-...`). Files of late rows that are already in gathered
+  manifests (below) are not folded, and `siglake merge` folds nothing: run
+  on a table whose late rows a server folds, it puts the days' files of
+  late rows together as files of several days, which the server then
+  folds again. It is not for such a table.
+- `siglake_folds`, `siglake_fold_rows` and `siglake_fold_files` count them, and
+  a fold that waits for room is among `siglake_old_rows_waiting`.
+
+Measured on the hard corpus's billion rows, which have 390,000 late rows a
+day: too few, so they were folded all the same (`--merge-fold-day-rows 0`)
+beside loads with nothing folded, two loads each way in turn on one machine
+(`scripts/fold_check.sh`), and the corpus's 57 questions were asked of the
+first two tables in three turns, a new reader for each under the warm rule.
+The second figure of a question's time is of another such pair of tables on
+a second machine, whose folded table was folded while it was loaded:
+
+| | folded | not folded |
+|---|---|---|
+| load, acknowledged | 2.96M and 2.95M rows/s (2,322 and 2,312 MiB/s) | 2.96M and 2.94M rows/s (2,320 and 2,310 MiB/s) |
+| processor time, to the table at rest | 5,688 and 5,707 s | 5,449 and 5,454 s |
+| at rest after the merges of a quiet table | 160 s | 50 s |
+| files | 147 and 145: 25 of rows on time, 122 and 120 of one day's late rows each | 32 and 36: 25 and 27 of rows on time, 6 and 7 of late rows of several days, 1 and 2 of one day's |
+| a question about one day opens | 3 files, 4 or 5 at the most | 5 or 6 files, 7 at the most |
+| the 20 questions bounded in time, warm | 153.0 ms; 148.7 | 164.9 ms; 172.5 |
+| the other 37, warm | 85.4 ms; 78.3 | 60.3 ms; 64.0 |
+| all 57, warm | 104.8 ms; 98.0 | 85.8 ms; 90.6 |
+| all 57, cold | 247.4 ms; 248.0 | 225.9 ms; 229.5 |
+
+The four folds of a load wrote 34.7 million rows again into 265 and 260
+files, which the merges of each day then left as above. Every table was
+counted at a billion rows by DuckDB and by pyiceberg, the end of every file
+it names was read back (`scripts/files_check.py`), all 57 answers were the
+corpus's own on both tables in every turn. Of the first folded table, the
+indexes of 33 files that folds wrote, of 10 that merges then made of late
+rows and of one merged file of rows on time were checked against their rows
+by code that shares none with siglake (`scripts/verify_index.py`).
+
+So at this many late rows a day folding costs the load nothing, 4.5% more
+processor time, and the questions that are not bounded in time 42% more,
+warm, and 22% on the second machine: a word asked of the whole table is
+looked up in 147 files where it was in 32. The questions bounded in time
+were answered 7% and 14% sooner together, the best in 63% of its time.
+That is why a table has to have more late rows a day before they are
+folded, and on its defaults a server folds nothing of this corpus: a load
+so run made no fold and left 35 files, 7 of them of late rows of several
+days (2.93M rows/s, 2,296 MiB/s). The measurement where a table has enough
+is to come with the ten billion rows, which have 3.9 million a day.
+
+Put ahead of the merges of old files, the folds held the one place for old
+work for the whole of such a load (4 of the 19 merges of old files were
+done at its end, where 12 are), at the same rate of ingest: so they come
+after.
+
+## A table's metadata as it ages
+
+Every commit writes the list of the table's manifests again, and whoever
+comes to the table reads it. A merge takes the manifests of the commits it
+puts together out of that list. What merges leave at the end, the large
+files no merge takes again, each kept a manifest of its own for as long as
+the table kept its rows, and the list grew with the table.
+
+The table's keeper, a compactor or a server that keeps its own table, lists
+the commits no merge will take again in *gathered* manifests of a thousand
+files each, as Iceberg's own writers put manifests together at a commit. It
+does so when it looks over the table (`--upkeep-interval-secs`), once a
+hundred such commits have come, and the gathered manifest with the newest
+rows is written again with them until it is full. A file's entry is copied
+as it is, with the snapshot and the sequence numbers it had: nothing of the
+data changes and any Iceberg reader finds the same files.
+
+What it comes to, for one writer committing every five seconds to a table
+of so many files of fifty million rows (`scripts/commit_age.sh`; in
+brackets the same table with a manifest a file, as it was before):
+
+| files | manifests | list of manifests | a commit | a server opens the table | a reader's first read |
+|---|---|---|---|---|---|
+| 2,500 | 11 (2,508) | 3 KiB (349 KiB) | 126 ms (137) | 0.19 s (0.54) | 25 ms (29) |
+| 25,000 | 33 (25,007) | 6 KiB (3.4 MiB) | 188 ms (209) | 0.17 s (3.08) | 28 ms (53) |
+| 190,000 | 198 (190,005) | 30 KiB (26.1 MiB) | 114 ms (734) | 0.19 s (27.29) | 44 ms (224) |
+
+A table that grows to that has its commits gathered a hundred at a time. One
+that comes to this version with 190,000 manifests has them gathered over a
+few looks: all at once it took six minutes, with the store telling the
+keeper to slow down on the way.
+
+- siglake's own list of a version's files (`metadata/v{N}.files.json.zst`),
+  which its readers take in place of the manifests, names a gathered
+  manifest with the count of its files and rows. The files are in an object
+  beside the manifest (`...-g0.files.json.zst`), written once with it and
+  read once by each reader, so the list a commit writes stays as small as
+  the list of manifests (1.9 KiB at 190,000 files, where it was 4.5 MiB).
+  `scripts/table_files.py <table>` prints the whole list.
+- Retention takes a file out of a gathered manifest once its newest row is
+  past, and writes that manifest again without it.
+- What is gathered is not merged again. A keeper that puts no old files
+  together (a server started with `--merge-old-target-rows 0`) gathers
+  every commit whose files are not small, and a compactor started on the
+  table later leaves those files as they are.
+- `siglake_gather_commits`, `siglake_gather_manifests` and
+  `siglake_gather_files` count the gatherings, and the manifests and files
+  they listed again.
+
+Checked on the store under a load (`scripts/gather_check.sh`), with a commit
+a second and small files so that a few minutes leave hundreds of settled
+commits: the check's settings, and not a rate to compare. A reader followed
+the table and was asked for its count of rows every second. When the load
+was in, and again after a retention that part of the rows were past, the
+table was read by siglake's own list, by DuckDB and by pyiceberg.
+
+| the table's keeper | rows sent | at | gathered while loading | files afterwards, of them in gathered manifests | retention let go of | rows left |
+|---|---|---|---|---|---|---|
+| the server itself | 1,200,000,000 | 2.64M rows/s (2,067 MiB/s) | 4,150 files of 404 commits, in 4 passes | 4,781, 4,150 in 8 | 682,607,901 rows in 2,709 files, 2,691 of them out of gathered manifests | 517,392,099 in 2,072 files, 1,459 in 3 |
+| a compactor beside the server | 600,000,000 | 2.49M rows/s (1,952 MiB/s) | 115 files of 107 commits, in 1 pass | 341, 115 in 1 | 227,033,410 rows in 90 files, 73 of them out of gathered manifests | 372,966,590 in 251 files, 42 in 1 |
+
+In both, every one of the reader's answers came and its count never fell
+(1,186 and 322 asked); the three readers counted every row acknowledged, and
+after the retention the same rows left, in the same files; and with the
+versions before retired by hand the store held the files the table names
+and no other.
+
+## Settings that matter
+
+For `siglake serve`:
+
+| setting | default | what it does, and what it costs |
+|---|---|---|
+| `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed. |
+| `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, which is faster on a slow disk and can lose the last requests acknowledged. |
+| `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
+| `--order` | `service-severity-body` | The order of rows in a file. The default puts rows whose text begins alike together: an index a third smaller and questions that read less, for about 8% of the ingest rate. |
+| `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
+| `--compactor` | off | Say it when a compactor is beside the server. |
+| `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
+| `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
+| `--merge-keep-mb` | 4096 | Committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store. Files that wait for their commit are within the same amount: past it a file is not kept, and its merge reads it from the store. |
+| `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
+| `--max-wait-secs` | 4 | How long a request may wait for room in a server whose memory for requests is all taken, before it is refused with 429 and `Retry-After: 1`, none of it taken. In a billion rows sent without pause the longest wait was 0.47 s (Hippodrome) and 0.63 s (the hard corpus), and none was refused; a server that is full, its workers held by what waits for a commit, answers within the four seconds where it left requests waiting for as long as that lasted. 0 waits however long it takes. |
+| `--max-batch-age-secs`, `--commit-interval-secs` | 5, 5 | How soon rows can be asked. A server holds rows for as many seconds as the first before it writes their file, unless the file is full sooner, and commits what it has written every so many seconds as the second. A record sent by itself can be asked ten seconds after its acknowledgement: four sent in turn took 9.9 to 10.1 s, with a reader that looks for a new version every second (`scripts/readme_check.py`). Less of either is sooner, and where rows come few at a time it is more files and more commits for the same rows. |
+| `--max-tables` | 16 | Named tables open at once. One more is refused with 503 until a table has been idle for `--table-evict-secs` (10). What each costs is under "Many small tables on one server". |
+| `--max-body-mb`, `--max-decompressed-mb`, `--max-grpc-message-mb` | 10, 256, 20 | The largest request. |
+| `--upkeep-keep-secs` | 1920 | How long a version of the table that has been replaced is kept for the questions still reading it. |
+
+For `siglake compact`: `--namespace` or `--all-namespaces` (or `--table`),
+`--take old` beside servers started with `--compactor` (the default) or `all`
+beside servers that merge nothing, `--jobs` and `--old-jobs` for merges at
+once (half the processors each), `--memory-share` for the memory merges of
+old files may need together (0.5), `--fold-late` and `--fold-day-rows` for
+late rows folded into their days (on, 2,500,000 a day), `--retention-secs`,
+and `--listen` for `/metrics`.
+
+For `siglake-query serve`:
+
+| setting | default | what it does, and what it costs |
+|---|---|---|
+| `--storage-cache-mb` | 1500 | What questions read of index and data files, kept in memory between questions. |
+| `--storage-cache-range-kib` | 1024 | The longest range of a data file kept among them. A column of a row group read whole is megabytes, and what a scan reads of them pushes out everything else. It costs scans of the same long column asked at once more than a fifth of their answers, since they no longer share what they read, and has a reader of 8 GiB hold more than a GiB less under scans mixed with other questions. 0: a range of any length is kept. |
+| `--metadata-cache-mb` | 500 | Index directories and Parquet footers kept between questions. |
+| `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions. |
+| `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
+| `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
+| `--max-seconds` | 300 | The longest a question may run (504). |
+| `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer asked a line at a time is not cut. |
+| `--max-question-bytes` | 1 MiB | The longest question (413). |
+| `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
+| `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
+| `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits. 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
+| `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
+| `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507). 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
+
+## What to watch
+
+Every program answers `GET /metrics` (Prometheus text) and `/stats` (JSON).
+The server and the compactor answer `/healthz`, which says the process is
+alive. The server and the reader answer `/readyz`: a reader says it is ready
+once it has read its tables' lists of files, and with a catalog once the
+catalog has answered; a server of several tables once the catalog has
+answered and the tables an earlier run left rows of in its log are open.
+Either goes on saying so when the catalog goes away later. A compactor
+answers only where it is told to listen (`--listen`).
+
+- **Ingest** grows with processor use: at full rate every processor of a
+  server is at work. Per table, `siglake_table_requests`,
+  `siglake_table_records_in`, `siglake_table_bytes_in` and
+  `siglake_table_wire_bytes_in`, labelled by workspace and table.
+  `siglake_uncommitted_log_bytes` is how much of the log is behind rows
+  stored and not yet committed, of `siglake_uncommitted_log_limit_bytes` it
+  may be: a few commits' worth while all is well, and rising for as long as
+  commits cannot be made. `siglake_refused_full` counts the requests told
+  to send again because the server had no room for them in time: none
+  while all is well. `siglake_request_wait_max_ns` is the longest a request
+  the server took had waited for room.
+- **Compaction**: `siglake_old_rows_waiting`, the rows of merges and folds
+  that are due and not at work: not begun, or begun and waiting for one of
+  the places a process's tables share. A number that stays above nothing
+  says there are too few compactors. `siglake_folds`, `siglake_fold_rows` and
+  `siglake_fold_files` count late rows folded into their days.
+- **Query**: `siglake_query_questions_under_way`, and beside it
+  `siglake_query_questions_out_of_time`, `_out_of_memory`, `_refused` and
+  `_failed`, `siglake_query_questions_memory_bytes`, and the histogram
+  `siglake_query_question_seconds`. For its memory:
+  `siglake_query_scans_memory_bytes` beside `_limit_bytes` and
+  `_peak_bytes`, `siglake_query_scans_waited_row_groups` and `_waited_s`
+  (row groups that waited for room), `siglake_query_scans_eased_row_groups`
+  and `_eased_s` (those that waited for the reader to hold less than
+  `siglake_query_memory_high_bytes`), and
+  `siglake_query_memory_full_refusals` (times a question asked for more
+  past `siglake_query_memory_full_bytes`). A reader whose scans wait for
+  long, or that gives questions up for memory, wants more memory or more
+  readers beside it.
+
+## Memory
+
+What a server holds is, for the most part:
+
+- **The batches its workers are building.** A worker gathers the rows of
+  its table's next file, then sorts, encodes and indexes them, and at full
+  rate has a few hundred MiB while it does. A worker with nothing to do for
+  two seconds lets go of the room it kept for its next batch
+  (`siglake_workers_rested` counts them). Until it did, every worker that
+  had once built a file went on holding as much: see below.
+- **Files kept for the merges behind ingest**, and those that wait for
+  their commit: `--merge-keep-mb` (4,096) for both, and for all the tables
+  of a server together.
+- **Requests taken and not yet in a batch.** When there is no more room
+  for them a request waits, and after `--max-wait-secs` is refused.
+
+A server of seven tables that took 1.5 million log records a second
+(1,177 MiB/s) for twenty minutes (`scripts/soak.sh`), before workers rested
+and the allocator was built as below, and after:
+
+| | in use, mean | in use, most | resident, mean | resident, most | processors |
+|---|---|---|---|---|---|
+| before | 28.8 GiB | 38.3 GiB | 23.6 GiB | 31.6 GiB | 7.9 |
+| after | 13.3 GiB | 19.4 GiB | 12.4 GiB | 18.8 GiB | 8.0 |
+
+Before, what was in use went on rising for an hour and a half, to 42 GiB.
+After, two hours of the same load (`scripts/soak.sh mem3 120`) held where
+the twenty minutes had: 13.3 GiB in use and 12.7 resident on average from
+the second minute to the last, 22.8 and 20.4 at the most, and as much in
+use late as early (13.2 GiB ten minutes in, 15.6 at twenty, 11.4 at eighty,
+13.7 at a hundred and ten), with all 11,076,723,154 rows counted.
+
+The allocator (mimalloc) is built without its 4 MiB pages
+(`.cargo/config.toml`, and the image's build takes it from there). With
+them every block of 98 to 512 KiB comes from a 4 MiB page that belongs to
+the thread which asked and to one size of block, and a thread that keeps
+one such block keeps the page: a server of 300 small tables had 2,911 of
+those pages, 11.4 GiB, with 5.4 GiB in use in all. Built without them the
+same server was 17.8 GiB resident where it had been 27.4. The pipeline at
+full rate is no slower for it: 6.90 million records a second
+(2,829 MiB/s) without the pages and 6.87 million (2,821 MiB/s) with them,
+the middle of four runs of each.
+
+`MIMALLOC_ALLOW_THP=0` in a server's environment keeps the allocator's
+memory out of transparent huge pages. A server of many small tables is
+smaller for it (13.4 GiB where it was 17.8, with 300 tables), and the
+pipeline at full rate 5% slower (6.53 million records a second, 2,684
+MiB/s): it is not set unless you set it.
+
+### What a compactor holds
+
+A merge reads its sources from the store a part at a time and sends the
+file it makes as it writes it. Of the rows it has up to 160 MiB on their
+way. A source's index of 4 MiB or less is fetched whole; of a larger one a
+few steps of each section are at hand, and the sections of the merged
+index that wait their turn are put by under `--scratch-dir`.
+
+The keys of an index (the rows of each trace, and of each attribute value
+too rare in a file to be a term of it) are merged the same way. Each
+source's keys are walked in order with a bucket of each at hand, and the
+merged file's are put by on the scratch disk until the walk has said how
+many buckets they make. They were gathered and sorted in memory, eight
+bytes for every row listed, with every source's keys whole beside them.
+
+A compactor that does every merge (`--take all`) of a table loaded
+beforehand, on 16 processors, two runs of each
+(`scripts/keys_merge_check.sh`):
+
+| table | keys merged | in use, most | resident, most | processor seconds |
+|---|---|---|---|---|
+| 100 million spans | in memory | 1.5 and 2.0 GiB | 1.8 and 1.9 GiB | 32.7 and 32.0 |
+| | by parts | 1.0 and 1.0 GiB | 1.5 and 1.4 GiB | 32.2 and 33.6 |
+| 200 million data points, the attributes of their 60,000 instances as keys | in memory | 5.0 and 3.4 GiB | 5.3 and 5.1 GiB | 63.0 and 55.1 |
+| | by parts | 1.1 and 1.0 GiB | 1.8 and 1.5 GiB | 53.6 and 56.6 |
+
+What is left at the most is the first merges of the small files that
+ingest commits: several at once, each with its sources' small indexes
+whole. The one merge of the spans' old files, into a file of 54 to 64
+million rows, had 0.9 to 1.0 GiB in use while it ran alone and has 0.2.
+
+An attribute value in sixteen rows or more of a file as ingest writes it
+is a term of the file's index and not a key (`--attribute-term-rows`). The
+generated data points, whose instances send 36 at a time, so have no keys
+at all, and the same 200 million loaded as they are measured alike before
+and after (1.0 to 1.3 GiB in use at the most). The table above is of a
+server started with `--attribute-term-rows 64`, which makes keys of the
+instances' attributes: what a table has by itself when its instances send
+a few points at a time.
+
+A merged file keeps its keys however many rows it holds. One of more than
+67 million rows was written without them, and a question for a trace or
+for a rare attribute value then had to read that file's rows. A merge of
+old files can make such a file: it aims for 40 million rows
+(`--old-target-rows`) and takes whole commits. One of 68.7 million rows
+was made in these runs.
+
+To see what holds a server's or a reader's memory:
+
+- `SIGLAKE_HEAP_COUNT=1` in its environment counts the bytes in use:
+  `heap_live_bytes` in `/stats` (`siglake_heap_live_bytes` in a server's
+  `/metrics`), beside `heap_committed_bytes`, what the allocator has taken
+  from the machine. The pipeline at full rate measured the same with the
+  count and without (6.71 million records a second either way, the middle
+  of three runs of each).
+- `SIGLAKE_HEAP_SITES=1048576` remembers besides where each block of that
+  many bytes or more was asked for. A server or a reader then answers
+  `GET /heap` with the places that hold the most, and `scripts/heap_sites.py
+  http://127.0.0.1:4318/heap /path/to/siglake` names them, given the same
+  build of the program as the server runs. `GET /heap/allocator` is the
+  allocator's own account of its pages.
+
+### What a reader holds
+
+- **What it keeps between questions**: the files' metadata
+  (`--metadata-cache-mb`, 500), the ranges it has read of them
+  (`--storage-cache-mb`, 1,500) and dictionary blocks
+  (`--dictionary-cache-mb`, 256): 2,256 MiB with all three full. A range
+  kept is memory of its own, of the range's size. Of what scans read of the
+  data files, ranges of up to a MiB are kept
+  (`--storage-cache-range-kib`, 1,024): a column of a row group read whole
+  is megabytes, and a scan reads more of them than may be kept.
+- **What the questions under way work with**, which has a most for all of
+  them together (`--questions-memory-mib`: half of what the reader's
+  memory leaves beside the above, 2,968 MiB of 8 GiB). It counts the
+  groups a question counts and the rows it sorts, and what each file's
+  index holds for it: a set of the file's rows, a bit a row, for each word
+  asked for and each step of putting them together, and the set chosen
+  for as long as the file is read by it. A question for which there is no
+  room is given up (507) and the others go on.
+- **What its scans are reading**, which has a room for all of them together
+  (`--scans-memory-mib`: a quarter of what the reader's memory leaves
+  beside what it keeps, 1,484 MiB of 8 GiB). A row group is read when there
+  is room for what its footer says reading it holds: what is fetched of the
+  columns asked for, a page of each opened, and two batches of its rows.
+  One for which there is no room waits, and is never given up: a question
+  that reads every row of a large table goes on more slowly beside others
+  like it. A question whose answer is read slowly keeps the room of the row
+  groups it has open until it ends or runs out of time (`--max-seconds`).
+- **What is not counted**: what is fetched from the store for an index and
+  has not yet become sets of rows, what each stream of each question has
+  set up, an answer being sent, and what the allocator holds beyond what is
+  in use. It is not little: asked one at a time, each of a reader just
+  started that keeps nothing, the hard corpus's 57 questions had their
+  readers hold 13.4 GiB more than before the question, summed, where 4.8
+  GiB were counted for them (a part of the difference is what a reader
+  reads once of a table).
+
+So two rules go by the memory the process holds (its resident memory, as
+the system says it), whatever is counted:
+
+- Past four fifths of the reader's memory (`--memory-high-mib`) no row
+  group is started while another is being read. The scans wait for memory
+  to be given back, one row group at a time going on.
+- Past fifteen sixteenths (`--memory-full-mib`) no question is counted
+  more: the one that asks for more is given up (507), and what it held is
+  given back.
+
+A reader is given a limit by its container, and one past it is killed with
+every question it had under way. `scripts/reader_bounded.py` runs a reader
+in a control group with such a limit on a machine. A reader just started
+in a group of 8 GiB on 16 processors, with `MIMALLOC_ALLOW_THP=0`, asked
+without pause of a table of 500 million rows for a minute or two:
+
+| questions | askers | the group held, at the most | given up for memory | answers | half within |
+|---|---|---|---|---|---|
+| the hard corpus's 57 | 48 | 4.6 to 5.3 GiB | none | 57 to 59 a second | 0.43 to 0.46 s |
+| | 96, of which 64 are answered at once and the rest told to come back | 5.4 and 6.2 GiB | none | 56 and 59 a second | 0.67 and 0.65 s |
+| six that read the text of every row | 6 | 1.0 GiB | none | 44 in 110 s | 18.5 s |
+| | 12 | 1.3 and 1.4 GiB | none | 67 and 68 in 150 s | 37 s |
+| | 48 | 2.7 and 2.8 GiB | none | each took longer than the two minutes its asker waited | |
+| the 57 and the six, mixed | 48 | 6.1 to 6.5 GiB | none | 10 a second | 1.0 to 1.1 s |
+| | 96, of which 64 at once | 6.4 and 7.0 GiB | none | 8 a second | 0.34 and 0.59 s |
+
+The reader was not killed in any of them, whether it was told its table or
+found it through the catalog, and none of its questions was given up.
+
+On a cluster, with this release's image, reader pods of 8 GiB just started
+and the askers outside it through the load balancer, the table found
+through the catalog (17 December; `results/reader-cluster.jsonl`): the 57
+from 48 askers on two pods, which the autoscaler made four, at 132 answers
+a second; from 96 askers on four pods at 227 a second; the 57 mixed with
+the six scans from 48 and from 96 askers; and the six scans from 12. No
+pod was killed or started again and no question was refused; a pod held
+3.7 to 4.6 GiB at the most under the first four and 2.0 GiB under the
+scans, as its `/metrics` said every two seconds. The pods of 0.1.0-test.8
+were killed within twenty seconds of the first of these.
+
+What the rule of a MiB costs: scans of the same long column asked at once
+no longer share what they read of it. With ranges of any length kept
+(`--storage-cache-range-kib 0`) the six scans from 6 askers gave 57 answers
+in the 110 s (half within 15.0 s) and from 12 askers 85 and 86 in the 150 s
+(28 s), more than a quarter more, and from 48 askers 110 answers in 110 s;
+the reader then held 3.3, 3.7 and 4.9 GiB. Mixed with the 57 from 48 askers it held
+7.1 to 7.7 GiB, and in three runs of four 11 to 17 questions of about 850
+were given up for memory by the second rule above, which is what kept it
+from being killed. The benchmarks' questions take as long either way, with
+all that is read kept (Hippodrome 20.2 and 20.9 ms against 20.1 and 20.5,
+the hard corpus 18.8 and 21.3 against 21.2 and 19.7).
+
+The group's count is more than the process's own memory by the transparent
+huge pages the allocator has given back in part: a huge page is counted
+whole until all of it is given back. With `MIMALLOC_ALLOW_THP=0` in the
+reader's environment the two are the same, and the manifests set it for
+the reader pods. It costs the benchmarks' questions nothing cold or under
+the warm rule, and a twentieth with all that is read kept. The allocator
+gives memory back to the system a second after it is free
+(`MIMALLOC_PURGE_DELAY`, in milliseconds). A quarter of a second costs
+nothing that was measured (the 57 from 48 askers at 59.1 and 58.6 answers
+a second against 60.4 and 58.3, one asker's times the same) and is not
+set; at once (0) cost more than a fifth of the answers a second (45.5
+against 58.9).
+
+How it came to this. Before 0.1.0-test.8 what an index holds was counted
+nowhere, and reader pods of 8 GiB were killed on a cluster within twenty
+seconds. That release counted it, and its readers were killed still:
+
+- A reader that finds its table through the catalog, as the cluster's do,
+  made the plan for the first questions before it had read the table's
+  list of files, so each was planned as a scan of every row. One such
+  question costs little; 48 at once had the reader hold 12.9 GiB within
+  six seconds. A table found is now read before a plan is made with it.
+- What scans read was counted nowhere. 48 askers of the six scans killed a
+  reader of 8 GiB within seconds; they now wait for room.
+- The Parquet reader keeps the columns a filter looked at, up to 100 MB a
+  row group being read, to read them once: a question for the newest 100
+  rows with long text held 5.9 and 6.0 GiB with it and 2.1 and 2.2 GiB
+  without, in the same time (3.5 and 3.6 s against 3.7 and 3.5). It is
+  off.
+- With all that, the mix of both loads still ended a reader of 8 GiB,
+  which then held far more than it counted. Hence the two rules that go
+  by what the process holds, and the rule of a MiB.
+
+## Kubernetes
+
+`deploy/k8s` is a kustomize base, components and overlays:
+
+| | |
+|---|---|
+| `base` | One table: ingest a StatefulSet with a volume a pod for its log, compactor and readers Deployments, a Service in front of ingest and of the readers, an autoscaler for ingest and for the readers. |
+| `components/tables` | Several tables in place of one: ingest takes all three kinds under `SIGLAKE_TABLES_ROOT`, the compactor every namespace of the catalog, the readers any table by name. Needs the catalog. |
+| `components/tokens` | Mounts the Secret `siglake-tokens` (key `tokens.json`) into ingest and the readers. A token is added or taken away by changing the Secret, and no pod is started again: on the test cluster a new token was taken by both ingest pods 27 s after the Secret changed. |
+| `components/own-measures` | The readers' and the compactors' autoscalers go by the pods' own measures in place of processor use: the questions a reader has under way (8 a pod) and the rows of old files that wait for a compactor (100 million a pod). Only where the cluster has something that reads the pods' `/metrics` and an adapter that serves the two to the autoscalers (`custom.metrics.k8s.io`): the pods carry the `prometheus.io` annotations, and `adapter-rules.yaml` beside it is the two rules as prometheus-adapter takes them. List it after `components/tables`. |
+| `components/catalog-ca` | For a catalog database whose certificate the machine's own authorities do not vouch for, as a managed database's, signed by its provider's authority: every pod checks the certificate against the key `ca.pem` of the Secret `siglake-catalog`. |
+| `overlays/aws` | EBS gp3 volumes for the log at 8,000 IOPS and 350 MiB/s, the pods' IAM role, and two network load balancers, for senders and for those who ask from outside the cluster (they need the AWS Load Balancer Controller). The namespace is labelled so that the controller holds a new pod not ready until its load balancer passes it connections. |
+| `overlays/eks-test`, `overlays/eks-test-tables` | The test cluster of `infra/eks-up.sh`, with the sender and a Postgres for the catalog inside it; they name this release's image. |
+| `overlays/eks-outside` | The same cluster with nothing in it but the three programs: senders and askers outside it through the load balancers, each with a token, several tables, and the catalog's database outside it over TLS. It names this release's image. |
+| `overlays/eks-measures` | `eks-outside` with `components/own-measures`, for a cluster given a Prometheus and its adapter by `infra/eks-measures.sh`. It names this release's image. |
+| `overlays/single-node` | One of each on one machine. Renders; not yet applied to a cluster. |
+
+An overlay of your own names the image and the table or the tables' root:
+
+```yaml
+resources: [../../base]            # or ../aws
+components: [../../components/tables]
+images:
+  - name: siglake
+    newName: <registry>/siglake
+    newTag: <version>
+configMapGenerator:
+  - name: siglake
+    behavior: merge
+    literals: [SIGLAKE_TABLES_ROOT=s3://my-bucket/tables, AWS_REGION=us-west-2]
+```
+
+The catalog is the Secret `siglake-catalog` with the key `url`, given to all
+three kinds of pod. A URL that says `sslmode=require` is reached over TLS,
+with the database's certificate and the name it is for checked; where the
+certificate is signed by the provider's own authority, add
+`components/catalog-ca` and put the authority in the Secret as `ca.pem`.
+Tables are made as above, from any pod or machine that has the catalog and
+the store.
+
+The base names no number of pods. The autoscalers do: two ingest pods and
+two readers at the least, and one compactor unless `components/tables`
+gives it an autoscaler. A number in the manifests would be put back each
+time they are applied, and take away the pods an autoscaler had added.
+
+What was tried on a cluster (EKS, six m8gd.4xlarge, 15 December): two ingest
+pods took 4.6 million rows a second (3,630 MiB/s) from one sender and four
+about 9.8 million (7,700 MiB/s); pods were replaced in turn, deleted with no
+time to finish, scaled away and one's machine terminated under load, and no
+row was lost. A pod whose machine is lost is placed elsewhere in ten seconds
+and then waits about six minutes for its volume.
+
+On 16 December the released image `0.1.0-test.3` ran there as
+`overlays/eks-outside`, on five machines, with the sender and the asker on a
+machine outside the cluster and the catalog in a Postgres outside it that
+answers over TLS only (`scripts/eks_outside.sh`):
+
+- A billion log records went through the load balancer at 4.4 million rows
+  a second (3,436 MiB/s), into two ingest pods and a third the autoscaler
+  added, then 20 million spans and 50 million data points. No request
+  failed, and each table was counted the same by DuckDB and by both readers
+  through their load balancer.
+- Each OTLP endpoint, over HTTP and over gRPC, and the readers refused a
+  request with no token, with one nobody has and with one for another
+  workspace or another right.
+- The database was stopped for 91 seconds under 4.9 million rows a second
+  (3,833 MiB/s). No request failed or waited past its time, and no pod was
+  started again or left its Service. The three ingest pods held 6.4 to 13.8
+  GiB of their logs waiting for a commit, of the 49 each may hold, and 16.3
+  to 20.5 GiB of memory at the most; 19 seconds after the database came
+  back less than a GiB waited. A reader went on answering for the table it
+  knew, and of a table new to it said to ask again (503, kind `catalog`).
+- Every ingest pod was replaced in turn under 2 million rows a second,
+  twice, and each time every row acknowledged was counted and the sender saw
+  no error. Without the namespace's label the three were replaced in 50
+  seconds, and for ten of those the load balancer held none of them healthy;
+  with it they were replaced in 154 seconds and it never held fewer than
+  two.
+
+On 17 December, on six machines, with the images of `0.1.0-test.7` to
+`0.1.0-test.9` as `overlays/eks-measures` and everything else outside the
+cluster as before:
+
+- The database was stopped for 91 seconds under 4.6 million rows a second
+  (3,580 MiB/s), with the ingest pods' readiness asking `/readyz`. A third
+  ingest pod, started 15 seconds after the database went, waited, not
+  ready and given no rows, and was ready 11 seconds after it was back; the
+  two that were serving stayed ready and went on taking rows. No request failed, no pod was started again, and the 800 million
+  rows acknowledged were counted by DuckDB (`scripts/eks_outside.sh away`).
+- The readers' autoscaler by the questions under way
+  (`scripts/eks_measures.sh`): 48 askers of the hard corpus's 57 questions
+  had it read 10 to 13 a pod where a pod is to have 8. It asked for a third
+  pod 34 seconds after the first question and a fourth 15 seconds later,
+  the first of them was ready and answering at 69 seconds and all four at
+  84; 203,543 questions were answered in seven minutes, 484 a second. It
+  went back to two pods five and a half minutes after the last question.
+- The compactors' autoscaler by the rows that wait: four billion log
+  records into eight workspaces at 4.4 million rows a second (3,473
+  MiB/s), each compactor held to two merges of old files at once so that
+  one was not enough. Rows first waited 135 seconds after the first was
+  sent, 233 million at the most; the autoscaler read 117 million a pod at
+  175 seconds, and the second pod was ready within five seconds and kept
+  38 of the 75 tables, with a merge under way, five seconds after that.
+  Ten minutes after what waited had fallen under one pod's share it took
+  the second pod away, while rows were still being sent, and one compactor
+  went on with at most 91 million waiting. Every merge was done 70 seconds
+  after the last row was sent and DuckDB counted the four billion. Not
+  held to two, one compactor had every merge of the same load done 53
+  seconds after its last row.
+- The readers' memory. A table of 500 million rows asked by 48 askers had
+  the reader pods of 8 GiB of `0.1.0-test.7` killed for their memory, and
+  those of `0.1.0-test.8` too, within twenty seconds each time. With
+  `0.1.0-test.9` they are not: see *What a reader holds* above for what
+  was found and for the five loads run against pods just started.
+
+## When the catalog is away
+
+Measured by `scripts/catalog_away_check.sh`: a server, a compactor and a
+reader of one workspace, the catalog's database stopped for 90 seconds
+under 1.5 million log records a second, and started again.
+
+- **A server goes on taking rows** for the tables it has open, at the same
+  rate and with the same latency, and acknowledges them: they are in its
+  log and their files in the store, and their commits wait. When the
+  catalog was back the first commit was made within about 2 seconds, and
+  the 152 million rows that had waited were in the table 8 seconds after
+  it. Every row acknowledged was counted in its table afterwards.
+- **What that costs meanwhile** is the log, which grows by what is taken
+  (216 MiB a second here, 20 GiB in the 90 seconds), and memory for the
+  files kept for their merges, up to `--merge-keep-mb`: the server held
+  12.4 GiB at the most against 7.6 GiB before. When the log behind rows not yet
+  committed reaches `--max-uncommitted-mb` the server takes no more until
+  commits are made again: a request waits four seconds for room
+  (`--max-wait-secs`) and is then told to send again, with none of it
+  taken. With the most at 4096 the server took rows for 20 seconds without
+  the catalog and then told 144 requests of eight connections to send
+  again in the 70 seconds that were left; the sender gave none up, and
+  every row acknowledged was counted (`scripts/full_check.sh`). Told to
+  let requests wait however long, it left one waiting 73 seconds.
+- **A request for a table the server has not opened** is refused with 503
+  and `Retry-After: 1`, as is every request to a server started while the
+  catalog is away. Such a server starts all the same, says it is alive
+  (`/healthz`) and says it is not ready (`/readyz`, 503) until the catalog
+  has answered: on Kubernetes it is sent nothing meanwhile, and the servers
+  that were there before go on taking rows.
+- **A reader answers** for the tables it has read, from the last version
+  it saw, and stays ready. A question about a table it has not read yet is
+  told to ask again (503, `catalog`). A reader started meanwhile says that
+  to every question, and is not ready until the catalog has answered.
+- **A compactor** stays up, says once a minute that the catalog cannot be
+  asked, and takes its merges up again afterwards.
+
+**For an hour.** The same check with the database away for an hour under
+200,000 log records a second (82 MiB/s): the server took all 720 million
+rows at the rate they were sent, with a 99th-percentile latency of 5.2 ms,
+and committed none of them. At the end 30.4 GiB of its log waited, of the
+half of the log's disk that may. Its memory rose from 2.2 GiB to 6.5 GiB
+over the first ten minutes and was between 6.3 and 7.7 GiB from then on.
+The first commit was made 0.4 seconds after the database was started, ten
+seconds after that fewer than two million rows waited, and a minute after
+it the server held 2.0 GiB again. The reader answered each of its 720
+questions meanwhile. The compactor made three merge commits once the
+database was back, one of 41.5 million rows from four files, and none
+failed. All 788 million rows acknowledged were counted, none twice. A
+program says that it cannot reach the catalog once and then once a minute.
+
+**A database that takes connections and answers nothing**, as behind a
+network that drops what it is sent, is known by the clock alone. A program
+gives a connection five seconds to be made and a question ten to be
+answered, then lets the connection go and treats the catalog as away; for
+a second after a try that ran out of time no other is made, and whoever
+asks is told at once. With the database's processes frozen for 90 seconds
+under the same load (`HANG=1`) everything went as with it stopped: the
+server took rows throughout, what needed the catalog was told to ask again
+(a reader's questions after 0.6 and 1.0 seconds; five at the most), a
+reader and a server started meanwhile were ready two seconds after the
+database ran again, the first commit was made two seconds after it, and
+every row was counted. The fourth test release, which had no such limits,
+lost nothing either, and left each of those requests without an answer for
+as long as the check waited, 30 seconds for a question and 60 for a
+request.
+
+**A server that ends while the catalog is away**
+(`scripts/catalog_restart_check.sh`): killed with 200,000 acknowledged rows
+of two tables in its log and started again with the database still away,
+it stays up, alive and not ready, and tells a request to send again. When
+the database is back it is ready within half a second, and both tables
+held their rows 12 seconds after it with no request naming either. Told to
+end instead of killed, it goes on trying to commit and does not leave by
+itself: the check killed it after 60 seconds, and a pod is killed after
+its `terminationGracePeriodSeconds`, 300 in the manifests. What it took is
+in its log and is read back the same way.
+
+## When the store fails
+
+The store's client tries a request that failed again by itself, six times
+over at most two minutes, and a response whose body breaks off is asked for
+again from where it broke. What follows is what the programs do with a
+request the client has given up on.
+
+- **A server** tries the upload of a file again until it is stored, and a
+  commit likewise: the rows are acknowledged, and until they are committed
+  they are in its log. A merge that fails leaves its sources as they were
+  and is planned again after a wait, half a second and twice as long after
+  each one more that fails, up to half a minute, so that a store that
+  refuses everything at once is not asked for the same merge over and
+  over.
+- **A compactor** does the same with its merges. What its upkeep could not
+  delete it says and tries at its next look.
+- **A reader** tells a question whose read failed to ask again: 503 with
+  the kind `store` and `Retry-After: 1`. Nothing of the failure is kept,
+  and the next question reads anew.
+- What a merge or a commit had stored when it failed stays in the store
+  under a name no version of the table has. The upkeep deletes such files
+  once they are a day older than the oldest version kept
+  (`--upkeep-orphan-secs`).
+
+`SIGLAKE_STORE_FAULTS` puts such failures into a program's store, to see
+this: `put=0.02,put-after=0.02,get=0.02,get-body=0.01,list=0.05,delete=0.1,stall=0.01,stall-ms=2000`
+refuses a fiftieth of the writes, tells another fiftieth they failed when
+they were stored, refuses or breaks off a share of the reads, lists and
+deletes, and holds one request in a hundred for two seconds; `for-secs=150`
+ends the faults that long after the program's start. It is for tests, and
+a program says at its start that it is set. `store_faults` in `/stats`
+counts them.
+
+`scripts/store_faults_check.sh` runs a server and a compactor with the
+shares above and a reader with half of them for reads, under 200,000 log
+records a second (173 MiB/s) for five minutes, beside a reader without
+faults that is the judge:
+
+- 60,001,200 rows acknowledged, and the same number counted by both
+  readers, and again after the table had been put in order: nothing lost,
+  nothing twice, no sender's request refused, the 99th percentile of a
+  request 0.34 ms. The server met 82 faults, the compactor 48 and the
+  reader 31.
+- The server tried 25 uploads again. 24 of its merges failed and 2 went
+  through: a merge reads hundreds of ranges, and at these shares few get
+  through whole. Before a failed merge was waited after, the same five
+  minutes had 639 merges fail.
+- The reader with faults answered 42 of 62 questions while the load ran and
+  told 20 to ask again; asked each question until it answered, three times
+  at the most, it gave the judge's answer to every one.
+- The compactor's upkeep deleted 256 objects with 30 of its deletes
+  refused, and took those at a later look. Four files of 634 MB that no
+  version named were left by failed merges; `siglake upkeep` took them out.
+- With the server killed in the middle of the load, 1,123,038 rows taken
+  and not yet committed, and started again on its log against the same
+  failing store: every acknowledged row counted, none twice, and 54 files
+  left that no version named.
+- With the faults ended after 150 seconds of a six-minute load: in the 200
+  seconds after, no upload and no merge failed, all 41 questions were
+  answered, and the server's merges went from one to six, 62.8 of the 72
+  million rows in merged files at the end.
+
+The compactor's own merges, of files a day old, were not due within these
+checks: what was tried of merging under faults is the server's, which is
+the same code.
+
+## Stopping and starting again
+
+Every program ends cleanly on SIGTERM: a server writes out what its log
+holds, a compactor gives the tables it keeps up as it leaves, a reader sends
+the answers under way first. (With the catalog away a server cannot write
+it out, and waits: see above.) A server that was killed reads its log back
+when it starts with the same `--wal-dir` and writes those rows to the table;
+on Kubernetes the volume follows the pod's name.
+
+A server's name among a table's writers (`--writer`, the host's name by
+default) is on its commits: two servers must not share one.

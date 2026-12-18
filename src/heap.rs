@@ -1,0 +1,381 @@
+//! How much of a program's memory its own code holds, and how much the
+//! allocator holds beside that.
+//!
+//! The programs allocate through mimalloc. What the system counts as a
+//! process's memory (`rss_bytes`) is what the allocator has taken from the
+//! system and not given back, and that is more than what the program has
+//! allocated and not freed: a freed block stays with the thread that
+//! allocated it for a while, one freed by another thread returns to its
+//! page only when the first thread next looks there, and the allocator
+//! gives pages back to the system some time after they empty.
+//!
+//! Two figures in `/stats` tell the two apart:
+//!
+//! - `heap_committed_bytes`: what the allocator says it holds of the
+//!   system's memory. Always there.
+//! - `heap_live_bytes`: the bytes allocated and not yet freed, by the sizes
+//!   that were asked for (the allocator rounds each up to a size of its
+//!   own, by an eighth at the most for all but the largest). Counted only
+//!   when the program is started with `SIGLAKE_HEAP_COUNT=1`, and zero
+//!   otherwise: every allocation and every free then adds to a counter.
+//!
+//! What is committed and not live is the allocator's; what is live is the
+//! program's, and the other gauges say whose within it.
+//!
+//! Where the gauges do not say, the allocations themselves can: started
+//! with `SIGLAKE_HEAP_SITES=<bytes>`, a program remembers every allocation
+//! of at least so many bytes with the calls that led to it, until it is
+//! freed, and `GET /heap` on the server lists the places whose blocks hold
+//! the most ([`sites`]; `scripts/heap_sites.py` puts names to them). Each
+//! such allocation walks the stack and takes a lock, so this is for
+//! finding out, not for running.
+
+use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
+
+/// The variable that has allocations counted.
+pub const VARIABLE: &str = "SIGLAKE_HEAP_COUNT";
+/// The variable that has the large ones remembered with where they were
+/// made: the least bytes of one.
+pub const SITES_VARIABLE: &str = "SIGLAKE_HEAP_SITES";
+
+/// mimalloc, with every allocation counted while [`count`] is on.
+pub struct Counted(mimalloc::MiMalloc);
+
+impl Counted {
+    pub const fn new() -> Counted {
+        Counted(mimalloc::MiMalloc)
+    }
+}
+
+impl Default for Counted {
+    fn default() -> Counted {
+        Counted::new()
+    }
+}
+
+/// A counter on a cache line of its own: the threads are spread over
+/// several, so that counting does not have them wait for one another.
+#[repr(align(128))]
+struct Lane(AtomicI64);
+
+const LANES: usize = 64;
+static LIVE: [Lane; LANES] = [const { Lane(AtomicI64::new(0)) }; LANES];
+static ON: AtomicBool = AtomicBool::new(false);
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// This thread's lane, once it has one. Nothing to initialise and
+    /// nothing to drop: it may be read from within the allocator.
+    static LANE: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+#[inline]
+fn add(bytes: i64) {
+    let lane = LANE
+        .try_with(|lane| {
+            let mut at = lane.get();
+            if at == usize::MAX {
+                at = NEXT.fetch_add(1, Relaxed) % LANES;
+                lane.set(at);
+            }
+            at
+        })
+        .unwrap_or(0);
+    LIVE[lane].0.fetch_add(bytes, Relaxed);
+}
+
+/// The least bytes of an allocation that is remembered: none is, told
+/// nothing.
+static SITES_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// No fewer than this, so that what remembering allocates is never itself
+/// remembered: the nodes of the maps below and a place's few dozen words.
+const SITES_LEAST: usize = 4096;
+/// The calls kept of each place, from the one that allocated outward.
+const FRAMES: usize = 48;
+
+/// The remembered blocks that are live, by address: bytes and place. In
+/// several maps, so that threads seldom wait for one another.
+type Blocks = Mutex<BTreeMap<usize, (usize, u32)>>;
+const SHARDS: usize = 64;
+static BLOCKS: [Blocks; SHARDS] = [const { Mutex::new(BTreeMap::new()) }; SHARDS];
+/// The places allocations were made from, by a hash of their calls: a
+/// number each, and the calls as return addresses.
+static PLACES: Mutex<BTreeMap<u64, (u32, Vec<usize>)>> = Mutex::new(BTreeMap::new());
+
+fn blocks_of(block: *mut u8) -> std::sync::MutexGuard<'static, BTreeMap<usize, (usize, u32)>> {
+    // Blocks this large are whole pages apart.
+    BLOCKS[(block as usize >> 12) % SHARDS].lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Remember a block just allocated, with the calls that led here.
+#[cold]
+fn remember(block: *mut u8, bytes: usize) {
+    let mut calls = [std::ptr::null_mut::<libc::c_void>(); FRAMES];
+    let n = unsafe { libc::backtrace(calls.as_mut_ptr(), FRAMES as libc::c_int) }.max(0) as usize;
+    let calls = &calls[..n.min(FRAMES)];
+    let hash = calls.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, call| (hash ^ *call as u64).wrapping_mul(0x0100_0000_01b3));
+    let place = {
+        let mut places = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = places.len() as u32;
+        places.entry(hash).or_insert_with(|| (next, calls.iter().map(|call| *call as usize).collect())).0
+    };
+    blocks_of(block).insert(block as usize, (bytes, place));
+}
+
+/// Forget a block about to be freed: before it is, so that whoever is
+/// given its address next is not forgotten in its stead.
+#[cold]
+fn forget(block: *mut u8) {
+    blocks_of(block).remove(&(block as usize));
+}
+
+unsafe impl GlobalAlloc for Counted {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let block = unsafe { self.0.alloc(layout) };
+        if ON.load(Relaxed) && !block.is_null() {
+            add(layout.size() as i64);
+            if layout.size() >= SITES_FROM.load(Relaxed) {
+                remember(block, layout.size());
+            }
+        }
+        block
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let block = unsafe { self.0.alloc_zeroed(layout) };
+        if ON.load(Relaxed) && !block.is_null() {
+            add(layout.size() as i64);
+            if layout.size() >= SITES_FROM.load(Relaxed) {
+                remember(block, layout.size());
+            }
+        }
+        block
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        if ON.load(Relaxed) {
+            add(-(layout.size() as i64));
+            if layout.size() >= SITES_FROM.load(Relaxed) {
+                forget(block);
+            }
+        }
+        unsafe { self.0.dealloc(block, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let on = ON.load(Relaxed);
+        let from = SITES_FROM.load(Relaxed);
+        if on && layout.size() >= from {
+            forget(block);
+        }
+        let moved = unsafe { self.0.realloc(block, layout, new_size) };
+        if on && !moved.is_null() {
+            add(new_size as i64 - layout.size() as i64);
+            if new_size >= from {
+                remember(moved, new_size);
+            }
+        }
+        moved
+    }
+}
+
+/// Count allocations from here on, when the environment asks for it. Called
+/// first thing by a program: what was allocated before is not counted, and
+/// freeing it is, so the earlier the nearer the count.
+pub fn count_if_asked() {
+    if std::env::var(VARIABLE).is_ok_and(|said| !matches!(said.trim(), "" | "0" | "false")) {
+        ON.store(true, Relaxed);
+    }
+    // Remembering counts as well: the two are read together.
+    if let Some(from) = std::env::var(SITES_VARIABLE).ok().and_then(|said| said.trim().parse::<usize>().ok()).filter(|from| *from > 0) {
+        SITES_FROM.store(from.max(SITES_LEAST), Relaxed);
+        ON.store(true, Relaxed);
+    }
+}
+
+/// Where the program itself begins in memory: what a call's address is
+/// taken from to find it in the program's file.
+fn base() -> usize {
+    unsafe extern "C" fn first(info: *mut libc::dl_phdr_info, _size: libc::size_t, base: *mut libc::c_void) -> libc::c_int {
+        // The program itself is the first told of.
+        unsafe { *(base as *mut usize) = (*info).dlpi_addr as usize };
+        1
+    }
+    let mut base = 0usize;
+    unsafe { libc::dl_iterate_phdr(Some(first), &mut base as *mut usize as *mut libc::c_void) };
+    base
+}
+
+/// The places whose remembered blocks hold the most, `most` of them, as
+/// text: a line that says what is remembered and how much of what is live
+/// that is, then a line for each place with its bytes, its blocks and its
+/// calls from the allocation outward. A call is given as where it stands in
+/// the program's file, which `addr2line` reads, and one outside the
+/// program as nothing.
+pub fn sites(most: usize) -> String {
+    let from = SITES_FROM.load(Relaxed);
+    if from == usize::MAX {
+        return format!("no allocation is remembered: start the program with {SITES_VARIABLE}=<least bytes of one>\n");
+    }
+    let mut held: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+    for blocks in &BLOCKS {
+        for (bytes, place) in blocks.lock().unwrap_or_else(PoisonError::into_inner).values() {
+            let of = held.entry(*place).or_default();
+            *of = (of.0 + *bytes as u64, of.1 + 1);
+        }
+    }
+    let calls: BTreeMap<u32, Vec<usize>> = PLACES.lock().unwrap_or_else(PoisonError::into_inner).values().map(|(place, calls)| (*place, calls.clone())).collect();
+    let mut held: Vec<(u32, (u64, u64))> = held.into_iter().collect();
+    held.sort_by(|a, b| b.1.cmp(&a.1));
+    let (bytes, blocks) = held.iter().fold((0u64, 0u64), |all, (_, of)| (all.0 + of.0, all.1 + of.1));
+    let base = base();
+    let mut text = format!("remembered from {from} bytes: {bytes} bytes in {blocks} blocks from {} places, of {} bytes live\n", held.len(), live_bytes());
+    for (place, (bytes, blocks)) in held.into_iter().take(most) {
+        text.push_str(&format!("{bytes} {blocks}"));
+        for call in calls.get(&place).into_iter().flatten() {
+            // The address after the call: one less is within it.
+            match call.checked_sub(base + 1) {
+                Some(at) if base > 0 && at < 1 << 32 => text.push_str(&format!(" {at:x}")),
+                _ => text.push_str(" -"),
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// The bytes allocated and not freed since counting began; zero when
+/// nothing is counted.
+pub fn live_bytes() -> u64 {
+    LIVE.iter().map(|lane| lane.0.load(Relaxed)).sum::<i64>().max(0) as u64
+}
+
+unsafe extern "C" {
+    /// mimalloc's own account of the process (`mimalloc.h`).
+    fn mi_process_info(
+        elapsed_msecs: *mut usize,
+        user_msecs: *mut usize,
+        system_msecs: *mut usize,
+        current_rss: *mut usize,
+        peak_rss: *mut usize,
+        current_commit: *mut usize,
+        peak_commit: *mut usize,
+        page_faults: *mut usize,
+    );
+}
+
+/// What the allocator says it holds of the system's memory.
+pub fn committed_bytes() -> u64 {
+    let (mut committed, mut unused) = (0usize, [0usize; 7]);
+    let [a, b, c, d, e, f, g] = &mut unused;
+    unsafe { mi_process_info(a, b, c, d, e, &mut committed, f, g) };
+    committed as u64
+}
+
+unsafe extern "C" {
+    /// The calling thread's free pages back to where every thread can take
+    /// them from, and with `force` what waits to go back to the system
+    /// given back now (`mimalloc.h`).
+    fn mi_collect(force: bool);
+    /// The allocator's counters as JSON, in a block of its own to be freed
+    /// with `mi_free` (`mimalloc-stats.h`).
+    fn mi_stats_get_json(buf_size: usize, buf: *mut libc::c_char) -> *mut libc::c_char;
+    fn mi_free(block: *mut libc::c_void);
+}
+
+/// The allocator's own counters, as it gives them: what it has reserved,
+/// committed and given back, its pages and how many of them no thread owns.
+pub fn allocator() -> String {
+    let said = unsafe { mi_stats_get_json(0, std::ptr::null_mut()) };
+    if said.is_null() {
+        return "{}".to_string();
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(said) }.to_string_lossy().into_owned();
+    unsafe { mi_free(said as *mut libc::c_void) };
+    text
+}
+
+/// Have the allocator let go of what the calling thread holds free, and
+/// give back to the system what waits to be. Returns what it said it held
+/// before and after. For finding out whose the memory is that is neither
+/// live nor given back: the calling thread's, or every thread's.
+pub fn collect() -> (u64, u64) {
+    let before = committed_bytes();
+    unsafe { mi_collect(true) };
+    (before, committed_bytes())
+}
+
+/// Whether allocations are counted: a program started to be looked into.
+pub fn counting() -> bool {
+    ON.load(Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_allocated_and_not_freed_is_counted_while_counting_is_on() {
+        // The tests' own allocator is the system's: the counting is tried
+        // on blocks asked of this one by hand.
+        let counted = Counted::new();
+        let layout = Layout::from_size_align(1 << 20, 8).unwrap();
+        let before = live_bytes();
+        let quiet = unsafe { counted.alloc(layout) };
+        assert_eq!(live_bytes(), before);
+        ON.store(true, Relaxed);
+        let block = unsafe { counted.alloc(layout) };
+        assert_eq!(live_bytes(), before + (1 << 20));
+        let block = unsafe { counted.realloc(block, layout, 3 << 20) };
+        assert_eq!(live_bytes(), before + (3 << 20));
+        let zeroed = unsafe { counted.alloc_zeroed(layout) };
+        assert_eq!((live_bytes(), unsafe { *zeroed }), (before + (4 << 20), 0));
+        // Freed by another thread than the one that allocated it.
+        let (block, zeroed) = (block as usize, zeroed as usize);
+        std::thread::spawn(move || {
+            let counted = Counted::new();
+            unsafe { counted.dealloc(block as *mut u8, Layout::from_size_align(3 << 20, 8).unwrap()) };
+            unsafe { counted.dealloc(zeroed as *mut u8, Layout::from_size_align(1 << 20, 8).unwrap()) };
+        })
+        .join()
+        .unwrap();
+        assert_eq!(live_bytes(), before);
+        ON.store(false, Relaxed);
+        unsafe { counted.dealloc(quiet, layout) };
+        assert_eq!(live_bytes(), before);
+        // The allocator holds at least what was just asked of it.
+        let held = unsafe { counted.alloc(layout) };
+        assert!(committed_bytes() >= 1 << 20, "{}", committed_bytes());
+        unsafe { counted.dealloc(held, layout) };
+
+        // Large blocks remembered with where they were made, until freed.
+        assert!(sites(8).starts_with("no allocation is remembered"));
+        ON.store(true, Relaxed);
+        SITES_FROM.store(1 << 16, Relaxed);
+        let small = Layout::from_size_align(1 << 10, 8).unwrap();
+        let (a, b, c) = unsafe { (counted.alloc(layout), counted.alloc_zeroed(layout), counted.alloc(small)) };
+        let said = sites(8);
+        let first: Vec<&str> = said.lines().next().unwrap().split(' ').collect();
+        assert_eq!((first[4], first[7]), ("2097152", "2"), "{said}");
+        // Each of the two has a place of its own, with calls to find it by.
+        assert_eq!(said.lines().count(), 3, "{said}");
+        assert!(said.lines().skip(1).all(|line| line.starts_with("1048576 1 ") && line.split(' ').count() > 4), "{said}");
+        // Grown, it is remembered at its new size; freed, forgotten.
+        let a = unsafe { counted.realloc(a, layout, 2 << 20) };
+        assert!(sites(8).lines().nth(1).unwrap().starts_with("2097152 1 "), "{}", sites(8));
+        unsafe { counted.dealloc(a, Layout::from_size_align(2 << 20, 8).unwrap()) };
+        unsafe { counted.dealloc(b, layout) };
+        unsafe { counted.dealloc(c, small) };
+        assert!(sites(8).lines().next().unwrap().contains(": 0 bytes in 0 blocks"), "{}", sites(8));
+        SITES_FROM.store(usize::MAX, Relaxed);
+        ON.store(false, Relaxed);
+    }
+}

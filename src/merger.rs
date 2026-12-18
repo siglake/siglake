@@ -1,0 +1,731 @@
+//! Merging behind ingest.
+//!
+//! The committer is the one that puts rows in the table from this server, so
+//! it is also the one that puts merged files in their sources' place. After
+//! each of its commits it asks the merge policy which commits are due, hands
+//! each to a task on the merge runtime, and when a merge ends it replaces
+//! that merge's sources in one snapshot.
+//!
+//! Several servers may write one table. Each merges the commits that bear
+//! its own name and leaves the others' alone, as a Quickwit node merges the
+//! splits it made: no two servers merge the same files, and none has to ask
+//! another which it is merging. A commit of rows and a commit of merged
+//! files from two servers meet only at the table's version, where the later
+//! one tries again on top of the earlier.
+//!
+//! A file ingest has just stored is still in memory. Its bytes are kept, up
+//! to a budget, until its commit is merged, so a merge of fresh files reads
+//! nothing back from the store.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use bytes::Bytes;
+use futures_util::future::try_join_all;
+use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
+
+use crate::batch::Shape;
+use crate::iceberg::{DataFile, LiveFile, ManifestRef, Table};
+use crate::merge::{late_rows_a_day, left_writers, merge_files, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, Policy, Task, Waiting};
+use crate::metrics::Metrics;
+use crate::sink::{Store, StoredFile};
+
+#[derive(Debug, Clone)]
+pub struct MergeConfig {
+    /// Which commits are put together, and when.
+    pub policy: Policy,
+    /// Merged files being built at once.
+    pub jobs: usize,
+    /// Merges of files of days long past under way at once, at most: see
+    /// [`old_room`].
+    pub old_jobs: usize,
+    /// Source files being fetched at once for a merged file, of those whose
+    /// bytes are not at hand.
+    pub fetches: usize,
+    /// Bytes of committed files kept in memory for the merges to come.
+    pub keep_bytes: u64,
+    /// How long after another writer's last commit the server that keeps
+    /// the table takes that writer for gone and merges what it left
+    /// ([`Merger::keeps`]). Never, when `None`.
+    pub left_after: Option<std::time::Duration>,
+    /// With no rows committed for this long, the commits the policy would
+    /// have wait for more are merged too ([`crate::merge::Waiting::Settle`]):
+    /// a table at rest is not left with the small files of its last
+    /// minutes. Never, when `None`.
+    pub quiet: Option<std::time::Duration>,
+    /// The runtime merges run on.
+    pub runtime: Handle,
+    /// How late rows are written again where they are folded into their
+    /// days ([`Policy::fold_late`]). Without it none are, whatever the
+    /// policy says.
+    pub fold: Option<crate::fold::Fold>,
+}
+
+/// Whose commits a merger takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// Those that bear its own name and, while it keeps the table, those
+    /// of the writers that have left: a server that ingests.
+    #[default]
+    Own,
+    /// The files of days long past, whoever wrote them, and what the
+    /// writers that have left had waiting: a compactor beside servers that
+    /// merge their own fresh commits and nothing else.
+    Old,
+    /// Every commit of every writer: a compactor beside servers that merge
+    /// nothing.
+    All,
+}
+
+/// A merge that has ended: what it was of, the kept bytes it held, and the
+/// files it made.
+pub(crate) type Finished = (Task, u64, Result<Vec<Merged>>);
+
+pub(crate) struct Merger {
+    cfg: MergeConfig,
+    store: Store,
+    shape: Shape,
+    column_stats: bool,
+    metrics: Arc<Metrics>,
+    /// The writer whose commits are merged here: every commit, when `None`.
+    writer: Option<String>,
+    /// Whether this server keeps the table for now: see [`Merger::keeps`].
+    keeps: bool,
+    /// Whether merges have put files in the table since that was last
+    /// asked ([`Merger::changed`]).
+    changed: bool,
+    /// Whose commits are merged here: see [`Merger::take`].
+    scope: Scope,
+    /// The rows of the merges under way, those waiting for a place among
+    /// them.
+    rows_under_way: u64,
+    /// What this merger last said of how it stands, in the figures that the
+    /// mergers of a server's tables make up together: bytes held, writers
+    /// left, old rows waiting, merges and old merges under way, their rows.
+    said: [crate::metrics::Part; 6],
+    /// The bytes of committed files and of their indexes, by the files'
+    /// locations, and the order they came in.
+    kept: HashMap<String, (Bytes, Option<Bytes>)>,
+    order: VecDeque<String>,
+    /// Bytes kept, and those the merges under way were given.
+    held: u64,
+    /// Manifests whose files are being merged.
+    busy: HashSet<String>,
+    under_way: usize,
+    /// Of those under way, the merges of files of days long past. They
+    /// have places of their own: they neither wait for the merges behind
+    /// ingest nor have them wait. How many there may be follows the
+    /// processors the server leaves idle ([`old_room`]).
+    old_under_way: usize,
+    old_slot: Arc<Semaphore>,
+    /// The machine's processors, how many of them the server kept busy
+    /// between its last two looks, and the last look: when, and the
+    /// processor seconds the server had used by then.
+    cores: f64,
+    busy_cores: f64,
+    looked: (Instant, f64),
+    /// The memory the merges of old files under way need ([`need_of`]),
+    /// and what they may need together: a quarter of the machine's.
+    old_need: u64,
+    old_budget: u64,
+    /// What they need in all the mergers this one shares its places with,
+    /// itself among them, and what it last said of its own.
+    old_need_all: Arc<AtomicU64>,
+    need_said: crate::metrics::Part,
+    slots: Arc<Semaphore>,
+    done_tx: flume::Sender<Finished>,
+    done_rx: flume::Receiver<Finished>,
+    /// The merges that failed since one last took its sources' place, and
+    /// when the next may begin: see [`Merger::failed`].
+    failures: u32,
+    not_before: Option<Instant>,
+    /// Said once the table is being closed: a merge still waiting for its
+    /// place then gives up ([`Left`]).
+    leaving: tokio::sync::watch::Sender<bool>,
+}
+
+/// What a merge ends with that was still waiting for its place when its
+/// table was closed. It had read and stored nothing: its commits are as
+/// they were, for whoever writes the table next. A server of hundreds of
+/// tables has as many merges waiting for the few places they share, and
+/// one that is told to end is not to wait for each of them to be done.
+#[derive(Debug)]
+pub(crate) struct Left;
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the table was closed before the merge had its place")
+    }
+}
+
+impl std::error::Error for Left {}
+
+/// How long no merge begins after one that failed, and after several in a
+/// row the most it becomes.
+const AFTER_FAILURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+const AFTER_FAILURES_MOST: Duration = Duration::from_secs(30);
+
+impl Merger {
+    pub(crate) fn new(mut cfg: MergeConfig, store: Store, shape: Shape, column_stats: bool, metrics: Arc<Metrics>, writer: Option<String>) -> Merger {
+        // Late rows are folded where there is the means to write them
+        // again, and by whoever puts the files of days long past together.
+        cfg.policy.fold_late &= cfg.fold.is_some() && cfg.policy.old_target_rows > 0;
+        let (done_tx, done_rx) = flume::unbounded();
+        let slots = Arc::new(Semaphore::new(cfg.jobs.max(1)));
+        let old_slot = Arc::new(Semaphore::new(cfg.old_jobs.max(1)));
+        // Until it has looked twice the server takes every processor for
+        // busy: a merge of old files more begins once it has seen otherwise.
+        let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, failures: 0, not_before: None, leaving: tokio::sync::watch::channel(false).0 }
+    }
+
+    /// Take the places for merged files being built, and for merges of old
+    /// files, from what the tables of one process share, and count what
+    /// its merges of old files need with theirs: so that all the tables
+    /// together build no more at once, and need no more memory for it, than
+    /// one table would.
+    pub(crate) fn share(&mut self, places: &Places) {
+        self.slots = places.jobs.clone();
+        self.old_slot = places.old_jobs.clone();
+        self.need_said.set(&self.old_need_all, 0);
+        self.old_need_all = places.old_need.clone();
+        self.need_said.set(&self.old_need_all, self.old_need);
+    }
+
+    /// Say whether this server keeps the table for now, as
+    /// [`Table::keep_as`] answered. A server merges the commits that bear
+    /// its name, so those of a server that is gone for good would stay as
+    /// it left them. The keeper takes them: the commits of every writer
+    /// whose last was longer ago than [`MergeConfig::left_after`] are
+    /// merged as that writer would have merged them once its rows had
+    /// stopped, and what the merges make bears the keeper's name. One
+    /// server keeps the table at a time, so two do not make the same file;
+    /// when two do, at a change of keeper or when the writer comes back,
+    /// the table takes the first and refuses the second
+    /// ([`Table::replace`]), whose files upkeep then finds unnamed.
+    pub(crate) fn keeps(&mut self, keeps: bool) {
+        self.keeps = keeps;
+    }
+
+    /// Take the commits `scope` names from now on, with `memory` bytes
+    /// for what the merges of old files under way need together. What a
+    /// compactor asks: it has its machine to itself, so its merges of old
+    /// files are as many as it was told and do not wait for processors
+    /// to be idle, and the commits it takes are not its own alone.
+    pub(crate) fn take(&mut self, scope: Scope, memory: u64) {
+        self.scope = scope;
+        self.old_budget = memory;
+    }
+
+    /// Whether it does, as last said.
+    pub(crate) fn keeping(&self) -> bool {
+        self.keeps
+    }
+
+    /// Where merges that have ended arrive.
+    pub(crate) fn finished(&self) -> flume::Receiver<Finished> {
+        self.done_rx.clone()
+    }
+
+    /// Keep the bytes of files just committed for the merge of their commit.
+    pub(crate) fn keep(&mut self, batch: &mut [StoredFile]) {
+        for file in batch {
+            let Some((data, index)) = file.kept.take() else { continue };
+            self.held += size_of(&data, &index);
+            let url = self.store.url_for(&file.relative_path);
+            self.order.push_back(url.clone());
+            self.kept.insert(url, (data, index));
+        }
+        // Over the budget the oldest go, and their merge reads the store.
+        // The budget is the server's: it is what the mergers of all its
+        // tables hold together, which is what the server's figure says,
+        // and the merger that adds is the one that lets go.
+        self.said[0].set(&self.metrics.merge_held_bytes, self.held);
+        while self.metrics.merge_held_bytes.load(Relaxed) > self.cfg.keep_bytes {
+            let Some(url) = self.order.pop_front() else { break };
+            if let Some((data, index)) = self.kept.remove(&url) {
+                self.held -= size_of(&data, &index);
+                self.said[0].set(&self.metrics.merge_held_bytes, self.held);
+            }
+        }
+    }
+
+    /// Begin the merges the policy says are due.
+    pub(crate) async fn plan(&mut self, table: &mut Table) {
+        self.plan_as(table, Waiting::Wait).await;
+    }
+
+    /// Begin those and, of a table gone quiet, the merges of what the policy
+    /// would have wait. Says whether any merge is under way afterwards, and
+    /// nothing when the table's files could not be listed: that is to be
+    /// tried again.
+    pub(crate) async fn plan_quiet(&mut self, table: &mut Table) -> Option<bool> {
+        self.plan_as(table, Waiting::Settle).await.then_some(self.under_way > 0)
+    }
+
+    /// Whether merges have put files in the table since this was last
+    /// asked. What a fold or a merge of old files leaves in a table at rest
+    /// may be more to put together: a table looked at once it was quiet is
+    /// looked at again after them.
+    pub(crate) fn changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The manifests the merges under way are reading.
+    pub(crate) fn reading(&self) -> HashSet<String> {
+        self.busy.clone()
+    }
+
+    /// Whether no merge is under way.
+    pub(crate) fn idle(&self) -> bool {
+        self.under_way == 0
+    }
+
+    /// A merge failed: none begins for a while, twice as long after each
+    /// one more that fails, up to half a minute. Its sources are free again
+    /// and the next plan takes them, so without the wait a store that
+    /// refuses at once what it is asked, as one whose credentials have run
+    /// out does, is asked for the same merge several times a second.
+    fn failed(&mut self) {
+        self.failures = (self.failures + 1).min(16);
+        let wait = AFTER_FAILURE.saturating_mul(1 << (self.failures - 1).min(8)).min(AFTER_FAILURES_MOST);
+        self.not_before = Some(Instant::now() + wait);
+    }
+
+    /// How long no merge begins yet, after those that failed.
+    pub(crate) fn waits(&self) -> Duration {
+        self.not_before.map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// The commits of the table that none of its merges takes again, for
+    /// [`crate::upkeep::gather`]: see [`crate::merge::settled`]. A server
+    /// among others puts the old files of its own commits together and so
+    /// does each of the others, so what is settled is looked for among each
+    /// writer's commits by themselves, as each plans them.
+    pub(crate) fn settled(&self, commits: &[Commit]) -> Vec<ManifestRef> {
+        let newest = newest_ns(commits);
+        if self.scope != Scope::Own || self.writer.is_none() || self.cfg.policy.old_target_rows == 0 {
+            return settled(commits.to_vec(), &self.cfg.policy, newest, &self.busy);
+        }
+        let gathered = |path: &str| crate::iceberg::is_gathered(path);
+        let writer = |path: &str| crate::iceberg::manifest_writer(path).map(str::to_owned);
+        let mut writers: Vec<Option<String>> = commits.iter().filter(|(manifest, _)| !gathered(&manifest.path)).map(|(manifest, _)| writer(&manifest.path)).collect();
+        writers.sort();
+        writers.dedup();
+        let mut all = Vec::new();
+        for of in writers {
+            let theirs: Vec<Commit> = commits.iter().filter(|(manifest, _)| gathered(&manifest.path) || writer(&manifest.path) == of).cloned().collect();
+            all.extend(settled(theirs, &self.cfg.policy, newest, &self.busy));
+        }
+        all
+    }
+
+    /// Whether the table's files could be listed, and no merge that failed
+    /// is being waited after.
+    async fn plan_as(&mut self, table: &mut Table, waiting: Waiting) -> bool {
+        if !self.waits().is_zero() {
+            return false;
+        }
+        let listed = match table.list_files().await {
+            Ok(listed) => listed,
+            Err(err) => {
+                eprintln!("the table's files could not be listed, so no merge begins: {err:#}");
+                return false;
+            }
+        };
+        let commits: Vec<Commit> = table.manifests().iter().cloned().zip(listed).collect();
+        // What is old is old beside the table's newest row, whoever wrote it.
+        let newest = newest_ns(&commits);
+        // The processors the server kept busy since it last looked, looked
+        // at no more than once a second.
+        let (now, used) = (Instant::now(), cpu_used());
+        let since = now.duration_since(self.looked.0).as_secs_f64();
+        if since >= 1.0 {
+            self.busy_cores = (used - self.looked.1) / since;
+            self.looked = (now, used);
+        }
+        let room = match self.scope {
+            Scope::Own => old_room(self.cfg.old_jobs, self.cores, self.busy_cores),
+            Scope::Old | Scope::All => self.cfg.old_jobs.max(1),
+        };
+        let mut old_rows_waiting = 0u64;
+        // This server's commits, and then those of the writers that have
+        // left, where it keeps the table. No more rows are coming to
+        // those, so nothing of theirs waits for more.
+        let now_ms = crate::metrics::unix_ms() as i64;
+        let left = match (self.keeps, self.cfg.left_after, self.writer.as_deref()) {
+            (true, Some(after), Some(me)) => left_writers(&commits, me, now_ms, after.as_millis() as i64),
+            _ => Vec::new(),
+        };
+        self.said[1].set(&self.metrics.left_writers, left.len() as u64);
+        // A compactor plans every writer's commits as one, so the old
+        // files it puts together are neighbours in time whoever wrote
+        // them. Beside servers that merge their own fresh commits it takes
+        // of that plan the merges of old files only, and of a writer that
+        // has left the others: that writer's old files were in the plan.
+        let own = match self.scope {
+            Scope::Own => self.writer.clone(),
+            Scope::Old | Scope::All => None,
+        };
+        // Late rows are folded where the table has enough of them a day,
+        // whoever wrote them; in another its files of late rows are merged
+        // with one another as they are where nothing is folded.
+        let mut policy = self.cfg.policy;
+        policy.fold_late &= self.cfg.fold.as_ref().is_some_and(|fold| late_rows_a_day(&commits) >= fold.day_rows);
+        let mut plans = vec![(own, waiting, false, false)];
+        if self.scope != Scope::All {
+            plans.extend(left.iter().map(|writer| (Some(writer.clone()), Waiting::Settle, true, true)));
+        }
+        // What such a compactor wrote itself is its own to put together,
+        // as a server's commits are the server's: the files a fold made,
+        // which no server plans. Few come, a fold's at a time, so what
+        // waits is put together as a quiet table's is.
+        if let (Scope::Old, Some(me)) = (self.scope, self.writer.as_ref()) {
+            if !left.contains(me) {
+                plans.push((Some(me.clone()), Waiting::Settle, true, false));
+            }
+        }
+        for (writer, waiting, rest, left) in plans {
+            for task in plan_but(of_writer(commits.clone(), writer.as_deref()), &policy, waiting, newest, now_ms, &self.busy) {
+                // Of the plan of every writer's commits such a compactor
+                // takes the merges of old files, and of one writer's the
+                // others.
+                if self.scope == Scope::Old && task.old == rest {
+                    continue;
+                }
+                // A merge of old files for which there is no room now
+                // begins at a plan that follows the end of one. The first
+                // has room whatever it needs; another, while they need
+                // together no more memory than they are given.
+                let need_all = self.old_need_all.load(Relaxed);
+                if task.old && (self.old_under_way >= room || (need_all > 0 && need_all + need_of(&task) > self.old_budget)) {
+                    old_rows_waiting += task.outputs.iter().flatten().map(|file| file.rows).sum::<u64>();
+                    continue;
+                }
+                if left {
+                    self.metrics.left_merges.fetch_add(1, Relaxed);
+                }
+                self.start(task);
+            }
+        }
+        self.said[2].set(&self.metrics.old_rows_waiting, old_rows_waiting);
+        // Names whose bytes merges have taken are of no more use.
+        if self.order.len() > 2 * self.kept.len() + 1024 {
+            let kept = &self.kept;
+            self.order.retain(|url| kept.contains_key(url));
+        }
+        self.gauges();
+        self.said[0].set(&self.metrics.merge_held_bytes, self.held);
+        true
+    }
+
+    /// The merges under way, those behind ingest apart from those of old
+    /// files: a load is merged when the first are done.
+    fn gauges(&self) {
+        self.said[3].set(&self.metrics.merges_in_flight, (self.under_way - self.old_under_way) as u64);
+        self.said[4].set(&self.metrics.old_merges_in_flight, self.old_under_way as u64);
+        self.said[5].set(&self.metrics.merge_rows_under_way, self.rows_under_way);
+    }
+
+    fn start(&mut self, task: Task) {
+        for (manifest, _) in &task.manifests {
+            self.busy.insert(manifest.path.clone());
+        }
+        let mut bytes = 0u64;
+        let outputs: Vec<Vec<MergeSource>> = task
+            .outputs
+            .iter()
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| {
+                        let kept = self.kept.remove(&file.path);
+                        if let Some((data, index)) = &kept {
+                            bytes += size_of(data, index);
+                        }
+                        MergeSource { file: file.clone(), kept }
+                    })
+                    .collect()
+            })
+            .collect();
+        self.under_way += 1;
+        self.old_under_way += usize::from(task.old);
+        self.rows_under_way += rows_of(&task);
+        if task.old {
+            self.old_need += need_of(&task);
+            self.need_said.set(&self.old_need_all, self.old_need);
+        }
+        // A merge of old files has begun, and each file it makes waits for
+        // a place: where the tables of a process share the places, a merge
+        // begun in every table is not a merge at work in every table.
+        let waiting: Vec<Option<NoPlace>> =
+            outputs.iter().map(|sources| task.old.then(|| NoPlace::new(&self.metrics, sources.iter().map(|source| source.file.rows).sum()))).collect();
+        let (store, shape, column_stats, fetches) = (self.store.clone(), self.shape, self.column_stats, self.cfg.fetches.max(1));
+        let (slots, done) = (if task.old { self.old_slot.clone() } else { self.slots.clone() }, self.done_tx.clone());
+        let leaving = self.leaving.subscribe();
+        // A fold writes its sources' rows again, and what it makes is as
+        // many files as their days ask for.
+        let fold = if task.fold { self.cfg.fold.clone() } else { None };
+        self.cfg.runtime.spawn(async move {
+            let merged = try_join_all(outputs.into_iter().zip(waiting).map(|(sources, waiting)| {
+                let (store, slots, mut leaving, fold) = (store.clone(), slots.clone(), leaving.clone(), fold.clone());
+                async move {
+                    // A place that is free is taken, leaving or not.
+                    let _slot = tokio::select! {
+                        biased;
+                        slot = slots.acquire_owned() => slot?,
+                        _ = leaving.wait_for(|leaving| *leaving) => return Err(anyhow::Error::new(Left)),
+                    };
+                    drop(waiting);
+                    match fold {
+                        Some(how) => crate::fold::fold_files(&store, sources, shape, column_stats, &how).await,
+                        None => Ok(vec![merge_files(&store, sources, shape, column_stats, fetches).await?]),
+                    }
+                }
+            }))
+            .await
+            .map(|files| files.into_iter().flatten().collect::<Vec<Merged>>());
+            let _ = done.send((task, bytes, merged));
+        });
+    }
+
+    /// Put the files of the merges that have ended in their sources' place,
+    /// in one snapshot. `first` is one already taken from where they arrive.
+    pub(crate) async fn settle(&mut self, table: &mut Table, first: Option<Finished>) {
+        let finished: Vec<Finished> = first.into_iter().chain(self.done_rx.try_iter()).collect();
+        let metrics = self.metrics.clone();
+        let mut replaced: Vec<(ManifestRef, Vec<LiveFile>)> = Vec::new();
+        let mut added: Vec<DataFile> = Vec::new();
+        let (mut tasks, mut rows, mut old_tasks, mut old_rows) = (0u64, 0u64, 0u64, 0u64);
+        let (mut folds, mut fold_rows, mut fold_files) = (0u64, 0u64, 0u64);
+        for (task, bytes, merged) in finished {
+            self.under_way -= 1;
+            self.old_under_way -= usize::from(task.old);
+            self.rows_under_way = self.rows_under_way.saturating_sub(rows_of(&task));
+            if task.old {
+                self.old_need = self.old_need.saturating_sub(need_of(&task));
+                self.need_said.set(&self.old_need_all, self.old_need);
+            }
+            self.held -= bytes;
+            for (manifest, _) in &task.manifests {
+                self.busy.remove(&manifest.path);
+            }
+            match merged {
+                Ok(files) => {
+                    for file in &files {
+                        if task.fold {
+                            // Counted as a fold, once it is in the table.
+                        } else if task.old {
+                            old_rows += file.file.rows;
+                            metrics.old_source_files.fetch_add(file.sources as u64, Relaxed);
+                        } else {
+                            rows += file.file.rows;
+                            metrics.merged_files.fetch_add(1, Relaxed);
+                            metrics.merge_source_files.fetch_add(file.sources as u64, Relaxed);
+                            metrics.merge_from_memory.fetch_add(file.from_memory as u64, Relaxed);
+                        }
+                        metrics.merge_bytes.fetch_add(file.file.size + file.index_bytes, Relaxed);
+                        metrics.merge_fetch_ns.fetch_add(file.fetch_ns, Relaxed);
+                        metrics.merge_splice_ns.fetch_add(file.splice_ns, Relaxed);
+                        metrics.merge_again_rows.fetch_add(file.again_rows, Relaxed);
+                        metrics.merge_index_ns.fetch_add(file.index_ns, Relaxed);
+                        metrics.merge_index_wait_ns.fetch_add(file.index_wait_ns, Relaxed);
+                        metrics.merge_index_pour_ns.fetch_add(file.index_pour_ns, Relaxed);
+                        metrics.merge_store_ns.fetch_add(file.store_ns, Relaxed);
+                    }
+                    added.extend(files.iter().map(|merged| merged.file.clone()));
+                    replaced.extend(task.manifests);
+                    if task.fold {
+                        folds += 1;
+                        fold_rows += files.iter().map(|file| file.file.rows).sum::<u64>();
+                        fold_files += files.len() as u64;
+                    } else if task.old {
+                        old_tasks += 1;
+                    } else {
+                        tasks += 1;
+                    }
+                }
+                // Given up for the table being closed: nothing failed.
+                Err(err) if err.is::<Left>() => {}
+                Err(err) => {
+                    // Its commits are free again, and a plan takes them
+                    // after a while.
+                    self.failed();
+                    eprintln!("a merge failed, and none begins for {:.1} s: {err:#}", self.waits().as_secs_f64());
+                    metrics.merge_failures.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        self.said[0].set(&metrics.merge_held_bytes, self.held);
+        if replaced.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        match table.replace(&replaced, &added).await {
+            Ok(outcome) => {
+                self.changed = true;
+                metrics.merges.fetch_add(tasks, Relaxed);
+                metrics.rows_merged.fetch_add(rows, Relaxed);
+                metrics.old_merges.fetch_add(old_tasks, Relaxed);
+                metrics.old_rows_merged.fetch_add(old_rows, Relaxed);
+                metrics.folds.fetch_add(folds, Relaxed);
+                metrics.fold_rows.fetch_add(fold_rows, Relaxed);
+                metrics.fold_files.fetch_add(fold_files, Relaxed);
+                metrics.merge_commits.fetch_add(1, Relaxed);
+                metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
+                (self.failures, self.not_before) = (0, None);
+                metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
+                metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
+            }
+            Err(err) => {
+                // The merged files are in the store and the table does not
+                // name them: the rows stay where they were.
+                self.failed();
+                eprintln!("merged files could not take their sources' place: {err:#}");
+                metrics.merge_failures.fetch_add(tasks + old_tasks + folds, Relaxed);
+            }
+        }
+        metrics.merge_commit_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    /// The table is being closed: a merge still waiting for its place
+    /// gives up ([`Left`]), now and from here on. [`Merger::drain`] then
+    /// waits only for those that had begun.
+    pub(crate) fn leave(&mut self) {
+        self.leaving.send_replace(true);
+    }
+
+    /// Wait for the merges under way and put their files in the table. No
+    /// new merge begins. A merge of old files is not waited for: a server
+    /// that is stopping leaves it, and what it had stored is cleared with
+    /// the other files no version names.
+    pub(crate) async fn drain(&mut self, table: &mut Table) {
+        while self.under_way > self.old_under_way {
+            let Ok(first) = self.done_rx.recv_async().await else { break };
+            self.settle(table, Some(first)).await;
+            self.gauges();
+        }
+    }
+
+    /// [`Merger::drain`], waiting for a merge of old files as well.
+    #[cfg(test)]
+    pub(crate) async fn drain_all(&mut self, table: &mut Table) {
+        while self.under_way > 0 {
+            let Ok(first) = self.done_rx.recv_async().await else { break };
+            self.settle(table, Some(first)).await;
+            self.gauges();
+        }
+    }
+}
+
+impl Drop for Merger {
+    /// A merger that is gone is in none of the figures it shared with the
+    /// others of its process: a merge of old files it left under way is
+    /// no longer counted, as nothing is left to say when it ends.
+    fn drop(&mut self) {
+        let metrics = self.metrics.clone();
+        let gauges = [&metrics.merge_held_bytes, &metrics.left_writers, &metrics.old_rows_waiting, &metrics.merges_in_flight, &metrics.old_merges_in_flight, &metrics.merge_rows_under_way];
+        for (said, gauge) in self.said.iter().zip(gauges) {
+            said.set(gauge, 0);
+        }
+        self.need_said.set(&self.old_need_all, 0);
+    }
+}
+
+/// What the mergers of one process share: the places for merged files
+/// being built, the places for merges of old files, and what the merges of
+/// old files under way need together.
+#[derive(Debug, Clone)]
+pub struct Places {
+    jobs: Arc<Semaphore>,
+    old_jobs: Arc<Semaphore>,
+    old_need: Arc<AtomicU64>,
+}
+
+impl Places {
+    /// `jobs` merged files of fresh commits built at once, and `old_jobs`
+    /// merges of old files under way.
+    pub fn new(jobs: usize, old_jobs: usize) -> Places {
+        Places { jobs: Arc::new(Semaphore::new(jobs.max(1))), old_jobs: Arc::new(Semaphore::new(old_jobs.max(1))), old_need: Arc::new(AtomicU64::new(0)) }
+    }
+
+    /// A place for a merged file being built, taken by a test.
+    #[cfg(test)]
+    pub(crate) async fn taken(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.jobs.clone().acquire_owned().await.expect("the places")
+    }
+
+    /// A place for a merge of old files, taken by a test.
+    #[cfg(test)]
+    pub(crate) async fn old_taken(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.old_jobs.clone().acquire_owned().await.expect("the places")
+    }
+}
+
+/// The rows of a file that a merge of old files is to make, from the
+/// merge's beginning until the file has its place among those the tables
+/// of a process share, or the merge is given up. Until then they wait as
+/// the rows of a merge that has not begun do, and are counted with them
+/// (`old_rows_waiting`): a compactor of many tables begins a merge in each,
+/// and is behind by those that have no place as by those not begun.
+struct NoPlace(Arc<Metrics>, u64);
+
+impl NoPlace {
+    fn new(metrics: &Arc<Metrics>, rows: u64) -> NoPlace {
+        metrics.old_rows_waiting.fetch_add(rows, Relaxed);
+        NoPlace(metrics.clone(), rows)
+    }
+}
+
+impl Drop for NoPlace {
+    fn drop(&mut self) {
+        self.0.old_rows_waiting.fetch_sub(self.1, Relaxed);
+    }
+}
+
+/// The memory a merge needs while it runs, as near as its plan can say,
+/// for each file it makes: of the rows and of the indexes what a merge that
+/// reads them a part at a time holds ([`crate::merge::Streaming`]),
+/// whatever the size of the file.
+pub(crate) fn need_of(task: &Task) -> u64 {
+    // A fold holds the file it is building and the row group it reads,
+    // whatever its sources hold: see [`crate::fold`].
+    if task.fold {
+        return 2 << 30;
+    }
+    let how = crate::merge::Streaming::default();
+    task.outputs.iter().map(|files| how.held_bytes() + how.index_held_bytes(files.iter().filter_map(|file| file.index.as_ref().map(|index| index.size)))).sum()
+}
+
+/// The rows a merge puts together.
+fn rows_of(task: &Task) -> u64 {
+    task.outputs.iter().flatten().map(|file| file.rows).sum()
+}
+
+/// The processor seconds this server has used.
+fn cpu_used() -> f64 {
+    let (user, system) = crate::metrics::cpu_seconds();
+    user + system
+}
+
+/// How many merges of files of days long past may be under way at once on
+/// a machine of `cores` processors of which the server keeps `busy_cores`
+/// busy, its merges of old files among them: one, and one more for every
+/// two processors left idle, up to `jobs`. Such a merge takes a processor
+/// while it builds its file. (Memory bounds them as well: [`need_of`].) Beside an ingest that fills the machine there
+/// is one, which is what the ingest rate was measured to bear; a server at
+/// rest, or one that takes rows at half of what it could, catches up with
+/// what waits on the processors it is not using.
+pub(crate) fn old_room(jobs: usize, cores: f64, busy_cores: f64) -> usize {
+    let idle = (cores - busy_cores).max(0.0);
+    (1 + (idle / 2.0) as usize).min(jobs.max(1))
+}
+
+fn size_of(data: &Bytes, index: &Option<Bytes>) -> u64 {
+    data.len() as u64 + index.as_ref().map_or(0, |index| index.len() as u64)
+}

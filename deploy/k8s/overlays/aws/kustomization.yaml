@@ -1,0 +1,53 @@
+# EKS, or any cluster on EC2 with the EBS CSI driver and the AWS Load
+# Balancer Controller. It has run on an EKS cluster under load beneath the
+# test rig's own overlay (15 December), which leaves the load balancer
+# out: that alone has not been applied to a cluster. What it adds to the
+# base:
+#
+#   the log's volume   gp3 at 8,000 IOPS and 350 MiB/s, the setting the loads
+#                      with the log on a network volume were measured with
+#   the pods' role     the service account bound to an IAM role that may read
+#                      and write the table's location
+#   a way in           a network load balancer for senders outside the
+#                      cluster and one for those who ask from outside it;
+#                      inside it they use the Services
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The base names the namespace of its own resources; this names it for the
+# load balancer's Service, which is this overlay's.
+namespace: siglake
+resources:
+  - ../../base
+  - storageclass.yaml
+  - ingest-nlb.yaml
+  - query-nlb.yaml
+configMapGenerator:
+  - name: siglake
+    behavior: merge
+    literals:
+      - SIGLAKE_TABLE=s3://CHANGE-ME/tables/logs
+      - AWS_REGION=us-west-2
+patches:
+  # A new pod is the cluster's to send to the moment it is ready, and the
+  # load balancer's only once it has registered the pod and seen it answer,
+  # which is half a minute or more later. With this label the load
+  # balancers' controller holds a pod not ready until then, so that pods
+  # replaced in turn are each waited for. Without it, three ingest pods
+  # replaced in fifty seconds left the load balancer with no healthy target
+  # for ten of them (16 December, on the test rig's cluster).
+  - target: {kind: Namespace, name: siglake}
+    patch: |-
+      - op: add
+        path: /metadata/labels
+        value: {elbv2.k8s.aws/pod-readiness-gate-inject: enabled}
+  - target: {kind: StatefulSet, name: siglake-ingest}
+    patch: |-
+      - op: add
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: siglake-wal
+  - target: {kind: ServiceAccount, name: siglake}
+    patch: |-
+      - op: add
+        path: /metadata/annotations
+        value:
+          eks.amazonaws.com/role-arn: arn:aws:iam::CHANGE-ME:role/CHANGE-ME

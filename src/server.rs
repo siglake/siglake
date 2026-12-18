@@ -1,0 +1,2729 @@
+//! `siglake serve`: the OTLP endpoint.
+//!
+//! One acceptor deals connections round-robin to ingest threads. Each ingest
+//! thread runs its own single-threaded runtime and owns one shard: the open
+//! segment and the write-ahead log for the requests it accepts. Nothing on the
+//! request path is shared between ingest threads.
+//!
+//! A server writes the table it is started with, and with `--tables-root`
+//! any number of others, of logs, of traces and of metrics, each named by
+//! the requests meant for it (the header `siglake-table`, as Quickwit's OTLP
+//! endpoint is told the index by a header). The endpoint a request comes to
+//! says which kind of telemetry it is, and a table takes its own kind
+//! alone. A sender of all three kinds names a workspace instead (the header
+//! `siglake-workspace`): a namespace whose tables `logs`, `traces` and
+//! `metrics` take each kind. A table is written as it was made, its kind
+//! and the indexes of its files being its own and not the server's
+//! ([`Tables::settings_as_made`]); the rest is the server's settings. It is
+//! at the root's `<namespace>/<name>`; it has workers, a committer and a
+//! log of its own (an [`Engine`]), and on each ingest thread that has had a
+//! request for it an open segment of its own (a lane).
+//! The tables share what the server has: its memory for requests held as
+//! they arrived, its count of workers that hold rows, its places for
+//! merges and its memory for files kept for them ([`Shared`]), so that a
+//! server of many tables takes what a server of one does. A table's first
+//! worker is never held back by the others.
+//!
+//! Accepting a request means: read the body, decompress it, check the framing
+//! and count the records, append the body to the shard's open segment (and the
+//! log), acknowledge. Decoding happens later, on the workers.
+//!
+//! Nothing stands in front of the servers of a table but what spreads
+//! connections among them, a Kubernetes Service for one, and that spreads a
+//! connection once, when it is opened. So a server asks each sender to open
+//! another connection now and then (`--max-connection-age-secs`): a server
+//! added to the fleet is then given its share within that time by senders
+//! that would otherwise have stayed where they first landed. Told to stop,
+//! a server asks the same of every connection and answers what is under
+//! way on them before it writes out what it holds.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use clap::Args;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE};
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch, Mutex, OwnedSemaphorePermit, Semaphore};
+
+use crate::batch::Signal;
+use crate::catalog::TableName;
+use crate::engine::{Engine, EngineArgs, Shared};
+use crate::iceberg::Retention;
+use crate::sink::SinkSpec;
+use crate::metrics::{spawn_reporter, unix_ms, Metrics};
+use crate::pipeline::{Segment, SegmentSender};
+use crate::tokens::{Denied, Right, Tokens};
+use crate::wal::{WalSync, WalThread, WalWriter};
+use crate::wire::{encoding_named, inflate, Encoding, InflateError};
+
+
+fn default_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// Address for OTLP/HTTP and OTLP/gRPC (both on one port).
+    #[arg(long, default_value = "0.0.0.0:4318")]
+    pub listen: SocketAddr,
+    /// Threads that accept requests. Each owns one shard and one WAL writer.
+    #[arg(long, default_value_t = default_threads())]
+    pub ingest_threads: usize,
+    /// Hand a shard's segment to the workers at this many MiB...
+    #[arg(long, default_value_t = 32)]
+    pub segment_mb: usize,
+    /// ...or when it is this many seconds old.
+    #[arg(long, default_value_t = 1.0)]
+    pub max_segment_age_secs: f64,
+    /// Largest OTLP/HTTP request body as it arrives, in MiB. The three
+    /// limits are Quickwit's defaults.
+    #[arg(long, default_value_t = 10)]
+    pub max_body_mb: usize,
+    /// Largest OTLP/HTTP request body after decompression, in MiB.
+    #[arg(long, default_value_t = 256)]
+    pub max_decompressed_mb: usize,
+    /// Largest OTLP/gRPC message, as it arrives and after decompression, in MiB.
+    #[arg(long, default_value_t = 20)]
+    pub max_grpc_message_mb: usize,
+    /// Memory for requests held as they arrived (in segments that are open,
+    /// queued or being decoded) before requests wait, as this many segments
+    /// of the full size. Zero picks twice the thread count and one for each
+    /// worker. It is counted by the MiB, so that the small segments of many
+    /// tables take what they hold and not a full segment's share each.
+    #[arg(long, default_value_t = 0)]
+    pub max_segments: usize,
+    /// Directory for the write-ahead log: a request is acknowledged once it
+    /// is there, and an earlier run's requests are read back from it.
+    #[arg(long, default_value = "siglake-data/wal")]
+    pub wal_dir: Option<PathBuf>,
+    /// Keep no write-ahead log: an acknowledged request lives only in memory
+    /// until its file is committed, and is lost if the server stops first.
+    #[arg(long)]
+    pub no_wal: bool,
+    /// The file of tokens ([`crate::tokens`]): with it a request is taken
+    /// only if it bears one of them (`Authorization: Bearer <token>`) that
+    /// may send to the workspace the request is for. Default: the file the
+    /// environment's SIGLAKE_TOKENS names, and without either every request
+    /// is taken.
+    #[arg(long)]
+    pub tokens: Option<PathBuf>,
+    /// When a request is acknowledged: none (handed to the WAL writer) or
+    /// data (after fdatasync).
+    #[arg(long, default_value = "data")]
+    pub wal_sync: WalSync,
+    /// Seconds a connection is kept before the server asks its sender to
+    /// open another: a request under way is answered, and with it HTTP/2
+    /// is told GOAWAY and HTTP/1 `Connection: close`. Behind something
+    /// that spreads connections and not requests this is what gives a
+    /// server just added its share from senders that keep their
+    /// connections. Each connection's age is taken up to a tenth either
+    /// side, so that they do not all end together. Zero keeps a connection
+    /// for as long as its sender does.
+    #[arg(long, default_value_t = 300.0)]
+    pub max_connection_age_secs: f64,
+    /// How long a request may wait for the server to have room for it, in
+    /// seconds: for memory for its rows, which there is none of while the
+    /// workers are behind or hold what may wait for a commit
+    /// (--max-uncommitted-mb), and for the workers' queue. A request that
+    /// has waited this long is refused with 429 and told to send again in
+    /// a second (UNAVAILABLE over gRPC), with none of it taken. Zero lets a
+    /// request wait for as long as it takes. Four seconds is several times
+    /// what a request waits in a server that is busy and not full: 0.63 s
+    /// at the longest in a billion rows without pause, and 2.2 s was the
+    /// slowest answer of any kind in ten billion.
+    #[arg(long, default_value_t = 4.0)]
+    pub max_wait_secs: f64,
+    /// The location under which the tables that requests name are kept,
+    /// s3://bucket/prefix or file:///dir. A request with the header
+    /// `siglake-table: [namespace.]name` goes to the table at
+    /// <root>/<namespace>/<name> (the namespace `default` when none is
+    /// given), and one with the header `siglake-workspace: namespace` to that
+    /// namespace's table `logs`, `traces` or `metrics`, by the endpoint it
+    /// came to. One with neither goes to this server's own table when the
+    /// endpoint is of its kind, and otherwise to the workspace `default`. A
+    /// table is written with the kind and the indexes it was made with and
+    /// this server's other settings. Without a root the server writes the
+    /// one table of `--sink`, takes that table's kind of telemetry alone and
+    /// refuses a request that names another.
+    #[arg(long)]
+    pub tables_root: Option<SinkSpec>,
+    /// Named tables a server has open at once. A request that names one
+    /// more is told to send again (503), and the table longest without a
+    /// request gives way to it once it has been without one for
+    /// --table-evict-secs.
+    #[arg(long, default_value_t = 16)]
+    pub max_tables: usize,
+    /// Seconds a named table goes without a request before the server
+    /// closes it: its last rows are committed, its threads end, and it is
+    /// no longer one of the tables the server has open. A request that
+    /// names it afterwards opens it again. 0 never closes one for that.
+    #[arg(long, default_value_t = 300.0)]
+    pub table_idle_secs: f64,
+    /// Seconds without a request after which a named table gives way when
+    /// the server has as many open as it may and a request names another.
+    #[arg(long, default_value_t = 10.0)]
+    pub table_evict_secs: f64,
+    /// Requests make tables: one for a table that is not there has it
+    /// made, for the kind of telemetry the request is, with the indexes a
+    /// table of the kind has by default (this server's --index if its own
+    /// table is of the kind). Without this a request makes none: such a one
+    /// is answered 404, and tables are made ahead of time with `siglake
+    /// make-table` or `siglake make-workspace`, where a table's own settings
+    /// are said. Nothing bounds how many tables requests can make, since a
+    /// table no request names is closed: for a small cluster whose
+    /// senders are its own.
+    #[arg(long)]
+    pub new_tables: bool,
+    /// Append a JSON snapshot of the counters to this file every second.
+    #[arg(long)]
+    pub stats_log: Option<PathBuf>,
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+struct OpenSegment {
+    id: u64,
+    payloads: Vec<Bytes>,
+    bytes: usize,
+    records: u64,
+    created: Instant,
+    wal_path: Option<PathBuf>,
+    /// The bytes it has in the write-ahead log.
+    logged: u64,
+    /// The memory this segment has taken of the server's, a permit a MiB,
+    /// and how many bytes that is.
+    permit: OwnedSemaphorePermit,
+    room: usize,
+}
+
+/// What one permit of the server's memory for segments stands for.
+const PERMIT_BYTES: usize = 1 << 20;
+
+struct ShardState {
+    open: Option<OpenSegment>,
+    next_id: u64,
+}
+
+impl ServeArgs {
+    /// Where the write-ahead log is kept, if one is.
+    pub fn wal(&self) -> Option<&PathBuf> {
+        self.wal_dir.as_ref().filter(|_| !self.no_wal)
+    }
+}
+
+/// What one ingest thread holds of one table: the segment that is open, and
+/// the log its requests go to.
+struct Lane {
+    state: Mutex<ShardState>,
+    sender: SegmentSender,
+    wal: Option<WalWriter>,
+    /// Set, with the state's lock held, when the lane's table is closed
+    /// for want of requests: nothing more is added to the lane, and a
+    /// request that finds it so asks for the table again.
+    closed: AtomicBool,
+    /// When a request last named the lane's table, in unix milliseconds:
+    /// one clock for all of a table's lanes.
+    used: Arc<AtomicU64>,
+    /// The shape of the lane's table: which kind of telemetry it takes, and
+    /// how the rows of a request for it are counted.
+    shape: crate::batch::Shape,
+    /// What the lane's table has taken, counted for the table alone.
+    taken: Arc<Taken>,
+}
+
+/// What one table has taken since the server started: the counters a table
+/// has to itself, where the server's own are sums over all of them. They
+/// outlive the table's closing for want of requests and its opening again.
+#[derive(Default)]
+struct Taken {
+    requests: AtomicU64,
+    records: AtomicU64,
+    bytes: AtomicU64,
+    wire_bytes: AtomicU64,
+}
+
+/// The counters of each table in `taken`, as lines of the Prometheus text
+/// format beside the server's own: the same names with `table_` before
+/// them, and the workspace and the table as labels.
+fn taken_text(taken: &std::collections::BTreeMap<String, Arc<Taken>>, text: &mut String) {
+    for (name, taken) in taken {
+        let (workspace, table) = name.split_once('.').unwrap_or((DEFAULT_WORKSPACE, name));
+        for (counter, value) in [("requests", &taken.requests), ("records_in", &taken.records), ("bytes_in", &taken.bytes), ("wire_bytes_in", &taken.wire_bytes)] {
+            text.push_str(&format!("siglake_table_{counter}{{workspace=\"{workspace}\",table=\"{table}\"}} {}\n", value.load(Relaxed)));
+        }
+    }
+}
+
+/// The request header that names the table a request's rows are for.
+pub const TABLE_HEADER: &str = "siglake-table";
+
+/// The table a request names, if it names one: `[namespace.]name`, each of
+/// lower-case letters, digits and `_`, beginning with a letter, at most 64
+/// long. The names become part of a location and of a directory's name.
+fn table_named(value: &[u8]) -> Result<TableName, Refusal> {
+    let named = std::str::from_utf8(value).ok().and_then(|value| match value.split_once('.') {
+        Some((namespace, table)) => Some(TableName { namespace: name_part(namespace)?, table: name_part(table)? }),
+        None => Some(TableName { namespace: DEFAULT_WORKSPACE.to_string(), table: name_part(value)? }),
+    });
+    named.ok_or(Refusal(StatusCode::BAD_REQUEST, "siglake-table is [namespace.]name, of lower-case letters, digits and _"))
+}
+
+/// One part of a table's name, if it is one.
+fn name_part(part: &str) -> Option<String> {
+    let fits = !part.is_empty() && part.len() <= 64 && part.as_bytes()[0].is_ascii_lowercase() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    fits.then(|| part.to_string())
+}
+
+/// The request header that names the workspace a request's rows are for: a
+/// namespace with a table for each kind of telemetry, named `logs`,
+/// `traces` and `metrics`. A sender that sets it once has each kind go to
+/// its table, since the endpoint says which kind a request is.
+pub const WORKSPACE_HEADER: &str = "siglake-workspace";
+
+/// The workspace of a request that names neither a table nor a workspace,
+/// and the namespace of a table named without one.
+pub const DEFAULT_WORKSPACE: &str = "default";
+
+fn workspace_named(value: &[u8]) -> Result<String, Refusal> {
+    let named = std::str::from_utf8(value).ok().and_then(name_part);
+    named.ok_or(Refusal(StatusCode::BAD_REQUEST, "siglake-workspace is a name of lower-case letters, digits and _"))
+}
+
+/// What a request says of where its rows go: the kind of telemetry its
+/// endpoint takes, and the table or the workspace a header names.
+#[derive(Clone, Copy)]
+struct Addressed<'a> {
+    signal: Signal,
+    table: Option<&'a HeaderValue>,
+    workspace: Option<&'a HeaderValue>,
+}
+
+impl<'a> Addressed<'a> {
+    /// Log records for the table named, or with none named.
+    #[cfg(test)]
+    fn logs(table: Option<&'a HeaderValue>) -> Self {
+        Addressed { signal: Signal::Logs, table, workspace: None }
+    }
+}
+
+/// The two headers of a request that say where its rows go, taken from it
+/// before its body is read.
+struct Named {
+    table: Option<HeaderValue>,
+    workspace: Option<HeaderValue>,
+}
+
+impl Named {
+    fn of(headers: &HeaderMap) -> Named {
+        Named { table: headers.get(TABLE_HEADER).cloned(), workspace: headers.get(WORKSPACE_HEADER).cloned() }
+    }
+
+    fn addressed(&self, signal: Signal) -> Addressed<'_> {
+        Addressed { signal, table: self.table.as_ref(), workspace: self.workspace.as_ref() }
+    }
+
+    /// The workspace the request is for as far as its headers say, which is
+    /// what its token has to be for: the namespace of the table named, the
+    /// workspace named, or `own` when neither is. A name that is none is no
+    /// workspace's, and the request is refused for the name afterwards.
+    fn workspace<'a>(&'a self, own: &'a str) -> &'a str {
+        match (&self.table, &self.workspace) {
+            (Some(table), _) => table.to_str().map_or("", |name| name.split_once('.').map_or(DEFAULT_WORKSPACE, |(namespace, _)| namespace)),
+            (None, Some(workspace)) => workspace.to_str().unwrap_or(""),
+            (None, None) => own,
+        }
+    }
+}
+
+/// Whether a request of the kind `signal` with these headers may be taken:
+/// with tokens, it bears one that may send to its workspace.
+fn allowed(shard: &Shard, authorization: Option<&HeaderValue>, named: &Named, signal: Signal) -> Result<(), Refusal> {
+    let Some(tokens) = &shard.tokens else { return Ok(()) };
+    // As [`Shard::lane`] has it: the server's own table, or the default workspace's.
+    let own = match !shard.own_nowhere && shard.own.shape.signal() == signal {
+        true => shard.own_workspace.as_str(),
+        false => DEFAULT_WORKSPACE,
+    };
+    tokens.check(authorization.map(HeaderValue::as_bytes), Right::Send, named.workspace(own)).map_err(|denied| match denied {
+        Denied::NoToken => Refusal(StatusCode::UNAUTHORIZED, "a token is needed: Authorization: Bearer <token>"),
+        Denied::NotFor => Refusal(StatusCode::FORBIDDEN, "the token is not for sending to this workspace"),
+    })
+}
+
+/// The file in a table's directory of the log that says which kind of
+/// telemetry the log's requests are: what a server that finds rows left in
+/// the log of a table nobody made yet has to know to make it.
+const LOG_KIND_FILE: &str = "kind";
+
+fn keep_log_kind(wal_dir: &std::path::Path, signal: Signal) -> Result<()> {
+    let path = wal_dir.join(LOG_KIND_FILE);
+    if std::fs::read_to_string(&path).is_ok_and(|kept| kept.trim() == signal.table()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(wal_dir).with_context(|| format!("create {}", wal_dir.display()))?;
+    let mut file = std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+    std::io::Write::write_all(&mut file, signal.table().as_bytes())?;
+    file.sync_all()?;
+    std::fs::File::open(wal_dir).and_then(|dir| dir.sync_all()).with_context(|| format!("sync {}", wal_dir.display()))?;
+    Ok(())
+}
+
+fn log_kind(wal_dir: &std::path::Path) -> Option<Signal> {
+    Signal::named(std::fs::read_to_string(wal_dir.join(LOG_KIND_FILE)).ok()?.trim())
+}
+
+/// One table that requests name.
+struct OpenTable {
+    engine: std::sync::Mutex<Option<Engine>>,
+    /// The shape the table was made in.
+    shape: crate::batch::Shape,
+    wal_dir: Option<PathBuf>,
+    /// For each ingest thread, its lane once it has had a request for the table.
+    lanes: Vec<std::sync::Mutex<Option<Arc<Lane>>>>,
+    /// When a request last named the table, in unix milliseconds.
+    used: Arc<AtomicU64>,
+    /// What the table has taken, which the server keeps by the table's name.
+    taken: Arc<Taken>,
+    /// Set once the table is being closed: no thread is given a lane of it.
+    closing: AtomicBool,
+}
+
+/// A table that requests name, as the server has it: open, being opened
+/// for the first request that named it, or being closed for want of
+/// requests. A request that names one being opened or closed waits that
+/// out; one that names another table does not.
+enum Slot {
+    Open(Arc<OpenTable>),
+    Opening(watch::Receiver<bool>),
+    Closing(watch::Receiver<bool>),
+}
+
+/// What the thread that closes tables is told.
+#[derive(Default)]
+struct Told {
+    /// The server is leaving.
+    leaving: bool,
+    /// A request named a table more than the server may have open.
+    room_wanted: bool,
+}
+
+/// The tables that requests name, beside the server's own.
+struct Tables {
+    root: SinkSpec,
+    /// The server's own settings, which every table is made with.
+    template: EngineArgs,
+    wal: Option<(PathBuf, WalSync)>,
+    /// The log writer thread of each ingest thread, where there is a log:
+    /// it writes the logs of all the tables that thread takes requests for.
+    wal_threads: Vec<WalThread>,
+    max: usize,
+    threads: usize,
+    metrics: Arc<Metrics>,
+    /// What the tables have together, the server's own among them.
+    shared: Shared,
+    /// The tables by name. Held for a look or a change and never while a
+    /// table is opened or closed, which takes as long as the store and the
+    /// catalog do: a table being opened has a slot that says so, so that
+    /// two requests naming a new table open it once.
+    open: Mutex<HashMap<String, Slot>>,
+    /// What each table has taken since the server started, by its name.
+    taken: std::sync::Mutex<std::collections::BTreeMap<String, Arc<Taken>>>,
+    /// How long a table goes without a request before it is closed, if it
+    /// ever is, and how long before it gives way to another when the
+    /// server has as many open as it may.
+    idle: Option<Duration>,
+    evict: Duration,
+    /// Whether a request that names a table that is not there makes it,
+    /// and when it does not, what was found of a name and when: a name
+    /// that is not a table's is asked after once in a few seconds, however
+    /// many requests carry it.
+    make: bool,
+    asked: std::sync::Mutex<HashMap<String, (bool, Instant)>>,
+    /// The thread that closes tables, and what it is told.
+    told: std::sync::Mutex<Told>,
+    wake: std::sync::Condvar,
+    closer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Whether the server says it is ready ([`Tables::make_ready`]).
+    ready: AtomicBool,
+}
+
+impl Tables {
+    /// Where the log of the table `name` is kept, under the server's own.
+    fn wal_dir(&self, name: &TableName) -> Option<PathBuf> {
+        self.wal.as_ref().map(|(dir, _)| dir.join("tables").join(name.to_string()))
+    }
+
+    /// The server's settings for the table `name` under its root.
+    fn settings(&self, name: &TableName) -> EngineArgs {
+        let mut args = self.template.clone();
+        args.sink = self.root.child(&format!("{}/{}", name.namespace, name.table));
+        args.catalog_table = Some(name.to_string());
+        args
+    }
+
+    /// What the table `name` is written with: the server's settings, with
+    /// the shape, the division and the indexes the table was made with. One
+    /// that is not there yet is made for the kind of telemetry that asks for
+    /// it: in the server's own shape if that is of the kind, and otherwise
+    /// in the kind's shape with the indexes a table of it has by default.
+    /// As [`Tables::start`], not for an ingest thread's own time.
+    fn settings_as_made(&self, name: &TableName, signal: Signal) -> Result<EngineArgs> {
+        let mut args = self.settings(name);
+        let made = match args.table_store()? {
+            Some(store) => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(crate::iceberg::Table::made_as(&store))?,
+            None => None,
+        };
+        match made {
+            Some(made) => {
+                // The server's own list of indexes is for tables of its own shape.
+                if made.shape != args.shape {
+                    args.index = None;
+                }
+                args.shape = made.shape;
+                args.partition = made.partition;
+                if made.index.is_some() {
+                    args.index = made.index;
+                }
+            }
+            None if args.shape.signal() != signal => {
+                args.shape = signal.shape();
+                args.index = None;
+            }
+            None => {}
+        }
+        Ok(args)
+    }
+
+    /// Whether the table `name` is there: in the catalog, or under the
+    /// root when no catalog keeps the tables. As [`Tables::start`], not for
+    /// an ingest thread's own time.
+    fn there(&self, name: &TableName) -> Result<bool> {
+        let args = self.settings(name);
+        // A directory is made for a store that is opened: none for a name
+        // that is no table's.
+        if matches!(&args.sink, SinkSpec::Local(dir) if !dir.is_dir()) {
+            return Ok(false);
+        }
+        let Some(store) = args.table_store()? else { return Ok(false) };
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(crate::iceberg::Table::exists(&store))
+    }
+
+    /// What is known of whether `key` is a table's name, asking if it has
+    /// not been asked in the last few seconds. Called with the tables held.
+    async fn known(self: &Arc<Self>, name: &TableName, key: &str) -> Result<bool> {
+        const GOOD_FOR: Duration = Duration::from_secs(5);
+        if let Some((there, _)) = self.asked.lock().expect("the names asked after").get(key).filter(|(_, at)| at.elapsed() < GOOD_FOR) {
+            return Ok(*there);
+        }
+        let (tables, named) = (self.clone(), name.clone());
+        let there = tokio::task::spawn_blocking(move || tables.there(&named)).await??;
+        let mut asked = self.asked.lock().expect("the names asked after");
+        // Names that are no table's cost nothing to make up.
+        if asked.len() >= 1024 {
+            asked.retain(|_, (_, at)| at.elapsed() < GOOD_FOR);
+            if asked.len() >= 1024 {
+                asked.clear();
+            }
+        }
+        asked.insert(key.to_string(), (there, Instant::now()));
+        Ok(there)
+    }
+
+    /// Open the table `name`, making it if it is new, and read into it what
+    /// an earlier run left of it in the log. Takes as long as the store and
+    /// the catalog take to answer: not for an ingest thread's own time.
+    fn start(&self, name: &TableName, signal: Signal) -> Result<OpenTable> {
+        let args = self.settings_as_made(name, signal)?;
+        let wal_dir = self.wal_dir(name);
+        let log = match &wal_dir {
+            Some(dir) => {
+                // Before any request is in the log: see [`LOG_KIND_FILE`].
+                keep_log_kind(dir, args.shape.signal())?;
+                Some(crate::wal::log_name(dir)?)
+            }
+            None => None,
+        };
+        let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared))?;
+        if let Some(dir) = &wal_dir {
+            replay(&engine, dir, args.shape, &self.metrics)?;
+        }
+        Ok(OpenTable {
+            engine: std::sync::Mutex::new(Some(engine)),
+            shape: args.shape,
+            wal_dir,
+            lanes: (0..self.threads).map(|_| std::sync::Mutex::new(None)).collect(),
+            used: Arc::new(AtomicU64::new(unix_ms())),
+            taken: self.taken.lock().expect("the tables' counters").entry(name.to_string()).or_default().clone(),
+            closing: AtomicBool::new(false),
+        })
+    }
+
+    /// The tables an earlier run left rows of in the log, opened before any
+    /// request is taken: their rows were acknowledged, and wait for nobody
+    /// to name the table again. With the catalog away a table cannot be
+    /// opened, and this is done again when it is back
+    /// ([`Tables::make_ready`]): those a request has opened by then, which
+    /// reads what the log holds of them all the same, are left as they are.
+    fn reopen(&self, say: bool) -> Result<()> {
+        let Some((dir, _)) = &self.wal else { return Ok(()) };
+        let Ok(entries) = std::fs::read_dir(dir.join("tables")) else { return Ok(()) };
+        let mut open = self.open.blocking_lock();
+        if self.told.lock().expect("the closer of tables").leaving {
+            return Ok(());
+        }
+        let mut left: Vec<(TableName, Signal)> = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()).and_then(|name| TableName::parse(name).ok()) else { continue };
+            if open.contains_key(&name.to_string()) {
+                continue;
+            }
+            if !walkdir(&path).iter().any(|file| file.extension().is_some_and(|e| e == "wal")) {
+                continue;
+            }
+            if say {
+                eprintln!("the table {name} has rows left in the log: opening it");
+            }
+            // The table says what it is, and for one that was never made
+            // its log says which kind its rows are. A log from before logs
+            // said so has rows of the server's own kind.
+            left.push((name, log_kind(&path).unwrap_or(self.template.shape.signal())));
+        }
+        // A few at once, as long as each can be: a server that was writing
+        // hundreds of tables is not ready until all of them are open.
+        let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let started = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..left.len().min(AT_ONCE) {
+                scope.spawn(|| {
+                    while !failed.load(Relaxed) {
+                        let Some((name, signal)) = left.get(next.fetch_add(1, Relaxed)) else { break };
+                        let table = self.start(name, *signal);
+                        failed.fetch_or(table.is_err(), Relaxed);
+                        started.lock().expect("the tables opened").push((name.to_string(), table));
+                    }
+                });
+            }
+        });
+        let mut first = Ok(());
+        for (key, table) in started.into_inner().expect("the tables opened") {
+            match table {
+                Ok(table) => {
+                    open.insert(key, Slot::Open(Arc::new(table)));
+                }
+                Err(err) if first.is_ok() => first = Err(err.context(format!("opening the table {key}"))),
+                Err(_) => {}
+            }
+        }
+        self.metrics.tables_open.store(open.len() as u64, Relaxed);
+        first
+    }
+
+    /// What a server of several tables does before it says it is ready
+    /// (`/readyz`): the tables an earlier run left rows of are opened,
+    /// unless they were (`reopened`), and with a catalog, it has answered.
+    /// A server started while the catalog is away can open no table, and
+    /// every request it is sent is told to send again: it is alive, and
+    /// looks again each second, and whatever sends by what is ready sends
+    /// to the servers that were there before.
+    fn make_ready(tables: std::sync::Weak<Tables>, mut reopened: bool) {
+        let mut said = false;
+        loop {
+            let Some(tables) = tables.upgrade() else { return };
+            if tables.told.lock().expect("the closer of tables").leaving {
+                return;
+            }
+            let mut look = || -> Result<()> {
+                if !reopened {
+                    tables.reopen(false)?;
+                    reopened = true;
+                }
+                if let Some(catalog) = crate::catalog::Catalog::from_env()? {
+                    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(catalog.reached())?;
+                }
+                Ok(())
+            };
+            match look() {
+                Ok(()) => {
+                    tables.ready.store(true, Relaxed);
+                    if said {
+                        eprintln!("the catalog answers, and the tables with rows left in the log are open: ready");
+                    }
+                    return;
+                }
+                Err(err) if !said => {
+                    eprintln!("not ready, and looked at again each second: {err:#}");
+                    said = true;
+                }
+                Err(_) => {}
+            }
+            drop(tables);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// The lane of the ingest thread `shard` for the table `name`, which a
+    /// request of the kind `signal` asks for.
+    async fn lane(self: &Arc<Self>, name: &TableName, signal: Signal, shard: usize) -> Result<Arc<Lane>, Refusal> {
+        const UNOPENED: Refusal = Refusal(StatusCode::SERVICE_UNAVAILABLE, "the table could not be opened");
+        let key = name.to_string();
+        loop {
+            let found = {
+                let open = self.open.lock().await;
+                match open.get(&key) {
+                    Some(Slot::Open(table)) => {
+                        // With the lock held, so that it is not found
+                        // open and closed for want of requests at once.
+                        table.used.store(unix_ms(), Relaxed);
+                        Ok(Some(table.clone()))
+                    }
+                    // Being opened or closed: looked for again once that
+                    // is done.
+                    Some(Slot::Opening(done) | Slot::Closing(done)) => Err(done.clone()),
+                    None => Ok(None),
+                }
+            };
+            let table = match found {
+                Ok(Some(table)) => table,
+                Err(mut done) => {
+                    if done.wait_for(|done| *done).await.is_err() {
+                        // Whoever was at it has gone without saying so.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    continue;
+                }
+                Ok(None) => {
+                    // Before any table gives way to it: a name that is
+                    // no table's takes no table's place.
+                    if !self.make {
+                        match self.known(name, &key).await {
+                            Ok(true) => {}
+                            Ok(false) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: make it with siglake make-table, or start the server with --new-tables")),
+                            Err(err) => {
+                                eprintln!("whether there is a table {key} could not be asked: {err:#}");
+                                return Err(UNOPENED);
+                            }
+                        }
+                    }
+                    let mut open = self.open.lock().await;
+                    if open.contains_key(&key) {
+                        // Another request named it meanwhile.
+                        continue;
+                    }
+                    if open.len() >= self.max {
+                        // The one longest without a request gives way,
+                        // if it has been without one for long enough:
+                        // the sender is told to send again.
+                        self.tell(|told| told.room_wanted = true);
+                        return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this server has as many tables open as it may: send again"));
+                    }
+                    let (done, opening) = watch::channel(false);
+                    open.insert(key.clone(), Slot::Opening(opening));
+                    self.metrics.tables_open.store(open.len() as u64, Relaxed);
+                    drop(open);
+                    // On a task of its own: a request whose sender has
+                    // gone is dropped where it waits, and the slot must
+                    // not be left saying the table is being opened.
+                    let opened = tokio::spawn(self.clone().opened(name.clone(), signal, key.clone(), done));
+                    match opened.await {
+                        Ok(Some(table)) => table,
+                        _ => return Err(UNOPENED),
+                    }
+                }
+            };
+            let mut slot = table.lanes[shard].lock().expect("a table's lanes");
+            // Being closed since it was found, which only a thread that
+            // stood still for as long as a table is left open would see.
+            if table.closing.load(Relaxed) {
+                continue;
+            }
+            if let Some(lane) = slot.as_ref() {
+                return Ok(lane.clone());
+            }
+            let wal = match (&table.wal_dir, self.wal_threads.get(shard)) {
+                (Some(dir), Some(thread)) => match thread.writer(dir.join(format!("shard-{shard:02}"))) {
+                    Ok(wal) => Some(wal),
+                    Err(err) => {
+                        eprintln!("no log for the table {key}: {err:#}");
+                        return Err(UNOPENED);
+                    }
+                },
+                _ => None,
+            };
+            // No engine: the server is leaving.
+            let Some(sender) = table.engine.lock().expect("a table's engine").as_ref().map(Engine::sender) else { return Err(UNOPENED) };
+            let lane = Arc::new(Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender, wal, closed: AtomicBool::new(false), used: table.used.clone(), shape: table.shape, taken: table.taken.clone() });
+            *slot = Some(lane.clone());
+            return Ok(lane);
+        }
+    }
+
+    /// Open the table `name`, whose slot says it is being opened, and put
+    /// it there: the other tables' requests go on meanwhile, and so many
+    /// tables named at once are opened at once. One that cannot be opened
+    /// leaves no slot, and the next request that names it tries again.
+    async fn opened(self: Arc<Self>, name: TableName, signal: Signal, key: String, done: watch::Sender<bool>) -> Option<Arc<OpenTable>> {
+        let tables = self.clone();
+        let started = tokio::task::spawn_blocking(move || tables.start(&name, signal)).await;
+        let mut open = self.open.lock().await;
+        let leaving = self.told.lock().expect("the closer of tables").leaving;
+        let table = match started {
+            // A server that is leaving has closed its tables or is about
+            // to: what the log holds of this one is read at the next start.
+            Ok(Ok(table)) if !leaving => Some(Arc::new(table)),
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) => {
+                eprintln!("the table {key} could not be opened: {err:#}");
+                None
+            }
+            Err(_) => None,
+        };
+        match &table {
+            Some(table) => {
+                eprintln!("writing the table {key}");
+                open.insert(key, Slot::Open(table.clone()));
+            }
+            None => {
+                open.remove(&key);
+            }
+        }
+        self.metrics.tables_open.store(open.len() as u64, Relaxed);
+        drop(open);
+        let _ = done.send(true);
+        table
+    }
+
+    /// Tell the thread that closes tables something, and wake it.
+    fn tell(&self, what: impl FnOnce(&mut Told)) {
+        what(&mut self.told.lock().expect("the closer of tables"));
+        self.wake.notify_one();
+    }
+
+    /// What the thread that closes tables does until the server leaves or
+    /// the tables are gone: it looks a few times a second, and at once when
+    /// a request has named a table more than the server may have open.
+    fn close_idle(tables: std::sync::Weak<Tables>) {
+        loop {
+            let Some(tables) = tables.upgrade() else { return };
+            let room_wanted = {
+                let mut told = tables.told.lock().expect("the closer of tables");
+                if !told.leaving && !told.room_wanted {
+                    told = tables.wake.wait_timeout(told, Duration::from_millis(250)).expect("the closer of tables").0;
+                }
+                if told.leaving {
+                    return;
+                }
+                std::mem::take(&mut told.room_wanted)
+            };
+            tables.close_due(room_wanted);
+        }
+    }
+
+    /// Close the tables that have gone without a request for as long as a
+    /// table is left open and, when room is wanted and there is none, the
+    /// one longest without a request, if that is long enough to give way.
+    fn close_due(&self, room_wanted: bool) {
+        let now = unix_ms();
+        let due: Vec<(String, Arc<OpenTable>, watch::Sender<bool>)> = {
+            let mut open = self.open.blocking_lock();
+            let mut without: Vec<(u64, String)> = open
+                .iter()
+                .filter_map(|(key, slot)| match slot {
+                    Slot::Open(table) => Some((now.saturating_sub(table.used.load(Relaxed)), key.clone())),
+                    Slot::Opening(_) | Slot::Closing(_) => None,
+                })
+                .collect();
+            without.sort_by(|a, b| b.0.cmp(&a.0));
+            let full = open.len() >= self.max;
+            let mut due = Vec::new();
+            for (n, (ms, key)) in without.into_iter().enumerate() {
+                let long = self.idle.is_some_and(|idle| ms >= idle.as_millis() as u64);
+                let gives_way = room_wanted && full && n == 0 && ms >= self.evict.as_millis() as u64;
+                if !(long || gives_way) {
+                    continue;
+                }
+                // From here a request that names it waits for it to be closed.
+                let (done, closing) = watch::channel(false);
+                if let Some(Slot::Open(table)) = open.insert(key.clone(), Slot::Closing(closing)) {
+                    due.push((key, table, done));
+                }
+            }
+            due
+        };
+        for (key, table, done) in due {
+            self.close(&key, &table);
+            let mut open = self.open.blocking_lock();
+            open.remove(&key);
+            self.metrics.tables_open.store(open.len() as u64, Relaxed);
+            self.metrics.tables_closed.fetch_add(1, Relaxed);
+            drop(open);
+            let _ = done.send(true);
+        }
+    }
+
+    /// Close one table: what the ingest threads hold of it goes to the
+    /// workers, its last rows are committed, and its threads end. A request
+    /// that had found one of its lanes and not reached it finds the lane
+    /// closed, and asks for the table again.
+    fn close(&self, key: &str, table: &OpenTable) {
+        table.closing.store(true, Relaxed);
+        let lanes: Vec<Arc<Lane>> = table.lanes.iter().filter_map(|slot| slot.lock().expect("a table's lanes").take()).collect();
+        for lane in &lanes {
+            let mut st = lane.state.blocking_lock();
+            lane.closed.store(true, Relaxed);
+            lane.seal_from_a_thread(&mut st);
+        }
+        // A request whose rows a lane took before it was closed holds the
+        // lane until its log has them. The workers end when the last lane
+        // is gone, so each is waited for.
+        for lane in lanes {
+            let began = Instant::now();
+            let mut said = false;
+            while Arc::strong_count(&lane) > 1 {
+                std::thread::sleep(Duration::from_millis(2));
+                if !said && began.elapsed() > Duration::from_secs(30) {
+                    eprintln!("the table {key} is not closed yet: a request still holds one of its lanes");
+                    said = true;
+                }
+            }
+        }
+        let engine = table.engine.lock().expect("a table's engine").take();
+        match engine.map(Engine::shutdown) {
+            Some(Err(err)) => eprintln!("the table {key} did not close cleanly, and what its log holds is read when it is next opened: {err:#}"),
+            _ => eprintln!("closed the table {key}, which no request has named for a while"),
+        }
+    }
+
+    /// Every table's workers flushed, uploads finished and last commit
+    /// made. The ingest threads have ended, and with them their hold on the
+    /// lanes.
+    fn shutdown(&self) -> Result<()> {
+        // The thread that closes tables finishes the one it is on, and ends.
+        self.tell(|told| told.leaving = true);
+        if let Some(closer) = self.closer.lock().expect("the closer of tables").take() {
+            let _ = closer.join();
+        }
+        let open = std::mem::take(&mut *self.open.blocking_lock());
+        self.metrics.tables_open.store(0, Relaxed);
+        // None is being opened or closed: the threads that do it have ended.
+        let open: Vec<(String, Arc<OpenTable>)> = open
+            .into_iter()
+            .filter_map(|(name, slot)| match slot {
+                Slot::Open(table) => Some((name, table)),
+                Slot::Opening(_) | Slot::Closing(_) => None,
+            })
+            .collect();
+        // A few at once: each waits for its uploads and its last commit,
+        // and a server of hundreds of tables is given only so long to leave.
+        let (next, first) = (AtomicUsize::new(0), std::sync::Mutex::new(Ok(())));
+        std::thread::scope(|scope| {
+            for _ in 0..open.len().min(AT_ONCE) {
+                scope.spawn(|| {
+                    while let Some((name, table)) = open.get(next.fetch_add(1, Relaxed)) {
+                        for slot in &table.lanes {
+                            slot.lock().expect("a table's lanes").take();
+                        }
+                        let engine = table.engine.lock().expect("a table's engine").take();
+                        if let Some(Err(err)) = engine.map(Engine::shutdown) {
+                            eprintln!("the table {name} did not end cleanly: {err:#}");
+                            let mut first = first.lock().expect("the first table that did not end cleanly");
+                            if first.is_ok() {
+                                *first = Err(err);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        first.into_inner().expect("the first table that did not end cleanly")
+    }
+}
+
+/// How many tables a server starts on at once where it opens those an
+/// earlier run left rows of, and how many it ends at once when it leaves.
+const AT_ONCE: usize = 16;
+
+/// A table to make under the root that servers of several tables are given,
+/// before any request names it.
+#[derive(Args, Debug)]
+pub struct MakeTableArgs {
+    /// The table, as requests name it in the header `siglake-table`:
+    /// [namespace.]name.
+    pub name: String,
+    /// The root the servers are given (their --tables-root).
+    #[arg(long)]
+    pub tables_root: SinkSpec,
+    /// What the table is made as: the settings its servers run with.
+    /// --sink and --catalog-table are the table's own, whatever is given.
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+/// Make the table, in the catalog when SIGLAKE_CATALOG names one, and say
+/// where it is. One that is there already is left as it is.
+pub fn run_make_table(args: MakeTableArgs) -> Result<()> {
+    let name = table_named(args.name.as_bytes()).map_err(|Refusal(_, why)| anyhow::anyhow!("{:?}: {why}", args.name))?;
+    println!("{}", make_table(&name, &args.tables_root, args.engine)?);
+    Ok(())
+}
+
+#[derive(Args, Debug)]
+pub struct MakeWorkspaceArgs {
+    /// The workspace: a namespace, of lower-case letters, digits and `_`.
+    pub name: String,
+    /// The location the tables are under, as a server's --tables-root.
+    #[arg(long)]
+    pub tables_root: SinkSpec,
+    /// What the tables are made as. --shape and --index are for the table
+    /// of that shape's kind of telemetry; the other two are made in their
+    /// kind's shape with the indexes it has by default.
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+/// Make a workspace's three tables, `logs`, `traces` and `metrics`, and say
+/// where each is. One that is there already is left as it is.
+pub fn run_make_workspace(args: MakeWorkspaceArgs) -> Result<()> {
+    let namespace = workspace_named(args.name.as_bytes()).map_err(|Refusal(_, why)| anyhow::anyhow!("{:?}: {why}", args.name))?;
+    for signal in Signal::ALL {
+        let mut engine = args.engine.clone();
+        if engine.shape.signal() != signal {
+            engine.shape = signal.shape();
+            engine.index = None;
+        }
+        let name = TableName { namespace: namespace.clone(), table: signal.table().to_string() };
+        println!("{}", make_table(&name, &args.tables_root, engine)?);
+    }
+    Ok(())
+}
+
+/// Make the table `name` under `root` as `engine` says, and say what was done.
+fn make_table(name: &TableName, root: &SinkSpec, mut engine: EngineArgs) -> Result<serde_json::Value> {
+    engine.sink = root.child(&format!("{}/{}", name.namespace, name.table));
+    engine.catalog_table = Some(name.to_string());
+    anyhow::ensure!(!engine.no_catalog, "a table has metadata: not with --no-catalog");
+    let Some(store) = engine.table_store()? else { anyhow::bail!("--tables-root is where the tables are, not null") };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let (was, version, retention) = rt.block_on(async {
+        let was = crate::iceberg::Table::exists(&store).await?;
+        let mut table = crate::iceberg::Table::open_or_create(store.clone(), engine.table_options()).await?;
+        // How long its rows are kept is the table's own from the start.
+        if !was && engine.retention_secs >= 1.0 {
+            table.set_retention(Retention::For(Duration::from_secs_f64(engine.retention_secs.floor()))).await?;
+        }
+        anyhow::Ok((was, table.version(), table.retention()))
+    })?;
+    Ok(serde_json::json!({"table": name.to_string(), "kind": engine.shape.signal().to_string(), "location": store.url, "version": version, "made": !was, "retention_seconds": retention.seconds()}))
+}
+
+#[derive(Args, Debug)]
+pub struct RetentionArgs {
+    /// The table, as requests name it in the header `siglake-table`:
+    /// [namespace.]name.
+    pub name: String,
+    /// The root the servers are given (their --tables-root).
+    #[arg(long)]
+    pub tables_root: SinkSpec,
+    /// Keep the table's rows for ever, whatever the programs that keep it
+    /// are told.
+    #[arg(long, conflicts_with = "as_told")]
+    pub forever: bool,
+    /// Take the table's own word away: its rows are kept as long as the
+    /// program that keeps the table is told.
+    #[arg(long)]
+    pub as_told: bool,
+    /// Where the table is. --retention-secs above zero is what the table is
+    /// to keep its rows for; --sink and --catalog-table are the table's
+    /// own, whatever is given.
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+/// Say how long a table keeps its rows, after writing it down when one of
+/// --retention-secs, --forever and --as-told says what it is to be. The
+/// table's keeper follows it from its next look.
+pub fn run_retention(args: RetentionArgs) -> Result<()> {
+    let name = table_named(args.name.as_bytes()).map_err(|Refusal(_, why)| anyhow::anyhow!("{:?}: {why}", args.name))?;
+    let mut engine = args.engine;
+    engine.sink = args.tables_root.child(&format!("{}/{}", name.namespace, name.table));
+    engine.catalog_table = Some(name.to_string());
+    anyhow::ensure!(!engine.no_catalog, "a table has metadata: not with --no-catalog");
+    let Some(store) = engine.table_store()? else { anyhow::bail!("--tables-root is where the tables are, not null") };
+    let engine = engine;
+    let to = match (engine.retention_secs >= 1.0, args.forever, args.as_told) {
+        (true, false, false) => Some(Retention::For(Duration::from_secs_f64(engine.retention_secs.floor()))),
+        (false, true, false) => Some(Retention::Forever),
+        (false, false, true) => Some(Retention::Unsaid),
+        (false, false, false) => None,
+        _ => anyhow::bail!("one of --retention-secs, --forever and --as-told"),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let (changed, version, retention) = rt.block_on(async {
+        let made = crate::iceberg::Table::made_as(&store).await?.with_context(|| format!("there is no table {name} at {}", store.url))?;
+        // As one that merges the table's files opens it: its kind, and no word on its indexes.
+        let options = crate::iceberg::TableOptions { shape: made.shape, partition: made.partition, ..Default::default() };
+        let mut table = crate::iceberg::Table::open(store.clone(), options).await?.with_context(|| format!("there is no table {name} at {}", store.url))?;
+        let changed = match to {
+            Some(to) => table.set_retention(to).await?,
+            None => false,
+        };
+        anyhow::Ok((changed, table.version(), table.retention()))
+    })?;
+    println!("{}", serde_json::json!({"table": name.to_string(), "location": store.url, "version": version, "retention_seconds": retention.seconds(), "changed": changed}));
+    Ok(())
+}
+
+/// Every file under `dir`.
+fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.is_dir() {
+                true => dirs.push(path),
+                false => files.push(path),
+            }
+        }
+    }
+    files
+}
+
+/// Replay into `engine` what an earlier run acknowledged of its table and
+/// did not commit: the segments left in the log at `dir`, but for those the
+/// last commit before this start says it covers.
+fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics) -> Result<()> {
+    let committed = engine.logged().map(crate::wal::recorded).unwrap_or_default();
+    let (left, let_go) = crate::wal::left(dir, &committed)?;
+    if let_go > 0 {
+        eprintln!("{let_go} wal segments were committed before the server stopped: not replayed");
+    }
+    if left.is_empty() {
+        return Ok(());
+    }
+    // One at a time, each when the workers have room for it.
+    let (sender, started) = (engine.sender(), std::time::Instant::now());
+    let (mut segments, mut rows, mut bytes) = (0u64, 0u64, 0u64);
+    for path in &left {
+        let Some(segment) = crate::wal::read_segment(path, shape)? else { continue };
+        segments += 1;
+        rows += segment.records;
+        bytes += segment.bytes as u64;
+        metrics.records_in.fetch_add(segment.records, Relaxed);
+        metrics.bytes_in.fetch_add(segment.bytes as u64, Relaxed);
+        sender.send(segment);
+    }
+    eprintln!("replayed {segments} wal segments ({rows} rows, {} MiB) in {:.2} s", bytes >> 20, started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Everything one ingest thread owns.
+struct Shard {
+    /// Which of the ingest threads this is.
+    id: usize,
+    /// The lane of the server's own table.
+    own: Arc<Lane>,
+    /// Whether the server's own table is nowhere (`--sink null`) while
+    /// requests may name others: then a request that names none is for the
+    /// default workspace.
+    own_nowhere: bool,
+    /// The tables requests may name, if they may, and this thread's lanes
+    /// for those it has had requests for.
+    tables: Option<Arc<Tables>>,
+    /// By what the header said, so that a request for a table this thread
+    /// knows costs one lookup. The table holds the lane: when the table is
+    /// closed, the lane is gone from here too.
+    named: std::sync::Mutex<HashMap<Vec<u8>, Weak<Lane>>>,
+    /// The server's memory for segments, a permit a MiB, and how many
+    /// there are.
+    permits: Arc<Semaphore>,
+    budget: u32,
+    segment_bytes: usize,
+    max_segment_age: Duration,
+    limits: Limits,
+    metrics: Arc<Metrics>,
+    /// The tokens a request has to bear one of, if the server was given any.
+    tokens: Option<Arc<Tokens>>,
+    /// The workspace the server's own table is in, for a token to be for.
+    own_workspace: String,
+    /// The age at which a connection's sender is asked to open another.
+    max_connection_age: Option<Duration>,
+    /// How long a request may wait for room before it is refused.
+    max_wait: Option<Duration>,
+}
+
+/// The server had no room for a request in as long as one may wait.
+#[derive(Debug)]
+struct NoRoom;
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no room for the request in as long as one may wait")
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+/// What `waited` gives, unless that takes past `until`.
+async fn within<T>(until: Option<tokio::time::Instant>, waited: impl std::future::Future<Output = T>) -> Result<T, NoRoom> {
+    match until {
+        Some(until) => tokio::time::timeout_at(until, waited).await.map_err(|_| NoRoom),
+        None => Ok(waited.await),
+    }
+}
+
+/// How long the requests under way are given to be answered once the server
+/// has been told to stop.
+const LEAVE: Duration = Duration::from_secs(10);
+
+/// `age`, up to a tenth either side.
+fn about(age: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let roll = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    age.mul_f64(0.9 + 0.2 * ((roll >> 11) as f64 / (1u64 << 53) as f64))
+}
+
+/// Serve one connection until it ends. At `age`, or when `leaving` says
+/// the server has been told to stop, its sender is asked to end it: what is
+/// under way on it is answered, with it HTTP/2 is told GOAWAY and HTTP/1
+/// `Connection: close`, and no further request is read from it. Says
+/// whether it was its age that ended it.
+async fn serve_one<F, Fut>(server: &auto::Builder<TokioExecutor>, stream: tokio::net::TcpStream, answer: F, age: Option<Duration>, mut leaving: watch::Receiver<bool>) -> bool
+where
+    F: Fn(Request<Incoming>) -> Fut,
+    Fut: std::future::Future<Output = Result<Response<RespBody>, Infallible>> + Send + 'static,
+{
+    let conn = server.serve_connection(TokioIo::new(stream), service_fn(answer));
+    tokio::pin!(conn);
+    let aged = tokio::time::sleep(age.unwrap_or(Duration::from_secs(1)));
+    tokio::pin!(aged);
+    let (mut asked, mut by_age) = (false, false);
+    loop {
+        tokio::select! {
+            _ = conn.as_mut() => return by_age,
+            _ = aged.as_mut(), if !asked && age.is_some() => {
+                (asked, by_age) = (true, true);
+                conn.as_mut().graceful_shutdown();
+            }
+            _ = leaving.changed(), if !asked => {
+                asked = true;
+                conn.as_mut().graceful_shutdown();
+            }
+        }
+    }
+}
+
+/// How large a request may be, in bytes.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// An HTTP body as it arrives.
+    body: usize,
+    /// An HTTP body after decompression.
+    decompressed: usize,
+    /// A gRPC message, as it arrives and after decompression.
+    grpc_message: usize,
+}
+
+impl Shard {
+    /// The lane for a request: that of the table it names, or of its
+    /// workspace's table of the request's kind. One that names neither goes
+    /// to the server's own table when that holds the kind, and otherwise to
+    /// the default workspace's.
+    async fn lane(&self, to: Addressed<'_>) -> Result<Arc<Lane>, Refusal> {
+        let (which, value): (u8, &[u8]) = match (to.table, to.workspace) {
+            (Some(table), _) => (b't', table.as_bytes()),
+            (None, Some(workspace)) => (b'w', workspace.as_bytes()),
+            (None, None) if !self.own_nowhere && self.own.shape.signal() == to.signal => return Ok(self.own.clone()),
+            (None, None) => (b'w', DEFAULT_WORKSPACE.as_bytes()),
+        };
+        let Some(tables) = &self.tables else { return Err(Refusal(StatusCode::NOT_FOUND, "this server writes one table, and takes no request that names one")) };
+        // By the kind as well: a workspace is three tables.
+        let key = [&[to.signal as u8, which][..], value].concat();
+        let known = self.named.lock().expect("a thread's lanes").get(&key).and_then(Weak::upgrade);
+        if let Some(lane) = known.filter(|lane| !lane.closed.load(Relaxed)) {
+            lane.used.store(unix_ms(), Relaxed);
+            return Ok(lane);
+        }
+        let name = match which {
+            b't' => table_named(value)?,
+            _ => TableName { namespace: workspace_named(value)?, table: to.signal.table().to_string() },
+        };
+        let lane = tables.lane(&name, to.signal, self.id).await?;
+        if lane.shape.signal() != to.signal {
+            return Err(Refusal(StatusCode::BAD_REQUEST, "the table named holds another kind of telemetry than this endpoint takes"));
+        }
+        self.named.lock().expect("a thread's lanes").insert(key, Arc::downgrade(&lane));
+        Ok(lane)
+    }
+
+    /// Permits for `bytes` more of a segment: all there are at most, so
+    /// that the largest request is not asked for more than can be had.
+    fn permits_for(&self, bytes: usize) -> u32 {
+        (bytes.div_ceil(PERMIT_BYTES).max(1) as u32).min(self.budget)
+    }
+
+    /// Every lane this thread has: its own table's and those of the tables
+    /// it has had requests for.
+    fn lanes(&self) -> Vec<Arc<Lane>> {
+        let mut lanes = vec![self.own.clone()];
+        let mut named = self.named.lock().expect("a thread's lanes");
+        // Those of tables closed since are gone.
+        named.retain(|_, lane| lane.strong_count() > 0);
+        lanes.extend(named.values().filter_map(Weak::upgrade));
+        lanes
+    }
+
+    /// Add an accepted payload to the open segment. Resolves when the payload
+    /// is as durable as the configuration promises.
+    ///
+    /// A lane's lock is only ever contended by tasks of this shard's own
+    /// thread. A segment takes of the server's memory for segments as it
+    /// grows. When there is none to be had at once, the segment that is
+    /// open goes to the workers as it is, which gives back what it holds
+    /// once they have decoded it, and the request waits for memory with no
+    /// lock held: the clock that closes this thread's segments at their
+    /// age, those of other tables among them, is then never behind a
+    /// request that waits. A request that waits is not answered, and that
+    /// is how memory pressure reaches the senders. It waits no longer than
+    /// a request may ([`NoRoom`]): past that nothing of it has been taken,
+    /// and its sender is told to send again, which a sender that has
+    /// waited out its own patience cannot know.
+    ///
+    /// `wire` is the body as it arrived and `encoding` says how it is
+    /// compressed; that is what goes to the log. `payload` is the same body
+    /// decompressed, which is what the workers decode.
+    ///
+    /// Says `false`, with nothing added, when the lane's table has been
+    /// closed since the request found the lane.
+    async fn append(&self, lane: &Lane, payload: Bytes, records: u64, wire: Bytes, encoding: Encoding) -> Result<bool> {
+        let began = Instant::now();
+        let until = self.max_wait.map(|most| tokio::time::Instant::now() + most);
+        let wal_seq = {
+            let mut st = within(until, lane.state.lock()).await?;
+            loop {
+                if lane.closed.load(Relaxed) {
+                    return Ok(false);
+                }
+                let Some(seg) = st.open.as_mut() else {
+                    let first = self.permits_for(payload.len());
+                    let permit = match self.permits.clone().try_acquire_many_owned(first) {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            drop(st);
+                            let permit = within(until, self.permits.clone().acquire_many_owned(first)).await?.context("server is shutting down")?;
+                            st = within(until, lane.state.lock()).await?;
+                            if st.open.is_some() {
+                                // Another request opened one meanwhile.
+                                continue;
+                            }
+                            permit
+                        }
+                    };
+                    let id = st.next_id;
+                    st.next_id += 1;
+                    st.open = Some(OpenSegment {
+                        id,
+                        payloads: Vec::with_capacity(64),
+                        bytes: 0,
+                        records: 0,
+                        created: Instant::now(),
+                        wal_path: lane.wal.as_ref().map(|w| w.open_segment(id)),
+                        logged: 0,
+                        permit,
+                        room: first as usize * PERMIT_BYTES,
+                    });
+                    break;
+                };
+                let wanted = seg.bytes + payload.len();
+                if wanted <= seg.room {
+                    break;
+                }
+                let more = self.permits_for(wanted - seg.room);
+                match self.permits.clone().try_acquire_many_owned(more) {
+                    Ok(permit) => {
+                        seg.permit.merge(permit);
+                        seg.room += more as usize * PERMIT_BYTES;
+                        break;
+                    }
+                    // Past its time the segment is on its way all the same.
+                    Err(_) => within(until, lane.seal(&mut st)).await?,
+                }
+            }
+            // From here the request is taken.
+            let waited = began.elapsed().as_nanos() as u64;
+            self.metrics.request_wait_ns.fetch_add(waited, Relaxed);
+            self.metrics.request_wait_max_ns.fetch_max(waited, Relaxed);
+            // And counted here, not where it is answered: a sender that
+            // closes its connection before the answer has its rows in the
+            // table all the same.
+            counted(&self.metrics, lane, records, payload.len() as u64, wire.len() as u64);
+            let seg = st.open.as_mut().expect("segment was just opened");
+            let wal_seq = lane.wal.as_ref().map(|w| {
+                seg.logged += (crate::wal::FRAME_HEADER + wire.len()) as u64;
+                w.append(seg.id, wire, encoding)
+            });
+            seg.bytes += payload.len();
+            seg.records += records;
+            seg.payloads.push(payload);
+            if seg.bytes >= self.segment_bytes {
+                // The request is taken: past its time it goes on to be
+                // answered, and the segment is on its way without it.
+                let _ = within(until, lane.seal(&mut st)).await;
+            }
+            wal_seq
+        };
+        if let (Some(wal), Some(seq)) = (&lane.wal, wal_seq) {
+            wal.wait_durable(seq).await?;
+        }
+        Ok(true)
+    }
+
+    async fn seal_if_old(&self) {
+        for lane in self.lanes() {
+            let mut st = lane.state.lock().await;
+            if st.open.as_ref().is_some_and(|s| s.created.elapsed() >= self.max_segment_age) {
+                lane.seal(&mut st).await;
+            }
+        }
+    }
+
+    async fn seal_now(&self) {
+        for lane in self.lanes() {
+            let mut st = lane.state.lock().await;
+            lane.seal(&mut st).await;
+        }
+    }
+}
+
+impl Lane {
+    /// The same as [`Lane::seal`] from a thread that is no task's.
+    fn seal_from_a_thread(&self, st: &mut ShardState) {
+        let Some(seg) = st.open.take() else { return };
+        if let Some(wal) = &self.wal {
+            wal.close_segment(seg.id);
+        }
+        self.sender.send(Segment { payloads: seg.payloads, bytes: seg.bytes, records: seg.records, created: seg.created, wal_path: seg.wal_path, logged: seg.logged, permit: Some(seg.permit) });
+    }
+
+    async fn seal(&self, st: &mut ShardState) {
+        let Some(seg) = st.open.take() else { return };
+        if let Some(wal) = &self.wal {
+            wal.close_segment(seg.id);
+        }
+        self.sender
+            .send_async(Segment {
+                payloads: seg.payloads,
+                bytes: seg.bytes,
+                records: seg.records,
+                created: seg.created,
+                wal_path: seg.wal_path,
+                logged: seg.logged,
+                permit: Some(seg.permit),
+            })
+            .await;
+    }
+}
+
+type RespBody = BoxBody<Bytes, Infallible>;
+
+fn respond(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response<RespBody> {
+    let mut resp = Response::new(Full::new(body.into()).boxed());
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp
+}
+
+fn text(status: StatusCode, msg: &'static str) -> Response<RespBody> {
+    let mut resp = respond(status, "text/plain", msg);
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    resp
+}
+
+/// A refused request: the status to send and why.
+struct Refusal(StatusCode, &'static str);
+
+/// Whether a refusal is only for now, so that its sender is told when to
+/// send again. There are two: 503 from a server that cannot take the
+/// request (it has as many tables open as it may, cannot open the table,
+/// or is stopping), and 429 from one that is well and has had no room for
+/// it, which is a server asking its senders to slow down. OTLP has a
+/// sender try again on either.
+fn for_now(status: StatusCode) -> bool {
+    matches!(status, StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS)
+}
+
+/// What a request that is not taken is answered over HTTP.
+fn refused(status: StatusCode, why: &'static str) -> Response<RespBody> {
+    let mut resp = text(status, why);
+    if for_now(status) {
+        resp.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// The `Status` message OTLP has a server answer a refused request, as
+/// JSON: the code its refusal has over gRPC, and why.
+fn status_json(status: StatusCode, why: &str) -> String {
+    serde_json::json!({"code": grpc_status(status), "message": why}).to_string()
+}
+
+/// What a request sent as JSON is answered when it is not taken: as a
+/// request sent as protobuf is, with the reason as JSON.
+fn refused_json(status: StatusCode, why: &str) -> Response<RespBody> {
+    let mut resp = respond(status, "application/json", status_json(status, why));
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
+    if for_now(status) {
+        resp.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// Whether a content type is JSON, whatever is said after it of its
+/// characters.
+fn is_json(content_type: &str) -> bool {
+    content_type.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json")
+}
+
+/// A refusal's status over gRPC. What is refused only for now is
+/// UNAVAILABLE, whichever of the two it is over HTTP: that is the status
+/// OTLP has a sender try again on, where RESOURCE_EXHAUSTED is tried again
+/// only when the answer says that it may be.
+fn grpc_status(status: StatusCode) -> u32 {
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS => 14, // UNAVAILABLE
+        StatusCode::PAYLOAD_TOO_LARGE => 8,                                    // RESOURCE_EXHAUSTED
+        StatusCode::NOT_FOUND => 5,                                            // NOT_FOUND
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => 12,                              // UNIMPLEMENTED
+        StatusCode::UNAUTHORIZED => 16,                                        // UNAUTHENTICATED
+        StatusCode::FORBIDDEN => 7,                                            // PERMISSION_DENIED
+        _ => 3,                                                                // INVALID_ARGUMENT
+    }
+}
+
+async fn read_body(req: Request<Incoming>, limit: usize) -> Result<Bytes, Refusal> {
+    let hint = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if hint > limit {
+        return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+    }
+    let mut body = req.into_body();
+    // A body that arrives in one piece is used as it is; only a body split
+    // over several frames is copied together.
+    let mut first: Option<Bytes> = None;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| Refusal(StatusCode::BAD_REQUEST, "error reading request body"))?;
+        let Ok(data) = frame.into_data() else { continue };
+        total += data.len();
+        if total > limit {
+            return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+        }
+        if buf.is_empty() {
+            match first.take() {
+                None => {
+                    first = Some(data);
+                    continue;
+                }
+                Some(head) => {
+                    buf.reserve(hint.max(head.len() + data.len()));
+                    buf.extend_from_slice(&head);
+                }
+            }
+        }
+        buf.extend_from_slice(&data);
+    }
+    Ok(first.unwrap_or_else(|| Bytes::from(buf)))
+}
+
+fn decompress(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, Refusal> {
+    inflate(encoding, body, limit).map_err(|err| match err {
+        InflateError::Corrupt => Refusal(StatusCode::BAD_REQUEST, "request body does not decompress"),
+        InflateError::TooLarge => Refusal(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
+    })
+}
+
+fn encoding_of(name: Option<&str>) -> Result<Encoding, Refusal> {
+    encoding_named(name).ok_or(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported content-encoding"))
+}
+
+/// Take one export request for the table its header names, or for the
+/// server's own: `wire` as it arrived, `payload` decompressed.
+async fn take(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Encoding, payload: Bytes) -> Result<(), Refusal> {
+    // A table closed for want of requests between this one's finding its
+    // lane and its rows reaching it is opened again, and the request taken
+    // then.
+    for _ in 0..16 {
+        let lane = shard.lane(to).await?;
+        if accept(shard, &lane, wire.clone(), encoding, payload.clone()).await? {
+            return Ok(());
+        }
+    }
+    Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "the table could not be opened"))
+}
+
+/// Check and append one export request of the signal the table holds: it
+/// is counted where it is taken ([`Shard::append`]). Says `false`, with
+/// nothing taken or counted, when the lane's table has been closed since
+/// the request found the lane.
+async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes) -> Result<bool, Refusal> {
+    let wire_len = wire.len();
+    let records = lane.shape.count_rows(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request"))?;
+    let m = &shard.metrics;
+    let len = payload.len() as u64;
+    if records > 0 {
+        let taken = shard.append(lane, payload, records, wire, encoding).await.map_err(|err| match err.is::<NoRoom>() {
+            true => {
+                m.refused_full.fetch_add(1, Relaxed);
+                // The server is well and its senders are to slow down: 429,
+                // where a server that cannot take a request answers 503.
+                Refusal(StatusCode::TOO_MANY_REQUESTS, "this server has no room for the request: send again")
+            }
+            false => Refusal(StatusCode::SERVICE_UNAVAILABLE, "ingest is unavailable"),
+        })?;
+        if !taken {
+            return Ok(false);
+        }
+    } else {
+        counted(m, lane, 0, len, wire_len as u64);
+    }
+    Ok(true)
+}
+
+/// Count a request that has been taken, for the server and for its table.
+fn counted(m: &Metrics, lane: &Lane, records: u64, bytes: u64, wire_bytes: u64) {
+    m.requests.fetch_add(1, Relaxed);
+    m.records_in.fetch_add(records, Relaxed);
+    m.bytes_in.fetch_add(bytes, Relaxed);
+    m.wire_bytes_in.fetch_add(wire_bytes, Relaxed);
+    let taken = &lane.taken;
+    taken.requests.fetch_add(1, Relaxed);
+    taken.records.fetch_add(records, Relaxed);
+    taken.bytes.fetch_add(bytes, Relaxed);
+    taken.wire_bytes.fetch_add(wire_bytes, Relaxed);
+}
+
+async fn ingest_http(req: Request<Incoming>, shard: &Shard, signal: Signal) -> Result<Response<RespBody>, Refusal> {
+    let content_type = req.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+    // OTLP over HTTP is protobuf or JSON, and a request is answered in
+    // whichever it was sent as.
+    let json = is_json(content_type);
+    if !json && !content_type.starts_with("application/x-protobuf") {
+        return Err(Refusal(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send application/x-protobuf or application/json"));
+    }
+    let encoding = encoding_of(req.headers().get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()))?;
+    let named = Named::of(req.headers());
+    // Before the body is read: a request that may not be taken costs nothing.
+    allowed(shard, req.headers().get(AUTHORIZATION), &named, signal)?;
+    let body = read_body(req, shard.limits.body).await?;
+    let payload = decompress(encoding, body.clone(), shard.limits.decompressed)?;
+    if json {
+        // JSON is taken as the protobuf it says: that is what the log
+        // holds, and what the request is counted by.
+        let payload = match crate::otlp_json::to_protobuf(signal, &payload) {
+            Ok(payload) => Bytes::from(payload),
+            Err(why) => {
+                shard.metrics.rejected.fetch_add(1, Relaxed);
+                return Ok(refused_json(StatusCode::BAD_REQUEST, &format!("the body is not an export request as JSON: {why}")));
+            }
+        };
+        take(shard, named.addressed(signal), payload.clone(), Encoding::Identity, payload).await?;
+        // An export response with nothing to say.
+        return Ok(respond(StatusCode::OK, "application/json", Bytes::from_static(b"{}")));
+    }
+    take(shard, named.addressed(signal), body, encoding, payload).await?;
+    // An empty ExportLogsServiceResponse encodes to zero bytes.
+    Ok(respond(StatusCode::OK, "application/x-protobuf", Bytes::new()))
+}
+
+fn grpc_response(status: u32, message: &'static str) -> Response<RespBody> {
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from(status));
+    if !message.is_empty() {
+        trailers.insert("grpc-message", HeaderValue::from_static(message));
+    }
+    // One length-prefixed, empty response message, then the status trailers.
+    let body = Full::new(Bytes::from_static(&[0, 0, 0, 0, 0])).with_trailers(std::future::ready(Some(Ok(trailers))));
+    let mut resp = Response::new(body.boxed());
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    resp
+}
+
+async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, signal: Signal) -> Response<RespBody> {
+    let encoding = req.headers().get("grpc-encoding").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let named = Named::of(req.headers());
+    let may = allowed(shard, req.headers().get(AUTHORIZATION), &named, signal);
+    let result: Result<(), Refusal> = async {
+        may?;
+        // The message plus its five-byte prefix.
+        let body = read_body(req, shard.limits.grpc_message + 5).await?;
+        if body.len() < 5 {
+            return Err(Refusal(StatusCode::BAD_REQUEST, "missing gRPC message"));
+        }
+        let compressed = body[0] == 1;
+        let len = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
+        if body.len() != 5 + len {
+            return Err(Refusal(StatusCode::BAD_REQUEST, "gRPC message length mismatch"));
+        }
+        let message = body.slice(5..);
+        // A set flag with no usable grpc-encoding cannot be decoded.
+        let encoding = if compressed { encoding_of(encoding.as_deref().or(Some("unknown")))? } else { Encoding::Identity };
+        let payload = decompress(encoding, message.clone(), shard.limits.grpc_message)?;
+        take(shard, named.addressed(signal), message, encoding, payload).await
+    }
+    .await;
+    match result {
+        Ok(()) => grpc_response(0, ""),
+        Err(Refusal(status, why)) => {
+            shard.metrics.rejected.fetch_add(1, Relaxed);
+            grpc_response(grpc_status(status), why)
+        }
+    }
+}
+
+async fn handle(req: Request<Incoming>, shard: Arc<Shard>) -> Result<Response<RespBody>, Infallible> {
+    // The endpoint says which kind of telemetry a request is. A server of
+    // one table has only its own kind's.
+    let posted = (req.method() == Method::POST).then(|| Signal::of_path(req.uri().path())).flatten();
+    let posted = posted.filter(|(signal, _)| shard.tables.is_some() || shard.own.shape.signal() == *signal);
+    let resp = match posted {
+        Some((signal, false)) => {
+            // A request sent as JSON is refused in JSON.
+            let json = req.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(is_json);
+            match ingest_http(req, &shard, signal).await {
+                Ok(resp) => resp,
+                Err(Refusal(status, why)) => {
+                    shard.metrics.rejected.fetch_add(1, Relaxed);
+                    match json {
+                        true => refused_json(status, why),
+                        false => refused(status, why),
+                    }
+                }
+            }
+        }
+        Some((signal, true)) => ingest_grpc(req, &shard, signal).await,
+        None => match (req.method(), req.uri().path()) {
+            (&Method::GET, "/stats") => {
+                let body = serde_json::to_vec(&shard.metrics.snapshot()).unwrap_or_default();
+                respond(StatusCode::OK, "application/json", body)
+            }
+            (&Method::GET, "/metrics") => {
+                let mut text = crate::metrics::prometheus(&shard.metrics.snapshot());
+                if let Some(tables) = &shard.tables {
+                    taken_text(&tables.taken.lock().expect("the tables' counters"), &mut text);
+                }
+                respond(StatusCode::OK, "text/plain; version=0.0.4", text)
+            }
+            (&Method::GET, "/heap") => respond(StatusCode::OK, "text/plain", crate::heap::sites(80)),
+            (&Method::GET, "/heap/allocator") => respond(StatusCode::OK, "application/json", crate::heap::allocator()),
+            // Only of a server started to be looked into.
+            (&Method::GET, "/heap/collect") if crate::heap::counting() => {
+                let (before, after) = crate::heap::collect();
+                respond(StatusCode::OK, "text/plain", format!("the allocator held {before} bytes, and after this thread let go {after}\n"))
+            }
+            (&Method::GET, "/healthz") => text(StatusCode::OK, "ok"),
+            // Alive is not ready: see [`Tables::make_ready`].
+            (&Method::GET, "/readyz") if shard.tables.as_ref().is_none_or(|tables| tables.ready.load(Relaxed)) => text(StatusCode::OK, "ok"),
+            (&Method::GET, "/readyz") => text(StatusCode::SERVICE_UNAVAILABLE, "waiting for the catalog"),
+            _ => text(StatusCode::NOT_FOUND, "not found"),
+        },
+    };
+    Ok(resp)
+}
+
+fn ingest_thread(
+    id: usize,
+    shard: Arc<Shard>,
+    mut conns: mpsc::UnboundedReceiver<std::net::TcpStream>,
+) -> Result<std::thread::JoinHandle<()>> {
+    Ok(std::thread::Builder::new().name(format!("ingest-{id}")).spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("ingest runtime");
+        rt.block_on(async move {
+            let ticker_shard = shard.clone();
+            let tick = (shard.max_segment_age / 4).max(Duration::from_millis(20));
+            let ticker = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(tick);
+                loop {
+                    interval.tick().await;
+                    ticker_shard.seal_if_old().await;
+                }
+            });
+
+            let mut server = auto::Builder::new(TokioExecutor::new());
+            server
+                .http2()
+                .initial_stream_window_size(8 << 20)
+                .initial_connection_window_size(32 << 20)
+                .max_frame_size(1 << 20);
+            // What tells the connections that the server is leaving, and
+            // what is closed once the last of them has ended.
+            let (leave, leaving) = watch::channel(false);
+            let (open, mut all_ended) = mpsc::channel::<()>(1);
+            while let Some(stream) = conns.recv().await {
+                let Ok(stream) = tokio::net::TcpStream::from_std(stream) else { continue };
+                let _ = stream.set_nodelay(true);
+                let shard = shard.clone();
+                let server = server.clone();
+                let (leaving, open) = (leaving.clone(), open.clone());
+                shard.metrics.connections.fetch_add(1, Relaxed);
+                tokio::spawn(async move {
+                    let (age, metrics) = (shard.max_connection_age.map(about), shard.metrics.clone());
+                    if serve_one(&server, stream, move |req| handle(req, shard.clone()), age, leaving).await {
+                        metrics.connections_aged.fetch_add(1, Relaxed);
+                    }
+                    drop(open);
+                });
+            }
+            // The acceptor has stopped. The connections are asked to end
+            // and the requests under way on them are answered, so that
+            // nothing is acknowledged after what is open has been handed
+            // over.
+            let _ = leave.send(true);
+            drop(open);
+            let _ = tokio::time::timeout(LEAVE, all_ended.recv()).await;
+            ticker.abort();
+            shard.seal_now().await;
+            // A segment that found the workers' queue full is on a task of
+            // its own, which this thread's end would take with it.
+            while shard.metrics.segments_handing.load(Relaxed) > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+    })?)
+}
+
+/// What a server has before it takes a connection: the engine of its own
+/// table, with what an earlier run left of it in the log given to it, the
+/// tables requests may name, and a shard for each ingest thread.
+fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc<Tables>>, Vec<Arc<Shard>>)> {
+    let log = match args.wal() {
+        Some(dir) => Some(crate::wal::log_name(dir)?),
+        None => None,
+    };
+    let shared = match args.tables_root.is_some() {
+        true => Some(Shared::new(&args.engine)?),
+        false => None,
+    };
+    let engine = Engine::start_shared(&args.engine, metrics.clone(), log, shared.as_ref())?;
+    let threads = args.ingest_threads.max(1);
+    let max_segments = if args.max_segments == 0 { threads * 2 + args.engine.workers } else { args.max_segments };
+    // A permit a MiB of what the segments hold.
+    let budget = (max_segments.max(threads) * args.segment_mb.max(1)).min(u32::MAX as usize >> 4);
+    let permits = Arc::new(Semaphore::new(budget));
+
+    // Replay what an earlier run acknowledged but did not commit, before
+    // taking new traffic.
+    if let Some(dir) = args.wal() {
+        replay(&engine, dir, args.engine.shape, metrics)?;
+    }
+    // One log writer thread an ingest thread, for the server's own log and
+    // for those of the tables its requests name.
+    let wal_threads: Vec<WalThread> = match args.wal() {
+        Some(_) => (0..threads).map(|id| WalThread::spawn(id, args.wal_sync, metrics.clone())).collect::<Result<_>>()?,
+        None => Vec::new(),
+    };
+    let tables = match (&args.tables_root, shared) {
+        (Some(root), Some(shared)) => {
+            let tables = Tables {
+                root: root.clone(),
+                template: args.engine.clone(),
+                wal: args.wal().map(|dir| (dir.clone(), args.wal_sync)),
+                wal_threads: wal_threads.clone(),
+                max: args.max_tables,
+                threads,
+                metrics: metrics.clone(),
+                shared,
+                open: Mutex::new(HashMap::new()),
+                taken: Default::default(),
+                idle: (args.table_idle_secs > 0.0).then(|| Duration::from_secs_f64(args.table_idle_secs)),
+                evict: Duration::from_secs_f64(args.table_evict_secs.max(0.0)),
+                make: args.new_tables,
+                asked: Default::default(),
+                told: Default::default(),
+                wake: std::sync::Condvar::new(),
+                closer: Default::default(),
+                ready: AtomicBool::new(false),
+            };
+            // With the catalog away no table can be opened: the server
+            // starts all the same, and opens them when it is back.
+            let reopened = match tables.reopen(true) {
+                Ok(()) => true,
+                Err(err) if crate::catalog::away(&err) => {
+                    eprintln!("the catalog is away, and the tables with rows left in the log are opened when it is back: {err:#}");
+                    false
+                }
+                Err(err) => return Err(err),
+            };
+            let tables = Arc::new(tables);
+            let weak = Arc::downgrade(&tables);
+            let closer = std::thread::Builder::new().name("tables-closer".into()).spawn(move || Tables::close_idle(weak))?;
+            *tables.closer.lock().expect("the closer of tables") = Some(closer);
+            let weak = Arc::downgrade(&tables);
+            std::thread::Builder::new().name("tables-ready".into()).spawn(move || Tables::make_ready(weak, reopened))?;
+            Some(tables)
+        }
+        _ => None,
+    };
+
+    let tokens = Tokens::named(args.tokens.as_deref())?;
+    // The table's namespace in the catalog, when it is kept in one.
+    let own_workspace = args.engine.catalog_table.as_deref().and_then(|name| name.split_once('.')).map_or(DEFAULT_WORKSPACE, |(namespace, _)| namespace).to_string();
+    let mut shards = Vec::with_capacity(threads);
+    for id in 0..threads {
+        let wal = match (args.wal(), wal_threads.get(id)) {
+            (Some(dir), Some(thread)) => Some(thread.writer(dir.join(format!("shard-{id:02}")))?),
+            _ => None,
+        };
+        let shard = Arc::new(Shard {
+            id,
+            own: Arc::new(Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender: engine.sender(), wal, closed: AtomicBool::new(false), used: Default::default(), shape: args.engine.shape, taken: Default::default() }),
+            own_nowhere: tables.is_some() && matches!(args.engine.sink, SinkSpec::Null),
+            tables: tables.clone(),
+            named: std::sync::Mutex::new(HashMap::new()),
+            permits: permits.clone(),
+            budget: budget as u32,
+            segment_bytes: args.segment_mb << 20,
+            max_segment_age: Duration::from_secs_f64(args.max_segment_age_secs),
+            limits: Limits {
+                body: args.max_body_mb << 20,
+                decompressed: args.max_decompressed_mb << 20,
+                grpc_message: args.max_grpc_message_mb << 20,
+            },
+            metrics: metrics.clone(),
+            tokens: tokens.clone(),
+            own_workspace: own_workspace.clone(),
+            max_connection_age: (args.max_connection_age_secs > 0.0).then(|| Duration::from_secs_f64(args.max_connection_age_secs)),
+            max_wait: (args.max_wait_secs > 0.0).then(|| Duration::from_secs_f64(args.max_wait_secs)),
+        });
+        shards.push(shard);
+    }
+    Ok((engine, tables, shards))
+}
+
+pub fn run_serve(mut args: ServeArgs) -> Result<()> {
+    // How much of the log may be behind rows not yet committed, where
+    // nobody said: half of the disk the log is on.
+    if let (None, Some(disk)) = (args.engine.max_uncommitted_mb, args.wal().and_then(|dir| crate::wal::disk_bytes(dir))) {
+        args.engine.max_uncommitted_mb = Some(((disk / 2) >> 20).max(1) as usize);
+    }
+    eprintln!(
+        "rows stored and not yet committed may have {} MiB of the log behind them",
+        args.engine.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB)
+    );
+    let metrics = Arc::new(Metrics::default());
+    let (engine, tables, shards) = begin(&args, &metrics)?;
+    let threads = shards.len();
+    let mut conn_txs = Vec::with_capacity(threads);
+    let mut handles = Vec::with_capacity(threads);
+    for (id, shard) in shards.into_iter().enumerate() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        conn_txs.push(tx);
+        handles.push(ingest_thread(id, shard, rx)?);
+    }
+
+    let stats_log = match &args.stats_log {
+        Some(path) => Some(std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?),
+        None => None,
+    };
+    let reporter = spawn_reporter(metrics.clone(), Duration::from_secs(1), stats_log);
+
+    let acceptor = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    acceptor.block_on(async {
+        let listener = TcpListener::bind(args.listen).await.with_context(|| format!("bind {}", args.listen))?;
+        eprintln!(
+            "siglake listening on {} ({threads} ingest threads, {} workers, wal {})",
+            args.listen,
+            args.engine.workers,
+            match args.wal() {
+                Some(dir) => format!("{} sync={:?}", dir.display(), args.wal_sync),
+                None => "off".to_string(),
+            }
+        );
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut next = 0usize;
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let Ok(stream) = stream.into_std() else { continue };
+                    let _ = conn_txs[next % threads].send(stream);
+                    next += 1;
+                }
+                _ = tokio::signal::ctrl_c() => break,
+                _ = sigterm.recv() => break,
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })?;
+
+    eprintln!("shutting down: sealing segments and flushing workers");
+    drop(conn_txs);
+    for h in handles {
+        let _ = h.join();
+    }
+    let named = tables.map(|tables| tables.shutdown());
+    engine.shutdown()?;
+    if let Some(named) = named {
+        named?;
+    }
+    reporter.store(true, Relaxed);
+    eprintln!("final: {}", serde_json::to_string(&metrics.snapshot())?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::Empty;
+
+    /// A server of one connection on a port of its own. It answers every
+    /// request after `think` and asks its sender to end the connection at
+    /// `age`. Gives its address, what tells it that the server is leaving,
+    /// and the task, which says whether it was age that ended the connection.
+    async fn one_connection(age: Option<Duration>, think: Duration) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<bool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (leave, leaving) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let server = auto::Builder::new(TokioExecutor::new());
+            let answer = move |_req: Request<Incoming>| async move {
+                tokio::time::sleep(think).await;
+                Ok::<_, Infallible>(text(StatusCode::OK, "ok"))
+            };
+            serve_one(&server, stream, answer, age, leaving).await
+        });
+        (addr, leave, task)
+    }
+
+    async fn http1(addr: SocketAddr) -> hyper::client::conn::http1::SendRequest<Empty<Bytes>> {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(conn);
+        sender
+    }
+
+    async fn http2(addr: SocketAddr) -> hyper::client::conn::http2::SendRequest<Empty<Bytes>> {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(conn);
+        sender
+    }
+
+    fn get(addr: SocketAddr) -> Request<Empty<Bytes>> {
+        Request::get(format!("http://{addr}/")).header("host", addr.to_string()).body(Empty::new()).unwrap()
+    }
+
+    #[derive(clap::Parser)]
+    struct Asked {
+        #[command(flatten)]
+        serve: ServeArgs,
+    }
+
+    /// A server as `flags` say, with one ingest thread, up to where it
+    /// would take connections.
+    fn begun(flags: &[&str]) -> (Arc<Metrics>, Engine, Option<Arc<Tables>>, Arc<Shard>) {
+        use clap::Parser;
+        let asked = Asked::parse_from(["serve", "--ingest-threads", "1", "--workers", "2", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1"].iter().chain(flags));
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
+        (metrics, engine, tables, shards.remove(0))
+    }
+
+    /// An export request of `rows` log records.
+    fn logs(rows: usize) -> Bytes {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue};
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+        use prost::Message;
+        let record = |n: usize| LogRecord {
+            time_unix_nano: 1_700_000_000_000_000_000 + n as u64,
+            body: Some(AnyValue { value: Some(any_value::Value::StringValue(format!("row {n}"))) }),
+            ..Default::default()
+        };
+        let scope = ScopeLogs { log_records: (0..rows).map(record).collect(), ..Default::default() };
+        let request = ExportLogsServiceRequest { resource_logs: vec![ResourceLogs { scope_logs: vec![scope], ..Default::default() }] };
+        Bytes::from(request.encode_to_vec())
+    }
+
+    /// What the shard answers to requests, each of so many rows and for the
+    /// table its header names, if it has one. What the shard holds at the
+    /// end goes to the workers.
+    fn give(shard: &Arc<Shard>, requests: &[(Option<&str>, usize)]) -> Vec<Result<(), StatusCode>> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut answers = Vec::new();
+            for (named, rows) in requests {
+                let header = named.map(|name| HeaderValue::from_str(name).unwrap());
+                let body = logs(*rows);
+                let answer = tokio::time::timeout(Duration::from_secs(30), take(shard, Addressed::logs(header.as_ref()), body.clone(), Encoding::Identity, body)).await.expect("an answer");
+                answers.push(answer.map_err(|Refusal(status, _)| status));
+            }
+            shard.seal_now().await;
+            answers
+        })
+    }
+
+    /// An export request of `rows` spans.
+    fn spans(rows: usize) -> Bytes {
+        use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+        use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+        use prost::Message;
+        let span = |n: usize| Span {
+            trace_id: vec![7; 16],
+            span_id: (n as u64 + 1).to_be_bytes().to_vec(),
+            name: format!("span {n}"),
+            start_time_unix_nano: 1_700_000_000_000_000_000 + n as u64,
+            end_time_unix_nano: 1_700_000_000_000_001_000 + n as u64,
+            ..Default::default()
+        };
+        let scope = ScopeSpans { spans: (0..rows).map(span).collect(), ..Default::default() };
+        let request = ExportTraceServiceRequest { resource_spans: vec![ResourceSpans { scope_spans: vec![scope], ..Default::default() }] };
+        Bytes::from(request.encode_to_vec())
+    }
+
+    /// An export request of `rows` data points of one gauge.
+    fn points(rows: usize) -> Bytes {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics};
+        use prost::Message;
+        let point = |n: usize| NumberDataPoint { time_unix_nano: 1_700_000_000_000_000_000 + n as u64, value: Some(number_data_point::Value::AsDouble(n as f64)), ..Default::default() };
+        let gauge = Metric { name: "queue.depth".into(), data: Some(metric::Data::Gauge(Gauge { data_points: (0..rows).map(point).collect() })), ..Default::default() };
+        let scope = ScopeMetrics { metrics: vec![gauge], ..Default::default() };
+        let request = ExportMetricsServiceRequest { resource_metrics: vec![ResourceMetrics { scope_metrics: vec![scope], ..Default::default() }] };
+        Bytes::from(request.encode_to_vec())
+    }
+
+    /// What the shard answers to one request of a kind of telemetry, for
+    /// the table or the workspace named.
+    fn send(rt: &tokio::runtime::Runtime, shard: &Arc<Shard>, signal: Signal, table: Option<&str>, workspace: Option<&str>, body: Bytes) -> Result<(), StatusCode> {
+        let header = |value: &str| HeaderValue::from_str(value).unwrap();
+        let (table, workspace) = (table.map(header), workspace.map(header));
+        let to = Addressed { signal, table: table.as_ref(), workspace: workspace.as_ref() };
+        let answer = rt.block_on(async { tokio::time::timeout(Duration::from_secs(30), take(shard, to, body.clone(), Encoding::Identity, body)).await.expect("an answer") });
+        answer.map_err(|Refusal(status, _)| status)
+    }
+
+    /// What the table at `dir` was made as.
+    fn made_at(dir: &std::path::Path) -> crate::iceberg::MadeAs {
+        let store = crate::sink::Store::open(&SinkSpec::Local(dir.to_path_buf()), "us-west-2").unwrap().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(crate::iceberg::Table::made_as(&store)).unwrap().expect("a table")
+    }
+
+    /// The rows of the table at `dir`, read from what it has committed.
+    fn rows_at(dir: &std::path::Path) -> Option<u64> {
+        rows_of(dir, crate::batch::Shape::Otel)
+    }
+
+    /// The same for a table of `shape`.
+    fn rows_of(dir: &std::path::Path, shape: crate::batch::Shape) -> Option<u64> {
+        let store = crate::sink::Store::open(&SinkSpec::Local(dir.to_path_buf()), "us-west-2").unwrap().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(crate::iceberg::read_snapshot(&store, shape)).unwrap().map(|snapshot| snapshot.rows)
+    }
+
+    fn scratch(what: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("siglake-server-test-{what}-{}", uuid::Uuid::now_v7().simple()))
+    }
+
+    #[test]
+    fn a_request_goes_to_the_table_its_header_names() {
+        let dir = scratch("named");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--max-tables", "2"]);
+        let answers = give(
+            &shard,
+            &[
+                (Some("logs"), 3),
+                (Some("acme.logs"), 7),
+                // The namespace `default` given is the same table as none given.
+                (Some("default.logs"), 2),
+                // The server's own table is nowhere: a request that names
+                // none is for the default workspace's table of its kind.
+                (None, 1),
+                (Some("Not-A-Name"), 1),
+                (Some("a.b.c"), 1),
+                // A third table is one more than the server may have
+                // open: its sender is told to send again.
+                (Some("other"), 1),
+            ],
+        );
+        assert_eq!(answers, vec![Ok(()), Ok(()), Ok(()), Ok(()), Err(StatusCode::BAD_REQUEST), Err(StatusCode::BAD_REQUEST), Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        assert_eq!(metrics.records_in.load(Relaxed), 13);
+        // And each log says which kind of telemetry is in it.
+        assert_eq!(log_kind(&wal.join("tables/acme.logs")), Some(Signal::Logs));
+        // Each table has a log of its own, under the server's.
+        assert!(wal.join("tables/default.logs/shard-00").is_dir());
+        assert!(wal.join("tables/acme.logs/shard-00").is_dir());
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/default/logs")), Some(6));
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(7));
+        assert!(!dir.join("root/default/other").exists());
+        // What was committed is not left in the logs.
+        let left = |table: &str| walkdir(&wal.join("tables").join(table)).into_iter().filter(|file| file.extension().is_some_and(|e| e == "wal")).count();
+        assert_eq!((left("default.logs"), left("acme.logs")), (0, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two servers given the same root, as two pods are, are each sent a
+    /// request for a table neither has met, at the same moment: one of them
+    /// makes the table and both write to it, and it holds the rows of both.
+    #[test]
+    fn two_servers_make_the_same_table_at_once() {
+        let dir = scratch("two");
+        let root = format!("file://{}", dir.join("root").display());
+        let together = Arc::new(std::sync::Barrier::new(2));
+        let server = |name: &'static str| {
+            let (root, wal, together) = (root.clone(), dir.join(name), together.clone());
+            std::thread::spawn(move || {
+                let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--writer", name]);
+                together.wait();
+                let answers = give(&shard, &[(Some("acme.logs"), 5), (Some("acme.more"), 3), (Some("acme.logs"), 2)]);
+                drop(shard);
+                tables.unwrap().shutdown().unwrap();
+                engine.shutdown().unwrap();
+                (answers, metrics.records_in.load(Relaxed))
+            })
+        };
+        for served in [server("pod-a"), server("pod-b")] {
+            let (answers, rows) = served.join().unwrap();
+            assert_eq!(answers, vec![Ok(()), Ok(()), Ok(())]);
+            assert_eq!(rows, 10);
+        }
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(14));
+        assert_eq!(rows_at(&dir.join("root/acme/more")), Some(6));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Waits until the server has closed `n` tables, and says how many it has.
+    fn closed(metrics: &Metrics, n: u64) -> u64 {
+        let began = Instant::now();
+        while metrics.tables_closed.load(Relaxed) < n && began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        metrics.tables_closed.load(Relaxed)
+    }
+
+    #[derive(clap::Parser)]
+    struct AskedToMake {
+        #[command(flatten)]
+        make: MakeTableArgs,
+    }
+
+    #[test]
+    fn a_server_writes_the_tables_made_ahead_and_makes_none_unless_told_to() {
+        use clap::Parser;
+        let dir = scratch("ahead");
+        let root = format!("file://{}", dir.join("root").display());
+        run_make_table(AskedToMake::parse_from(["make-table", "acme.logs", "--tables-root", &root]).make).unwrap();
+        // Made once more, it is left as it is.
+        run_make_table(AskedToMake::parse_from(["make-table", "acme.logs", "--tables-root", &root]).make).unwrap();
+        assert!(dir.join("root/acme/logs/metadata").is_dir());
+        assert!(run_make_table(AskedToMake::parse_from(["make-table", "Acme.logs", "--tables-root", &root]).make).is_err());
+        // One table open at most, so that a name that is no table's would
+        // have a table to take the place of.
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--max-tables", "1", "--table-idle-secs", "0", "--table-evict-secs", "0"]);
+        let answers = give(&shard, &[(Some("acme.logs"), 3), (Some("acme.lgos"), 2), (Some("other"), 1), (Some("acme.logs"), 4), (Some("acme.lgos"), 2)]);
+        assert_eq!(answers, vec![Ok(()), Err(StatusCode::NOT_FOUND), Err(StatusCode::NOT_FOUND), Ok(()), Err(StatusCode::NOT_FOUND)]);
+        // The table it writes gave way to none of them, and none was made.
+        assert_eq!((metrics.tables_open.load(Relaxed), metrics.tables_closed.load(Relaxed)), (1, 0));
+        assert_eq!(metrics.records_in.load(Relaxed), 7);
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(7));
+        assert!(!dir.join("root/acme/lgos").exists() && !dir.join("root/default").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[derive(clap::Parser)]
+    struct AskedForAWorkspace {
+        #[command(flatten)]
+        make: MakeWorkspaceArgs,
+    }
+
+    #[test]
+    fn one_server_takes_logs_spans_and_points_each_to_a_table_of_its_kind() {
+        use crate::batch::Shape;
+        use clap::Parser;
+        let dir = scratch("kinds");
+        let root = format!("file://{}", dir.join("root").display());
+        run_make_workspace(AskedForAWorkspace::parse_from(["make-workspace", "acme", "--tables-root", &root]).make).unwrap();
+        // A table of spans under a name of its own, with a list of indexes of its own.
+        let own = "time-buckets,group-counts,seg3,fields,minutes,keys";
+        run_make_table(AskedToMake::parse_from(["make-table", "acme.checkout_spans", "--tables-root", &root, "--shape", "traces", "--index", own]).make).unwrap();
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |signal, table, workspace, body| send(&rt, &shard, signal, table, workspace, body);
+        // One header for all three kinds: the endpoint says which table.
+        assert_eq!(send(Signal::Logs, None, Some("acme"), logs(5)), Ok(()));
+        assert_eq!(send(Signal::Traces, None, Some("acme"), spans(4)), Ok(()));
+        assert_eq!(send(Signal::Metrics, None, Some("acme"), points(3)), Ok(()));
+        assert_eq!(send(Signal::Traces, Some("acme.checkout_spans"), None, spans(2)), Ok(()));
+        // A table takes its own kind alone, whichever name it is asked for by.
+        assert_eq!(send(Signal::Logs, Some("acme.traces"), None, logs(1)), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(send(Signal::Metrics, Some("acme.checkout_spans"), None, points(1)), Err(StatusCode::BAD_REQUEST));
+        // Neither named: the default workspace, which nobody made. And a name that is none.
+        assert_eq!(send(Signal::Logs, None, None, logs(1)), Err(StatusCode::NOT_FOUND));
+        assert_eq!(send(Signal::Logs, None, Some("Acme"), logs(1)), Err(StatusCode::BAD_REQUEST));
+        rt.block_on(shard.seal_now());
+        assert_eq!(metrics.records_in.load(Relaxed), 14);
+        // Each table's own counters beside the server's sums: what it took,
+        // and nothing of what was refused.
+        let mut text = String::new();
+        taken_text(&tables.as_ref().unwrap().taken.lock().unwrap(), &mut text);
+        for (table, counter, value) in [("logs", "records_in", 5), ("traces", "records_in", 4), ("metrics", "records_in", 3), ("checkout_spans", "records_in", 2), ("traces", "requests", 1), ("logs", "requests", 1)] {
+            let line = format!("siglake_table_{counter}{{workspace=\"acme\",table=\"{table}\"}} {value}");
+            assert!(text.lines().any(|l| l == line), "{line} is not in\n{text}");
+        }
+        assert_eq!(text.lines().count(), 16);
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        let at = |table: &str| dir.join("root/acme").join(table);
+        assert_eq!(rows_of(&at("logs"), Shape::Otel), Some(5));
+        assert_eq!(rows_of(&at("traces"), Shape::Traces), Some(4));
+        assert_eq!(rows_of(&at("metrics"), Shape::Metrics), Some(3));
+        assert_eq!(rows_of(&at("checkout_spans"), Shape::Traces), Some(2));
+        // Each is as it was made: its kind, and the indexes its files hold.
+        assert_eq!(made_at(&at("checkout_spans")).index, Some(crate::index::IndexSet::asked(own).unwrap()));
+        assert_eq!((made_at(&at("logs")).shape, made_at(&at("traces")).shape, made_at(&at("metrics")).shape), (Shape::Otel, Shape::Traces, Shape::Metrics));
+        assert!(made_at(&at("metrics")).index.unwrap().record_attributes && !made_at(&at("logs")).index.unwrap().record_attributes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn with_tokens_a_request_is_taken_for_the_workspaces_its_token_may_send_to() {
+        let dir = scratch("tokens");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (root, file) = (format!("file://{}", dir.join("root").display()), dir.join("tokens.json"));
+        std::fs::write(&file, r#"{"tokens": [{"name": "acme", "token": "a-1", "send": ["acme"]}, {"name": "first", "token": "d-1", "send": ["default"], "ask": ["acme"]}]}"#).unwrap();
+        let (_metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--tokens", file.to_str().unwrap()]);
+        let may = |token: Option<&str>, table: Option<&str>, workspace: Option<&str>| {
+            let header = |value: &str| HeaderValue::from_str(value).unwrap();
+            let named = Named { table: table.map(header), workspace: workspace.map(header) };
+            let bearer = token.map(|token| header(&format!("Bearer {token}")));
+            allowed(&shard, bearer.as_ref(), &named, Signal::Logs).map_err(|Refusal(status, _)| status)
+        };
+        assert_eq!(may(Some("a-1"), None, Some("acme")), Ok(()));
+        assert_eq!(may(Some("a-1"), Some("acme.checkout_spans"), None), Ok(()));
+        // The table named is where the rows go, whatever workspace is named beside it.
+        assert_eq!(may(Some("a-1"), Some("other.logs"), Some("acme")), Err(StatusCode::FORBIDDEN));
+        assert_eq!(may(Some("a-1"), None, Some("other")), Err(StatusCode::FORBIDDEN));
+        // Neither named, or a table with no namespace: the default workspace.
+        assert_eq!(may(Some("a-1"), None, None), Err(StatusCode::FORBIDDEN));
+        assert_eq!(may(Some("a-1"), Some("logs"), None), Err(StatusCode::FORBIDDEN));
+        assert_eq!((may(Some("d-1"), None, None), may(Some("d-1"), Some("logs"), None)), (Ok(()), Ok(())));
+        // A token that may ask of a workspace may not send to it for that.
+        assert_eq!(may(Some("d-1"), None, Some("acme")), Err(StatusCode::FORBIDDEN));
+        assert_eq!((may(None, None, Some("acme")), may(Some("nobody's"), None, Some("acme"))), (Err(StatusCode::UNAUTHORIZED), Err(StatusCode::UNAUTHORIZED)));
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_table_made_by_its_first_request_is_of_the_kind_its_endpoint_takes() {
+        use crate::batch::Shape;
+        let dir = scratch("kinds-new");
+        let root = format!("file://{}", dir.join("root").display());
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables"]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = |signal, table, workspace, body| send(&rt, &shard, signal, table, workspace, body);
+        assert_eq!(send(Signal::Metrics, None, None, points(6)), Ok(()));
+        assert_eq!(send(Signal::Traces, None, Some("shop"), spans(2)), Ok(()));
+        assert_eq!(send(Signal::Logs, None, Some("shop"), logs(3)), Ok(()));
+        // The table made for spans takes no log records afterwards.
+        assert_eq!(send(Signal::Logs, Some("shop.traces"), None, logs(1)), Err(StatusCode::BAD_REQUEST));
+        rt.block_on(shard.seal_now());
+        assert_eq!(metrics.records_in.load(Relaxed), 11);
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_of(&dir.join("root/default/metrics"), Shape::Metrics), Some(6));
+        assert_eq!(rows_of(&dir.join("root/shop/traces"), Shape::Traces), Some(2));
+        assert_eq!(rows_of(&dir.join("root/shop/logs"), Shape::Otel), Some(3));
+        // Each with the indexes a table of its kind has by default.
+        assert!(made_at(&dir.join("root/default/metrics")).index.unwrap().record_attributes);
+        assert_eq!(made_at(&dir.join("root/shop/traces")).index, made_at(&dir.join("root/shop/logs")).index);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn attribute_values_are_in_the_index_by_default_as_the_shape_of_the_table_asks() {
+        use clap::Parser;
+        let of = |more: &[&str]| {
+            let mut words = vec!["make-table", "acme.t", "--tables-root", "file:///nowhere"];
+            words.extend_from_slice(more);
+            AskedToMake::parse_from(words).make.engine.index_set()
+        };
+        // Logs and spans: the resource's and the scope's. Data points: every attribute's.
+        let (logs, spans, points) = (of(&[]), of(&["--shape", "traces"]), of(&["--shape", "metrics"]));
+        assert!(logs.attributes && !logs.record_attributes);
+        assert!(spans.attributes && !spans.record_attributes);
+        assert!(points.attributes && points.record_attributes);
+        assert!(!of(&["--shape", "events"]).attributes);
+        // A list that is given is the whole of what is built.
+        let plain = of(&["--index", crate::engine::DEFAULT_INDEX]);
+        assert!(!plain.attributes && plain.seg3 && plain.keys);
+        assert_eq!(of(&["--index", "time-buckets,group-counts,seg3,positions,fields,minutes,keys,resource-attributes"]).to_string(), logs.to_string());
+    }
+
+    #[test]
+    fn a_table_no_request_names_is_closed_and_opened_again_when_one_does() {
+        let dir = scratch("idle");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--table-idle-secs", "0.3"]);
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 5), (Some("acme.more"), 2)]), vec![Ok(()), Ok(())]);
+        assert_eq!(metrics.tables_open.load(Relaxed), 2);
+        // No request for either: both are closed, with their rows in them
+        // and nothing left in their logs.
+        assert_eq!(closed(&metrics, 2), 2);
+        assert_eq!(metrics.tables_open.load(Relaxed), 0);
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(5));
+        assert_eq!(rows_at(&dir.join("root/acme/more")), Some(2));
+        assert!(!walkdir(&wal.join("tables")).iter().any(|file| file.extension().is_some_and(|e| e == "wal")));
+        // A request names one of them again: it is opened, and takes the rows.
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 3)]), vec![Ok(())]);
+        assert_eq!(metrics.tables_open.load(Relaxed), 1);
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(8));
+        assert_eq!(rows_at(&dir.join("root/acme/more")), Some(2));
+        assert_eq!(metrics.records_in.load(Relaxed), 10);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_whose_sender_goes_away_before_its_answer_is_counted_with_its_rows() {
+        let dir = scratch("gone");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()]);
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 5)]), vec![Ok(())]);
+        // The next is let go of where it waits for its rows to be in the
+        // log, as a request is whose connection has closed.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (header, body) = (HeaderValue::from_static("acme.logs"), logs(3));
+            let _ = tokio::time::timeout(Duration::ZERO, take(&shard, Addressed::logs(Some(&header)), body.clone(), Encoding::Identity, body)).await;
+            shard.seal_now().await;
+        });
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        // Its rows are in the table, and the server says it took them.
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(8));
+        assert_eq!((metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed)), (2, 8));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_waits_only_so_long_for_room_and_is_told_to_send_again() {
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--max-wait-secs", "0.2"]);
+        // All of the server's memory for requests is held, as it is while
+        // its workers cannot go on.
+        let held = shard.permits.clone().try_acquire_many_owned(shard.budget).unwrap();
+        let began = Instant::now();
+        assert_eq!(give(&shard, &[(None, 3)]), vec![Err(StatusCode::TOO_MANY_REQUESTS)]);
+        assert!(began.elapsed() >= Duration::from_millis(200) && began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!((metrics.refused_full.load(Relaxed), metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed)), (1, 0, 0));
+        // With room again the same request is taken, and nothing of the
+        // one refused is there.
+        drop(held);
+        assert_eq!(give(&shard, &[(None, 3)]), vec![Ok(())]);
+        assert_eq!((metrics.refused_full.load(Relaxed), metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed)), (1, 1, 3));
+        drop(shard);
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn what_is_refused_only_for_now_says_when_to_send_again_and_is_unavailable_over_grpc() {
+        // 429 from a server without room, 503 from one that cannot serve.
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
+            let said = refused(status, "send again");
+            assert_eq!((said.status(), said.headers().get("retry-after").map(|after| after.as_bytes())), (status, Some(&b"1"[..])));
+            assert_eq!(grpc_status(status), 14);
+        }
+        // What is refused for good says nothing of when.
+        for (status, over_grpc) in [(StatusCode::BAD_REQUEST, 3), (StatusCode::PAYLOAD_TOO_LARGE, 8), (StatusCode::NOT_FOUND, 5), (StatusCode::UNSUPPORTED_MEDIA_TYPE, 12), (StatusCode::UNAUTHORIZED, 16), (StatusCode::FORBIDDEN, 7)] {
+            let said = refused(status, "no");
+            assert_eq!((said.status(), said.headers().get("retry-after").is_none(), grpc_status(status)), (status, true, over_grpc));
+        }
+    }
+
+    #[test]
+    fn a_segment_reaches_the_workers_though_the_request_that_closed_it_has_gone() {
+        let (sender, queue) = SegmentSender::to_a_queue(1);
+        let lane = Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender, wal: None, closed: AtomicBool::new(false), used: Default::default(), shape: crate::batch::Shape::Otel, taken: Default::default() };
+        let memory = Arc::new(Semaphore::new(8));
+        let open = |id: u64, rows: usize| {
+            let payload = logs(rows);
+            Some(OpenSegment { id, bytes: payload.len(), payloads: vec![payload], records: rows as u64, created: Instant::now(), wal_path: None, logged: 0, permit: memory.clone().try_acquire_many_owned(1).unwrap(), room: PERMIT_BYTES })
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut st = lane.state.lock().await;
+            st.open = open(0, 1);
+            lane.seal(&mut st).await;
+            // The queue is full now. The request that closes the next
+            // segment waits for it, and is dropped where it waits.
+            st.open = open(1, 2);
+            assert!(tokio::time::timeout(Duration::from_millis(50), lane.seal(&mut st)).await.is_err());
+            assert!(st.open.is_none());
+            drop(st);
+            assert_eq!(queue.recv_async().await.unwrap().records, 1);
+            let after = tokio::time::timeout(Duration::from_secs(10), queue.recv_async()).await.expect("the segment whose request had gone").unwrap();
+            assert_eq!(after.records, 2);
+            // Its memory is given back by whoever decodes it, as any segment's.
+            drop(after);
+            assert_eq!(memory.available_permits(), 8);
+        });
+    }
+
+    #[test]
+    fn at_its_limit_the_table_longest_without_a_request_gives_way() {
+        let dir = scratch("room");
+        let root = format!("file://{}", dir.join("root").display());
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--max-tables", "2", "--table-idle-secs", "0", "--table-evict-secs", "0.3"]);
+        // A third table is one more than the server may have open.
+        assert_eq!(give(&shard, &[(Some("a"), 1), (Some("b"), 2), (Some("c"), 4)]), vec![Ok(()), Ok(()), Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        // Its sender sends again until a table gives way: that is a, which
+        // no request names, and not b, which one names each time.
+        let (began, mut times) = (Instant::now(), 0u64);
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            times += 1;
+            let answers = give(&shard, &[(Some("b"), 1), (Some("c"), 4)]);
+            assert_eq!(answers[0], Ok(()));
+            if answers[1] == Ok(()) {
+                break;
+            }
+            assert_eq!(answers[1], Err(StatusCode::SERVICE_UNAVAILABLE));
+            assert!(began.elapsed() < Duration::from_secs(30), "no table gave way");
+        }
+        assert!(times > 1, "a table gave way that had just had a request");
+        assert_eq!((metrics.tables_closed.load(Relaxed), metrics.tables_open.load(Relaxed)), (1, 2));
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/default/a")), Some(1));
+        assert_eq!(rows_at(&dir.join("root/default/b")), Some(2 + times));
+        assert_eq!(rows_at(&dir.join("root/default/c")), Some(4));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_whose_lane_was_closed_under_it_asks_for_the_table_again() {
+        let dir = scratch("under");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--table-idle-secs", "0.2"]);
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 3)]), vec![Ok(())]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let said = |answer: Result<bool, Refusal>| answer.map_err(|Refusal(status, _)| status);
+        let header = HeaderValue::from_static("acme.logs");
+        // A request that has found its lane and not reached it yet, as the
+        // table is closed for want of others.
+        let lane = rt.block_on(shard.lane(Addressed::logs(Some(&header)))).map_err(|Refusal(status, _)| status).unwrap();
+        let began = Instant::now();
+        while !lane.closed.load(Relaxed) {
+            assert!(began.elapsed() < Duration::from_secs(30), "the table was not closed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The lane takes nothing more, and the request is not counted.
+        let body = logs(4);
+        assert_eq!(said(rt.block_on(accept(&shard, &lane, body.clone(), Encoding::Identity, body.clone()))), Ok(false));
+        assert_eq!(metrics.records_in.load(Relaxed), 3);
+        drop(lane);
+        // Asked for again, the table is opened once it has been closed, and
+        // takes the rows.
+        assert_eq!(said(rt.block_on(take(&shard, Addressed::logs(Some(&header)), body.clone(), Encoding::Identity, body)).map(|()| true)), Ok(true));
+        rt.block_on(shard.seal_now());
+        assert_eq!(closed(&metrics, 1), 1);
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(7));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_server_of_one_table_takes_no_request_that_names_one() {
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal"]);
+        assert!(tables.is_none());
+        let answers = give(&shard, &[(None, 4), (Some("logs"), 1)]);
+        assert_eq!(answers, vec![Ok(()), Err(StatusCode::NOT_FOUND)]);
+        assert_eq!(metrics.records_in.load(Relaxed), 4);
+        drop(shard);
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn rows_left_in_the_log_of_a_named_table_reach_it_when_the_server_starts() {
+        let dir = scratch("left");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        // What a server that stopped at once would have left: a request
+        // acknowledged for the table acme.logs, in its log and nowhere else.
+        {
+            let writer = WalWriter::spawn(wal.join("tables/acme.logs/shard-00"), 0, WalSync::Data, Arc::new(Metrics::default())).unwrap();
+            writer.open_segment(0);
+            let seq = writer.append(0, logs(9), Encoding::Identity);
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(writer.wait_durable(seq)).unwrap();
+            writer.close_segment(0);
+        }
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()]);
+        // Nobody has named the table since the server started.
+        assert_eq!(metrics.records_in.load(Relaxed), 9);
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(9));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_that_finds_no_memory_for_its_segment_waits_for_it_with_nothing_held() {
+        // Room for one MiB of segments in all, and requests of more than
+        // half of one: the second does not fit beside the first, so the
+        // first goes to the workers as it is, and the second is taken when
+        // they have decoded it.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--no-wal", "--segment-mb", "1", "--max-segments", "1"]);
+        let rows = 30_000;
+        assert!(logs(rows).len() > 512 << 10 && logs(rows).len() < 1 << 20);
+        let answers = give(&shard, &[(None, rows), (None, rows), (None, rows)]);
+        assert_eq!(answers, vec![Ok(()), Ok(()), Ok(())]);
+        assert_eq!(metrics.records_in.load(Relaxed), 3 * rows as u64);
+        drop(shard);
+        engine.shutdown().unwrap();
+        assert_eq!(metrics.segments.load(Relaxed), 3);
+    }
+
+    /// Whether `closed` comes true within a second.
+    async fn soon(closed: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if closed() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connection_ends_at_its_age_with_what_is_under_way_answered() {
+        let (age, think) = (Some(Duration::from_millis(100)), Duration::from_millis(300));
+
+        // HTTP/1: the request under way when the age comes is answered, and
+        // the answer says that the connection ends with it.
+        let (addr, _leave, served) = one_connection(age, think).await;
+        let mut sender = http1(addr).await;
+        let resp = sender.send_request(get(addr)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("connection").map(|value| value.as_bytes()), Some(&b"close"[..]));
+        assert_eq!(&resp.into_body().collect().await.unwrap().to_bytes()[..], b"ok");
+        assert!(served.await.unwrap());
+        assert!(soon(|| sender.is_closed()).await);
+
+        // HTTP/2: the same, said with GOAWAY.
+        let (addr, _leave, served) = one_connection(age, think).await;
+        let mut sender = http2(addr).await;
+        let resp = sender.send_request(get(addr)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&resp.into_body().collect().await.unwrap().to_bytes()[..], b"ok");
+        assert!(served.await.unwrap());
+        assert!(soon(|| sender.is_closed()).await);
+
+        // One with nothing under way ends at its age too.
+        let (addr, _leave, served) = one_connection(age, Duration::ZERO).await;
+        let sender = http1(addr).await;
+        assert!(served.await.unwrap());
+        assert!(soon(|| sender.is_closed()).await);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connection_is_kept_until_its_age_or_until_the_server_leaves() {
+        // Short of its age it answers one request after another and says
+        // nothing of ending.
+        let (addr, leave, served) = one_connection(Some(Duration::from_secs(3600)), Duration::ZERO).await;
+        let mut sender = http1(addr).await;
+        for _ in 0..3 {
+            let resp = sender.send_request(get(addr)).await.unwrap();
+            assert_eq!((resp.status(), resp.headers().get("connection")), (StatusCode::OK, None));
+            resp.into_body().collect().await.unwrap();
+        }
+        assert!(!sender.is_closed() && !served.is_finished());
+        // The server told to stop, it ends, and not by its age.
+        leave.send(true).unwrap();
+        assert!(!served.await.unwrap());
+        assert!(soon(|| sender.is_closed()).await);
+
+        // With no age given it is the sender's to end.
+        let (addr, _leave, served) = one_connection(None, Duration::ZERO).await;
+        let mut sender = http2(addr).await;
+        let resp = sender.send_request(get(addr)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.into_body().collect().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!sender.is_closed() && !served.is_finished());
+        drop(sender);
+        assert!(!served.await.unwrap());
+    }
+
+    #[test]
+    fn a_request_sent_as_json_is_known_by_its_content_type_and_refused_in_json() {
+        for (content_type, json) in [
+            ("application/json", true),
+            ("application/json; charset=utf-8", true),
+            ("Application/JSON ;charset=UTF-8", true),
+            ("application/x-protobuf", false),
+            ("application/jsonl", false),
+            ("text/plain", false),
+            ("", false),
+        ] {
+            assert_eq!(is_json(content_type), json, "{content_type}");
+        }
+        assert_eq!(status_json(StatusCode::NOT_FOUND, "no table \"t\""), r#"{"code":5,"message":"no table \"t\""}"#);
+        let full = refused_json(StatusCode::TOO_MANY_REQUESTS, "no room");
+        assert_eq!((full.status(), full.headers()[CONTENT_TYPE].to_str().unwrap(), full.headers()["retry-after"].to_str().unwrap()), (StatusCode::TOO_MANY_REQUESTS, "application/json", "1"));
+        let unknown = refused_json(StatusCode::UNAUTHORIZED, "no token");
+        assert_eq!(unknown.headers()[WWW_AUTHENTICATE].to_str().unwrap(), "Bearer");
+        assert!(unknown.headers().get("retry-after").is_none());
+    }
+
+    #[test]
+    fn a_connections_age_is_taken_a_tenth_either_side() {
+        let age = Duration::from_secs(300);
+        let ages: Vec<Duration> = (0..200).map(|_| about(age)).collect();
+        assert!(ages.iter().all(|a| *a >= age.mul_f64(0.9) && *a <= age.mul_f64(1.1)), "{ages:?}");
+        assert!(ages.iter().any(|a| *a != ages[0]));
+    }
+}

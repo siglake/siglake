@@ -1,0 +1,3335 @@
+//! The logs table, as DataFusion sees it.
+//!
+//! A scan is planned in three steps. The table's manifests give the data
+//! files and the time each covers, which drops the files outside the query's
+//! time range. Each remaining file's index is asked which rows match the
+//! query's text questions. What is left for Parquet is those rows of those
+//! files, and when the query only counts, nothing at all: the index's answer
+//! is the count.
+//!
+//! Parquet reads a row group at a time, and each read waits on the store far
+//! longer than it works. So the scan is cut into row groups, each with its
+//! own rows to read, and they are dealt to many more streams than there are
+//! cores: what bounds a scan is how many reads are in the air at once.
+//!
+//! What DataFusion is told about each filter:
+//!
+//! * text questions the index answers exactly, comparisons of the time
+//!   column with a constant, and whether a column whose values the index
+//!   holds is or is not a given value: handled here, and not checked again;
+//! * a text question the index can only narrow (a phrase, a word too short
+//!   for it): the scan returns candidates and DataFusion checks each row;
+//! * a comparison of another plain column with a constant: given to the
+//!   Parquet reader to skip with, and checked again by DataFusion;
+//! * anything else: DataFusion's alone.
+//!
+//! A query that counts rows by columns whose values the index holds reads no
+//! rows at all: see [`LogsTable::count_by`] and `counts`.
+//!
+//! A query that keeps a few rows does not need every file. The files are in
+//! time order, each a short stretch of it, so the newest few are asked first
+//! and the rest only when those do not hold enough: for a query that takes
+//! any rows up to a limit, and for one that takes the rows with the latest
+//! times or the earliest, which `newest` hands to [`LogsTable::scan_rows`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use anyhow::Context;
+use arrow::array::{AsArray, RecordBatch, RecordBatchOptions, StringArray};
+use arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
+use async_trait::async_trait;
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{DFSchema, ScalarValue, Statistics};
+use datafusion::common::stats::Precision;
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::parquet::{ParquetAccessPlan, RowGroupAccess};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::datasource::TableType;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::expr::{Cast, InList, TryCast};
+use datafusion::logical_expr::{BinaryExpr, Expr, Operator, TableProviderFilterPushDown};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter::FilterExecBuilder;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
+use futures::StreamExt;
+use object_store::path::Path;
+use object_store::ObjectMeta;
+use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
+use parquet::file::statistics::Statistics as ParquetStatistics;
+use siglake::batch::{col, Shape};
+use siglake::index::{attribute_key, bool_text, double_text, int_text, minute_of, minute_value, severity_values, value_minute, Compare, FIELD_VALUE_MAX, MINUTE_FIELD, SEVERITY_FIELD};
+use siglake::sink::Store;
+
+use crate::index::{Bitmap, Indexes, Matched, Node};
+use crate::pack::{Overlays, PackAt, Packs, Tallied};
+use crate::parquet_io::{Factory, Footers};
+use crate::text::{Indexed, Text, ATTRIBUTE, FUNCTIONS};
+use crate::udf::literal_string;
+
+/// What each of `asks` gives, in their order, with at most `limit` of them
+/// in the air at once.
+///
+/// Not the stream's own `buffered`, which starts another only when the
+/// earliest still running has finished: of 800 files asked 256 at a time,
+/// each needing one request of the store, the answer then waits for the
+/// slowest request of four lots one after another. Here a slow one holds
+/// back nothing but itself.
+async fn in_order<T, F>(asks: impl futures::Stream<Item = F>, limit: usize) -> Result<Vec<T>>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let asks: Vec<F> = asks.collect().await;
+    let mut out: Vec<Option<T>> = Vec::with_capacity(asks.len());
+    out.resize_with(asks.len(), || None);
+    let mut waiting = asks.into_iter().enumerate();
+    let mut running = futures::stream::FuturesUnordered::new();
+    loop {
+        while running.len() < limit.max(1) {
+            let Some((n, ask)) = waiting.next() else { break };
+            running.push(Numbered { n, ask: Box::pin(ask) });
+        }
+        let Some((n, result)) = running.next().await else { break };
+        out[n] = Some(result?);
+    }
+    Ok(out.into_iter().flatten().collect())
+}
+
+/// A future and which of several it is.
+struct Numbered<F> {
+    n: usize,
+    ask: std::pin::Pin<Box<F>>,
+}
+
+impl<F: std::future::Future> std::future::Future for Numbered<F> {
+    type Output = (usize, F::Output);
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let n = self.n;
+        self.ask.as_mut().poll(cx).map(|out| (n, out))
+    }
+}
+
+fn df(err: anyhow::Error) -> DataFusionError {
+    // The catalog being away stays known for what it is: see
+    // `Unanswered::of`.
+    match siglake::catalog::away(&err) {
+        true => DataFusionError::External(Box::new(siglake::catalog::Away::said(format!("{err:#}")))),
+        // So does an index's part of an answer for which the questions
+        // under way left no room: the question is given up as one that
+        // would hold too much is.
+        false if err.chain().any(|cause| cause.is::<crate::held::NoRoom>()) => DataFusionError::ResourcesExhausted(format!("{err:#}")),
+        false => DataFusionError::External(err.into()),
+    }
+}
+
+/// A data file of the table and where its index is.
+#[derive(Debug, Clone)]
+struct File {
+    key: Path,
+    size: u64,
+    rows: u64,
+    min_ts_ns: i64,
+    max_ts_ns: i64,
+    index: Option<(Path, u64)>,
+}
+
+#[derive(Debug)]
+struct Loaded {
+    version: u64,
+    rows: u64,
+    files: Vec<File>,
+    /// The files came from the version's file list, not from its manifests.
+    listed: bool,
+    /// What the table says its files' indexes hold.
+    indexed: Indexed,
+    /// The table's term packs, as the table names them.
+    packs: Vec<PackAt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    /// Streams a scan reads its row groups in.
+    pub partitions: usize,
+    /// The room the reader's scans have for the row groups they are
+    /// reading, which a row group waits for. `None`: each is read as its
+    /// stream comes to it.
+    pub room: Option<Arc<crate::parquet_io::ScanRoom>>,
+    /// The bytes a row group's reader may keep of the columns a pushed
+    /// filter looked at ([`crate::Options::predicate_cache_bytes`]).
+    pub predicate_cache: Option<usize>,
+    /// Index files asked at once.
+    pub lookups: usize,
+    /// Take the table's files from the version's file list when it has one.
+    pub file_list: bool,
+    /// Answer a comparison of the severity number from the indexes of a
+    /// table that lists its rows by it.
+    pub severity: bool,
+    /// For a query that keeps the rows with the latest times or the
+    /// earliest, leave out the row groups whose times stop short of them.
+    pub row_group_times: bool,
+    /// For such a query, leave out of the row groups that are read the
+    /// pages whose times stop short of the rows it keeps.
+    pub page_times: bool,
+    /// Read a table for the first time from the file list its writer keeps
+    /// under a fixed name, one round of requests, when there is one.
+    pub first_list: bool,
+    /// Ask for the footers of a few files beside their indexes, when their
+    /// rows will be read.
+    pub footers_ahead: bool,
+    /// Ask the index of a file a time range cuts through which of its rows
+    /// lie in the range's minutes, where the indexes list rows by the
+    /// minute.
+    pub minute_ranges: bool,
+    /// Answer from the table's term packs where they hold a question's
+    /// terms, see [`crate::pack`].
+    pub term_packs: bool,
+    /// Count from the packs' tallies where they answer.
+    pub tallies: bool,
+    /// Open each index file with one request for the bytes the table says
+    /// hold its directory, where it says.
+    pub index_tails: bool,
+}
+
+/// A question that asks fewer files than this, or a smaller share of the
+/// table's than one in this many, asks the files themselves: a pack holds a
+/// term's rows for every file, and reading them for a few is the long way.
+/// The number is the one below which `siglake pack` gathers no pack.
+const PACK_FILES_MIN: usize = siglake::pack::FILES_LEAST;
+const PACK_FILES_SHARE: usize = 4;
+
+/// What scans have done since the process started.
+#[derive(Debug, Default)]
+pub struct ScanWork {
+    pub scans: AtomicU64,
+    pub files_in_range: AtomicU64,
+    pub files_asked: AtomicU64,
+    /// Files a time range cuts through whose indexes said which of their
+    /// rows lie in the range's minutes.
+    pub files_by_minute: AtomicU64,
+    pub files_to_read: AtomicU64,
+    pub row_groups_to_read: AtomicU64,
+    pub rows_from_index: AtomicU64,
+    pub rows_to_read: AtomicU64,
+    /// Row groups with rows the filters chose that were left unread because
+    /// their times stop short of the rows a query keeps.
+    pub row_groups_out_of_reach: AtomicU64,
+    /// Row groups of files a time range cuts through, with rows the filters
+    /// chose, whose times the range leaves out; and those it takes whole,
+    /// whose rows were counted or read with no check of their times.
+    pub row_groups_out_of_range: AtomicU64,
+    pub row_groups_in_range: AtomicU64,
+    /// Time a scan spent asking indexes, all its files together, and then
+    /// finding the row groups of the files it reads, which takes a footer.
+    pub lookups_ns: AtomicU64,
+    pub footers_ns: AtomicU64,
+    /// Versions of the table read after the first, as it changed.
+    pub versions_followed: AtomicU64,
+    /// Looks for a newer version that found none.
+    pub looks_in_vain: AtomicU64,
+}
+
+#[derive(Debug)]
+pub struct LogsTable {
+    store: Store,
+    /// The same store without the counting of a question's requests, for
+    /// following the table between questions.
+    plain: Store,
+    url: ObjectStoreUrl,
+    /// Whether the table holds log records or spans, and its columns.
+    shape: Shape,
+    schema: SchemaRef,
+    /// The version of the table questions are answered from, and a lock one
+    /// reader of a version holds at a time.
+    loaded: RwLock<Option<Arc<Loaded>>>,
+    reading: tokio::sync::Mutex<()>,
+    /// A look for the version after the one the table was first read at,
+    /// when that read did not look itself. See [`LogsTable::settle`].
+    unsettled: Mutex<Option<tokio::task::JoinHandle<anyhow::Result<bool>>>>,
+    pub indexes: Arc<Indexes>,
+    pub footers: Arc<Footers>,
+    pub packs: Arc<Packs>,
+    options: ScanOptions,
+    pub work: ScanWork,
+}
+
+impl LogsTable {
+    /// The table at `store`, whose object store DataFusion knows as `url`.
+    /// Nothing is read until the first query. `plain` is the same store as
+    /// the table is followed through, see [`LogsTable::follow`]. `shape`
+    /// says what the table holds: log records, or spans.
+    pub fn new(store: Store, plain: Store, url: ObjectStoreUrl, shape: Shape, indexes: Arc<Indexes>, footers: Arc<Footers>, packs: Arc<Packs>, options: ScanOptions) -> Self {
+        LogsTable { store, plain, url, shape, schema: read_schema(shape), loaded: RwLock::new(None), reading: tokio::sync::Mutex::new(()), unsettled: Mutex::new(None), indexes, footers, packs, options, work: ScanWork::default() }
+    }
+
+    /// What the table's term packs hold of each index file for `question`
+    /// counted by `by`, when `asked` files are to be asked and the packs
+    /// answer for it: see [`Packs::prepare`].
+    async fn through_packs(&self, loaded: &Loaded, question: &Node, by: &[String], need_rows: bool, asked: usize) -> Result<Option<Arc<Overlays>>> {
+        if !self.options.term_packs || loaded.packs.is_empty() || asked < PACK_FILES_MIN || asked * PACK_FILES_SHARE < loaded.files.len() {
+            return Ok(None);
+        }
+        let key_of = |path: &str| self.store.key(path);
+        let over = self.packs.prepare(self.store.store.as_ref(), &loaded.packs, key_of, loaded.indexed.positions, question, by, need_rows).await.map_err(df)?;
+        Ok(over.map(Arc::new))
+    }
+
+    /// Says of a file whether no term pack of the table was gathered from
+    /// it, as far as the table tells: it has fewer rows than any pack takes
+    /// files of. Such a file is asked itself, and at once, so that its
+    /// rounds of requests run beside the packs' and not after them. No file
+    /// is one when the packs are not asked, see [`LogsTable::through_packs`].
+    fn unpacked(&self, loaded: &Loaded, asked: usize) -> impl Fn(&File) -> bool {
+        let packed = self.options.term_packs && !loaded.packs.is_empty() && asked >= PACK_FILES_MIN && asked * PACK_FILES_SHARE >= loaded.files.len();
+        let least = if packed { loaded.packs.iter().map(|pack| pack.least).min().unwrap_or(0) } else { 0 };
+        move |file: &File| file.rows < least && file.index.is_some()
+    }
+
+    /// What the tallies of the table's term packs say of each index file
+    /// for `question` counted by `by`, when `asked` files are to be asked
+    /// for counts and the tallies answer: see [`Packs::tallied`].
+    async fn through_tallies(&self, loaded: &Loaded, question: &Node, by: &[String], asked: usize) -> Result<Option<Arc<Tallied>>> {
+        if !self.options.term_packs || !self.options.tallies || loaded.packs.is_empty() || asked < PACK_FILES_MIN || asked * PACK_FILES_SHARE < loaded.files.len() {
+            return Ok(None);
+        }
+        let key_of = |path: &str| self.store.key(path);
+        let tallied = self.packs.tallied(self.store.store.as_ref(), &loaded.packs, key_of, question, by).await.map_err(df)?;
+        Ok(tallied.map(Arc::new))
+    }
+
+    fn current(&self) -> Option<Arc<Loaded>> {
+        self.loaded.read().expect("the table's version").clone()
+    }
+
+    /// Read the table's newest version through `store`.
+    /// Read the table's newest version. `first` is the read of a server
+    /// that knows nothing of the table yet: one round of requests where the
+    /// table's writer keeps its newest file list under a fixed name. Says
+    /// with the version whether the version after it was looked for.
+    async fn read(&self, store: &Store, first: bool) -> anyhow::Result<(Arc<Loaded>, bool)> {
+        let (snapshot, looked) = match (self.options.file_list, first && self.options.first_list) {
+            (true, true) => match siglake::iceberg::read_snapshot_first(store, self.shape).await? {
+                Some((snapshot, looked)) => (Some(snapshot), looked),
+                None => (None, true),
+            },
+            (true, false) => (siglake::iceberg::read_snapshot(store, self.shape).await?, true),
+            (false, _) => (siglake::iceberg::read_snapshot_from_manifests(store, self.shape).await?, true),
+        };
+        let snapshot = snapshot.with_context(|| format!("there is no table at {}", self.store.url))?;
+        let root = self.store.url.trim_end_matches('/');
+        let key = |url: &str| -> anyhow::Result<Path> {
+            let relative = url.strip_prefix(root).with_context(|| format!("{url} is outside the table location"))?;
+            Ok(self.store.key(relative.trim_start_matches('/')))
+        };
+        let mut files = Vec::with_capacity(snapshot.files.len());
+        let mut tails = Vec::new();
+        for f in &snapshot.files {
+            let index = match &f.index {
+                Some(index) => {
+                    let at = key(&index.path)?;
+                    if index.tail > 0 && self.options.index_tails {
+                        tails.push((at.clone(), index.tail));
+                    }
+                    Some((at, index.size))
+                }
+                None => None,
+            };
+            files.push(File { key: key(&f.path)?, size: f.size, rows: f.rows, min_ts_ns: f.min_ts_ns, max_ts_ns: f.max_ts_ns, index });
+        }
+        self.indexes.tell_tails(tails);
+        // Newest first: a query for the latest rows meets them early.
+        files.sort_by_key(|f| std::cmp::Reverse(f.max_ts_ns));
+        let mut indexed = if snapshot.positions { Indexed::POSITIONS } else { Indexed::WORDS }.with_fields(&snapshot.fields).of_text(self.shape.text_column().0).of_key(self.shape.key_column().map(|(column, _)| column));
+        indexed.severity &= self.options.severity;
+        let packs = snapshot
+            .packs
+            .iter()
+            .map(|pack| Ok(PackAt { key: key(&pack.path)?, size: pack.size, tail: pack.tail, tally: pack.tally.map(|(offset, length)| offset..offset + length), least: pack.least }))
+            .collect::<anyhow::Result<Vec<PackAt>>>()?;
+        Ok((Arc::new(Loaded { version: snapshot.version, rows: snapshot.rows, files, listed: snapshot.listed, indexed, packs }), looked))
+    }
+
+    /// The version questions are answered from and the table's place in a
+    /// catalog, for a table that has been read and is kept in one: what
+    /// many tables are asked after at once with ([`crate::Engine::follow`]).
+    pub(crate) fn followed(&self) -> Option<(u64, &Arc<siglake::catalog::Pointer>)> {
+        Some((self.current()?.version, self.plain.pointer.as_ref()?))
+    }
+
+    /// Look whether the table has a version after the one questions are
+    /// answered from, and if it has, read the newest and answer from that
+    /// from now on. A question under way keeps the version it began with.
+    /// Does nothing for a table no question has read yet. Returns the
+    /// versions it went from and to.
+    ///
+    /// A look costs one request, for the metadata file the next commit
+    /// would write. What is kept of files the table no longer holds, their
+    /// footers and the directories of their indexes, is let go.
+    pub async fn follow(&self) -> anyhow::Result<Option<(u64, u64)>> {
+        let Some(held) = self.current() else { return Ok(None) };
+        if !siglake::iceberg::has_version(&self.plain, held.version + 1).await? {
+            // No newer version: unless this reader stood still for so long
+            // that upkeep has taken the next one out of the store, and then
+            // the one it holds is gone as well. Looked for now and then.
+            let looks = self.work.looks_in_vain.fetch_add(1, Relaxed) + 1;
+            if looks % 30 != 0 || siglake::iceberg::has_version(&self.plain, held.version).await? {
+                return Ok(None);
+            }
+        }
+        let _one = self.reading.lock().await;
+        let (loaded, _) = self.read(&self.plain, false).await?;
+        Ok(self.hold(loaded).map(|version| (held.version, version)))
+    }
+
+    /// Answer from `loaded` from now on, if it is a later version than the
+    /// one held, and let go of what is kept of files it no longer holds.
+    /// Returns its version if so.
+    fn hold(&self, loaded: Arc<Loaded>) -> Option<u64> {
+        if self.current().is_some_and(|held| loaded.version <= held.version) {
+            return None;
+        }
+        {
+            let data: HashSet<&Path> = loaded.files.iter().map(|file| &file.key).collect();
+            let indexes: HashSet<&Path> = loaded.files.iter().filter_map(|file| file.index.as_ref().map(|(key, _)| key)).collect();
+            self.footers.retain(|path| data.contains(path));
+            self.indexes.retain(|path| indexes.contains(path));
+            self.packs.retain(|path| loaded.packs.iter().any(|pack| pack.key == *path));
+        }
+        let version = loaded.version;
+        *self.loaded.write().expect("the table's version") = Some(loaded);
+        self.work.versions_followed.fetch_add(1, Relaxed);
+        Some(version)
+    }
+
+    /// Ask the table's store for an object that is not there, outside the
+    /// table: what a server does before it listens to know that it can
+    /// reach its store. The request fetches the credentials, finds the
+    /// store's addresses and leaves a connection open; nothing of the table
+    /// is asked for or learnt. Returns what the store said when it was
+    /// anything but that there is no such object.
+    pub async fn reach(&self) -> Option<String> {
+        use object_store::ObjectStoreExt;
+        match self.plain.store.head(&Path::from("siglake-query-reach")).await {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => None,
+            Err(err) => Some(err.to_string()),
+        }
+    }
+
+    /// Whether the table had moved on from the version it was first read
+    /// at. A first read takes the file list the table's writer keeps under
+    /// a fixed name, one round of requests, and that list can be a commit
+    /// behind: the version after it is looked for while the first question
+    /// is answered. If it is there, the newest version is read and held,
+    /// and the caller answers again. Nothing is asked once the look is taken.
+    pub async fn settle(&self) -> anyhow::Result<bool> {
+        let look = self.unsettled.lock().expect("the look for a later version").take();
+        let Some(look) = look else { return Ok(false) };
+        if !look.await.context("the look for a later version of the table")?? {
+            return Ok(false);
+        }
+        let _one = self.reading.lock().await;
+        let (loaded, _) = self.read(&self.plain, false).await?;
+        self.hold(loaded);
+        Ok(true)
+    }
+
+    async fn loaded(&self) -> Result<Arc<Loaded>> {
+        if let Some(loaded) = self.current() {
+            return Ok(loaded);
+        }
+        let _one = self.reading.lock().await;
+        if let Some(loaded) = self.current() {
+            return Ok(loaded);
+        }
+        let (loaded, looked) = self.read(&self.store, true).await.map_err(df)?;
+        if !looked {
+            // Looked for while the first question is answered, which asks
+            // what was found before it replies.
+            let (plain, next) = (self.plain.clone(), loaded.version + 1);
+            *self.unsettled.lock().expect("the look for a later version") = Some(tokio::spawn(async move { siglake::iceberg::has_version(&plain, next).await }));
+        }
+        *self.loaded.write().expect("the table's version") = Some(loaded.clone());
+        Ok(loaded)
+    }
+
+    /// Read the table's snapshot unless that is done. A query is planned
+    /// with what the table says its indexes hold, so this comes first.
+    pub async fn load(&self) -> Result<()> {
+        self.loaded().await.map(|_| ())
+    }
+
+    /// Whether the table's files came from its file list. `None` until the
+    /// table has been read.
+    pub fn listed(&self) -> Option<bool> {
+        self.current().map(|loaded| loaded.listed)
+    }
+
+    /// What the table's indexes hold, as far as is known: until the table
+    /// has been read, the least an index holds.
+    pub(crate) fn indexed(&self) -> Indexed {
+        self.current().map_or(Indexed::WORDS.of_text(self.shape.text_column().0).of_key(self.shape.key_column().map(|(column, _)| column)), |loaded| loaded.indexed)
+    }
+
+    /// The table's columns.
+    pub(crate) fn columns(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// Whether every row a scan returns is one `filter` holds for, and none
+    /// it holds for is left out: what [`LogsTable::answers`] says, and the
+    /// attributes besides, whose rows a scan finds and checks itself.
+    pub(crate) fn scans_exactly(&self, filter: &Expr) -> bool {
+        matches!(classify(filter, &self.schema, self.indexed()), Class::Text { exact: true, .. } | Class::Time(_))
+    }
+
+    /// Whether the table answers `filter` itself, so that no row it returns
+    /// or counts needs checking against it.
+    pub(crate) fn answers(&self, filter: &Expr) -> bool {
+        match classify(filter, &self.schema, self.indexed()) {
+            // An attribute is answered by a scan, which reads the rows its
+            // files' keys name: nothing that only counts terms answers it.
+            Class::Text { exact: true, node } => !node.has_attributes(),
+            Class::Time(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The table's metadata version, row count and file count, once read.
+    pub fn snapshot(&self) -> Option<(u64, u64, usize)> {
+        self.current().map(|l| (l.version, l.rows, l.files.len()))
+    }
+
+    fn column_index(&self, name: &str) -> usize {
+        self.schema.index_of(name).expect("a column of the logs table")
+    }
+
+    /// Nanoseconds to one unit of the time column, in which a footer gives a
+    /// row group's times.
+    fn time_unit_ns(&self) -> Option<i64> {
+        match self.schema.field(self.column_index(col::TIMESTAMP)).data_type() {
+            DataType::Timestamp(TimeUnit::Second, _) => Some(1_000_000_000),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => Some(1_000_000),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => Some(1_000),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Some(1),
+            _ => None,
+        }
+    }
+
+    /// Of each of `files` that lists its rows by value of `column`: the rows
+    /// that may hold, for each list of `keys`, one of its values. All the
+    /// files are asked at once.
+    async fn rows_by_key<'a>(&self, column: &'static str, files: impl Iterator<Item = &'a File>, keys: Vec<Vec<Vec<u8>>>) -> Result<HashMap<Path, Bitmap>> {
+        let lookups = self.options.lookups.max(1);
+        let keys = Arc::new(keys);
+        let indexed: Vec<(Path, (Path, u64))> = files.filter_map(|file| Some((file.key.clone(), file.index.clone()?))).collect();
+        let found: Vec<Option<(Path, Bitmap)>> = in_order(futures::stream::iter(indexed.into_iter().map(|(data, (key, size))| {
+            let (indexes, store, keys) = (self.indexes.clone(), self.store.store.clone(), keys.clone());
+            async move {
+                tokio::spawn(async move {
+                    let mut rows: Option<Bitmap> = None;
+                    for values in keys.iter() {
+                        let Some(held) = indexes.key_rows(store.as_ref(), &key, size, column, values).await? else { continue };
+                        match &mut rows {
+                            Some(rows) => rows.and(&held),
+                            None => rows = Some(held),
+                        }
+                    }
+                    anyhow::Ok(rows.map(|rows| (data, rows)))
+                })
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .map_err(df)
+            }
+        })), lookups)
+        .await?;
+        Ok(found.into_iter().flatten().collect())
+    }
+
+    /// Of each of `files`: the rows its keys list under one of `attributes`,
+    /// see [`Indexes::attribute_rows`], and `None` where they cannot say and
+    /// any row may hold one. All the files are asked at once.
+    async fn rows_by_attribute(&self, files: Vec<File>, attributes: Arc<Vec<(String, Vec<u8>)>>) -> Result<Vec<(File, Option<Bitmap>)>> {
+        let lookups = self.options.lookups.max(1);
+        in_order(futures::stream::iter(files.into_iter().map(|file| {
+            let (indexes, store, attributes) = (self.indexes.clone(), self.store.store.clone(), attributes.clone());
+            async move {
+                let Some((key, size)) = file.index.clone() else { return Ok((file, None)) };
+                let rows = tokio::spawn(async move { indexes.attribute_rows(store.as_ref(), &key, size, &attributes).await })
+                    .await
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .map_err(df)?;
+                Ok::<_, DataFusionError>((file, rows))
+            }
+        })), lookups)
+        .await
+    }
+
+    /// The row groups to read of each file, in the files' order: a file's
+    /// footer says where its row groups begin, and the index's answer is cut
+    /// there.
+    async fn units(&self, files: Vec<(File, Option<Bitmap>)>) -> Result<Vec<Unit>> {
+        Ok(self.placed_units(files, None).await?.0.into_iter().map(|(_, unit)| unit).collect())
+    }
+
+    /// Each of `units` with the pages of its times, where its file's footer
+    /// says them. The footers are held already: they gave the units.
+    async fn with_pages(&self, units: Vec<Unit>) -> Result<Vec<(Unit, Option<Pages>)>> {
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units {
+            let footer = self.footers.get(self.store.store.as_ref(), &unit.file.key, unit.file.size).await.with_context(|| format!("read the footer of {}", unit.file.key)).map_err(df)?;
+            let pages = Pages::of(&footer, unit.row_group);
+            out.push((unit, pages));
+        }
+        Ok(out)
+    }
+
+    /// The same for files a time range cuts through, each row group with
+    /// where its footer says it lies in the range `(range, the time
+    /// column's unit in nanoseconds, whether the rows are only counted)`.
+    /// A row group wholly outside the range is not returned: how many of
+    /// them hold chosen rows is, second. And only a row group that will be
+    /// read is given the rows to read of it: one wholly outside the range,
+    /// or wholly inside it when its rows are only counted, has its chosen
+    /// rows counted, so that a file of many days costs a question about one
+    /// of them that day's rows and not the file's. Such a unit says
+    /// [`RowGroupAccess::Skip`] and is for its count alone. Without a
+    /// range every row group is one the range ends within.
+    async fn placed_units(&self, files: Vec<(File, Option<Bitmap>)>, placing: Option<(TimeRange, i64, bool)>) -> Result<(Vec<(Place, Unit)>, u64)> {
+        let lookups = self.options.lookups.max(1);
+        let per_file: Vec<(Vec<(Place, Unit)>, u64)> = in_order(futures::stream::iter(files.into_iter().map(|(file, chosen)| {
+            let (footers, store) = (self.footers.clone(), self.store.store.clone());
+            async move {
+                tokio::spawn(async move {
+                    let footer = footers.get(store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
+                    let sizes: Vec<u64> = footer.row_groups().iter().map(|group| group.num_rows() as u64).collect();
+                    // Between which times each row group's rows lie, where its footer says.
+                    let time = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
+                    let times: Vec<Option<(i64, i64)>> = footer
+                        .row_groups()
+                        .iter()
+                        .map(|group| match time.and_then(|time| group.column(time).statistics()) {
+                            Some(ParquetStatistics::Int64(times)) => times.min_opt().copied().zip(times.max_opt().copied()),
+                            _ => None,
+                        })
+                        .collect();
+                    let places: Vec<Place> = times.iter().map(|times| times.zip(placing).map_or(Place::Cut, |(times, (range, unit_ns, _))| range.place(times, unit_ns))).collect();
+                    let counted: Vec<bool> = places.iter().map(|place| *place == Place::Outside || (*place == Place::Inside && placing.is_some_and(|(_, _, count_only)| count_only))).collect();
+                    let accesses = row_group_accesses(&sizes, chosen.as_ref(), &counted).with_context(|| format!("choose the rows of {}", file.key))?;
+                    let file = Arc::new(file);
+                    let mut outside = 0u64;
+                    let mut units: Vec<(Place, Unit)> = Vec::new();
+                    for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(_, (_, rows))| *rows > 0) {
+                        match places[row_group] {
+                            Place::Outside => outside += 1,
+                            place => units.push((place, Unit { file: file.clone(), row_groups: sizes.len(), row_group, access, rows, times: times[row_group] })),
+                        }
+                    }
+                    anyhow::Ok((units, outside))
+                })
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .map_err(df)
+            }
+        })), lookups)
+        .await?;
+        let outside = per_file.iter().map(|(_, outside)| outside).sum();
+        Ok((per_file.into_iter().flat_map(|(units, _)| units).collect(), outside))
+    }
+
+    /// A Parquet scan of `units`: each a row group, with the rows of it the
+    /// index chose. `known` is what is known of the rows it gives without
+    /// reading them ([`known`]), for a scan of every row of its files.
+    fn parquet(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>) -> Result<Arc<dyn ExecutionPlan>> {
+        let n_groups = self.options.partitions.clamp(1, units.len().max(1));
+        let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
+        // Dealt in turn, so the streams begin with the newest row groups and
+        // a file's row groups are read side by side.
+        for (i, unit) in units.into_iter().enumerate() {
+            let meta = ObjectMeta { location: unit.file.key.clone(), last_modified: Default::default(), size: unit.file.size, e_tag: None, version: None };
+            let mut plan = ParquetAccessPlan::new_none(unit.row_groups);
+            plan.set(unit.row_group, unit.access);
+            groups[i % n_groups].push(PartitionedFile::new_from_meta(meta).with_extension(plan));
+        }
+        // What reading a row group holds is told from the columns read: the
+        // ones wanted and the ones the predicate looks at.
+        let columns: Option<HashSet<String>> = projection.as_ref().map(|wanted| {
+            let mut columns: HashSet<String> = wanted.iter().map(|&at| self.schema.field(at).name().clone()).collect();
+            if let Some(predicate) = &predicate {
+                columns.extend(datafusion::physical_expr::utils::collect_columns(predicate).into_iter().map(|column| column.name().to_string()));
+            }
+            columns
+        });
+        let factory = Arc::new(Factory::new(self.store.store.clone(), self.footers.clone()).waiting_for(self.options.room.clone(), columns));
+        let mut source = ParquetSource::new(self.schema.clone()).with_parquet_file_reader_factory(factory).with_pushdown_filters(true).with_enable_page_index(true);
+        if let Some(bytes) = self.options.predicate_cache {
+            let mut told = source.table_parquet_options().clone();
+            told.global.max_predicate_cache_size = Some(bytes);
+            source = source.with_table_parquet_options(told);
+        }
+        if let Some(predicate) = predicate {
+            source = source.with_predicate(predicate);
+        }
+        let mut config = FileScanConfigBuilder::new(self.url.clone(), Arc::new(source))
+            .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+            .with_projection_indices(projection)?
+            .with_limit(limit);
+        if let Some(known) = known {
+            config = config.with_statistics(known);
+        }
+        Ok(DataSourceExec::from_data_source(config.build()))
+    }
+}
+
+/// What is known of `rows` rows without reading one of them, when they are
+/// every row of files whose times lie between `times`, the earliest and
+/// the latest in nanoseconds, and each of the two is a row's: how many
+/// they are, and the least and the greatest of the two columns that hold
+/// a row's time. A scan that says so lets a count, an earliest or a latest
+/// time asked of the whole table, alone or together, be answered when the
+/// question is planned and the scan never run (DataFusion's
+/// `AggregateStatistics`); the files' own figures are in the table's list
+/// of them. Asked together they were otherwise read from every row: 41
+/// seconds and 52 GB of a table of ten billion rows.
+fn known(schema: &Schema, rows: u64, times: (i64, i64)) -> Statistics {
+    let mut known = Statistics::new_unknown(schema);
+    known.num_rows = Precision::Exact(rows as usize);
+    for (index, field) in schema.fields().iter().enumerate() {
+        let of = |ns: i64| match (field.name().as_str(), field.data_type()) {
+            (col::TIMESTAMP_NS, DataType::Int64) => Some(ScalarValue::Int64(Some(ns))),
+            // As the writer makes them: a row's nanoseconds, rounded down.
+            (col::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, zone)) => Some(ScalarValue::TimestampMicrosecond(Some(ns.div_euclid(1000)), zone.clone())),
+            _ => None,
+        };
+        if let (Some(least), Some(greatest)) = (of(times.0), of(times.1)) {
+            let column = &mut known.column_statistics[index];
+            column.min_value = Precision::Exact(least);
+            column.max_value = Precision::Exact(greatest);
+            if !field.is_nullable() {
+                column.null_count = Precision::Exact(0);
+            }
+        }
+    }
+    known
+}
+
+impl LogsTable {
+    /// Of the files `cut` that a time range cuts through, each with the
+    /// rows its index chose, or none when nothing was asked of it: the
+    /// rows of those that lie in the minutes wholly inside the range,
+    /// added to `inside`, and the files that are still to be read for
+    /// their times, with the rows to read. A file is asked by its minutes
+    /// when the question is the range alone and only a count is wanted,
+    /// which the dictionary gives in the place of the file's times. With
+    /// rows chosen already, or rows to read, asking is a round of requests
+    /// more: the files' footers say which row groups the range ends within,
+    /// so how much of each file would be read for its times, and the
+    /// indexes are asked when that is likely to save more than the round
+    /// costs, see [`ByMinute::saves`].
+    async fn by_minute(&self, time: TimeRange, mut inside: Vec<(File, Option<Matched>)>, cut: Vec<(File, Option<Matched>)>, count_only: bool) -> Result<(Vec<(File, Option<Matched>)>, Vec<(File, Option<Matched>)>)> {
+        let mut kept: Vec<(File, Option<Matched>)> = Vec::with_capacity(cut.len());
+        let mut wanted: Vec<(File, Option<Bitmap>, ByMinute)> = Vec::new();
+        for (file, matched) in cut {
+            let chosen = matched.as_ref().map_or(file.rows, Matched::count);
+            let ask = ByMinute::of(time, &file).filter(|_| chosen > 0 && file.index.is_some());
+            match (ask, matched) {
+                (Some(ask), None) => wanted.push((file, None, ask)),
+                (Some(ask), Some(Matched::Rows(rows))) => wanted.push((file, Some(rows), ask)),
+                (_, matched) => kept.push((file, matched)),
+            }
+        }
+        let counting = count_only && wanted.iter().all(|(_, chosen, _)| chosen.is_none());
+        let asked = if counting {
+            wanted
+        } else {
+            let unit_ns = self.time_unit_ns().filter(|_| self.options.row_group_times);
+            let pages: Vec<u64> = futures::future::try_join_all(wanted.iter().map(|(file, chosen, _)| async move {
+                let footer = self.footers.get(self.store.store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key)).map_err(df)?;
+                let column = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
+                let groups: Vec<(u64, Place)> = footer
+                    .row_groups()
+                    .iter()
+                    .map(|group| {
+                        let times = match column.and_then(|column| group.column(column).statistics()) {
+                            Some(ParquetStatistics::Int64(times)) => times.min_opt().copied().zip(times.max_opt().copied()),
+                            _ => None,
+                        };
+                        (group.num_rows() as u64, times.zip(unit_ns).map_or(Place::Cut, |(times, unit_ns)| time.place(times, unit_ns)))
+                    })
+                    .collect();
+                Ok::<_, DataFusionError>(cut_pages(&groups, chosen.as_ref()))
+            }))
+            .await?;
+            let saves: Vec<u64> = wanted.iter().zip(&pages).map(|((file, chosen, ask), pages)| ask.saves(file, chosen.as_ref().map_or(file.rows, Bitmap::count), *pages, !count_only)).collect();
+            let worth = saves.iter().sum::<u64>() >= ROUND_BYTES;
+            let mut asked = Vec::new();
+            for ((file, chosen, ask), saves) in wanted.into_iter().zip(saves) {
+                if worth && saves > 0 {
+                    asked.push((file, chosen, ask));
+                } else {
+                    kept.push((file, chosen.map(Matched::Rows)));
+                }
+            }
+            asked
+        };
+        let mut asked = asked;
+        if asked.is_empty() {
+            return Ok((inside, kept));
+        }
+        self.work.files_by_minute.fetch_add(asked.len() as u64, Relaxed);
+        // Each file's questions: the rows that are sure, which a count
+        // will do for when nothing else chose rows and none are read, and
+        // the rows of the minutes at the range's ends.
+        let mut asks: Vec<(usize, bool, Node, bool)> = Vec::new();
+        for (i, (_, chosen, ask)) in asked.iter_mut().enumerate() {
+            let counting = chosen.is_none() && count_only;
+            if let Some(node) = ask.sure.take() {
+                asks.push((i, false, node, !counting));
+            }
+            if let Some(node) = ask.edge.take() {
+                asks.push((i, true, node, true));
+            }
+        }
+        let answers = in_order(
+            futures::stream::iter(asks.into_iter().map(|(i, edge, node, need_rows)| {
+                let (indexes, store, index, name) = (self.indexes.clone(), self.store.store.clone(), asked[i].0.index.clone(), asked[i].0.key.clone());
+                async move {
+                    let (key, size) = index.with_context(|| format!("{name} has no index file")).map_err(df)?;
+                    let matched = tokio::spawn(async move { indexes.ask(store.as_ref(), &key, size, &node, need_rows).await })
+                        .await
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?
+                        .map_err(df)?;
+                    if need_rows && !matches!(matched, Matched::Rows(_)) {
+                        return Err(DataFusionError::Internal(format!("the index of {name} was asked for rows and gave a count")));
+                    }
+                    Ok::<_, DataFusionError>((i, edge, matched))
+                }
+            })),
+            self.options.lookups.max(1),
+        )
+        .await?;
+        let mut parts: Vec<[Option<Matched>; 2]> = asked.iter().map(|_| [None, None]).collect();
+        for (i, edge, matched) in answers {
+            parts[i][usize::from(edge)] = Some(matched);
+        }
+        for ((file, chosen, _), [sure, edge]) in asked.into_iter().zip(parts) {
+            // Of the rows the question chose, where it chose any.
+            let of_chosen = |matched: Matched| match (matched, &chosen) {
+                (Matched::Rows(mut rows), Some(chosen)) => {
+                    rows.and(chosen);
+                    Matched::Rows(rows)
+                }
+                (matched, _) => matched,
+            };
+            if let Some(sure) = sure.map(&of_chosen).filter(|sure| sure.count() > 0) {
+                inside.push((file.clone(), Some(sure)));
+            }
+            if let Some(edge) = edge.map(&of_chosen).filter(|edge| edge.count() > 0) {
+                kept.push((file, Some(edge)));
+            }
+        }
+        Ok((inside, kept))
+    }
+
+    /// A plan that reads the columns `wanted` of the chosen rows of `files`
+    /// and returns those of them that pass `time_filters`: the time is read
+    /// with the wanted columns, the rows in range are kept, and it is dropped
+    /// again. `column_filters` let the reader skip, and are not checked.
+    async fn read_checked(&self, state: &dyn Session, files: Vec<(File, Option<Bitmap>)>, wanted: Vec<usize>, time_filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
+        self.work.files_to_read.fetch_add(files.len() as u64, Relaxed);
+        let units = self.units(files).await?;
+        self.read_units_checked(state, units, wanted, time_filters, column_filters)
+    }
+
+    /// A scan of `units` that returns, of their chosen rows, the ones every
+    /// one of `filters` holds for, with the columns `wanted`: the filters
+    /// are ones DataFusion was told are taken care of.
+    fn read_units_holding(&self, state: &dyn Session, units: Vec<Unit>, wanted: Vec<usize>, filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
+        self.work.row_groups_to_read.fetch_add(units.len() as u64, Relaxed);
+        self.work.rows_to_read.fetch_add(units.iter().map(|unit| unit.rows).sum::<u64>(), Relaxed);
+        let table_schema = DFSchema::try_from(self.schema.clone())?;
+        // What the filters look at is read with what is wanted.
+        let mut read = wanted.clone();
+        for filter in filters {
+            for column in filter.column_refs() {
+                let at = self.schema.index_of(&column.name)?;
+                if !read.contains(&at) {
+                    read.push(at);
+                }
+            }
+        }
+        let scan = self.parquet(units, Some(read.clone()), physical(state, column_filters, &table_schema)?, None, None)?;
+        let read_schema = DFSchema::try_from(Arc::new(self.schema.project(&read)?))?;
+        let Some(holds) = physical(state, filters, &read_schema)? else { return Ok(scan) };
+        let filter = FilterExecBuilder::new(holds, scan).apply_projection(Some((0..wanted.len()).collect()))?.build()?;
+        Ok(Arc::new(filter))
+    }
+
+    /// [`LogsTable::read_checked`] of row groups already found.
+    fn read_units_checked(&self, state: &dyn Session, units: Vec<Unit>, wanted: Vec<usize>, time_filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
+        self.work.row_groups_to_read.fetch_add(units.len() as u64, Relaxed);
+        self.work.rows_to_read.fetch_add(units.iter().map(|unit| unit.rows).sum::<u64>(), Relaxed);
+        let table_schema = DFSchema::try_from(self.schema.clone())?;
+        if time_filters.is_empty() {
+            return self.parquet(units, Some(wanted), physical(state, column_filters, &table_schema)?, None, None);
+        }
+        let ts = self.column_index(col::TIMESTAMP);
+        let mut read = wanted.clone();
+        if !read.contains(&ts) {
+            read.push(ts);
+        }
+        let both: Vec<Expr> = time_filters.iter().chain(column_filters).cloned().collect();
+        let scan = self.parquet(units, Some(read.clone()), physical(state, &both, &table_schema)?, None, None)?;
+        let read_schema = DFSchema::try_from(Arc::new(self.schema.project(&read)?))?;
+        let in_range = physical(state, time_filters, &read_schema)?.expect("there are time filters");
+        let filter = FilterExecBuilder::new(in_range, scan).apply_projection(Some((0..wanted.len()).collect()))?.build()?;
+        Ok(Arc::new(filter))
+    }
+
+    /// How many of the rows `filters` choose hold each value of `columns`,
+    /// or each pair of values of two: the answer to a query that groups by
+    /// those columns and counts. Every filter must be one the table answers
+    /// (see [`LogsTable::answers`]), and the table's indexes must hold the
+    /// values of each column.
+    ///
+    /// Each file's index lists the rows of every value, so a file is counted
+    /// without reading a row of it. Two kinds of file are read instead, the
+    /// columns of their chosen rows only: one whose index cannot say (a value
+    /// too long to be a term), and one the time range cuts through, since
+    /// the index does not know the time of a row.
+    pub(crate) async fn count_by(&self, state: &dyn Session, columns: &[String], filters: &[Expr]) -> Result<HashMap<Vec<String>, u64>> {
+        let wanted: Vec<usize> = columns.iter().map(|name| self.column_index(name)).collect();
+        self.count_by_terms::<ValueTally>(state, columns, filters, wanted).await
+    }
+
+    /// How many of the rows `filters` choose fall in each minute, counted
+    /// from 1970: the answer to a query that groups by the time cut to
+    /// minutes, or to a whole number of them, and counts. As
+    /// [`LogsTable::count_by`], with the minutes the indexes list rows under
+    /// in the place of a column's values; a file that is read is read for
+    /// its times.
+    pub(crate) async fn count_by_minute(&self, state: &dyn Session, filters: &[Expr]) -> Result<BTreeMap<i64, u64>> {
+        let by = [MINUTE_FIELD.to_string()];
+        let counted = self.count_by_terms::<MinuteTally>(state, &by, filters, vec![self.column_index(col::TIMESTAMP)]).await?;
+        let mut minutes: BTreeMap<i64, u64> = BTreeMap::new();
+        for (value, rows) in counted {
+            let minute = value.first().and_then(|value| value_minute(value)).ok_or_else(|| DataFusionError::Internal(format!("an index lists rows under {value:?}, which is not a minute")))?;
+            *minutes.entry(minute).or_default() += rows;
+        }
+        Ok(minutes)
+    }
+
+    /// [`LogsTable::count_by`] for `columns` as the indexes name them. A
+    /// file that has to be read is read for the columns `wanted`, and its
+    /// rows are counted into a `T` by each task that reads some of them.
+    async fn count_by_terms<T: Tally>(
+        &self,
+        state: &dyn Session,
+        columns: &[String],
+        filters: &[Expr],
+        wanted: Vec<usize>,
+    ) -> Result<HashMap<Vec<String>, u64>> {
+        let loaded = self.loaded().await?;
+        self.work.scans.fetch_add(1, Relaxed);
+        let mut questions: Vec<Node> = Vec::new();
+        let mut time = TimeRange::ALL;
+        let mut time_filters: Vec<Expr> = Vec::new();
+        for filter in filters {
+            match classify(filter, &self.schema, loaded.indexed) {
+                Class::Text { node, exact: true } => questions.push(node),
+                Class::Time(range) => {
+                    time = time.and(range);
+                    time_filters.push(time_filter(filter, &self.schema));
+                }
+                _ => return Err(DataFusionError::Internal(format!("the table does not answer {filter} by itself"))),
+            }
+        }
+        let question = Arc::new(Node::And(questions).simplify());
+        let (mut inside, mut cut): (Vec<File>, Vec<File>) = (Vec::new(), Vec::new());
+        for file in loaded.files.iter().filter(|f| time.overlaps(f)) {
+            if time.holds(file) { &mut inside } else { &mut cut }.push(file.clone());
+        }
+        self.work.files_in_range.fetch_add((inside.len() + cut.len()) as u64, Relaxed);
+        self.work.files_asked.fetch_add((inside.len() + if *question == Node::True { 0 } else { cut.len() }) as u64, Relaxed);
+        let lookups = self.options.lookups.max(1);
+        let no_index = |file: &File| df(anyhow::anyhow!("{} has no index file: the table was written without --index seg2", file.key));
+        let spawned = |e: tokio::task::JoinError| DataFusionError::External(Box::new(e));
+
+        // A file inside the time range is asked for its counts.
+        let asking = Instant::now();
+        // Through the table's term packs, where they hold what the question
+        // needs: then no index file is read.
+        let asked = inside.len() + if *question == Node::True { 0 } else { cut.len() };
+        // The packs' tallies count the files inside the time range without
+        // a row read, where they answer. The terms' rows are then wanted
+        // only for the files the range cuts through.
+        // A file no pack was gathered from is asked itself, beside the
+        // packs and not after them.
+        let n_inside = inside.len();
+        let unpacked = self.unpacked(&loaded, asked);
+        let (early_inside, inside): (Vec<File>, Vec<File>) = inside.into_iter().partition(|file| unpacked(file));
+        let (early_cut, cut): (Vec<File>, Vec<File>) = cut.into_iter().partition(|file| unpacked(file));
+        let no_cut = cut.is_empty();
+        let through = async {
+            let tallied = self.through_tallies(&loaded, &question, columns, n_inside).await?;
+            let over = match tallied.is_some() && (no_cut || *question == Node::True) {
+                true => None,
+                false => self.through_packs(&loaded, &question, columns, true, asked).await?,
+            };
+            Ok::<_, DataFusionError>((tallied, over))
+        };
+        let count_inside = |files: Vec<File>, over: Option<Arc<Overlays>>, tallied: Option<Arc<Tallied>>| {
+            let (question, this) = (&question, self);
+            in_order(futures::stream::iter(files.into_iter().map(move |file| {
+            let (question, indexes, store, columns, over, tallied) = (question.clone(), this.indexes.clone(), this.store.store.clone(), columns.to_vec(), over.clone(), tallied.clone());
+            async move {
+                let Some((key, size)) = file.index.clone() else {
+                    // Every row of a file without an index can still be read.
+                    if *question != Node::True {
+                        return Err(no_index(&file));
+                    }
+                    let rows = file.rows;
+                    return Ok((file, Matched::Count(rows), None));
+                };
+                if let Some((rows, Some(counts))) = tallied.and_then(|tallied| tallied.of(&key)) {
+                    return Ok((file, Matched::Count(rows), Some(counts)));
+                }
+                let through = over.and_then(|over| over.of(&key));
+                let (matched, counts) = tokio::spawn(async move { indexes.count_by_over(store.as_ref(), &key, size, &question, &columns, through.as_deref()).await }).await.map_err(spawned)?.map_err(df)?;
+                Ok::<_, DataFusionError>((file, matched, counts))
+            }
+            })), lookups)
+        };
+        // One the range cuts through, for the rows the question chooses.
+        let ask_cut = |files: Vec<File>, over: Option<Arc<Overlays>>| {
+            let (question, this) = (&question, self);
+            in_order(futures::stream::iter(files.into_iter().map(move |file| {
+            let (question, indexes, store, over) = (question.clone(), this.indexes.clone(), this.store.store.clone(), over.clone());
+            async move {
+                if *question == Node::True {
+                    let rows = file.rows;
+                    return Ok((file, Matched::Count(rows)));
+                }
+                let (key, size) = file.index.clone().ok_or_else(|| no_index(&file))?;
+                let through = over.and_then(|over| over.of(&key));
+                let matched = tokio::spawn(async move { indexes.ask_over(store.as_ref(), &key, size, &question, true, through.as_deref()).await }).await.map_err(spawned)?.map_err(df)?;
+                Ok::<_, DataFusionError>((file, matched))
+            }
+            })), lookups)
+        };
+        let (through, early_inside, early_cut) = futures::join!(through, count_inside(early_inside, None, None), ask_cut(early_cut, None));
+        let (tallied, over) = through?;
+        let (mut counted, mut cut_asked) = (early_inside?, early_cut?);
+        counted.extend(count_inside(inside, over.clone(), tallied).await?);
+        cut_asked.extend(ask_cut(cut, over).await?);
+        let cut = cut_asked;
+        self.work.lookups_ns.fetch_add(asking.elapsed().as_nanos() as u64, Relaxed);
+
+        // With rows wanted, a count stands for every row of the file.
+        let to_read = |file: File, matched: Matched| match matched {
+            Matched::Rows(rows) => (rows.count() > 0).then_some((file, Some(rows))),
+            Matched::Count(rows) => (rows > 0).then_some((file, None)),
+        };
+        let mut totals: HashMap<Vec<String>, u64> = HashMap::new();
+        let mut unsaid: Vec<(File, Option<Bitmap>)> = Vec::new();
+        let mut from_index = 0u64;
+        for (file, matched, counts) in counted {
+            match counts {
+                Some(counts) => {
+                    for (values, rows) in counts {
+                        *totals.entry(values).or_default() += rows;
+                        from_index += rows;
+                    }
+                }
+                None => unsaid.extend(to_read(file, matched)),
+            }
+        }
+        self.work.rows_from_index.fetch_add(from_index, Relaxed);
+        let cut: Vec<(File, Option<Bitmap>)> = cut.into_iter().filter_map(|(file, matched)| to_read(file, matched)).collect();
+        let unchecked: &[Expr] = &[];
+        for (files, time_filters) in [(unsaid, unchecked), (cut, time_filters.as_slice())] {
+            if files.is_empty() {
+                continue;
+            }
+            let plan = self.read_checked(state, files, wanted.clone(), time_filters, &[]).await?;
+            // The plan's streams are counted as their rows arrive, by twice
+            // as many tasks as the session has processors for, each with
+            // the streams dealt to it: no rows are held, and the counting
+            // is spread over the processors as the reading is. A task for
+            // every stream spreads it best and is fastest where the values
+            // are few; where they are many, every task holds most of them,
+            // and fewer tasks are faster. Measured at 16, 32, 64 and 128 on
+            // sixteen processors: two a processor loses least either way.
+            let streams = datafusion::physical_plan::ExecutionPlanProperties::output_partitioning(&plan).partition_count();
+            let tasks = (2 * state.config().target_partitions()).clamp(1, streams.max(1));
+            let mut dealt: Vec<Vec<SendableRecordBatchStream>> = (0..tasks).map(|_| Vec::new()).collect();
+            for partition in 0..streams {
+                dealt[partition % tasks].push(plan.execute(partition, state.task_ctx())?);
+            }
+            let mut counting = tokio::task::JoinSet::new();
+            for streams in dealt {
+                counting.spawn(async move {
+                    let mut tally = T::default();
+                    let mut rows = futures::stream::select_all(streams);
+                    while let Some(batch) = rows.next().await {
+                        tally.add(&batch?)?;
+                    }
+                    Ok::<_, DataFusionError>(tally)
+                });
+            }
+            while let Some(tally) = counting.join_next().await {
+                tally.map_err(spawned)??.into_totals(&mut totals)?;
+            }
+        }
+        Ok(totals)
+    }
+}
+
+/// `filters` joined by and, as an expression over rows of `schema`.
+fn physical(state: &dyn Session, filters: &[Expr], schema: &DFSchema) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    match filters.iter().cloned().reduce(|a, b| a.and(b)) {
+        Some(all) => Ok(Some(state.create_physical_expr(all, schema)?)),
+        None => Ok(None),
+    }
+}
+
+/// What the rows read of a table's files are counted into. Each task that
+/// reads rows has one of its own, and adds it to the totals when its rows
+/// end.
+trait Tally: Default + Send + 'static {
+    /// Count the rows of `batch`.
+    fn add(&mut self, batch: &RecordBatch) -> Result<()>;
+    /// Add what was counted to `totals`, under the values an index lists
+    /// the same rows under.
+    fn into_totals(self, totals: &mut HashMap<Vec<String>, u64>) -> Result<()>;
+}
+
+/// Rows under the values of their columns, which are strings. A key is a
+/// row's values one after another, each behind its length, so that the rows
+/// of a value seen before are added without the value being copied.
+#[derive(Default)]
+struct ValueTally {
+    rows: HashMap<Vec<u8>, u64>,
+    key: Vec<u8>,
+}
+
+impl ValueTally {
+    /// Add `rows` rows with the values of row `row` of `columns`.
+    fn count(&mut self, columns: &[&StringArray], row: usize, rows: u64) {
+        self.key.clear();
+        for column in columns {
+            let value = column.value(row).as_bytes();
+            self.key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            self.key.extend_from_slice(value);
+        }
+        match self.rows.get_mut(self.key.as_slice()) {
+            Some(held) => *held += rows,
+            None => {
+                self.rows.insert(self.key.clone(), rows);
+            }
+        }
+    }
+}
+
+impl Tally for ValueTally {
+    fn add(&mut self, batch: &RecordBatch) -> Result<()> {
+        let columns: Vec<&StringArray> = batch
+            .columns()
+            .iter()
+            .map(|column| column.as_string_opt::<i32>().ok_or_else(|| DataFusionError::Internal(format!("a column of {} where values were read", column.data_type()))))
+            .collect::<Result<_>>()?;
+        // Rows come in runs of the same values: the row a run began at, and
+        // how many rows it is.
+        let mut run: Option<(usize, u64)> = None;
+        for row in 0..batch.num_rows() {
+            if let Some((first, rows)) = run {
+                if columns.iter().all(|column| column.value(row) == column.value(first)) {
+                    run = Some((first, rows + 1));
+                    continue;
+                }
+                self.count(&columns, first, rows);
+            }
+            run = Some((row, 1));
+        }
+        if let Some((first, rows)) = run {
+            self.count(&columns, first, rows);
+        }
+        Ok(())
+    }
+
+    fn into_totals(self, totals: &mut HashMap<Vec<String>, u64>) -> Result<()> {
+        for (key, rows) in self.rows {
+            let mut values = Vec::new();
+            let mut rest = key.as_slice();
+            while !rest.is_empty() {
+                let (len, after) = rest.split_at(4);
+                let (value, after) = after.split_at(u32::from_le_bytes(len.try_into().expect("four bytes")) as usize);
+                values.push(String::from_utf8(value.to_vec()).map_err(|e| DataFusionError::Internal(format!("a value counted that is not text: {e}")))?);
+                rest = after;
+            }
+            *totals.entry(values).or_default() += rows;
+        }
+        Ok(())
+    }
+}
+
+/// Rows under the minutes of their times, which are the batch's one column.
+#[derive(Default)]
+struct MinuteTally(HashMap<i64, u64>);
+
+impl Tally for MinuteTally {
+    fn add(&mut self, batch: &RecordBatch) -> Result<()> {
+        let times = batch.column(0).as_primitive_opt::<TimestampMicrosecondType>().ok_or_else(|| DataFusionError::Internal(format!("a column of {} where times were read", batch.column(0).data_type())))?;
+        // Rows come in runs of the same minute.
+        let mut run: Option<(i64, u64)> = None;
+        for &time in times.values() {
+            let minute = minute_of(time);
+            match &mut run {
+                Some((seen, rows)) if *seen == minute => *rows += 1,
+                _ => {
+                    if let Some((minute, rows)) = run.take() {
+                        *self.0.entry(minute).or_default() += rows;
+                    }
+                    run = Some((minute, 1));
+                }
+            }
+        }
+        if let Some((minute, rows)) = run {
+            *self.0.entry(minute).or_default() += rows;
+        }
+        Ok(())
+    }
+
+    fn into_totals(self, totals: &mut HashMap<Vec<String>, u64>) -> Result<()> {
+        for (minute, rows) in self.0 {
+            *totals.entry(vec![minute_value(minute)]).or_default() += rows;
+        }
+        Ok(())
+    }
+}
+
+/// One row group of a data file, and what to read of it.
+#[derive(Debug)]
+struct Unit {
+    file: Arc<File>,
+    /// How many row groups the file has.
+    row_groups: usize,
+    row_group: usize,
+    access: RowGroupAccess,
+    /// How many rows that reads.
+    rows: u64,
+    /// The earliest and the latest time of the row group's rows, in the
+    /// time column's own unit, when the file's footer has them.
+    times: Option<(i64, i64)>,
+}
+
+/// Of `units` and `checked`, those that can hold a row `newest` keeps. Every
+/// row of `units` is one the query's filters choose; a row of `checked` may
+/// be outside the query's time range. A row group's rows all lie between its
+/// two times, so once the row groups of `units` that reach past some time
+/// hold enough rows, one that stops short of that time holds no row the
+/// query keeps. All of them stay when any of `units` does not say its times,
+/// and one of `checked` that does not say its times stays.
+fn within_reach(units: Vec<Unit>, checked: Vec<Unit>, newest: Newest) -> (Vec<Unit>, Vec<Unit>) {
+    let stretches: Option<Vec<(i64, i64, u64)>> = units.iter().map(|unit| unit.times.map(|(first, last)| (first, last, unit.rows))).collect();
+    let Some(bound) = stretches.and_then(|stretches| newest.bound(stretches.into_iter())) else {
+        return (units, checked);
+    };
+    let reaches = |unit: &Unit, unsaid: bool| unit.times.map_or(unsaid, |times| newest.reaches(times, bound));
+    (units.into_iter().filter(|unit| reaches(unit, false)).collect(), checked.into_iter().filter(|unit| reaches(unit, true)).collect())
+}
+
+/// Of `maybe`, row groups whose chosen rows may not be ones the query's
+/// filters choose, those that can hold a row `newest` keeps: going by the
+/// rows of `units`, as [`within_reach`] does.
+fn maybe_within_reach(units: &[Unit], maybe: Vec<Unit>, newest: Newest) -> Vec<Unit> {
+    let stretches: Option<Vec<(i64, i64, u64)>> = units.iter().map(|unit| unit.times.map(|(first, last)| (first, last, unit.rows))).collect();
+    let Some(bound) = stretches.and_then(|stretches| newest.bound(stretches.into_iter())) else {
+        return maybe;
+    };
+    maybe.into_iter().filter(|unit| unit.times.is_none_or(|times| newest.reaches(times, bound))).collect()
+}
+
+/// A page of a row group's time column: which of the row group's rows it
+/// holds, and the earliest and the latest of their times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageTimes {
+    first_row: u64,
+    rows: u64,
+    times: (i64, i64),
+}
+
+/// The pages of the time column of one row group, and how many rows the row
+/// group has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pages {
+    pages: Vec<PageTimes>,
+    group_rows: u64,
+}
+
+impl Pages {
+    /// Of row group `row_group` of the file with `footer`, where the footer
+    /// says where the pages of its times are and what times each holds.
+    fn of(footer: &ParquetMetaData, row_group: usize) -> Option<Pages> {
+        let column = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP)?;
+        let group_rows = footer.row_groups().get(row_group)?.num_rows() as u64;
+        let index = footer.page_index_for_row_group(row_group);
+        let places = index.page_locations(column)?;
+        let ColumnIndexMetaData::INT64(times) = index.column_index(column)? else { return None };
+        if times.min_values().len() != places.len() || times.max_values().len() != places.len() {
+            return None;
+        }
+        let mut pages = Vec::with_capacity(places.len());
+        for (i, place) in places.iter().enumerate() {
+            let first_row = place.first_row_index as u64;
+            let next = places.get(i + 1).map_or(group_rows, |next| next.first_row_index as u64);
+            pages.push(PageTimes { first_row, rows: next.checked_sub(first_row)?, times: (*times.min_value(i)?, *times.max_value(i)?) });
+        }
+        Some(Pages { pages, group_rows })
+    }
+
+    /// The stretches of rows `access` reads, as (first row, the row after
+    /// the last), in order.
+    fn runs(&self, access: &RowGroupAccess) -> Vec<(u64, u64)> {
+        match access {
+            RowGroupAccess::Scan => vec![(0, self.group_rows)],
+            RowGroupAccess::Skip => Vec::new(),
+            RowGroupAccess::Selection(selection) => {
+                let mut at = 0u64;
+                let mut runs = Vec::new();
+                for selector in selection.iter() {
+                    let to = at + selector.row_count as u64;
+                    if !selector.skip && to > at {
+                        runs.push((at, to));
+                    }
+                    at = to;
+                }
+                runs
+            }
+        }
+    }
+
+    /// How many of the rows `access` reads lie in each page.
+    fn chosen(&self, access: &RowGroupAccess) -> Vec<u64> {
+        let mut chosen = vec![0u64; self.pages.len()];
+        let mut page = 0usize;
+        for (from, to) in self.runs(access) {
+            // The pages are in the order of their rows, as the runs are.
+            while page < self.pages.len() && self.pages[page].first_row + self.pages[page].rows <= from {
+                page += 1;
+            }
+            let mut at = page;
+            while at < self.pages.len() && self.pages[at].first_row < to {
+                let (first, end) = (self.pages[at].first_row, self.pages[at].first_row + self.pages[at].rows);
+                chosen[at] += to.min(end).saturating_sub(from.max(first));
+                at += 1;
+            }
+        }
+        chosen
+    }
+
+    /// `access` cut down to the rows in the pages `kept` names.
+    fn within(&self, access: &RowGroupAccess, kept: &[bool]) -> RowGroupAccess {
+        let mut selectors: Vec<RowSelector> = Vec::new();
+        let mut covered = 0u64;
+        let mut page = 0usize;
+        for (from, to) in self.runs(access) {
+            while page < self.pages.len() && self.pages[page].first_row + self.pages[page].rows <= from {
+                page += 1;
+            }
+            let mut at = page;
+            while at < self.pages.len() && self.pages[at].first_row < to {
+                let (first, end) = (self.pages[at].first_row, self.pages[at].first_row + self.pages[at].rows);
+                let (start, stop) = (from.max(first), to.min(end));
+                if kept[at] && stop > start {
+                    if start > covered {
+                        selectors.push(RowSelector::skip((start - covered) as usize));
+                    }
+                    selectors.push(RowSelector::select((stop - start) as usize));
+                    covered = stop;
+                }
+                at += 1;
+            }
+        }
+        if covered < self.group_rows {
+            selectors.push(RowSelector::skip((self.group_rows - covered) as usize));
+        }
+        RowGroupAccess::Selection(RowSelection::from(selectors))
+    }
+}
+
+/// The time the pages of `units` give a query that keeps the rows `newest`
+/// says: every row `units` read is one the query's filters choose, so a
+/// page holds that many rows at or past its earliest time, and, when all of
+/// its rows are read, one row at its latest. A row group whose pages are
+/// not known counts as one stretch of its times. `None` when a row group
+/// says no times at all, or there are not that many rows.
+fn page_bound(units: &[(Unit, Option<Pages>)], newest: Newest) -> Option<i64> {
+    let mut stretches: Vec<(i64, i64, u64)> = Vec::new();
+    for (unit, pages) in units {
+        match pages {
+            Some(pages) => {
+                for (page, chosen) in pages.pages.iter().zip(pages.chosen(&unit.access)) {
+                    let (first, last) = page.times;
+                    if chosen == page.rows && chosen > 0 {
+                        // The row with the page's latest time, or its earliest, is read.
+                        let end = if newest.latest { last } else { first };
+                        stretches.push((end, end, 1));
+                        stretches.push((first, last, chosen - 1));
+                    } else if chosen > 0 {
+                        stretches.push((first, last, chosen));
+                    }
+                }
+            }
+            None => {
+                let (first, last) = unit.times?;
+                stretches.push((first, last, unit.rows));
+            }
+        }
+    }
+    newest.bound(stretches.into_iter())
+}
+
+/// Of `units`, what can hold a row at or past `bound` on the side `newest`
+/// keeps: the rows of the pages whose times reach it. A row group whose
+/// pages are not known stays as it is when its times reach, or are not
+/// known either.
+fn pages_within_reach(units: Vec<(Unit, Option<Pages>)>, newest: Newest, bound: i64) -> Vec<Unit> {
+    let mut out = Vec::with_capacity(units.len());
+    for (mut unit, pages) in units {
+        let Some(pages) = pages.filter(|_| !matches!(unit.access, RowGroupAccess::Skip)) else {
+            if unit.times.is_none_or(|times| newest.reaches(times, bound)) {
+                out.push(unit);
+            }
+            continue;
+        };
+        let chosen = pages.chosen(&unit.access);
+        let kept: Vec<bool> = pages.pages.iter().zip(&chosen).map(|(page, &chosen)| chosen > 0 && newest.reaches(page.times, bound)).collect();
+        let rows: u64 = chosen.iter().zip(&kept).filter(|(_, kept)| **kept).map(|(chosen, _)| chosen).sum();
+        if rows == 0 {
+            continue;
+        }
+        if rows < chosen.iter().sum::<u64>() {
+            unit.access = pages.within(&unit.access, &kept);
+            unit.rows = rows;
+        }
+        out.push(unit);
+    }
+    out
+}
+
+/// What to read of each row group of a file whose row groups hold `sizes`
+/// rows, and how many rows that is: all of it, or the rows `chosen` holds.
+/// A row group `counted` names is not going to be read: how many rows
+/// `chosen` holds of it is said and which they are is not, the access a
+/// skip, since walking the rows of a row group is most of this work.
+fn row_group_accesses(sizes: &[u64], chosen: Option<&Bitmap>, counted: &[bool]) -> anyhow::Result<Vec<(RowGroupAccess, u64)>> {
+    let Some(chosen) = chosen else {
+        return Ok(sizes.iter().map(|&rows| (RowGroupAccess::Scan, rows)).collect());
+    };
+    let total: u64 = sizes.iter().sum();
+    anyhow::ensure!(u64::from(chosen.rows()) == total, "its index covers {} rows and its footer {}", chosen.rows(), total);
+    let mut out: Vec<(RowGroupAccess, u64)> = Vec::with_capacity(sizes.len());
+    let mut from = 0u32;
+    for (row_group, &size) in sizes.iter().enumerate() {
+        let to = from + size as u32;
+        let taken = chosen.count_in(from, to);
+        let access = match taken {
+            0 => RowGroupAccess::Skip,
+            _ if counted.get(row_group).copied().unwrap_or(false) => RowGroupAccess::Skip,
+            n if n == size => RowGroupAccess::Scan,
+            _ => {
+                let mut selectors: Vec<RowSelector> = Vec::new();
+                chosen.runs_in(from, to, |selected, len| selectors.push(if selected { RowSelector::select(len as usize) } else { RowSelector::skip(len as usize) }));
+                RowGroupAccess::Selection(RowSelection::from(selectors))
+            }
+        };
+        out.push((access, taken));
+        from = to;
+    }
+    Ok(out)
+}
+
+/// The first of `units` that together read `limit` rows, the last of them
+/// cut down to the rows still wanted. For a scan that may return any `limit`
+/// of its rows.
+fn first_rows(units: Vec<Unit>, limit: u64) -> Vec<Unit> {
+    let mut out = Vec::new();
+    let mut wanted = limit;
+    for mut unit in units {
+        if wanted == 0 {
+            break;
+        }
+        if unit.rows > wanted {
+            let whole: Vec<RowSelector> = match &unit.access {
+                RowGroupAccess::Selection(selection) => selection.iter().copied().collect(),
+                _ => vec![RowSelector::select(unit.rows as usize)],
+            };
+            let size: usize = whole.iter().map(|selector| selector.row_count).sum();
+            let mut selectors = Vec::new();
+            let (mut covered, mut still) = (0usize, wanted as usize);
+            for selector in whole {
+                if still == 0 {
+                    break;
+                }
+                let n = if selector.skip { selector.row_count } else { selector.row_count.min(still) };
+                selectors.push(if selector.skip { RowSelector::skip(n) } else { RowSelector::select(n) });
+                covered += n;
+                if !selector.skip {
+                    still -= n;
+                }
+            }
+            if covered < size {
+                selectors.push(RowSelector::skip(size - covered));
+            }
+            unit.access = RowGroupAccess::Selection(RowSelection::from(selectors));
+            unit.rows = wanted;
+        }
+        wanted -= unit.rows;
+        out.push(unit);
+    }
+    out
+}
+
+/// A range of the time column, in nanoseconds, both ends included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TimeRange {
+    lo: i64,
+    hi: i64,
+}
+
+impl TimeRange {
+    const ALL: TimeRange = TimeRange { lo: i64::MIN, hi: i64::MAX };
+
+    fn and(self, other: TimeRange) -> TimeRange {
+        TimeRange { lo: self.lo.max(other.lo), hi: self.hi.min(other.hi) }
+    }
+
+    fn overlaps(&self, file: &File) -> bool {
+        file.max_ts_ns >= self.lo && file.min_ts_ns <= self.hi
+    }
+
+    fn holds(&self, file: &File) -> bool {
+        file.min_ts_ns >= self.lo && file.max_ts_ns <= self.hi
+    }
+
+    /// Where the times from `first` to `last`, both included and each
+    /// `unit_ns` nanoseconds to the unit, lie.
+    fn place(&self, (first, last): (i64, i64), unit_ns: i64) -> Place {
+        let (first, last) = (first.saturating_mul(unit_ns), last.saturating_mul(unit_ns));
+        if last < self.lo || first > self.hi {
+            Place::Outside
+        } else if first >= self.lo && last <= self.hi {
+            Place::Inside
+        } else {
+            Place::Cut
+        }
+    }
+}
+
+/// Where a stretch of time lies in a [`TimeRange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// All of it in the range.
+    Inside,
+    /// None of it.
+    Outside,
+    /// The range ends within it.
+    Cut,
+}
+
+/// How one filter is handled.
+#[derive(Debug, Clone, PartialEq)]
+enum Class {
+    /// Asked of the index: text questions, and comparisons with the values
+    /// it holds. `exact` when its answer is the filter's.
+    Text { node: Node, exact: bool },
+    Time(TimeRange),
+    /// The column the table's files list their rows by is one of these
+    /// values: each file's keys say which rows may hold one, and what is
+    /// read of those rows says which do.
+    Key(Vec<Vec<u8>>),
+    /// A comparison the Parquet reader can skip with.
+    Column,
+    Other,
+}
+
+fn as_column(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Column(column) => Some(column.name.as_str()),
+        _ => None,
+    }
+}
+
+fn as_literal(expr: &Expr) -> Option<&ScalarValue> {
+    match expr {
+        Expr::Literal(value, _) => Some(value),
+        _ => None,
+    }
+}
+
+/// The column an expression is, as it stands or cast to another type of
+/// bytes: a column of sixteen bytes is compared with a constant of any
+/// number of them through such a cast.
+fn as_bytes_column(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Cast(Cast { expr, field }) | Expr::TryCast(TryCast { expr, field }) if matches!(field.data_type(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_)) => as_column(expr),
+        other => as_column(other),
+    }
+}
+
+/// The bytes a constant is.
+fn literal_bytes(expr: &Expr) -> Option<Vec<u8>> {
+    match as_literal(expr)? {
+        ScalarValue::Binary(Some(bytes)) | ScalarValue::LargeBinary(Some(bytes)) | ScalarValue::BinaryView(Some(bytes)) | ScalarValue::FixedSizeBinary(_, Some(bytes)) => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
+/// The values `expr` says the column a table's files list their rows by is
+/// one of: the column equal to a constant, or in a list of them.
+fn key_values(expr: &Expr, indexed: Indexed) -> Option<Vec<Vec<u8>>> {
+    let key = indexed.key?;
+    let is_key = |expr: &Expr| as_bytes_column(expr) == Some(key);
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if is_key(left) => Some(vec![literal_bytes(right)?]),
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Eq, right }) if is_key(right) => Some(vec![literal_bytes(left)?]),
+        Expr::InList(InList { expr, list, negated: false }) if !list.is_empty() && is_key(expr) => list.iter().map(literal_bytes).collect(),
+        _ => None,
+    }
+}
+
+/// What the keys chose of each file, of what its index chose: a file with
+/// keys is read for the rows both chose.
+fn by_key(files: Vec<(File, Option<Matched>)>, keyed: &HashMap<Path, Bitmap>) -> Vec<(File, Option<Matched>)> {
+    files
+        .into_iter()
+        .map(|(file, matched)| match keyed.get(&file.key) {
+            Some(rows) => {
+                let mut rows = rows.clone();
+                match &matched {
+                    Some(Matched::Rows(chosen)) => rows.and(chosen),
+                    Some(Matched::Count(0)) => rows = Bitmap::empty(rows.rows()),
+                    _ => {}
+                }
+                (file, Some(Matched::Rows(rows)))
+            }
+            None => (file, matched),
+        })
+        .collect()
+}
+
+/// The question a comparison of `column` with `value` is, for an index that
+/// holds the values of the columns `indexed` says. A value too long to be a
+/// term is not one the index can be asked for.
+fn value_node(column: &Expr, value: &Expr, indexed: Indexed) -> Option<Node> {
+    let (column, value) = (as_column(column)?, literal_string(as_literal(value)?)?);
+    (indexed.field(column) && value.len() <= FIELD_VALUE_MAX).then(|| Node::Value { column: column.to_string(), value: value.to_string() })
+}
+
+/// The columns a table of `shape` is read with: the table's, with the maps
+/// of typed values ([`siglake::batch::TYPED_ENDINGS`]) allowed to be
+/// missing. A table made before attribute values kept their types has
+/// none, and a row of it holds nothing in them.
+pub fn read_schema(shape: Shape) -> SchemaRef {
+    let schema = shape.schema();
+    let fields: Vec<Arc<arrow::datatypes::Field>> = schema
+        .fields()
+        .iter()
+        .map(|field| match siglake::batch::typed_base(field.name()) {
+            Some(_) => Arc::new(field.as_ref().clone().with_nullable(true)),
+            None => field.clone(),
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// The question a comparison of an entry of a map with `value` is, for an
+/// index that finds the rows of the map's attributes: `map['key'] = 'value'`,
+/// which is the function `get_field` of the map and the key. Of a map of
+/// typed values the constant is a number or a boolean, and the index lists
+/// its rows under its text: `span_attributes_int['http.status'] = 500`.
+///
+/// And of the function that reads a key whichever type it was sent as
+/// ([`ATTRIBUTE`]): the rows that hold the text, and those that hold the
+/// number or the boolean the text is. A row may hold a key under two
+/// types, of which the function reads one, so what the index says of it
+/// is checked row by row: see [`reads_any_type`].
+fn attribute_node(entry: &Expr, value: &Expr, indexed: Indexed) -> Option<Node> {
+    let Expr::ScalarFunction(call) = entry else { return None };
+    let attribute = |map: &str, key: &str, value: String| Node::Attribute { map: map.to_string(), key: key.to_string(), value };
+    let value = as_literal(value)?;
+    match (call.func.name(), call.args.as_slice()) {
+        ("get_field", [map, key]) => {
+            let (map, key) = (as_column(map)?, literal_string(as_literal(key)?)?);
+            if !indexed.attribute(map) || !attribute_key(key.as_bytes()) {
+                return None;
+            }
+            let [ints, doubles, bools] = siglake::batch::TYPED_ENDINGS;
+            let text = match siglake::batch::typed_base(map).map(|base| &map[base.len()..]) {
+                None => literal_string(value)?.to_string(),
+                Some(ending) if ending == ints => int_text(literal_int(value)?),
+                // What is no number is told from itself by more than its
+                // text, so the rows are read for it.
+                Some(ending) if ending == doubles => match value {
+                    ScalarValue::Float64(Some(number)) if !number.is_nan() => double_text(*number),
+                    _ => return None,
+                },
+                Some(ending) if ending == bools => match value {
+                    ScalarValue::Boolean(Some(truth)) => bool_text(*truth).to_string(),
+                    _ => return None,
+                },
+                Some(_) => return None,
+            };
+            Some(attribute(map, key, text))
+        }
+        (ATTRIBUTE, [map, .., key]) => {
+            let (map, key, text) = (as_column(map)?, literal_string(as_literal(key)?)?, literal_string(value)?);
+            if !indexed.attribute(map) || !attribute_key(key.as_bytes()) || siglake::batch::typed_base(map).is_some() {
+                return None;
+            }
+            let [ints, doubles, bools] = siglake::batch::typed_names(map);
+            let mut any = vec![attribute(map, key, text.to_string())];
+            if text.parse::<i64>().is_ok_and(|number| int_text(number) == text) {
+                any.push(attribute(&ints, key, text.to_string()));
+            }
+            if text.parse::<f64>().is_ok_and(|number| double_text(number) == text) {
+                any.push(attribute(&doubles, key, text.to_string()));
+            }
+            if text == bool_text(true) || text == bool_text(false) {
+                any.push(attribute(&bools, key, text.to_string()));
+            }
+            Some(Node::Or(any))
+        }
+        _ => None,
+    }
+}
+
+/// The whole number a constant is.
+fn literal_int(value: &ScalarValue) -> Option<i64> {
+    match value {
+        ScalarValue::Int8(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::Int16(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::Int32(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::Int64(Some(n)) => Some(*n),
+        ScalarValue::UInt8(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::UInt16(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::UInt32(Some(n)) => Some(i64::from(*n)),
+        ScalarValue::UInt64(Some(n)) => i64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Whether a filter reads an attribute whichever type it was sent as
+/// ([`ATTRIBUTE`]). The rows an index lists for such a filter hold the
+/// value under one type or another, and a row that holds the key under two
+/// is read as one of them: so the filter is checked against the rows.
+fn reads_any_type(expr: &Expr) -> bool {
+    use datafusion::common::tree_node::TreeNode;
+    expr.exists(|inner| Ok(matches!(inner, Expr::ScalarFunction(call) if call.func.name() == ATTRIBUTE))).unwrap_or(true)
+}
+
+/// The question a comparison of the severity number with a constant is, for
+/// an index that lists its rows by severity number: the rows of the numbers
+/// that compare so. None for a constant the index cannot answer exactly, see
+/// [`severity_values`]; the comparison is then checked row by row.
+fn severity_node(left: &Expr, op: Operator, right: &Expr, indexed: Indexed) -> Option<Node> {
+    if !indexed.severity {
+        return None;
+    }
+    // column <op> constant, either way round.
+    let (op, value) = match (as_column(left), as_literal(right), as_literal(left), as_column(right)) {
+        (Some(col::SEVERITY_NUMBER), Some(value), _, _) => (op, value),
+        (_, _, Some(value), Some(col::SEVERITY_NUMBER)) => (op.swap()?, value),
+        _ => return None,
+    };
+    let number = match value {
+        ScalarValue::Int8(Some(n)) => i64::from(*n),
+        ScalarValue::Int16(Some(n)) => i64::from(*n),
+        ScalarValue::Int32(Some(n)) => i64::from(*n),
+        ScalarValue::Int64(Some(n)) => *n,
+        ScalarValue::UInt8(Some(n)) => i64::from(*n),
+        ScalarValue::UInt16(Some(n)) => i64::from(*n),
+        ScalarValue::UInt32(Some(n)) => i64::from(*n),
+        _ => return None,
+    };
+    let (compare, not) = match op {
+        Operator::Eq => (Compare::Eq, false),
+        Operator::NotEq => (Compare::Eq, true),
+        Operator::Lt => (Compare::Lt, false),
+        Operator::LtEq => (Compare::LtEq, false),
+        Operator::Gt => (Compare::Gt, false),
+        Operator::GtEq => (Compare::GtEq, false),
+        _ => return None,
+    };
+    let any = Node::Or(severity_values(compare, number)?.into_iter().map(|value| Node::Value { column: SEVERITY_FIELD.to_string(), value }).collect());
+    Some(if not { Node::Not(Box::new(any)) } else { any })
+}
+
+/// The question a filter asks of the index, when it is made only of text
+/// search functions over the body and of comparisons of columns whose values
+/// the index holds, joined by and, or, not.
+fn text_node(expr: &Expr, indexed: Indexed) -> Option<Node> {
+    if let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr {
+        if let Some(node) = severity_node(left, *op, right, indexed) {
+            return Some(node);
+        }
+    }
+    // An entry of a map of booleans standing by itself is the rows where it
+    // is true, and under a NOT those where it is false: which is what is
+    // left of `map['key'] = true` and `= false` once they are simplified.
+    // A row without the entry is neither.
+    let truth = |entry: &Expr, value: bool| attribute_node(entry, &datafusion::logical_expr::lit(value), indexed);
+    match expr {
+        Expr::ScalarFunction(_) => {
+            if let Some(node) = truth(expr, true) {
+                return Some(node);
+            }
+        }
+        Expr::Not(inner) => {
+            if let Some(node) = truth(inner, false) {
+                return Some(node);
+            }
+        }
+        _ => {}
+    }
+    match expr {
+        Expr::BinaryExpr(BinaryExpr { left, op: op @ (Operator::Eq | Operator::NotEq), right }) => {
+            // An entry of a map = value. A row without the entry is neither
+            // equal nor unequal, so only the rows that are equal are asked for.
+            if let Some(node) = attribute_node(left, right, indexed).or_else(|| attribute_node(right, left, indexed)).filter(|_| *op == Operator::Eq) {
+                return Some(node);
+            }
+            // column = value, either way round. No row is without a value.
+            let node = value_node(left, right, indexed).or_else(|| value_node(right, left, indexed))?;
+            Some(if *op == Operator::Eq { node } else { Node::Not(Box::new(node)) })
+        }
+        Expr::InList(InList { expr, list, negated }) if !list.is_empty() => {
+            if let Some(any) = list.iter().map(|value| attribute_node(expr, value, indexed)).collect::<Option<Vec<Node>>>().filter(|_| !*negated) {
+                return Some(Node::Or(any));
+            }
+            let any = Node::Or(list.iter().map(|value| value_node(expr, value, indexed)).collect::<Option<Vec<Node>>>()?);
+            Some(if *negated { Node::Not(Box::new(any)) } else { any })
+        }
+        Expr::ScalarFunction(call) if FUNCTIONS.contains(&call.func.name()) => {
+            let [column, argument] = call.args.as_slice() else { return None };
+            if as_column(column)? != indexed.text {
+                return None;
+            }
+            Text::parse(call.func.name(), literal_string(as_literal(argument)?)?).ok().map(Node::Leaf)
+        }
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::And, right }) => Some(Node::And(vec![text_node(left, indexed)?, text_node(right, indexed)?])),
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Or, right }) => Some(Node::Or(vec![text_node(left, indexed)?, text_node(right, indexed)?])),
+        // The rows an index lists under an attribute's term are not all
+        // that hold it, so the rest are not the rows without it.
+        Expr::Not(inner) => Some(Node::Not(Box::new(text_node(inner, indexed).filter(|node| !node.has_attributes())?))),
+        _ => None,
+    }
+}
+
+/// The question to ask an index holding `indexed` for `node`: one whose
+/// answer holds every row that matches `node`, and whether it holds only
+/// those.
+fn index_question(node: &Node, indexed: Indexed) -> (Node, bool) {
+    match node {
+        Node::True => (Node::True, true),
+        // Asked only of an index that holds the column's values.
+        Node::Value { .. } | Node::Between { .. } => (node.clone(), true),
+        // Exact with the rows the files' keys add, which the scan reads and
+        // checks itself.
+        Node::Attribute { .. } => (node.clone(), true),
+        Node::Leaf(text) if text.indexed(indexed) => (node.clone(), true),
+        // A phrase's rows hold each of its words; the index knows the longer ones.
+        Node::Leaf(Text::Phrase(words)) => {
+            let long: Vec<String> = words.iter().filter(|w| w.len() >= indexed.min_word).cloned().collect();
+            (if long.is_empty() { Node::True } else { Node::Leaf(Text::All(long)) }, false)
+        }
+        Node::Leaf(Text::All(words)) => {
+            let long: Vec<String> = words.iter().filter(|w| w.len() >= indexed.min_word).cloned().collect();
+            (if long.is_empty() { Node::True } else { Node::Leaf(Text::All(long)) }, false)
+        }
+        Node::Leaf(_) => (Node::True, false),
+        Node::And(children) => {
+            let (nodes, exact): (Vec<Node>, Vec<bool>) = children.iter().map(|child| index_question(child, indexed)).unzip();
+            (Node::And(nodes), exact.into_iter().all(|e| e))
+        }
+        Node::Or(children) => {
+            let (nodes, exact): (Vec<Node>, Vec<bool>) = children.iter().map(|child| index_question(child, indexed)).unzip();
+            (Node::Or(nodes), exact.into_iter().all(|e| e))
+        }
+        // The rows outside a wider answer are too few: only an exact answer
+        // can be turned around.
+        Node::Not(child) => match index_question(child, indexed) {
+            (question, true) => (Node::Not(Box::new(question)), true),
+            _ => (Node::True, false),
+        },
+    }
+}
+
+/// What a comparison of `timestamp_ns` with a number says of `timestamp`.
+/// A row's `timestamp` is its `timestamp_ns` cut to the microsecond, so
+/// every row the comparison chooses passes a comparison of `timestamp`
+/// with that microsecond. That comparison, and whether it chooses those
+/// rows and no others: the number is where a microsecond begins or ends.
+/// None for anything else, and where `timestamp` is not in microseconds.
+fn of_nanoseconds(expr: &Expr, schema: &Schema) -> Option<(Expr, bool)> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else { return None };
+    let (column, op, value) = match (left.as_ref(), as_literal(right), as_literal(left), right.as_ref()) {
+        (Expr::Column(column), Some(value), _, _) => (column, *op, value),
+        (_, _, Some(value), Expr::Column(column)) => (column, op.swap()?, value),
+        _ => return None,
+    };
+    if column.name != col::TIMESTAMP_NS {
+        return None;
+    }
+    let ScalarValue::Int64(Some(ns)) = value else { return None };
+    let DataType::Timestamp(TimeUnit::Microsecond, zone) = schema.field_with_name(col::TIMESTAMP).ok()?.data_type() else { return None };
+    // As a comparison that takes in its end: at or after, at or before.
+    let (op, end, exact) = match op {
+        Operator::GtEq => (Operator::GtEq, *ns, ns.rem_euclid(1000) == 0),
+        Operator::Gt => (Operator::GtEq, ns.checked_add(1)?, ns.rem_euclid(1000) == 999),
+        Operator::LtEq => (Operator::LtEq, *ns, ns.rem_euclid(1000) == 999),
+        Operator::Lt => (Operator::LtEq, ns.checked_sub(1)?, ns.rem_euclid(1000) == 0),
+        Operator::Eq => (Operator::Eq, *ns, false),
+        _ => return None,
+    };
+    let mut time = column.clone();
+    time.name = col::TIMESTAMP.to_string();
+    let at = datafusion::logical_expr::lit(ScalarValue::TimestampMicrosecond(Some(end.div_euclid(1000)), zone.clone()));
+    Some((Expr::BinaryExpr(BinaryExpr::new(Box::new(Expr::Column(time)), op, Box::new(at))), exact))
+}
+
+/// A filter on the time as the scan checks it row by row, which reads
+/// `timestamp`: the filter itself, or what one on `timestamp_ns` says of
+/// `timestamp`.
+fn time_filter(filter: &Expr, schema: &Schema) -> Expr {
+    of_nanoseconds(filter, schema).map_or_else(|| filter.clone(), |(time, _)| time)
+}
+
+fn classify(expr: &Expr, schema: &Schema, indexed: Indexed) -> Class {
+    if let Some(values) = key_values(expr, indexed) {
+        return Class::Key(values);
+    }
+    // A comparison of `timestamp_ns` that one of `timestamp` says exactly
+    // is that one.
+    if let Some((time, true)) = of_nanoseconds(expr, schema) {
+        return classify(&time, schema, indexed);
+    }
+    if let Some(node) = text_node(expr, indexed) {
+        let (question, exact) = index_question(&node, indexed);
+        let exact = exact && !reads_any_type(expr);
+        return match question.simplify() {
+            Node::True => Class::Other,
+            node => Class::Text { node, exact },
+        };
+    }
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else { return Class::Other };
+    // column <op> constant, either way round.
+    let (name, op, value) = match (as_column(left), as_literal(right), as_literal(left), as_column(right)) {
+        (Some(name), Some(value), _, _) => (name, *op, value),
+        (_, _, Some(value), Some(name)) => match op.swap() {
+            Some(op) => (name, op, value),
+            None => return Class::Other,
+        },
+        _ => return Class::Other,
+    };
+    if !matches!(op, Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq) || value.is_null() {
+        return Class::Other;
+    }
+    let Ok(field) = schema.field_with_name(name) else { return Class::Other };
+    if name == col::TIMESTAMP {
+        // The column is in microseconds; the files' bounds are in nanoseconds.
+        if let ScalarValue::TimestampMicrosecond(Some(us), _) = value {
+            let first = us.saturating_mul(1000);
+            let last = first.saturating_add(999);
+            let range = match op {
+                Operator::Eq => Some(TimeRange { lo: first, hi: last }),
+                Operator::GtEq => Some(TimeRange { lo: first, ..TimeRange::ALL }),
+                Operator::Gt => Some(TimeRange { lo: last.saturating_add(1), ..TimeRange::ALL }),
+                Operator::LtEq => Some(TimeRange { hi: last, ..TimeRange::ALL }),
+                Operator::Lt => Some(TimeRange { hi: first.saturating_sub(1), ..TimeRange::ALL }),
+                _ => None,
+            };
+            if let Some(range) = range {
+                return Class::Time(range);
+            }
+        }
+    }
+    match field.data_type() {
+        DataType::Utf8 | DataType::Int32 | DataType::Int64 | DataType::Timestamp(_, _) => Class::Column,
+        _ => Class::Other,
+    }
+}
+
+#[async_trait]
+impl TableProvider for LogsTable {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> Result<Vec<TableProviderFilterPushDown>> {
+        Ok(filters
+            .iter()
+            .map(|filter| match classify(filter, &self.schema, self.indexed()) {
+                Class::Text { exact: true, .. } | Class::Time(_) => TableProviderFilterPushDown::Exact,
+                Class::Text { exact: false, .. } | Class::Column | Class::Key(_) => TableProviderFilterPushDown::Inexact,
+                Class::Other => TableProviderFilterPushDown::Unsupported,
+            })
+            .collect())
+    }
+
+    async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
+        self.scan_rows(state, projection, filters, limit, None).await
+    }
+}
+
+/// A minute, in nanoseconds.
+const MINUTE_NS: i64 = 60_000_000_000;
+
+/// The most minutes of one file a time range is asked of its index for: a
+/// range that needs more has the file's times read. Ninety-one days: a
+/// file of rows that came late spans weeks, and what asking it costs is
+/// weighed by [`ByMinute::saves`], not by this.
+const LISTED_MINUTES: i64 = 1 << 17;
+
+/// What reading the times of a file's rows takes of the file: a page of the
+/// time column holds this many rows in about this many bytes, and a row
+/// that is wanted has its page read.
+const TIME_PAGE_ROWS: u64 = 20_000;
+const TIME_PAGE_BYTES: u64 = 84 << 10;
+
+/// What an index takes to say which rows lie in some minutes: about this
+/// many bytes for each row it lists, and of the dictionary of each million
+/// rows this many, and this many more for each minute named.
+const MINUTE_ROW_BYTES: u64 = 2;
+const MINUTE_GROUP_BYTES: u64 = 16 << 10;
+const MINUTE_TERM_BYTES: u64 = 12;
+
+/// What asking the indexes after a question's rows are known must save of
+/// the files for the round of requests it adds to be worth making.
+const ROUND_BYTES: u64 = 8 << 20;
+
+/// The rows a query that reads rows would still read of a file, to a page
+/// its chosen rows lie in, for the asking to save it pages: rows in the
+/// range by the hundred to a page leave no page out.
+const ROWS_LEFT_A_PAGE: u64 = 16;
+
+/// How many pages of the time column hold a chosen row in the row groups
+/// of a file that a time range ends within: the pages read for the times
+/// of the file's rows. `groups` are the file's row groups in order, each
+/// with how many rows it has and where it lies in the range; with nothing
+/// chosen every row is.
+fn cut_pages(groups: &[(u64, Place)], chosen: Option<&Bitmap>) -> u64 {
+    let row = |row: u64| row.min(u64::from(u32::MAX)) as u32;
+    let (mut first, mut pages) = (0u64, 0u64);
+    for (rows, place) in groups {
+        if *place == Place::Cut {
+            let in_group = rows.div_ceil(TIME_PAGE_ROWS);
+            pages += match chosen {
+                None => in_group,
+                Some(chosen) => (0..in_group).filter(|page| chosen.count_in(row(first + page * TIME_PAGE_ROWS), row((first + (page + 1) * TIME_PAGE_ROWS).min(first + rows))) > 0).count() as u64,
+            };
+        }
+        first += rows;
+    }
+    pages
+}
+
+/// How a time range that cuts through a file is asked of the file's index,
+/// which lists the file's rows by the minute of their times.
+#[derive(Debug, Clone, PartialEq)]
+struct ByMinute {
+    /// The rows of the minutes that lie wholly in the range, every one of
+    /// which is in it: asked for as those minutes' rows or, where the
+    /// file's other minutes are fewer, as the rows of none of those. None
+    /// when no minute of the file's lies wholly in the range.
+    sure: Option<Node>,
+    /// The rows of a minute the range stops within, one at either end at
+    /// most: their times say which of them are in the range.
+    edge: Option<Node>,
+    /// How many minutes the questions name.
+    listed: i64,
+    /// How many of the file's minutes hold a time of the range, and how
+    /// many minutes the file's times span.
+    inside: i64,
+    minutes: i64,
+}
+
+impl ByMinute {
+    /// How `time` is asked of the index of `file`, which it overlaps and
+    /// does not hold: nothing when the index cannot be asked, for the
+    /// file's times or the number of minutes it would take.
+    fn of(time: TimeRange, file: &File) -> Option<ByMinute> {
+        let (first, last) = (file.min_ts_ns.div_euclid(MINUTE_NS), file.max_ts_ns.div_euclid(MINUTE_NS));
+        // Minutes are listed under ten digits, in order from 1970 on.
+        if first < 0 || last < first || last >= 9_999_999_999 || time.lo > time.hi || !time.overlaps(file) {
+            return None;
+        }
+        // The first minute all of whose rows are at the range's start or
+        // past it, and the minute before when the range starts within that
+        // one. No row of the file is before the file's first time.
+        let (from, starts_in) = if time.lo <= file.min_ts_ns {
+            (first, None)
+        } else {
+            let minute = time.lo.div_euclid(MINUTE_NS);
+            if time.lo.rem_euclid(MINUTE_NS) == 0 { (minute, None) } else { (minute + 1, Some(minute)) }
+        };
+        // The minute after the last all of whose rows are at the range's end
+        // or before it, which is the one the range ends within when it ends
+        // within one.
+        let (to, ends_in) = if time.hi >= file.max_ts_ns {
+            (last + 1, None)
+        } else {
+            let minute = time.hi.div_euclid(MINUTE_NS);
+            if time.hi.rem_euclid(MINUTE_NS) == MINUTE_NS - 1 { (minute + 1, None) } else { (minute, Some(minute)) }
+        };
+        let between = |from: i64, to: i64| Node::Between { column: MINUTE_FIELD.to_string(), from: minute_value(from), to: minute_value(to) };
+        let mut edges: Vec<i64> = starts_in.into_iter().chain(ends_in).collect();
+        edges.dedup();
+        let edge = match edges.as_slice() {
+            [] => None,
+            [one] => Some(between(*one, one + 1)),
+            both => Some(Node::Or(both.iter().map(|minute| between(*minute, minute + 1)).collect())),
+        };
+        let whole = (to - from).max(0);
+        // The file's minutes that hold a time of the range, from `low` up to
+        // `high`, and how many it has before them and after.
+        let (low, high) = (starts_in.unwrap_or(from), ends_in.map_or(to, |minute| minute + 1));
+        let outside = (low - first) + (last + 1 - high);
+        let (sure, listed) = if outside < whole {
+            let mut others: Vec<Node> = Vec::new();
+            if low > first {
+                others.push(between(first, low));
+            }
+            if high <= last {
+                others.push(between(high, last + 1));
+            }
+            others.extend(edges.iter().map(|minute| between(*minute, minute + 1)));
+            let others = match others.len() {
+                // The range holds the whole file.
+                0 => return None,
+                1 => others.pop().expect("one"),
+                _ => Node::Or(others),
+            };
+            (Some(Node::Not(Box::new(others))), outside)
+        } else {
+            ((whole > 0).then(|| between(from, to)), whole)
+        };
+        let listed = listed + edges.len() as i64;
+        (listed <= LISTED_MINUTES && (sure.is_some() || edge.is_some())).then_some(ByMinute { sure, edge, listed, inside: high - low, minutes: last - first + 1 })
+    }
+
+    /// How many bytes less asking is likely to read than the times of a
+    /// file's rows, `chosen` of which a question chose, where those times
+    /// are in `pages` pages: the pages, less what the index takes to list
+    /// the rows of the minutes named, which are taken to be the file's
+    /// rows in the measure of the minutes. Nothing where the rows in the
+    /// range are read anyway (`rows_read`) and are too many to leave
+    /// pages out.
+    fn saves(&self, file: &File, chosen: u64, pages: u64, rows_read: bool) -> u64 {
+        let part = |rows: u64, minutes: i64| (u128::from(rows) * minutes as u128 / self.minutes.max(1) as u128) as u64;
+        let asking = part(file.rows, self.listed) * MINUTE_ROW_BYTES + (file.rows >> 20).max(1) * (MINUTE_GROUP_BYTES + self.listed.max(0) as u64 * MINUTE_TERM_BYTES);
+        if rows_read && part(chosen, self.inside) > pages * ROWS_LEFT_A_PAGE {
+            return 0;
+        }
+        (pages * TIME_PAGE_BYTES).saturating_sub(asking)
+    }
+}
+
+/// Files asked before any others by a scan that may not need them all.
+const FIRST_FILES: usize = 4;
+
+/// Files asked together whose footers are asked for at the same time: a
+/// footer of a file the index then chooses no row of is read for nothing.
+const FOOTERS_AHEAD: usize = 8;
+
+/// The rows a query keeps of those its filters choose: the `rows` with the
+/// latest times, or the earliest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Newest {
+    pub rows: u64,
+    /// The latest: the query sorts by time, descending.
+    pub latest: bool,
+}
+
+impl Newest {
+    /// A time that at least `rows` of the rows wanted reach, given stretches
+    /// of time (first, last, both included) and how many such rows each
+    /// holds: a row before it, or after it when the earliest are kept, is
+    /// not one the query keeps. `None` when there are not that many rows.
+    fn bound(&self, stretches: impl Iterator<Item = (i64, i64, u64)>) -> Option<i64> {
+        let mut ends: Vec<(i64, u64)> = stretches.map(|(first, last, rows)| (if self.latest { first } else { last }, rows)).collect();
+        ends.sort_unstable_by_key(|&(end, _)| end);
+        if self.latest {
+            ends.reverse();
+        }
+        let mut rows = 0u64;
+        ends.into_iter().find_map(|(end, held)| {
+            rows += held;
+            (rows >= self.rows).then_some(end)
+        })
+    }
+
+    /// Whether a stretch of time holds any time on the kept side of `bound`.
+    fn reaches(&self, (first, last): (i64, i64), bound: i64) -> bool {
+        if self.latest {
+            last >= bound
+        } else {
+            first <= bound
+        }
+    }
+}
+
+impl LogsTable {
+    /// The plan of a scan: what [`TableProvider::scan`] returns. With
+    /// `newest`, the query above keeps only that many of the rows, by time,
+    /// and the plan may leave out any row that cannot be one of them.
+    pub(crate) async fn scan_rows(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>, newest: Option<Newest>) -> Result<Arc<dyn ExecutionPlan>> {
+        let loaded = self.loaded().await?;
+        self.work.scans.fetch_add(1, Relaxed);
+
+        let mut questions: Vec<Node> = Vec::new();
+        let mut time = TimeRange::ALL;
+        let mut time_filters: Vec<Expr> = Vec::new();
+        let mut column_filters: Vec<Expr> = Vec::new();
+        let mut keys: Vec<Vec<Vec<u8>>> = Vec::new();
+        // The attributes asked for, and the filters DataFusion is told are
+        // taken care of: rows found through a file's keys are checked
+        // against those here.
+        let mut attributes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut exact_filters: Vec<Expr> = Vec::new();
+        let mut all_exact = true;
+        for filter in filters {
+            match classify(filter, &self.schema, loaded.indexed) {
+                Class::Text { node, exact } => {
+                    node.attributes(&mut attributes);
+                    if exact {
+                        exact_filters.push(filter.clone());
+                    }
+                    questions.push(node);
+                    all_exact &= exact;
+                }
+                // The rows a file's keys name may be another value's too.
+                Class::Key(values) => {
+                    keys.push(values);
+                    all_exact = false;
+                }
+                Class::Time(range) => {
+                    time = time.and(range);
+                    time_filters.push(time_filter(filter, &self.schema));
+                }
+                Class::Column => {
+                    // A comparison of `timestamp_ns` that none of
+                    // `timestamp` says exactly still says which
+                    // microseconds its rows are in. Files and row groups
+                    // outside those are left out, and the comparison itself
+                    // is checked row by row as any column's is.
+                    if let Some((wider, _)) = of_nanoseconds(filter, &self.schema) {
+                        if let Class::Time(range) = classify(&wider, &self.schema, loaded.indexed) {
+                            time = time.and(range);
+                            time_filters.push(wider);
+                        }
+                    }
+                    column_filters.push(filter.clone());
+                    all_exact = false;
+                }
+                Class::Other => all_exact = false,
+            }
+        }
+        let question = match Node::And(questions).simplify() {
+            Node::True => None,
+            node => Some(Arc::new(node)),
+        };
+        let projected: SchemaRef = match projection {
+            Some(columns) => Arc::new(self.schema.project(columns)?),
+            None => self.schema.clone(),
+        };
+        // Nothing of the rows is wanted but how many there are.
+        let count_only = all_exact && projection.is_some_and(|p| p.is_empty());
+
+        // Files wholly inside the time range need no check of the time; the
+        // ones the range cuts through do.
+        let (mut inside, mut cut): (Vec<File>, Vec<File>) = (Vec::new(), Vec::new());
+        for file in loaded.files.iter().filter(|f| time.overlaps(f)) {
+            if time.holds(file) { &mut inside } else { &mut cut }.push(file.clone());
+        }
+        self.work.files_in_range.fetch_add((inside.len() + cut.len()) as u64, Relaxed);
+
+        // Rows asked for by the column the files list their rows by: each
+        // file's keys say which of its rows may hold the value, and a file
+        // none of whose rows can is asked nothing more.
+        let keyed: Option<HashMap<Path, Bitmap>> = match loaded.indexed.key.filter(|_| !keys.is_empty()) {
+            Some(column) => Some(self.rows_by_key(column, inside.iter().chain(&cut), keys).await?),
+            None => None,
+        };
+        if let Some(keyed) = &keyed {
+            let may_hold = |file: &File| keyed.get(&file.key).is_none_or(|rows| rows.count() > 0);
+            inside.retain(may_hold);
+            cut.retain(may_hold);
+        }
+
+        // Ask each file's index, all of `files` at once. A file is asked for
+        // a count when that is all the query needs of it, and for its rows
+        // otherwise.
+        let asked_files = AtomicU64::new(0);
+        // The rows with the latest times are told from the files' times only
+        // when every row the scan returns is one the query would keep.
+        let newest = newest.filter(|_| all_exact && column_filters.is_empty() && !count_only);
+        let enough = if count_only { None } else { limit.map(|n| n as u64) };
+        // A question asked of every file in the time range goes through the
+        // table's term packs, where they hold what it needs. One that stops
+        // at the first files with enough rows asks those files themselves.
+        // A count of the files inside the time range comes from the packs'
+        // tallies, where they answer, and then the terms' rows are wanted
+        // only for the files the range cuts through.
+        // A file no pack was gathered from is asked itself, beside the packs
+        // and not after them.
+        let whole = question.is_some() && newest.is_none() && enough.is_none();
+        let (n_inside, n_cut) = (inside.len(), cut.len());
+        let unpacked = self.unpacked(&loaded, n_inside + n_cut);
+        let (early_inside, inside): (Vec<File>, Vec<File>) = inside.into_iter().partition(|file| whole && unpacked(file));
+        let (early_cut, cut): (Vec<File>, Vec<File>) = cut.into_iter().partition(|file| whole && unpacked(file));
+        let no_cut = cut.is_empty();
+        let through = async {
+            let tallied = match (&question, count_only && whole) {
+                (Some(question), true) => self.through_tallies(&loaded, question, &[], n_inside).await?,
+                _ => None,
+            };
+            let over = match (&question, whole) {
+                (Some(_), true) if tallied.is_some() && no_cut => None,
+                (Some(question), true) => self.through_packs(&loaded, question, &[], !count_only || !no_cut, n_inside + n_cut).await?,
+                _ => None,
+            };
+            Ok::<_, DataFusionError>((tallied, over))
+        };
+        let ask_with = |files: Vec<File>, need_rows: bool, over: Option<Arc<Overlays>>, tallied: Option<Arc<Tallied>>| {
+            let (question, indexes, store) = (question.clone(), self.indexes.clone(), self.store.store.clone());
+            let lookups = self.options.lookups.max(1);
+            if question.is_some() {
+                asked_files.fetch_add(files.len() as u64, Relaxed);
+            }
+            // A few files whose rows will be read: their footers are asked
+            // for now, beside their indexes, and not after them.
+            if self.options.footers_ahead && need_rows && !count_only && files.len() <= FOOTERS_AHEAD {
+                for file in &files {
+                    self.footers.ahead(self.store.store.clone(), file.key.clone(), file.size);
+                }
+            }
+            async move {
+                let Some(question) = question else {
+                    return Ok::<_, DataFusionError>(files.into_iter().map(|f| (f, None)).collect::<Vec<(File, Option<Matched>)>>());
+                };
+                in_order(futures::stream::iter(files.into_iter().map(|file| {
+                    let (question, indexes, store, over, tallied) = (question.clone(), indexes.clone(), store.clone(), over.clone(), tallied.clone());
+                    async move {
+                        let (key, size) = file.index.clone().with_context(|| format!("{} has no index file: the table was written without --index seg2", file.key)).map_err(df)?;
+                        if !need_rows {
+                            if let Some((rows, _)) = tallied.and_then(|tallied| tallied.of(&key)) {
+                                return Ok((file, Some(Matched::Count(rows))));
+                            }
+                        }
+                        let through = over.and_then(|over| over.of(&key));
+                        let matched = tokio::spawn(async move { indexes.ask_over(store.as_ref(), &key, size, &question, need_rows, through.as_deref()).await })
+                            .await
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?
+                            .map_err(df)?;
+                        Ok::<_, DataFusionError>((file, Some(matched)))
+                    }
+                })), lookups)
+                .await
+            }
+        };
+        let rows_of = |file: &File, matched: &Option<Matched>| matched.as_ref().map_or(file.rows, Matched::count);
+        let asking = Instant::now();
+        let (through, early_cut, early_inside) = futures::join!(through, ask_with(early_cut, true, None, None), ask_with(early_inside, !count_only, None, None));
+        let (tallied, over) = through?;
+        let (early_cut, early_inside) = (early_cut?, early_inside?);
+        let ask = |files: Vec<File>, need_rows: bool| ask_with(files, need_rows, over.clone(), tallied.clone());
+        let mut cut = ask(cut, true).await?;
+        cut.extend(early_cut);
+        let inside = match (newest, enough) {
+            // The latest rows, or the earliest. Each file inside the time
+            // range says how many of its rows the filters choose, and all of
+            // them are in its stretch of time: once the files asked hold
+            // enough rows at or past some time, no file that stops short of
+            // that time matters. The files nearest that end are asked first,
+            // then whichever others reach the time they give.
+            (Some(newest), _) => {
+                let mut rest = inside;
+                if !newest.latest {
+                    rest.sort_by_key(|f| f.min_ts_ns);
+                }
+                let mut answered: Vec<(File, Option<Matched>)> = Vec::new();
+                let stretch = |(file, matched): &(File, Option<Matched>)| (file.min_ts_ns, file.max_ts_ns, rows_of(file, matched));
+                let mut first = FIRST_FILES;
+                let mut bound = None;
+                while !rest.is_empty() && bound.is_none() {
+                    let later = rest.split_off(first.min(rest.len()));
+                    answered.extend(ask(rest, true).await?);
+                    rest = later;
+                    bound = newest.bound(answered.iter().map(&stretch));
+                    first = usize::MAX;
+                }
+                if let Some(time) = bound {
+                    rest.retain(|f| newest.reaches((f.min_ts_ns, f.max_ts_ns), time));
+                    if !rest.is_empty() {
+                        answered.extend(ask(rest, true).await?);
+                    }
+                    // More rows are known now, so the time may be a nearer one.
+                    let time = newest.bound(answered.iter().map(&stretch)).unwrap_or(time);
+                    answered.retain(|(f, _)| newest.reaches((f.min_ts_ns, f.max_ts_ns), time));
+                    cut.retain(|(f, _)| newest.reaches((f.min_ts_ns, f.max_ts_ns), time));
+                }
+                answered
+            }
+            // Any rows up to a limit: the newest files first, and the rest
+            // only when those do not hold that many.
+            (None, Some(enough)) => {
+                let mut rest = inside;
+                let mut answered: Vec<(File, Option<Matched>)> = Vec::new();
+                let mut first = FIRST_FILES;
+                let mut found = 0u64;
+                while !rest.is_empty() && found < enough {
+                    let later = rest.split_off(first.min(rest.len()));
+                    for (file, matched) in ask(rest, true).await? {
+                        if found < enough {
+                            found += rows_of(&file, &matched);
+                            answered.push((file, matched));
+                        }
+                    }
+                    rest = later;
+                    first = usize::MAX;
+                }
+                answered
+            }
+            (None, None) => {
+                let mut asked = ask(inside, !count_only).await?;
+                asked.extend(early_inside);
+                asked
+            }
+        };
+        // A file the time range cuts through, of a table whose indexes list
+        // rows by the minute: the index says which of the file's rows lie in
+        // the minutes wholly inside the range, and those are as the rows of
+        // a file inside it, counted or read with no look at their times.
+        // Not where a file's keys name rows too, nor for a query that takes
+        // the first rows it finds: that one stops reading as soon as it has
+        // them, and rows picked out by the minute are further apart.
+        let (inside, cut) = if self.options.minute_ranges && loaded.indexed.minutes && keyed.is_none() && attributes.is_empty() && !cut.is_empty() && enough.is_none() {
+            self.by_minute(time, inside, cut, count_only).await?
+        } else {
+            (inside, cut)
+        };
+        self.work.files_asked.fetch_add(asked_files.load(Relaxed), Relaxed);
+        self.work.lookups_ns.fetch_add(asking.elapsed().as_nanos() as u64, Relaxed);
+        let (inside, cut) = match &keyed {
+            Some(keyed) => (by_key(inside, keyed), by_key(cut, keyed)),
+            None => (inside, cut),
+        };
+        // An attribute few rows of a file hold is no term of its index: its
+        // rows are among the file's keys, with whatever shares a key with
+        // it. Those rows are read and checked here against every filter
+        // DataFusion takes as answered. Not when the rows the terms list
+        // already fill a limit.
+        let filled_by_terms = limit.is_some_and(|limit| !count_only && inside.iter().map(|(file, matched)| rows_of(file, matched)).sum::<u64>() >= limit as u64);
+        let mut by_keys: Vec<(File, Option<Bitmap>)> = Vec::new();
+        if !attributes.is_empty() && !filled_by_terms {
+            let asked: Vec<File> = inside.iter().chain(&cut).map(|(file, _)| file.clone()).collect();
+            let found = self.rows_by_attribute(asked, Arc::new(std::mem::take(&mut attributes))).await?;
+            let mut named: Vec<(File, Bitmap, &Option<Matched>)> = Vec::new();
+            for ((file, listed), (_, matched)) in found.into_iter().zip(inside.iter().chain(&cut)) {
+                let rows = u32::try_from(file.rows).map_err(|_| DataFusionError::Internal(format!("{} holds more rows than an index numbers", file.key)))?;
+                match listed {
+                    Some(listed) if listed.count() == 0 => {}
+                    Some(listed) => named.push((file, listed, matched)),
+                    // Its keys cannot say: any row may hold one.
+                    None => named.push((file, Bitmap::full(rows), matched)),
+                }
+            }
+            // A file whose index was asked only how many rows its terms list
+            // is asked which, when its keys name rows too: those the terms
+            // list are in the answer already. All such files at once.
+            let counted: Vec<File> = named.iter().filter(|(_, _, matched)| matches!(matched, Some(Matched::Count(n)) if *n > 0)).map(|(file, _, _)| file.clone()).collect();
+            let mut listed_by_terms: HashMap<Path, Bitmap> = HashMap::new();
+            if !counted.is_empty() {
+                for (file, matched) in ask_with(counted, true, None, None).await? {
+                    match matched {
+                        Some(Matched::Rows(chosen)) => {
+                            listed_by_terms.insert(file.key.clone(), chosen);
+                        }
+                        _ => return Err(DataFusionError::Internal(format!("the index of {} was asked for rows and gave a count", file.key))),
+                    }
+                }
+            }
+            for (file, mut maybe, matched) in named {
+                let rows = maybe.rows();
+                let mut others = match matched {
+                    Some(Matched::Rows(chosen)) => chosen.clone(),
+                    Some(Matched::Count(0)) | None => Bitmap::empty(rows),
+                    Some(Matched::Count(_)) => listed_by_terms.remove(&file.key).ok_or_else(|| DataFusionError::Internal(format!("the index of {} did not say which rows its terms list", file.key)))?,
+                };
+                others.not();
+                maybe.and(&others);
+                // Nor a row the file's keys rule out for the column it lists
+                // its rows by.
+                if let Some(rows) = keyed.as_ref().and_then(|keyed| keyed.get(&file.key)) {
+                    maybe.and(rows);
+                }
+                if maybe.count() > 0 {
+                    by_keys.push((file, Some(maybe)));
+                }
+            }
+        }
+
+        let with_rows = |files: Vec<(File, Option<Matched>)>| -> Vec<(File, Option<Bitmap>)> {
+            files
+                .into_iter()
+                .filter(|(file, matched)| rows_of(file, matched) > 0)
+                .map(|(file, matched)| match matched {
+                    Some(Matched::Rows(rows)) => (file, Some(rows)),
+                    _ => (file, None),
+                })
+                .collect()
+        };
+        self.work.rows_from_index.fetch_add(inside.iter().chain(&cut).filter(|(_, m)| m.is_some()).map(|(f, m)| rows_of(f, m)).sum::<u64>(), Relaxed);
+
+        let table_schema = DFSchema::try_from(self.schema.clone())?;
+        let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        // Whether the rows that need no check of their times fill the limit.
+        let mut filled = false;
+        let rows_in = |units: &[Unit]| units.iter().map(|unit| unit.rows).sum::<u64>();
+        let mut counted: u64 = 0;
+        let mut units: Vec<Unit> = Vec::new();
+        if count_only {
+            counted = inside.iter().map(|(file, matched)| rows_of(file, matched)).sum();
+        } else {
+            let files = with_rows(inside);
+            if !files.is_empty() {
+                self.work.files_to_read.fetch_add(files.len() as u64, Relaxed);
+                let reading = Instant::now();
+                units = self.units(files).await?;
+                self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
+            }
+            filled = limit.is_some_and(|limit| rows_in(&units) >= limit as u64);
+        }
+        // The files the time range cuts through, by their row groups. A row
+        // group's footer says between which times its rows lie: one wholly
+        // in the range is as a file wholly in it, its chosen rows counted
+        // or read with no check; one wholly outside holds no row of the
+        // answer; and only one the range ends within is read for its times.
+        let cut = if filled { Vec::new() } else { with_rows(cut) };
+        let mut checked: Vec<Unit> = Vec::new();
+        if !cut.is_empty() {
+            self.work.files_to_read.fetch_add(cut.len() as u64, Relaxed);
+            let reading = Instant::now();
+            let unit_ns = self.time_unit_ns().filter(|_| self.options.row_group_times);
+            let (placed, outside) = self.placed_units(cut, unit_ns.map(|unit_ns| (time, unit_ns, count_only))).await?;
+            self.work.row_groups_out_of_range.fetch_add(outside, Relaxed);
+            for (place, unit) in placed {
+                match place {
+                    Place::Outside => {
+                        self.work.row_groups_out_of_range.fetch_add(1, Relaxed);
+                    }
+                    Place::Inside => {
+                        self.work.row_groups_in_range.fetch_add(1, Relaxed);
+                        if count_only {
+                            counted += unit.rows;
+                        } else {
+                            units.push(unit);
+                        }
+                    }
+                    Place::Cut => checked.push(unit),
+                }
+            }
+            self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
+        }
+        // The rows the files' keys name: which of them hold what was asked
+        // for is found by reading them.
+        let mut keyed_units: Vec<Unit> = Vec::new();
+        if !by_keys.is_empty() && !filled {
+            self.work.files_to_read.fetch_add(by_keys.len() as u64, Relaxed);
+            let reading = Instant::now();
+            keyed_units = self.units(by_keys).await?;
+            self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
+        }
+        if count_only {
+            plans.push(Arc::new(RowCountExec::new(projected.clone(), counted)));
+        } else {
+            // The latest rows, or the earliest: the row groups that reach
+            // them. A merged file's row groups are the files ingest wrote,
+            // each a short stretch of the file's time.
+            if let Some(newest) = newest.filter(|_| self.options.row_group_times) {
+                let before = units.len() + checked.len() + keyed_units.len();
+                keyed_units = maybe_within_reach(&units, keyed_units, newest);
+                (units, checked) = within_reach(units, checked, newest);
+                self.work.row_groups_out_of_reach.fetch_add((before - units.len() - checked.len() - keyed_units.len()) as u64, Relaxed);
+            }
+            // And of those row groups the pages that reach them: a row
+            // group's rows are in the order of other columns, so each page
+            // of its times is a stretch of its own.
+            if let Some(newest) = newest.filter(|_| self.options.page_times && !units.is_empty()) {
+                let paged = self.with_pages(units).await?;
+                match page_bound(&paged, newest) {
+                    Some(bound) => {
+                        units = pages_within_reach(paged, newest, bound);
+                        checked = pages_within_reach(self.with_pages(checked).await?, newest, bound);
+                        keyed_units = pages_within_reach(self.with_pages(keyed_units).await?, newest, bound);
+                    }
+                    None => units = paged.into_iter().map(|(unit, _)| unit).collect(),
+                }
+            }
+            // DataFusion gives a limit only when every row the scan returns
+            // is one of the answer's: then the first rows will do.
+            if let Some(limit) = limit {
+                units = first_rows(units, limit as u64);
+                filled = rows_in(&units) >= limit as u64;
+            }
+            if !units.is_empty() {
+                self.work.row_groups_to_read.fetch_add(units.len() as u64, Relaxed);
+                self.work.rows_to_read.fetch_add(rows_in(&units), Relaxed);
+                // Every row of the table, with nothing asked of them: how
+                // many they are and between which times they lie is known
+                // from the list of the table's files.
+                let every = filters.is_empty() && limit.is_none() && newest.is_none() && checked.is_empty() && keyed_units.is_empty();
+                let all_rows = loaded.files.iter().map(|file| file.rows).sum::<u64>();
+                let said = (every && rows_in(&units) == all_rows).then(|| {
+                    let times = loaded.files.iter().filter(|file| file.rows > 0).fold((i64::MAX, i64::MIN), |(first, last), file| (first.min(file.min_ts_ns), last.max(file.max_ts_ns)));
+                    known(&self.schema, all_rows, times)
+                });
+                // The comparisons of other columns let the reader skip pages
+                // and rows; DataFusion checks them again above the scan.
+                plans.push(self.parquet(units, projection.map(<[usize]>::to_vec), physical(state, &column_filters, &table_schema)?, limit, said)?);
+            }
+        }
+        if !checked.is_empty() && !filled {
+            // These row groups hold rows outside the time range, and
+            // DataFusion was told the range is taken care of.
+            let wanted: Vec<usize> = projection.map_or_else(|| (0..self.schema.fields().len()).collect(), <[usize]>::to_vec);
+            plans.push(self.read_units_checked(state, checked, wanted, &time_filters, &column_filters)?);
+        }
+        if !keyed_units.is_empty() && !filled {
+            let wanted: Vec<usize> = projection.map_or_else(|| (0..self.schema.fields().len()).collect(), <[usize]>::to_vec);
+            let holding: Vec<Expr> = time_filters.iter().chain(&exact_filters).cloned().collect();
+            plans.push(self.read_units_holding(state, keyed_units, wanted, &holding, &column_filters)?);
+        }
+        Ok(match plans.len() {
+            0 => Arc::new(EmptyExec::new(projected)),
+            1 => plans.pop().expect("one plan"),
+            _ => UnionExec::try_new(plans)?,
+        })
+    }
+}
+
+/// A scan whose rows nobody looks at: only how many there are is known, and
+/// that is all the query wants.
+#[derive(Debug)]
+pub struct RowCountExec {
+    schema: SchemaRef,
+    rows: u64,
+    properties: Arc<PlanProperties>,
+}
+
+/// Rows per batch. An aggregate above builds an array a batch long.
+const COUNT_BATCH_ROWS: u64 = 1 << 20;
+
+impl RowCountExec {
+    pub fn new(schema: SchemaRef, rows: u64) -> Self {
+        let properties = PlanProperties::new(EquivalenceProperties::new(schema.clone()), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
+        RowCountExec { schema, rows, properties: Arc::new(properties) }
+    }
+}
+
+impl DisplayAs for RowCountExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "RowCountExec: rows={}", self.rows)
+    }
+}
+
+impl ExecutionPlan for RowCountExec {
+    fn name(&self) -> &str {
+        "RowCountExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![]
+    }
+
+    fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(self: Arc<Self>, _children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(self)
+    }
+
+    fn execute(&self, _partition: usize, _context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let (schema, rows) = (self.schema.clone(), self.rows);
+        let batches = (0..rows.div_ceil(COUNT_BATCH_ROWS)).map(move |i| {
+            let n = COUNT_BATCH_ROWS.min(rows - i * COUNT_BATCH_ROWS) as usize;
+            Ok(RecordBatch::try_new_with_options(schema.clone(), vec![], &RecordBatchOptions::new().with_row_count(Some(n)))?)
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), futures::stream::iter(batches))))
+    }
+
+    #[allow(deprecated)]
+    fn partition_statistics(&self, _partition: Option<usize>) -> Result<Arc<Statistics>> {
+        // Exact, so that a plain count(*) is answered without running this.
+        let mut statistics = Statistics::new_unknown(&self.schema);
+        statistics.num_rows = Precision::Exact(self.rows as usize);
+        Ok(Arc::new(statistics))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Not;
+
+    use datafusion::logical_expr::{col as column, lit, ScalarUDF};
+
+    use super::*;
+
+    fn function(name: &str) -> ScalarUDF {
+        crate::udf::all().into_iter().find(|f| f.name() == name).unwrap()
+    }
+
+    fn call(name: &str, argument: &str) -> Expr {
+        function(name).call(vec![column(col::BODY), lit(argument)])
+    }
+
+    fn all(words: &[&str]) -> Node {
+        Node::Leaf(Text::All(words.iter().map(|w| w.to_string()).collect()))
+    }
+
+    #[test]
+    fn a_comparison_of_an_attribute_is_a_question_for_the_index() {
+        use datafusion::functions::core::expr_fn::get_field;
+
+        let spans = read_schema(Shape::Traces);
+        let indexed = Indexed::WORDS.of_text("span_name").with_fields(&[col::SERVICE_NAME, "span_attributes", "resource_attributes"]);
+        assert!(indexed.attribute("span_attributes") && indexed.attribute("resource_attributes") && !indexed.attribute("scope_attributes") && !indexed.attribute(col::SERVICE_NAME));
+        // The maps of typed values are found where the map they stand
+        // beside is, and may be missing from a table's files.
+        assert!(indexed.attribute("span_attributes_int") && indexed.attribute("resource_attributes_bool") && !indexed.attribute("scope_attributes_double"));
+        assert!(spans.field_with_name("span_attributes_int").unwrap().is_nullable() && !spans.field_with_name("span_attributes").unwrap().is_nullable());
+        assert_eq!(spans.fields().len(), Shape::Traces.schema().fields().len());
+        let class = |expr: Expr| classify(&expr, &spans, indexed);
+        let attribute = |map: &str, key: &str, value: &str| Node::Attribute { map: map.to_string(), key: key.to_string(), value: value.to_string() };
+        let status = || get_field(column("span_attributes"), "http.response.status_code");
+        let is = |value: &str| attribute("span_attributes", "http.response.status_code", value);
+        assert_eq!(class(status().eq(lit("500"))), Class::Text { node: is("500"), exact: true });
+        assert_eq!(class(lit("500").eq(status())), Class::Text { node: is("500"), exact: true });
+        assert_eq!(class(status().in_list(vec![lit("500"), lit("503")], false)), Class::Text { node: Node::Or(vec![is("500"), is("503")]), exact: true });
+        assert_eq!(
+            class(get_field(column("resource_attributes"), "k8s.pod.name").eq(lit("cart-0")).or(status().eq(lit("500")))),
+            Class::Text { node: Node::Or(vec![attribute("resource_attributes", "k8s.pod.name", "cart-0"), is("500")]), exact: true }
+        );
+        assert_eq!(
+            class(status().eq(lit("500")).and(column(col::SERVICE_NAME).eq(lit("cart")))),
+            Class::Text { node: Node::And(vec![is("500"), Node::Value { column: col::SERVICE_NAME.to_string(), value: "cart".to_string() }]), exact: true }
+        );
+        // A value of any length: one too long to be a term is among the keys.
+        let long = "v".repeat(5000);
+        assert_eq!(class(status().eq(lit(long.clone()))), Class::Text { node: is(&long), exact: true });
+        // A row without the entry is neither equal nor unequal, and the rows
+        // an index lists under an attribute are not all that hold it: what
+        // asks for the rows without one is for whoever reads the rows.
+        let asked_of_the_index = |expr: Expr| matches!(class(expr), Class::Text { .. });
+        assert!(!asked_of_the_index(status().not_eq(lit("500"))));
+        assert!(!asked_of_the_index(status().in_list(vec![lit("500")], true)));
+        assert!(!asked_of_the_index(status().eq(lit("500")).not()));
+        assert!(!asked_of_the_index(status().eq(lit("500")).or(column(col::SERVICE_NAME).eq(lit("cart"))).not()));
+        // A map whose attributes the index does not find, a key no term
+        // holds, a value that is not text, an index without attributes.
+        assert!(!asked_of_the_index(get_field(column("scope_attributes"), "build").eq(lit("abc"))));
+        assert!(!asked_of_the_index(get_field(column("span_attributes"), "odd\0key").eq(lit("x"))));
+        assert!(!asked_of_the_index(status().eq(lit(500))));
+        assert!(!matches!(classify(&status().eq(lit("500")), &spans, Indexed::WORDS), Class::Text { .. }));
+        // Nothing that only counts terms answers one.
+        assert!(Node::And(vec![is("500"), all(&["orders"])]).has_attributes() && !all(&["orders"]).has_attributes());
+
+        // A value sent as a number or a boolean is asked for by the map of
+        // its type, and the index lists it under its text.
+        let typed = |ending: &str| get_field(column(format!("span_attributes{ending}")), "http.response.status_code");
+        let of = |ending: &str, value: &str| attribute(&format!("span_attributes{ending}"), "http.response.status_code", value);
+        assert_eq!(class(typed("_int").eq(lit(500i64))), Class::Text { node: of("_int", "500"), exact: true });
+        assert_eq!(class(lit(-3i32).eq(typed("_int"))), Class::Text { node: of("_int", "-3"), exact: true });
+        assert_eq!(class(typed("_int").in_list(vec![lit(500i64), lit(503i64)], false)), Class::Text { node: Node::Or(vec![of("_int", "500"), of("_int", "503")]), exact: true });
+        assert_eq!(class(typed("_double").eq(lit(0.25f64))), Class::Text { node: of("_double", "0.25"), exact: true });
+        assert_eq!(class(typed("_double").eq(lit(2f64))), Class::Text { node: of("_double", "2.0"), exact: true });
+        assert_eq!(class(typed("_bool").eq(lit(true))), Class::Text { node: of("_bool", "true"), exact: true });
+        // An entry of a map of booleans by itself, which is what is left of
+        // `= true` once it is simplified, and under a NOT, of `= false`.
+        assert_eq!(class(typed("_bool")), Class::Text { node: of("_bool", "true"), exact: true });
+        assert_eq!(class(typed("_bool").not()), Class::Text { node: of("_bool", "false"), exact: true });
+        assert_eq!(class(typed("_bool").eq(lit(false))), Class::Text { node: of("_bool", "false"), exact: true });
+        assert!(!asked_of_the_index(typed("_int").not()) && !asked_of_the_index(typed("_double").eq(lit(f64::NAN))));
+        // A constant of another type than the map's is for whoever reads
+        // the rows, as a comparison that is not equality is.
+        assert!(!asked_of_the_index(typed("_int").eq(lit("500"))) && !asked_of_the_index(typed("_double").eq(lit(2i64))) && !asked_of_the_index(typed("_bool").eq(lit("true"))));
+        assert!(!asked_of_the_index(typed("_int").gt_eq(lit(500i64))) && !asked_of_the_index(typed("_int").not_eq(lit(500i64))));
+
+        // The function that reads a key whichever type it was sent as asks
+        // for the rows that hold the text, and for those that hold the
+        // number or the boolean it is; and its rows are checked.
+        let function = crate::udf::attribute();
+        let any = |maps: &[&str], key: &str| {
+            let mut args: Vec<Expr> = maps.iter().map(|map| column(*map)).collect();
+            args.push(lit(key));
+            function.call(args)
+        };
+        let read = || any(&["span_attributes", "span_attributes_int", "span_attributes_double", "span_attributes_bool"], "http.response.status_code");
+        assert_eq!(class(read().eq(lit("500"))), Class::Text { node: Node::Or(vec![is("500"), of("_int", "500")]), exact: false });
+        assert_eq!(class(read().eq(lit("0.5"))), Class::Text { node: Node::Or(vec![is("0.5"), of("_double", "0.5")]), exact: false });
+        assert_eq!(class(read().eq(lit("true"))), Class::Text { node: Node::Or(vec![is("true"), of("_bool", "true")]), exact: false });
+        assert_eq!(class(read().eq(lit("GET"))), Class::Text { node: Node::Or(vec![is("GET")]).simplify(), exact: false });
+        // Text that is no number as a number is written is text alone.
+        assert_eq!(class(read().eq(lit("0500"))), Class::Text { node: Node::Or(vec![is("0500")]).simplify(), exact: false });
+        assert_eq!(class(read().eq(lit("NaN"))), Class::Text { node: Node::Or(vec![is("NaN"), of("_double", "NaN")]), exact: false });
+        assert_eq!(
+            class(read().in_list(vec![lit("500"), lit("x")], false)),
+            Class::Text { node: Node::Or(vec![Node::Or(vec![is("500"), of("_int", "500")]), Node::Or(vec![is("x")])]).simplify(), exact: false }
+        );
+        // Of the map alone, as a table made before values kept their types
+        // is read, it asks the same.
+        assert_eq!(class(any(&["span_attributes"], "http.response.status_code").eq(lit("500"))), Class::Text { node: Node::Or(vec![is("500"), of("_int", "500")]), exact: false });
+        // And with another filter the whole is checked.
+        assert!(matches!(class(read().eq(lit("500")).and(column(col::SERVICE_NAME).eq(lit("cart")))), Class::Text { exact: false, .. }));
+        assert!(!asked_of_the_index(any(&["scope_attributes"], "build").eq(lit("abc"))) && !asked_of_the_index(read().not_eq(lit("500"))));
+    }
+
+    #[test]
+    fn filters_are_sorted_into_what_can_answer_them() {
+        let schema = Shape::Otel.schema();
+        let class = |expr: Expr| classify(&expr, &schema, Indexed::WORDS);
+        assert_eq!(class(call("word_terms", "failed order")), Class::Text { node: all(&["failed", "order"]), exact: true });
+        assert_eq!(
+            class(call("word_terms", "error").and(call("word_terms", "cache").not())),
+            Class::Text { node: Node::And(vec![all(&["error"]), Node::Not(Box::new(all(&["cache"])))]), exact: true }
+        );
+        // A phrase narrows to the rows holding its longer words.
+        assert_eq!(class(call("word_phrase", "failed to place order")), Class::Text { node: all(&["failed", "place", "order"]), exact: false });
+        assert_eq!(
+            class(call("word_phrase", "place order").or(call("word_terms", "charge"))),
+            Class::Text { node: Node::Or(vec![all(&["place", "order"]), all(&["charge"])]), exact: false }
+        );
+        // Nothing to narrow with: a short word, a phrase turned around.
+        assert_eq!(class(call("word_terms", "to")), Class::Other);
+        assert_eq!(class(call("word_phrase", "place order").not()), Class::Other);
+        assert_eq!(class(call("word_terms", "go to").and(call("word_terms", "error"))), Class::Text { node: all(&["error"]), exact: false });
+        // An index of every word and where it stands answers each of those.
+        let with_positions = |expr: Expr| classify(&expr, &schema, Indexed::POSITIONS);
+        let phrase = |words: &[&str]| Node::Leaf(Text::Phrase(words.iter().map(|w| w.to_string()).collect()));
+        assert_eq!(with_positions(call("word_phrase", "failed to place order")), Class::Text { node: phrase(&["failed", "to", "place", "order"]), exact: true });
+        assert_eq!(with_positions(call("word_terms", "to")), Class::Text { node: all(&["to"]), exact: true });
+        assert_eq!(with_positions(call("word_phrase", "place order").not()), Class::Text { node: Node::Not(Box::new(phrase(&["place", "order"]))), exact: true });
+        assert_eq!(
+            with_positions(call("word_phrase", "place order").or(call("word_terms", "charge"))),
+            Class::Text { node: Node::Or(vec![phrase(&["place", "order"]), all(&["charge"])]), exact: true }
+        );
+        // Another column's text is not the body's.
+        assert_eq!(class(function("word_terms").call(vec![column(col::SERVICE_NAME), lit("cart")])), Class::Other);
+
+        let at = |us: i64| lit(ScalarValue::TimestampMicrosecond(Some(us), Some("UTC".into())));
+        assert_eq!(class(column(col::TIMESTAMP).gt_eq(at(5))), Class::Time(TimeRange { lo: 5000, hi: i64::MAX }));
+        // The time to the nanosecond, compared where a microsecond begins
+        // or ends, is the same comparison of the time.
+        let nanos = |ns: i64| lit(ScalarValue::Int64(Some(ns)));
+        assert_eq!(class(column(col::TIMESTAMP_NS).gt_eq(nanos(5000))), Class::Time(TimeRange { lo: 5000, hi: i64::MAX }));
+        assert_eq!(class(column(col::TIMESTAMP_NS).gt(nanos(5999))), Class::Time(TimeRange { lo: 6000, hi: i64::MAX }));
+        assert_eq!(class(column(col::TIMESTAMP_NS).lt_eq(nanos(5999))), Class::Time(TimeRange { lo: i64::MIN, hi: 5999 }));
+        assert_eq!(class(column(col::TIMESTAMP_NS).lt(nanos(5000))), Class::Time(TimeRange { lo: i64::MIN, hi: 4999 }));
+        assert_eq!(class(nanos(5000).lt_eq(column(col::TIMESTAMP_NS))), Class::Time(TimeRange { lo: 5000, hi: i64::MAX }));
+        assert_eq!(class(column(col::TIMESTAMP_NS).gt_eq(nanos(-1000))), Class::Time(TimeRange { lo: -1000, hi: i64::MAX }));
+        assert_eq!(class(column(col::TIMESTAMP_NS).gt(nanos(-1))), Class::Time(TimeRange { lo: 0, hi: i64::MAX }));
+        // Anywhere else it is a column's comparison, which says a wider
+        // range of the time: the microseconds its rows are in.
+        let wider = |expr: Expr| {
+            let (time, exact) = of_nanoseconds(&expr, &schema).expect("a comparison of timestamp_ns");
+            assert!(!exact);
+            class(time)
+        };
+        for expr in [column(col::TIMESTAMP_NS).gt_eq(nanos(5001)), column(col::TIMESTAMP_NS).gt(nanos(5000)), column(col::TIMESTAMP_NS).lt_eq(nanos(5000)), column(col::TIMESTAMP_NS).lt(nanos(5001)), column(col::TIMESTAMP_NS).eq(nanos(5000))] {
+            assert_eq!(class(expr), Class::Column);
+        }
+        assert_eq!(wider(column(col::TIMESTAMP_NS).gt_eq(nanos(5001))), Class::Time(TimeRange { lo: 5000, hi: i64::MAX }));
+        assert_eq!(wider(column(col::TIMESTAMP_NS).gt(nanos(5000))), Class::Time(TimeRange { lo: 5000, hi: i64::MAX }));
+        assert_eq!(wider(column(col::TIMESTAMP_NS).lt_eq(nanos(5000))), Class::Time(TimeRange { lo: i64::MIN, hi: 5999 }));
+        assert_eq!(wider(column(col::TIMESTAMP_NS).lt(nanos(5001))), Class::Time(TimeRange { lo: i64::MIN, hi: 5999 }));
+        assert_eq!(wider(column(col::TIMESTAMP_NS).lt(nanos(-999))), Class::Time(TimeRange { lo: i64::MIN, hi: -1 }));
+        assert_eq!(wider(column(col::TIMESTAMP_NS).eq(nanos(5432))), Class::Time(TimeRange { lo: 5000, hi: 5999 }));
+        assert_eq!(of_nanoseconds(&column(col::TIMESTAMP_NS).not_eq(nanos(5000)), &schema), None);
+        assert_eq!(of_nanoseconds(&column(col::TIMESTAMP).gt_eq(at(5)), &schema), None);
+        assert_eq!(of_nanoseconds(&column(col::TIMESTAMP_NS).gt(nanos(i64::MAX)), &schema), None);
+        assert_eq!(class(column(col::TIMESTAMP).gt(at(5))), Class::Time(TimeRange { lo: 6000, hi: i64::MAX }));
+        assert_eq!(class(column(col::TIMESTAMP).lt_eq(at(5))), Class::Time(TimeRange { lo: i64::MIN, hi: 5999 }));
+        assert_eq!(class(column(col::TIMESTAMP).lt(at(5))), Class::Time(TimeRange { lo: i64::MIN, hi: 4999 }));
+        assert_eq!(class(at(5).lt(column(col::TIMESTAMP))), Class::Time(TimeRange { lo: 6000, hi: i64::MAX }));
+        assert_eq!(class(column(col::SERVICE_NAME).eq(lit("cart"))), Class::Column);
+        assert_eq!(class(column(col::SEVERITY_NUMBER).gt_eq(lit(13))), Class::Column);
+        assert_eq!(class(column(col::SERVICE_NAME).like(lit("c%"))), Class::Other);
+
+        // A table of spans lists its rows by trace: a trace asked for by its
+        // id, or several, is found through each file's keys.
+        let spans = Shape::Traces.schema();
+        let keyed = |expr: Expr| classify(&expr, &spans, Indexed::WORDS.of_text("span_name").of_key(Some(col::TRACE_ID)));
+        let id = |byte: u8| lit(ScalarValue::Binary(Some(vec![byte; 16])));
+        assert_eq!(keyed(column(col::TRACE_ID).eq(id(1))), Class::Key(vec![vec![1; 16]]));
+        assert_eq!(keyed(id(2).eq(column(col::TRACE_ID))), Class::Key(vec![vec![2; 16]]));
+        assert_eq!(keyed(datafusion::logical_expr::cast(column(col::TRACE_ID), DataType::Binary).eq(id(1))), Class::Key(vec![vec![1; 16]]));
+        assert_eq!(keyed(column(col::TRACE_ID).eq(lit(ScalarValue::FixedSizeBinary(16, Some(vec![4; 16]))))), Class::Key(vec![vec![4; 16]]));
+        assert_eq!(keyed(column(col::TRACE_ID).in_list(vec![id(1), id(3)], false)), Class::Key(vec![vec![1; 16], vec![3; 16]]));
+        assert_eq!(keyed(column(col::TRACE_ID).in_list(vec![id(1)], true)), Class::Other);
+        assert_eq!(keyed(column(col::TRACE_ID).not_eq(id(1))), Class::Other);
+        assert_eq!(keyed(column(col::SPAN_ID).eq(lit(ScalarValue::Binary(Some(vec![1; 8]))))), Class::Other);
+        // In a table that does not, the rows are read for it.
+        assert_eq!(classify(&column(col::TRACE_ID).eq(id(1)), &spans, Indexed::WORDS), Class::Other);
+
+        // An index that holds the values of a column is asked which rows
+        // hold one, and its answer needs no checking.
+        let fields = Indexed::WORDS.with_fields(&[col::SERVICE_NAME, col::SEVERITY_TEXT]);
+        assert!(fields.field(col::SERVICE_NAME) && fields.field(col::SEVERITY_TEXT) && !fields.field(col::SCOPE_NAME) && !fields.field(col::BODY));
+        let with_fields = |expr: Expr| classify(&expr, &schema, fields);
+        let value = |column: &str, value: &str| Node::Value { column: column.to_string(), value: value.to_string() };
+        let not = |node: Node| Node::Not(Box::new(node));
+        assert_eq!(with_fields(column(col::SERVICE_NAME).eq(lit("cart"))), Class::Text { node: value(col::SERVICE_NAME, "cart"), exact: true });
+        assert_eq!(with_fields(lit("cart").eq(column(col::SERVICE_NAME))), Class::Text { node: value(col::SERVICE_NAME, "cart"), exact: true });
+        assert_eq!(with_fields(column(col::SEVERITY_TEXT).not_eq(lit("INFO"))), Class::Text { node: not(value(col::SEVERITY_TEXT, "INFO")), exact: true });
+        assert_eq!(
+            with_fields(column(col::SEVERITY_TEXT).in_list(vec![lit("ERROR"), lit("FATAL")], false)),
+            Class::Text { node: Node::Or(vec![value(col::SEVERITY_TEXT, "ERROR"), value(col::SEVERITY_TEXT, "FATAL")]), exact: true }
+        );
+        assert_eq!(with_fields(column(col::SEVERITY_TEXT).in_list(vec![lit("INFO")], true)), Class::Text { node: not(value(col::SEVERITY_TEXT, "INFO")), exact: true });
+        assert_eq!(
+            with_fields(column(col::SERVICE_NAME).eq(lit("cart")).and(call("word_terms", "error")).or(column(col::SEVERITY_TEXT).eq(lit("FATAL")))),
+            Class::Text { node: Node::Or(vec![Node::And(vec![value(col::SERVICE_NAME, "cart"), all(&["error"])]), value(col::SEVERITY_TEXT, "FATAL")]), exact: true }
+        );
+        // Joined with a question the index only narrows, the whole is
+        // checked again.
+        assert_eq!(
+            with_fields(column(col::SERVICE_NAME).eq(lit("cart")).and(call("word_phrase", "place order"))),
+            Class::Text { node: Node::And(vec![value(col::SERVICE_NAME, "cart"), all(&["place", "order"])]), exact: false }
+        );
+        // A column whose values the index does not hold, a value too long to
+        // be a term, a value that is not text, another comparison.
+        assert_eq!(with_fields(column(col::SCOPE_NAME).eq(lit("cart"))), Class::Column);
+        assert_eq!(with_fields(column(col::SERVICE_NAME).eq(lit("c".repeat(FIELD_VALUE_MAX + 1)))), Class::Column);
+        assert_eq!(with_fields(column(col::SERVICE_NAME).eq(lit(5))), Class::Column);
+        assert_eq!(with_fields(column(col::SERVICE_NAME).gt(lit("cart"))), Class::Column);
+        assert_eq!(with_fields(column(col::SERVICE_NAME).in_list(vec![lit("cart"), lit(5)], false)), Class::Other);
+
+        // An index that lists its rows by severity number is asked for the
+        // rows of the numbers a comparison keeps, whichever way round it is
+        // written.
+        let levels = Indexed::POSITIONS.with_fields(&[SEVERITY_FIELD]);
+        assert!(levels.severity && !Indexed::POSITIONS.severity && !fields.severity);
+        let with_levels = |expr: Expr| classify(&expr, &schema, levels);
+        let level = |values: &[&str]| Node::Or(values.iter().map(|v| value(SEVERITY_FIELD, v)).collect());
+        assert_eq!(with_levels(column(col::SEVERITY_NUMBER).gt_eq(lit(22))), Class::Text { node: level(&["22", "23", "24", ">"]), exact: true });
+        assert_eq!(with_levels(lit(22i64).lt_eq(column(col::SEVERITY_NUMBER))), Class::Text { node: level(&["22", "23", "24", ">"]), exact: true });
+        assert_eq!(with_levels(column(col::SEVERITY_NUMBER).eq(lit(9))), Class::Text { node: value(SEVERITY_FIELD, "09"), exact: true });
+        assert_eq!(with_levels(column(col::SEVERITY_NUMBER).not_eq(lit(9))), Class::Text { node: not(value(SEVERITY_FIELD, "09")), exact: true });
+        assert_eq!(with_levels(column(col::SEVERITY_NUMBER).lt(lit(1))), Class::Text { node: level(&["<", "00"]), exact: true });
+        assert_eq!(
+            with_levels(call("word_terms", "error").and(column(col::SEVERITY_NUMBER).gt(lit(23)))),
+            Class::Text { node: Node::And(vec![all(&["error"]), level(&["24", ">"])]), exact: true }
+        );
+        // A number the index does not list on its own is compared row by
+        // row, as is text, and any number where the index has no such list.
+        assert_eq!(with_levels(column(col::SEVERITY_NUMBER).gt_eq(lit(30))), Class::Column);
+        assert_eq!(with_levels(column(col::SEVERITY_NUMBER).eq(lit("9"))), Class::Column);
+        assert_eq!(with_fields(column(col::SEVERITY_NUMBER).gt_eq(lit(22))), Class::Column);
+    }
+
+    #[test]
+    fn an_index_answer_is_cut_at_the_row_groups() {
+        let (select, skip) = (RowSelector::select, RowSelector::skip);
+        let selection = |selectors: Vec<RowSelector>| RowGroupAccess::Selection(RowSelection::from(selectors));
+        let mut chosen = Bitmap::empty(10);
+        for row in [0, 1, 4, 5, 6, 7] {
+            chosen.set(row);
+        }
+        // Row groups of rows 0 to 2, none, 3, 4 to 7, 8 and 9.
+        assert_eq!(
+            row_group_accesses(&[3, 0, 1, 4, 2], Some(&chosen), &[]).unwrap(),
+            vec![(selection(vec![select(2), skip(1)]), 2), (RowGroupAccess::Skip, 0), (RowGroupAccess::Skip, 0), (RowGroupAccess::Scan, 4), (RowGroupAccess::Skip, 0)]
+        );
+        assert_eq!(row_group_accesses(&[10], Some(&chosen), &[]).unwrap(), vec![(selection(vec![select(2), skip(2), select(4), skip(2)]), 6)]);
+        assert_eq!(row_group_accesses(&[2, 4, 4], Some(&chosen), &[]).unwrap(), vec![(RowGroupAccess::Scan, 2), (selection(vec![skip(2), select(2)]), 2), (selection(vec![select(2), skip(2)]), 2)]);
+        assert_eq!(row_group_accesses(&[3, 2], None, &[]).unwrap(), vec![(RowGroupAccess::Scan, 3), (RowGroupAccess::Scan, 2)]);
+        // Row groups that will not be read: their chosen rows are counted
+        // and no more, whether some of the rows are chosen or all.
+        assert_eq!(
+            row_group_accesses(&[3, 0, 1, 4, 2], Some(&chosen), &[true, true, true, true, false]).unwrap(),
+            vec![(RowGroupAccess::Skip, 2), (RowGroupAccess::Skip, 0), (RowGroupAccess::Skip, 0), (RowGroupAccess::Skip, 4), (RowGroupAccess::Skip, 0)]
+        );
+        assert_eq!(row_group_accesses(&[2, 4, 4], Some(&chosen), &[false, true]).unwrap(), vec![(RowGroupAccess::Scan, 2), (RowGroupAccess::Skip, 2), (selection(vec![select(2), skip(2)]), 2)]);
+        // An index of another file's rows.
+        assert!(row_group_accesses(&[3, 2], Some(&chosen), &[]).is_err());
+    }
+
+    #[test]
+    fn a_scan_of_every_row_says_how_many_they_are_and_between_which_times() {
+        use arrow::datatypes::Field;
+        let schema = Schema::new(vec![
+            Field::new(col::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), false),
+            Field::new(col::TIMESTAMP_NS, DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+        ]);
+        // A time before 1970 rounds down, as the writer's microseconds do.
+        let said = known(&schema, 12, (-1_500, 2_999));
+        assert_eq!(said.num_rows, Precision::Exact(12));
+        let zone = || Some("UTC".into());
+        let (time, ns, body) = (&said.column_statistics[0], &said.column_statistics[1], &said.column_statistics[2]);
+        assert_eq!((&time.min_value, &time.max_value), (&Precision::Exact(ScalarValue::TimestampMicrosecond(Some(-2), zone())), &Precision::Exact(ScalarValue::TimestampMicrosecond(Some(2), zone()))));
+        assert_eq!((&ns.min_value, &ns.max_value), (&Precision::Exact(ScalarValue::Int64(Some(-1_500))), &Precision::Exact(ScalarValue::Int64(Some(2_999)))));
+        assert_eq!((&time.null_count, &ns.null_count), (&Precision::Exact(0), &Precision::Exact(0)));
+        // Nothing is said of any other column.
+        assert_eq!((&body.min_value, &body.max_value, &body.null_count), (&Precision::Absent, &Precision::Absent, &Precision::Absent));
+    }
+
+    #[test]
+    fn a_limit_takes_the_first_rows() {
+        let (select, skip) = (RowSelector::select, RowSelector::skip);
+        let selection = |selectors: Vec<RowSelector>| RowGroupAccess::Selection(RowSelection::from(selectors));
+        let file = Arc::new(File { key: Path::from("f"), size: 1, rows: 30, min_ts_ns: 0, max_ts_ns: 1, index: None });
+        let unit = |row_group, access, rows| Unit { file: file.clone(), row_groups: 3, row_group, access, rows, times: None };
+        let units = || vec![unit(0, selection(vec![skip(2), select(3), skip(1), select(4)]), 7), unit(1, RowGroupAccess::Scan, 10), unit(2, RowGroupAccess::Scan, 10)];
+        let read = |units: &[Unit]| units.iter().map(|u| (u.row_group, u.access.clone(), u.rows)).collect::<Vec<_>>();
+        assert_eq!(read(&first_rows(units(), 4)), vec![(0, selection(vec![skip(2), select(3), skip(1), select(1), skip(3)]), 4)]);
+        assert_eq!(read(&first_rows(units(), 7)), vec![(0, selection(vec![skip(2), select(3), skip(1), select(4)]), 7)]);
+        assert_eq!(read(&first_rows(units(), 12)), vec![(0, selection(vec![skip(2), select(3), skip(1), select(4)]), 7), (1, selection(vec![select(5), skip(5)]), 5)]);
+        assert_eq!(first_rows(units(), 100).len(), 3);
+        assert!(first_rows(units(), 0).is_empty());
+    }
+
+    #[test]
+    fn the_newest_rows_need_only_the_row_groups_that_reach_them() {
+        let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
+        let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_groups: 4, row_group, access: RowGroupAccess::Scan, rows, times };
+        let kept = |units: Vec<Unit>, newest: Newest| within_reach(units, Vec::new(), newest).0.iter().map(|unit| unit.row_group).collect::<Vec<usize>>();
+        let (latest, earliest) = (|rows| Newest { rows, latest: true }, |rows| Newest { rows, latest: false });
+        // Four row groups whose times overlap, as the files of one commit do.
+        let four = || vec![unit(0, Some((0, 50)), 10), unit(1, Some((20, 70)), 10), unit(2, Some((40, 90)), 10), unit(3, Some((60, 100)), 10)];
+        // The latest ten are at or after 60, where the last row group begins: the first stops short of it.
+        assert_eq!(kept(four(), latest(10)), vec![1, 2, 3]);
+        // Eleven need the row group that begins at 40, and every one reaches 40.
+        assert_eq!(kept(four(), latest(11)), vec![0, 1, 2, 3]);
+        // The earliest ten are at or before 50, where the first row group ends.
+        assert_eq!(kept(four(), earliest(10)), vec![0, 1, 2]);
+        // More rows than there are: all of them.
+        assert_eq!(kept(four(), latest(41)), vec![0, 1, 2, 3]);
+        // A row group that does not say its times keeps them all.
+        let mut silent = four();
+        silent[3].times = None;
+        assert_eq!(kept(silent, latest(10)), vec![0, 1, 2, 3]);
+        // A row group that ends exactly at the time is kept: its last row may tie.
+        assert_eq!(kept(vec![unit(0, Some((0, 60)), 5), unit(1, Some((60, 100)), 10)], latest(10)), vec![0, 1]);
+
+        // Row groups a time range ends within: their rows may be outside it,
+        // so they count for nothing towards the time, and one is read only
+        // when it reaches the time the others give.
+        let both = |units: Vec<Unit>, checked: Vec<Unit>, newest: Newest| {
+            let (units, checked) = within_reach(units, checked, newest);
+            (units.iter().map(|unit| unit.row_group).collect::<Vec<usize>>(), checked.iter().map(|unit| unit.row_group).collect::<Vec<usize>>())
+        };
+        let cut = || vec![unit(4, Some((0, 55)), 1000), unit(5, Some((90, 200)), 1000), unit(6, None, 1000)];
+        // The latest ten are at or after 60: the one that ends at 55 is left, the one that reaches 200 and the one that does not say are read.
+        assert_eq!(both(four(), cut(), latest(10)), (vec![1, 2, 3], vec![5, 6]));
+        // With no time to go by, every one of them is read.
+        assert_eq!(both(four(), cut(), latest(41)), (vec![0, 1, 2, 3], vec![4, 5, 6]));
+        assert_eq!(both(Vec::new(), cut(), latest(10)), (vec![], vec![4, 5, 6]));
+    }
+
+    #[test]
+    fn the_newest_rows_need_only_the_pages_that_reach_them() {
+        let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
+        // Row groups of four pages of ten rows, in the order of some other
+        // column: every page spans most of the row group's time.
+        let pages = |times: [(i64, i64); 4]| Pages { pages: times.iter().enumerate().map(|(i, &times)| PageTimes { first_row: i as u64 * 10, rows: 10, times }).collect(), group_rows: 40 };
+        let unit = |row_group: usize, access: RowGroupAccess, rows: u64| Unit { file: file.clone(), row_groups: 2, row_group, access, rows, times: Some((0, 100)) };
+        let two = || vec![(unit(0, RowGroupAccess::Scan, 40), Some(pages([(0, 100), (5, 90), (10, 95), (20, 99)]))), (unit(1, RowGroupAccess::Scan, 40), Some(pages([(1, 98), (2, 97), (3, 50), (4, 96)])))];
+        let (latest, earliest) = (|rows| Newest { rows, latest: true }, |rows| Newest { rows, latest: false });
+        let selectors = |unit: &Unit| match &unit.access {
+            RowGroupAccess::Selection(selection) => selection.iter().map(|selector| (selector.skip, selector.row_count)).collect::<Vec<_>>(),
+            RowGroupAccess::Scan => vec![(false, unit.rows as usize)],
+            RowGroupAccess::Skip => vec![],
+        };
+        // Every page holds a row at its latest time: the latest three rows
+        // are at or after 98, the third of those times.
+        assert_eq!(page_bound(&two(), latest(3)), Some(98));
+        let kept = pages_within_reach(two(), latest(3), 98);
+        assert_eq!(kept.iter().map(|unit| (unit.row_group, unit.rows, selectors(unit))).collect::<Vec<_>>(), vec![(0, 20, vec![(false, 10), (true, 20), (false, 10)]), (1, 10, vec![(false, 10), (true, 30)])]);
+        // The latest five: at or after 96, which five pages reach.
+        assert_eq!(page_bound(&two(), latest(5)), Some(96));
+        assert_eq!(pages_within_reach(two(), latest(5), 96).iter().map(|unit| (unit.row_group, unit.rows)).collect::<Vec<_>>(), vec![(0, 20), (1, 30)]);
+        // More than a row a page: the rest of a page's rows are known only to be at or after its earliest time.
+        assert_eq!(page_bound(&two(), latest(9)), Some(20));
+        assert_eq!(page_bound(&two(), latest(80)), Some(0));
+        assert_eq!(page_bound(&two(), latest(81)), None);
+        // The earliest three are at or before 2.
+        assert_eq!(page_bound(&two(), earliest(3)), Some(2));
+        assert_eq!(pages_within_reach(two(), earliest(3), 2).iter().map(|unit| (unit.row_group, unit.rows)).collect::<Vec<_>>(), vec![(0, 10), (1, 20)]);
+
+        // Rows an index chose: five of the page that ends at 99, and the
+        // row at 99 may not be one of them, so they count from 20.
+        let chosen = || RowGroupAccess::Selection(RowSelection::from(vec![RowSelector::skip(8), RowSelector::select(4), RowSelector::skip(20), RowSelector::select(5), RowSelector::skip(3)]));
+        let some = || vec![(unit(0, chosen(), 9), Some(pages([(0, 100), (5, 90), (10, 95), (20, 99)])))];
+        assert_eq!(some()[0].1.as_ref().unwrap().chosen(&chosen()), vec![2, 2, 0, 5]);
+        assert_eq!(page_bound(&some(), latest(5)), Some(20));
+        assert_eq!(page_bound(&some(), latest(6)), Some(5));
+        // Past 96 only the two pages that reach it, and of them the rows chosen.
+        let kept = pages_within_reach(some(), latest(5), 96);
+        assert_eq!(kept.iter().map(|unit| (unit.rows, selectors(unit))).collect::<Vec<_>>(), vec![(7, vec![(true, 8), (false, 2), (true, 22), (false, 5), (true, 3)])]);
+        // Every page with a chosen row reaches 20: nothing changes.
+        let kept = pages_within_reach(some(), latest(5), 5);
+        assert_eq!(kept.iter().map(|unit| (unit.rows, selectors(unit))).collect::<Vec<_>>(), vec![(9, vec![(true, 8), (false, 4), (true, 20), (false, 5), (true, 3)])]);
+        // No page reaches: the row group is not read.
+        assert!(pages_within_reach(some(), latest(5), 101).is_empty());
+
+        // A row group whose pages are not known is one stretch of its times, and stays whole.
+        let plain = || vec![(unit(0, RowGroupAccess::Scan, 40), None), (unit(1, RowGroupAccess::Scan, 40), Some(pages([(1, 98), (2, 97), (3, 50), (4, 96)])))];
+        assert_eq!(page_bound(&plain(), latest(3)), Some(96));
+        assert_eq!(pages_within_reach(plain(), latest(3), 96).iter().map(|unit| (unit.row_group, unit.rows)).collect::<Vec<_>>(), vec![(0, 40), (1, 30)]);
+        let mut silent = plain();
+        silent[0].0.times = None;
+        assert_eq!(page_bound(&silent, latest(3)), None);
+        assert_eq!(pages_within_reach(silent, latest(3), 99).iter().map(|unit| (unit.row_group, unit.rows)).collect::<Vec<_>>(), vec![(0, 40)]);
+    }
+
+    #[test]
+    fn a_row_group_lies_in_a_time_range_outside_it_or_across_an_end() {
+        // From 5,000 to 9,999 nanoseconds, and times in microseconds.
+        let range = TimeRange { lo: 5_000, hi: 9_999 };
+        assert_eq!(range.place((5, 9), 1_000), Place::Inside);
+        assert_eq!(range.place((5, 10), 1_000), Place::Cut);
+        assert_eq!(range.place((4, 9), 1_000), Place::Cut);
+        assert_eq!(range.place((0, 4), 1_000), Place::Outside);
+        assert_eq!(range.place((10, 20), 1_000), Place::Outside);
+        assert_eq!(range.place((0, 20), 1_000), Place::Cut);
+        // The same times in nanoseconds are all before the range.
+        assert_eq!(range.place((5, 9), 1), Place::Outside);
+        // No range at all holds any times, however far off.
+        assert_eq!(TimeRange::ALL.place((i64::MIN / 2, i64::MAX / 2), 1_000), Place::Inside);
+    }
+
+    #[test]
+    fn the_newest_rows_need_only_the_files_that_reach_them() {
+        // Stretches of time and the rows each holds, newest first.
+        let stretches = [(90, 100, 5), (70, 95, 10), (60, 80, 100), (10, 50, 1000)];
+        let latest = |rows| Newest { rows, latest: true };
+        let earliest = |rows| Newest { rows, latest: false };
+        // Five rows are at 90 or later, fifteen at 70 or later.
+        assert_eq!(latest(5).bound(stretches.into_iter()), Some(90));
+        assert_eq!(latest(6).bound(stretches.into_iter()), Some(70));
+        assert_eq!(latest(15).bound(stretches.into_iter()), Some(70));
+        assert_eq!(latest(16).bound(stretches.into_iter()), Some(60));
+        assert_eq!(latest(1115).bound(stretches.into_iter()), Some(10));
+        assert_eq!(latest(1116).bound(stretches.into_iter()), None);
+        // The stretch that ends at 95 may hold a row later than 90, the one that ends at 80 cannot.
+        assert!(latest(5).reaches((70, 95), 90) && latest(5).reaches((90, 100), 90) && !latest(5).reaches((60, 80), 90));
+        // The earliest: a thousand rows are at 50 or before.
+        assert_eq!(earliest(1000).bound(stretches.into_iter()), Some(50));
+        assert_eq!(earliest(1001).bound(stretches.into_iter()), Some(80));
+        assert_eq!(earliest(1116).bound(stretches.into_iter()), None);
+        assert!(earliest(1000).reaches((10, 50), 50) && earliest(1000).reaches((50, 80), 50) && !earliest(1000).reaches((60, 80), 50));
+        // Times at both ends of what a column can hold.
+        let wide = [(i64::MIN, i64::MAX, 1), (i64::MIN, -1, 1)];
+        assert_eq!(latest(2).bound(wide.into_iter()), Some(i64::MIN));
+        assert_eq!(earliest(2).bound(wide.into_iter()), Some(i64::MAX));
+        assert_eq!(earliest(1).bound(wide.into_iter()), Some(-1));
+    }
+
+    #[test]
+    fn times_are_counted_by_their_minutes() {
+        use arrow::array::{Array, TimestampMicrosecondArray};
+        // Two rows in the minute before 1970, three in its first, one an hour on.
+        let times = TimestampMicrosecondArray::from(vec![-2, -1, 0, 1, 59_999_999, 3_600_000_000]).with_timezone("UTC");
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(col::TIMESTAMP, times.data_type().clone(), false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(times)]).unwrap();
+        let (mut tally, mut totals) = (MinuteTally::default(), HashMap::new());
+        tally.add(&batch).unwrap();
+        tally.add(&batch).unwrap();
+        tally.into_totals(&mut totals).unwrap();
+        let by_minute: BTreeMap<i64, u64> = totals.iter().map(|(value, rows)| (value_minute(&value[0]).unwrap(), *rows)).collect();
+        assert_eq!(by_minute, BTreeMap::from([(-1, 4), (0, 6), (60, 2)]));
+    }
+
+    #[test]
+    fn rows_are_counted_by_their_values() {
+        // Runs of the same values, a value that comes back, an empty one,
+        // and two rows that differ only in where one value ends.
+        let services = StringArray::from(vec!["cart", "cart", "cart", "pay", "cart", "", "ab", "a"]);
+        let levels = StringArray::from(vec!["INFO", "INFO", "ERROR", "INFO", "INFO", "", "c", "bc"]);
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new("service", DataType::Utf8, false), arrow::datatypes::Field::new("level", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(services), Arc::new(levels)]).unwrap();
+        // Counted by two tasks, each with a tally of its own, into totals
+        // that hold rows from an index already.
+        let mut totals: HashMap<Vec<String>, u64> = HashMap::from([(vec!["cart".to_string(), "INFO".to_string()], 10)]);
+        for _ in 0..2 {
+            let mut tally = ValueTally::default();
+            tally.add(&batch).unwrap();
+            tally.add(&batch).unwrap();
+            tally.into_totals(&mut totals).unwrap();
+        }
+        let of = |service: &str, level: &str| totals.get(&vec![service.to_string(), level.to_string()]).copied();
+        assert_eq!((of("cart", "INFO"), of("cart", "ERROR"), of("pay", "INFO")), (Some(22), Some(4), Some(4)));
+        assert_eq!((of("", ""), of("ab", "c"), of("a", "bc"), of("a", "c")), (Some(4), Some(4), Some(4), None));
+        assert_eq!(totals.len(), 6);
+        // No column at all: every row is counted under no value.
+        let none = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &RecordBatchOptions::new().with_row_count(Some(3))).unwrap();
+        let (mut tally, mut totals) = (ValueTally::default(), HashMap::new());
+        tally.add(&none).unwrap();
+        tally.into_totals(&mut totals).unwrap();
+        assert_eq!(totals, HashMap::from([(Vec::new(), 3)]));
+    }
+
+    #[tokio::test]
+    async fn asks_come_back_in_order_and_a_slow_one_holds_back_none() {
+        // Twelve asks, three at a time. The first does not finish until the
+        // last has started, which asks let through only as the earliest
+        // finishes would never see.
+        let started = Arc::new(AtomicU64::new(0));
+        let asks = futures::stream::iter((0..12u64).map(|n| {
+            let started = started.clone();
+            async move {
+                started.fetch_add(1, Relaxed);
+                while n == 0 && started.load(Relaxed) < 12 {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, DataFusionError>(n * 10)
+            }
+        }));
+        let out = tokio::time::timeout(std::time::Duration::from_secs(20), in_order(asks, 3)).await.expect("the first ask holds back the rest").unwrap();
+        assert_eq!(out, (0..12).map(|n| n * 10).collect::<Vec<u64>>());
+        let failing = futures::stream::iter((0..4u64).map(|n| async move { if n == 2 { Err(DataFusionError::Internal("no".into())) } else { Ok(n) } }));
+        assert!(in_order(failing, 2).await.is_err());
+    }
+
+    /// A row at a time, as a question about minutes lists it or does not.
+    fn lists(node: &Node, time: i64) -> bool {
+        match node {
+            Node::Between { column, from, to } => {
+                assert_eq!(column, MINUTE_FIELD);
+                (from.as_str()..to.as_str()).contains(&minute_value(time.div_euclid(MINUTE_NS)).as_str())
+            }
+            Node::Or(children) => children.iter().any(|child| lists(child, time)),
+            Node::Not(child) => !lists(child, time),
+            other => panic!("{other:?} is no question about minutes"),
+        }
+    }
+
+    #[test]
+    fn a_time_range_is_asked_of_a_file_by_its_minutes() {
+        let file = |min, max| File { key: Path::from("f"), size: 1, rows: 1_000_000, min_ts_ns: min, max_ts_ns: max, index: None };
+        let between = |from: i64, to: i64| Node::Between { column: MINUTE_FIELD.to_string(), from: minute_value(from), to: minute_value(to) };
+        let (minute, second, micro) = (MINUTE_NS, 1_000_000_000i64, 1000i64);
+        let start = 29_000_000i64;
+        let base = start * minute;
+
+        // An hour of a file of ten: its sixty minutes, and no time to read.
+        let ten_hours = file(base + 5 * micro, base + 600 * minute - micro);
+        let hour = TimeRange { lo: base + 120 * minute, hi: base + 180 * minute - 1 };
+        assert_eq!(ByMinute::of(hour, &ten_hours), Some(ByMinute { sure: Some(between(start + 120, start + 180)), edge: None, listed: 60, inside: 60, minutes: 600 }));
+        // All of it but the first hour and a half: the other minutes are
+        // fewer, and the minute the range starts within is read.
+        let most = TimeRange { lo: base + 90 * minute + 30 * second, hi: i64::MAX };
+        let others = Node::Or(vec![between(start, start + 90), between(start + 90, start + 91)]);
+        assert_eq!(ByMinute::of(most, &ten_hours), Some(ByMinute { sure: Some(Node::Not(Box::new(others))), edge: Some(between(start + 90, start + 91)), listed: 91, inside: 510, minutes: 600 }));
+        // A range within one minute: nothing is sure.
+        let within = TimeRange { lo: base + 7 * minute + second, hi: base + 7 * minute + 2 * second };
+        assert_eq!(ByMinute::of(within, &ten_hours), Some(ByMinute { sure: None, edge: Some(between(start + 7, start + 8)), listed: 1, inside: 1, minutes: 600 }));
+        // A range that holds the file, one that misses it, one the wrong way
+        // round, a file that does not say its times and one of too many
+        // minutes on both sides of the range.
+        assert_eq!(ByMinute::of(TimeRange::ALL, &ten_hours), None);
+        assert_eq!(ByMinute::of(TimeRange { lo: base + 601 * minute, hi: i64::MAX }, &ten_hours), None);
+        assert_eq!(ByMinute::of(TimeRange { lo: base + 180 * minute, hi: base + 120 * minute }, &ten_hours), None);
+        assert_eq!(ByMinute::of(hour, &file(i64::MIN, i64::MAX)), None);
+        let long = file(base, base + 400_000 * minute);
+        assert_eq!(ByMinute::of(TimeRange { lo: base + 150_000 * minute, hi: base + 300_000 * minute - 1 }, &long), None);
+        assert_eq!(ByMinute::of(TimeRange { lo: base + 10_000 * minute, hi: base + 30_000 * minute - 1 }, &long).map(|ask| ask.listed), Some(20_000));
+        assert!(ByMinute::of(TimeRange { lo: base + 10_000 * minute, hi: base + 10_060 * minute - 1 }, &long).is_some());
+
+        // Whatever the range and the file, a row the questions call sure is
+        // in the range, and a row in the range is sure or in a minute whose
+        // times are read, never both.
+        for (min, max) in [(base + 5 * micro, base + 10 * minute + 7 * micro), (base, base + 3 * minute - micro), (base + 30 * second, base + 500 * minute), (base + minute - micro, base + minute), (base + 40 * second, base + 50 * second)] {
+            let f = file(min, max);
+            let mut times = vec![min, max];
+            let mut at = min - min.rem_euclid(minute);
+            while at <= max {
+                times.extend([at, at + micro, at + 30 * second, at + minute - micro].into_iter().filter(|time| (min..=max).contains(time)));
+                at += minute;
+            }
+            let ends = [min, max, base + minute, base + 2 * minute, base + 5 * minute + 30 * second, base + 7 * minute, base + 45 * second];
+            for lo in ends.iter().flat_map(|end| [end - 1, *end, end + micro]).chain([i64::MIN]) {
+                for hi in ends.iter().flat_map(|end| [end - micro, end - 1, *end, end + 999]).chain([i64::MAX]) {
+                    let time = TimeRange { lo, hi };
+                    let Some(ask) = ByMinute::of(time, &f) else {
+                        assert!(lo > hi || !time.overlaps(&f) || time.holds(&f), "{time:?} of {min} to {max}");
+                        continue;
+                    };
+                    assert!(time.overlaps(&f) && !time.holds(&f), "{time:?} of {min} to {max}");
+                    for &at in &times {
+                        let sure = ask.sure.as_ref().is_some_and(|node| lists(node, at));
+                        let edge = ask.edge.as_ref().is_some_and(|node| lists(node, at));
+                        let within = lo <= at && at <= hi;
+                        assert!(!(sure && edge) && (!sure || within) && (!within || sure || edge), "{time:?} of {min} to {max}: a row at {at} is sure {sure}, at an end {edge}");
+                    }
+                }
+            }
+        }
+
+        // Asking pays when it reads less than the rows' times would.
+        // What asking saves: a tenth of a million rows are listed here, at
+        // two bytes each beside some of the dictionary and its entries for
+        // sixty minutes, and a page of times is saved for each page that
+        // would be read.
+        let ask = ByMinute::of(hour, &ten_hours).unwrap();
+        let asking = 100_000 * MINUTE_ROW_BYTES + MINUTE_GROUP_BYTES + 60 * MINUTE_TERM_BYTES;
+        assert_eq!(ask.saves(&ten_hours, 1_000_000, 51, false), 51 * TIME_PAGE_BYTES - asking);
+        assert_eq!((ask.saves(&ten_hours, 300, 3, false), ask.saves(&ten_hours, 300, 2, false)), (3 * TIME_PAGE_BYTES - asking, 0));
+        // Rows that are read anyway must be few to the page.
+        assert_eq!((ask.saves(&ten_hours, 1_000_000, 51, true), ask.saves(&ten_hours, 8000, 51, true)), (0, 51 * TIME_PAGE_BYTES - asking));
+        // The pages read for a file's times: those its chosen rows lie in,
+        // of the row groups the range ends within.
+        let groups = [(40_000, Place::Cut), (40_000, Place::Inside), (30_000, Place::Cut), (5_000, Place::Outside)];
+        let mut rows = Bitmap::empty(115_000);
+        [0, 39_999, 50_000, 80_000, 112_000].into_iter().for_each(|row| rows.set(row));
+        assert_eq!((cut_pages(&groups, None), cut_pages(&groups, Some(&rows)), cut_pages(&groups, Some(&Bitmap::empty(115_000)))), (4, 3, 0));
+        rows.set(109_999);
+        assert_eq!(cut_pages(&groups, Some(&rows)), 4);
+    }
+
+    #[test]
+    fn a_time_range_sorts_files() {
+        let file = |min, max| File { key: Path::from("f"), size: 1, rows: 1, min_ts_ns: min, max_ts_ns: max, index: None };
+        let range = TimeRange { lo: 1000, hi: 1999 };
+        assert!(range.holds(&file(1000, 1999)));
+        assert!(range.overlaps(&file(1999, 5000)) && !range.holds(&file(1999, 5000)));
+        assert!(!range.overlaps(&file(2000, 5000)));
+        assert!(!range.overlaps(&file(0, 999)));
+        assert_eq!(TimeRange::ALL.and(range), range);
+    }
+}

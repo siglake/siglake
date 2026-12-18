@@ -1,0 +1,102 @@
+[
+ {
+  "id": "L01",
+  "name": "pod_rows",
+  "what": "How many rows one pod sent: a value of a resource's attribute many rows hold.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6'"
+ },
+ {
+  "id": "L02",
+  "name": "one_user",
+  "what": "How many rows carry one user's id: a value of a record's attribute a handful of rows hold.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE log_attributes['userId'] = 'ffecabe6-980f-11f0-b2e7-4acbffda9c91'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE log_attributes['userId'] = 'ffecabe6-980f-11f0-b2e7-4acbffda9c91'"
+ },
+ {
+  "id": "L03",
+  "name": "user_rows",
+  "what": "The rows of one user, in time order.",
+  "sql": "SELECT timestamp_ns, service_name, body FROM hippo WHERE log_attributes['userId'] = 'ffecabe6-980f-11f0-b2e7-4acbffda9c91' ORDER BY timestamp_ns, service_name, body",
+  "duckdb": "SELECT timestamp_ns, service_name, body FROM {T} WHERE log_attributes['userId'] = 'ffecabe6-980f-11f0-b2e7-4acbffda9c91' ORDER BY timestamp_ns, service_name, body"
+ },
+ {
+  "id": "L04",
+  "name": "absent_user",
+  "what": "A user no row holds.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE log_attributes['userId'] = 'no-such-user-0000'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE log_attributes['userId'] = 'no-such-user-0000'"
+ },
+ {
+  "id": "L05",
+  "name": "order_whole",
+  "what": "Every column of the rows of one order.",
+  "sql": "SELECT * FROM hippo WHERE log_attributes['orderId'] = '0f82d1a6-9747-11f0-b199-52902a05e7a6'",
+  "duckdb": "SELECT timestamp_ns FROM {T} WHERE log_attributes['orderId'] = '0f82d1a6-9747-11f0-b199-52902a05e7a6'",
+  "compare": "rows"
+ },
+ {
+  "id": "L06",
+  "name": "email",
+  "what": "How many rows carry one address.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE log_attributes['email'] = 'Lily7@gmail.com'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE log_attributes['email'] = 'Lily7@gmail.com'"
+ },
+ {
+  "id": "L07",
+  "name": "node_services",
+  "what": "The rows of one node, counted by service.",
+  "sql": "SELECT service_name, count(*) AS n FROM hippo WHERE resource_attributes['k8s.node.name'] = 'gke-clickstack-demo-2-default-pool-37081102-9sqs' GROUP BY service_name ORDER BY service_name",
+  "duckdb": "SELECT service_name, count(*) FROM {T} WHERE resource_attributes['k8s.node.name'] = 'gke-clickstack-demo-2-default-pool-37081102-9sqs' GROUP BY service_name ORDER BY service_name"
+ },
+ {
+  "id": "L08",
+  "name": "deployment_tag",
+  "what": "A resource's attribute and a record's together.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE resource_attributes['k8s.deployment.name'] = 'valkey-cart' AND log_attributes['logtag'] = 'F'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes['k8s.deployment.name'] = 'valkey-cart' AND log_attributes['logtag'] = 'F'"
+ },
+ {
+  "id": "L09",
+  "name": "trace_rows",
+  "what": "The rows that name one trace in an attribute.",
+  "sql": "SELECT timestamp_ns, service_name, body FROM hippo WHERE log_attributes['trace_id'] = '00007ab3e5c778e52262119e5ad18fc7' ORDER BY timestamp_ns, service_name, body",
+  "duckdb": "SELECT timestamp_ns, service_name, body FROM {T} WHERE log_attributes['trace_id'] = '00007ab3e5c778e52262119e5ad18fc7' ORDER BY timestamp_ns, service_name, body"
+ },
+ {
+  "id": "L10",
+  "name": "pod_latest",
+  "what": "The latest hundred rows of one pod.",
+  "sql": "SELECT timestamp_ns, body FROM hippo WHERE resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6' ORDER BY timestamp_ns DESC LIMIT 100",
+  "duckdb": "SELECT timestamp_ns // 1000 FROM {T} WHERE resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6' ORDER BY timestamp_ns DESC LIMIT 100",
+  "compare": "keys"
+ },
+ {
+  "id": "L11",
+  "name": "users_in_list",
+  "what": "How many rows carry any of three users.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE log_attributes['userId'] IN ('ffecabe6-980f-11f0-b2e7-4acbffda9c91', 'no-such-user-0000', '')",
+  "duckdb": "SELECT count(*) FROM {T} WHERE log_attributes['userId'] IN ('ffecabe6-980f-11f0-b2e7-4acbffda9c91', 'no-such-user-0000', '')"
+ },
+ {
+  "id": "L12",
+  "name": "either",
+  "what": "One pod or one user.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE (resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6' OR log_attributes['userId'] = 'ffecabe6-980f-11f0-b2e7-4acbffda9c91')",
+  "duckdb": "SELECT count(*) FROM {T} WHERE (resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6' OR log_attributes['userId'] = 'ffecabe6-980f-11f0-b2e7-4acbffda9c91')"
+ },
+ {
+  "id": "L13",
+  "name": "runtime",
+  "what": "A value few resources hold: rows by runtime version.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE resource_attributes['process.runtime.version'] = '8.3.21'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes['process.runtime.version'] = '8.3.21'"
+ },
+ {
+  "id": "L14",
+  "name": "pod_errors",
+  "what": "One pod's rows at one severity.",
+  "sql": "SELECT count(*) AS n FROM hippo WHERE resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6' AND severity_text = 'error'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes['k8s.pod.name'] = 'accounting-5b966c7c74-2rlv6' AND severity_text = 'error'"
+ }
+]

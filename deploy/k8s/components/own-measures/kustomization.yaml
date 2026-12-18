@@ -1,0 +1,49 @@
+# The readers' and the compactors' autoscalers going by the pods' own
+# measures, in place of processor use:
+#
+#   readers     siglake_query_questions_under_way   the questions a pod has
+#               under way. Eight a pod, one for each processor a pod asks
+#               for: a pod refuses a question when it has four a thread
+#               under way, so the set grows well before any pod does.
+#   compactors  siglake_old_rows_waiting            the rows of merges and
+#               folds that are due and not at work, which is nought while
+#               a compactor has a job free. A hundred million a pod: more
+#               than that, held for a minute, is a compactor behind.
+#
+# Both are means over a minute of what a pod said at each reading. The
+# figures are where to begin: set them by the questions and the tables a
+# deployment has.
+#
+# A cluster does not give an autoscaler these of itself. It needs something
+# that reads the pods' /metrics, and an adapter that serves the two to the
+# autoscaler as measures of pods (custom.metrics.k8s.io). The pods carry
+# the prometheus.io annotations that a Prometheus told to find pods by them
+# goes by, and adapter-rules.yaml beside this is the two rules as
+# prometheus-adapter's chart takes them (-f adapter-rules.yaml).
+# infra/eks-measures.sh puts both on the test cluster.
+#
+# Add it only where the adapter is: an autoscaler that cannot read its
+# measure adds no pod and takes none away. And list it after
+# components/tables, which brings the compactors' autoscaler; without that
+# component there is one compactor and only the readers' changes.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: HorizontalPodAutoscaler, name: siglake-query}
+    patch: |-
+      - op: replace
+        path: /spec/metrics
+        value:
+          - type: Pods
+            pods:
+              metric: {name: siglake_query_questions_under_way}
+              target: {type: AverageValue, averageValue: "8"}
+  - target: {kind: HorizontalPodAutoscaler, name: siglake-compactor}
+    patch: |-
+      - op: replace
+        path: /spec/metrics
+        value:
+          - type: Pods
+            pods:
+              metric: {name: siglake_old_rows_waiting}
+              target: {type: AverageValue, averageValue: "100M"}

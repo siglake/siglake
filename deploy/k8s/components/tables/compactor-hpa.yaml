@@ -1,0 +1,40 @@
+# The compactors of a catalog deal its tables among themselves, each table
+# one compactor's (a rendezvous hash of the two names, over the list of
+# compactors the catalog keeps), so more pods are more tables merged at
+# once. When the set grows, a pod hands the newcomer its tables as the
+# merges it has at work on them end (one that still waits for a place is
+# the newcomer's to make); when it shrinks, the tables of the pod that left
+# are the others' at their next ask.
+#
+# What tells that compaction is behind is the rows that wait for a place
+# (`siglake_old_rows_waiting`). Growing on that needs an adapter that gives
+# the autoscaler the pods' own metrics; until a cluster has one, the set
+# grows on processor use: a compactor with merges under way has its
+# processors busy, and one with none has them idle. It shrinks slowly, a pod
+# at a time: a pod that leaves abandons the merges of old files it has under
+# way, which another then makes from the start.
+#
+# Two compactors sharing sixteen tables has run as two processes on one
+# machine; this autoscaler renders and has not been applied to a cluster.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: siglake-compactor
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: compactor}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: siglake-compactor
+  minReplicas: 1
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 60}
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600
+      policies:
+        - {type: Pods, value: 1, periodSeconds: 300}

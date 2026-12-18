@@ -1,0 +1,60 @@
+{
+ "table": "s3://<test bucket>/runs/hard1-12131744",
+ "rows": 1000000000,
+ "from": "2025-09-23 00:00:00",
+ "to": "2025-12-21 23:59:59",
+ "sampled_rows": 300000,
+ "distinct_words_in_sample": 116047,
+ "words_by_band": {
+  "common": 65,
+  "middling": 490,
+  "rare": 3441
+ },
+ "common": {
+  "valkeycartstore": 0.14405,
+  "rb": 0.0838,
+  "09": 0.069863,
+  "not": 0.054403
+ },
+ "middling": {
+  "read": 0.01717,
+  "116": 0.004053,
+  "9e812adb6070": 0.002113,
+  "78": 0.001127
+ },
+ "rare": {
+  "36772": 6.7e-05,
+  "079": 2.7e-05,
+  "4545": 1.3e-05,
+  "4f4c": 1e-05
+ },
+ "common_pair": [
+  "called",
+  "with"
+ ],
+ "middling_pair": [
+  "49",
+  "u003cnil"
+ ],
+ "four_words": [
+  "09",
+  "23",
+  "00",
+  "24"
+ ],
+ "prefixes": [
+  "cal",
+  "appl"
+ ],
+ "suffix": "tion",
+ "service": "svc-stable-2759",
+ "services": 17409,
+ "last": [
+  "2025-12-12 23:59:59",
+  "2025-12-22 00:00:00"
+ ],
+ "mid": [
+  "2025-11-06 23:59:59",
+  "2025-11-07 21:36:00"
+ ]
+}

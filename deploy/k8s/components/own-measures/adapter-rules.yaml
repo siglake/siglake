@@ -1,0 +1,22 @@
+# The two measures the autoscalers of this component ask for, as rules of
+# prometheus-adapter, in the form its chart takes (`rules`): each is a
+# pod's own series under its own name, as its mean over a minute. They need
+# the series to carry the pod's `namespace` and `pod`, which a Prometheus
+# that finds pods by their prometheus.io annotations gives them.
+rules:
+  default: false
+  custom:
+    - seriesQuery: 'siglake_query_questions_under_way{namespace!="",pod!=""}'
+      resources:
+        overrides:
+          namespace: {resource: namespace}
+          pod: {resource: pod}
+      name: {matches: "^(.*)$", as: "$1"}
+      metricsQuery: 'sum(avg_over_time(<<.Series>>{<<.LabelMatchers>>}[1m])) by (<<.GroupBy>>)'
+    - seriesQuery: 'siglake_old_rows_waiting{namespace!="",pod!=""}'
+      resources:
+        overrides:
+          namespace: {resource: namespace}
+          pod: {resource: pod}
+      name: {matches: "^(.*)$", as: "$1"}
+      metricsQuery: 'sum(avg_over_time(<<.Series>>{<<.LabelMatchers>>}[1m])) by (<<.GroupBy>>)'

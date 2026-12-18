@@ -1,0 +1,20 @@
+# For those who ask from outside the cluster: a network load balancer that
+# passes connections straight to the readers, as ingest-nlb.yaml does to the
+# ingest pods. Whoever reaches it may ask of every table the readers know,
+# unless the readers are given tokens (components/tokens).
+apiVersion: v1
+kind: Service
+metadata:
+  name: siglake-query-external
+  labels: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: external
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+spec:
+  type: LoadBalancer
+  selector: {app.kubernetes.io/name: siglake, app.kubernetes.io/component: query}
+  ports:
+    - name: http
+      port: 7280
+      targetPort: http

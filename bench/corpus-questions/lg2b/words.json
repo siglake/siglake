@@ -1,0 +1,60 @@
+{
+ "table": "s3://<test bucket>/runs/lg2b-12131713",
+ "rows": 2016590633,
+ "from": "2024-01-01 00:00:00",
+ "to": "2024-01-06 20:02:28",
+ "sampled_rows": 300000,
+ "distinct_words_in_sample": 52111,
+ "words_by_band": {
+  "common": 38,
+  "middling": 542,
+  "rare": 9749
+ },
+ "common": {
+  "get": 0.145737,
+  "status": 0.097273,
+  "upstream": 0.097003,
+  "pool": 0.09627
+ },
+ "middling": {
+  "488": 0.00089,
+  "363": 0.00082,
+  "148": 0.000787,
+  "292": 0.000743
+ },
+ "rare": {
+  "1920ms": 5.7e-05,
+  "994ms": 4e-05,
+  "2843": 2.3e-05,
+  "47524": 1e-05
+ },
+ "common_pair": [
+  "api",
+  "v1"
+ ],
+ "middling_pair": [
+  "status",
+  "301"
+ ],
+ "four_words": [
+  "query",
+  "took",
+  "2764ms",
+  "rows"
+ ],
+ "prefixes": [
+  "com",
+  "stat"
+ ],
+ "suffix": "atic",
+ "service": "notifications",
+ "services": 10,
+ "last": [
+  "2024-01-06 06:02:13",
+  "2024-01-06 20:02:29"
+ ],
+ "mid": [
+  "2024-01-03 22:01:14",
+  "2024-01-03 23:25:16"
+ ]
+}

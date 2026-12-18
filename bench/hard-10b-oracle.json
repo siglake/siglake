@@ -1,0 +1,326 @@
+{
+ "source": "The hard 90-day corpus at ten billion rows: the sixteen operations by id and name, and the answers of the workload's own oracle, counted from the source Parquet before any system saw a row (siglake-benchmarks-scale results/lake-trials-10b-90d).",
+ "rows": 10000000000,
+ "queries": [
+  {
+   "id": "H01",
+   "name": "all_rows"
+  },
+  {
+   "id": "H02",
+   "name": "scattered_word"
+  },
+  {
+   "id": "H03",
+   "name": "clustered_word"
+  },
+  {
+   "id": "H04",
+   "name": "exact_phrase"
+  },
+  {
+   "id": "H05",
+   "name": "hot_tenant_scattered"
+  },
+  {
+   "id": "H06",
+   "name": "archived_hour"
+  },
+  {
+   "id": "H07",
+   "name": "recent_hour"
+  },
+  {
+   "id": "H08",
+   "name": "archived_tenant_day"
+  },
+  {
+   "id": "H09",
+   "name": "recent_tenant_day"
+  },
+  {
+   "id": "H10",
+   "name": "historical_backfill"
+  },
+  {
+   "id": "H11",
+   "name": "last_day_phrase"
+  },
+  {
+   "id": "H12",
+   "name": "long_document_tail"
+  },
+  {
+   "id": "H13",
+   "name": "absent_word"
+  },
+  {
+   "id": "H14",
+   "name": "distinct_tenants"
+  },
+  {
+   "id": "H15",
+   "name": "top_services"
+  },
+  {
+   "id": "H16",
+   "name": "latest_25"
+  }
+ ],
+ "answers": {
+  "absent_word": [
+   [
+    0
+   ]
+  ],
+  "all_rows": [
+   [
+    10000000000
+   ]
+  ],
+  "archived_hour": [
+   [
+    6890056
+   ]
+  ],
+  "archived_tenant_day": [
+   [
+    55984541
+   ]
+  ],
+  "clustered_word": [
+   [
+    1220704
+   ]
+  ],
+  "distinct_tenants": [
+   [
+    4096
+   ]
+  ],
+  "exact_phrase": [
+   [
+    19193858
+   ]
+  ],
+  "historical_backfill": [
+   [
+    62707850
+   ]
+  ],
+  "hot_tenant_scattered": [
+   [
+    609943
+   ]
+  ],
+  "last_day_phrase": [
+   [
+    205712
+   ]
+  ],
+  "latest_25": [
+   [
+    1766361599799472,
+    "00000002540be3ac"
+   ],
+   [
+    1766361599780739,
+    "00000002540be371"
+   ],
+   [
+    1766361599770170,
+    "00000002540be36a"
+   ],
+   [
+    1766361599736844,
+    "00000002540be310"
+   ],
+   [
+    1766361599691224,
+    "00000002540be3f2"
+   ],
+   [
+    1766361599678024,
+    "00000002540be2df"
+   ],
+   [
+    1766361599654233,
+    "00000002540be2fc"
+   ],
+   [
+    1766361599637279,
+    "00000002540be2e5"
+   ],
+   [
+    1766361599626876,
+    "00000002540be2fe"
+   ],
+   [
+    1766361599616489,
+    "00000002540be3ff"
+   ],
+   [
+    1766361599614280,
+    "00000002540be35b"
+   ],
+   [
+    1766361599593930,
+    "00000002540be32c"
+   ],
+   [
+    1766361599579245,
+    "00000002540be3bf"
+   ],
+   [
+    1766361599554848,
+    "00000002540be289"
+   ],
+   [
+    1766361599551788,
+    "00000002540be3e3"
+   ],
+   [
+    1766361599549719,
+    "00000002540be3ca"
+   ],
+   [
+    1766361599546780,
+    "00000002540be263"
+   ],
+   [
+    1766361599545141,
+    "00000002540be2af"
+   ],
+   [
+    1766361599544241,
+    "00000002540be2ea"
+   ],
+   [
+    1766361599536416,
+    "00000002540be3a6"
+   ],
+   [
+    1766361599527418,
+    "00000002540be3e4"
+   ],
+   [
+    1766361599521160,
+    "00000002540be29a"
+   ],
+   [
+    1766361599519958,
+    "00000002540be35f"
+   ],
+   [
+    1766361599505978,
+    "00000002540be2cf"
+   ],
+   [
+    1766361599482756,
+    "00000002540be3d5"
+   ]
+  ],
+  "long_document_tail": [
+   [
+    4882813
+   ]
+  ],
+  "recent_hour": [
+   [
+    6691235
+   ]
+  ],
+  "recent_tenant_day": [
+   [
+    53548360
+   ]
+  ],
+  "scattered_word": [
+   [
+    1220703
+   ]
+  ],
+  "top_services": [
+   [
+    "svc-hot",
+    3599950550
+   ],
+   [
+    "svc-stable-0768",
+    1102384
+   ],
+   [
+    "svc-stable-2759",
+    1101922
+   ],
+   [
+    "svc-stable-3968",
+    1101760
+   ],
+   [
+    "svc-stable-4013",
+    1101633
+   ],
+   [
+    "svc-stable-2826",
+    1101581
+   ],
+   [
+    "svc-stable-3931",
+    1101540
+   ],
+   [
+    "svc-stable-2120",
+    1101524
+   ],
+   [
+    "svc-stable-3110",
+    1101509
+   ],
+   [
+    "svc-stable-3066",
+    1101497
+   ],
+   [
+    "svc-stable-3843",
+    1101492
+   ],
+   [
+    "svc-stable-3922",
+    1101461
+   ],
+   [
+    "svc-stable-0640",
+    1101456
+   ],
+   [
+    "svc-stable-2437",
+    1101400
+   ],
+   [
+    "svc-stable-2098",
+    1101311
+   ],
+   [
+    "svc-stable-2361",
+    1101298
+   ],
+   [
+    "svc-stable-0400",
+    1101289
+   ],
+   [
+    "svc-stable-3099",
+    1101236
+   ],
+   [
+    "svc-stable-2625",
+    1101203
+   ],
+   [
+    "svc-stable-2264",
+    1101166
+   ]
+  ]
+ }
+}

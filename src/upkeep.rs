@@ -1,0 +1,1021 @@
+//! Upkeep: taking out of the store what the table no longer needs.
+//!
+//! Every commit leaves the version before it behind: its metadata, its file
+//! list, its manifest list and aggregates and, when the commit put merged
+//! files in the place of others, the files replaced and their indexes. A
+//! reader that began on that version still reads them, so nothing is deleted
+//! when it is replaced. A version is retired once another has stood in its
+//! place for a grace period, as Quickwit deletes a split some time after
+//! marking it for deletion: 32 minutes unless told otherwise.
+//!
+//! Retiring version N deletes what N names and N + 1 does not. Versions
+//! follow one another, and a file that has left the table never returns, so
+//! nothing later can name it. Versions are retired oldest first and a
+//! version's own metadata goes after everything it named, so a run that is
+//! cut short is picked up by the next from what the store holds: there is
+//! no list of pending deletions to lose. A version whose snapshot the
+//! table's metadata still names is kept whatever its age: the committer
+//! takes old snapshots out of the metadata first, see
+//! [`Table::keep_snapshots_for`] and [`Table::expire`].
+//!
+//! Files the table never named, a merge that failed after storing its files
+//! or a commit attempt another writer beat, are found by listing the store.
+//! One is deleted when no version names it and it is older than the oldest
+//! version kept by a second, long grace period: a file is stored before the
+//! commit that names it, and that long is allowed between the two.
+//! Quickwit's is a day.
+//!
+//! A table may also keep its rows for a time only. Quickwit's retention
+//! policy marks a split for deletion once the end of its time range is that
+//! long past, and the same rule is kept here: a commit's files leave the
+//! table, in a snapshot of their own, once the newest row of every one of
+//! them is older than the retention ([`drop_old`]). They leave the store as
+//! any replaced file does, when the version that named them is retired.
+//!
+//! And a table lists each commit's files in a manifest of that commit's
+//! own, which every later commit names again in its manifest list and
+//! whose files it writes again in its file list: a table of 190,000 files
+//! that no merge will touch again wrote 27 MiB of manifest list and twice
+//! 4.5 MiB of file list at each commit. So the commits that no merge takes
+//! again have their entries written once more into manifests of a thousand
+//! files ([`gather`]), as Iceberg's own writers merge manifests at a
+//! commit, and the file list names those where it held their files.
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Result};
+use clap::Args;
+use futures_util::{stream, StreamExt};
+use serde::Serialize;
+
+use crate::batch::{Partition, Shape};
+use crate::iceberg::{self, LiveFile, ManifestRef, RefKind, Table, TableOptions, VersionRefs};
+use crate::merge::Commit;
+use crate::metrics::{unix_ms, Metrics};
+use crate::sink::{SinkSpec, Store};
+
+#[derive(Debug, Clone)]
+pub struct UpkeepConfig {
+    /// How long a version is kept after another has taken its place.
+    pub keep: Duration,
+    /// How often the store is looked over.
+    pub interval: Duration,
+    /// How much older than the oldest version kept a file no version names
+    /// must be before it is deleted. `None`: such files are left.
+    pub orphans_after: Option<Duration>,
+    /// How long the table keeps a row, by the row's own time. `None`: until
+    /// told otherwise.
+    pub retention: Option<Duration>,
+}
+
+/// What a table let go of for being past its retention, or with `dry_run`
+/// would have.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Dropped {
+    pub commits: u64,
+    pub files: u64,
+    pub rows: u64,
+    pub bytes: u64,
+}
+
+/// Take out of the table every commit whose files all ended more than
+/// `retention` ago, in one snapshot. A commit is dropped whole or not at
+/// all: one file of it that still holds a row in time keeps the others. A
+/// file that does not say when its rows are of is never dropped. The
+/// manifests in `skip` are left for the next look: those a merge is reading.
+///
+/// A gathered manifest lists the files of many commits, each of which was
+/// a commit's own before: of those, each file that ended that long ago
+/// goes by itself, in a second snapshot that writes the manifest again
+/// without it. `commits` counts each such manifest as one.
+pub async fn drop_old(table: &mut Table, retention: Duration, skip: &HashSet<String>, dry_run: bool) -> Result<Dropped> {
+    let cutoff_ns = (unix_ms() as i64).saturating_sub(retention.as_millis().min(i64::MAX as u128) as i64).saturating_mul(1_000_000);
+    let past = move |f: &LiveFile| f.max_ts_ns > 0 && f.max_ts_ns < cutoff_ns;
+    let listed = table.list_files().await?;
+    let old: Vec<(ManifestRef, Vec<LiveFile>)> = table
+        .manifests()
+        .iter()
+        .zip(&listed)
+        .filter(|(manifest, files)| !iceberg::is_gathered(&manifest.path) && !skip.contains(&manifest.path) && !files.is_empty() && files.iter().all(past))
+        .map(|(manifest, files)| (manifest.clone(), Vec::clone(files)))
+        .collect();
+    let within: Vec<(ManifestRef, Vec<LiveFile>)> = table
+        .manifests()
+        .iter()
+        .zip(&listed)
+        .filter(|(manifest, files)| iceberg::is_gathered(&manifest.path) && files.iter().any(past))
+        .map(|(manifest, files)| (manifest.clone(), files.iter().filter(|f| past(f)).cloned().collect()))
+        .collect();
+    let mut dropped = Dropped { commits: (old.len() + within.len()) as u64, ..Default::default() };
+    for file in old.iter().chain(&within).flat_map(|(_, files)| files) {
+        dropped.files += 1;
+        dropped.rows += file.rows;
+        dropped.bytes += file.size + file.index.as_ref().map_or(0, |index| index.size);
+    }
+    if !old.is_empty() && !dry_run {
+        table.drop_files(&old).await?;
+    }
+    if !within.is_empty() && !dry_run {
+        let sources: Vec<ManifestRef> = within.into_iter().map(|(manifest, _)| manifest).collect();
+        table.regather(&sources, GATHER_FILES, &past).await?;
+    }
+    Ok(dropped)
+}
+
+/// The files a gathered manifest lists at the most. An entry is some four
+/// kilobytes with what its file's footer says of thirty columns, so such a
+/// manifest is a few megabytes, written when it is gathered and when a
+/// file of it passes the table's retention.
+pub const GATHER_FILES: usize = 1_000;
+/// Settled commits are gathered once there are this many of them.
+pub const GATHER_AT: usize = 100;
+/// The commits one gathering takes at the most, the oldest first: their
+/// manifests are read whole and held while it writes.
+const GATHER_MOST: usize = 4_000;
+/// The gatherings one look makes at the most: a table that comes to this
+/// with a hundred thousand settled commits is through them in a few looks.
+pub const GATHER_ROUNDS: usize = 8;
+
+/// What a gathering did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Gathered {
+    /// The manifests whose entries were written again, and the files those
+    /// list.
+    pub manifests: u64,
+    pub files: u64,
+}
+
+/// The table's commits: each manifest of its current snapshot with the
+/// files it lists.
+pub async fn commits_of(table: &mut Table) -> Result<Vec<Commit>> {
+    let listed = table.list_files().await?;
+    Ok(table.manifests().iter().cloned().zip(listed).collect())
+}
+
+/// List the files of the `settled` commits, which are among `commits` and
+/// in the order of their rows' times, in gathered manifests of
+/// [`GATHER_FILES`] each, in one snapshot that changes nothing else of the
+/// table: see [`Table::regather`]. Nothing is done while there are fewer
+/// than [`GATHER_AT`] of them.
+///
+/// The gathered manifest with the newest rows is written again with them
+/// while it has room, so a table has one gathered manifest that is not
+/// full and not one more for every gathering.
+pub async fn gather(table: &mut Table, commits: &[Commit], mut settled: Vec<ManifestRef>) -> Result<Gathered> {
+    if settled.len() < GATHER_AT {
+        return Ok(Gathered::default());
+    }
+    settled.truncate(GATHER_MOST);
+    let taken: HashSet<&str> = settled.iter().map(|manifest| manifest.path.as_str()).collect();
+    let files: usize = commits.iter().filter(|(manifest, _)| taken.contains(manifest.path.as_str())).map(|(_, files)| files.len()).sum();
+    let newest = commits.iter().filter(|(manifest, _)| iceberg::is_gathered(&manifest.path)).max_by_key(|(_, files)| files.iter().map(|f| f.max_ts_ns).max());
+    let room = newest.filter(|(_, files)| files.len() < GATHER_FILES).map(|(manifest, _)| manifest.clone());
+    let mut gathered = Gathered { manifests: settled.len() as u64, files: files as u64 };
+    if table.regather(&[settled, room.into_iter().collect()].concat(), GATHER_FILES, &|_| false).await?.is_none() {
+        gathered = Gathered::default();
+    }
+    Ok(gathered)
+}
+
+/// What one look over the store did, or with `dry_run` would have done.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Report {
+    /// The oldest and newest versions in the store when the look began.
+    pub oldest_version: u64,
+    pub newest_version: u64,
+    pub versions_retired: u64,
+    /// Objects deleted with the versions retired, and the bytes of the data
+    /// and index files among them.
+    pub data_files: u64,
+    pub index_files: u64,
+    pub metadata_files: u64,
+    pub bytes: u64,
+    /// Objects no version named, deleted, and their bytes.
+    pub orphans: u64,
+    pub orphan_bytes: u64,
+    /// Objects no version named that are not of a kind the table writes:
+    /// left where they are.
+    pub unknown: u64,
+    pub failed_deletes: u64,
+}
+
+/// How long deletes the store refused wait before they are asked again,
+/// each time. A store that says to slow down has by then been asked seven
+/// times within a second or two, by its client; and what is left of a
+/// version that cannot be deleted waits for the next look over the table,
+/// ten minutes on. A compactor of 300 tables had 510 of its 1,799 looks
+/// in an hour cut short so.
+const DELETE_WAITS: [Duration; 4] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
+
+/// Delete objects by their paths relative to the table. One that is already
+/// gone counts as deleted. Returns how many could not be deleted.
+async fn delete(store: &Store, paths: Vec<String>) -> u64 {
+    delete_waiting(store, paths, &DELETE_WAITS).await
+}
+
+/// [`delete`], asked again after each of `waits` while any is refused: for
+/// all that the store has not said are deleted, since a refusal does not
+/// always say of which, and one that is gone counts as deleted.
+async fn delete_waiting(store: &Store, paths: Vec<String>, waits: &[Duration]) -> u64 {
+    if paths.is_empty() {
+        return 0;
+    }
+    let mut keys: Vec<object_store::path::Path> = paths.iter().map(|path| store.key(path)).collect();
+    let mut waits = waits.iter();
+    loop {
+        let mut results = store.store.delete_stream(stream::iter(keys.clone().into_iter().map(Ok)).boxed());
+        let (mut failed, mut last) = (0, None);
+        // What the store says it deleted, and where it says nothing was:
+        // a key, or a file's whole name that ends with one.
+        let (mut deleted, mut absent) = (HashSet::new(), Vec::new());
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(key) => {
+                    deleted.insert(key);
+                }
+                Err(object_store::Error::NotFound { path, .. }) => absent.push(path),
+                Err(err) => {
+                    failed += 1;
+                    last = Some(err);
+                }
+            }
+        }
+        let Some(err) = last else { return 0 };
+        keys.retain(|key| !deleted.contains(key) && !absent.iter().any(|path| path.strip_suffix(key.as_ref()).is_some_and(|before| before.is_empty() || before.ends_with('/'))));
+        match waits.next() {
+            Some(wait) => tokio::time::sleep(*wait).await,
+            None => {
+                eprintln!("upkeep: a delete failed: {err:#}");
+                return failed;
+            }
+        }
+    }
+}
+
+/// The snapshots of the newest version that keep their versions in the
+/// store. With `assume_expired`, those a commit made now would leave in the
+/// metadata.
+fn named(newest: &VersionRefs, cutoff_ms: i64, assume_expired: bool) -> HashSet<i64> {
+    let snapshots = &newest.snapshots;
+    (0..snapshots.len())
+        .filter(|&i| !assume_expired || snapshots[i].0 == newest.snapshot_id || snapshots.get(i + 1).map_or(true, |next| next.1 >= cutoff_ms))
+        .map(|i| snapshots[i].0)
+        .collect()
+}
+
+/// Retire every version that another took the place of longer ago than
+/// `keep`, oldest first, up to the first whose snapshot the table still
+/// names.
+pub async fn retire(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
+    let versions = iceberg::versions(store).await?;
+    let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
+    (report.oldest_version, report.newest_version) = (oldest, newest);
+    if oldest == newest {
+        return Ok(());
+    }
+    let cutoff_ms = unix_ms() as i64 - keep.as_millis() as i64;
+    let Some(current) = iceberg::version_refs(store, shape, newest, false).await? else { return Ok(()) };
+    let named = named(&current, cutoff_ms, dry_run);
+    let Some(mut this) = iceberg::version_refs(store, shape, oldest, true).await? else { return Ok(()) };
+    for version in oldest..newest {
+        let Some(next) = iceberg::version_refs(store, shape, version + 1, true).await? else { break };
+        // `this` was superseded when `next` was written.
+        if next.written_ms >= cutoff_ms {
+            break;
+        }
+        if this.snapshot_id != next.snapshot_id && named.contains(&this.snapshot_id) {
+            break;
+        }
+        if next.partial {
+            bail!("version {} of {} names objects that are not in the store", next.version, store.url);
+        }
+        // What the next version has in gathered manifests this one has
+        // not: a file this version names by itself may be listed there
+        // now, and a gathered manifest written again lists what it kept.
+        let mut moved: HashSet<String> = HashSet::new();
+        for path in next.gathered.iter().filter(|path| !this.gathered.contains(path)) {
+            let Some(named) = iceberg::gathered_refs(store, shape, path).await? else {
+                bail!("version {} of {} names objects that are not in the store", next.version, store.url);
+            };
+            moved.extend(named.into_iter().map(|(path, _, _)| path));
+        }
+        // And what this version has in gathered manifests the next has
+        // not. One that is gone already, as after a look that was cut
+        // short, leaves its files to the look for files no version names.
+        let mut named: Vec<(String, RefKind, u64)> = this.objects.iter().map(|(path, (kind, size))| (path.clone(), *kind, *size)).collect();
+        for path in this.gathered.iter().filter(|path| !next.gathered.contains(path)) {
+            named.extend(iceberg::gathered_refs(store, shape, path).await?.unwrap_or_default());
+        }
+        let mut gone = Vec::new();
+        for (path, kind, size) in named {
+            if next.objects.contains_key(&path) || moved.contains(&path) {
+                continue;
+            }
+            match kind {
+                RefKind::Data => (report.data_files, report.bytes) = (report.data_files + 1, report.bytes + size),
+                RefKind::Index => (report.index_files, report.bytes) = (report.index_files + 1, report.bytes + size),
+                RefKind::Metadata => report.metadata_files += 1,
+            }
+            gone.push(path);
+        }
+        if !dry_run {
+            let failed = delete(store, gone).await;
+            if failed > 0 {
+                report.failed_deletes += failed;
+                bail!("{failed} objects of version {version} of {} could not be deleted", store.url);
+            }
+            // The version's own two objects last, and its metadata before
+            // its file list: cut short before here, the next run finds the
+            // version whole; cut short between the two, it finds no version.
+            let (metadata, file_list) = iceberg::version_objects(store, version);
+            let failed = delete(store, vec![metadata]).await + delete(store, vec![file_list]).await;
+            if failed > 0 {
+                report.failed_deletes += failed;
+                bail!("version {version} of {} could not be deleted", store.url);
+            }
+        }
+        report.metadata_files += 2;
+        report.versions_retired += 1;
+        this = next;
+    }
+    if report.versions_retired > 0 && !dry_run {
+        iceberg::raise_hint(store, this.version).await?;
+    }
+    Ok(())
+}
+
+/// Whether an object no version names is one to delete, to keep, or (`None`)
+/// not of a kind the table writes.
+fn orphan(path: &str, oldest: u64) -> Option<bool> {
+    let (dir, name) = path.split_once('/')?;
+    let version = |suffix: &str| name.strip_prefix('v').and_then(|rest| rest.strip_suffix(suffix)).and_then(|n| n.parse::<u64>().ok());
+    match dir {
+        "data" if name.ends_with(".parquet") => Some(true),
+        "index" if name.ends_with(".puffin") => Some(true),
+        // The hint, and the newest file list under its fixed name.
+        "metadata" if name == "version-hint.text" || path == iceberg::CURRENT_LIST => Some(false),
+        // A version's metadata as a catalog has it named, too: an attempt
+        // that lost its swap leaves one, and goes when its version is past.
+        "metadata" => match version(".metadata.json").or_else(|| version(".files.json.zst")).or_else(|| crate::catalog::version_of(name)) {
+            // A version in the store keeps its own two objects.
+            Some(n) => Some(n < oldest),
+            // Manifests and manifest lists, the lists of gathered
+            // manifests' files, aggregates, gathered index files.
+            None => (name.ends_with(".avro") || name.ends_with("-g0.files.json.zst") || (name.starts_with("agg-") && name.ends_with(".json")) || (name.starts_with("siglake-index-") && name.ends_with(".puffin")))
+                .then_some(true),
+        },
+        _ => None,
+    }
+}
+
+/// Delete the objects under the table's location that neither the oldest
+/// nor the newest version in the store names and that are more than `older`
+/// older than the oldest version.
+///
+/// That is every object no version names, as long as no file waits longer
+/// than `older` between being stored and being committed: a file a version
+/// in between names was committed after the oldest version, so it is not
+/// that much older than it.
+pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
+    let versions = iceberg::versions(store).await?;
+    let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
+    let Some(first) = iceberg::version_refs(store, shape, oldest, true).await? else { return Ok(()) };
+    let last = match newest == oldest {
+        true => first.clone(),
+        false => match iceberg::version_refs(store, shape, newest, true).await? {
+            Some(last) => last,
+            None => return Ok(()),
+        },
+    };
+    if first.partial || last.partial {
+        bail!("a version of {} names objects that are not in the store: nothing was looked for", store.url);
+    }
+    // The files the two name through their gathered manifests.
+    let mut gathered: HashSet<String> = HashSet::new();
+    for path in first.gathered.iter().chain(last.gathered.iter().filter(|path| !first.gathered.contains(path))) {
+        let Some(named) = iceberg::gathered_refs(store, shape, path).await? else {
+            bail!("a version of {} names objects that are not in the store: nothing was looked for", store.url);
+        };
+        gathered.extend(named.into_iter().map(|(path, _, _)| path));
+    }
+    let horizon_ms = first.written_ms - older.as_millis() as i64;
+    let root = store.prefix.trim_matches('/');
+    let mut gone = Vec::new();
+    for dir in ["data", "index", "metadata"] {
+        let mut listed = store.store.list(Some(&store.key(dir)));
+        while let Some(object) = listed.next().await {
+            let object = match object {
+                Ok(object) => object,
+                // A table that has no such directory yet.
+                Err(object_store::Error::NotFound { .. }) => break,
+                Err(err) => return Err(err.into()),
+            };
+            if object.last_modified.timestamp_millis() >= horizon_ms {
+                continue;
+            }
+            let key = object.location.as_ref();
+            let path = match root.is_empty() {
+                true => key,
+                false => match key.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')) {
+                    Some(path) => path,
+                    None => continue,
+                },
+            };
+            if first.objects.contains_key(path) || last.objects.contains_key(path) || gathered.contains(path) {
+                continue;
+            }
+            match orphan(path, oldest) {
+                Some(true) => {
+                    (report.orphans, report.orphan_bytes) = (report.orphans + 1, report.orphan_bytes + object.size);
+                    gone.push(path.to_string());
+                }
+                Some(false) => {}
+                None => report.unknown += 1,
+            }
+        }
+    }
+    if !dry_run {
+        report.failed_deletes += delete(store, gone).await;
+    }
+    Ok(())
+}
+
+/// One look over the store: retire old versions, then look for files no
+/// version names when the configuration says to.
+pub async fn run(store: &Store, shape: Shape, cfg: &UpkeepConfig, dry_run: bool, report: &mut Report) -> Result<()> {
+    retire(store, shape, cfg.keep, dry_run, report).await?;
+    if let Some(older) = cfg.orphans_after {
+        sweep(store, shape, older, dry_run, report).await?;
+    }
+    Ok(())
+}
+
+/// The same for a server: counted in its metrics, and a failure is said and
+/// left for the next look.
+pub async fn run_counted(store: &Store, shape: Shape, cfg: &UpkeepConfig, metrics: &Metrics) {
+    let started = Instant::now();
+    let mut report = Report::default();
+    match run(store, shape, cfg, false, &mut report).await {
+        Ok(()) => metrics.upkeep_runs.fetch_add(1, Relaxed),
+        Err(err) => {
+            eprintln!("upkeep failed, to be tried again: {err:#}");
+            metrics.upkeep_failures.fetch_add(1, Relaxed)
+        }
+    };
+    metrics.upkeep_versions.fetch_add(report.versions_retired, Relaxed);
+    metrics.upkeep_objects.fetch_add(report.data_files + report.index_files + report.metadata_files + report.orphans, Relaxed);
+    metrics.upkeep_bytes.fetch_add(report.bytes + report.orphan_bytes, Relaxed);
+    metrics.upkeep_orphans.fetch_add(report.orphans, Relaxed);
+    metrics.upkeep_failed_deletes.fetch_add(report.failed_deletes, Relaxed);
+    metrics.upkeep_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct UpkeepArgs {
+    /// The table: file:///dir or s3://bucket/prefix.
+    #[arg(long)]
+    pub table: SinkSpec,
+    #[arg(long, default_value = "us-west-2")]
+    pub region: String,
+    #[arg(long, default_value = "otel")]
+    pub shape: Shape,
+    #[arg(long, default_value = "none")]
+    pub partition: Partition,
+    /// Seconds a version is kept after another has taken its place: a
+    /// question that began on it may still be reading its files. Quickwit
+    /// keeps a split it has marked for deletion 32 minutes.
+    #[arg(long, default_value_t = 1920.0)]
+    pub keep_secs: f64,
+    /// Also delete files no version names, once they are this many seconds
+    /// older than the oldest version kept. Not given: they are left.
+    #[arg(long)]
+    pub orphan_secs: Option<f64>,
+    /// First take out of the table the commits whose rows are all older
+    /// than this many seconds. Not given: every row is kept.
+    #[arg(long)]
+    pub retention_secs: Option<f64>,
+    /// Say what would be deleted and delete nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Take old versions of a table out of the store, by hand: what a server
+/// started with --upkeep does as it runs.
+pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
+    let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+        let started = Instant::now();
+        let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
+        let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
+        let keep = Duration::from_secs_f64(args.keep_secs);
+        // Rows past the table's retention leave it first.
+        let dropped = match args.retention_secs {
+            Some(secs) => Some(drop_old(&mut table, Duration::from_secs_f64(secs), &HashSet::new(), args.dry_run).await?),
+            None => None,
+        };
+        // Old snapshots leave the metadata first, then their versions the store.
+        let expired = match args.dry_run {
+            true => None,
+            false => table.expire(unix_ms() as i64 - keep.as_millis() as i64).await?,
+        };
+        // The newest file list under its fixed name, if a writer left it behind.
+        let republished = match args.dry_run {
+            true => false,
+            false => table.republish().await?,
+        };
+        let cfg = UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: args.orphan_secs.map(Duration::from_secs_f64), retention: None };
+        let mut report = Report::default();
+        let outcome = run(&store, args.shape, &cfg, args.dry_run, &mut report).await;
+        let mut json = serde_json::to_value(&report)?;
+        json["table"] = store.url.clone().into();
+        json["dry_run"] = args.dry_run.into();
+        json["dropped"] = serde_json::to_value(dropped)?;
+        json["rows_left"] = table.total_rows().into();
+        json["expire_commit"] = expired.map(|outcome| outcome.version).into();
+        json["file_list_rewritten"] = republished.into();
+        json["versions_left"] = iceberg::versions(&store).await?.len().into();
+        json["seconds"] = ((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0).into();
+        if let Err(err) = outcome {
+            json["error"] = format!("{err:#}").into();
+        }
+        Ok(json)
+    })?;
+    println!("{report}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::{ObjectStoreExt, PutPayload};
+
+    use super::*;
+    use crate::iceberg::{DataFile, IndexFile, LiveFile, ManifestRef};
+
+    fn file(store: &Store, name: &str, rows: u64) -> DataFile {
+        DataFile {
+            path: store.url_for(&format!("data/{name}.parquet")),
+            size: 100,
+            rows,
+            min_ts_ns: 1_700_000_000_000_000_000,
+            max_ts_ns: 1_700_000_001_000_000_000,
+            sorted: true,
+            day: None,
+            stats: None,
+            index: Some(IndexFile { path: store.url_for(&format!("index/{name}.puffin")), size: 10, tail: 0 }),
+            index_blob: None,
+        }
+    }
+
+    async fn put(store: &Store, path: &str) {
+        store.store.put(&store.key(path), PutPayload::from(b"x".to_vec())).await.unwrap();
+    }
+
+    /// The names in one directory of the table, in order.
+    fn names(dir: &std::path::Path, sub: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.join(sub)).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_the_store_refuses_is_asked_again() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let paths: Vec<String> = (0..40).map(|n| format!("data/{n}.parquet")).collect();
+        for path in &paths {
+            put(&store, path).await;
+        }
+        // A store that refuses half its deletes: asked once, some stay;
+        // asked again often enough, none does.
+        let refusing = Store { store: crate::faults::failing(store.store.clone(), "delete=0.5,seed=11"), ..store.clone() };
+        let failed = delete_waiting(&refusing, paths[..20].to_vec(), &[]).await;
+        assert!(failed > 0 && !names(&dir, "data").is_empty());
+        let no_wait = [Duration::ZERO; 24];
+        assert_eq!(delete_waiting(&refusing, paths.clone(), &no_wait).await, 0);
+        assert!(names(&dir, "data").is_empty(), "{:?}", names(&dir, "data"));
+        // Nothing to delete is nothing asked.
+        let never = Store { store: crate::faults::failing(store.store.clone(), "delete=1"), ..store.clone() };
+        assert_eq!(delete_waiting(&never, Vec::new(), &[]).await, 0);
+        assert_eq!(delete_waiting(&never, paths[..3].to_vec(), &no_wait[..2]).await, 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn old_versions_leave_a_table_kept_in_a_catalog() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let catalog = crate::catalog::Catalog::for_tests();
+        let name = crate::catalog::TableName { namespace: "tests".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), name.clone());
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+
+        // As in the test after this one: version 1 is the empty table, 2 and
+        // 3 add a file each, 4 puts one merged file in the place of both, 5
+        // adds another.
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c", "merged"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        table.append(&[file(&store, "a", 10)], None).await.unwrap();
+        table.append(&[file(&store, "b", 20)], None).await.unwrap();
+        let groups = table.list_files().await.unwrap();
+        let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests().to_vec().into_iter().zip(groups).map(|(m, files)| (m, files.as_ref().clone())).collect();
+        table.replace(&replaced, &[file(&store, "merged", 30)]).await.unwrap();
+        table.append(&[file(&store, "c", 5)], None).await.unwrap();
+        // What an attempt at version 3 that lost its swap would have left,
+        // had it not taken its file away: a version of nothing.
+        let lost = crate::catalog::metadata_name(3);
+        put(&store, &lost).await;
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [1, 2, 3, 4, 5]);
+        let before = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        pause().await;
+
+        let expired = table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        assert_eq!((expired.version, expired.snapshot_id), (6, before.snapshot_id));
+        pause().await;
+        let mut report = Report::default();
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.versions_retired, report.data_files, report.index_files, report.failed_deletes), (5, 2, 2, 0));
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [6]);
+        assert_eq!(names(&dir, "data"), ["c.parquet", "merged.parquet"]);
+
+        // One metadata file is the table's, the one the catalog names; the
+        // other is the lost attempt's, which a sweep takes once its version
+        // is behind the oldest kept.
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        let metadata: Vec<String> = names(&dir, "metadata").into_iter().filter(|name| name.ends_with(".metadata.json")).collect();
+        assert_eq!(metadata.len(), 2, "{metadata:?}");
+        assert!(metadata.iter().any(|name| at.ends_with(name.as_str())) && metadata.iter().any(|name| lost.ends_with(name.as_str())));
+        assert_eq!(orphan(&lost, 6), Some(true));
+        assert_eq!(orphan(&at[store.url.len() + 1..], 6), Some(false));
+
+        let after = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let slow = iceberg::read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((after.version, after.rows, &after.files), (6, before.rows, &before.files));
+        assert_eq!(&slow.files, &before.files);
+        // And it is written to as before.
+        let mut reopened = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        put(&store, "data/d.parquet").await;
+        put(&store, "index/d.puffin").await;
+        assert_eq!(reopened.append(&[file(&store, "d", 1)], None).await.unwrap().version, 7);
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn old_versions_leave_the_store_and_the_table_reads_the_same() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+
+        // Two files no version will name, older than every version: one of
+        // a kind the table writes and one that is not.
+        put(&store, "data/stray.parquet").await;
+        put(&store, "data/notes.txt").await;
+        pause().await;
+
+        // Version 1 is the empty table, 2 and 3 add a file each, 4 puts one
+        // merged file in the place of both, 5 adds another.
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c", "merged"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        table.append(&[file(&store, "a", 10)], None).await.unwrap();
+        table.append(&[file(&store, "b", 20)], None).await.unwrap();
+        let groups = table.list_files().await.unwrap();
+        let replaced: Vec<(ManifestRef, Vec<LiveFile>)> = table.manifests().to_vec().into_iter().zip(groups).map(|(m, files)| (m, files.as_ref().clone())).collect();
+        table.replace(&replaced, &[file(&store, "merged", 30)]).await.unwrap();
+        table.append(&[file(&store, "c", 5)], None).await.unwrap();
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [1, 2, 3, 4, 5]);
+        let before = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        pause().await;
+
+        // Within the grace period nothing goes.
+        let mut report = Report::default();
+        retire(&store, Shape::Otel, Duration::from_secs(3600), false, &mut report).await.unwrap();
+        assert_eq!((report.oldest_version, report.newest_version, report.versions_retired), (1, 5, 0));
+
+        // Past it, only what no snapshot the table names needs: the empty
+        // first version.
+        let mut report = Report::default();
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.versions_retired, report.data_files, report.metadata_files), (1, 0, 2));
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [2, 3, 4, 5]);
+
+        // A dry run says what would go once the snapshots have left the
+        // metadata, and deletes nothing.
+        let mut dry = Report::default();
+        retire(&store, Shape::Otel, Duration::ZERO, true, &mut dry).await.unwrap();
+        assert_eq!((dry.versions_retired, dry.data_files, dry.index_files, dry.bytes), (3, 2, 2, 220));
+        assert_eq!(names(&dir, "data"), ["a.parquet", "b.parquet", "c.parquet", "merged.parquet", "notes.txt", "stray.parquet"]);
+
+        // The snapshots leave the metadata in a commit that adds none, and
+        // then their versions leave the store: with version 3 read from its
+        // manifests, its file list being gone.
+        assert!(table.expire(unix_ms() as i64 - 3_600_000).await.unwrap().is_none());
+        let expired = table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        assert_eq!((expired.version, expired.snapshot_id), (6, before.snapshot_id));
+        std::fs::remove_file(dir.join("metadata/v3.files.json.zst")).unwrap();
+        pause().await;
+        let mut report = Report::default();
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.versions_retired, report.data_files, report.index_files, report.bytes, report.failed_deletes), (4, 2, 2, 220, 0));
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [6]);
+        assert_eq!(names(&dir, "data"), ["c.parquet", "merged.parquet", "notes.txt", "stray.parquet"]);
+        assert_eq!(names(&dir, "index"), ["c.puffin", "merged.puffin"]);
+
+        // The table reads as it did, from its file list and from its
+        // manifests, and nothing it names is missing.
+        let after = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let slow = iceberg::read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((after.version, after.snapshot_id, after.rows, &after.files), (6, before.snapshot_id, before.rows, &before.files));
+        assert_eq!((after.listed, slow.listed, &slow.files), (true, false, &before.files));
+        let current = iceberg::version_refs(&store, Shape::Otel, 6, true).await.unwrap().unwrap();
+        assert!(!current.partial && current.objects.keys().all(|path| dir.join(path).exists()));
+        // Of the metadata there is left what version 6 names, its own two
+        // objects, the hint and the newest file list under its fixed name.
+        assert_eq!(names(&dir, "metadata").len(), current.objects.values().filter(|(kind, _)| *kind == RefKind::Metadata).count() + 4);
+        assert!(dir.join(iceberg::CURRENT_LIST).exists());
+
+        // The file nothing names goes when asked for, and the one that is
+        // not the table's kind stays.
+        let mut report = Report::default();
+        sweep(&store, Shape::Otel, Duration::from_secs(3600), false, &mut report).await.unwrap();
+        assert_eq!((report.orphans, report.unknown), (0, 0));
+        sweep(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.orphans, report.orphan_bytes, report.unknown, report.failed_deletes), (1, 1, 1, 0));
+        assert_eq!(names(&dir, "data"), ["c.parquet", "merged.parquet", "notes.txt"]);
+
+        // And the table goes on.
+        put(&store, "data/d.parquet").await;
+        put(&store, "index/d.puffin").await;
+        let outcome = table.append(&[file(&store, "d", 1)], None).await.unwrap();
+        assert_eq!(outcome.version, 7);
+        assert_eq!(iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, before.rows + 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A file whose rows end `ago` before now.
+    fn file_of(store: &Store, name: &str, rows: u64, ago: Duration) -> DataFile {
+        let end = (unix_ms() as i64 - ago.as_millis() as i64) * 1_000_000;
+        DataFile { min_ts_ns: end - 1_000_000_000, max_ts_ns: end, ..file(store, name, rows) }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tables_own_retention_is_kept_with_it_and_comes_before_what_its_keeper_is_told() {
+        use crate::iceberg::Retention;
+        let dir = std::env::temp_dir().join(format!("siglake-own-retention-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let (day, week) = (Duration::from_secs(86_400), Duration::from_secs(7 * 86_400));
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["old", "new"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        let delta = crate::aggregates::TableAggregates { rows: 1, files: 1, ..Default::default() };
+        table.append(&[file_of(&store, "old", 10, 3 * day)], Some(&delta)).await.unwrap();
+        table.append(&[file_of(&store, "new", 50, Duration::from_secs(3600))], Some(&delta)).await.unwrap();
+
+        // A table that says nothing keeps its rows as long as its keeper is told.
+        assert_eq!(table.retention(), Retention::Unsaid);
+        assert_eq!((table.retention().or(Some(week)), table.retention().or(None)), (Some(week), None));
+
+        // Told two days, the table says so to whoever opens it, and to a
+        // keeper that was told a week or nothing; saying it again commits nothing.
+        let version = table.version();
+        assert!(table.set_retention(Retention::For(2 * day)).await.unwrap());
+        assert!(!table.set_retention(Retention::For(2 * day)).await.unwrap());
+        assert_eq!(table.version(), version + 1);
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert_eq!(opened.retention(), Retention::For(2 * day));
+        assert_eq!((opened.retention().or(Some(week)), opened.retention().or(None)), (Some(2 * day), Some(2 * day)));
+        let kept = opened.retention().or(Some(week)).unwrap();
+        assert_eq!(drop_old(&mut opened, kept, &HashSet::new(), false).await.unwrap().rows, 10);
+        assert_eq!(opened.total_rows(), 50);
+
+        // For ever is the table's word too, whatever the keeper is told; and
+        // the word taken away leaves the keeper's.
+        assert!(opened.set_retention(Retention::Forever).await.unwrap());
+        assert_eq!((opened.retention(), opened.retention().or(Some(day))), (Retention::Forever, None));
+        assert!(opened.set_retention(Retention::Unsaid).await.unwrap());
+        assert_eq!((opened.retention(), opened.retention().or(Some(day))), (Retention::Unsaid, Some(day)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn commits_past_the_retention_leave_the_table_and_then_the_store() {
+        let dir = std::env::temp_dir().join(format!("siglake-retention-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+        let (hour, day) = (Duration::from_secs(3600), Duration::from_secs(86_400));
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["old", "older", "mixed-old", "mixed-new", "new", "undated", "later"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        // Four commits: two of rows three and four days old, one that holds
+        // an old file beside a new one, one of an hour ago; and a fifth
+        // whose file does not say when its rows are of.
+        let delta = crate::aggregates::TableAggregates { rows: 1, files: 1, ..Default::default() };
+        table.append(&[file_of(&store, "old", 10, 3 * day)], Some(&delta)).await.unwrap();
+        table.append(&[file_of(&store, "older", 20, 4 * day)], Some(&delta)).await.unwrap();
+        table.append(&[file_of(&store, "mixed-old", 30, 3 * day), file_of(&store, "mixed-new", 40, hour)], Some(&delta)).await.unwrap();
+        table.append(&[file_of(&store, "new", 50, hour)], Some(&delta)).await.unwrap();
+        table.append(&[DataFile { min_ts_ns: 0, max_ts_ns: 0, ..file(&store, "undated", 5) }], Some(&delta)).await.unwrap();
+        assert!(table.aggregates().is_some());
+        assert_eq!((table.version(), table.total_rows(), table.manifests().len()), (6, 155, 5));
+
+        // Kept for a week, nothing goes; a dry run of two days says what
+        // would and changes nothing; a merge reading a commit keeps it.
+        let none = HashSet::new();
+        assert_eq!(drop_old(&mut table, 7 * day, &none, false).await.unwrap(), Dropped::default());
+        let would = Dropped { commits: 2, files: 2, rows: 30, bytes: 220 };
+        assert_eq!(drop_old(&mut table, 2 * day, &none, true).await.unwrap(), would);
+        assert_eq!((table.version(), table.total_rows()), (6, 155));
+        let busy: HashSet<String> = [table.manifests()[0].path.clone()].into();
+        assert_eq!(drop_old(&mut table, 2 * day, &busy, true).await.unwrap(), Dropped { commits: 1, files: 1, rows: 20, bytes: 110 });
+
+        // Kept for two days: the two commits whose every file is older go,
+        // in one snapshot that says so, and the commit with one file still
+        // in time stays whole. The aggregates end.
+        assert_eq!(drop_old(&mut table, 2 * day, &none, false).await.unwrap(), would);
+        assert_eq!((table.version(), table.total_rows()), (7, 125));
+        assert!(table.aggregates().is_none());
+        let live = |table: &Table| table.manifests().iter().filter(|m| m.added_files > 0).count();
+        assert_eq!((table.manifests().len(), live(&table)), (4, 3));
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let slow = iceberg::read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        let names_of = |files: &[LiveFile]| -> Vec<String> { files.iter().map(|f| f.path.rsplit('/').next().unwrap().to_string()).collect() };
+        assert_eq!((read.rows, slow.rows), (125, 125));
+        assert_eq!(names_of(&read.files), ["mixed-old.parquet", "mixed-new.parquet", "new.parquet", "undated.parquet"]);
+        assert_eq!(names_of(&slow.files), names_of(&read.files));
+        let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("metadata/v7.metadata.json")).unwrap()).unwrap();
+        let summary = &metadata["snapshots"].as_array().unwrap().last().unwrap()["summary"];
+        assert_eq!((summary["operation"].as_str(), summary["deleted-data-files"].as_str(), summary["deleted-records"].as_str(), summary["total-records"].as_str(), summary["total-data-files"].as_str()), (Some("delete"), Some("2"), Some("30"), Some("125"), Some("4")));
+
+        // Nothing more to drop, and the next commit's list leaves the
+        // manifest of deleted files out.
+        assert_eq!(drop_old(&mut table, 2 * day, &none, false).await.unwrap(), Dropped::default());
+        assert_eq!(table.version(), 7);
+        table.append(&[file_of(&store, "later", 1, hour)], None).await.unwrap();
+        assert_eq!((table.version(), table.total_rows(), table.manifests().len(), live(&table)), (8, 126, 4, 4));
+
+        // The dropped files are in the store until the versions that named
+        // them are retired, and then they are not; what the table names is.
+        assert_eq!(names(&dir, "data").len(), 7);
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        let mut report = Report::default();
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.data_files, report.index_files, report.failed_deletes), (2, 2, 0));
+        assert_eq!(names(&dir, "data"), ["later.parquet", "mixed-new.parquet", "mixed-old.parquet", "new.parquet", "undated.parquet"]);
+        assert_eq!(names(&dir, "index"), ["later.puffin", "mixed-new.puffin", "mixed-old.puffin", "new.puffin", "undated.puffin"]);
+        let current = iceberg::version_refs(&store, Shape::Otel, table.version(), true).await.unwrap().unwrap();
+        assert!(!current.partial && current.objects.keys().all(|path| dir.join(path).exists()));
+        assert_eq!(iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 126);
+
+        // Kept for a minute: every commit that says when its rows are of
+        // goes, and the table goes on with the one that does not.
+        assert_eq!(drop_old(&mut table, Duration::from_secs(60), &none, false).await.unwrap(), Dropped { commits: 3, files: 4, rows: 121, bytes: 440 });
+        assert_eq!(table.total_rows(), 5);
+        assert_eq!(names_of(&iceberg::read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap().files), ["undated.parquet"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn settled_commits_are_listed_in_fewer_manifests_and_lose_their_old_files_one_by_one() {
+        let dir = std::env::temp_dir().join(format!("siglake-gather-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let hour = Duration::from_secs(3600);
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // A commit of one file too large for a merge to take, its rows `n` hours old.
+        let aged = |n: u32| -> DataFile {
+            let end = (unix_ms() as i64 - (hour * n).as_millis() as i64) * 1_000_000;
+            DataFile { min_ts_ns: end - 1_000_000_000, max_ts_ns: end, ..file(&store, &format!("f{n:03}"), 6_000_000) }
+        };
+        for n in 1..=120 {
+            put(&store, &format!("data/f{n:03}.parquet")).await;
+            put(&store, &format!("index/f{n:03}.puffin")).await;
+            table.append(&[aged(n)], None).await.unwrap();
+        }
+        // And one of a few rows of now, which waits for more like it.
+        put(&store, "data/f000.parquet").await;
+        put(&store, "index/f000.puffin").await;
+        table.append(&[DataFile { rows: 10, ..aged(0) }], None).await.unwrap();
+        let before = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let sorted = |files: &[LiveFile]| -> Vec<String> {
+            let mut names: Vec<String> = files.iter().map(|f| f.path.rsplit('/').next().unwrap().to_string()).collect();
+            names.sort();
+            names
+        };
+        let (policy, none) = (crate::merge::Policy::default(), HashSet::new());
+        let commits = commits_of(&mut table).await.unwrap();
+        let settled = crate::merge::settled(commits.clone(), &policy, crate::merge::newest_ns(&commits), &none);
+        assert_eq!((table.manifests().len(), settled.len()), (121, 120));
+
+        // Fewer than a hundred are left as they are. The 120 are listed in
+        // one manifest by one snapshot, and the table is the same table.
+        let version = table.version();
+        assert_eq!(gather(&mut table, &commits, settled[..99].to_vec()).await.unwrap(), Gathered::default());
+        assert_eq!(table.version(), version);
+        assert_eq!(gather(&mut table, &commits, settled).await.unwrap(), Gathered { manifests: 120, files: 120 });
+        assert_eq!((table.version(), table.manifests().len(), table.total_rows()), (version + 1, 2, before.rows));
+        assert!(iceberg::is_gathered(&table.manifests()[0].path));
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let slow = iceberg::read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!(read.listed);
+        assert_eq!((read.rows, slow.rows, sorted(&read.files), sorted(&slow.files)), (before.rows, before.rows, sorted(&before.files), sorted(&before.files)));
+        let commits = commits_of(&mut table).await.unwrap();
+        assert!(crate::merge::settled(commits.clone(), &policy, crate::merge::newest_ns(&commits), &none).is_empty());
+
+        // A hundred more: they go into the gathered manifest that has room,
+        // which is written again with them.
+        for n in 121..=220 {
+            put(&store, &format!("data/f{n:03}.parquet")).await;
+            put(&store, &format!("index/f{n:03}.puffin")).await;
+            table.append(&[aged(n)], None).await.unwrap();
+        }
+        let commits = commits_of(&mut table).await.unwrap();
+        let settled = crate::merge::settled(commits.clone(), &policy, crate::merge::newest_ns(&commits), &none);
+        assert_eq!(gather(&mut table, &commits, settled).await.unwrap(), Gathered { manifests: 100, files: 100 });
+        let gathered: Vec<i32> = table.manifests().iter().filter(|m| iceberg::is_gathered(&m.path)).map(|m| m.existing_files).collect();
+        assert_eq!((table.manifests().len(), gathered), (2, vec![220]));
+        assert_eq!(iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files.len(), 221);
+
+        // Kept for five days and half an hour: the hundred files older
+        // than that go from among the others, and no more.
+        let kept = hour * 120 + Duration::from_secs(1800);
+        let would = Dropped { commits: 1, files: 100, rows: 600_000_000, bytes: 100 * 110 };
+        assert_eq!(drop_old(&mut table, kept, &none, true).await.unwrap(), would);
+        assert_eq!(drop_old(&mut table, kept, &none, false).await.unwrap(), would);
+        assert_eq!(table.total_rows(), 120 * 6_000_000 + 10);
+        let listed: Vec<(i32, i32)> = table.manifests().iter().filter(|m| iceberg::is_gathered(&m.path)).map(|m| (m.existing_files, m.deleted_files)).collect();
+        assert_eq!(listed, [(120, 100)]);
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        let slow = iceberg::read_snapshot_from_manifests(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.files.len(), sorted(&read.files)), (121, sorted(&slow.files)));
+        assert!(sorted(&read.files).iter().all(|name| name.as_str() <= "f120.parquet"));
+        assert_eq!(drop_old(&mut table, kept, &none, false).await.unwrap(), Dropped::default());
+
+        // The versions before are retired: the files dropped leave the
+        // store, and with them the manifests that were gathered and the
+        // gathered manifests written again. Every file the table lists
+        // through its gathered manifest stays, at each step.
+        assert_eq!(names(&dir, "data").len(), 221);
+        // The commits came faster than one a millisecond and each is dated
+        // after the one before it: the clock is let pass the last of them.
+        let passed = |version: u64| {
+            let store = store.clone();
+            async move {
+                let written = iceberg::version_refs(&store, Shape::Otel, version, false).await.unwrap().unwrap().written_ms;
+                while unix_ms() as i64 <= written + 5 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        passed(table.version()).await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        passed(table.version()).await;
+        let mut report = Report::default();
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.data_files, report.index_files, report.failed_deletes), (100, 100, 0));
+        assert_eq!((names(&dir, "data").len(), names(&dir, "index").len()), (121, 121));
+        let kinds = |suffix: &str| names(&dir, "metadata").iter().filter(|name| name.ends_with(suffix)).count();
+        assert_eq!((kinds("-g0.avro"), kinds("-g0.files.json.zst"), kinds("-m0.avro")), (1, 1, 1));
+        let current = iceberg::version_refs(&store, Shape::Otel, table.version(), true).await.unwrap().unwrap();
+        assert!(!current.partial && current.objects.keys().all(|path| dir.join(path).exists()));
+        assert_eq!(current.gathered.len(), 1);
+        let through = iceberg::gathered_refs(&store, Shape::Otel, &current.gathered[0]).await.unwrap().unwrap();
+        assert!(through.len() == 240 && through.iter().all(|(path, _, _)| dir.join(path).exists()));
+        // A look for files no version names takes none of them.
+        let mut report = Report::default();
+        sweep(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.failed_deletes, names(&dir, "data").len(), names(&dir, "index").len()), (0, 121, 121));
+        assert_eq!((kinds("-g0.avro"), kinds("-g0.files.json.zst"), kinds("-m0.avro")), (1, 1, 1));
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.rows, read.files.len()), (120 * 6_000_000 + 10, 121));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn only_what_the_table_writes_is_an_orphan() {
+        assert_eq!(orphan("metadata/0193a5b0c0de7000800000000000abcd-0000-g0.avro", 5), Some(true));
+        assert_eq!(orphan("metadata/0193a5b0c0de7000800000000000abcd-0000-g0.files.json.zst", 5), Some(true));
+        assert_eq!(orphan("data/x.parquet", 5), Some(true));
+        assert_eq!(orphan("data/day=19000/x.parquet", 5), Some(true));
+        assert_eq!(orphan("index/x.puffin", 5), Some(true));
+        assert_eq!(orphan("metadata/version-hint.text", 5), Some(false));
+        assert_eq!(orphan("metadata/current.files.json.zst", 5), Some(false));
+        assert_eq!(orphan("metadata/v4.files.json.zst", 5), Some(true));
+        assert_eq!(orphan("metadata/v5.metadata.json", 5), Some(false));
+        assert_eq!(orphan("metadata/snap-1-0-abc.avro", 5), Some(true));
+        assert_eq!(orphan("metadata/agg-1-0-abc.json", 5), Some(true));
+        assert_eq!(orphan("metadata/readme.json", 5), None);
+        assert_eq!(orphan("data/notes.txt", 5), None);
+        assert_eq!(orphan("elsewhere/x.parquet", 5), None);
+    }
+}

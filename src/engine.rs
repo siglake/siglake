@@ -1,0 +1,638 @@
+//! Wiring shared by `serve` and `bench`: the I/O runtime, the uploader, the
+//! worker pool and the committer.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Args;
+
+use crate::batch::{Partition, Shape};
+use crate::commit::{spawn_committer, CommitConfig, CommitterHandle};
+use crate::index::IndexSet;
+use crate::merge::Policy;
+use crate::merger::MergeConfig;
+use crate::upkeep::UpkeepConfig;
+use crate::metrics::Metrics;
+use crate::parquet_out::{Codec, ParquetOptions, RowOrder};
+use crate::pipeline::{Pipeline, PipelineConfig, SegmentSender, Stage};
+use crate::sink::{IndexAttach, SinkSpec, Store, UploadOptions, Uploader};
+
+fn default_workers() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct EngineArgs {
+    /// Worker threads that decode, sort, encode and hand off files.
+    #[arg(long, default_value_t = default_workers())]
+    pub workers: usize,
+    /// Flush a worker's batch at this many rows. Memory per worker grows with
+    /// it; throughput does not.
+    #[arg(long, default_value_t = 1 << 19)]
+    pub batch_rows: usize,
+    /// Flush a worker's batch at this many MiB of decoded OTLP.
+    #[arg(long, default_value_t = 512)]
+    pub batch_mb: usize,
+    /// Flush a worker's batch when its oldest row is this many seconds old.
+    #[arg(long, default_value_t = 5.0)]
+    pub max_batch_age_secs: f64,
+    /// Keep rows in arrival order instead of sorting each file by timestamp.
+    /// The same as --order arrival.
+    #[arg(long)]
+    pub no_sort: bool,
+    /// The order of the rows in each file: time, arrival, service (by
+    /// service name, then time), service-severity (service name, severity
+    /// number, time), service-severity-text (service name, severity number,
+    /// severity text, time), service-severity-body (service name, severity
+    /// number, severity text, how the text begins without its numbers and
+    /// identifiers, time) or service-scope-severity (service name, scope
+    /// name, severity number, severity text, time).
+    ///
+    /// The default puts the rows of one service and severity together, and
+    /// within them the rows whose text begins alike, in time order: rows
+    /// written from one pattern hold the same words, so the rows of a common
+    /// word are a few long runs. The index is a third smaller than with the
+    /// rows of a service and severity in time order (service-severity-text,
+    /// the default before), the table a twentieth smaller, and a question
+    /// reads less; sorting by the text costs ingest about 8%.
+    #[arg(long, default_value = "service-severity-body", overrides_with = "order")]
+    pub order: RowOrder,
+    /// Parquet compression: zstd[:level], snappy, lz4 or none.
+    #[arg(long, default_value = "zstd")]
+    pub codec: Codec,
+    /// Rows per Parquet row group.
+    #[arg(long, default_value_t = 1 << 20)]
+    pub row_group_rows: usize,
+    /// Rows per page of the columns that are maps of attributes. A row
+    /// found through its file's keys is read to be checked, and what is
+    /// read of a map is the page the row is in: fewer rows a page make that
+    /// less, and a file's list of its pages longer.
+    #[arg(long, default_value_t = ParquetOptions::default().map_page_rows)]
+    pub map_page_rows: usize,
+    /// Keep, for each column chunk, the least and greatest key and value of
+    /// each map of attributes and how many are missing. Off: they are of
+    /// every key of every row together, and of every value under any key,
+    /// so no reader can leave a file out by them, and keeping them compares
+    /// every entry of every row as it is written.
+    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "map_statistics")]
+    pub map_statistics: bool,
+    /// The most mebibytes of distinct values a column's dictionary may hold
+    /// in one row group. A column whose values outgrow it has the rest of
+    /// that row group's values written each in full.
+    #[arg(long, default_value_t = ParquetOptions::default().dictionary_page_bytes >> 20)]
+    pub dictionary_page_mib: usize,
+    /// Carry the maps of a resource and of a scope from the decoder to the
+    /// file with each of their strings kept once, the rows holding numbers:
+    /// rows of one resource repeat its map, and neither the strings are
+    /// copied for each nor looked up again when the file is written. On
+    /// unless `--repeated-maps=false`.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "repeated_maps")]
+    pub repeated_maps: bool,
+    /// How many rows of a file as ingest writes it must hold an attribute
+    /// for it to be a term of the file's index, which needs no checking;
+    /// the rows of the others are found through the file's keys.
+    #[arg(long, default_value_t = 16)]
+    pub attribute_term_rows: u32,
+    /// Indexes built for each file: none, all, or a comma-separated list of
+    /// time-buckets, group-counts, trigram, inverted (and trigram-ref,
+    /// inverted-ref for the original algorithms).
+    ///
+    /// The default is what the read path answers from: rows per time
+    /// bucket and per value of the counted columns, every word with where
+    /// it stands, the values of the service, severity and scope columns,
+    /// each row's minute, and in a table of spans the rows of each trace
+    /// ([`DEFAULT_INDEX`]), and attribute values by the table's shape. Logs
+    /// and spans have those of the resource and of the scope
+    /// (`resource-attributes`): what a pod, a host or a deployment is
+    /// asked for by. A table of metric data points has those of every
+    /// attribute (`attributes`), since a series is asked for by them. A
+    /// list given here is the whole of what is built: one without either
+    /// word has no attribute values. `none` writes Parquet alone, at a
+    /// higher rate and with every question a scan. Whatever the list, a
+    /// word is a run of letters and digits of any script (`any-script`,
+    /// which a table's own list then names).
+    #[arg(long, overrides_with = "index", value_parser = IndexSet::asked)]
+    pub index: Option<IndexSet>,
+    /// How far workers take each batch: decode, encode or full.
+    #[arg(long, default_value = "full")]
+    pub stage: Stage,
+    /// Where files go: null, file:///dir or s3://bucket/prefix.
+    #[arg(long, default_value = "null")]
+    pub sink: SinkSpec,
+    #[arg(long, default_value = "us-west-2")]
+    pub region: String,
+    /// The table's name in the catalog, namespace.name, where a catalog
+    /// keeps it (SIGLAKE_CATALOG): `default.` and the last part of the
+    /// table's location when not given.
+    #[arg(long)]
+    pub catalog_table: Option<String>,
+    /// Uploads in flight before workers block.
+    #[arg(long, default_value_t = 32)]
+    pub max_uploads: usize,
+    /// Threads for object-store and catalog I/O.
+    #[arg(long, default_value_t = 4)]
+    pub io_threads: usize,
+    /// Seconds between catalog commits.
+    #[arg(long, default_value_t = 5.0)]
+    pub commit_interval_secs: f64,
+    /// The table written. `otel`: logs, a column per OTLP field, attributes
+    /// as maps. `traces`: a row per span. `metrics`: a row per data point.
+    /// `events`: siglake 0.5's events table, kept for comparing with it.
+    #[arg(long, default_value = "otel")]
+    pub shape: Shape,
+    /// How the table's files are divided: `none`, or `day` for one UTC day
+    /// of `timestamp` per file, as siglake 0.5's events table is.
+    #[arg(long, default_value = "none")]
+    pub partition: Partition,
+    /// Write a batch's late rows, those of other days than nearly all of the
+    /// batch, to a file of their own, listed and merged apart from the
+    /// rest, so that the files of rows that came on time each keep to a
+    /// short span of time. On unless `--late-files=false`. A table divided
+    /// by day has no need of it.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "late_files")]
+    pub late_files: bool,
+    /// Record each file's per-column sizes, value and null counts and bounds
+    /// in the table's manifests, as siglake 0.5's writer does. On unless
+    /// `--column-stats=false`: other engines read them to leave files out.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "column_stats")]
+    pub column_stats: bool,
+    /// Where a data file's index file is recorded: `manifest` for an object
+    /// of its own named in the data file's manifest entry, or `statistics`
+    /// for one object per commit listed in the table's statistics, which is
+    /// where siglake 0.5's reader looks.
+    #[arg(long, default_value = "manifest")]
+    pub index_attach: IndexAttach,
+    /// Skip the Iceberg catalog: files are uploaded and counted, not committed.
+    #[arg(long)]
+    pub no_catalog: bool,
+    /// Keep table-wide aggregates (rows per time bucket, per value of the
+    /// counted columns, and the two crossed) current with every commit. Needs
+    /// the time-buckets and group-counts indexes, and is left out where
+    /// they are not built. On unless `--table-aggregates=false`.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "table_aggregates")]
+    pub table_aggregates: bool,
+    /// Put the files of commits together into larger ones behind ingest, as
+    /// `siglake merge` does afterwards, by Quickwit's merge policy. On unless
+    /// `--merge=false`: a table of the small files ingest commits is slow to
+    /// ask. Merging them as it went took 7% of the committed rate of the
+    /// billion-row load.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "merge")]
+    pub merge: bool,
+    /// Rows a merged file aims for.
+    #[arg(long, default_value_t = 10_000_000)]
+    pub merge_target_rows: u64,
+    /// Commits of about one size are merged once there are this many...
+    #[arg(long, default_value_t = 10)]
+    pub merge_factor: usize,
+    /// ...and at most this many at once.
+    #[arg(long, default_value_t = 12)]
+    pub max_merge_factor: usize,
+    /// Commits of fewer rows than this are all of the smallest size.
+    #[arg(long, default_value_t = 100_000)]
+    pub merge_min_level_rows: u64,
+    /// Merged files whose newest row is at least `--merge-old-after-secs`
+    /// behind the table's newest are put together once more, by
+    /// `--merge-old-jobs` merges at once at most, into files of about this
+    /// many rows: a table of many days is
+    /// then asked through fewer files, and its newest day's files stay as
+    /// they are. Zero for never. A billion rows of ninety days loaded
+    /// with it took 4% longer and 7% more processor time, its merges
+    /// ending two minutes after the load, and were left in 29 files
+    /// where there were 110; ten billion were left in 210.
+    #[arg(long, default_value_t = 40_000_000)]
+    pub merge_old_target_rows: u64,
+    #[arg(long, default_value_t = 86_400.0)]
+    pub merge_old_after_secs: f64,
+    /// Late rows are folded into their days, by whoever puts the files of
+    /// days long past together: a file of late rows of several days is
+    /// written again once it is not small, or is old, each day's rows to
+    /// files of their own, and a day's late rows are then merged with one
+    /// another only. A question about one day opens that day's late rows
+    /// and no other day's, and a table that keeps its rows for a time lets
+    /// late rows go with their days. It costs the late rows being read
+    /// and written once more. On unless `--merge-fold-late=false`, in a
+    /// table with enough late rows a day (`--merge-fold-day-rows`).
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "merge_fold_late")]
+    pub merge_fold_late: bool,
+    /// The late rows a day a table is to hold before its late rows are
+    /// folded into their days: its rows in files of late rows over the
+    /// days from the oldest of them to the newest. Below it a day's late
+    /// rows make a small file, and a question about every day opens one
+    /// more file for each day: on a billion rows of ninety days with
+    /// 390,000 late rows a day, folded all the same, the questions bounded
+    /// in time were answered 7 to 14% sooner together and the others took
+    /// 22 to 42% longer. 0 folds whatever the table holds.
+    #[arg(long, default_value_t = 2_500_000)]
+    pub merge_fold_day_rows: u64,
+    /// Merges of old files under way at once, at most. There is one beside
+    /// an ingest that keeps every processor busy, and one more for every
+    /// two processors the server leaves idle, up to this many: a server at
+    /// rest, or one taking rows at half of what it could, catches up with
+    /// the old files that wait on the processors it is not using. Beyond
+    /// the first they begin only while they need together, at twice their
+    /// sources' bytes each, no more than a quarter of the machine's
+    /// memory. A billion rows of ninety days from sixteen senders, which
+    /// keep every processor busy, loaded at the same rate within 2% with
+    /// this at four and at one, with one such merge at a time while rows
+    /// came, and the merges ended 98 s after the last row where they took
+    /// 153. From three senders, which left two processors idle, 2.71M
+    /// rows/s against 2.80M, and the merges ended 23 s after the last row
+    /// where they took 194.
+    #[arg(long, default_value_t = 4)]
+    pub merge_old_jobs: usize,
+    /// Seconds after another server's last commit at which the server that
+    /// keeps the table (the one whose turn it is to look over the store,
+    /// see --upkeep) takes that server for gone and merges the commits it
+    /// left, as that server would have once its rows had stopped. A server
+    /// merges the commits that bear its name and no others, so the last
+    /// commits of one that never comes back would stay as small as it left
+    /// them; Quickwit's merge planner, too, takes only the splits its own
+    /// node made. Zero never takes them. A server that comes back under
+    /// its name merges its own again.
+    #[arg(long, default_value_t = 1800.0)]
+    pub merge_left_secs: f64,
+    /// Merged files being built at once: each takes a processor while its
+    /// index is merged.
+    #[arg(long, default_value_t = 3)]
+    pub merge_jobs: usize,
+    /// Threads for the merges' object-store I/O.
+    #[arg(long, default_value_t = 2)]
+    pub merge_threads: usize,
+    /// MiB of committed files kept in memory until their commit is merged,
+    /// so that a merge reads nothing back from the store. Zero keeps none.
+    /// A server that writes several tables keeps this much for all of
+    /// them together.
+    #[arg(long, default_value_t = 4096)]
+    pub merge_keep_mb: u64,
+    /// MiB of the write-ahead log that may be behind rows written to the
+    /// store and not yet committed to their tables. A commit that cannot
+    /// be made, with the catalog away or the store refusing, leaves rows
+    /// waiting for as long as that lasts, and the server goes on taking
+    /// rows into its log meanwhile: past this much the workers wait, and
+    /// then the requests, so that the log's disk is not filled. Of the
+    /// files that wait, no more than --merge-keep-mb are kept in memory
+    /// for their merges. A server that writes several tables has this
+    /// much for all of them together. Told nothing: half of the disk the
+    /// log is on, and 65536 with no log.
+    #[arg(long)]
+    pub max_uncommitted_mb: Option<usize>,
+    /// After this many seconds with no rows committed, the commits the
+    /// merge policy would have wait for more like them are merged as well,
+    /// so a table at rest is not left with the small files of its last
+    /// minutes. A file such a merge made is written again only once as many
+    /// new rows wait beside it as it holds. Zero never does it.
+    #[arg(long, default_value_t = 30.0)]
+    pub merge_quiet_secs: f64,
+    /// The table has a compactor (`siglake compact`): this server merges
+    /// the commits it has just made, whose bytes it still holds, and
+    /// leaves the rest to it. The files of days long past are not put
+    /// together here, what a writer that left had waiting is not taken,
+    /// and the store is not looked over, whatever --merge-old-target-rows,
+    /// --merge-left-secs and --retention-secs say. Old snapshots still
+    /// leave the metadata with this server's commits (--upkeep-keep-secs).
+    #[arg(long)]
+    pub compactor: bool,
+    /// This server's name among the servers writing the table. Its commits
+    /// bear the name, and with --merge it merges the commits that bear it
+    /// and no others, so two servers must not share one. The host's name
+    /// when not given, as a Quickwit node's id is.
+    #[arg(long)]
+    pub writer: Option<String>,
+    /// Take old versions of the table out of the store as it goes: their
+    /// metadata and, where merged files took the place of others, the files
+    /// replaced. Without it nothing is ever deleted. On unless
+    /// `--upkeep=false`.
+    #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set, overrides_with = "upkeep")]
+    pub upkeep: bool,
+    /// Seconds a version of the table is kept after another has taken its
+    /// place: a question that began on it may still be reading its files.
+    /// Quickwit keeps a split it has marked for deletion 32 minutes.
+    #[arg(long, default_value_t = 1920.0)]
+    pub upkeep_keep_secs: f64,
+    /// Seconds between looks over the store. Quickwit's collector runs
+    /// every ten minutes.
+    #[arg(long, default_value_t = 600.0)]
+    pub upkeep_interval_secs: f64,
+    /// Files no version of the table names are deleted once they are this
+    /// many seconds older than the oldest version kept: Quickwit's day for
+    /// a split that was stored and never published. Zero leaves them.
+    #[arg(long, default_value_t = 86_400.0)]
+    pub upkeep_orphan_secs: f64,
+    /// Seconds the table keeps a row, by the row's own time. A commit's
+    /// files leave the table once the newest row of every one of them is
+    /// older, at the next look over the store by the server that keeps the
+    /// table, and leave the store when the version that named them is
+    /// retired: Quickwit's retention policy, which drops a split by the end
+    /// of its time range. Needs --upkeep. Zero, the default, keeps every
+    /// row.
+    #[arg(long, default_value_t = 0.0)]
+    pub retention_secs: f64,
+}
+
+/// What a file's index holds when `--index` is not given, before the
+/// attribute values of the table's shape ([`EngineArgs::index_set`]).
+pub const DEFAULT_INDEX: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,any-script";
+
+impl EngineArgs {
+    /// The store of the table these settings name, as its catalog keeps it
+    /// when there is one. `None`: no table (`--sink null`).
+    pub fn table_store(&self) -> Result<Option<Store>> {
+        Ok(match (Store::open(&self.sink, &self.region)?, &self.catalog_table) {
+            (Some(store), Some(name)) => match store.pointer.clone() {
+                Some(pointer) => Some(store.in_catalog(pointer.catalog.clone(), crate::catalog::TableName::parse(name)?)),
+                None => Some(store),
+            },
+            (store, _) => store,
+        })
+    }
+
+    /// What a table these settings make is made as.
+    pub fn table_options(&self) -> crate::iceberg::TableOptions {
+        let index = self.index_set();
+        crate::iceberg::TableOptions {
+            shape: self.shape,
+            partition: self.partition,
+            sorted: self.row_order() == RowOrder::Time,
+            positions: index.positions,
+            fields: index.fields,
+            minutes: index.minutes,
+            attributes: index.attributes_of(),
+            index: Some(index),
+        }
+    }
+
+    /// The indexes to build: those asked for, or the default of the shape.
+    pub fn index_set(&self) -> IndexSet {
+        self.index.unwrap_or_else(|| {
+            let list = match self.shape {
+                Shape::Metrics => format!("{DEFAULT_INDEX},attributes"),
+                Shape::Otel | Shape::Traces => format!("{DEFAULT_INDEX},resource-attributes"),
+                Shape::Events => DEFAULT_INDEX.to_string(),
+            };
+            list.parse().expect("the default list of indexes parses")
+        })
+    }
+
+    /// The order of the rows in each file.
+    pub fn row_order(&self) -> RowOrder {
+        if self.no_sort {
+            RowOrder::Arrival
+        } else {
+            self.order
+        }
+    }
+
+    /// How a file of the table is encoded, where its index holds `index`.
+    pub fn parquet_options(&self, index: &crate::index::IndexSet) -> ParquetOptions {
+        ParquetOptions {
+            codec: self.codec,
+            row_group_rows: self.row_group_rows,
+            map_page_rows: self.map_page_rows,
+            record_map_pages: index.attributes_of() != crate::index::Attributes::Resource,
+            map_statistics: self.map_statistics,
+            dictionary_page_bytes: self.dictionary_page_mib << 20,
+            ..Default::default()
+        }
+    }
+
+    /// The name this server writes the table under: the one given, or the
+    /// host's up to its first dot.
+    pub fn writer_name(&self) -> Option<String> {
+        let given = self.writer.as_deref().and_then(crate::iceberg::writer_name);
+        given.or_else(|| crate::iceberg::writer_name(host_name()?.split('.').next()?))
+    }
+}
+
+pub(crate) fn host_name() -> Option<String> {
+    let mut name = [0u8; 256];
+    // Safety: the buffer is ours and its length is passed.
+    if unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) } != 0 {
+        return None;
+    }
+    let end = name.iter().position(|byte| *byte == 0).unwrap_or(name.len());
+    String::from_utf8(name[..end].to_vec()).ok()
+}
+
+pub struct Engine {
+    pub metrics: Arc<Metrics>,
+    /// The threads of uploads and commits: the engine's own, or those of
+    /// every table of its server.
+    io: Arc<Threads>,
+    pipeline: Pipeline,
+    committer: CommitterHandle,
+    pub store: Option<Store>,
+    /// The runtime merges behind ingest run on, when there are any.
+    merge_rt: Option<Arc<Threads>>,
+}
+
+/// The threads of a runtime, which one engine has to itself or the tables
+/// of a server have together.
+struct Threads(Option<tokio::runtime::Runtime>);
+
+impl Threads {
+    fn new(threads: usize, name: &str) -> Result<Arc<Threads>> {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads.max(1)).thread_name(name).enable_all().build()?;
+        Ok(Arc::new(Threads(Some(runtime))))
+    }
+
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("the runtime is there until it is dropped")
+    }
+
+    /// Let go of the threads and, where no other engine has them, wait
+    /// until they have ended. From a thread that is no task's.
+    fn end(self: Arc<Self>) {
+        if let Ok(mut alone) = Arc::try_unwrap(self) {
+            drop(alone.0.take());
+        }
+    }
+}
+
+impl Drop for Threads {
+    /// Whoever lets go of shared threads last may be a task, which cannot
+    /// wait for threads to end: they are told to and left to it.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// What the tables of one server share, each having an engine of its own:
+/// how many of their workers hold rows at once, the places for merged
+/// files being built, and the threads of their uploads, commits and merges
+/// (`--io-threads`, `--merge-threads`): as many as a server of one table
+/// has, where each table had as many to itself and a server of 300 tables
+/// some 1,900 such threads, each with memory of its own. With the memory
+/// for requests held as they arrived and the bytes of committed files kept
+/// for merges, which the server counts for all its tables together, these
+/// are what keeps a server of many tables to the memory and the processors
+/// of a server of one.
+#[derive(Clone)]
+pub struct Shared {
+    busy: Arc<crate::pipeline::Busy>,
+    merge_places: crate::merger::Places,
+    waiting: Arc<crate::sink::Waiting>,
+    io: Arc<Threads>,
+    merge: Arc<Threads>,
+}
+
+impl Shared {
+    /// For a server whose tables are all written as `args` say.
+    pub fn new(args: &EngineArgs) -> Result<Shared> {
+        Ok(Shared {
+            busy: crate::pipeline::Busy::new(args.workers),
+            merge_places: crate::merger::Places::new(args.merge_jobs, args.merge_old_jobs),
+            waiting: crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20),
+            io: Threads::new(args.io_threads, "io")?,
+            merge: Threads::new(args.merge_threads, "merge")?,
+        })
+    }
+
+    /// How many of the server's workers hold rows now.
+    pub fn busy(&self) -> usize {
+        self.busy.now()
+    }
+}
+
+impl Engine {
+    pub fn start(args: &EngineArgs, metrics: Arc<Metrics>) -> Result<Engine> {
+        Self::start_logged(args, metrics, None)
+    }
+
+    /// [`Engine::start`] for a server with a write-ahead log of the name
+    /// `log`: its commits say which segments of the log they cover.
+    pub fn start_logged(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<String>) -> Result<Engine> {
+        Self::start_shared(args, metrics, log, None)
+    }
+
+    /// [`Engine::start_logged`] for one table of a server that writes
+    /// several: `shared` is what they have together.
+    pub fn start_shared(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<String>, shared: Option<&Shared>) -> Result<Engine> {
+        crate::index::ATTRIBUTE_TERM_ROWS.store(args.attribute_term_rows, std::sync::atomic::Ordering::Relaxed);
+        let index = args.index_set();
+        let io = match shared {
+            Some(shared) => shared.io.clone(),
+            None => Threads::new(args.io_threads, "io")?,
+        };
+        // Aggregates are kept where the indexes they are added up from are built.
+        let table_aggregates = args.table_aggregates && index.time_buckets && index.group_counts;
+        let store = args.table_store()?;
+        // Merges have a runtime of their own: their work is not to stand in
+        // the way of uploads and commits.
+        let merge_rt = match (args.merge && store.is_some() && !args.no_catalog, shared) {
+            (true, Some(shared)) => Some(shared.merge.clone()),
+            (true, None) => Some(Threads::new(args.merge_threads, "merge")?),
+            (false, _) => None,
+        };
+
+        let (done_tx, done_rx) = flume::unbounded();
+        let uploader = Arc::new(Uploader::new(
+            io.runtime().handle().clone(),
+            store.clone(),
+            &UploadOptions { max_in_flight: args.max_uploads, index_attach: args.index_attach, keep: merge_rt.is_some() && args.merge_keep_mb > 0, ..Default::default() },
+            metrics.clone(),
+            done_tx,
+            shared.map_or_else(
+                || crate::sink::Waiting::new(args.max_uncommitted_mb.unwrap_or(crate::sink::Waiting::MIB), args.merge_keep_mb << 20),
+                |shared| shared.waiting.clone(),
+            ),
+        ));
+        let committer = spawn_committer(
+            io.runtime().handle(),
+            CommitConfig {
+                interval: Duration::from_secs_f64(args.commit_interval_secs),
+                catalog: !args.no_catalog,
+                sorted: args.row_order() == RowOrder::Time,
+                shape: args.shape,
+                partition: args.partition,
+                column_stats: args.column_stats,
+                aggregates: table_aggregates,
+                positions: index.positions,
+                fields: index.fields,
+                minutes: index.minutes,
+                attributes: index.attributes_of(),
+                index: Some(index),
+                merge: merge_rt.as_ref().map(|rt| MergeConfig {
+                    policy: Policy {
+                        target_rows: args.merge_target_rows,
+                        merge_factor: args.merge_factor,
+                        max_merge_factor: args.max_merge_factor,
+                        min_level_rows: args.merge_min_level_rows,
+                        old_target_rows: if args.compactor { 0 } else { args.merge_old_target_rows },
+                        old_after_ns: (args.merge_old_after_secs * 1e9) as i64,
+                        fold_late: args.merge_fold_late && !args.compactor,
+                    },
+                    jobs: args.merge_jobs,
+                    old_jobs: args.merge_old_jobs,
+                    fetches: 16,
+                    keep_bytes: args.merge_keep_mb << 20,
+                    left_after: (args.merge_left_secs > 0.0 && !args.compactor).then(|| Duration::from_secs_f64(args.merge_left_secs)),
+                    quiet: (args.merge_quiet_secs > 0.0).then(|| Duration::from_secs_f64(args.merge_quiet_secs)),
+                    runtime: rt.runtime().handle().clone(),
+                    fold: Some(crate::fold::Fold { index, parquet: ParquetOptions { order: args.row_order(), ..args.parquet_options(&index) }, day_rows: args.merge_fold_day_rows }),
+                }),
+                upkeep: (args.upkeep && store.is_some() && !args.no_catalog).then(|| UpkeepConfig {
+                    keep: Duration::from_secs_f64(args.upkeep_keep_secs),
+                    interval: Duration::from_secs_f64(args.upkeep_interval_secs),
+                    orphans_after: (args.upkeep_orphan_secs > 0.0).then(|| Duration::from_secs_f64(args.upkeep_orphan_secs)),
+                    retention: (args.retention_secs > 0.0).then(|| Duration::from_secs_f64(args.retention_secs)),
+                }),
+                compactor: args.compactor,
+                writer: args.writer_name(),
+                log,
+                merge_places: shared.map(|shared| shared.merge_places.clone()),
+            },
+            store.clone(),
+            done_rx,
+            metrics.clone(),
+        )?;
+        let pipeline = Pipeline::start(
+            PipelineConfig {
+                shape: args.shape,
+                partition: args.partition,
+                workers: args.workers,
+                batch_rows: args.batch_rows,
+                batch_bytes: args.batch_mb << 20,
+                max_batch_age: Duration::from_secs_f64(args.max_batch_age_secs),
+                order: args.row_order(),
+                parquet: args.parquet_options(&index),
+                stage: args.stage,
+                index,
+                queue_depth: (args.workers * 4).max(16),
+                late_files: args.late_files,
+                repeated_maps: args.repeated_maps,
+                busy: shared.map(|shared| shared.busy.clone()),
+                leave: crate::pipeline::LEAVE,
+            },
+            uploader,
+            metrics.clone(),
+        )?;
+        Ok(Engine { metrics, io, pipeline, committer, store, merge_rt })
+    }
+
+    pub fn sender(&self) -> SegmentSender {
+        self.pipeline.sender()
+    }
+
+    /// The log segments this server's last commit before this start put in
+    /// the table, as the table records them ([`crate::wal::record`]).
+    pub fn logged(&self) -> Option<&str> {
+        self.committer.logged()
+    }
+
+    /// Flush every worker, finish every upload, make the final commit.
+    pub fn shutdown(self) -> Result<()> {
+        // Workers flush and exit; that drops the last uploader handle once
+        // in-flight uploads finish, which ends the committer's input.
+        self.pipeline.shutdown();
+        let done = self.io.runtime().block_on(self.committer.join());
+        // Every merge has ended by now.
+        if let Some(merge_rt) = self.merge_rt {
+            merge_rt.end();
+        }
+        self.io.end();
+        done
+    }
+}

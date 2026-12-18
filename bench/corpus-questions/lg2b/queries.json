@@ -1,0 +1,289 @@
+[
+ {
+  "id": "G01",
+  "family": "count",
+  "description": "a common word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'get')"
+ },
+ {
+  "id": "G02",
+  "family": "count",
+  "description": "a middling word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, '488')"
+ },
+ {
+  "id": "G03",
+  "family": "count",
+  "description": "a rare word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])1920ms(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, '1920ms')"
+ },
+ {
+  "id": "G04",
+  "family": "count",
+  "description": "a word no row holds",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])zzqxv7kj(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'zzqxv7kj')"
+ },
+ {
+  "id": "G05",
+  "family": "count",
+  "description": "two common words together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])status(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'get status')"
+ },
+ {
+  "id": "G06",
+  "family": "count",
+  "description": "a common and a middling word together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'get 488')"
+ },
+ {
+  "id": "G07",
+  "family": "count",
+  "description": "two middling words together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])363(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, '488 363')"
+ },
+ {
+  "id": "G08",
+  "family": "count",
+  "description": "a middling and a rare word together",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])363(?:[^A-Za-z0-9]|$)', 'i') AND regexp_matches(body, '(?:^|[^A-Za-z0-9])994ms(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, '363 994ms')"
+ },
+ {
+  "id": "G09",
+  "family": "count",
+  "description": "either of two common words",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])status(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'get status')"
+ },
+ {
+  "id": "G10",
+  "family": "count",
+  "description": "any of three middling words",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])363(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])148(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, '488 363 148')"
+ },
+ {
+  "id": "G11",
+  "family": "count",
+  "description": "any of three rare words",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])1920ms(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])994ms(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])2843(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, '1920ms 994ms 2843')"
+ },
+ {
+  "id": "G12",
+  "family": "count",
+  "description": "the commonest pair of words, as a phrase",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])api[^A-Za-z0-9]+v1(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'api v1')"
+ },
+ {
+  "id": "G13",
+  "family": "count",
+  "description": "a middling pair of words, as a phrase",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])status[^A-Za-z0-9]+301(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'status 301')"
+ },
+ {
+  "id": "G14",
+  "family": "count",
+  "description": "four words of one row, as a phrase",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])query[^A-Za-z0-9]+took[^A-Za-z0-9]+2764ms[^A-Za-z0-9]+rows(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_phrase(body, 'query took 2764ms rows')"
+ },
+ {
+  "id": "G15",
+  "family": "count",
+  "description": "words that begin like a common word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])com', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'com')"
+ },
+ {
+  "id": "G16",
+  "family": "count",
+  "description": "words that begin like a middling word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])stat', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_prefix(body, 'stat')"
+ },
+ {
+  "id": "G17",
+  "family": "count",
+  "description": "words that end like a middling word",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, 'atic(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE word_pattern(body, '*atic')"
+ },
+ {
+  "id": "G18",
+  "family": "count",
+  "description": "a common word without another",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') AND NOT (regexp_matches(body, '(?:^|[^A-Za-z0-9])status(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'get') AND NOT word_terms(body, 'status')"
+ },
+ {
+  "id": "G19",
+  "family": "count",
+  "description": "either of two words without a third",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i')) AND NOT (regexp_matches(body, '(?:^|[^A-Za-z0-9])363(?:[^A-Za-z0-9]|$)', 'i'))",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, 'get 488') AND NOT word_terms(body, '363')"
+ },
+ {
+  "id": "G20",
+  "family": "count",
+  "description": "a common word in the last tenth of the time",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, 'get') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29'"
+ },
+ {
+  "id": "G21",
+  "family": "count",
+  "description": "a middling word in a hundredth of the time",
+  "source_sql": "SELECT count(*) FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2024-01-03 22:01:14' AND '2024-01-03 23:25:16'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_terms(body, '488') AND timestamp BETWEEN '2024-01-03 22:01:14' AND '2024-01-03 23:25:16'"
+ },
+ {
+  "id": "G22",
+  "family": "count",
+  "description": "any of three words in the last tenth of the time",
+  "source_sql": "SELECT count(*) FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])363(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])1920ms(?:[^A-Za-z0-9]|$)', 'i')) AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29'",
+  "sql": "SELECT count(*) FROM hippo WHERE word_any(body, '488 363 1920ms') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29'"
+ },
+ {
+  "id": "G23",
+  "family": "count",
+  "description": "a middling word in one service",
+  "source_sql": "SELECT count(*) FROM logs WHERE service_name = 'notifications' AND regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i')",
+  "sql": "SELECT count(*) FROM hippo WHERE service_name = 'notifications' AND word_terms(body, '488')"
+ },
+ {
+  "id": "G24",
+  "family": "group_by",
+  "description": "by severity: either of two words",
+  "source_sql": "SELECT severity_text, count(*) AS cnt FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i')) GROUP BY severity_text ORDER BY cnt DESC",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE word_any(body, 'get 488') GROUP BY severity_text ORDER BY cnt DESC"
+ },
+ {
+  "id": "G25",
+  "family": "group_by",
+  "description": "by service: a middling word",
+  "source_sql": "SELECT service_name, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') GROUP BY service_name",
+  "sql": "SELECT service_name, count(*) AS cnt FROM hippo WHERE word_terms(body, '488') GROUP BY service_name"
+ },
+ {
+  "id": "G26",
+  "family": "group_by",
+  "description": "by scope: a common word, the twenty largest",
+  "source_sql": "SELECT scope_name, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') GROUP BY scope_name ORDER BY cnt DESC LIMIT 20",
+  "sql": "SELECT scope_name, count(*) AS cnt FROM hippo WHERE word_terms(body, 'get') GROUP BY scope_name ORDER BY cnt DESC LIMIT 20"
+ },
+ {
+  "id": "G27",
+  "family": "group_by",
+  "description": "by minute: a common word",
+  "source_sql": "SELECT date_trunc('minute', \"timestamp\") AS minute, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' GROUP BY minute ORDER BY minute",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_terms(body, 'get') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "G28",
+  "family": "group_by",
+  "description": "by minute: a middling word",
+  "source_sql": "SELECT date_trunc('minute', \"timestamp\") AS minute, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' GROUP BY minute ORDER BY minute",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_terms(body, '488') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "G29",
+  "family": "group_by",
+  "description": "by minute: a phrase",
+  "source_sql": "SELECT date_trunc('minute', \"timestamp\") AS minute, count(*) AS cnt FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])status[^A-Za-z0-9]+301(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' GROUP BY minute ORDER BY minute",
+  "sql": "SELECT date_trunc('minute', timestamp) AS minute, count(*) AS cnt FROM hippo WHERE word_phrase(body, 'status 301') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' GROUP BY minute ORDER BY minute"
+ },
+ {
+  "id": "G30",
+  "family": "group_by",
+  "description": "by severity and service: either of two common words",
+  "source_sql": "SELECT severity_text, service_name, count(*) AS cnt FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])status(?:[^A-Za-z0-9]|$)', 'i')) GROUP BY severity_text, service_name",
+  "sql": "SELECT severity_text, service_name, count(*) AS cnt FROM hippo WHERE word_any(body, 'get status') GROUP BY severity_text, service_name"
+ },
+ {
+  "id": "G31",
+  "family": "group_by",
+  "description": "by severity: a common word in one service",
+  "source_sql": "SELECT severity_text, count(*) AS cnt FROM logs WHERE service_name = 'notifications' AND regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') GROUP BY severity_text ORDER BY cnt DESC",
+  "sql": "SELECT severity_text, count(*) AS cnt FROM hippo WHERE service_name = 'notifications' AND word_terms(body, 'get') GROUP BY severity_text ORDER BY cnt DESC"
+ },
+ {
+  "id": "G32",
+  "family": "recent",
+  "description": "latest rows with a common word, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'get') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G33",
+  "family": "recent",
+  "description": "latest rows with a middling word",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, '488') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G34",
+  "family": "recent",
+  "description": "latest rows with a rare word",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])1920ms(?:[^A-Za-z0-9]|$)', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, '1920ms') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G35",
+  "family": "recent",
+  "description": "latest rows with a phrase",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])status[^A-Za-z0-9]+301(?:[^A-Za-z0-9]|$)', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_phrase(body, 'status 301') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G36",
+  "family": "recent",
+  "description": "latest rows with words that begin alike",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])stat', 'i') ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_prefix(body, 'stat') ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G37",
+  "family": "recent",
+  "description": "latest rows with any of three words, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE (regexp_matches(body, '(?:^|[^A-Za-z0-9])status(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])363(?:[^A-Za-z0-9]|$)', 'i') OR regexp_matches(body, '(?:^|[^A-Za-z0-9])994ms(?:[^A-Za-z0-9]|$)', 'i')) AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_any(body, 'status 363 994ms') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G38",
+  "family": "recent",
+  "description": "latest rows of one service, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE service_name = 'notifications' AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' ORDER BY \"timestamp\" DESC LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE service_name = 'notifications' AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' ORDER BY timestamp DESC LIMIT 100"
+ },
+ {
+  "id": "G39",
+  "family": "recent",
+  "description": "any hundred rows with a common word, in the last tenth of the time",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])get(?:[^A-Za-z0-9]|$)', 'i') AND \"timestamp\" BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, 'get') AND timestamp BETWEEN '2024-01-06 06:02:13' AND '2024-01-06 20:02:29' LIMIT 100"
+ },
+ {
+  "id": "G40",
+  "family": "recent",
+  "description": "any hundred rows with a middling word",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])488(?:[^A-Za-z0-9]|$)', 'i') LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_terms(body, '488') LIMIT 100"
+ },
+ {
+  "id": "G41",
+  "family": "recent",
+  "description": "any hundred rows with a phrase",
+  "source_sql": "SELECT \"timestamp\", service_name, severity_text, body FROM logs WHERE regexp_matches(body, '(?:^|[^A-Za-z0-9])status[^A-Za-z0-9]+301(?:[^A-Za-z0-9]|$)', 'i') LIMIT 100",
+  "sql": "SELECT timestamp, service_name, severity_text, body FROM hippo WHERE word_phrase(body, 'status 301') LIMIT 100"
+ }
+]

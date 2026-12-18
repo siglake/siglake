@@ -1,0 +1,137 @@
+[
+ {
+  "id": "A01",
+  "name": "status_500",
+  "what": "How many spans carry one value of an attribute many spans hold: a whole number, asked of the map of whole numbers.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes_int['http.response.status_code'] = 500",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes_int['http.response.status_code'] = 500"
+ },
+ {
+  "id": "A02",
+  "name": "one_user",
+  "what": "How many spans carry one user's id: a value a handful of spans hold.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['user.id'] = 'u-1156592'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['user.id'] = 'u-1156592'"
+ },
+ {
+  "id": "A03",
+  "name": "user_spans",
+  "what": "The spans of one user, in the order they started.",
+  "sql": "SELECT span_name, service_name, timestamp_ns, duration_ns FROM spans WHERE span_attributes['user.id'] = 'u-1156592' ORDER BY timestamp_ns, span_name, service_name, duration_ns",
+  "duckdb": "SELECT span_name, service_name, timestamp_ns, duration_ns FROM {T} WHERE span_attributes['user.id'] = 'u-1156592' ORDER BY timestamp_ns, span_name, service_name, duration_ns"
+ },
+ {
+  "id": "A04",
+  "name": "user_whole",
+  "what": "Every column of the spans of one user.",
+  "sql": "SELECT * FROM spans WHERE span_attributes['user.id'] = 'u-1'",
+  "duckdb": "SELECT span_id FROM {T} WHERE span_attributes['user.id'] = 'u-1'",
+  "compare": "rows"
+ },
+ {
+  "id": "A05",
+  "name": "absent_user",
+  "what": "A user id no span holds.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['user.id'] = 'u-nobody-at-all'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['user.id'] = 'u-nobody-at-all'"
+ },
+ {
+  "id": "A06",
+  "name": "one_path",
+  "what": "How many spans carry one path, of many thousands of paths.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['url.path'] = '/api/v1/carts/100005'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['url.path'] = '/api/v1/carts/100005'"
+ },
+ {
+  "id": "A07",
+  "name": "client",
+  "what": "How many spans carry one client address: a value held by more spans in some files than in others.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['client.address'] = '203.0.129.100'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['client.address'] = '203.0.129.100'"
+ },
+ {
+  "id": "A08",
+  "name": "function",
+  "what": "How many spans carry one function name.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['code.function.name'] = 'email.rank'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['code.function.name'] = 'email.rank'"
+ },
+ {
+  "id": "A09",
+  "name": "rare_pod",
+  "what": "How many spans come from one pod that sends few.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes['k8s.pod.name'] = 'gateway-1-19098-2'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes['k8s.pod.name'] = 'gateway-1-19098-2'"
+ },
+ {
+  "id": "A10",
+  "name": "zone",
+  "what": "How many spans come from one availability zone, a third of the table.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes['cloud.availability_zone'] = 'us-west-2b'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes['cloud.availability_zone'] = 'us-west-2b'"
+ },
+ {
+  "id": "A11",
+  "name": "version_status",
+  "what": "How many spans of one version of a service ended with one status.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE resource_attributes['service.version'] = '1.4.2' AND span_attributes_int['http.response.status_code'] = 500",
+  "duckdb": "SELECT count(*) FROM {T} WHERE resource_attributes['service.version'] = '1.4.2' AND span_attributes_int['http.response.status_code'] = 500"
+ },
+ {
+  "id": "A12",
+  "name": "either",
+  "what": "How many spans carry one user's id or one client address.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['user.id'] = 'u-1156592' OR span_attributes['client.address'] = '203.0.129.100'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['user.id'] = 'u-1156592' OR span_attributes['client.address'] = '203.0.129.100'"
+ },
+ {
+  "id": "A13",
+  "name": "users_in_list",
+  "what": "How many spans carry one of three user ids.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['user.id'] IN ('u-1', 'u-10', 'u-1156592')",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['user.id'] IN ('u-1', 'u-10', 'u-1156592')"
+ },
+ {
+  "id": "A14",
+  "name": "client_services",
+  "what": "The services whose spans carry one client address, with how many spans each.",
+  "sql": "SELECT service_name, count(*) AS n FROM spans WHERE span_attributes['client.address'] = '203.0.129.100' GROUP BY service_name ORDER BY n DESC, service_name LIMIT 5",
+  "duckdb": "SELECT service_name, count(*) AS n FROM {T} WHERE span_attributes['client.address'] = '203.0.129.100' GROUP BY service_name ORDER BY n DESC, service_name LIMIT 5"
+ },
+ {
+  "id": "A15",
+  "name": "method_word",
+  "what": "How many spans of one request method have the word orders in their name.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['http.request.method'] = 'POST' AND word_terms(span_name, 'orders')",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['http.request.method'] = 'POST' AND regexp_matches(lower(span_name), '(^|[^a-z0-9])orders($|[^a-z0-9])')"
+ },
+ {
+  "id": "A16",
+  "name": "server_latest",
+  "what": "The 25 latest spans sent to one server address.",
+  "sql": "SELECT timestamp_ns, span_name, duration_ns FROM spans WHERE span_attributes['server.address'] = 'gateway-1.shop.internal' ORDER BY timestamp DESC LIMIT 25",
+  "duckdb": "SELECT timestamp_ns // 1000 FROM {T} WHERE span_attributes['server.address'] = 'gateway-1.shop.internal' ORDER BY 1 DESC LIMIT 25",
+  "compare": "keys"
+ },
+ {
+  "id": "A17",
+  "name": "path_in_time",
+  "what": "How many spans carry one route in a hundred seconds of the table.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['http.route'] = '/api/v1/sessions' AND timestamp >= '2025-09-23 00:10:30' AND timestamp < '2025-09-23 00:12:10'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['http.route'] = '/api/v1/sessions' AND timestamp >= '2025-09-23 00:10:30' AND timestamp < '2025-09-23 00:12:10'"
+ },
+ {
+  "id": "A18",
+  "name": "user_in_time",
+  "what": "How many spans carry one user's id in ten minutes of the table.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['user.id'] = 'u-1156592' AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:15:30'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['user.id'] = 'u-1156592' AND timestamp >= '2025-09-23 00:05:30' AND timestamp < '2025-09-23 00:15:30'"
+ },
+ {
+  "id": "A19",
+  "name": "user_service",
+  "what": "How many spans of one service carry one client address.",
+  "sql": "SELECT count(*) AS n FROM spans WHERE span_attributes['client.address'] = '203.0.129.100' AND service_name = 'frontend'",
+  "duckdb": "SELECT count(*) FROM {T} WHERE span_attributes['client.address'] = '203.0.129.100' AND service_name = 'frontend'"
+ }
+]

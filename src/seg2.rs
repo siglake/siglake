@@ -1,0 +1,2711 @@
+//! Reading the segmented inverted index (`KIDS`) that
+//! [`crate::index::Seg2Writer`] writes, in siglake 0.5's layout (version 2) and
+//! in siglake's (version 3, and version 4 which adds where each word stands in
+//! its row).
+//!
+//! Nothing here does I/O. A reader fetches the trailer and the directory,
+//! which is the only part it keeps; the directory says which byte ranges hold
+//! the dictionary block and the postings of a term, and the functions below
+//! turn those bytes into terms and rows.
+//!
+//! ```text
+//! "KIDS" version
+//! per row group:  postings, one zstd frame per dictionary block
+//!                 (version 3) postings of common terms, one frame per term
+//!                 dictionary blocks, one zstd frame each
+//!                 (version 4) positions of common terms, then one frame of
+//!                 positions per dictionary block
+//! directory
+//! trailer:        directory offset, length and checksum, version, "KIDS"
+//! ```
+//!
+//! The directory of version 3 and later ends with sections added since:
+//! which characters the words of each block hold, and a list of the terms
+//! that store postings or positions on their own, with where those are. A
+//! question about one of those terms reads their postings and nothing of the
+//! dictionary.
+
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, ensure, Context, Result};
+
+thread_local! {
+    /// One decompression context a thread: making one takes longer than
+    /// decompressing the postings of a term does, and a question over a
+    /// stretch of values opens thousands.
+    static UNZSTD: std::cell::RefCell<zstd::bulk::Decompressor<'static>> = std::cell::RefCell::new(zstd::bulk::Decompressor::new().expect("zstd context"));
+}
+
+/// `stored` decompressed, which is to be `raw_len` bytes.
+pub fn unzstd(stored: &[u8], raw_len: usize) -> std::io::Result<Vec<u8>> {
+    UNZSTD.with(|context| context.borrow_mut().decompress(stored, raw_len))
+}
+
+/// Bytes of the trailer at the end of the index.
+pub const TRAILER_LEN: usize = 8 + 8 + 4 + 1 + 4;
+
+/// Where the directory is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trailer {
+    pub dir_offset: u64,
+    pub dir_len: u64,
+    pub dir_crc: u32,
+    pub version: u8,
+}
+
+impl Trailer {
+    /// Read the trailer from the last bytes of the index.
+    pub fn parse(tail: &[u8]) -> Result<Trailer> {
+        ensure!(tail.len() >= TRAILER_LEN, "a segmented index ends with a {TRAILER_LEN}-byte trailer");
+        let t = &tail[tail.len() - TRAILER_LEN..];
+        ensure!(&t[21..] == b"KIDS" && (2..=4).contains(&t[20]), "not a segmented index of version 2, 3 or 4");
+        Ok(Trailer {
+            version: t[20],
+            dir_offset: u64::from_le_bytes(t[..8].try_into().expect("eight bytes")),
+            dir_len: u64::from_le_bytes(t[8..16].try_into().expect("eight bytes")),
+            dir_crc: u32::from_le_bytes(t[16..20].try_into().expect("four bytes")),
+        })
+    }
+
+    /// The directory's bytes within the index.
+    pub fn directory(&self) -> Range<u64> {
+        self.dir_offset..self.dir_offset + self.dir_len
+    }
+}
+
+/// A compressed section: where it is in the index, how long it is there and
+/// once decompressed, and the checksum of the decompressed bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub offset: u64,
+    pub len: u32,
+    pub raw_len: u32,
+    pub crc: u32,
+}
+
+impl Span {
+    pub fn range(&self) -> Range<u64> {
+        self.offset..self.offset + u64::from(self.len)
+    }
+
+    /// Decompress the section's stored bytes and check them.
+    pub fn open(&self, stored: &[u8]) -> Result<Vec<u8>> {
+        ensure!(stored.len() == self.len as usize, "a section of {} bytes was read as {}", self.len, stored.len());
+        // A section that holds nothing is stored as nothing.
+        if self.len == 0 && self.raw_len == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = unzstd(stored, self.raw_len as usize).context("decompress an index section")?;
+        ensure!(raw.len() == self.raw_len as usize && crc32fast::hash(&raw) == self.crc, "an index section does not match its checksum");
+        Ok(raw)
+    }
+}
+
+/// One dictionary block and the postings of its terms.
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub first_term: Box<[u8]>,
+    pub dict: Span,
+    /// The postings its terms share one frame for: all of them in version 2,
+    /// the short ones in version 3.
+    pub postings: Span,
+    /// Where the postings its terms store one by one are, in the index.
+    pub large: Range<u64>,
+    /// Version 4: the positions its terms share one frame for, and where the
+    /// positions its terms store one by one are, in the index.
+    pub positions: Span,
+    pub large_positions: Range<u64>,
+    /// Which characters the block's words hold between them, as
+    /// [`chars_of`] gives them; [`ANY_CHARS`] when the index does not say.
+    pub chars: u64,
+}
+
+impl Block {
+    /// Whether a word that holds every one of `chars` can be in the block.
+    pub fn may_hold(&self, chars: u64) -> bool {
+        self.chars & chars == chars
+    }
+}
+
+/// The section of a directory that says which characters the words of each
+/// block hold: one number a block, in the order of the blocks.
+pub const SECTION_CHARS: u64 = 1;
+
+/// The section of a directory that lists the terms whose postings or
+/// positions are stored on their own, and those that many of the row
+/// group's rows hold ([`crate::index::SEG3_LISTED_SHARE`]) with nothing on
+/// their own: row group by row group their number,
+/// then each in order as its bytes, the rows holding it, a byte of
+/// [`OWN_POSTINGS`] and [`OWN_POSITIONS`], and its postings and (version 4)
+/// its positions as its dictionary block gives them. What is stored on its
+/// own is the encoding (postings), the length before compression, the stored
+/// length and the checksum; its place follows from the terms listed before
+/// it. What is not is where it lies in what its block's terms share, and how
+/// long it is there.
+///
+/// In ten million rows of logs two million terms are in the dictionary and
+/// some fifteen hundred of them store anything on their own: the words and
+/// values in many rows, which are the ones most questions name. Listed here,
+/// in a quarter more directory, they are found without their dictionary
+/// block: a reader with the directory fetches their postings at once.
+pub const SECTION_OWN: u64 = 2;
+/// In a listed term's byte: its postings are stored on their own.
+pub const OWN_POSTINGS: u8 = 1;
+/// In a listed term's byte: its positions are stored on their own.
+pub const OWN_POSITIONS: u8 = 2;
+
+/// The section of a directory that says what is true of the whole index: one
+/// number, a bit for each thing.
+pub const SECTION_FLAGS: u64 = 3;
+/// In [`SECTION_FLAGS`]: every row group stores the rows of every value of a
+/// column on their own and so lists every value. A value the list lacks is
+/// then in no row, and a reader that has the list alone can say so.
+pub const VALUES_LISTED: u64 = 1;
+
+/// The section of a directory that gives the last term of each row group,
+/// in the order of the row groups, each as its length and its bytes. Blocks
+/// are known by their first terms, so without it the last block may hold
+/// any term after its first, and a term that is in no row is looked for
+/// there; with it, a term after the last is known to be in none.
+pub const SECTION_LAST: u64 = 4;
+
+/// The section of a directory that is its first level, and the last of its
+/// sections: what a reader needs to find the blocks a term can be in, without
+/// the blocks' entries and without the lists. It holds how many blocks make
+/// a run ([`RUN_BLOCKS`]), the rows and the row groups; of each row group
+/// what the directory says at its head, its number of blocks, where their
+/// entries are in the directory and how long, and its last term; and of
+/// every run of blocks the first term of its first block, where that block's
+/// entry starts among the entries, where the block is among the dictionary
+/// blocks, and the characters the run's words hold. After that come
+/// [`FIRST_FOOT`] bytes: the length of all that, its checksum and
+/// [`FIRST_MAGIC`], which are the last bytes of the directory.
+///
+/// For ten million rows of logs it is some fifteen kilobytes where the
+/// directory is most of a megabyte. A reader that keeps nothing between
+/// questions reads the end of the index for it and then, for a word, the
+/// entries of one run and its dictionary blocks: [`Held::parse_first`].
+pub const SECTION_FIRST: u64 = 5;
+/// The bytes a first level ends with.
+pub const FIRST_FOOT: usize = 12;
+/// The last four bytes of a directory that ends with its first level.
+pub const FIRST_MAGIC: &[u8; 4] = b"KRN1";
+
+/// How many bytes the first level takes at the end of a directory, with its
+/// foot, when the directory's last bytes `end` say it ends with one.
+pub fn first_level_len(end: &[u8]) -> Option<usize> {
+    let foot = end.len().checked_sub(FIRST_FOOT).map(|at| &end[at..])?;
+    (&foot[8..] == FIRST_MAGIC).then(|| u32::from_le_bytes(foot[..4].try_into().expect("four bytes")) as usize + FIRST_FOOT)
+}
+
+/// Every character: what a block may hold when its index does not say.
+pub const ANY_CHARS: u64 = u64::MAX;
+
+/// Which characters `word` holds, a bit for each: the 26 letters whatever
+/// their case, the ten digits, and one bit for every other byte.
+///
+/// A pattern with no fixed beginning can match anywhere in the dictionary.
+/// Most terms of a log are identifiers out of digits and a few letters, and
+/// the blocks that hold only those lack the letters a pattern such as
+/// `*tion` names, so the pattern is looked for in a hundredth of the blocks.
+pub fn chars_of(word: &[u8]) -> u64 {
+    word.iter().fold(0, |held, &b| held | CHAR_BIT[b as usize])
+}
+
+/// The bit of each byte in [`chars_of`]. Looked up, not worked out: a writer
+/// asks it of every byte of every term, and the bytes of an identifier are
+/// digits and letters in no order a processor can guess.
+const CHAR_BIT: [u64; 256] = {
+    let mut bits = [1u64 << 36; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let byte = b as u8;
+        if byte.is_ascii_lowercase() {
+            bits[b] = 1 << (byte - b'a');
+        } else if byte.is_ascii_uppercase() {
+            bits[b] = 1 << (byte - b'A');
+        } else if byte.is_ascii_digit() {
+            bits[b] = 1 << (26 + (byte - b'0'));
+        }
+        b += 1;
+    }
+    bits
+};
+
+/// The index of one row group.
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub first_row: u32,
+    pub n_rows: u32,
+    pub blocks: Vec<Block>,
+    /// The terms that store postings or positions on their own, in order,
+    /// when the directory lists them ([`SECTION_OWN`]).
+    pub own: Option<Vec<OwnTerm>>,
+    /// The last of its terms, when the directory says ([`SECTION_LAST`]).
+    pub last_term: Option<Box<[u8]>>,
+}
+
+/// A term the directory lists, as its dictionary block describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnTerm {
+    pub term: Box<[u8]>,
+    pub entry: Entry,
+}
+
+/// What a reader keeps of an index: which block holds which terms.
+#[derive(Debug, Clone)]
+pub struct Directory {
+    pub version: u8,
+    pub n_rows: u32,
+    /// The list of terms stored on their own holds every value of a column
+    /// ([`VALUES_LISTED`]).
+    pub values_listed: bool,
+    pub groups: Vec<Group>,
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn uvarint(&mut self) -> Result<u64> {
+        let (mut value, mut shift) = (0u64, 0);
+        loop {
+            let byte = *self.bytes.get(self.pos).context("index: truncated number")?;
+            self.pos += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+            ensure!(shift <= 63, "index: number too long");
+        }
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        u32::try_from(self.uvarint()?).context("index: number out of range")
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self.pos.checked_add(len).filter(|&end| end <= self.bytes.len()).context("index: truncated bytes")?;
+        let out = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn le_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
+    }
+}
+
+impl Directory {
+    /// Parse the directory's bytes, as the trailer describes them.
+    pub fn parse(bytes: &[u8], trailer: &Trailer) -> Result<Directory> {
+        ensure!(bytes.len() as u64 == trailer.dir_len && crc32fast::hash(bytes) == trailer.dir_crc, "the index directory does not match its checksum");
+        let mut c = Cursor { bytes, pos: 0 };
+        let n_rows = c.u32()?;
+        let n_groups = c.uvarint()? as usize;
+        let mut groups = Vec::with_capacity(n_groups.min(1 << 16));
+        // Where each group's long postings and long positions are.
+        let mut long: Vec<(Range<u64>, Range<u64>)> = Vec::with_capacity(n_groups.min(1 << 16));
+        for _ in 0..n_groups {
+            let (first_row, rows) = (c.u32()?, c.u32()?);
+            let sections = Sections::read(&mut c, trailer)?;
+            let n_blocks = c.uvarint()? as usize;
+            let mut blocks = Vec::with_capacity(n_blocks.min(1 << 20));
+            for _ in 0..n_blocks {
+                let (first_term, block) = read_block(&mut c, trailer.version, &sections)?;
+                blocks.push(Block { first_term: first_term.into(), ..block });
+            }
+            groups.push(Group { first_row, n_rows: rows, blocks, own: None, last_term: None });
+            long.push((sections.large.clone(), sections.own_positions.clone()));
+        }
+        // After the groups, sections that were added to the layout without
+        // a new version: a tag, a length, and that many bytes. An index
+        // written before a section existed ends here, and a section this
+        // reader does not know is passed over.
+        let mut flags = 0u64;
+        while c.pos < bytes.len() {
+            let (tag, len) = (c.uvarint()?, c.uvarint()? as usize);
+            let section = c.take(len)?;
+            if tag == SECTION_FLAGS {
+                flags = Cursor { bytes: section, pos: 0 }.uvarint()?;
+            } else if tag == SECTION_CHARS {
+                let mut s = Cursor { bytes: section, pos: 0 };
+                for block in groups.iter_mut().flat_map(|group: &mut Group| group.blocks.iter_mut()) {
+                    block.chars = s.uvarint()?;
+                }
+                ensure!(s.pos == section.len(), "the index directory's table of characters does not match its blocks");
+            } else if tag == SECTION_LAST {
+                let mut s = Cursor { bytes: section, pos: 0 };
+                for group in groups.iter_mut() {
+                    let len = s.uvarint()? as usize;
+                    let term: Box<[u8]> = s.take(len)?.into();
+                    // A row group without a term has no last one.
+                    group.last_term = (!term.is_empty()).then_some(term);
+                }
+                ensure!(s.pos == section.len(), "the index directory's last terms do not match its row groups");
+            } else if tag == SECTION_OWN {
+                let v4 = trailer.version >= 4;
+                let mut s = Cursor { bytes: section, pos: 0 };
+                for (group, (postings, positions)) in groups.iter_mut().zip(&long) {
+                    let count = s.uvarint()? as usize;
+                    let bitmap_len = group.n_rows.div_ceil(8);
+                    // What is stored on its own lies in the order of the terms.
+                    let mut at = (postings.start, positions.start);
+                    let mut own: Vec<OwnTerm> = Vec::with_capacity(count.min(1 << 20));
+                    for _ in 0..count {
+                        let (term, entry) = read_listed(&mut s, v4, bitmap_len, &mut at, (postings.end, positions.end))?;
+                        ensure!(own.last().is_none_or(|before| &*before.term < term), "the index directory lists terms out of order");
+                        own.push(OwnTerm { term: term.into(), entry });
+                    }
+                    let (at, positions_at) = at;
+                    ensure!(at == postings.end && positions_at == positions.end, "the index directory does not list every term stored on its own");
+                    group.own = Some(own);
+                }
+                ensure!(s.pos == section.len(), "the index directory's list of terms does not match its row groups");
+            }
+        }
+        Ok(Directory { version: trailer.version, n_rows, values_listed: flags & VALUES_LISTED != 0, groups })
+    }
+
+    /// Whether every word of a row is a term, however short, with its
+    /// positions: what answers a phrase.
+    pub fn positions(&self) -> bool {
+        self.version >= 4
+    }
+
+    /// Bytes this directory holds in memory, roughly.
+    pub fn resident_bytes(&self) -> usize {
+        let listed = |g: &Group| g.own.iter().flatten().map(|t| t.term.len() + std::mem::size_of::<OwnTerm>()).sum::<usize>();
+        let last = |g: &Group| g.last_term.as_ref().map_or(0, |term| term.len());
+        self.groups.iter().map(|g| g.blocks.iter().map(|b| b.first_term.len() + std::mem::size_of::<Block>()).sum::<usize>() + listed(g) + last(g) + std::mem::size_of::<Group>()).sum()
+    }
+}
+
+/// Where a row group's sections are in the index.
+#[derive(Debug, Clone)]
+struct Sections {
+    dict: Range<u64>,
+    postings: Range<u64>,
+    /// The postings stored one by one.
+    large: Range<u64>,
+    /// Version 4: the positions stored one by one, and those blocks share.
+    own_positions: Range<u64>,
+    shared_positions: Range<u64>,
+}
+
+impl Sections {
+    const NONE: Sections = Sections { dict: 0..0, postings: 0..0, large: 0..0, own_positions: 0..0, shared_positions: 0..0 };
+
+    /// Read them as a directory gives them at the head of a row group.
+    fn read(c: &mut Cursor, trailer: &Trailer) -> Result<Sections> {
+        let (v3, v4) = (trailer.version >= 3, trailer.version >= 4);
+        let mut section = |there: bool| -> Result<Range<u64>> {
+            let (offset, len) = if there { (c.uvarint()?, c.uvarint()?) } else { (0, 0) };
+            let end = offset.checked_add(len).filter(|&end| end <= trailer.dir_offset);
+            Ok(offset..end.context("an index section lies outside the index")?)
+        };
+        let (dict, postings, large) = (section(true)?, section(true)?, section(v3)?);
+        let (own_positions, shared_positions) = (section(v4)?, section(v4)?);
+        Ok(Sections { dict, postings, large, own_positions, shared_positions })
+    }
+}
+
+/// Read one block's entry of a directory: its first term, and the block
+/// without it.
+fn read_block<'a>(c: &mut Cursor<'a>, version: u8, sections: &Sections) -> Result<(&'a [u8], Block)> {
+    let (v3, v4) = (version >= 3, version >= 4);
+    let first_len = c.uvarint()? as usize;
+    let first_term = c.take(first_len)?;
+    let (offset, len, raw_len) = (c.uvarint()?, c.u32()?, c.u32()?);
+    let (p_offset, p_len, p_raw_len) = (c.uvarint()?, c.u32()?, c.u32()?);
+    let (l_offset, l_len) = if v3 { (c.uvarint()?, c.uvarint()?) } else { (0, 0) };
+    let (s_offset, s_len, s_raw_len, o_offset, o_len) = if v4 { (c.uvarint()?, c.u32()?, c.u32()?, c.uvarint()?, c.uvarint()?) } else { (0, 0, 0, 0, 0) };
+    let (p_crc, crc) = (c.le_u32()?, c.le_u32()?);
+    let s_crc = if v4 { c.le_u32()? } else { 0 };
+    let within = |section: &Range<u64>, offset: u64, len: u64| offset.checked_add(len).is_some_and(|end| end <= section.end - section.start);
+    ensure!(
+        within(&sections.dict, offset, u64::from(len)) && within(&sections.postings, p_offset, u64::from(p_len)) && within(&sections.large, l_offset, l_len),
+        "an index block lies outside its section"
+    );
+    ensure!(within(&sections.shared_positions, s_offset, u64::from(s_len)) && within(&sections.own_positions, o_offset, o_len), "the positions of an index block lie outside their section");
+    let block = Block {
+        first_term: Box::default(),
+        dict: Span { offset: sections.dict.start + offset, len, raw_len, crc },
+        postings: Span { offset: sections.postings.start + p_offset, len: p_len, raw_len: p_raw_len, crc: p_crc },
+        large: sections.large.start + l_offset..sections.large.start + l_offset + l_len,
+        positions: Span { offset: sections.shared_positions.start + s_offset, len: s_len, raw_len: s_raw_len, crc: s_crc },
+        large_positions: sections.own_positions.start + o_offset..sections.own_positions.start + o_offset + o_len,
+        chars: ANY_CHARS,
+    };
+    Ok((first_term, block))
+}
+
+/// Read one term of a directory's list ([`SECTION_OWN`]): its bytes and its
+/// entry. `at` is where the postings and the positions stored on their own
+/// begin for it, and is moved past them; `end` is where those sections end.
+fn read_listed<'a>(s: &mut Cursor<'a>, v4: bool, bitmap_len: u32, at: &mut (u64, u64), end: (u64, u64)) -> Result<(&'a [u8], Entry)> {
+    let len = s.uvarint()? as usize;
+    let term = s.take(len)?;
+    let rows = s.u32()?;
+    let flags = *s.take(1)?.first().expect("one byte");
+    // Neither bit: a term listed for the rows that hold it, all of it where its block's terms share.
+    ensure!(flags & !(OWN_POSTINGS | OWN_POSITIONS) == 0 && (v4 || flags & OWN_POSITIONS == 0), "the index directory lists a term in a way this reader does not know");
+    let place = if flags & OWN_POSTINGS != 0 {
+        let encoding = *s.take(1)?.first().expect("one byte");
+        let (bytes, stored, crc) = (s.uvarint()?, s.uvarint()?, s.le_u32()?);
+        let to = at.0.checked_add(stored).filter(|&to| to <= end.0).context("the index directory lists postings outside their section")?;
+        let range = std::mem::replace(&mut at.0, to)..to;
+        let raw_len = match encoding {
+            ROWS => u32::try_from(bytes).context("index: postings too long")?,
+            BITMAP => bitmap_len,
+            other => bail!("index: postings encoded in a way this reader does not know ({other})"),
+        };
+        Place::Own { range, encoding, raw_len, crc }
+    } else {
+        let (offset, bytes) = (s.uvarint()? as usize, s.uvarint()? as usize);
+        Place::Shared(offset..offset.checked_add(bytes).context("index: postings too long")?)
+    };
+    let positions = if !v4 {
+        None
+    } else if flags & OWN_POSITIONS != 0 {
+        let (raw_len, stored, crc) = (s.u32()?, s.uvarint()?, s.le_u32()?);
+        let to = at.1.checked_add(stored).filter(|&to| to <= end.1).context("the index directory lists positions outside their section")?;
+        Some(PositionsPlace::Own { range: std::mem::replace(&mut at.1, to)..to, raw_len, crc })
+    } else {
+        let (offset, bytes) = (s.uvarint()? as usize, s.uvarint()? as usize);
+        Some(PositionsPlace::Shared(offset..offset.checked_add(bytes).context("index: positions too long")?))
+    };
+    Ok((term, Entry { rows, place, positions }))
+}
+
+/// A directory as a reader keeps it between questions: what [`Directory`]
+/// says, held as the bytes it is stored in and read out of them when asked.
+///
+/// A file of ten million rows of logs has three thousand dictionary blocks
+/// and lists thirteen thousand terms. As a structure each, with its term
+/// apart, they take 2 MB; as the directory stores them, 0.8 MB. A reader
+/// keeps the directory of every file it has asked, so that is what a table
+/// costs it in memory.
+///
+/// It can be held in less, [`Held::to_runs`]: of the blocks only the first
+/// term of every [`RUN_BLOCKS`]th, 20 KB for such a file. What that leaves
+/// out is read again from the file by the question that needs it: the
+/// entries of the run of blocks a term sorts into, a few hundred bytes, and
+/// with them the run's dictionary blocks, so that no round is added.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub version: u8,
+    pub n_rows: u32,
+    /// The lists hold every value of a column ([`VALUES_LISTED`]).
+    pub values_listed: bool,
+    pub groups: Vec<HeldGroup>,
+}
+
+/// One row group of a [`Held`] directory.
+#[derive(Debug, Clone)]
+pub struct HeldGroup {
+    /// The row group without its blocks and its list: what reading a
+    /// block's bytes asks of a [`Group`], and its last term.
+    pub head: Group,
+    version: u8,
+    sections: Sections,
+    n_blocks: usize,
+    /// Where the blocks' entries are in the index.
+    entries_at: Range<u64>,
+    blocks: Blocks,
+    list: Option<Arc<List>>,
+}
+
+/// A directory held as runs keeps the first term of every this many blocks.
+pub const RUN_BLOCKS: usize = 8;
+
+#[derive(Debug, Clone)]
+enum Blocks {
+    /// Every block's entry as the directory stores it, where each starts,
+    /// and the characters each block's words hold, where the directory says.
+    All { entries: Arc<[u8]>, starts: Arc<[u32]>, chars: Option<Arc<[u64]>> },
+    /// Of every [`RUN_BLOCKS`] blocks, where they are and the first term of
+    /// the first: the terms one after another. And the entries of the runs
+    /// that questions have read, which the next question about a term of
+    /// one of them need not read again: [`HeldGroup::knowing`].
+    Runs { marks: Arc<[RunMark]>, firsts: Arc<[u8]>, known: Arc<RunsRead>, state: RunState },
+}
+
+/// A run of blocks.
+#[derive(Debug, Clone, Copy)]
+struct RunMark {
+    /// Where its first term starts among those kept.
+    first: u32,
+    /// Where its blocks' entries start among the row group's.
+    entries: u32,
+    /// Where its first dictionary block starts in the index.
+    frames: u64,
+    /// The characters its blocks' words hold between them.
+    chars: u64,
+}
+
+/// The entries of runs of blocks, read for a question or known from an
+/// earlier one: each run's bytes as the index stores them, and where each
+/// of its blocks' entries starts in them. Shared, so that a directory that
+/// comes to know one run more copies none of the others.
+type RunsRead = HashMap<usize, Arc<(Box<[u8]>, Box<[u32]>)>>;
+
+/// What a row group held as runs knows of the blocks within them.
+#[derive(Debug, Clone)]
+enum RunState {
+    /// Nothing, as it is kept between questions.
+    Kept,
+    /// Nothing yet: it notes the runs whose blocks a question asks for.
+    Asking(Arc<Mutex<BTreeSet<usize>>>),
+    /// The entries of the runs read for a question, and whether a block of
+    /// another run was asked for.
+    Read { runs: Arc<RunsRead>, missed: Arc<AtomicBool> },
+}
+
+/// Every how many listed terms a held list can be entered at.
+const LIST_STEP: usize = 16;
+
+/// Where a held list can be entered: the start of a term's entry, and where
+/// the postings and positions stored on their own begin for that term.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    at: u32,
+    own: (u64, u64),
+}
+
+/// The terms a row group's directory lists.
+#[derive(Debug)]
+enum List {
+    /// As the directory stores them, with a mark at every [`LIST_STEP`]th.
+    Stored { bytes: Box<[u8]>, count: usize, marks: Box<[Mark]> },
+    /// As terms: a list put together for one question.
+    Terms(Vec<OwnTerm>),
+}
+
+/// The bytes of the term whose entry starts at `at`, in a stored list or
+/// among the entries of blocks.
+fn term_at(bytes: &[u8], at: usize) -> &[u8] {
+    let mut s = Cursor { bytes, pos: at };
+    let len = s.uvarint().expect("an entry read before") as usize;
+    s.take(len).expect("an entry read before")
+}
+
+/// How many of `n` things in order, counted from the first, `before` holds
+/// of: it holds of none after one it does not hold of.
+fn count_while(n: usize, before: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, n);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if before(middle) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// Walks a list from one of its terms on: each term's bytes and its entry.
+enum Walk<'a> {
+    Stored { s: Cursor<'a>, left: usize, at: (u64, u64), end: (u64, u64), v4: bool, bitmap_len: u32 },
+    Terms(std::slice::Iter<'a, OwnTerm>),
+    Nothing,
+}
+
+impl<'a> Iterator for Walk<'a> {
+    type Item = (&'a [u8], Entry);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Walk::Stored { s, left, at, end, v4, bitmap_len } => {
+                *left = left.checked_sub(1)?;
+                // Every term was read once when the directory was parsed.
+                read_listed(s, *v4, *bitmap_len, at, *end).ok()
+            }
+            Walk::Terms(terms) => terms.next().map(|listed| (&*listed.term, listed.entry.clone())),
+            Walk::Nothing => None,
+        }
+    }
+}
+
+/// Bytes a [`Held`] directory holds in memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeldBytes {
+    pub all: usize,
+    /// Of them, its lists of terms: what [`Held::forget_lists`] lets go of.
+    pub lists: usize,
+    /// Of them, what [`Held::to_runs`] lets go of.
+    pub blocks: usize,
+}
+
+impl Held {
+    /// Parse the directory's bytes, as the trailer describes them.
+    pub fn parse(bytes: &[u8], trailer: &Trailer) -> Result<Held> {
+        ensure!(bytes.len() as u64 == trailer.dir_len && crc32fast::hash(bytes) == trailer.dir_crc, "the index directory does not match its checksum");
+        let mut c = Cursor { bytes, pos: 0 };
+        let n_rows = c.u32()?;
+        let n_groups = c.uvarint()? as usize;
+        let mut groups: Vec<HeldGroup> = Vec::with_capacity(n_groups.min(1 << 16));
+        let mut all_chars: Vec<Option<Vec<u64>>> = Vec::new();
+        for _ in 0..n_groups {
+            let (first_row, rows) = (c.u32()?, c.u32()?);
+            let sections = Sections::read(&mut c, trailer)?;
+            let n_blocks = c.uvarint()? as usize;
+            let from = c.pos;
+            let mut starts = Vec::with_capacity(n_blocks.min(1 << 20));
+            for _ in 0..n_blocks {
+                starts.push(u32::try_from(c.pos - from).context("index: a directory too long to keep")?);
+                read_block(&mut c, trailer.version, &sections)?;
+            }
+            groups.push(HeldGroup {
+                head: Group { first_row, n_rows: rows, blocks: Vec::new(), own: None, last_term: None },
+                version: trailer.version,
+                sections,
+                n_blocks,
+                entries_at: trailer.dir_offset + from as u64..trailer.dir_offset + c.pos as u64,
+                blocks: Blocks::All { entries: bytes[from..c.pos].into(), starts: starts.into(), chars: None },
+                list: None,
+            });
+            all_chars.push(None);
+        }
+        let mut flags = 0u64;
+        while c.pos < bytes.len() {
+            let (tag, len) = (c.uvarint()?, c.uvarint()? as usize);
+            let section = c.take(len)?;
+            let mut s = Cursor { bytes: section, pos: 0 };
+            if tag == SECTION_FLAGS {
+                flags = s.uvarint()?;
+            } else if tag == SECTION_CHARS {
+                for (group, chars) in groups.iter().zip(&mut all_chars) {
+                    *chars = Some((0..group.n_blocks).map(|_| s.uvarint()).collect::<Result<_>>()?);
+                }
+                ensure!(s.pos == section.len(), "the index directory's table of characters does not match its blocks");
+            } else if tag == SECTION_LAST {
+                for group in groups.iter_mut() {
+                    let len = s.uvarint()? as usize;
+                    let term: Box<[u8]> = s.take(len)?.into();
+                    group.head.last_term = (!term.is_empty()).then_some(term);
+                }
+                ensure!(s.pos == section.len(), "the index directory's last terms do not match its row groups");
+            } else if tag == SECTION_OWN {
+                for group in groups.iter_mut() {
+                    let count = s.uvarint()? as usize;
+                    let (from, end) = (s.pos, group.own_ends());
+                    let mut at = group.own_starts();
+                    let mut marks = Vec::with_capacity(count.min(1 << 20) / LIST_STEP + 1);
+                    let mut before: Option<&[u8]> = None;
+                    for i in 0..count {
+                        if i % LIST_STEP == 0 {
+                            marks.push(Mark { at: u32::try_from(s.pos - from).context("index: a directory too long to keep")?, own: at });
+                        }
+                        let (term, _) = read_listed(&mut s, trailer.version >= 4, group.head.n_rows.div_ceil(8), &mut at, end)?;
+                        ensure!(before.is_none_or(|before| before < term), "the index directory lists terms out of order");
+                        before = Some(term);
+                    }
+                    ensure!(at == end, "the index directory does not list every term stored on its own");
+                    group.list = Some(Arc::new(List::Stored { bytes: section[from..s.pos].into(), count, marks: marks.into() }));
+                }
+                ensure!(s.pos == section.len(), "the index directory's list of terms does not match its row groups");
+            }
+        }
+        for (group, said) in groups.iter_mut().zip(all_chars) {
+            if let (Blocks::All { chars, .. }, Some(said)) = (&mut group.blocks, said) {
+                *chars = Some(said.into());
+            }
+        }
+        Ok(Held { version: trailer.version, n_rows, values_listed: flags & VALUES_LISTED != 0, groups })
+    }
+
+    /// The directory from its first level alone ([`SECTION_FIRST`]): held
+    /// as runs and without its lists, as [`Held::parse`] gives it once
+    /// [`Held::forget_lists`] and [`Held::to_runs`] have let go of the rest.
+    /// `end` is the end of the directory, from the start of the first level
+    /// or from before it. `None` when the directory does not end with a
+    /// first level, or with one of runs of another length.
+    pub fn parse_first(end: &[u8], trailer: &Trailer) -> Result<Option<Held>> {
+        let Some(len) = first_level_len(end) else { return Ok(None) };
+        ensure!(len <= end.len(), "the first level of the index directory is longer than what was read of it");
+        let body = &end[end.len() - len..end.len() - FIRST_FOOT];
+        let crc = u32::from_le_bytes(end[end.len() - 8..end.len() - 4].try_into().expect("four bytes"));
+        ensure!(crc32fast::hash(body) == crc, "the first level of the index directory does not match its checksum");
+        let mut c = Cursor { bytes: body, pos: 0 };
+        if c.uvarint()? != RUN_BLOCKS as u64 {
+            return Ok(None);
+        }
+        let n_rows = c.u32()?;
+        let n_groups = c.uvarint()? as usize;
+        let mut groups: Vec<HeldGroup> = Vec::with_capacity(n_groups.min(1 << 16));
+        for _ in 0..n_groups {
+            let (first_row, rows) = (c.u32()?, c.u32()?);
+            let sections = Sections::read(&mut c, trailer)?;
+            let n_blocks = c.uvarint()? as usize;
+            let (from, len) = (c.uvarint()?, c.uvarint()?);
+            let to = from.checked_add(len).filter(|&to| to <= trailer.dir_len).context("the entries of an index directory's blocks lie outside it")?;
+            let last_len = c.uvarint()? as usize;
+            let last: Box<[u8]> = c.take(last_len)?.into();
+            let n_runs = n_blocks.div_ceil(RUN_BLOCKS);
+            let mut marks: Vec<RunMark> = Vec::with_capacity(n_runs.min(1 << 20));
+            let mut firsts: Vec<u8> = Vec::new();
+            for _ in 0..n_runs {
+                let term_len = c.uvarint()? as usize;
+                let term = c.take(term_len)?;
+                let (entries, frames, chars) = (c.u32()?, c.uvarint()?, c.uvarint()?);
+                ensure!(
+                    u64::from(entries) < len && frames <= sections.dict.end - sections.dict.start && marks.last().is_none_or(|before| before.entries < entries),
+                    "a run of index blocks lies outside its section"
+                );
+                marks.push(RunMark { first: u32::try_from(firsts.len()).context("index: a directory too long to keep")?, entries, frames: sections.dict.start + frames, chars });
+                firsts.extend_from_slice(term);
+            }
+            groups.push(HeldGroup {
+                head: Group { first_row, n_rows: rows, blocks: Vec::new(), own: None, last_term: (!last.is_empty()).then_some(last) },
+                version: trailer.version,
+                sections,
+                n_blocks,
+                entries_at: trailer.dir_offset + from..trailer.dir_offset + to,
+                blocks: Blocks::Runs { marks: marks.into(), firsts: firsts.into(), known: Arc::default(), state: RunState::Kept },
+                list: None,
+            });
+        }
+        ensure!(c.pos == body.len(), "the first level of the index directory does not match its row groups");
+        Ok(Some(Held { version: trailer.version, n_rows, values_listed: false, groups }))
+    }
+
+    /// A directory of one row group of `n_rows` rows that lists `terms`, in
+    /// order, and holds one block that every term sorts into and that holds
+    /// nothing: every term there is to ask about is in the list.
+    pub fn of_terms(version: u8, n_rows: u32, terms: Vec<OwnTerm>) -> Held {
+        // An entry of nothing: no first term, and every number zero.
+        let numbers = match version {
+            4.. => 13,
+            3 => 8,
+            _ => 6,
+        };
+        let entry = vec![0u8; 1 + numbers + if version >= 4 { 12 } else { 8 }];
+        let group = HeldGroup {
+            head: Group { first_row: 0, n_rows, blocks: Vec::new(), own: None, last_term: None },
+            version,
+            sections: Sections::NONE,
+            n_blocks: 1,
+            entries_at: 0..0,
+            blocks: Blocks::All { entries: entry.into(), starts: Arc::new([0]), chars: None },
+            list: Some(Arc::new(List::Terms(terms))),
+        };
+        Held { version, n_rows, values_listed: true, groups: vec![group] }
+    }
+
+    /// Whether every word of a row is a term, however short, with its
+    /// positions: what answers a phrase.
+    pub fn positions(&self) -> bool {
+        self.version >= 4
+    }
+
+    /// Bytes this directory holds in memory.
+    pub fn resident_bytes(&self) -> HeldBytes {
+        let mut held = HeldBytes::default();
+        for group in &self.groups {
+            let lists = group.list_bytes();
+            let (blocks, as_runs) = group.block_bytes();
+            held.all += lists + blocks + group.head.last_term.as_ref().map_or(0, |term| term.len()) + std::mem::size_of::<HeldGroup>();
+            held.lists += lists;
+            held.blocks += blocks.saturating_sub(as_runs);
+        }
+        held
+    }
+
+    /// Let go of the lists of terms: a term is then found in its block, and
+    /// a value the lists lacked is no longer known to be in no row.
+    pub fn forget_lists(&mut self) {
+        for group in &mut self.groups {
+            group.list = None;
+        }
+        self.values_listed = false;
+    }
+
+    /// Let go of what the directory says of the characters in each block:
+    /// every block may then hold any word.
+    pub fn forget_chars(&mut self) {
+        for group in &mut self.groups {
+            match &mut group.blocks {
+                Blocks::All { chars, .. } => *chars = None,
+                Blocks::Runs { marks, .. } => *marks = marks.iter().map(|mark| RunMark { chars: ANY_CHARS, ..*mark }).collect(),
+            }
+        }
+    }
+
+    /// Whether the blocks are held as runs, see [`Held::to_runs`].
+    pub fn in_runs(&self) -> bool {
+        self.groups.iter().any(|group| matches!(group.blocks, Blocks::Runs { .. }))
+    }
+
+    /// Let go of the blocks' entries but for the first term of every
+    /// [`RUN_BLOCKS`]th and where it is. A question then reads the entries
+    /// of the runs it needs: [`Held::asking`], [`HeldGroup::asked`],
+    /// [`HeldGroup::run_places`] and [`HeldGroup::with_runs`]. Of a
+    /// directory held as runs already, it lets go of the entries questions
+    /// have read.
+    pub fn to_runs(&mut self) {
+        for group in &mut self.groups {
+            if let Blocks::Runs { known, .. } = &mut group.blocks {
+                if !known.is_empty() {
+                    *known = Arc::default();
+                }
+                continue;
+            }
+            let Blocks::All { entries, starts, chars } = &group.blocks else { continue };
+            let mut marks = Vec::with_capacity(group.n_blocks.div_ceil(RUN_BLOCKS));
+            let mut firsts: Vec<u8> = Vec::new();
+            for from in (0..group.n_blocks).step_by(RUN_BLOCKS) {
+                let to = (from + RUN_BLOCKS).min(group.n_blocks);
+                marks.push(RunMark {
+                    first: firsts.len() as u32,
+                    entries: starts[from],
+                    frames: group.block(from).dict.offset,
+                    chars: chars.as_ref().map_or(ANY_CHARS, |chars| chars[from..to].iter().fold(0, |all, held| all | held)),
+                });
+                firsts.extend_from_slice(term_at(entries, starts[from] as usize));
+            }
+            group.blocks = Blocks::Runs { marks: marks.into(), firsts: firsts.into(), known: Arc::default(), state: RunState::Kept };
+        }
+    }
+
+    /// The same directory for one question, which notes the runs whose
+    /// blocks are asked for, where the blocks are held as runs.
+    pub fn asking(&self) -> Held {
+        let mut asking = self.clone();
+        for group in &mut asking.groups {
+            if let Blocks::Runs { state, .. } = &mut group.blocks {
+                *state = RunState::Asking(Arc::default());
+            }
+        }
+        asking
+    }
+}
+
+impl HeldGroup {
+    pub fn n_blocks(&self) -> usize {
+        self.n_blocks
+    }
+
+    /// Where the postings and positions stored on their own begin, and end.
+    fn own_starts(&self) -> (u64, u64) {
+        (self.sections.large.start, self.sections.own_positions.start)
+    }
+
+    fn own_ends(&self) -> (u64, u64) {
+        (self.sections.large.end, self.sections.own_positions.end)
+    }
+
+    /// A block of nothing, where a block is not known.
+    fn no_block() -> Block {
+        let nothing = Span { offset: 0, len: 0, raw_len: 0, crc: 0 };
+        Block { first_term: Box::default(), dict: nothing, postings: nothing, large: 0..0, positions: nothing, large_positions: 0..0, chars: ANY_CHARS }
+    }
+
+    /// The block whose entry starts at `at` in `entries`, without its first term.
+    fn block_at(&self, entries: &[u8], at: usize, chars: u64) -> Block {
+        let mut c = Cursor { bytes: entries, pos: at };
+        let (_, block) = read_block(&mut c, self.version, &self.sections).expect("an entry read before");
+        Block { chars, ..block }
+    }
+
+    /// The first term of run `m`.
+    fn run_first<'a>(marks: &[RunMark], firsts: &'a [u8], m: usize) -> &'a [u8] {
+        &firsts[marks[m].first as usize..marks.get(m + 1).map_or(firsts.len(), |next| next.first as usize)]
+    }
+
+    /// The blocks of run `m`.
+    pub fn run_blocks(&self, m: usize) -> Range<usize> {
+        (m * RUN_BLOCKS).min(self.n_blocks)..((m + 1) * RUN_BLOCKS).min(self.n_blocks)
+    }
+
+    /// The first term of block `b`, where it is held: of every block, or of
+    /// the first of each run and of the blocks of the runs read.
+    pub fn first_term(&self, b: usize) -> Option<&[u8]> {
+        match &self.blocks {
+            Blocks::All { entries, starts, .. } => Some(term_at(entries, starts[b] as usize)),
+            Blocks::Runs { marks, firsts, known, state } => match Self::entries_of(known, state, b / RUN_BLOCKS) {
+                Some((entries, starts)) => Some(term_at(entries, starts[b % RUN_BLOCKS] as usize)),
+                None => (b % RUN_BLOCKS == 0).then(|| Self::run_first(marks, firsts, b / RUN_BLOCKS)),
+            },
+        }
+    }
+
+    /// Block `b`, without its first term. Where the blocks are held as runs
+    /// it is a block of nothing unless its run was read for the question:
+    /// a directory that is [`Held::asking`] notes the run, and one with the
+    /// runs read notes that it lacks one, [`HeldGroup::missed`].
+    pub fn block(&self, b: usize) -> Block {
+        match &self.blocks {
+            Blocks::All { entries, starts, chars } => self.block_at(entries, starts[b] as usize, chars.as_ref().map_or(ANY_CHARS, |chars| chars[b])),
+            Blocks::Runs { marks, known, state, .. } => {
+                let m = b / RUN_BLOCKS;
+                if let Some((entries, at)) = Self::entries_of(known, state, m).and_then(|(entries, starts)| Some((entries, *starts.get(b % RUN_BLOCKS)?))) {
+                    return self.block_at(entries, at as usize, marks[m].chars);
+                }
+                match state {
+                    RunState::Kept => {}
+                    RunState::Asking(asked) => {
+                        asked.lock().expect("runs asked for").insert(m);
+                    }
+                    RunState::Read { missed, .. } => missed.store(true, Relaxed),
+                }
+                Self::no_block()
+            }
+        }
+    }
+
+    /// Whether a word that holds every one of `chars` can be in block `b`.
+    /// Held as runs, the directory says it of the run and not of the block.
+    pub fn may_hold(&self, b: usize, chars: u64) -> bool {
+        match &self.blocks {
+            Blocks::All { chars: held, .. } => held.as_ref().is_none_or(|held| held[b] & chars == chars),
+            Blocks::Runs { marks, .. } => marks[b / RUN_BLOCKS].chars & chars == chars,
+        }
+    }
+
+    /// How many blocks, counted from the first, have a first term `before`
+    /// holds of, when it holds of none after one it does not hold of; and
+    /// whether that is the number of the blocks or of whole runs times
+    /// [`RUN_BLOCKS`], the blocks within the last of them not being known.
+    fn blocks_while(&self, before: impl Fn(&[u8]) -> bool) -> (usize, bool) {
+        match &self.blocks {
+            Blocks::All { entries, starts, .. } => (count_while(self.n_blocks, |b| before(term_at(entries, starts[b] as usize))), true),
+            Blocks::Runs { marks, firsts, known, state } => {
+                let Some(m) = count_while(marks.len(), |m| before(Self::run_first(marks, firsts, m))).checked_sub(1) else { return (0, true) };
+                match Self::entries_of(known, state, m) {
+                    Some((entries, starts)) => (m * RUN_BLOCKS + count_while(starts.len(), |j| before(term_at(entries, starts[j] as usize))), true),
+                    None => (m * RUN_BLOCKS + 1, false),
+                }
+            }
+        }
+    }
+
+    /// The one block that can hold `term`, as [`Group::block_for`] says.
+    /// Held as runs, and the term's run not read, it is the first block of
+    /// the run: the number stands for the run, and [`HeldGroup::block`]
+    /// says nothing of it.
+    pub fn block_for(&self, term: &[u8]) -> Option<usize> {
+        if self.head.last_term.as_deref().is_some_and(|last| term > last) {
+            return None;
+        }
+        self.blocks_while(|first| first <= term).0.checked_sub(1)
+    }
+
+    /// The blocks that can hold a term starting with `prefix`. Held as
+    /// runs, a run not read is among them whole.
+    pub fn blocks_for_prefix(&self, prefix: &[u8]) -> Range<usize> {
+        if self.head.last_term.as_deref().is_some_and(|last| prefix > last) {
+            return 0..0;
+        }
+        let start = self.blocks_while(|first| first <= prefix).0.saturating_sub(1);
+        let end = match self.blocks_while(|first| first <= prefix || first.starts_with(prefix)) {
+            (end, true) => end,
+            // To the end of the run whose first block it stands for.
+            (end, false) => (end - 1 + RUN_BLOCKS).min(self.n_blocks),
+        };
+        start..end.max(start)
+    }
+
+    /// The blocks that can hold a term from `from` on that comes before
+    /// `to`. Held as runs, a run not read is among them whole.
+    pub fn blocks_between(&self, from: &[u8], to: &[u8]) -> Range<usize> {
+        if from >= to || self.head.last_term.as_deref().is_some_and(|last| from > last) {
+            return 0..0;
+        }
+        let start = self.blocks_while(|first| first <= from).0.saturating_sub(1);
+        let end = match self.blocks_while(|first| first < to) {
+            (end, true) => end,
+            // To the end of the run whose first block it stands for.
+            (end, false) => (end - 1 + RUN_BLOCKS).min(self.n_blocks),
+        };
+        start..end.max(start)
+    }
+
+    /// The runs whose blocks were asked for, of a directory that is
+    /// [`Held::asking`].
+    pub fn asked(&self) -> Vec<usize> {
+        match &self.blocks {
+            Blocks::Runs { state: RunState::Asking(asked), .. } => asked.lock().expect("runs asked for").iter().copied().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Where run `m` is in the index: its blocks' entries in the directory,
+    /// and its dictionary blocks with what lies between them, which in the
+    /// newer layouts is the postings each block's terms share. The second
+    /// is empty where the blocks do not lie in order.
+    pub fn run_places(&self, m: usize) -> (Range<u64>, Range<u64>) {
+        let Blocks::Runs { marks, .. } = &self.blocks else { return (0..0, 0..0) };
+        let entries = self.entries_at.start + u64::from(marks[m].entries)..marks.get(m + 1).map_or(self.entries_at.end, |next| self.entries_at.start + u64::from(next.entries));
+        let frames = marks[m].frames..marks.get(m + 1).map_or(self.sections.dict.end, |next| next.frames);
+        (entries, if frames.start < frames.end { frames } else { 0..0 })
+    }
+
+    /// The entries of run `m` where they are at hand: read for the
+    /// question, or known from an earlier one.
+    fn entries_of<'a>(known: &'a RunsRead, state: &'a RunState, m: usize) -> Option<&'a (Box<[u8]>, Box<[u32]>)> {
+        let read = match state {
+            RunState::Read { runs, .. } => runs.get(&m),
+            _ => None,
+        };
+        read.or_else(|| known.get(&m)).map(|run| &**run)
+    }
+
+    /// Where each block's entry starts in `entries`, the entries of run `m`
+    /// as the index stores them at [`HeldGroup::run_places`].
+    fn run_starts(&self, marks: &[RunMark], firsts: &[u8], m: usize, entries: &[u8]) -> Result<Box<[u32]>> {
+        ensure!(m < marks.len(), "index: a run of blocks the directory does not have");
+        let mut c = Cursor { bytes: entries, pos: 0 };
+        let mut starts = Vec::with_capacity(RUN_BLOCKS);
+        for _ in self.run_blocks(m) {
+            starts.push(c.pos as u32);
+            read_block(&mut c, self.version, &self.sections)?;
+        }
+        // Not what the directory held there when it was read whole.
+        ensure!(c.pos == entries.len() && term_at(entries, 0) == Self::run_first(marks, firsts, m), "index: the entries of a run of blocks are not what the directory said");
+        Ok(starts.into())
+    }
+
+    /// The same row group with the entries of the runs in `read`, each as
+    /// the index stores them at [`HeldGroup::run_places`]: for one question.
+    pub fn with_runs<'a>(&self, read: impl IntoIterator<Item = (usize, &'a [u8])>) -> Result<HeldGroup> {
+        let Blocks::Runs { marks, firsts, known, .. } = &self.blocks else { return Ok(self.clone()) };
+        let mut runs = RunsRead::new();
+        for (m, entries) in read {
+            runs.insert(m, Arc::new((entries.into(), self.run_starts(marks, firsts, m, entries)?)));
+        }
+        Ok(HeldGroup { blocks: Blocks::Runs { marks: marks.clone(), firsts: firsts.clone(), known: known.clone(), state: RunState::Read { runs: Arc::new(runs), missed: Arc::default() } }, ..self.clone() })
+    }
+
+    /// The same row group as it is kept between questions, knowing from
+    /// now on the entries of the runs in `read` as well: a later question
+    /// about a term of one of them asks for the term's block and not for
+    /// the run. [`Held::to_runs`] lets go of them again.
+    pub fn knowing<'a>(&self, read: impl IntoIterator<Item = (usize, &'a [u8])>) -> Result<HeldGroup> {
+        let Blocks::Runs { marks, firsts, known, .. } = &self.blocks else { return Ok(self.clone()) };
+        let mut all: RunsRead = (**known).clone();
+        for (m, entries) in read {
+            all.insert(m, Arc::new((entries.into(), self.run_starts(marks, firsts, m, entries)?)));
+        }
+        Ok(HeldGroup { blocks: Blocks::Runs { marks: marks.clone(), firsts: firsts.clone(), known: Arc::new(all), state: RunState::Kept }, ..self.clone() })
+    }
+
+    /// Note that block `b` will be asked for, in a directory that is
+    /// [`Held::asking`], unless the entries of its run are known.
+    pub fn note(&self, b: usize) {
+        if let Blocks::Runs { known, state: RunState::Asking(asked), .. } = &self.blocks {
+            if !known.contains_key(&(b / RUN_BLOCKS)) {
+                asked.lock().expect("runs asked for").insert(b / RUN_BLOCKS);
+            }
+        }
+    }
+
+    /// Whether a block was asked for whose run was not read for the
+    /// question: what was answered about it is not to be relied on.
+    pub fn missed(&self) -> bool {
+        matches!(&self.blocks, Blocks::Runs { state: RunState::Read { missed, .. }, .. } if missed.load(Relaxed))
+    }
+
+    /// Whether the directory lists the terms that store postings or
+    /// positions on their own, and the list is held.
+    pub fn listed(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// The list from the first term on that can be `term` or follow it.
+    fn walk_from(&self, term: &[u8]) -> Walk<'_> {
+        match self.list.as_deref() {
+            None => Walk::Nothing,
+            Some(List::Terms(terms)) => Walk::Terms(terms[terms.partition_point(|listed| &*listed.term < term)..].iter()),
+            Some(List::Stored { bytes, count, marks }) => {
+                // The last mark at or before the term, or the first.
+                let m = marks.partition_point(|mark| term_at(bytes, mark.at as usize) <= term).saturating_sub(1);
+                match marks.get(m) {
+                    Some(mark) => Walk::Stored { s: Cursor { bytes, pos: mark.at as usize }, left: count - m * LIST_STEP, at: mark.own, end: self.own_ends(), v4: self.version >= 4, bitmap_len: self.head.n_rows.div_ceil(8) },
+                    None => Walk::Nothing,
+                }
+            }
+        }
+    }
+
+    /// What the directory alone says of `term`, as [`Group::own_entry`] does.
+    pub fn own_entry(&self, term: &[u8]) -> Option<Entry> {
+        self.walk_from(term).take_while(|(listed, _)| *listed <= term).find(|(listed, _)| *listed == term).map(|(_, entry)| entry)
+    }
+
+    /// The terms starting with `prefix` that the directory lists.
+    pub fn own_with_prefix<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = (&'a [u8], Entry)> + 'a {
+        self.walk_from(prefix).skip_while(move |(listed, _)| *listed < prefix).take_while(move |(listed, _)| listed.starts_with(prefix))
+    }
+
+    /// The terms from `from` on that come before `to`, of those the
+    /// directory lists.
+    pub fn own_between<'a>(&'a self, from: &'a [u8], to: &'a [u8]) -> impl Iterator<Item = (&'a [u8], Entry)> + 'a {
+        self.walk_from(from).skip_while(move |(listed, _)| *listed < from).take_while(move |(listed, _)| *listed < to)
+    }
+
+    /// Every term the directory lists, in order.
+    pub fn own_terms(&self) -> impl Iterator<Item = (&[u8], Entry)> + '_ {
+        self.walk_from(&[])
+    }
+
+    /// Bytes the list of terms holds in memory.
+    fn list_bytes(&self) -> usize {
+        match self.list.as_deref() {
+            None => 0,
+            Some(List::Stored { bytes, marks, .. }) => bytes.len() + std::mem::size_of_val(&**marks),
+            Some(List::Terms(terms)) => terms.iter().map(|listed| listed.term.len() + std::mem::size_of::<OwnTerm>()).sum(),
+        }
+    }
+
+    /// Bytes held of the blocks, and what they would be held as runs.
+    fn block_bytes(&self) -> (usize, usize) {
+        match &self.blocks {
+            Blocks::All { entries, starts, chars } => {
+                let firsts: usize = (0..self.n_blocks).step_by(RUN_BLOCKS).map(|b| term_at(entries, starts[b] as usize).len()).sum();
+                (entries.len() + 4 * starts.len() + 8 * chars.as_ref().map_or(0, |chars| chars.len()), firsts + self.n_blocks.div_ceil(RUN_BLOCKS) * std::mem::size_of::<RunMark>())
+            }
+            Blocks::Runs { marks, firsts, known, .. } => {
+                let held = firsts.len() + std::mem::size_of_val(&**marks);
+                // What questions have read of the runs: let go of first.
+                let learned: usize = known.values().map(|run| run.0.len() + 4 * run.1.len() + 64).sum();
+                (held + learned, held)
+            }
+        }
+    }
+
+    /// What the group is made of: blocks and the bytes held of their first
+    /// terms, terms listed and the bytes of those.
+    pub fn shape(&self) -> [u64; 4] {
+        let first: u64 = match &self.blocks {
+            Blocks::All { entries, starts, .. } => starts.iter().map(|&at| term_at(entries, at as usize).len() as u64).sum(),
+            Blocks::Runs { firsts, .. } => firsts.len() as u64,
+        };
+        let (listed, bytes) = self.walk_from(&[]).fold((0u64, 0u64), |(n, bytes), (term, _)| (n + 1, bytes + term.len() as u64));
+        [self.n_blocks as u64, first, listed, bytes]
+    }
+}
+
+impl Entry {
+    /// Whether the entry places anything in what its block's terms share:
+    /// its block is then needed to read it.
+    pub fn shares(&self) -> bool {
+        matches!(self.place, Place::Shared(_)) || matches!(self.positions, Some(PositionsPlace::Shared(_)))
+    }
+}
+
+impl Group {
+    /// The one block that can hold `term`: none when it comes before the
+    /// first term of the row group or, where the directory says which that
+    /// is, after the last.
+    pub fn block_for(&self, term: &[u8]) -> Option<usize> {
+        if self.last_term.as_deref().is_some_and(|last| term > last) {
+            return None;
+        }
+        self.block_at(term)
+    }
+
+    /// The last block that starts at or before `term`: blocks are in term order.
+    fn block_at(&self, term: &[u8]) -> Option<usize> {
+        self.blocks.partition_point(|b| &*b.first_term <= term).checked_sub(1)
+    }
+
+    /// What the directory alone says of `term`: its entry, as its dictionary
+    /// block has it, when the directory lists the terms that store postings
+    /// or positions on their own and this is one. A term it lists is in the
+    /// row group; one it does not list may be, with what its block's terms
+    /// share.
+    pub fn own_entry(&self, term: &[u8]) -> Option<Entry> {
+        let own = self.own.as_ref()?;
+        let at = own.binary_search_by(|listed| (*listed.term).cmp(term)).ok()?;
+        Some(own[at].entry.clone())
+    }
+
+    /// The terms starting with `prefix` that the directory lists.
+    pub fn own_with_prefix<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a OwnTerm> + 'a {
+        let own = self.own.as_deref().unwrap_or_default();
+        let start = own.partition_point(|listed| &*listed.term < prefix);
+        own[start..].iter().take_while(move |listed| listed.term.starts_with(prefix))
+    }
+
+    /// The blocks that can hold a term starting with `prefix`.
+    pub fn blocks_for_prefix(&self, prefix: &[u8]) -> Range<usize> {
+        // A term that starts with the prefix is at or after it, and none is
+        // after the last.
+        if self.last_term.as_deref().is_some_and(|last| prefix > last) {
+            return 0..0;
+        }
+        let start = self.block_at(prefix).unwrap_or(0);
+        // Every term of a later block is at least that block's first term.
+        let end = self.blocks.partition_point(|b| &*b.first_term <= prefix || b.first_term.starts_with(prefix));
+        start..end.max(start)
+    }
+}
+
+/// Where a term's postings are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// Within the postings its block's terms share, once decompressed.
+    Shared(Range<usize>),
+    /// On its own: these bytes of the index, which decompress to `raw_len`
+    /// bytes with this checksum, encoded as `encoding` says.
+    Own { range: Range<u64>, encoding: u8, raw_len: u32, crc: u32 },
+}
+
+/// Where a term's positions are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PositionsPlace {
+    /// Within the positions its block's terms share, once decompressed.
+    Shared(Range<usize>),
+    /// On their own: these bytes of the index, one frame or more, which
+    /// decompress to `raw_len` bytes with this checksum.
+    Own { range: Range<u64>, raw_len: u32, crc: u32 },
+}
+
+impl PositionsPlace {
+    /// The term's positions as numbers. `bytes` is what the place names: the
+    /// block's shared positions decompressed, or the term's own as stored.
+    pub fn open<'a>(&self, bytes: &'a [u8]) -> Result<Cow<'a, [u8]>> {
+        match self {
+            PositionsPlace::Shared(range) => Ok(Cow::Borrowed(bytes.get(range.clone()).context("index: positions outside their block")?)),
+            PositionsPlace::Own { range, raw_len, crc } => {
+                ensure!(bytes.len() as u64 == range.end - range.start, "index: a term's positions were read short");
+                let raw = unzstd(bytes, *raw_len as usize).context("decompress a term's positions")?;
+                ensure!(raw.len() == *raw_len as usize && crc32fast::hash(&raw) == *crc, "a term's positions do not match their checksum");
+                Ok(Cow::Owned(raw))
+            }
+        }
+    }
+}
+
+/// Walks a term's positions a row at a time, in the order of its rows.
+///
+/// Each is one LEB128 number: twice the position, plus one when it is the
+/// term's first in a row.
+pub struct RowPositions<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> RowPositions<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        RowPositions { bytes, at: 0 }
+    }
+
+    #[inline(always)]
+    fn number(&mut self) -> Result<u32> {
+        let (mut value, mut shift) = (0u32, 0);
+        loop {
+            let Some(&byte) = self.bytes.get(self.at) else { bail!("index: positions end early") };
+            self.at += 1;
+            value |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Ok(value);
+            }
+            shift += 7;
+            ensure!(shift <= 28, "index: a position is too long");
+        }
+    }
+
+    /// Call `f` with each position the term has in its next row, ascending.
+    #[inline(always)]
+    pub fn row(&mut self, mut f: impl FnMut(u32)) -> Result<()> {
+        let first = self.number()?;
+        ensure!(first & 1 == 1, "index: the positions of a row do not begin where they should");
+        f(first >> 1);
+        // The low bit of a number is in its first byte.
+        while self.bytes.get(self.at).is_some_and(|byte| byte & 1 == 0) {
+            f(self.number()? >> 1);
+        }
+        Ok(())
+    }
+
+    /// Pass by the positions the term has in its next `rows` rows.
+    ///
+    /// A row begins at each number with its low bit set, and nearly every
+    /// number is one byte: so eight bytes at a time are looked at, and the
+    /// rows that begin in them counted, wherever none of the eight continues
+    /// a number.
+    pub fn skip(&mut self, rows: u32) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        const CONTINUES: u64 = 0x8080_8080_8080_8080;
+        const BEGINS: u64 = 0x0101_0101_0101_0101;
+        ensure!(self.bytes.get(self.at).is_some_and(|byte| byte & 1 == 1), "index: the positions of a row do not begin where they should");
+        // The rows still to find the beginning of: the one stood at, those
+        // passed by, and the one to stop at.
+        let mut left = u64::from(rows) + 1;
+        // Always the first byte of a number.
+        let mut at = self.at;
+        while at < self.bytes.len() {
+            if let Some(eight) = self.bytes.get(at..at + 8) {
+                let eight = u64::from_le_bytes(eight.try_into().expect("eight bytes"));
+                if eight & CONTINUES == 0 {
+                    let begin = eight & BEGINS;
+                    let begun = u64::from(begin.count_ones());
+                    if begun < left {
+                        left -= begun;
+                        at += 8;
+                        continue;
+                    }
+                    // The row to stop at begins among these eight.
+                    for i in 0..8 {
+                        if begin >> (8 * i) & 1 == 1 {
+                            left -= 1;
+                            if left == 0 {
+                                self.at = at + i;
+                                return Ok(());
+                            }
+                        }
+                    }
+                    unreachable!("a row counted among eight bytes begins at one of them");
+                }
+            }
+            // One number, however many bytes it is.
+            if self.bytes[at] & 1 == 1 {
+                left -= 1;
+                if left == 0 {
+                    self.at = at;
+                    return Ok(());
+                }
+            }
+            let mut length = 1;
+            while self.bytes.get(at + length - 1).is_some_and(|byte| *byte >= 0x80) {
+                length += 1;
+                ensure!(length <= 5, "index: a position is too long");
+            }
+            ensure!(at + length <= self.bytes.len(), "index: positions end early");
+            at += length;
+        }
+        // The last of the rows passed by was the term's last.
+        ensure!(left == 1, "index: positions end early");
+        self.at = at;
+        Ok(())
+    }
+
+    /// Whether every row's positions have been walked.
+    pub fn finished(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+}
+
+/// One term of a dictionary block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Rows of the row group holding the term.
+    pub rows: u32,
+    pub place: Place,
+    /// In an index that keeps them.
+    pub positions: Option<PositionsPlace>,
+}
+
+/// Walks the terms of a decompressed dictionary block, in order. The block
+/// is borrowed or owned, as the caller holds it.
+pub struct Terms<B: AsRef<[u8]>> {
+    raw: B,
+    pos: usize,
+    left: u64,
+    term: Vec<u8>,
+    v3: bool,
+    v4: bool,
+    /// Bytes of a bitmap of the row group.
+    bitmap_len: u32,
+    /// Where the next shared postings start, and the next stored on their own.
+    shared_at: usize,
+    own_at: u64,
+    own_end: u64,
+    /// The same for positions.
+    positions_shared_at: usize,
+    positions_own_at: u64,
+    positions_own_end: u64,
+}
+
+impl<B: AsRef<[u8]>> Terms<B> {
+    /// `raw` is `block`'s dictionary block, decompressed, in an index of
+    /// `version`; `group` is the row group it belongs to.
+    pub fn new(raw: B, version: u8, group: &Group, block: &Block) -> Result<Terms<B>> {
+        let mut cursor = Cursor { bytes: raw.as_ref(), pos: 0 };
+        let left = cursor.uvarint()?;
+        let pos = cursor.pos;
+        Ok(Terms {
+            raw,
+            pos,
+            left,
+            term: Vec::new(),
+            v3: version >= 3,
+            v4: version >= 4,
+            bitmap_len: group.n_rows.div_ceil(8),
+            shared_at: 0,
+            own_at: block.large.start,
+            own_end: block.large.end,
+            positions_shared_at: 0,
+            positions_own_at: block.large_positions.start,
+            positions_own_end: block.large_positions.end,
+        })
+    }
+
+    /// Step to the next term. Its bytes are [`Terms::term`] until the next call.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<Entry>> {
+        if self.left == 0 {
+            return Ok(None);
+        }
+        self.left -= 1;
+        let mut cursor = Cursor { bytes: self.raw.as_ref(), pos: self.pos };
+        let shared = cursor.uvarint()? as usize;
+        ensure!(shared <= self.term.len(), "index: a term shares more than the term before it has");
+        let rest_len = cursor.uvarint()? as usize;
+        let rest = cursor.take(rest_len)?;
+        self.term.truncate(shared);
+        self.term.extend_from_slice(rest);
+        let rows = cursor.u32()?;
+        let length = cursor.uvarint()?;
+        let (own, bytes) = if self.v3 { (length & 1 == 1, length >> 1) } else { (false, length) };
+        let place = if own {
+            let encoding = *cursor.take(1)?.first().expect("one byte");
+            let stored = cursor.uvarint()?;
+            let crc = cursor.le_u32()?;
+            let range = self.own_at..self.own_at + stored;
+            ensure!(range.end <= self.own_end, "index: a term's postings lie outside its block's");
+            self.own_at = range.end;
+            let raw_len = match encoding {
+                ROWS => u32::try_from(bytes).context("index: postings too long")?,
+                BITMAP => self.bitmap_len,
+                other => bail!("index: postings encoded in a way this reader does not know ({other})"),
+            };
+            Place::Own { range, encoding, raw_len, crc }
+        } else {
+            let range = self.shared_at..self.shared_at + bytes as usize;
+            self.shared_at = range.end;
+            Place::Shared(range)
+        };
+        let positions = if self.v4 {
+            let length = cursor.uvarint()?;
+            let bytes = length >> 1;
+            Some(if length & 1 == 1 {
+                let stored = cursor.uvarint()?;
+                let crc = cursor.le_u32()?;
+                let range = self.positions_own_at..self.positions_own_at + stored;
+                ensure!(range.end <= self.positions_own_end, "index: a term's positions lie outside its block's");
+                self.positions_own_at = range.end;
+                PositionsPlace::Own { range, raw_len: u32::try_from(bytes).context("index: positions too long")?, crc }
+            } else {
+                let range = self.positions_shared_at..self.positions_shared_at + bytes as usize;
+                self.positions_shared_at = range.end;
+                PositionsPlace::Shared(range)
+            })
+        } else {
+            None
+        };
+        self.pos = cursor.pos;
+        Ok(Some(Entry { rows, place, positions }))
+    }
+
+    pub fn term(&self) -> &[u8] {
+        &self.term
+    }
+}
+
+/// A term's rows as differences.
+pub const ROWS: u8 = crate::index::SEG3_ROWS;
+/// A term's rows as one bit per row of the row group.
+pub const BITMAP: u8 = crate::index::SEG3_BITMAP;
+
+/// Find `term` in `block`'s decompressed dictionary block.
+pub fn find(raw: &[u8], version: u8, group: &Group, block: &Block, term: &[u8]) -> Result<Option<Entry>> {
+    let mut terms = Terms::new(raw, version, group, block)?;
+    while let Some(entry) = terms.next()? {
+        match terms.term().cmp(term) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => return Ok(Some(entry)),
+            std::cmp::Ordering::Greater => break,
+        }
+    }
+    Ok(None)
+}
+
+/// A term's rows in one row group, decompressed and checked: what walking
+/// them or counting them against a set of rows needs.
+#[derive(Debug, Clone)]
+pub struct TermRows<'a> {
+    /// Rows of the row group holding the term.
+    pub rows: u32,
+    first_row: u32,
+    n_rows: u32,
+    /// Whether `raw` is a bit per row of the row group, or the rows as
+    /// differences.
+    bitmap: bool,
+    raw: Cow<'a, [u8]>,
+}
+
+impl TermRows<'_> {
+    /// The same rows, holding their own bytes.
+    pub fn into_owned(self) -> TermRows<'static> {
+        TermRows { rows: self.rows, first_row: self.first_row, n_rows: self.n_rows, bitmap: self.bitmap, raw: Cow::Owned(self.raw.into_owned()) }
+    }
+
+    /// The bitmap as words of 64 rows, lowest row first, when the row group
+    /// begins where a word of the file's rows does.
+    fn words(&self) -> Option<impl Iterator<Item = u64> + '_> {
+        (self.bitmap && self.first_row % 64 == 0).then(|| {
+            self.raw.chunks(8).map(|chunk| {
+                let mut word = [0u8; 8];
+                word[..chunk.len()].copy_from_slice(chunk);
+                u64::from_le_bytes(word)
+            })
+        })
+    }
+
+    /// Call `f` with each row holding the term: ordinals within the file,
+    /// ascending.
+    #[inline]
+    pub fn for_each(&self, mut f: impl FnMut(u32)) -> Result<()> {
+        if !self.bitmap {
+            return for_each_row(&self.raw, self.rows, self.first_row, self.n_rows, f);
+        }
+        for (i, &byte) in self.raw.iter().enumerate() {
+            let mut bits = byte;
+            while bits != 0 {
+                f(self.first_row + i as u32 * 8 + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the term's rows to `out` as differences, the first from `last`,
+    /// for a file in which this one's rows begin at row `base`; `last` is
+    /// left at the last of them. Rows held as differences are carried over
+    /// as they stand after the first: they are counted and summed, which
+    /// checks them as walking them would, and not written again one by one.
+    pub fn append_differences(&self, base: u32, out: &mut Vec<u8>, last: &mut u32) -> Result<()> {
+        fn put(out: &mut Vec<u8>, mut delta: u32) {
+            while delta >= 0x80 {
+                out.push(delta as u8 | 0x80);
+                delta >>= 7;
+            }
+            out.push(delta as u8);
+        }
+        if self.bitmap || self.rows == 0 {
+            return self.for_each(|row| {
+                put(out, base + row - *last);
+                *last = base + row;
+            });
+        }
+        let raw: &[u8] = &self.raw;
+        // The first row, which is told from the row before in another file.
+        let (mut first, mut shift, mut at) = (0u32, 0, 0usize);
+        loop {
+            let Some(&byte) = raw.get(at) else { bail!("index: postings end early") };
+            at += 1;
+            first |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                break;
+            }
+            shift += 7;
+            ensure!(shift <= 28, "index: a posting is too long");
+        }
+        let rest = &raw[at..];
+        // Every difference ends in a byte below 0x80: as many of those as
+        // rows, and the last byte one of them.
+        let ends = rest.iter().filter(|byte| **byte < 0x80).count();
+        ensure!(ends as u64 == u64::from(self.rows) - 1, "index: postings do not hold the rows their term has");
+        ensure!(rest.last().is_none_or(|byte| *byte < 0x80), "index: postings end early");
+        let steps: u64 = if ends == rest.len() {
+            rest.iter().map(|byte| u64::from(*byte)).sum()
+        } else {
+            let (mut sum, mut delta, mut shift) = (0u64, 0u64, 0);
+            for &byte in rest {
+                delta |= u64::from(byte & 0x7f) << shift;
+                if byte < 0x80 {
+                    sum += delta;
+                    (delta, shift) = (0, 0);
+                } else {
+                    shift += 7;
+                    ensure!(shift <= 28, "index: a posting is too long");
+                }
+            }
+            sum
+        };
+        let within = u64::from(first) + steps;
+        ensure!(within < u64::from(self.n_rows), "index: a posting is outside its row group");
+        put(out, (base + self.first_row + first).checked_sub(*last).context("index: the rows of a term are out of order")?);
+        out.extend_from_slice(rest);
+        *last = base + self.first_row + within as u32;
+        Ok(())
+    }
+
+    /// Call `f` with each row holding the term that is also in `set`, a bit
+    /// per row of the file, 64 to a word, lowest first: ascending. Where the
+    /// term's rows are a bit each, only the rows of both are looked at.
+    #[inline]
+    pub fn for_each_in(&self, set: &[u64], mut f: impl FnMut(u32)) -> Result<()> {
+        match self.words() {
+            Some(words) => {
+                let of_set = set.get((self.first_row / 64) as usize..).unwrap_or_default();
+                for (i, (word, set)) in words.zip(of_set).enumerate() {
+                    let mut both = word & set;
+                    while both != 0 {
+                        f(self.first_row + i as u32 * 64 + both.trailing_zeros());
+                        both &= both - 1;
+                    }
+                }
+                Ok(())
+            }
+            None => self.for_each(|row| {
+                if set.get((row / 64) as usize).is_some_and(|word| word >> (row % 64) & 1 == 1) {
+                    f(row)
+                }
+            }),
+        }
+    }
+
+    /// Where rows stand among the term's rows, for rows asked in ascending
+    /// order.
+    pub fn ranks(&self) -> RowRanks<'_> {
+        RowRanks { of: self, at: 0, before: 0, last: 0, asked: 0 }
+    }
+
+    /// How many of the term's rows are in `set`: a bit per row of the file,
+    /// 64 to a word, lowest first.
+    pub fn count_in(&self, set: &[u64]) -> Result<u64> {
+        let held = |row: u32| set.get((row / 64) as usize).is_some_and(|word| word >> (row % 64) & 1 == 1);
+        match self.words() {
+            Some(words) => {
+                let of_set = set.get((self.first_row / 64) as usize..).unwrap_or_default();
+                Ok(words.zip(of_set).map(|(word, set)| u64::from((word & set).count_ones())).sum())
+            }
+            None => {
+                let mut count = 0u64;
+                self.for_each(|row| count += u64::from(held(row)))?;
+                Ok(count)
+            }
+        }
+    }
+
+    /// Add the term's rows to `set`, which has a bit for every row of the file.
+    pub fn add_to(&self, set: &mut [u64]) -> Result<()> {
+        ensure!(u64::from(self.first_row) + u64::from(self.n_rows) <= set.len() as u64 * 64, "index: a row group lies outside its file");
+        match self.words() {
+            Some(words) => {
+                // The last byte of a bitmap has no bits past the row group.
+                for (word, into) in words.zip(&mut set[(self.first_row / 64) as usize..]) {
+                    *into |= word;
+                }
+                Ok(())
+            }
+            None => self.for_each(|row| set[(row / 64) as usize] |= 1 << (row % 64)),
+        }
+    }
+}
+
+/// Says of rows, asked in ascending order, whether a term holds each and how
+/// many of the term's rows come before it: without walking the rows between
+/// where they are a bit each.
+pub struct RowRanks<'a> {
+    of: &'a TermRows<'a>,
+    /// Of a bit per row: the byte the count has come to, a multiple of
+    /// eight. Of differences: the byte after the last row read.
+    at: usize,
+    /// Of a bit per row: the term's rows in the bytes before `at`. Of
+    /// differences: the rows read.
+    before: u32,
+    /// Of differences: the last row read, within the row group.
+    last: u32,
+    /// The row last asked for.
+    asked: u32,
+}
+
+impl RowRanks<'_> {
+    /// How many of the term's rows come before `row`, a row of the file, if
+    /// the term holds `row`. No row may be asked after a later one.
+    #[inline]
+    pub fn rank(&mut self, row: u32) -> Result<Option<u32>> {
+        ensure!(row >= self.asked, "index: rows asked of a term out of order");
+        self.asked = row;
+        let of = self.of;
+        let Some(within) = row.checked_sub(of.first_row).filter(|within| *within < of.n_rows) else { return Ok(None) };
+        let raw: &[u8] = &of.raw;
+        if of.bitmap {
+            // The bitmap has a byte for every eight rows of the row group,
+            // so the row's byte is there.
+            let word_at = (within / 64) as usize * 8;
+            while self.at < word_at {
+                self.before += u64::from_le_bytes(raw[self.at..self.at + 8].try_into().expect("eight bytes")).count_ones();
+                self.at += 8;
+            }
+            let word = match raw.get(word_at..word_at + 8) {
+                Some(eight) => u64::from_le_bytes(eight.try_into().expect("eight bytes")),
+                // The last rows of the row group, in fewer bytes than eight.
+                None => {
+                    let mut word = [0u8; 8];
+                    let held = &raw[word_at..];
+                    word[..held.len()].copy_from_slice(held);
+                    u64::from_le_bytes(word)
+                }
+            };
+            let bit = within % 64;
+            return Ok((word >> bit & 1 == 1).then(|| self.before + (word & ((1u64 << bit) - 1)).count_ones()));
+        }
+        loop {
+            if self.before > 0 && self.last >= within {
+                return Ok((self.last == within).then(|| self.before - 1));
+            }
+            if self.before == of.rows {
+                return Ok(None);
+            }
+            let (mut delta, mut shift) = (0u32, 0);
+            loop {
+                let Some(&byte) = raw.get(self.at) else { bail!("index: postings end early") };
+                self.at += 1;
+                delta |= u32::from(byte & 0x7f) << shift;
+                if byte < 0x80 {
+                    break;
+                }
+                shift += 7;
+                ensure!(shift <= 28, "index: a posting is too long");
+            }
+            self.last = self.last.checked_add(delta).filter(|&r| r < of.n_rows).context("index: a posting is outside its row group")?;
+            self.before += 1;
+        }
+    }
+}
+
+impl Entry {
+    /// The term's rows, ready to walk or count. `bytes` is what the term's
+    /// place names: the block's shared postings decompressed, or the term's
+    /// own postings as stored.
+    pub fn open_rows<'a>(&self, group: &Group, bytes: &'a [u8]) -> Result<TermRows<'a>> {
+        let (bitmap, raw) = match &self.place {
+            Place::Shared(range) => (false, Cow::Borrowed(bytes.get(range.clone()).context("index: postings outside their block")?)),
+            Place::Own { range, encoding, raw_len, crc } => {
+                ensure!(bytes.len() as u64 == range.end - range.start, "index: a term's postings were read short");
+                let raw = unzstd(bytes, *raw_len as usize).context("decompress a term's postings")?;
+                ensure!(raw.len() == *raw_len as usize && crc32fast::hash(&raw) == *crc, "a term's postings do not match their checksum");
+                if *encoding != ROWS {
+                    // A bit for each row of the row group and none past it,
+                    // as many set as the term has rows.
+                    ensure!(raw.len() == (group.n_rows as usize).div_ceil(8), "index: a term's bitmap is not the size of its row group");
+                    let past = group.n_rows % 8;
+                    ensure!(past == 0 || raw.last().is_some_and(|last| last >> past == 0), "index: a posting is outside its row group");
+                    ensure!(raw.iter().map(|byte| byte.count_ones()).sum::<u32>() == self.rows, "index: a term's bitmap does not hold its rows");
+                }
+                (*encoding != ROWS, Cow::Owned(raw))
+            }
+        };
+        Ok(TermRows { rows: self.rows, first_row: group.first_row, n_rows: group.n_rows, bitmap, raw })
+    }
+
+    /// Call `f` with each row holding the term: ordinals within the file,
+    /// ascending. `bytes` is as for [`Entry::open_rows`].
+    #[inline]
+    pub fn for_each_row(&self, group: &Group, bytes: &[u8], f: impl FnMut(u32)) -> Result<()> {
+        self.open_rows(group, bytes)?.for_each(f)
+    }
+}
+
+/// Call `f` with each row of one term's postings: ordinals within the file,
+/// ascending. `first_row` is the row group's first row.
+#[inline]
+pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut f: impl FnMut(u32)) -> Result<()> {
+    let (mut pos, mut row) = (0usize, 0u32);
+    for _ in 0..rows {
+        let (mut delta, mut shift) = (0u32, 0);
+        loop {
+            let Some(&byte) = postings.get(pos) else { bail!("index: postings end early") };
+            pos += 1;
+            delta |= u32::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                break;
+            }
+            shift += 7;
+            ensure!(shift <= 28, "index: a posting is too long");
+        }
+        row = row.checked_add(delta).filter(|&r| r < n_rows).context("index: a posting is outside its row group")?;
+        f(first_row + row);
+    }
+    ensure!(pos == postings.len(), "index: postings have bytes left over");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use arrow::array::StringArray;
+
+    use super::*;
+    use crate::index::{field_prefix, field_rest_term, field_term, index_with_fields, seg2_index, seg3_index, seg4_index, FIELD_VALUE_MAX};
+
+    fn tokens(row: &str) -> Vec<String> {
+        row.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 3).map(str::to_ascii_lowercase).collect()
+    }
+
+    fn rows() -> Vec<String> {
+        // Enough distinct terms for several dictionary blocks per group, and
+        // terms in every row, in some rows, and in one.
+        (0..12_000u32)
+            .map(|i| format!("request {i:05} from host-{:03} took {}ms: Status_{} worker{} token{:06x}", i % 97, i * 7 % 1000, i % 5, i % 13, i.wrapping_mul(2_654_435_761)))
+            .collect()
+    }
+
+    fn directory(index: &[u8]) -> Directory {
+        let trailer = Trailer::parse(index).unwrap();
+        Directory::parse(&index[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap()
+    }
+
+    fn slice<'a>(index: &'a [u8], span: &Span) -> &'a [u8] {
+        &index[span.offset as usize..][..span.len as usize]
+    }
+
+    /// The rows of `entry`, read the way a reader with the whole index would.
+    fn rows_of(index: &[u8], group: &Group, block: &Block, entry: &Entry) -> Vec<u32> {
+        let mut out = Vec::new();
+        match &entry.place {
+            Place::Shared(_) => {
+                let shared = block.postings.open(slice(index, &block.postings)).unwrap();
+                entry.for_each_row(group, &shared, |row| out.push(row)).unwrap();
+            }
+            Place::Own { range, .. } => entry.for_each_row(group, &index[range.start as usize..range.end as usize], |row| out.push(row)).unwrap(),
+        }
+        assert_eq!(out.len(), entry.rows as usize);
+        out
+    }
+
+    /// Every term of an index, with its rows as [`TermRows`] gives them.
+    fn all_terms(index: &[u8]) -> BTreeMap<Vec<u8>, Vec<u32>> {
+        let directory = directory(index);
+        let mut out: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for group in &directory.groups {
+            for block in &group.blocks {
+                let raw = block.dict.open(slice(index, &block.dict)).unwrap();
+                let mut terms = Terms::new(&raw, directory.version, group, block).unwrap();
+                while let Some(entry) = terms.next().unwrap() {
+                    out.entry(terms.term().to_vec()).or_default().extend(rows_of(index, group, block, &entry));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_held_directory_says_what_a_parsed_one_says() {
+        let body = StringArray::from(rows());
+        let service: Vec<String> = (0..rows().len()).map(|i| format!("svc-{}", i / 700)).collect();
+        let fields = [("service_name", StringArray::from(service))];
+        let fields: Vec<(&str, &StringArray)> = fields.iter().map(|(name, values)| (*name, values)).collect();
+        // Sixty words in every row: each is listed, more than a mark apart.
+        let common: Vec<String> = (0..6000u32).map(|i| (0..60).map(|w| format!("word{w:02} ")).collect::<String>() + &format!("only{i:05}")).collect();
+        let common = StringArray::from(common);
+        let indexes = [
+            crate::index::seg2_index(&body, 5000).unwrap(),
+            crate::index::seg3_index(&body, 5000, 1 << 10).unwrap(),
+            crate::index::seg4_index(&body, 5000, 1 << 10).unwrap(),
+            crate::index::seg3_index(&body, 1 << 20, crate::index::SEG3_BLOCK_BYTES).unwrap(),
+            index_with_fields(&body, &fields, 5000, 1 << 10, true).unwrap(),
+            crate::index::seg3_index(&common, 3000, 1 << 10).unwrap(),
+            crate::index::seg4_index(&common, 3000, 1 << 10).unwrap(),
+        ];
+        let (mut as_held, mut as_parsed) = (0, 0);
+        let as_term = |(term, entry): (&[u8], Entry)| OwnTerm { term: term.into(), entry };
+        for index in &indexes {
+            let parsed = directory(index);
+            let trailer = Trailer::parse(index).unwrap();
+            let bytes = &index[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize];
+            let held = Held::parse(bytes, &trailer).unwrap();
+            assert_eq!((held.version, held.n_rows, held.values_listed, held.groups.len()), (parsed.version, parsed.n_rows, parsed.values_listed, parsed.groups.len()));
+            assert_eq!(held.positions(), parsed.positions());
+            as_held += held.resident_bytes().all;
+            as_parsed += parsed.resident_bytes();
+            for (h, p) in held.groups.iter().zip(&parsed.groups) {
+                assert_eq!((h.head.first_row, h.head.n_rows, &h.head.last_term), (p.first_row, p.n_rows, &p.last_term));
+                assert_eq!(h.n_blocks(), p.blocks.len());
+                for (b, block) in p.blocks.iter().enumerate() {
+                    assert_eq!(h.first_term(b), Some(&*block.first_term));
+                    let got = h.block(b);
+                    assert_eq!((got.dict, got.postings, &got.large, got.positions, &got.large_positions, got.chars), (block.dict, block.postings, &block.large, block.positions, &block.large_positions, block.chars));
+                    for chars in [0, chars_of(b"status"), chars_of(b"0"), ANY_CHARS] {
+                        assert_eq!(h.may_hold(b, chars), block.may_hold(chars));
+                    }
+                    // The block's first term, the term before it and one after it.
+                    let mut after = block.first_term.to_vec();
+                    after.push(b'a');
+                    let before = &block.first_term[..block.first_term.len().saturating_sub(1)];
+                    for term in [&*block.first_term, before, after.as_slice()] {
+                        assert_eq!(h.block_for(term), p.block_for(term), "{:?}", String::from_utf8_lossy(term));
+                        assert_eq!(h.blocks_for_prefix(term), p.blocks_for_prefix(term), "{:?}", String::from_utf8_lossy(term));
+                    }
+                }
+                for term in [&b""[..], b"zzzzzzzz", b"\0", b"request", b"req", b"host", b"status", b"sta", b"tok", b"word", b"word3", b"word59", b"word60", b"only"] {
+                    assert_eq!(h.block_for(term), p.block_for(term));
+                    assert_eq!(h.blocks_for_prefix(term), p.blocks_for_prefix(term));
+                    assert_eq!(h.own_entry(term), p.own_entry(term));
+                    assert_eq!(h.own_with_prefix(term).map(as_term).collect::<Vec<_>>(), p.own_with_prefix(term).cloned().collect::<Vec<_>>());
+                }
+                assert_eq!(h.listed(), p.own.is_some());
+                let listed: Vec<OwnTerm> = h.own_terms().map(as_term).collect();
+                assert_eq!(&listed, p.own.as_deref().unwrap_or_default());
+                // A stretch of terms: the blocks that can hold one of them,
+                // and those of them the directory lists.
+                let ends: [&[u8]; 11] = [b"", b"\0", b"host", b"req", b"request", b"sta", b"status", b"word", b"word3", b"word60", b"zzzzzzzz"];
+                for (i, &from) in ends.iter().enumerate() {
+                    for &to in &ends[i..] {
+                        let blocks = if from >= to || p.last_term.as_deref().is_some_and(|last| from > last) {
+                            0..0
+                        } else {
+                            let start = p.blocks.partition_point(|b| &*b.first_term <= from).saturating_sub(1);
+                            start..p.blocks.partition_point(|b| &*b.first_term < to).max(start)
+                        };
+                        assert_eq!(h.blocks_between(from, to), blocks, "{:?} to {:?}", String::from_utf8_lossy(from), String::from_utf8_lossy(to));
+                        let between: Vec<OwnTerm> = listed.iter().filter(|t| &*t.term >= from && &*t.term < to).cloned().collect();
+                        assert_eq!(h.own_between(from, to).map(as_term).collect::<Vec<_>>(), between);
+                    }
+                }
+                // Each listed term, the one before it and the one after, by itself.
+                for (i, term) in listed.iter().enumerate() {
+                    assert_eq!(h.own_entry(&term.term).as_ref(), Some(&term.entry), "term {i} of {}", listed.len());
+                    let mut after = term.term.to_vec();
+                    after.push(0);
+                    assert_eq!(h.own_entry(&after), p.own_entry(&after));
+                    assert_eq!(h.own_with_prefix(&term.term[..term.term.len() / 2]).count(), p.own_with_prefix(&term.term[..term.term.len() / 2]).count());
+                }
+                let [blocks, first, terms, term_bytes] = h.shape();
+                assert_eq!((blocks, first), (p.blocks.len() as u64, p.blocks.iter().map(|b| b.first_term.len() as u64).sum::<u64>()));
+                assert_eq!((terms, term_bytes), (listed.len() as u64, listed.iter().map(|t| t.term.len() as u64).sum::<u64>()));
+            }
+            // Without its lists it says of the blocks what it said, and lists nothing.
+            let mut bare = held.clone();
+            bare.forget_lists();
+            bare.forget_chars();
+            assert!(!bare.values_listed && bare.resident_bytes().lists == 0 && bare.resident_bytes().all <= held.resident_bytes().all - held.resident_bytes().lists);
+            for (h, p) in bare.groups.iter().zip(&parsed.groups) {
+                assert!(!h.listed() && h.own_terms().next().is_none() && h.own_entry(b"request").is_none());
+                assert!((0..h.n_blocks()).all(|b| h.may_hold(b, chars_of(b"anything at all")) && h.block(b).chars == ANY_CHARS && h.block(b).dict == p.blocks[b].dict));
+            }
+        }
+        // Held as stored, the directories take less than as structures.
+        assert!(as_held < as_parsed, "{as_held} against {as_parsed}");
+        // More than one index lists terms more than a mark apart.
+        assert!(indexes.iter().filter(|index| directory(index).groups.iter().any(|group| group.own.as_ref().is_some_and(|own| own.len() > 2 * LIST_STEP))).count() >= 2);
+
+        // A list put together for a question is asked the same way.
+        let parsed = directory(&indexes[2]);
+        let terms: Vec<OwnTerm> = parsed.groups[0].own.clone().unwrap();
+        let made = Held::of_terms(4, parsed.groups[0].n_rows, terms.clone());
+        assert!(made.values_listed && made.positions() && made.groups.len() == 1);
+        let group = &made.groups[0];
+        assert_eq!((group.n_blocks(), group.first_term(0), group.block_for(b"anything"), group.blocks_for_prefix(b"any")), (1, Some(&b""[..]), Some(0), 0..1));
+        assert_eq!((group.block(0).dict.range(), group.block(0).postings.range(), group.block(0).large.clone()), (0..0, 0..0, 0..0));
+        assert_eq!(group.own_terms().map(as_term).collect::<Vec<_>>(), terms);
+        for term in &terms {
+            assert_eq!(group.own_entry(&term.term).as_ref(), Some(&term.entry));
+        }
+        assert_eq!(group.own_entry(b"not a term"), None);
+    }
+
+    #[test]
+    fn a_directory_held_as_runs_reads_the_blocks_a_question_needs() {
+        let body = StringArray::from(rows());
+        let indexes = [
+            crate::index::seg2_index(&body, 5000).unwrap(),
+            crate::index::seg3_index(&body, 5000, 1 << 9).unwrap(),
+            crate::index::seg4_index(&body, 5000, 1 << 9).unwrap(),
+            crate::index::seg4_index(&body, 1 << 20, 1 << 9).unwrap(),
+        ];
+        let mut runs_read = 0;
+        for index in &indexes {
+            let parsed = directory(index);
+            let trailer = Trailer::parse(index).unwrap();
+            let whole = Held::parse(&index[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize], &trailer).unwrap();
+            let mut held = whole.clone();
+            held.to_runs();
+            assert!(held.in_runs() && !whole.in_runs());
+            // What the whole directory said it would let go of, it did.
+            let (before, after) = (whole.resident_bytes(), held.resident_bytes());
+            assert_eq!((after.all, after.lists, after.blocks), (before.all - before.blocks, before.lists, 0));
+            assert!(parsed.groups.iter().any(|group| group.blocks.len() > 3 * RUN_BLOCKS), "blocks enough for several runs");
+            // As kept it lists what it listed, and says nothing of a block.
+            for (h, p) in held.groups.iter().zip(&parsed.groups) {
+                assert_eq!((h.n_blocks(), h.listed()), (p.blocks.len(), p.own.is_some()));
+                assert_eq!(h.own_terms().count(), p.own.as_ref().map_or(0, |own| own.len()));
+                assert_eq!(h.block(0).dict.range(), 0..0);
+                assert!(!h.missed() && h.asked().is_empty());
+            }
+            // Three questions: a few terms, a prefix, and everything.
+            let ask_terms: Vec<Vec<u8>> = [&b"request"[..], b"host", b"00017", b"took", b"zzzz", b"", b"status", b"worker7", b"token00"].iter().map(|term| term.to_vec()).collect();
+            let ask = |group: &HeldGroup, terms: &[Vec<u8>], prefixes: &[&[u8]]| -> (Vec<Option<usize>>, Vec<Range<usize>>) {
+                let found = terms.iter().map(|term| group.block_for(term).inspect(|&b| drop(group.block(b)))).collect();
+                let ranges = prefixes.iter().map(|prefix| {
+                    let blocks = group.blocks_for_prefix(prefix);
+                    blocks.clone().filter(|&b| group.may_hold(b, chars_of(prefix))).for_each(|b| drop(group.block(b)));
+                    blocks
+                });
+                (found, ranges.collect())
+            };
+            let all_terms: Vec<Vec<u8>> = parsed.groups.iter().flat_map(|group| group.blocks.iter().map(|block| block.first_term.to_vec())).collect();
+            for (terms, prefixes) in [(&ask_terms[..], &[][..]), (&[][..], &[&b"tok"[..], b"wor", b"0", b"zz"][..]), (&all_terms[..], &[&b""[..]][..])] {
+                let asking = held.asking();
+                let mut read: Vec<HeldGroup> = Vec::new();
+                for (g, (a, p)) in asking.groups.iter().zip(&parsed.groups).enumerate() {
+                    // Asked before anything is read, a block stands for its run.
+                    let (found, ranges) = ask(a, terms, prefixes);
+                    for (term, found) in terms.iter().zip(&found) {
+                        assert_eq!(found.map(|b| b / RUN_BLOCKS), p.block_for(term).map(|b| b / RUN_BLOCKS), "{:?}", String::from_utf8_lossy(term));
+                    }
+                    for (prefix, range) in prefixes.iter().zip(&ranges) {
+                        let exact = p.blocks_for_prefix(prefix);
+                        assert!(exact.is_empty() || (range.start <= exact.start && exact.end <= range.end), "{:?}: {range:?} for {exact:?}", String::from_utf8_lossy(prefix));
+                    }
+                    let asked = a.asked();
+                    runs_read += asked.len();
+                    // The runs are read from where the directory says they are.
+                    let entries: Vec<(usize, &[u8])> = asked.iter().map(|&m| (m, &index[a.run_places(m).0.start as usize..a.run_places(m).0.end as usize])).collect();
+                    let r = held.groups[g].with_runs(entries).unwrap();
+                    let (found, ranges) = ask(&r, terms, prefixes);
+                    assert!(!r.missed());
+                    for (term, found) in terms.iter().zip(&found) {
+                        assert_eq!(*found, p.block_for(term), "{:?}", String::from_utf8_lossy(term));
+                    }
+                    for (prefix, range) in prefixes.iter().zip(&ranges) {
+                        let exact = p.blocks_for_prefix(prefix);
+                        // The same blocks, but for runs that hold no word of the prefix's characters.
+                        let of = |blocks: Range<usize>, group: &dyn Fn(usize) -> bool| blocks.filter(|&b| group(b)).collect::<Vec<_>>();
+                        let wanted = of(exact, &|b| r.may_hold(b, chars_of(prefix)));
+                        assert_eq!(of(range.clone(), &|b| r.may_hold(b, chars_of(prefix))), wanted, "{:?}", String::from_utf8_lossy(prefix));
+                        assert!(wanted.iter().all(|&b| p.blocks[b].may_hold(chars_of(prefix)) || !asked.is_empty()));
+                    }
+                    for &m in &asked {
+                        let (_, frames) = r.run_places(m);
+                        for b in r.run_blocks(m) {
+                            let (got, block) = (r.block(b), &p.blocks[b]);
+                            assert_eq!((got.dict, got.postings, &got.large, got.positions, &got.large_positions), (block.dict, block.postings, &block.large, block.positions, &block.large_positions));
+                            assert_eq!(r.first_term(b), Some(&*block.first_term));
+                            // One read holds the run's dictionary blocks, and in the newer layouts the postings their terms share.
+                            let within = |span: &Span| span.len == 0 || (frames.start <= span.offset && span.range().end <= frames.end);
+                            assert!(within(&block.dict), "block {b} at {:?} outside {frames:?}", block.dict.range());
+                            assert!(parsed.version < 3 || within(&block.postings));
+                        }
+                    }
+                    // A block of a run that was not read is known to be missing.
+                    if let Some(unread) = (0..r.n_blocks()).find(|b| !asked.contains(&(b / RUN_BLOCKS))) {
+                        assert_eq!(r.block(unread).dict.range(), 0..0);
+                        assert!(r.missed());
+                    }
+                    read.push(r);
+                }
+                assert_eq!(read.len(), parsed.groups.len());
+            }
+            // Bytes that are not a run's entries are refused.
+            let group = &held.groups[0];
+            let (entries, _) = group.run_places(1);
+            let wrong = &index[entries.start as usize + 1..entries.end as usize];
+            assert!(group.with_runs([(1, wrong)]).is_err());
+            assert!(group.with_runs([(0, &index[entries.start as usize..entries.end as usize])]).is_err());
+        }
+        assert!(runs_read > 20);
+    }
+
+    #[test]
+    fn a_directory_ends_with_a_first_level_that_stands_for_it_held_as_runs() {
+        let body = StringArray::from(rows());
+        let indexes = [
+            crate::index::seg3_index(&body, 5000, 1 << 9).unwrap(),
+            crate::index::seg4_index(&body, 5000, 1 << 9).unwrap(),
+            crate::index::seg4_index(&body, 1 << 20, 1 << 9).unwrap(),
+            crate::index::seg4_index(&StringArray::from(vec![""; 10]), 5000, 1 << 9).unwrap(),
+        ];
+        for index in &indexes {
+            let trailer = Trailer::parse(index).unwrap();
+            let dir = &index[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize];
+            // What the whole directory comes to when it lets go of its
+            // lists and of its blocks' entries.
+            let mut whole = Held::parse(dir, &trailer).unwrap();
+            whole.forget_lists();
+            whole.to_runs();
+            let len = first_level_len(dir).expect("a first level");
+            assert!(len < dir.len() / 2 || whole.groups.iter().all(|group| group.n_blocks() < 2 * RUN_BLOCKS), "{len} of {}", dir.len());
+            // From its own bytes alone, and from any more of the directory.
+            for from in [dir.len() - len, (dir.len() - len).saturating_sub(7), 0] {
+                let first = Held::parse_first(&dir[from..], &trailer).unwrap().expect("a first level");
+                assert_eq!(format!("{first:?}"), format!("{whole:?}"));
+            }
+            // Less than all of it, or other bytes within it, is refused.
+            assert!(Held::parse_first(&dir[dir.len() - len + 1..], &trailer).is_err());
+            let mut wrong = dir.to_vec();
+            wrong[dir.len() - len] ^= 1;
+            assert!(Held::parse_first(&wrong, &trailer).is_err());
+            // A reader of the whole directory passes over it.
+            assert_eq!(Held::parse(dir, &trailer).unwrap().groups.len(), whole.groups.len());
+        }
+        // The older layout has none.
+        let old = crate::index::seg2_index(&body, 5000).unwrap();
+        let trailer = Trailer::parse(&old).unwrap();
+        let dir = &old[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize];
+        assert!(first_level_len(dir).is_none() && Held::parse_first(dir, &trailer).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_directory_held_as_runs_knows_the_runs_questions_have_read() {
+        let body = StringArray::from(rows());
+        let index = crate::index::seg4_index(&body, 5000, 1 << 9).unwrap();
+        let parsed = directory(&index);
+        let trailer = Trailer::parse(&index).unwrap();
+        let dir = &index[trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize];
+        let mut held = Held::parse_first(dir, &trailer).unwrap().expect("a first level");
+        let bare = held.resident_bytes();
+        let terms: [&[u8]; 4] = [b"request", b"00017", b"took", b"worker7"];
+        // Asked once, the runs are noted, read, and known from then on.
+        let asking = held.asking();
+        let mut learned = 0;
+        for (g, a) in asking.groups.iter().enumerate() {
+            for term in terms {
+                if let Some(b) = a.block_for(term) {
+                    assert_eq!(a.block(b).dict.range(), 0..0);
+                }
+            }
+            let asked = a.asked();
+            learned += asked.len();
+            let entries: Vec<(usize, &[u8])> = asked.iter().map(|&m| (m, &index[a.run_places(m).0.start as usize..a.run_places(m).0.end as usize])).collect();
+            held.groups[g] = held.groups[g].knowing(entries).unwrap();
+        }
+        let knowing = held.resident_bytes();
+        assert!(learned > 3 && knowing.blocks > 0 && (knowing.all, knowing.lists) == (bare.all + knowing.blocks, 0), "{learned} runs: {knowing:?} after {bare:?}");
+        // Asked again, each term's block is at hand and no run is noted.
+        let asking = held.asking();
+        for (a, p) in asking.groups.iter().zip(&parsed.groups) {
+            for term in terms {
+                let b = a.block_for(term);
+                assert_eq!(b, p.block_for(term), "{:?}", String::from_utf8_lossy(term));
+                if let Some(b) = b {
+                    let (got, block) = (a.block(b), &p.blocks[b]);
+                    assert_eq!((got.dict, got.postings, a.first_term(b)), (block.dict, block.postings, Some(&*block.first_term)));
+                    a.note(b);
+                }
+            }
+            assert!(a.asked().is_empty() && !a.missed());
+            // A term of another run is asked for as before.
+            if let Some(other) = (0..a.n_blocks()).find(|&b| a.block(b).dict.range() == (0..0)) {
+                assert_eq!(a.asked(), vec![other / RUN_BLOCKS]);
+            }
+        }
+        // Bytes that are not a run's entries are not learned.
+        let (entries, _) = held.groups[0].run_places(0);
+        assert!(held.groups[0].knowing([(0, &index[entries.start as usize + 1..entries.end as usize])]).is_err());
+        // What was learned is let go of when memory is short.
+        held.to_runs();
+        assert_eq!(held.resident_bytes(), bare);
+    }
+
+    #[test]
+    fn a_directory_says_which_term_is_the_last_of_each_row_group() {
+        let body = StringArray::from(rows());
+        for index in [crate::index::seg3_index(&body, 5000, 1 << 10).unwrap(), crate::index::seg4_index(&body, 5000, 1 << 10).unwrap()] {
+            let directory = directory(&index);
+            assert!(directory.groups.len() > 1);
+            for group in &directory.groups {
+                // The last term of the last block, read the long way.
+                let block = group.blocks.last().unwrap();
+                let raw = block.dict.open(slice(&index, &block.dict)).unwrap();
+                let mut terms = Terms::new(&raw, directory.version, group, block).unwrap();
+                let mut last: Vec<u8> = Vec::new();
+                while terms.next().unwrap().is_some() {
+                    last = terms.term().to_vec();
+                }
+                assert_eq!(group.last_term.as_deref(), Some(last.as_slice()));
+                // It is looked for in the last block, and nothing after it anywhere.
+                assert_eq!(group.block_for(&last), Some(group.blocks.len() - 1));
+                let mut after = last.clone();
+                after.push(b'a');
+                assert_eq!(group.block_for(&after), None);
+                assert_eq!(group.blocks_for_prefix(&after), 0..0);
+                assert!(!group.blocks_for_prefix(&last[..1]).is_empty());
+                // A directory that does not say leaves the last block to be read.
+                let silent = Group { last_term: None, ..group.clone() };
+                assert_eq!(silent.block_for(&after), Some(group.blocks.len() - 1));
+            }
+        }
+        // siglake 0.5's layout says nothing of it.
+        let old = directory(&crate::index::seg2_index(&body, 5000).unwrap());
+        assert!(old.groups.iter().all(|group| group.last_term.is_none()));
+    }
+
+    #[test]
+    fn a_directory_says_which_characters_the_words_of_each_block_hold() {
+        let body = StringArray::from(rows());
+        let indexes = [
+            crate::index::seg3_index(&body, 5000, 1 << 10).unwrap(),
+            crate::index::seg4_index(&body, 5000, 1 << 10).unwrap(),
+            crate::index::seg3_index(&body, 1 << 20, crate::index::SEG3_BLOCK_BYTES).unwrap(),
+        ];
+        for index in &indexes {
+            let directory = directory(index);
+            let (mut blocks, mut without_letters) = (0, 0);
+            for group in &directory.groups {
+                for block in &group.blocks {
+                    let raw = block.dict.open(slice(index, &block.dict)).unwrap();
+                    let mut terms = Terms::new(&raw, directory.version, group, block).unwrap();
+                    let mut held = 0;
+                    while terms.next().unwrap().is_some() {
+                        held |= chars_of(terms.term());
+                        // A reader looks in every block that can hold a match.
+                        assert!(block.may_hold(chars_of(terms.term())));
+                    }
+                    assert_eq!(block.chars, held, "a block of {:?}", String::from_utf8_lossy(&block.first_term));
+                    blocks += 1;
+                    without_letters += usize::from(!block.may_hold(chars_of(b"status")));
+                }
+            }
+            // The rows' numbers fill blocks of their own, which a pattern of
+            // letters passes over.
+            assert!(blocks > 3 && without_letters > 0 && without_letters < blocks, "{without_letters} of {blocks}");
+        }
+        // siglake 0.5's layout has no such table, and every block may hold anything.
+        let old = directory(&crate::index::seg2_index(&body, 5000).unwrap());
+        assert!(old.groups.iter().flat_map(|group| &group.blocks).all(|block| block.chars == ANY_CHARS && block.may_hold(chars_of(b"anything at all"))));
+
+        assert_eq!(chars_of(b""), 0);
+        assert_eq!(chars_of(b"abz"), 0b11 | 1 << 25);
+        assert_eq!(chars_of(b"TION"), chars_of(b"tion"));
+        assert_eq!(chars_of(b"09"), 1 << 26 | 1 << 35);
+        assert_eq!(chars_of("a-\u{e9}".as_bytes()), 1 | 1 << 36);
+    }
+
+    #[test]
+    fn the_values_of_columns_are_terms_among_the_words() {
+        let rows = rows();
+        let body = StringArray::from(rows.clone());
+        // A column in long runs, as a file ordered by it has; one with a
+        // value in most rows, one in a twelfth of them and one in a few; one
+        // with a value too long.
+        let long = "x".repeat(FIELD_VALUE_MAX + 1);
+        let service: Vec<String> = (0..rows.len()).map(|i| format!("svc-{}", i / 3500)).collect();
+        let level: Vec<String> = (0..rows.len()).map(|i| if i % 1000 == 7 { "FATAL" } else if i % 12 == 1 { "WARN" } else if i % 5 == 0 { "ERROR" } else { "INFO" }.to_string()).collect();
+        let scope: Vec<String> = (0..rows.len()).map(|i| if i == 4242 { long.clone() } else { format!("scope.{}", i % 3) }).collect();
+        let named = [("service", &service), ("level", &level), ("scope", &scope)];
+        let arrays: Vec<(&str, StringArray)> = named.iter().map(|(name, values)| (*name, StringArray::from((*values).clone()))).collect();
+        let columns: Vec<(&str, &StringArray)> = arrays.iter().map(|(name, array)| (*name, array)).collect();
+
+        // What the rows say: each column's values, and the words of the body.
+        let mut expected: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for (name, values) in &named {
+            for (i, value) in values.iter().enumerate() {
+                let term = if value.len() > FIELD_VALUE_MAX { field_rest_term(name) } else { field_term(name, value.as_bytes()) };
+                expected.entry(term).or_default().push(i as u32);
+            }
+        }
+        let n_values = expected.len();
+        assert_eq!(n_values, 4 + 4 + 4);
+        assert_eq!(expected[&field_rest_term("scope")], [4242]);
+        for positions in [false, true] {
+            let mut expected = expected.clone();
+            for (i, row) in rows.iter().enumerate() {
+                let words = row.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= if positions { 1 } else { 3 });
+                for word in words.map(|w| w.to_ascii_lowercase().into_bytes()) {
+                    let list = expected.entry(word).or_default();
+                    if list.last() != Some(&(i as u32)) {
+                        list.push(i as u32);
+                    }
+                }
+            }
+            for group_rows in [1 << 20, 5000, 64, 100] {
+                let index = index_with_fields(&body, &columns, group_rows, 1024, positions).unwrap();
+                let found = all_terms(&index);
+                assert!(found == expected, "positions {positions}, groups of {group_rows}");
+                // The values come before every word, a column's together.
+                assert!(found.keys().take(n_values).all(|term| term[0] == 0) && found.keys().skip(n_values).all(|term| term[0] != 0));
+                let of_level: Vec<&Vec<u8>> = found.keys().filter(|term| term.starts_with(&field_prefix("level"))).collect();
+                assert_eq!(of_level, [&field_term("level", b"ERROR"), &field_term("level", b"FATAL"), &field_term("level", b"INFO"), &field_term("level", b"WARN")]);
+
+                // A term's rows, counted against a set of rows and added to
+                // one, however they are stored.
+                let directory = directory(&index);
+                let mut set = vec![0u64; rows.len().div_ceil(64)];
+                for row in (0..rows.len()).filter(|row| row % 3 == 0 || (2000..2100).contains(row)) {
+                    set[row / 64] |= 1 << (row % 64);
+                }
+                let mut kinds = [0usize; 3];
+                for (name, value) in [("service", "svc-1"), ("level", "INFO"), ("level", "ERROR"), ("level", "WARN"), ("level", "FATAL"), ("scope", "scope.2")] {
+                    let term = field_term(name, value.as_bytes());
+                    let (mut counted, mut gathered) = (0u64, vec![0u64; set.len()]);
+                    for group in &directory.groups {
+                        let Some(b) = group.block_for(&term) else { continue };
+                        let block = &group.blocks[b];
+                        let raw = block.dict.open(slice(&index, &block.dict)).unwrap();
+                        let Some(entry) = find(&raw, directory.version, group, block, &term).unwrap() else { continue };
+                        let shared;
+                        let bytes: &[u8] = match &entry.place {
+                            Place::Shared(_) => {
+                                shared = block.postings.open(slice(&index, &block.postings)).unwrap();
+                                &shared
+                            }
+                            Place::Own { range, .. } => &index[range.start as usize..range.end as usize],
+                        };
+                        kinds[match entry.place {
+                            Place::Shared(_) => 0,
+                            Place::Own { encoding: ROWS, .. } => 1,
+                            Place::Own { .. } => 2,
+                        }] += 1;
+                        let term_rows = entry.open_rows(group, bytes).unwrap().into_owned();
+                        counted += term_rows.count_in(&set).unwrap();
+                        term_rows.add_to(&mut gathered).unwrap();
+                        // Those of its rows that are in the set, and where
+                        // each row of the row group stands among its rows.
+                        let mut walked = Vec::new();
+                        term_rows.for_each(|row| walked.push(row)).unwrap();
+                        let mut met = Vec::new();
+                        term_rows.for_each_in(&set, |row| met.push(row)).unwrap();
+                        let in_set: Vec<u32> = walked.iter().copied().filter(|&row| set[row as usize / 64] >> (row % 64) & 1 == 1).collect();
+                        assert!(met == in_set, "{name} = {value}, groups of {group_rows}");
+                        let mut ranks = term_rows.ranks();
+                        let mut held = walked.iter().copied().enumerate().peekable();
+                        for row in group.first_row.saturating_sub(2)..group.first_row + group.n_rows + 2 {
+                            let wanted = held.next_if(|(_, next)| *next == row).map(|(k, _)| k as u32);
+                            assert_eq!(ranks.rank(row).unwrap(), wanted, "{name} = {value}, row {row}, groups of {group_rows}");
+                        }
+                        assert!(held.next().is_none());
+                        assert!(ranks.rank(group.first_row).is_err());
+                        // And asked only for some rows: the rows between are not walked.
+                        let mut ranks = term_rows.ranks();
+                        for (k, &row) in walked.iter().enumerate().filter(|(k, _)| k % 7 == 3) {
+                            assert_eq!(ranks.rank(row).unwrap(), Some(k as u32));
+                            assert_eq!(ranks.rank(row).unwrap(), Some(k as u32));
+                        }
+                    }
+                    let wanted = &expected[&term];
+                    assert_eq!(counted, wanted.iter().filter(|&&row| set[row as usize / 64] >> (row % 64) & 1 == 1).count() as u64, "{name} = {value}, groups of {group_rows}");
+                    let mut all = vec![0u64; set.len()];
+                    for &row in wanted {
+                        all[row as usize / 64] |= 1 << (row % 64);
+                    }
+                    assert!(gathered == all, "{name} = {value}, groups of {group_rows}");
+                }
+                // A value's rows are apart from its block's other terms,
+                // however few: a list of them, or a bit for each row of the
+                // row group. The directory says so, and lists every value.
+                assert!(directory.values_listed && kinds[0] == 0, "{kinds:?}");
+                if group_rows == 1 << 20 {
+                    assert!(kinds[1] > 0 && kinds[2] > 0, "{kinds:?}");
+                }
+                for group in &directory.groups {
+                    let listed: Vec<&[u8]> = group.own.iter().flatten().map(|listed| &*listed.term).filter(|term| term[0] == 0).collect();
+                    let held: Vec<&[u8]> = found.iter().filter(|(term, rows)| term[0] == 0 && rows.iter().any(|row| (group.first_row..group.first_row + group.n_rows).contains(row))).map(|(term, _)| term.as_slice()).collect();
+                    assert!(listed == held, "the values listed, groups of {group_rows}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_term_is_found_with_its_rows() {
+        let rows = rows();
+        let body = StringArray::from(rows.clone());
+        let mut expected: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            for token in tokens(row) {
+                let list = expected.entry(token).or_default();
+                if list.last() != Some(&(i as u32)) {
+                    list.push(i as u32);
+                }
+            }
+        }
+        for (version, group_rows, block_bytes) in [(2, 1 << 20, 4096), (2, 5000, 4096), (3, 1 << 20, 4096), (3, 5000, 1024), (3, 1 << 20, 16 << 10)] {
+            let index = if version == 2 { seg2_index(&body, group_rows).unwrap() } else { seg3_index(&body, group_rows, block_bytes).unwrap() };
+            let directory = directory(&index);
+            assert_eq!(directory.version, version);
+            assert_eq!(directory.n_rows as usize, rows.len());
+            assert_eq!(directory.groups.len(), rows.len().div_ceil(group_rows));
+            assert!(directory.groups.iter().any(|g| g.blocks.len() > 1));
+
+            let mut places = [0usize; 3];
+            let mut lookup = |term: &str| -> Vec<u32> {
+                let mut out = Vec::new();
+                for group in &directory.groups {
+                    let Some(b) = group.block_for(term.as_bytes()) else { continue };
+                    let block = &group.blocks[b];
+                    let raw = block.dict.open(slice(&index, &block.dict)).unwrap();
+                    let Some(entry) = find(&raw, version, group, block, term.as_bytes()).unwrap() else { continue };
+                    places[match entry.place {
+                        Place::Shared(_) => 0,
+                        Place::Own { encoding: ROWS, .. } => 1,
+                        Place::Own { .. } => 2,
+                    }] += 1;
+                    out.extend(rows_of(&index, group, block, &entry));
+                }
+                out
+            };
+            for (term, rows) in &expected {
+                assert_eq!(&lookup(term), rows, "{term}");
+            }
+            for absent in ["aaa", "zzzzzz", "requesx", "tokenffffffff", "hos"] {
+                assert!(!expected.contains_key(absent));
+                assert!(lookup(absent).is_empty(), "{absent}");
+            }
+            // Version 3 stores the common terms on their own: `request` is in
+            // every row, a bitmap; `worker7` in one of thirteen, which in a
+            // group of 12,000 rows is shorter as a list.
+            match (version, directory.groups.len()) {
+                (3, 1) => assert!(places.iter().all(|&n| n > 0), "{places:?}"),
+                (3, _) => assert!(places[0] > 0 && places[2] > 0, "{places:?}"),
+                _ => assert_eq!(places[1] + places[2], 0),
+            }
+
+            // Walking the blocks a prefix names yields exactly its terms.
+            for prefix in ["tok", "request", "work", "worker1", "0", "zz", "a"] {
+                let mut found = Vec::new();
+                let group = &directory.groups[0];
+                for block in &group.blocks[group.blocks_for_prefix(prefix.as_bytes())] {
+                    let raw = block.dict.open(slice(&index, &block.dict)).unwrap();
+                    let mut terms = Terms::new(&raw, version, group, block).unwrap();
+                    while let Some(entry) = terms.next().unwrap() {
+                        if terms.term().starts_with(prefix.as_bytes()) {
+                            let term = String::from_utf8(terms.term().to_vec()).unwrap();
+                            if directory.groups.len() == 1 {
+                                assert_eq!(rows_of(&index, group, block, &entry), expected[&term], "{term}");
+                            }
+                            found.push(term);
+                        }
+                    }
+                }
+                let first_group: Vec<String> = {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for row in rows.iter().take(group.n_rows as usize) {
+                        seen.extend(tokens(row).into_iter().filter(|t| t.starts_with(prefix)));
+                    }
+                    seen.into_iter().collect()
+                };
+                assert_eq!(found, first_group, "{prefix}");
+            }
+        }
+    }
+
+    /// Each word of each row with the rows it is in and where it stands in
+    /// them, as the rows themselves say and as the index does.
+    fn check_positions(rows: &[String], group_rows: usize, block_bytes: usize) -> [usize; 2] {
+        type Held = BTreeMap<String, Vec<(u32, Vec<u32>)>>;
+        let mut expected = Held::new();
+        for (i, row) in rows.iter().enumerate() {
+            for (position, word) in row.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).enumerate() {
+                let held = expected.entry(word.chars().flat_map(char::to_lowercase).collect::<String>()).or_default();
+                match held.last_mut() {
+                    Some((last, positions)) if *last == i as u32 => positions.push(position as u32),
+                    _ => held.push((i as u32, vec![position as u32])),
+                }
+            }
+        }
+        let index = seg4_index(&StringArray::from(rows.to_vec()), group_rows, block_bytes).unwrap();
+        let directory = directory(&index);
+        assert!(directory.positions() && directory.version == 4);
+        assert_eq!(directory.groups.len(), rows.len().div_ceil(group_rows));
+        let mut places = [0usize; 2];
+        let mut found = Held::new();
+        for group in &directory.groups {
+            for block in &group.blocks {
+                let raw = block.dict.open(slice(&index, &block.dict)).unwrap();
+                let shared = block.positions.open(slice(&index, &block.positions)).unwrap();
+                let mut terms = Terms::new(&raw, 4, group, block).unwrap();
+                while let Some(entry) = terms.next().unwrap() {
+                    let term = String::from_utf8(terms.term().to_vec()).unwrap();
+                    let place = entry.positions.clone().unwrap();
+                    let positions = match &place {
+                        PositionsPlace::Shared(_) => {
+                            places[0] += 1;
+                            place.open(&shared).unwrap()
+                        }
+                        PositionsPlace::Own { range, .. } => {
+                            places[1] += 1;
+                            place.open(&index[range.start as usize..range.end as usize]).unwrap()
+                        }
+                    };
+                    let mut walk = RowPositions::new(&positions);
+                    let mut in_group: Vec<(u32, Vec<u32>)> = Vec::new();
+                    for row in rows_of(&index, group, block, &entry) {
+                        let mut at = Vec::new();
+                        walk.row(|position| at.push(position)).unwrap();
+                        in_group.push((row, at));
+                    }
+                    assert!(walk.finished());
+                    // The same with rows passed by: all but one of each few.
+                    for stride in [1usize, 2, 3, 17, 400] {
+                        let mut walk = RowPositions::new(&positions);
+                        let mut walked = 0usize;
+                        for (k, (_, wanted)) in in_group.iter().enumerate().filter(|(k, _)| k % stride == stride - 1) {
+                            walk.skip((k - walked) as u32).unwrap();
+                            let mut at = Vec::new();
+                            walk.row(|position| at.push(position)).unwrap();
+                            assert!(&at == wanted, "{term}, one row of each {stride}");
+                            walked = k + 1;
+                        }
+                        walk.skip((in_group.len() - walked) as u32).unwrap();
+                        assert!(walk.finished());
+                        assert!(walk.skip(1).is_err());
+                    }
+                    let mut walk = RowPositions::new(&positions);
+                    assert!(walk.skip(in_group.len() as u32 + 1).is_err());
+                    found.entry(term).or_default().extend(in_group);
+                }
+            }
+        }
+        assert_eq!(found.len(), expected.len());
+        for (term, held) in &expected {
+            assert_eq!(found.get(term), Some(held), "{term}");
+        }
+        places
+    }
+
+    /// The directory lists every term that stores postings or positions on
+    /// its own and every word in enough of the row group's rows, each as
+    /// its dictionary block has it, and no other term.
+    #[test]
+    fn the_directory_lists_the_terms_stored_on_their_own() {
+        let body = StringArray::from(rows());
+        // Terms listed for their share of the rows alone, in all the indexes.
+        let mut shares = 0usize;
+        for (version, group_rows, block_bytes) in [(3u8, 1usize << 20, 4096usize), (3, 5000, 1024), (4, 1 << 20, 4096), (4, 5000, 1024), (4, 700, 256)] {
+            let index = if version == 3 { seg3_index(&body, group_rows, block_bytes).unwrap() } else { seg4_index(&body, group_rows, block_bytes).unwrap() };
+            let directory = directory(&index);
+            let (mut listed, mut shared, mut for_share) = (0usize, 0usize, 0usize);
+            for group in &directory.groups {
+                let own = group.own.as_ref().expect("an index of this version lists them");
+                let mut met = 0usize;
+                for block in &group.blocks {
+                    let raw = block.dict.open(slice(&index, &block.dict)).unwrap();
+                    let mut terms = Terms::new(&raw, version, group, block).unwrap();
+                    while let Some(entry) = terms.next().unwrap() {
+                        let apart = matches!(entry.place, Place::Own { .. }) || matches!(entry.positions, Some(PositionsPlace::Own { .. }));
+                        let common = crate::index::listed_for_rows(terms.term(), entry.rows, group.n_rows);
+                        for_share += usize::from(common && !apart);
+                        let apart = apart || common;
+                        assert_eq!(group.own_entry(terms.term()), apart.then_some(entry), "{:?} of version {version}", String::from_utf8_lossy(terms.term()));
+                        met += usize::from(apart);
+                        shared += usize::from(!apart);
+                    }
+                }
+                assert_eq!(met, own.len());
+                // By their beginning, the listed terms are the same ones.
+                let with_prefix: Vec<&[u8]> = group.own_with_prefix(b"wor").map(|t| &*t.term).collect();
+                let expected: Vec<&[u8]> = own.iter().map(|t| &*t.term).filter(|t| t.starts_with(b"wor")).collect();
+                assert_eq!(with_prefix, expected);
+                listed += met;
+            }
+            assert!(listed > 0 && shared > 0, "{listed} terms listed and {shared} not, in version {version}");
+            shares += for_share;
+        }
+        assert!(shares > 0, "no term was listed for its share of the rows alone");
+        // Siglake 0.5's layout stores no postings apart, and lists nothing.
+        let old = directory(&seg2_index(&body, 5000).unwrap());
+        assert!(old.groups.iter().all(|group| group.own.is_none() && group.own_entry(b"request").is_none()));
+    }
+
+    #[test]
+    fn every_word_is_found_where_it_stands() {
+        let rows = rows();
+        for (group_rows, block_bytes) in [(1 << 20, 4096), (5000, 1024), (1 << 20, 16 << 10)] {
+            // Positions of common words are stored on their own, the rest a
+            // frame per block.
+            let places = check_positions(&rows, group_rows, block_bytes);
+            assert!(places.iter().all(|&n| n > 0), "{places:?}");
+        }
+        // Words said twice in a row, rows of hundreds of words, rows of none,
+        // words of one letter and words too long for the table of short ones.
+        let tricky: Vec<String> = (0..3000u32)
+            .map(|i| match i % 5 {
+                0 => "a b a".to_string(),
+                1 => format!("b b b c{i} {}tail", "x y ".repeat(150)),
+                2 => String::new(),
+                3 => "-- :: --".to_string(),
+                _ => format!("A-a.a averyveryverylongwordindeed{} Averyveryverylongwordindeed{} z 9", i % 7, i % 7),
+            })
+            .collect();
+        for (group_rows, block_bytes) in [(1 << 20, 4096), (700, 256)] {
+            let places = check_positions(&tricky, group_rows, block_bytes);
+            assert!(places.iter().all(|&n| n > 0), "{places:?}");
+        }
+        // Words of other scripts: among ASCII words, after hundreds of
+        // them, in words longer than the table of short ones holds, with
+        // capitals, with signs that are letters and signs that are not.
+        let scripts = any_script_rows();
+        for (group_rows, block_bytes) in [(1 << 20, 4096), (700, 256)] {
+            let places = check_positions(&scripts, group_rows, block_bytes);
+            assert!(places[0] > 0, "{places:?}");
+        }
+    }
+
+    fn any_script_rows() -> Vec<String> {
+        (0..3000u32)
+            .map(|i| match i % 8 {
+                0 => format!("Запрос {i} завершён за 194.44µs ⨯ код{}", i % 5),
+                1 => format!("{}Ünïcödé-Straße ΑΒΓ{} done", "x y ".repeat((i % 150) as usize), i % 3),
+                2 => "日本語のログ 日本語 ログ".to_string(),
+                3 => format!("request{i} ok"),
+                4 => format!("ОченьДлинноеСловоКотороеНеПомещается{} и я", i % 4),
+                5 => "é É e".to_string(),
+                6 => String::new(),
+                _ => format!("{}é tail{}", "a".repeat(240 + (i % 20) as usize), i % 9),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn terms_of_any_script_are_found_with_their_rows() {
+        let rows = any_script_rows();
+        let mut expected: BTreeMap<Vec<u8>, Vec<u32>> = BTreeMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            for word in row.split(|c: char| !c.is_alphanumeric()).map(|word| word.chars().flat_map(char::to_lowercase).collect::<String>()).filter(|word| word.len() >= 3) {
+                let list = expected.entry(word.into_bytes()).or_default();
+                if list.last() != Some(&(i as u32)) {
+                    list.push(i as u32);
+                }
+            }
+        }
+        assert!(expected.contains_key("44µs".as_bytes()) && expected.contains_key("завершён".as_bytes()) && !expected.contains_key("é".as_bytes()));
+        for (group_rows, block_bytes) in [(1 << 20, 4096), (700, 256)] {
+            let index = seg3_index(&StringArray::from(rows.clone()), group_rows, block_bytes).unwrap();
+            let found = all_terms(&index);
+            assert_eq!(found.keys().collect::<Vec<_>>(), expected.keys().collect::<Vec<_>>());
+            assert!(found == expected, "groups of {group_rows}");
+        }
+    }
+
+    #[test]
+    fn damage_is_reported() {
+        let body = StringArray::from(rows());
+        for index in [seg2_index(&body, 1 << 20).unwrap(), seg3_index(&body, 1 << 20, 4096).unwrap()] {
+            let trailer = Trailer::parse(&index).unwrap();
+            let range = trailer.dir_offset as usize..(trailer.dir_offset + trailer.dir_len) as usize;
+            let mut dir = index[range].to_vec();
+            dir[3] ^= 1;
+            assert!(Directory::parse(&dir, &trailer).is_err());
+            assert!(Trailer::parse(&index[..index.len() - 1]).is_err());
+
+            let directory = directory(&index);
+            let group = &directory.groups[0];
+            let block = &group.blocks[0];
+            let mut stored = slice(&index, &block.dict).to_vec();
+            let last = stored.len() - 1;
+            stored[last] ^= 0x40;
+            assert!(block.dict.open(&stored).is_err());
+
+            // A term stored on its own answers for its own bytes.
+            if directory.version == 3 {
+                let b = group.block_for(b"request").unwrap();
+                let block = &group.blocks[b];
+                let raw = block.dict.open(slice(&index, &block.dict)).unwrap();
+                let entry = find(&raw, 3, group, block, b"request").unwrap().unwrap();
+                let Place::Own { range, .. } = &entry.place else { panic!("request is in every row") };
+                let mut stored = index[range.start as usize..range.end as usize].to_vec();
+                let last = stored.len() - 1;
+                stored[last] ^= 0x40;
+                assert!(entry.for_each_row(group, &stored, |_| {}).is_err());
+            }
+        }
+    }
+}
