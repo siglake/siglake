@@ -17,7 +17,7 @@ struct Cli {
 
 #[derive(Args)]
 struct Common {
-    /// A table of log records to serve, as name=location: hippo=s3://bucket/prefix or logs=file:///dir. Repeatable.
+    /// A table of log records to serve, as name=location: hippo=s3://bucket/prefix, hippo=gs://bucket/prefix or logs=file:///dir. Repeatable.
     /// With a catalog (SIGLAKE_CATALOG) a table may be told by the name the
     /// catalog keeps it under and not by its location: logs=acme.logs. And
     /// with one, a question may name any table the catalog keeps as
@@ -372,7 +372,7 @@ enum Command {
     /// reading one range after another: what a scan's reads cost when
     /// nothing else is done with them.
     Probe {
-        /// The table location: s3://bucket/prefix.
+        /// The table location: s3://bucket/prefix or gs://bucket/prefix.
         #[arg(long)]
         location: String,
         #[arg(long, default_value = "us-west-2")]
