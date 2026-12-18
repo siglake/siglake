@@ -340,6 +340,38 @@ fn denied(denied: Denied) -> Response<Body> {
     }
 }
 
+/// What the reader says of itself that takes work to say: what every table
+/// it has read holds in memory (`/held`), the places that hold the most of
+/// the heap (`/heap`), the allocator's own figures (`/heap/allocator`). The
+/// work is a walk through every table's file list, or through every block
+/// that is remembered, and with many tables or a large heap it is long.
+///
+/// So it is done on a thread of its own: not on the two that take requests,
+/// where it would keep the next request from being read and a question
+/// from being told that its time is over, and not on those questions are
+/// answered on, which may every one be taken when this is asked. And one
+/// at a time: whoever asks meanwhile waits for a turn and holds no thread
+/// by waiting, so that many who ask at once are one thread's work and not
+/// a thread's each.
+async fn diagnosed(endpoint: &Endpoint, content_type: &'static str, said: impl FnOnce() -> String + Send + 'static) -> Response<Body> {
+    let Ok(turn) = endpoint.diagnosing.clone().acquire_owned().await else {
+        return unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", "the reader is ending");
+    };
+    #[cfg(test)]
+    let takes = *endpoint.diagnosing_takes.lock().expect("a test's delay");
+    let worked = tokio::task::spawn_blocking(move || {
+        // The turn is this work's, to its end: not its asker's, who may go.
+        let _turn = turn;
+        #[cfg(test)]
+        std::thread::sleep(takes);
+        said()
+    });
+    match worked.await {
+        Ok(said) => reply(StatusCode::OK, content_type, said),
+        Err(_) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", "what was asked could not be worked out"),
+    }
+}
+
 /// What a question sent to the endpoint may take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -719,6 +751,11 @@ pub struct Endpoint {
     /// The threads questions are answered on, once the endpoint is served
     /// ([`serve`]): the ones it was started on.
     questions: OnceLock<tokio::runtime::Handle>,
+    /// The turn of whoever asks what takes work to say ([`diagnosed`]).
+    diagnosing: Arc<tokio::sync::Semaphore>,
+    /// How long that work takes besides, for a test of where it is done.
+    #[cfg(test)]
+    diagnosing_takes: std::sync::Mutex<Duration>,
     /// How long an answer sent whole waits before it is written out, and
     /// how long after before it is said to be the reply: for a test of
     /// what happens when either is not done in time.
@@ -735,6 +772,9 @@ impl Endpoint {
             ready_unread,
             limits,
             questions: OnceLock::new(),
+            diagnosing: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(test)]
+            diagnosing_takes: std::sync::Mutex::default(),
             #[cfg(test)]
             writing_takes: std::sync::Mutex::default(),
         })
@@ -772,9 +812,9 @@ where
         (&Method::GET, "/readyz") => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "reading the tables, or waiting for the catalog\n".into()),
         (&Method::GET, "/stats") => reply(StatusCode::OK, "application/json", engine.totals().to_string()),
         (&Method::GET, "/metrics") => reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served)),
-        (&Method::GET, "/held") => reply(StatusCode::OK, "application/json", engine.held().to_string()),
-        (&Method::GET, "/heap") => reply(StatusCode::OK, "text/plain", siglake::heap::sites(80)),
-        (&Method::GET, "/heap/allocator") => reply(StatusCode::OK, "application/json", siglake::heap::allocator()),
+        (&Method::GET, "/held") => diagnosed(&endpoint, "application/json", move || engine.held().to_string()).await,
+        (&Method::GET, "/heap") => diagnosed(&endpoint, "text/plain", || siglake::heap::sites(80)).await,
+        (&Method::GET, "/heap/allocator") => diagnosed(&endpoint, "application/json", siglake::heap::allocator).await,
         (&Method::GET, "/api/v1/version") => reply(StatusCode::OK, "application/json", json!({"program": "siglake-query", "version": siglake::version::NUMBER, "commit": siglake::version::commit()}).to_string()),
         (&Method::GET, "/api/v1/tables") => {
             // The tables a question with this request's token may name:
@@ -1745,6 +1785,47 @@ mod tests {
         drop(response);
         settled(&endpoint).await;
         assert_eq!(counted(&endpoint), [2, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn what_takes_work_to_say_of_the_reader_is_worked_out_off_the_threads_that_take_requests() {
+        // On one thread, which here is every thread that takes requests: work done on it is
+        // in the way of the request after.
+        let endpoint = endpoint(Limits::default());
+        let takes = Duration::from_millis(300);
+        *endpoint.diagnosing_takes.lock().unwrap() = takes;
+        let began = Instant::now();
+        let asked = |path: &'static str| {
+            let endpoint = endpoint.clone();
+            async move { (sent(&endpoint, Request::get(path), "").await, began.elapsed()) }
+        };
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let three = async {
+            let three = tokio::join!(asked("/held"), asked("/heap"), asked("/heap/allocator"));
+            done.store(true, Relaxed);
+            three
+        };
+        // Which release it is, asked every 10 ms until the three are worked out: how many
+        // times, and the longest it was from one to the next.
+        let others = async {
+            let (mut asked, mut slowest) = (0, Duration::ZERO);
+            while !done.load(Relaxed) {
+                let since = Instant::now();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                assert_eq!(sent(&endpoint, Request::get("/api/v1/version"), "").await.0, StatusCode::OK);
+                (asked, slowest) = (asked + 1, slowest.max(since.elapsed()));
+            }
+            (asked, slowest)
+        };
+        let ((held, heap, allocator), (others, slowest)) = tokio::join!(three, others);
+        for ((status, said), _) in [&held, &heap, &allocator] {
+            assert_eq!(*status, StatusCode::OK, "{said}");
+        }
+        assert!(serde_json::from_str::<Value>(&held.0.1).unwrap()["tables"].is_object(), "{}", held.0.1);
+        assert!(others > 30 && slowest < Duration::from_millis(100), "{others} other requests were answered meanwhile, {slowest:?} at the most from one to the next");
+        // One at a time: the last of the three waited for the two before it.
+        let last = held.1.max(heap.1).max(allocator.1);
+        assert!(last >= takes * 3, "the three were worked out in {last:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
