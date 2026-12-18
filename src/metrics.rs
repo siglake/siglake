@@ -38,6 +38,15 @@ macro_rules! counters {
                 };
                 // Counted where the store is wrapped, which has no Metrics.
                 snapshot.store_faults = crate::faults::total();
+                // And these where such a name is written, by whichever table's handle.
+                let rewrites = crate::sink::rewrites_counted();
+                snapshot.rewrites_put_off = rewrites.put_off;
+                snapshot.rewrites_sent_again = rewrites.sent_again;
+                snapshot.rewrites_refused_for_anothers = rewrites.refused_for_anothers;
+                snapshot.rewrites_refused_for_too_many = rewrites.refused_for_too_many;
+                snapshot.rewrites_late = rewrites.late;
+                snapshot.rewrites_given_up = rewrites.given_up;
+                snapshot.rewrites_left = rewrites.left;
                 // And these by the allocator.
                 snapshot.heap_committed_bytes = crate::heap::committed_bytes();
                 snapshot.heap_live_bytes = crate::heap::live_bytes();
@@ -78,6 +87,23 @@ counters! {
     /// Faults put into the store's answers, when the environment asks for
     /// them ([`crate::faults`]): none otherwise.
     store_faults,
+    /// What became of the writes of the names every commit writes again,
+    /// where the store takes a write of a name only so often and they are
+    /// not written as any object is (Google Cloud Storage, see
+    /// [`crate::sink::Rewrites`]): none elsewhere. Writes put off to a
+    /// task; sends of one an earlier send of which had failed; writes the
+    /// store refused because another writer's had come first, and for
+    /// there being too many; writes the store had not answered in the time
+    /// a commit waits; times a name had taken no write for a minute, once
+    /// for each minute it lasted; and names still behind the table when
+    /// the wait for them at a table's close or the program's end ran out.
+    rewrites_put_off,
+    rewrites_sent_again,
+    rewrites_refused_for_anothers,
+    rewrites_refused_for_too_many,
+    rewrites_late,
+    rewrites_given_up,
+    rewrites_left,
     /// What the allocator holds of the system's memory, and the bytes
     /// allocated and not freed when those are counted (gauges, see
     /// [`crate::heap`]).
