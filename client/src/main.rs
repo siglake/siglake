@@ -11,7 +11,7 @@ use siglake_client::failure::{report, Errors, Failure, Kind};
     name = "siglake",
     version = siglake_client::version(),
     about = "Ask siglake: logs, traces and metrics, in SQL",
-    after_help = "An answer goes to standard output and nothing else does. A failure says its kind on\nstandard error and in the exit code: docs/cli.md lists them.\n\nThis build holds the client. The servers (ingest, compact, query, serve) are in the\nrelease for Linux and in the image ghcr.io/siglake/siglake."
+    after_help = "An answer goes to standard output and nothing else does. A failure says its kind on\nstandard error and in the exit code: docs/cli.md lists them.\n\nThis build holds the client. The servers (ingest, compact, query) are in the\nrelease for Linux and in the image ghcr.io/siglake/siglake, whose siglake has these commands too."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -23,7 +23,8 @@ enum Commands {
     #[command(flatten)]
     Client(siglake_client::Command),
     /// Not in this build: the server that takes telemetry in
-    #[command(disable_help_flag = true)]
+    // `serve` is the name 1.0.0 had for it, answered to as the full program answers to it.
+    #[command(disable_help_flag = true, alias = "serve")]
     Ingest {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         rest: Vec<String>,
@@ -37,12 +38,6 @@ enum Commands {
     /// Not in this build: the reader, which answers questions
     #[command(disable_help_flag = true)]
     Query {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-        rest: Vec<String>,
-    },
-    /// Not in this build: the servers together
-    #[command(disable_help_flag = true)]
-    Serve {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
         rest: Vec<String>,
     },
@@ -66,7 +61,6 @@ fn main() -> ExitCode {
         Ok(Cli { command: Commands::Ingest { .. } }) => absent("ingest"),
         Ok(Cli { command: Commands::Compact { .. } }) => absent("compact"),
         Ok(Cli { command: Commands::Query { .. } }) => absent("query"),
-        Ok(Cli { command: Commands::Serve { .. } }) => absent("serve"),
         Err(refused) => siglake_client::refuse(refused),
     }
 }

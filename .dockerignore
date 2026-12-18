@@ -1,6 +1,7 @@
 # The image is built from the sources alone (deploy/Dockerfile).
 target
 query/target
+client/target
 .git
 results
 dashboard

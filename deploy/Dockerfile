@@ -34,6 +34,9 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY .cargo .cargo
 COPY src src
 COPY query query
+# The commands that ask a reader (`siglake sql` and the others) are a crate
+# of their own, which siglake has by its path.
+COPY client client
 # The reader is a workspace of its own, so that the ingest binary does not
 # carry a query engine: two builds, each with its own lock file. The binaries
 # keep their symbol tables, for the names in a backtrace, and lose the line

@@ -37,6 +37,10 @@ serde = { version = "1", features = ["derive"] }
 # number of sixteen or seventeen digits to a double that may be the next one, and a value would be stored one
 # bit from what was sent (see a_decimal_is_the_number_its_digits_say in src/otlp_json.rs).
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# The command-line client and the MCP server: `siglake sql`, `tables`,
+# `describe`, `explain`, `status`, `mcp` and `profile`. A crate of its own
+# (`client/`), which is also built alone for a developer's machine.
+siglake-client = { path = "client" }
 sha2 = "0.11"
 simdutf8 = "0.1"
 tokio-postgres = "0.7"

@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{anyhow, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -61,30 +62,36 @@ enum Command {
         arguments: Vec<OsString>,
     },
 
+    // What asks a reader: the client's commands (`client/`), which are in
+    // the program built of that crate alone as well. They are listed after
+    // the roles, in the order of `CLIENTS`.
+    #[command(flatten)]
+    Client(siglake_client::Command),
+
     // What is done to tables and to the catalog.
     /// Make a workspace's tables of logs, traces and metrics under that root.
-    #[command(display_order = 10)]
+    #[command(display_order = 20)]
     MakeWorkspace(siglake::server::MakeWorkspaceArgs),
     /// Make a table under the root that servers of several tables write, ahead of any request for it.
-    #[command(display_order = 11)]
+    #[command(display_order = 21)]
     MakeTable(siglake::server::MakeTableArgs),
     /// Say how long a table keeps its rows, or write down how long it is to.
-    #[command(display_order = 12)]
+    #[command(display_order = 22)]
     Retention(siglake::server::RetentionArgs),
     /// What the catalog that SIGLAKE_CATALOG names holds, and tables put into it or taken out.
-    #[command(display_order = 13)]
+    #[command(display_order = 23)]
     Catalog(siglake::catalog::CatalogArgs),
     /// Put a table's small data files together into large ones.
-    #[command(display_order = 14)]
+    #[command(display_order = 24)]
     Merge(siglake::merge::MergeArgs),
     /// Take old versions of a table, and the files they alone name, out of the store.
-    #[command(display_order = 15)]
+    #[command(display_order = 25)]
     Upkeep(siglake::upkeep::UpkeepArgs),
     /// Gather the rows of a table's common terms from the index of every file into one object.
-    #[command(display_order = 16)]
+    #[command(display_order = 26)]
     Pack(siglake::pack::PackArgs),
     /// Write the list of a table's files that a reader gets in one request.
-    #[command(display_order = 17)]
+    #[command(display_order = 27)]
     FileList(siglake::merge::FileListArgs),
 
     // The tools that make payloads and measure: there, and not listed.
@@ -123,13 +130,55 @@ enum Command {
     CommitBench(siglake::commitbench::CommitBenchArgs),
 }
 
+/// The client's commands, in the order the help lists them: what asks a
+/// reader. The names are the client's own (`siglake_client::Command`), and
+/// a test holds this list to them.
+const CLIENTS: [&str; 7] = ["sql", "tables", "describe", "explain", "status", "mcp", "profile"];
+
+/// The command line of the client's commands by themselves: what
+/// `siglake sql` and the others are read by, as the program built of the
+/// client alone reads them. None of this program's own flags is among
+/// them, and what is refused is said the client's way.
+#[derive(Parser)]
+#[command(name = "siglake", version = siglake::version::version(), about = "Ask siglake: logs, traces and metrics, in SQL")]
+struct Asks {
+    #[command(subcommand)]
+    command: siglake_client::Command,
+}
+
+/// Whether the first thing this program is told is a command of the
+/// client's.
+fn asks_a_reader(mut told: impl Iterator<Item = OsString>) -> bool {
+    told.next();
+    told.next().is_some_and(|first| CLIENTS.iter().any(|name| first == *name))
+}
+
+/// A command and the commands under it without what a merge is told in
+/// their help.
+fn without_merges(command: clap::Command) -> clap::Command {
+    let mut command = command.mut_args(|arg| if arg.is_global_set() { arg.hide(true) } else { arg });
+    let under: Vec<String> = command.get_subcommands().map(|under| under.get_name().to_string()).collect();
+    for name in under {
+        command = command.mut_subcommand(name, without_merges);
+    }
+    command
+}
+
 /// The command line. What a merge is told, which every command of this
-/// program takes, is left out of the help `siglake help query` prints: the
-/// reader takes none of it.
+/// program takes, is left out of the help `siglake help query` prints, and
+/// of the help of the client's commands: the reader takes none of it, and
+/// a command that asks a reader merges nothing. The client's commands are
+/// listed after the roles and before what is done to tables.
 fn command() -> clap::Command {
     let mut command = Cli::command();
+    for (at, name) in CLIENTS.iter().enumerate() {
+        command = command.mut_subcommand(name, |asks| asks.display_order(10 + at));
+    }
     command.build();
-    command.mut_subcommand("query", |query| query.mut_args(|arg| if arg.is_global_set() { arg.hide(true) } else { arg }))
+    for name in std::iter::once("query").chain(CLIENTS) {
+        command = command.mut_subcommand(name, without_merges);
+    }
+    command
 }
 
 /// The reader's program, which `siglake query` becomes.
@@ -171,17 +220,43 @@ fn become_reader(arguments: Vec<OsString>) -> anyhow::Error {
     anyhow!("the reader's program at {} could not be started: {err}", program.display())
 }
 
-fn main() -> Result<()> {
+/// What is said of an error this program ends on, and its exit code: as a
+/// `main` that returns the error says it.
+fn ended(err: anyhow::Error) -> ExitCode {
+    eprintln!("Error: {err:?}");
+    ExitCode::FAILURE
+}
+
+fn main() -> ExitCode {
     // `siglake query`, before anything else: what this program does as it
     // starts is for its own commands, and the reader does its own (it
     // checks the processor, and makes room in its table of open files
     // unless it is told not to, which room made here would undo: the table
     // is kept by the program this one becomes).
     if let Some(arguments) = readers_arguments(std::env::args_os()) {
-        return Err(become_reader(arguments));
+        return ended(become_reader(arguments));
     }
-    // Before anything else: see the module.
+    // Before anything else of this program's own: see the module. What
+    // follows is built for the processor it looks for, the client's
+    // commands with the rest.
     siglake::processor::check();
+    // A command of the client's, before anything a server needs as it
+    // starts: it asks a reader somewhere and does none of a server's work,
+    // so the heap is not counted for it and no room is made for
+    // descriptors. It ends with the client's own exit codes, and a command
+    // line it refuses is said the client's way: as words for a person, as
+    // one line of JSON for a program.
+    if asks_a_reader(std::env::args_os()) {
+        return match Asks::try_parse() {
+            Ok(asks) => siglake_client::run(asks.command),
+            Err(refused) => siglake_client::refuse(refused),
+        };
+    }
+    served().unwrap_or_else(ended)
+}
+
+/// Every other command: this program's own.
+fn served() -> Result<ExitCode> {
     siglake::heap::count_if_asked();
     // Before any thread: see the module.
     if let Err(err) = siglake::descriptors::make_room() {
@@ -196,6 +271,9 @@ fn main() -> Result<()> {
         siglake::merge::set_small_group_rows(rows);
     }
     match cli.command {
+        // Told something of this program's own before a command of the client's: it is run all the same,
+        // and what a merge was told is nothing to it.
+        Command::Client(asks) => return Ok(siglake_client::run(asks)),
         Command::Ingest(args) => siglake::server::run_serve(args),
         Command::Compact(args) => siglake::compact::run_compact(args),
         // Told something of this program's own before `query`: the reader is given the rest all the same,
@@ -221,6 +299,7 @@ fn main() -> Result<()> {
         Command::S3Bench(args) => siglake::s3bench::run_s3_bench(args),
         Command::CommitBench(args) => siglake::commitbench::run_commit_bench(args),
     }
+    .map(|()| ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -277,7 +356,11 @@ mod tests {
             .take_while(|line| line.starts_with("  "))
             .filter_map(|line| line.split_whitespace().next())
             .collect();
-        assert_eq!(listed, ["ingest", "compact", "query", "make-workspace", "make-table", "retention", "catalog", "merge", "upkeep", "pack", "file-list", "help"], "{help}");
+        assert_eq!(
+            listed,
+            ["ingest", "compact", "query", "sql", "tables", "describe", "explain", "status", "mcp", "profile", "make-workspace", "make-table", "retention", "catalog", "merge", "upkeep", "pack", "file-list", "help"],
+            "{help}"
+        );
         // The tools that make payloads and measure are there, and not listed.
         for tool in ["prep", "gen-traces", "gen-metrics", "prep-ndjson", "bench", "index-bench", "loadgen", "stretch-time", "payload-json", "s3-bench", "commit-bench"] {
             assert!(command().find_subcommand(tool).is_some_and(|command| command.is_hide_set()), "{tool}");
@@ -321,5 +404,62 @@ mod tests {
         }
         // It says whose help to ask for instead, and what it starts.
         assert!(query.contains("siglake query --help") && query.contains("siglake-query serve"), "{query}");
+    }
+
+    #[test]
+    fn the_clients_commands_are_this_programs_too() {
+        // The names kept here are the client's own, in its order.
+        let clients = <siglake_client::Command as Subcommand>::augment_subcommands(clap::Command::new("siglake"));
+        let theirs: Vec<&str> = clients.get_subcommands().map(|command| command.get_name()).collect();
+        assert_eq!(theirs, CLIENTS);
+        Asks::command().debug_assert();
+        // Told first, such a command is read as the client alone reads it, before this program does anything of its own.
+        let first = |words: &[&str]| asks_a_reader(words.iter().map(OsString::from));
+        for name in CLIENTS {
+            assert!(first(&["siglake", name]), "{name}");
+        }
+        assert!(first(&["siglake", "sql", "select 1", "--format", "json"]));
+        assert!(!first(&["siglake", "ingest", "sql"]) && !first(&["siglake", "query", "sql"]) && !first(&["siglake", "help", "sql"]));
+        assert!(!first(&["siglake", "--merge-uploads", "2", "sql"]) && !first(&["siglake"]) && !first(&[]));
+        let asked = |words: &[&str]| Asks::try_parse_from(std::iter::once("siglake").chain(words.iter().copied()));
+        assert!(matches!(asked(&["sql", "select 1"]).map(|asks| asks.command), Ok(siglake_client::Command::Sql(_))));
+        assert!(matches!(asked(&["profile", "list"]).map(|asks| asks.command), Ok(siglake_client::Command::Profile(_))));
+        // What a merge is told is no flag of theirs, and a server's command is none of theirs.
+        assert!(asked(&["sql", "select 1", "--merge-uploads", "2"]).is_err());
+        assert!(asked(&["ingest", "--sink", "file:///tmp/t"]).is_err());
+        // Told something of this program's own first, it is the same command all the same.
+        assert!(matches!(told(&["--merge-uploads", "2", "sql", "select 1"]).map(|cli| cli.command), Ok(Command::Client(siglake_client::Command::Sql(_)))));
+        assert!(matches!(told(&["status"]).map(|cli| cli.command), Ok(Command::Client(siglake_client::Command::Status(_)))));
+    }
+
+    #[test]
+    fn what_a_merge_is_told_is_in_no_help_of_the_clients_and_the_clients_flags_in_no_other() {
+        let merges = ["--scratch-dir", "--merge-read-ahead-mib", "--merge-uploads", "--merge-small-group-rows"];
+        for name in CLIENTS {
+            let help = help_of(name);
+            for flag in merges {
+                assert!(!help.contains(flag), "{flag} in the help of {name}: {help}");
+            }
+        }
+        // Nor in the help of a command under one of them.
+        let mut whole = command();
+        let set = whole.find_subcommand_mut("profile").unwrap().find_subcommand_mut("set").unwrap().render_long_help().to_string();
+        for flag in merges {
+            assert!(!set.contains(flag), "{flag} in the help of profile set: {set}");
+        }
+        // The client's own help of the same command says the same flags of its own.
+        let mut alone = Asks::command();
+        alone.build();
+        let theirs = alone.find_subcommand_mut("sql").unwrap().render_long_help().to_string();
+        for flag in ["--endpoint", "--token-stdin", "--format", "--max-rows", "--errors"] {
+            assert!(theirs.contains(flag) && help_of("sql").contains(flag), "{flag}");
+        }
+        // And what the client is told is told to no server.
+        for server in ["ingest", "compact", "merge", "upkeep", "catalog"] {
+            let help = help_of(server);
+            for flag in ["--token-stdin", "--max-rows", "--errors"] {
+                assert!(!help.contains(flag), "{flag} in the help of {server}");
+            }
+        }
     }
 }
