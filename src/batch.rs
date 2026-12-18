@@ -471,6 +471,13 @@ pub fn with_typed(batch: &RecordBatch, schema: &Schema) -> anyhow::Result<Record
                 fields.push(Arc::new(own.clone()));
                 columns.push(batch.column(at).clone());
             }
+            // A copy of the short attributes that a file did not make:
+            // none of its rows has an entry in it, which the file's footer
+            // tells from a copy ([`ShortFooter`]).
+            None if short_base(field.name()).is_some() => {
+                fields.push(field.clone());
+                columns.push(no_entries(field, batch.num_rows())?);
+            }
             None => {
                 anyhow::ensure!(typed_base(field.name()).is_some(), "rows without their {} column", field.name());
                 fields.push(field.clone());
@@ -479,6 +486,200 @@ pub fn with_typed(batch: &RecordBatch, schema: &Schema) -> anyhow::Result<Record
         }
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, batch.schema().metadata().clone())), columns)?)
+}
+
+/// A copy of a record's own attributes without the long ones.
+///
+/// A map of attributes is one column of a file, its values one after
+/// another: to read the name of the model a span called is to read the
+/// conversation the span carries beside it. So a file in which long values
+/// are most of what such a map holds keeps a second map, named as the first
+/// with [`SHORT_ENDING`], of the entries whose values are no longer than
+/// [`LONG_VALUE`] bytes, and its footer says ([`SHORT_FOOTER_KEY`]), row
+/// group by row group, under which keys a value was long and so is not in
+/// the copy. A reader asked for a key that is not among them reads the
+/// copy, and nothing of the long values.
+///
+/// The copy is the file's own business and no column of the table. Its
+/// field ids ([`SHORT_FIELD_IDS`] above those of the map it copies) are
+/// none that the table's schema has or will come to have, so whoever reads
+/// the file by the table's schema passes over it as over a column that was
+/// dropped. The map itself is written whole, as it always was: nothing
+/// reads differently for the copy being there, and a file may be without
+/// one.
+pub const SHORT_ENDING: &str = "_short";
+
+/// A value longer than this many bytes is a long one: the length up to
+/// which an index lists the rows of an attribute's value.
+pub const LONG_VALUE: usize = crate::index::ATTRIBUTE_VALUE_MAX;
+
+/// What the field ids of a copy are above those of the map it copies.
+pub const SHORT_FIELD_IDS: i32 = 1_000_000_000;
+
+/// The footer's entry that says which row groups have a copy and what is
+/// not in it: see [`ShortFooter`].
+pub const SHORT_FOOTER_KEY: &str = "siglake.short_attributes";
+
+/// The most keys the long values of a file may be under for it to have a
+/// copy: its footer names each.
+pub const LONG_KEYS_MOST: usize = 64;
+
+/// The name of the copy of the map `map`.
+pub fn short_name(map: &str) -> String {
+    format!("{map}{SHORT_ENDING}")
+}
+
+/// The map that the column `name` is the copy of, when it is one:
+/// `span_attributes` for `span_attributes_short`.
+pub fn short_base(name: &str) -> Option<&str> {
+    name.strip_suffix(SHORT_ENDING).filter(|base| base.ends_with("_attributes"))
+}
+
+/// The map of a record's own attributes in a table of `shape`: the one a
+/// file may keep a copy of.
+pub fn own_attributes(shape: Shape) -> Option<&'static str> {
+    match shape {
+        Shape::Otel => Some(col::LOG_ATTRIBUTES),
+        Shape::Traces => Some(crate::spans::col::SPAN_ATTRIBUTES),
+        Shape::Metrics => Some(crate::points::col::POINT_ATTRIBUTES),
+        Shape::Events => None,
+    }
+}
+
+/// The field of the copy of the map of strings `map` is a field of: the
+/// same map under the copy's name and ids.
+pub fn short_field(map: &Field) -> Option<Field> {
+    let id = |field: &Field| field.metadata().get(PARQUET_FIELD_ID)?.parse::<i32>().ok().filter(|id| *id < SHORT_FIELD_IDS);
+    let DataType::Map(entries, _) = map.data_type() else { return None };
+    let DataType::Struct(of) = entries.data_type() else { return None };
+    let [key, value] = [of.first()?, of.get(1)?];
+    Some(field(&short_name(map.name()), map_type(SHORT_FIELD_IDS + id(key)?, SHORT_FIELD_IDS + id(value)?), false, SHORT_FIELD_IDS + id(map)?))
+}
+
+/// A column of `rows` maps of the type of `field`, none with an entry.
+fn no_entries(field: &Field, rows: usize) -> anyhow::Result<ArrayRef> {
+    let DataType::Map(entries, sorted) = field.data_type() else { anyhow::bail!("{} is no map", field.name()) };
+    let DataType::Struct(of) = entries.data_type() else { anyhow::bail!("{} is no map of entries", field.name()) };
+    let none: Vec<ArrayRef> = of.iter().map(|part| arrow::array::new_empty_array(part.data_type())).collect();
+    let entries_array = StructArray::try_new(of.clone(), none, None)?;
+    Ok(Arc::new(MapArray::try_new(entries.clone(), OffsetBuffer::new_zeroed(rows), entries_array, None, *sorted)?))
+}
+
+/// The copy of `map`, a column of the field `of`: the field of the copy,
+/// the copy, and the keys under which a value was long, in order. None
+/// where no value is long, where the short entries are more than a quarter
+/// of the map's bytes (a reader of the copy would be spared little, and the
+/// file would hold much of the map twice), where the long values are under
+/// more than [`LONG_KEYS_MOST`] keys, and for a map that is not of plain
+/// strings.
+pub fn short_copy(of: &Field, map: &MapArray) -> Option<(Field, MapArray, Vec<String>)> {
+    let field = short_field(of)?;
+    let (copy, long_keys) = short_entries(&field, map)?;
+    Some((field, copy, long_keys))
+}
+
+/// The same, as a column of `field`, which is the copy's own.
+pub fn short_entries(field: &Field, map: &MapArray) -> Option<(MapArray, Vec<String>)> {
+    use arrow::array::{Array, AsArray};
+    let (keys, values) = (map.keys().as_string_opt::<i32>()?, map.values().as_string_opt::<i32>()?);
+    let rows = map.value_offsets();
+    let (first, last) = (rows[0] as usize, rows[rows.len() - 1] as usize);
+    let (key_ends, value_ends) = (keys.value_offsets(), values.value_offsets());
+    let length = |ends: &[i32], entry: usize| (ends[entry + 1] - ends[entry]) as usize;
+    let (mut long, mut short_bytes, mut all_bytes) = (0usize, 0u64, 0u64);
+    for entry in first..last {
+        let bytes = (length(key_ends, entry) + length(value_ends, entry)) as u64;
+        all_bytes += bytes;
+        match length(value_ends, entry) > LONG_VALUE {
+            true => long += 1,
+            false => short_bytes += bytes,
+        }
+    }
+    if long == 0 || short_bytes.saturating_mul(4) > all_bytes {
+        return None;
+    }
+    let mut long_keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut offsets: Vec<i32> = Vec::with_capacity(rows.len());
+    offsets.push(0);
+    let entries = last - first - long;
+    let mut short_keys = arrow::array::StringBuilder::with_capacity(entries, short_bytes as usize);
+    let mut short_values = arrow::array::StringBuilder::with_capacity(entries, short_bytes as usize);
+    let mut kept = 0i32;
+    for row in rows.windows(2) {
+        for entry in row[0] as usize..row[1] as usize {
+            if length(value_ends, entry) > LONG_VALUE {
+                long_keys.insert(keys.value(entry));
+                if long_keys.len() > LONG_KEYS_MOST {
+                    return None;
+                }
+                continue;
+            }
+            short_keys.append_value(keys.value(entry));
+            match values.is_null(entry) {
+                true => short_values.append_null(),
+                false => short_values.append_value(values.value(entry)),
+            }
+            kept += 1;
+        }
+        offsets.push(kept);
+    }
+    let DataType::Map(entries, sorted) = field.data_type() else { return None };
+    let DataType::Struct(parts) = entries.data_type() else { return None };
+    let entries_array = StructArray::try_new(parts.clone(), vec![Arc::new(short_keys.finish()) as ArrayRef, Arc::new(short_values.finish()) as ArrayRef], None).ok()?;
+    let copy = MapArray::try_new(entries.clone(), OffsetBuffer::new(ScalarBuffer::from(offsets)), entries_array, None, *sorted).ok()?;
+    Some((copy, long_keys.into_iter().map(str::to_string).collect()))
+}
+
+/// What a file's footer says of its copies of short attributes
+/// ([`SHORT_FOOTER_KEY`]), as JSON: for each map that has a copy, what
+/// [`ShortCopy`] holds. A file that has a copy and says nothing of it, or
+/// says it of another number of row groups than it has, is read as a file
+/// without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ShortFooter {
+    pub maps: std::collections::BTreeMap<String, ShortCopy>,
+}
+
+/// What a file says of the copy of one map.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShortCopy {
+    /// The keys under which a value of the file is long.
+    pub long_keys: Vec<String>,
+    /// For each of the file's row groups in order: under which of
+    /// `long_keys`, by their places, the row group has a long value, which
+    /// are the keys its copy does not hold all the values of. Null for a
+    /// row group whose rows have no copy: the copy's column is there
+    /// without an entry.
+    pub row_groups: Vec<Option<Vec<u32>>>,
+}
+
+impl ShortCopy {
+    /// Whether the copy of row group `group` holds every value its rows
+    /// have under each of `keys`: all that is asked of them is then
+    /// answered from the copy.
+    pub fn holds<'a>(&self, group: usize, keys: impl IntoIterator<Item = &'a str>) -> bool {
+        let Some(Some(long)) = self.row_groups.get(group) else { return false };
+        keys.into_iter().all(|key| !long.iter().any(|at| self.long_keys.get(*at as usize).is_some_and(|long| long == key)))
+    }
+}
+
+impl ShortFooter {
+    pub fn json(&self) -> String {
+        serde_json::to_string(self).expect("lists of strings are JSON")
+    }
+
+    /// What `text` says, for a file of `groups` row groups whose columns
+    /// `has` tells: nothing of a map whose copy the file is without, or
+    /// that is said of another number of row groups.
+    pub fn read(text: &str, groups: usize, has: impl Fn(&str) -> bool) -> Option<ShortFooter> {
+        let mut said: ShortFooter = serde_json::from_str(text).ok()?;
+        said.maps.retain(|map, of| {
+            let known = |long: &Vec<u32>| long.iter().all(|at| (*at as usize) < of.long_keys.len());
+            of.row_groups.len() == groups && has(&short_name(map)) && of.row_groups.iter().any(Option::is_some) && of.row_groups.iter().flatten().all(known)
+        });
+        (!said.maps.is_empty()).then_some(said)
+    }
 }
 
 /// The keys of a template under which values of one type were sent, with

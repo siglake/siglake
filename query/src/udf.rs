@@ -99,6 +99,19 @@ impl ScalarUDFImpl for AttributeFunction {
         Ok(DataType::Utf8)
     }
 
+    /// Given the four maps as the table has them and the key as it was
+    /// written, it is a look into the maps like `map['key']` and is the
+    /// scan's to work out: the scan then hands on the value and not the
+    /// maps, and knows that it reads them by that key alone
+    /// ([`crate::short`]).
+    fn placement(&self, args: &[datafusion::logical_expr::ExpressionPlacement]) -> datafusion::logical_expr::ExpressionPlacement {
+        use datafusion::logical_expr::ExpressionPlacement::{Column, KeepInPlace, Literal, MoveTowardsLeafNodes};
+        match args.split_last() {
+            Some((Literal, maps)) if maps.len() == 4 && maps.iter().all(|map| *map == Column) => MoveTowardsLeafNodes,
+            _ => KeepInPlace,
+        }
+    }
+
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let rows = args.number_rows;
         let Some((key, maps)) = args.args.split_last() else { return Err(DataFusionError::Plan(format!("{ATTRIBUTE}: a map of attributes and a key"))) };

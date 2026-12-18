@@ -200,10 +200,11 @@ pub fn writer_properties_builder(opts: &ParquetOptions, shape: Shape) -> Result<
         Shape::Metrics => &[points::col::POINT_ATTRIBUTES, col::RESOURCE_ATTRIBUTES, col::SCOPE_ATTRIBUTES],
         Shape::Events => &[],
     };
-    // The maps of typed values that stand beside each are written as it is.
-    let typed: Vec<String> = maps.iter().flat_map(|base| crate::batch::typed_names(base)).collect();
+    // The maps of typed values that stand beside each are written as it
+    // is, and so is the copy of the record's own without its long values.
+    let typed: Vec<String> = maps.iter().flat_map(|base| crate::batch::typed_names(base)).chain(crate::batch::own_attributes(shape).map(crate::batch::short_name)).collect();
     for name in maps.iter().copied().chain(typed.iter().map(String::as_str)) {
-        let base = crate::batch::typed_base(name).unwrap_or(name);
+        let base = crate::batch::typed_base(name).or(crate::batch::short_base(name)).unwrap_or(name);
         for leaf in ["key", "value"] {
             let leaf = ColumnPath::new(vec![name.to_string(), "key_value".to_string(), leaf.to_string()]);
             b = b.set_column_statistics_enabled(leaf.clone(), if opts.map_statistics { EnabledStatistics::Chunk } else { EnabledStatistics::None });
@@ -672,7 +673,50 @@ fn typed_as_written(field: &arrow::datatypes::Field, map: &MapArray) -> Option<(
     Some((field.clone().with_nullable(true), Arc::new(written)))
 }
 
+/// `batch` with the copy of each map of a record's own attributes that a
+/// file of it is to have ([`crate::batch::short_copy`]), after its other
+/// columns, and for each the keys the copy is without. None where it is
+/// to have none, as mostly.
+fn with_short_copies(batch: &RecordBatch) -> Result<Option<(RecordBatch, Vec<(String, Vec<String>)>)>> {
+    let schema = batch.schema();
+    let (mut added, mut long_keys) = (Vec::new(), Vec::new());
+    for own in [Shape::Otel, Shape::Traces, Shape::Metrics].into_iter().filter_map(crate::batch::own_attributes) {
+        let Some((at, field)) = schema.column_with_name(own) else { continue };
+        let Some(map) = batch.column(at).as_map_opt() else { continue };
+        if let Some((field, copy, keys)) = crate::batch::short_copy(field, map) {
+            added.push((Arc::new(field), Arc::new(copy) as ArrayRef));
+            long_keys.push((own.to_string(), keys));
+        }
+    }
+    if added.is_empty() {
+        return Ok(None);
+    }
+    let (mut fields, mut columns): (Vec<Arc<arrow::datatypes::Field>>, Vec<ArrayRef>) = (schema.fields().iter().cloned().collect(), batch.columns().to_vec());
+    for (field, column) in added {
+        fields.push(field);
+        columns.push(column);
+    }
+    let with = RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone())), columns)?;
+    Ok(Some((with, long_keys)))
+}
+
+/// What a file's footer says of its copies of short attributes
+/// ([`crate::batch::ShortFooter`]), where it says anything that holds of
+/// the file.
+pub fn short_footer(footer: &ParquetMetaData) -> Option<crate::batch::ShortFooter> {
+    let text = footer.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == crate::batch::SHORT_FOOTER_KEY)?.value.as_deref()?;
+    let columns = footer.file_metadata().schema().get_fields();
+    crate::batch::ShortFooter::read(text, footer.num_row_groups(), |name| columns.iter().any(|column| column.name() == name))
+}
+
 pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>) -> Result<EncodedFile> {
+    encode_as(batch, props, size_hint, footer, true)
+}
+
+/// The same, with a copy of the record's own attributes without the long
+/// ones where the file is to have one ([`crate::batch::short_copy`]), or,
+/// without `copies`, as a writer that makes none writes it.
+pub fn encode_as(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, footer: Vec<(String, String)>, copies: bool) -> Result<EncodedFile> {
     // What says where the rows of a map came from is for whoever builds an
     // index of them, and no column of the table. A map of typed values is
     // a column of the file where a row of it has an entry.
@@ -700,6 +744,17 @@ pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, f
     } else {
         batch
     };
+    // The record's own attributes a second time without the long ones,
+    // where long ones are most of what they hold
+    // ([`crate::batch::short_copy`]): after every column of the table.
+    let copied;
+    let (batch, long_keys) = match if copies { with_short_copies(batch)? } else { None } {
+        Some((with, long_keys)) => {
+            copied = with;
+            (&copied, long_keys)
+        }
+        None => (batch, Vec::new()),
+    };
     // A column whose strings the batch keeps once each is a column of
     // strings in the file, as the table has it: the writer takes the
     // strings by their numbers, and no string is looked up twice.
@@ -709,6 +764,16 @@ pub fn encode(batch: &RecordBatch, props: &WriterProperties, size_hint: usize, f
     writer.write(batch)?;
     for (key, value) in footer {
         writer.append_key_value_metadata(KeyValue::new(key, value));
+    }
+    if !long_keys.is_empty() {
+        // Every row group of the file has the copy, and the footer says
+        // of each what the copy is without: the row groups are counted
+        // once the last of them is ended.
+        writer.flush()?;
+        let groups = writer.flushed_row_groups().len();
+        let of = |long_keys: Vec<String>| crate::batch::ShortCopy { row_groups: vec![Some((0..long_keys.len() as u32).collect()); groups], long_keys };
+        let said = crate::batch::ShortFooter { maps: long_keys.into_iter().map(|(map, keys)| (map, of(keys))).collect() };
+        writer.append_key_value_metadata(KeyValue::new(crate::batch::SHORT_FOOTER_KEY.to_string(), said.json()));
     }
     let metadata = writer.close()?;
     Ok(EncodedFile { bytes: Bytes::from(buf), metadata: Arc::new(metadata), rows: batch.num_rows() })

@@ -95,9 +95,17 @@ struct HeldFooter {
     bytes: std::sync::OnceLock<usize>,
     /// As it is kept when `whole` is let go, see [`pack`].
     packed: Option<Bytes>,
+    /// `whole` as the scans that read a map of attributes by key read it
+    /// ([`crate::short::view`]), the last few ways it was read so, each
+    /// with what it is read from and the bytes it takes beside `whole`.
+    views: Vec<(Vec<crate::short::Swap>, Arc<ParquetMetaData>, usize)>,
     /// When it was last asked for ([`crate::index::asked_now`]).
     asked: u64,
 }
+
+/// The ways a footer is kept as scans by key read it: a scan mostly reads
+/// every row group that has a copy from the copy, whatever its keys.
+const VIEWS_KEPT: usize = 2;
 
 /// The footers read so far, and those being read.
 #[derive(Debug)]
@@ -216,7 +224,10 @@ impl Footers {
     pub fn asked(&self) -> Vec<(u64, Path, usize, usize)> {
         let held = self.held.lock().expect("footer cache");
         held.iter()
-            .map(|(path, footer)| (footer.asked, path.clone(), footer.whole.get().map_or(0, |whole| *footer.bytes.get_or_init(|| whole.memory_size())), footer.packed.as_ref().map_or(0, |packed| packed.len())))
+            .map(|(path, footer)| {
+                let views: usize = footer.views.iter().map(|(_, _, bytes)| bytes).sum();
+                (footer.asked, path.clone(), footer.whole.get().map_or(0, |whole| *footer.bytes.get_or_init(|| whole.memory_size())) + views, footer.packed.as_ref().map_or(0, |packed| packed.len()))
+            })
             .filter(|(_, _, whole, packed)| whole + packed > 0)
             .collect()
     }
@@ -235,6 +246,7 @@ impl Footers {
             }
             footer.whole = Default::default();
             footer.bytes = Default::default();
+            footer.views = Vec::new();
             footer.packed.is_some()
         });
     }
@@ -270,7 +282,9 @@ impl Footers {
             let metadata = reader.load_and_finish(Ranges { store, location }, size).await?;
             // Keep what a reader of the columns needs. The rest can be large:
             // summaries and filters other readers take from the footer.
-            let kept = metadata.file_metadata().key_value_metadata().map(|all| all.iter().filter(|kv| kv.key == "ARROW:schema").cloned().collect::<Vec<_>>());
+            // And what the file says of its copies of short attributes,
+            // without which a copy is not read ([`crate::short`]).
+            let kept = metadata.file_metadata().key_value_metadata().map(|all| all.iter().filter(|kv| kv.key == "ARROW:schema" || kv.key == siglake::batch::SHORT_FOOTER_KEY).cloned().collect::<Vec<_>>());
             self.read.fetch_add(1, Relaxed);
             let metadata = Arc::new(metadata.into_builder().set_key_value_metadata(kept).build());
             if self.narrow.is_some() {
@@ -290,6 +304,34 @@ impl Footers {
             Ok::<_, ParquetError>(metadata)
         });
         Ok(read.await?.clone())
+    }
+
+    /// `footer`, of the data file at `location`, as a scan that asks
+    /// `asked` of its maps of attributes is to read it by: with what it
+    /// says of a file's copy of the short ones where the map's is, in the
+    /// row groups whose copy holds all that is asked. The footer itself
+    /// for a file without a copy, as most are.
+    pub fn by_key(&self, location: &Path, footer: Arc<ParquetMetaData>, asked: &crate::short::Asked) -> Arc<ParquetMetaData> {
+        let Some(swaps) = crate::short::swaps(&footer, asked) else { return footer };
+        let kept = |held: &HashMap<Path, HeldFooter>| held.get(location).and_then(|entry| entry.views.iter().find(|(of, ..)| *of == swaps).map(|(_, view, _)| view.clone()));
+        if let Some(view) = kept(&self.held.lock().expect("footer cache")) {
+            return view;
+        }
+        let Ok(view) = crate::short::view(&footer, &swaps) else { return footer };
+        // What it takes beside the footer: all it says of the row groups
+        // a second time. Where the pages are is the footer's own.
+        let bytes = view.memory_size();
+        let view = Arc::new(view);
+        let mut held = self.held.lock().expect("footer cache");
+        // Kept beside the footer it was made of, while that is held.
+        if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|whole| Arc::ptr_eq(whole, &footer))) {
+            if let Some((_, first, _)) = entry.views.iter().find(|(of, ..)| *of == swaps) {
+                return first.clone();
+            }
+            entry.views.insert(0, (swaps, view.clone(), bytes));
+            entry.views.truncate(VIEWS_KEPT);
+        }
+        view
     }
 
     /// Ask for a footer that will be wanted shortly, and do not wait for it.
@@ -570,7 +612,10 @@ impl ParquetFileReaderFactory for Factory {
             }),
             taken: None,
         });
-        Ok(Box::new(Reader { store: self.store.clone(), location: file.object_meta.location.clone(), size: file.object_meta.size, footers: self.footers.clone(), admission }))
+        // What the scan reads of its maps of attributes by key alone,
+        // where it said so ([`crate::short::ByKey`]).
+        let asked = file.extension::<Arc<crate::short::Asked>>().cloned();
+        Ok(Box::new(Reader { store: self.store.clone(), location: file.object_meta.location.clone(), size: file.object_meta.size, footers: self.footers.clone(), admission, asked }))
     }
 }
 
@@ -581,6 +626,8 @@ struct Reader {
     footers: Arc<Footers>,
     /// With room to wait for: see [`ScanRoom`].
     admission: Option<Admission>,
+    /// The maps of attributes the scan reads by key alone, with the keys.
+    asked: Option<Arc<crate::short::Asked>>,
 }
 
 /// What a file's reader waits for before it reads, and holds until it is
@@ -599,8 +646,13 @@ impl Reader {
     /// time anything of them is fetched. They are read one after another,
     /// so the room is what the one that holds the most takes, taken once.
     async fn admit(&mut self) -> Result<()> {
-        let Some(admission) = self.admission.as_mut().filter(|admission| admission.taken.is_none()) else { return Ok(()) };
-        let footer = self.footers.get(self.store.as_ref(), &self.location, self.size).await?;
+        if !self.admission.as_ref().is_some_and(|admission| admission.taken.is_none()) {
+            return Ok(());
+        }
+        // As it is read: a map read from a file's copy of its short
+        // entries holds what the copy does, not what the map does.
+        let footer = self.footer().await?;
+        let Some(admission) = self.admission.as_mut() else { return Ok(()) };
         let columns = admission.columns.as_deref();
         let most = match &admission.reads {
             Some(reads) => reads.iter().map(|&(row_group, chosen)| held_reading(&footer, row_group, chosen, columns)).max(),
@@ -608,6 +660,15 @@ impl Reader {
         };
         admission.taken = Some(admission.room.take(most.unwrap_or(0)).await);
         Ok(())
+    }
+
+    /// The file's footer as this scan reads it ([`Footers::by_key`]).
+    async fn footer(&self) -> Result<Arc<ParquetMetaData>> {
+        let footer = self.footers.get(self.store.as_ref(), &self.location, self.size).await?;
+        Ok(match &self.asked {
+            Some(asked) => self.footers.by_key(&self.location, footer, asked),
+            None => footer,
+        })
     }
 }
 
@@ -660,7 +721,7 @@ impl AsyncFileReader for Reader {
     }
 
     fn get_metadata<'a>(&'a mut self, _options: Option<&'a ArrowReaderOptions>) -> BoxFuture<'a, Result<Arc<ParquetMetaData>>> {
-        async move { self.footers.get(self.store.as_ref(), &self.location, self.size).await }.boxed()
+        async move { self.footer().await }.boxed()
     }
 }
 
@@ -937,6 +998,7 @@ mod tests {
             size: bytes.len() as u64,
             footers: footers.clone(),
             admission: Some(Admission { room: room.clone(), columns: None, reads: Some(vec![(row_group, None)]), taken: None }),
+            asked: None,
         };
         let mut first = reader(0);
         assert_eq!(room.held(), 0, "nothing is taken until something is fetched");
@@ -955,7 +1017,7 @@ mod tests {
         drop(second);
         assert_eq!(room.held(), 0);
         // A reader with no room to wait for reads at once.
-        let mut free = Reader { store: store.clone(), location: path.clone(), size: bytes.len() as u64, footers: footers.clone(), admission: None };
+        let mut free = Reader { store: store.clone(), location: path.clone(), size: bytes.len() as u64, footers: footers.clone(), admission: None, asked: None };
         let held = room.take(1).await;
         assert_eq!(free.get_bytes(4..40).await.unwrap(), fetched[0]);
         drop(held);
@@ -969,7 +1031,7 @@ mod tests {
         let path = Path::from("data/a.parquet");
         store.put(&path, PutPayload::from(bytes.clone())).await.unwrap();
         let gets = || reads.gets.load(Relaxed);
-        let reader = |footers: &Arc<Footers>| Reader { store: store.clone(), location: path.clone(), size: bytes.len() as u64, footers: footers.clone(), admission: None };
+        let reader = |footers: &Arc<Footers>| Reader { store: store.clone(), location: path.clone(), size: bytes.len() as u64, footers: footers.clone(), admission: None, asked: None };
         // Ranges of up to a hundred bytes are kept: a longer one is read
         // from the store each time, alone or among others. (The two are
         // near enough to come in one request.)

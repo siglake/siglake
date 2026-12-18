@@ -258,7 +258,9 @@ impl ColumnStats {
         for (g, group) in meta.row_groups().iter().enumerate() {
             for chunk in group.columns() {
                 let info = chunk.column_descr().self_type().get_basic_info();
-                if !info.has_id() {
+                // Nor is anything said of a file's copy of its short
+                // attributes, which is no column of the table.
+                if !info.has_id() || info.id() >= crate::batch::SHORT_FIELD_IDS {
                     continue;
                 }
                 let c = columns.entry(info.id()).or_default();

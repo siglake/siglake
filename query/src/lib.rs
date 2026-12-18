@@ -24,6 +24,7 @@ pub mod parquet_io;
 pub mod program;
 pub mod provider;
 pub mod server;
+pub mod short;
 pub mod store;
 pub mod text;
 pub mod udf;
@@ -951,13 +952,17 @@ impl Engine {
                 0 => env,
                 _ => env.with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)),
             };
-            // As `SessionContext::new_with_config_rt` makes it, with one rule
-            // more, the last a plan is made by: joins give their thread back,
-            // and what hands on rows it holds is counted ([`paced`]).
+            // As `SessionContext::new_with_config_rt` makes it, with two
+            // rules more. After DataFusion's own, one that tells each scan
+            // which maps of attributes it reads by key alone
+            // ([`short::ByKey`]). Then the last a plan is made by: joins give
+            // their thread back, and what hands on rows it holds is counted
+            // ([`paced`]).
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
                 .with_default_features()
+                .with_physical_optimizer_rule(Arc::new(short::ByKey))
                 .with_physical_optimizer_rule(Arc::new(paced::PacedJoins))
                 .build();
             SessionContext::new_with_state(state)
