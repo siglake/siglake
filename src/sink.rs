@@ -353,11 +353,15 @@ struct Known {
     /// then. `None`: the last go at it ended with the name holding what
     /// was asked, or a later writing.
     failing: Option<Failing>,
+    /// A writing of this version was sent and not answered in the time
+    /// given: it may land yet, and where the name is found holding that
+    /// version, it has, and the writing is this handle's own.
+    adrift: Option<u64>,
 }
 
 impl Default for Known {
     fn default() -> Known {
-        Known { last: None, there: None, rank: None, gone: None, mine: None, look: true, failing: None }
+        Known { last: None, there: None, rank: None, gone: None, mine: None, look: true, failing: None, adrift: None }
     }
 }
 
@@ -576,6 +580,12 @@ fn anothers(err: &object_store::Error) -> bool {
     matches!(err, object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })
 }
 
+/// Whether `err` is this module's own, for a request the store did not
+/// answer in the time given ([`within`]).
+fn unanswered(err: &object_store::Error) -> bool {
+    matches!(err, object_store::Error::Generic { store: "rewrite", source } if source.to_string().starts_with("no answer"))
+}
+
 /// Whether two sightings of a name are of one writing of it: by the
 /// store's generation where it gives one, else by the entity tag.
 fn same(one: &UpdateVersion, other: &UpdateVersion) -> bool {
@@ -714,11 +724,18 @@ impl Rewrites {
                 match read {
                     None => (known.there, known.rank) = (None, None),
                     Some(seen) => {
+                        // Whose it is, where the writing and whoever asks both say: this table's, or one's that was at this place before it.
+                        let this_tables = seen.table.zip(asked.version.table).map(|(theirs, ours)| theirs == ours);
+                        // A writing of this handle's that was not answered in time, landed after all: its own.
+                        if known.adrift.is_some() && known.adrift == seen.rank && this_tables != Some(false) {
+                            known.mine = Some(seen.version.clone());
+                        }
+                        if known.adrift.is_some_and(|adrift| seen.rank.is_some_and(|holds| holds >= adrift)) {
+                            known.adrift = None;
+                        }
                         let own = known.mine.as_ref().is_some_and(|mine| same(mine, &seen.version));
                         met = known.mine.is_some() && !own;
                         (known.there, known.rank, known.gone) = (Some(seen.version), seen.rank, None);
-                        // Whose it is, where the writing and whoever asks both say: this table's, or one's that was at this place before it.
-                        let this_tables = seen.table.zip(asked.version.table).map(|(theirs, ours)| theirs == ours);
                         let as_new = match known.rank {
                             // Another table's, left here: written over, or taken away, whatever version it is of.
                             _ if this_tables == Some(false) => false,
@@ -788,6 +805,7 @@ impl Rewrites {
                     let said = version.version.is_some() || version.e_tag.is_some();
                     (known.last, known.look) = (Some(Moment::now()), met || !said);
                     (known.there, known.mine, known.rank, known.gone) = (Some(version.clone()), Some(version), Some(asked.version.of), None);
+                    known.adrift = None;
                     return Ok(());
                 }
                 Err(err) if anothers(&err) => {
@@ -798,6 +816,9 @@ impl Rewrites {
                 Err(err) => {
                     if too_many(&err) {
                         COUNTED.refused_for_too_many.fetch_add(1, Relaxed);
+                    }
+                    if unanswered(&err) {
+                        known.adrift = Some(asked.version.of);
                     }
                     (known.last, known.look) = (Some(Moment::now()), true);
                     return Err(err);
@@ -1228,7 +1249,7 @@ impl Rewrites {
                 let said = version.version.is_some() || version.e_tag.is_some();
                 (known.last, known.look) = (Some(Moment::now()), !said);
                 (known.there, known.mine, known.rank, known.gone) = (Some(version.clone()), Some(version), Some(asked.version.of), None);
-                known.failing = None;
+                (known.failing, known.adrift) = (None, None);
                 return Ok(());
             }
             // Not answered in time: the request may land yet, and the task finds out.
@@ -1252,7 +1273,7 @@ impl Rewrites {
             }
             None => {
                 COUNTED.late.fetch_add(1, Relaxed);
-                known.last = Some(Moment::now());
+                (known.last, known.adrift) = (Some(Moment::now()), Some(asked.version.of));
                 known.failed(format!("no answer within {REWRITE_AT_ONCE:?}"));
                 true
             }
@@ -1720,6 +1741,12 @@ mod tests {
         never: std::sync::atomic::AtomicBool,
         /// How many milliseconds a read takes.
         get_ms: AtomicU64,
+        /// How many of the next reads fail.
+        get_fails: AtomicU64,
+        /// After each of the next reads, as many as these, another
+        /// program's writing of that version has landed before whatever
+        /// is sent next.
+        rivals: Mutex<std::collections::VecDeque<u64>>,
     }
 
     impl std::fmt::Display for Told {
@@ -1766,7 +1793,16 @@ mod tests {
                 0 => {}
                 ms => tokio::time::sleep(Duration::from_millis(ms)).await,
             }
-            self.inner.get_opts(location, options).await
+            if self.get_fails.try_update(Relaxed, Relaxed, |fails| fails.checked_sub(1)).is_ok() {
+                return Err(object_store::Error::Generic { store: "told", source: "Server returned non-2xx status code: 503 Service Unavailable".into() });
+            }
+            let read = self.inner.get_opts(location, options).await;
+            let rival = self.rivals.lock().unwrap().pop_front();
+            if let Some(version) = rival {
+                let says = put_options(PutMode::Overwrite, &Version { of: version, table: None, read: number, has });
+                self.inner.put_opts(location, PutPayload::from(Bytes::from(version.to_string())), says).await?;
+            }
+            read
         }
 
         fn delete_stream(&self, locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
@@ -1794,7 +1830,7 @@ mod tests {
     }
 
     fn told(over: &Arc<dyn ObjectStore>) -> Arc<Told> {
-        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0) })
+        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0), get_fails: AtomicU64::new(0), rivals: Mutex::new(Default::default()) })
     }
 
     /// A handle on the table in the store under `by` that writes such
@@ -2214,6 +2250,412 @@ mod tests {
         one_shot_on(&paused(), async { write(&store, &key, 1).await.unwrap() });
         assert_eq!(paused().block_on(held(&over, &key)), Some(1));
         assert_eq!(rewrites_counted().left - before.left, 1);
+    }
+
+    /// What a table says when it is asked whether it has a version: yes
+    /// (0), an error (1), or nothing for an hour (2). The tests go one at a
+    /// time.
+    static TABLE_SAYS: AtomicU64 = AtomicU64::new(0);
+
+    fn has_as_told(_: Store, _: u64) -> BoxFuture<'static, Result<bool>> {
+        Box::pin(async {
+            match TABLE_SAYS.load(Relaxed) {
+                0 => Ok(true),
+                1 => Err(anyhow::anyhow!("the table could not be asked")),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    Ok(true)
+                }
+            }
+        })
+    }
+
+    /// Until `store` has no task left sending a write that was put off.
+    async fn sent(store: &Store) {
+        while store.again.as_ref().unwrap().tasks.load(Relaxed) > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// A read of the name that fails, or that the store does not answer in
+    /// time, leaves the write owed: it is sent again at the pace, and is
+    /// there when the store answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_fails_or_is_not_answered_leaves_the_write_owed() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key) = (handle(&by), hint());
+        let before = rewrites_counted();
+        // A handle's first write of a name begins with a read: it fails twice.
+        by.get_fails.store(2, Relaxed);
+        write(&store, &key, 1).await.unwrap();
+        let began = Moment::now();
+        sent(&store).await;
+        assert_eq!((held(&over, &key).await, by.gets.load(Relaxed), by.puts.load(Relaxed)), (Some(1), 3, 1));
+        assert!(began.elapsed() >= 2 * REWRITES_APART && began.elapsed() < 3 * REWRITES_APART, "{:?}", began.elapsed());
+        assert_eq!(rewrites_counted().sent_again - before.sent_again, 2);
+        // Another's writing is met, so the next begins with a read: which is not answered within an answer's time.
+        over.put(&key, PutPayload::from(Bytes::from_static(b"2"))).await.unwrap();
+        apart().await;
+        write(&store, &key, 3).await.unwrap();
+        settling(async {}).await;
+        by.get_ms.store(3 * REWRITE_ANSWER.as_millis() as u64, Relaxed);
+        apart().await;
+        write(&store, &key, 4).await.unwrap();
+        tokio::time::sleep(REWRITE_ANSWER + REWRITES_APART / 2).await;
+        assert_eq!(held(&over, &key).await, Some(3));
+        by.get_ms.store(0, Relaxed);
+        sent(&store).await;
+        assert_eq!((held(&over, &key).await, rewrites_counted().given_up - before.given_up), (Some(4), 0));
+    }
+
+    /// The table cannot be asked whether it has the later version a name
+    /// was found holding, or does not answer: the write is owed, and is
+    /// done with when the table says.
+    #[tokio::test(start_paused = true)]
+    async fn the_table_not_saying_whether_it_has_a_version_leaves_the_write_owed() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let key = hint();
+        // A later version there, that does not say whose it is.
+        over.put(&key, PutPayload::from(Bytes::from_static(b"9"))).await.unwrap();
+        for says in [1, 2] {
+            let by = told(&over);
+            let store = handle(&by);
+            let before = rewrites_counted();
+            TABLE_SAYS.store(says, Relaxed);
+            store.rewrite(&key, Bytes::from_static(b"1"), Version { of: 1, table: None, read: number, has: has_as_told }).await.unwrap();
+            tokio::time::sleep(REWRITE_ANSWER + 2 * REWRITES_APART).await;
+            let counted = rewrites_counted();
+            assert!(counted.asked_of_the_table - before.asked_of_the_table >= 1 && counted.skipped == before.skipped, "{says}");
+            assert_eq!((held(&over, &key).await, by.puts.load(Relaxed), store.again.as_ref().unwrap().tasks.load(Relaxed)), (Some(9), 0, 1), "{says}");
+            TABLE_SAYS.store(0, Relaxed);
+            // What was asked of the table and not answered is not waited for past its time.
+            tokio::time::timeout(REWRITE_ANSWER + REWRITE_OWED_FOR, sent(&store)).await.unwrap();
+            assert_eq!((held(&over, &key).await, by.puts.load(Relaxed), rewrites_counted().skipped - before.skipped), (Some(9), 0, 1), "{says}");
+        }
+    }
+
+    /// A write sent at once, over this handle's own last, that another
+    /// program's write came before: the store refuses it, which is no
+    /// failure, and the task sends it over what is there.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_sent_at_once_that_anothers_came_before_is_sent_over_it() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let (by_one, by_other) = (told(&over), told(&over));
+        let (one, other, key) = (handle(&by_one), handle(&by_other), hint());
+        write(&one, &key, 1).await.unwrap();
+        settling(async {}).await;
+        write(&other, &key, 2).await.unwrap();
+        settling(async {}).await;
+        apart().await;
+        let before = rewrites_counted();
+        write(&one, &key, 3).await.unwrap();
+        // Refused, and with the task: not there yet.
+        let counted = rewrites_counted();
+        assert_eq!((held(&over, &key).await, counted.refused_for_anothers - before.refused_for_anothers, counted.put_off - before.put_off), (Some(2), 1, 1));
+        settling(async {}).await;
+        let counted = rewrites_counted();
+        assert_eq!((held(&over, &key).await, by_one.puts.load(Relaxed)), (Some(3), 3));
+        // No send of it had failed: it was not sent again, and nothing is behind.
+        assert_eq!((counted.sent_again - before.sent_again, counted.given_up - before.given_up), (0, 0));
+    }
+
+    /// Another program's write comes between the read and the write, twice
+    /// in one go: the go has failed, the write is owed, and it is sent
+    /// again at the pace, over what is there then.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_refused_twice_in_one_go_is_owed_and_sent_again() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key) = (handle(&by), hint());
+        let before = rewrites_counted();
+        by.rivals.lock().unwrap().extend([10, 11]);
+        write(&store, &key, 50).await.unwrap();
+        sent(&store).await;
+        let counted = rewrites_counted();
+        assert_eq!(held(&over, &key).await, Some(50));
+        assert_eq!((counted.refused_for_anothers - before.refused_for_anothers, counted.sent_again - before.sent_again), (2, 1));
+        // Three reads and three writes, the last of each a turn of the pace after.
+        assert_eq!((by.gets.load(Relaxed), by.puts.load(Relaxed)), (3, 3));
+        // And where what is there after the second is later, it is left: one write refused at once, and one by the task.
+        let anothers_writing = put_options(PutMode::Overwrite, &Version { of: 52, table: None, read: number, has });
+        over.put_opts(&key, PutPayload::from(Bytes::from_static(b"52")), anothers_writing).await.unwrap();
+        by.rivals.lock().unwrap().extend([60, 61]);
+        apart().await;
+        write(&store, &key, 55).await.unwrap();
+        sent(&store).await;
+        assert_eq!((held(&over, &key).await, by.puts.load(Relaxed)), (Some(61), 5));
+    }
+
+    /// Two programs make a name that is not there, at once: the store takes
+    /// one, and the other writes over it or leaves it, by its version.
+    #[tokio::test(start_paused = true)]
+    async fn two_programs_that_make_a_name_at_once() {
+        let _one = one_at_a_time().lock().await;
+        for (first, second, left) in [(1, 2, 2), (2, 1, 2)] {
+            let over = memory();
+            let (by_one, by_other) = (told(&over), told(&over));
+            // Each has read the name, and found nothing, before the write of either lands: the one's first.
+            by_one.next.lock().unwrap().push_back(Next::Late(Duration::from_millis(20)));
+            by_other.next.lock().unwrap().push_back(Next::Late(Duration::from_millis(25)));
+            let (one, other, key) = (handle(&by_one), handle(&by_other), hint());
+            let before = rewrites_counted();
+            write(&one, &key, first).await.unwrap();
+            write(&other, &key, second).await.unwrap();
+            settling(async {}).await;
+            assert_eq!(held(&over, &key).await, Some(left));
+            let counted = rewrites_counted();
+            assert_eq!(counted.refused_for_anothers - before.refused_for_anothers, 1);
+            assert_eq!((by_one.puts.load(Relaxed), by_other.puts.load(Relaxed)), (1, if second > first { 2 } else { 1 }));
+        }
+    }
+
+    /// A name deleted from under a handle that knew its own writing to be
+    /// there is made again by the next write.
+    #[tokio::test(start_paused = true)]
+    async fn a_name_deleted_under_a_handle_is_made_again() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key) = (handle(&by), hint());
+        write(&store, &key, 1).await.unwrap();
+        settling(async {}).await;
+        over.delete(&key).await.unwrap();
+        apart().await;
+        let before = rewrites_counted();
+        write(&store, &key, 2).await.unwrap();
+        settling(async {}).await;
+        assert_eq!((held(&over, &key).await, rewrites_counted().refused_for_anothers - before.refused_for_anothers), (Some(2), 1));
+        // Its own again: the next is one request.
+        apart().await;
+        let requests = (by.gets.load(Relaxed), by.puts.load(Relaxed));
+        write(&store, &key, 3).await.unwrap();
+        assert_eq!((held(&over, &key).await, by.gets.load(Relaxed), by.puts.load(Relaxed)), (Some(3), requests.0, requests.1 + 1));
+    }
+
+    /// A write that its commit gave up waiting for, and that lands before
+    /// the task looks: the name holds this handle's own writing, and the
+    /// writes after it are one request each, as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_given_up_by_its_commit_that_lands_is_the_handles_own() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key) = (handle(&by), hint());
+        write(&store, &key, 1).await.unwrap();
+        settling(async {}).await;
+        apart().await;
+        let before = (rewrites_counted(), by.gets.load(Relaxed), by.puts.load(Relaxed));
+        // It lands 20 ms after the commit stopped waiting, long before the name's next time.
+        by.next.lock().unwrap().push_back(Next::Late(REWRITE_AT_ONCE + Duration::from_millis(20)));
+        write(&store, &key, 2).await.unwrap();
+        assert_eq!(held(&over, &key).await, Some(1));
+        settling(async {}).await;
+        // One read told the task so, and nothing was written again.
+        let counted = rewrites_counted();
+        assert_eq!((held(&over, &key).await, by.gets.load(Relaxed) - before.1, by.puts.load(Relaxed) - before.2), (Some(2), 1, 1));
+        assert_eq!((counted.late - before.0.late, counted.skipped - before.0.skipped), (1, 1));
+        for version in 3..=5 {
+            apart().await;
+            write(&store, &key, version).await.unwrap();
+            assert_eq!(held(&over, &key).await, Some(version));
+        }
+        assert_eq!((by.gets.load(Relaxed) - before.1, by.puts.load(Relaxed) - before.2), (1, 4));
+    }
+
+    /// Three programs write one table, their writes of the name asked for
+    /// in the order of their commits and in others, at every pace. Read as
+    /// often as every five milliseconds, the name never goes from a version
+    /// to an earlier one, and when they have done it says the newest.
+    #[tokio::test(start_paused = true)]
+    async fn three_programs_never_take_a_name_back() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let (key, table) = (hint(), uuid::Uuid::now_v7());
+        let bys: Vec<Arc<Told>> = (0..3).map(|_| told(&over)).collect();
+        let stores: Vec<Store> = bys.iter().map(handle).collect();
+        let watch = {
+            let (over, key) = (over.clone(), key.clone());
+            tokio::spawn(async move {
+                let (mut newest, mut readings) = (0, 0u64);
+                loop {
+                    if let Some(version) = held(&over, &key).await {
+                        assert!(version >= newest, "{version} after {newest}, at reading {readings}");
+                        newest = version;
+                    }
+                    readings += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        };
+        let mut version = 0;
+        for round in 0..120u64 {
+            // A read takes each a different while, so that reads and writes of the three fall between one another.
+            for (by, ms) in bys.iter().zip([3 + round % 7, 1 + round % 11, 5 + round % 3]) {
+                by.get_ms.store(ms, Relaxed);
+            }
+            // Three versions, one committed by each; their names asked for in this order.
+            let order = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [2, 0, 1]][(round % 4) as usize];
+            for who in order {
+                let of = Version { of: version + 1 + who as u64, table: Some(table), read: number, has: has_not };
+                stores[who].rewrite(&key, Bytes::from(of.of.to_string()), of).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(round % 5)).await;
+            }
+            version += 3;
+            tokio::time::sleep(Duration::from_millis(round * 37 % 400)).await;
+        }
+        rewrites_settled().await;
+        assert_eq!(held(&over, &key).await, Some(version));
+        watch.abort();
+        assert!(watch.await.unwrap_err().is_cancelled());
+        // They met one another, and none read a name's bytes or asked the table for it.
+        let met: u64 = bys.iter().map(|by| by.bodies.load(Relaxed)).sum();
+        assert_eq!(met, 0);
+    }
+
+    /// One writing of a name is told from another by the store's
+    /// generation where it gives one, as Google Cloud Storage does, and by
+    /// the entity tag where it gives none.
+    #[test]
+    fn a_generation_tells_one_writing_from_another() {
+        let seen = |version: Option<&str>, e_tag: Option<&str>| UpdateVersion { version: version.map(str::to_string), e_tag: e_tag.map(str::to_string) };
+        assert!(same(&seen(Some("7"), Some("a")), &seen(Some("7"), Some("b"))));
+        assert!(!same(&seen(Some("7"), Some("a")), &seen(Some("8"), Some("a"))));
+        assert!(same(&seen(None, Some("a")), &seen(None, Some("a"))));
+        assert!(!same(&seen(None, Some("a")), &seen(None, Some("b"))));
+        // A generation on one side alone: the tags say.
+        assert!(same(&seen(Some("7"), Some("a")), &seen(None, Some("a"))));
+        assert!(!same(&seen(None, None), &seen(None, None)));
+    }
+
+    /// In S3 such a name is written as any object is, as in a directory.
+    #[test]
+    fn a_table_in_s3_writes_such_names_as_any_object() {
+        let store = Store::open(&"s3://bucket/runs/t1".parse().unwrap(), "us-west-2").unwrap().unwrap();
+        assert_eq!(store.url, "s3://bucket/runs/t1");
+        assert!(store.again.is_none());
+    }
+
+    /// What this module takes from the store's own client, with the client
+    /// itself answered by a server here: that a refusal for there being
+    /// too many is told by its words, that a write refused on its condition
+    /// is told from other failures whether it was to make the name or to
+    /// come over a writing, that a write carries its condition and what it
+    /// says of itself, and that a head gives the generation and what the
+    /// writing says.
+    #[tokio::test]
+    async fn the_stores_own_client_says_what_is_read_from_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // What the server answers each request with, in turn, and what it was sent.
+        let answers: Arc<Mutex<std::collections::VecDeque<&'static str>>> = Arc::new(Mutex::new(Default::default()));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let server = {
+            let (answers, requests) = (answers.clone(), requests.clone());
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (answers, requests) = (answers.clone(), requests.clone());
+                    tokio::spawn(async move {
+                        let mut read = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            // A request's head, and as many bytes after it as it says.
+                            let head = loop {
+                                if let Some(at) = read.windows(4).position(|four| four == b"\r\n\r\n") {
+                                    break at + 4;
+                                }
+                                match socket.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => read.extend_from_slice(&buf[..n]),
+                                }
+                            };
+                            let said = String::from_utf8_lossy(&read[..head]).to_lowercase();
+                            let length: usize = said.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|length| length.trim().parse().ok()).unwrap_or(0);
+                            while read.len() < head + length {
+                                match socket.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => read.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            read.drain(..head + length);
+                            requests.lock().unwrap().push(said);
+                            let answer = answers.lock().unwrap().pop_front().unwrap_or("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
+                            if socket.write_all(answer.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+        let key = format!(r#"{{"private_key": "none", "private_key_id": "none", "client_email": "none", "disable_oauth": true, "gcs_base_url": "http://127.0.0.1:{port}"}}"#);
+        let client: Arc<dyn ObjectStore> = Arc::new(
+            GoogleCloudStorageBuilder::new()
+                .with_bucket_name("bucket")
+                .with_service_account_key(key)
+                .with_retry(RetryConfig { max_retries: 0, ..Default::default() })
+                .with_client_options(ClientOptions::new().with_allow_http(true))
+                .build()
+                .unwrap(),
+        );
+        let name = StorePath::from("table/metadata/version-hint.text");
+        let of = Version { of: 3, table: Some(uuid::Uuid::from_u128(7)), read: number, has };
+        let over = |generation: &str| PutMode::Update(UpdateVersion { e_tag: None, version: Some(generation.to_string()) });
+        let put = |mode: PutMode| client.put_opts(&name, PutPayload::from(Bytes::from_static(b"3")), put_options(mode, &of));
+        let refuses = |status: &'static str| answers.lock().unwrap().push_back(status);
+
+        refuses("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\n\r\nrate");
+        let err = put(over("12")).await.unwrap_err();
+        assert!(too_many(&err) && !anothers(&err), "{err}");
+        refuses("HTTP/1.1 412 Precondition Failed\r\ncontent-length: 0\r\n\r\n");
+        let err = put(over("12")).await.unwrap_err();
+        assert!(anothers(&err) && !too_many(&err), "{err:?}");
+        refuses("HTTP/1.1 412 Precondition Failed\r\ncontent-length: 0\r\n\r\n");
+        let err = put(PutMode::Create).await.unwrap_err();
+        assert!(anothers(&err) && !too_many(&err), "{err:?}");
+        refuses("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
+        let err = put(over("12")).await.unwrap_err();
+        assert!(!anothers(&err) && !too_many(&err) && !unanswered(&err), "{err:?}");
+        // Taken: the generation it was given is what the next is to come over.
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"abc\"\r\nx-goog-generation: 13\r\n\r\n");
+        let taken = UpdateVersion::from(put(over("12")).await.unwrap());
+        assert_eq!(taken.version.as_deref(), Some("13"));
+        {
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 5);
+            for (request, condition) in sent.iter().zip(["12", "12", "0", "12", "12"]) {
+                assert!(request.starts_with("put /bucket/table%2fmetadata%2fversion%2dhint%2etext "), "{request}");
+                assert!(request.contains(&format!("x-goog-if-generation-match: {condition}\r\n")), "{request}");
+                assert!(request.contains("x-goog-meta-siglake-version: 3\r\n"), "{request}");
+                assert!(request.contains("x-goog-meta-siglake-table: 00000000-0000-0000-0000-000000000007\r\n"), "{request}");
+            }
+        }
+        // A head says which writing, and what the writing says of itself: no bytes are asked for.
+        let rewrites = Rewrites::new(client.clone());
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 2\r\netag: \"abc\"\r\nlast-modified: Fri, 18 Dec 2026 21:00:00 GMT\r\nx-goog-generation: 13\r\nx-goog-meta-siglake-version: 41\r\nx-goog-meta-siglake-table: 00000000-0000-0000-0000-000000000007\r\n\r\n");
+        let seen = rewrites.read(&name, number).await.unwrap().unwrap();
+        assert_eq!((seen.version.version.as_deref(), seen.rank, seen.table), (Some("13"), Some(41), Some(uuid::Uuid::from_u128(7))));
+        assert!(requests.lock().unwrap()[5].starts_with("head /bucket/table%2fmetadata%2fversion%2dhint%2etext "));
+        // One that does not say has its bytes read.
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 2\r\netag: \"abd\"\r\nlast-modified: Fri, 18 Dec 2026 21:00:00 GMT\r\nx-goog-generation: 14\r\n\r\n");
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 2\r\netag: \"abd\"\r\nlast-modified: Fri, 18 Dec 2026 21:00:00 GMT\r\nx-goog-generation: 14\r\n\r\n40");
+        let seen = rewrites.read(&name, number).await.unwrap().unwrap();
+        assert_eq!((seen.version.version.as_deref(), seen.rank, seen.table), (Some("14"), Some(40), None));
+        // And one that is not there.
+        refuses("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        assert!(rewrites.read(&name, number).await.unwrap().is_none());
+        // Taken away, there or not.
+        refuses("HTTP/1.1 204 No Content\r\n\r\n");
+        client.delete(&name).await.unwrap();
+        refuses("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        assert!(matches!(client.delete(&name).await, Err(object_store::Error::NotFound { .. })));
+        server.abort();
     }
 
     /// A writing says on the object which version of which table it is of.

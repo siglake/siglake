@@ -3990,6 +3990,61 @@ mod tests {
         assert_eq!(named(&over), (Some(version), Some(version)));
     }
 
+    /// The two names every commit writes again, where their writes are put
+    /// off and go on a condition, as in Google Cloud Storage: with two
+    /// programs committing to one table, and a third that writes them as
+    /// S3's are written and says nothing on the object, neither name goes
+    /// back, and both say the newest version when the programs have done.
+    /// What a table that was here before left under a name is written over.
+    #[test]
+    fn two_programs_commits_leave_the_fixed_names_at_the_newest_version() {
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let over: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            let plain = Store { again: None, ..Store::putting_off(over.clone()) };
+            let names = || async {
+                let hint = read_hint(&plain).await.unwrap();
+                let list = get(&plain, &current_list_key(&plain)).await.unwrap().as_deref().and_then(list_version);
+                (hint, list)
+            };
+            // Left by a table that is gone: a hint of its five-hundredth version, with nothing on the object to say whose.
+            over.put(&plain.key("metadata/version-hint.text"), PutPayload::from(Bytes::from_static(b"500"))).await.unwrap();
+            let mut a = Table::open_or_create(Store::putting_off(over.clone()), TableOptions::default()).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            assert_eq!(names().await, (Some(1), Some(1)));
+            let mut b = Table::open_or_create(Store::putting_off(over.clone()), TableOptions::default()).await.unwrap();
+            let mut newest = (1, 1);
+            for n in 0..12u64 {
+                let table = if n % 3 == 2 { &mut b } else { &mut a };
+                table.append(&[file(n + 1)], None).await.unwrap();
+                // At every pace: two commits at once, then one after as long as a name's time, and so on.
+                tokio::time::sleep(Duration::from_millis(n % 4 * 70)).await;
+                let (hint, list) = names().await;
+                let now = (hint.unwrap(), list.unwrap());
+                assert!(now.0 >= newest.0 && now.1 >= newest.1, "{now:?} after {newest:?}");
+                newest = now;
+            }
+            crate::sink::rewrites_settled().await;
+            let version = a.version().max(b.version());
+            assert_eq!((version, names().await), (13, (Some(13), Some(13))));
+            // A program that writes the names as any object: its list says nothing on the object, and is read by its bytes.
+            let mut c = Table::open_or_create(plain.clone(), TableOptions::default()).await.unwrap();
+            c.append(&[file(20)], None).await.unwrap();
+            assert_eq!(names().await, (Some(14), Some(14)));
+            // The table has that version: the one, behind, leaves it when it writes its own list again.
+            let behind = if a.version() < b.version() { &mut a } else { &mut b };
+            assert!(behind.version() < 14);
+            assert!(behind.put_file_list().await.unwrap() > 0);
+            crate::sink::rewrites_settled().await;
+            assert_eq!(names().await, (Some(14), Some(14)));
+            // And its next commit is written over it.
+            a.append(&[file(21)], None).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            assert_eq!((a.version(), names().await), (15, (Some(15), Some(15))));
+        });
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_table_names_its_term_packs_and_a_reader_is_told() {
         let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
