@@ -234,3 +234,51 @@ fn a_profiles_file_that_is_a_link_is_written_where_the_link_leads() {
     assert_eq!(beside, [".siglake.toml.lock", "siglake.toml"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_reader_that_sends_the_asker_elsewhere_is_not_followed_and_the_token_goes_nowhere_else() {
+    for status in ["301 Moved Permanently", "302 Found", "307 Temporary Redirect", "308 Permanent Redirect"] {
+        let elsewhere = Fake::apart(vec![reply(whole("200 OK", "text/csv", "", "n\n1\n"))]);
+        let location = format!("location: {}/api/v1/sql\r\n", elsewhere.url());
+        let first = Fake::apart(vec![reply(whole(status, "text/html", &location, "<a href=\"elsewhere\">moved</a>"))]);
+        let mut command = siglake(&["sql", "select 1", "--format", "csv", "--endpoint", &first.url(), "--errors", "json"]);
+        command.env("SIGLAKE_TOKEN", TOKEN);
+        let ran = ran(command, WAIT);
+        assert_eq!((ran.code, ran.failure()["kind"].as_str(), ran.failure()["status"].as_u64()), (Some(15), Some("reply"), status[..3].parse().ok()), "{status}: {ran:?}");
+        assert_eq!(first.requests().len(), 1, "{status}: asked once");
+        assert!(first.requests()[0].to_lowercase().contains("authorization: bearer sk-test-"), "{status}");
+        assert_eq!(elsewhere.taken(), 0, "{status}: and nothing went where it pointed, the token least of all");
+        assert!(!ran.err.contains(TOKEN) && ran.out.is_empty(), "{status}: {ran:?}");
+    }
+}
+
+#[test]
+fn a_token_that_is_refused_is_in_nothing_the_command_says() {
+    for (status, kind, words) in [("401 Unauthorized", "token", "no token this reader knows"), ("403 Forbidden", "token", "the token is not for workspace acme")] {
+        let refusal = whole(status, "application/json", "", &serde_json::json!({"error": words, "kind": kind}).to_string());
+        for command in [vec!["sql", "select 1"], vec!["tables"], vec!["describe", "acme.logs"], vec!["explain", "select 1"]] {
+            for errors in ["json", "text"] {
+                let fake = Fake::apart(vec![reply(refusal.clone()), reply(refusal.clone())]);
+                let mut asked = siglake(&[&command[..], &["--endpoint", &fake.url(), "--errors", errors]].concat());
+                asked.env("SIGLAKE_TOKEN", TOKEN);
+                let ran = ran(asked, WAIT);
+                assert_eq!(ran.code, Some(4), "{status} {command:?}: {ran:?}");
+                assert!(ran.err.contains(words), "{status} {command:?}: the reader's words are said: {}", ran.err);
+                assert!(!ran.err.contains(TOKEN) && !ran.out().contains(TOKEN), "{status} {command:?} {errors}: {ran:?}");
+                assert!(fake.requests()[0].contains(TOKEN), "it was sent");
+            }
+        }
+        // And status, which says where it asks and with what, says the token to nobody.
+        for more in [vec![], vec!["--json"]] {
+            let ready = reply(whole("200 OK", "text/plain", "", "ok"));
+            let metrics = reply(whole("200 OK", "text/plain", "", "siglake_query_build_info{version=\"1.0.1\"} 1\n"));
+            let fake = Fake::apart(vec![ready, metrics, reply(refusal.clone())]);
+            let mut asked = siglake(&[&["status", "--endpoint", &fake.url(), "--errors", "json"], &more[..]].concat());
+            asked.env("SIGLAKE_TOKEN", TOKEN);
+            let ran = ran(asked, WAIT);
+            assert_eq!(ran.code, Some(4), "{status}: {ran:?}");
+            assert!(!ran.err.contains(TOKEN) && !ran.out().contains(TOKEN), "{status} {more:?}: {ran:?}");
+            assert!(ran.out().contains(words), "{}", ran.out());
+        }
+    }
+}

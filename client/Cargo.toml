@@ -39,6 +39,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 toml = "1"
 unicode-width = "0.2"
 
+[dev-dependencies]
+# Certificates for the tests of TLS, made anew by each run: no key is kept in the tree.
+rcgen = "0.13"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
