@@ -290,6 +290,10 @@ enum Asks {
     Another,
 }
 
+/// What is said of a question when a task that worked on it ended without
+/// its result, as one that panicked does: why is in the reader's log.
+pub const TASK_ENDED: &str = "a part of the reader's work on the question ended without its result, by a fault of the reader's own: the reader's log says what";
+
 /// What is said of a question its asker's token is not for.
 pub const NOT_FOR: &str = "the token is not for asking of every workspace the question names";
 
@@ -478,6 +482,13 @@ impl Unanswered {
         if causes().any(|cause| cause.is::<NotFor>()) {
             return Unanswered::NotFor;
         }
+        // A task that ended without its result, as one that panicked does:
+        // what it says of itself is the panic's own words, which are the
+        // reader's to read and not the asker's.
+        if matches!(err.find_root(), E::ExecutionJoin(..)) || causes().any(|cause| cause.is::<tokio::task::JoinError>()) {
+            eprintln!("a question failed by a fault of the reader's own: {said}");
+            return Unanswered::Failed(anyhow::Error::msg(TASK_ENDED));
+        }
         if causes().any(|cause| cause.is::<siglake::catalog::Away>()) {
             return Unanswered::Away(said);
         }
@@ -518,6 +529,10 @@ impl Unanswered {
     /// A failure that is not DataFusion's: the reader's or the store's,
     /// unless it is the catalog that could not be reached.
     pub(crate) fn failed(err: anyhow::Error) -> Unanswered {
+        if err.chain().any(|cause| cause.is::<tokio::task::JoinError>()) {
+            eprintln!("a question failed by a fault of the reader's own: {err:#}");
+            return Unanswered::Failed(anyhow::Error::msg(TASK_ENDED));
+        }
         match siglake::catalog::away(&err) {
             true => Unanswered::Away(err),
             false if err.chain().any(|cause| cause.is::<held::NoRoom>()) => Unanswered::Memory(err),

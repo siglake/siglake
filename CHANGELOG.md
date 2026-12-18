@@ -349,6 +349,11 @@
   as a whole one does, and 1.0.0 sent it. It is answered a line of JSON
   at a time, as a Parquet file, or whole. A proxy that speaks HTTP/1.0
   upstream is to be set to 1.1.
+- **A fault of the reader's own is told in the reader's words.** A task
+  that ended without its result, as one that panicked does, was told to
+  the asker as it describes itself, the panic's own text with it; that
+  text is now in the reader's log, and the asker is told that the reader
+  failed (500, of the kind `failed`).
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the

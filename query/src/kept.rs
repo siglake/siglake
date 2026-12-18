@@ -575,6 +575,25 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_task_that_ended_without_its_result_is_told_in_the_readers_words() {
+        const SECRET: &str = "the salary in row 4 is 7000";
+        let panicked = || async { tokio::spawn(async { panic!("{SECRET}") }).await.expect_err("the task panicked") };
+        assert!(panicked().await.to_string().contains(SECRET));
+        // As DataFusion hands it on, alone and under what else it says of it,
+        let of = Unanswered::of(datafusion::error::DataFusionError::External(Box::new(panicked().await)));
+        let under = Unanswered::of(datafusion::error::DataFusionError::External(Box::new(panicked().await)).context("the sort of the rows"));
+        // and as the reader's own waiting for a task does.
+        let own = Unanswered::failed(anyhow::Error::new(panicked().await).context("the look for a later version of the table"));
+        for why in [of, under, own] {
+            assert!(matches!(why, Unanswered::Failed(_)), "{why}");
+            assert_eq!(why.to_string(), crate::TASK_ENDED);
+        }
+        // What is no such task's is said as it was.
+        let other = Unanswered::failed(anyhow::anyhow!("the file is not there"));
+        assert_eq!(other.to_string(), "the file is not there");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_question_settles_the_tables_its_plan_scans_and_no_other() {
         let dir = scratch("settles");
         let catalog = Catalog::memory();
