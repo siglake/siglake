@@ -515,6 +515,66 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_answers_stats_are_of_the_tables_its_plan_scanned_and_the_readers_own_sums_for_every_workspace() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = scratch("stats");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        made(Some(&catalog), &dir, "other.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog.clone())).unwrap();
+        let within = |of: &[&str]| Within { workspaces: Some(of.iter().map(|workspace| workspace.to_string()).collect()), ..Within::default() };
+        // The reader has read both tables.
+        for sql in ["select count(*) from acme.logs", "select count(*) from other.logs"] {
+            engine.run(sql).await.unwrap();
+        }
+        let table = |name: &str| engine.tables().into_iter().find(|(named, _)| named == name).unwrap().1;
+        let (acme, other) = (table("acme.logs"), table("other.logs"));
+        // While a question of acme's is under way, another asker's is counted: of acme's table and of the other's.
+        let meanwhile = |sql: &'static str, within: Within| {
+            let (engine, acme, other) = (&engine, &acme, &other);
+            async move {
+                let rows = engine.rows_within(sql, within).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+                acme.work.files_asked.fetch_add(3, Relaxed);
+                other.work.files_asked.fetch_add(7, Relaxed);
+                other.work.rows_to_read.fetch_add(70, Relaxed);
+                rows.stats(engine)
+            }
+        };
+        let readers_own = ["gets", "bytes", "get_wait_us", "body_wait_us", "longest_body_gap_ms"];
+        // A token for acme alone: what was read of acme's table, nothing that names another, and none of the reader's own sums.
+        for sql in ["select body from acme.logs", "select count(*) from acme.logs a join acme.logs b on a.body = b.body", "select count(*) from generate_series(1, 3)"] {
+            let stats = meanwhile(sql, within(&["acme"])).await;
+            let said = stats.as_object().unwrap();
+            assert!(!said.keys().any(|key| key.contains("other")) && !stats.to_string().contains("other"), "{sql}: {stats}");
+            assert!(readers_own.iter().all(|key| !said.contains_key(*key)) && !said.keys().any(|key| key.starts_with("longest_")), "{sql}: {stats}");
+            assert_eq!(stats["left_out"], crate::STATS_LEFT_OUT, "{sql}: {stats}");
+            assert!(said.contains_key("elapsed_ms") && said.contains_key("plan_ms") && stats["file_list"].is_boolean(), "{sql}: {stats}");
+            match sql.contains("acme.logs") {
+                true => assert_eq!(stats["acme.logs.files_asked"], 3, "{sql}: {stats}"),
+                false => assert!(!said.keys().any(|key| key.contains("acme")), "{sql}: {stats}"),
+            }
+        }
+        // A token for every workspace, and no tokens at all: the reader's own sums as before, and of tables those the plan scanned.
+        for whole in [within(&["*"]), within(&["acme", "*"]), Within::default()] {
+            let stats = meanwhile("select body from acme.logs", whole.clone()).await;
+            let said = stats.as_object().unwrap();
+            assert!(readers_own.iter().all(|key| said.contains_key(*key)) && !said.contains_key("left_out"), "{whole:?}: {stats}");
+            assert_eq!(stats["acme.logs.files_asked"], 3, "{whole:?}: {stats}");
+            assert!(!said.keys().any(|key| key.contains("other")), "{whole:?}: {stats}");
+            let both = meanwhile("select count(*) from acme.logs a join other.logs b on a.body = b.body", whole).await;
+            assert_eq!((&both["acme.logs.files_asked"], &both["other.logs.files_asked"], &both["other.logs.rows_to_read"]), (&serde_json::json!(3), &serde_json::json!(7), &serde_json::json!(70)), "{both}");
+        }
+        // A reader of one table says that table's figures by their names alone, as it did.
+        let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let one = Engine::with_catalog(&[("logs".to_string(), logs)], &Options::default(), None).unwrap();
+        let rows = one.rows_within("select body from logs", Within::default()).await.unwrap();
+        one.tables()[0].1.work.files_asked.fetch_add(5, Relaxed);
+        let stats = rows.stats(&one);
+        assert_eq!(stats["files_asked"], 5, "{stats}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn public_is_a_workspaces_name_and_default_the_readers_own() {
         let dir = scratch("public");
         let catalog = Catalog::memory();

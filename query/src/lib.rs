@@ -515,7 +515,17 @@ struct Begun {
     planned: Duration,
     /// How often it was begun again for a table that had moved on.
     again: u64,
+    /// The tables its plan scans, by the names the reader keeps them under
+    /// ([`Engine::scanned`]): what its figures say of tables is of these.
+    scanned: Vec<String>,
+    /// Whether its asker may be told what the whole reader did meanwhile:
+    /// one whose token is for every workspace, or a reader without tokens.
+    whole: bool,
 }
+
+/// What an answer's `stats` say in place of the figures left out of them
+/// (`left_out`), to an asker whose token is not for every workspace.
+pub const STATS_LEFT_OUT: &str = "what the reader asked of the store while the question ran, and its slowest lookups: they count every asker's questions, and are for a token for every workspace";
 
 /// A question answered a batch at a time: see [`Engine::rows_within`].
 pub struct Rows {
@@ -1478,7 +1488,7 @@ impl Engine {
     /// What a question's figures are counted from. Nothing of the files'
     /// contents is carried from the question before, and of their metadata
     /// no more than is allowed.
-    fn begin(&self) -> Begun {
+    fn begin(&self, within: &Within) -> Begun {
         for (_, table) in &self.tables() {
             table.indexes.work.take_longest();
             if !self.keep_data {
@@ -1491,18 +1501,45 @@ impl Engine {
         }
         self.trim_metadata();
         self.reads.take_longest_gap();
-        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0 }
+        let whole = within.workspaces.as_deref().is_none_or(|may| may.iter().any(|workspace| workspace == "*"));
+        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole }
+    }
+
+    /// The reader's tables that `plan` scans, wherever in it and in a
+    /// subquery of it as well, each once and with the name it is kept
+    /// under: the walk [`Engine::reads_within`] holds a token to.
+    fn scanned(&self, plan: &datafusion::logical_expr::LogicalPlan) -> Vec<(String, Arc<LogsTable>)> {
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        let tables = self.tables();
+        let mut scanned: Vec<(String, Arc<LogsTable>)> = Vec::new();
+        let _ = plan.apply_with_subqueries(|node| {
+            if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
+                if let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source) {
+                    if let Some(table) = provider.downcast_ref::<LogsTable>() {
+                        if let Some(kept) = tables.iter().find(|(_, kept)| std::ptr::eq(Arc::as_ptr(kept), table)) {
+                            if !scanned.iter().any(|(name, _)| *name == kept.0) {
+                                scanned.push(kept.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        scanned
     }
 
     async fn answer(&self, sql: &str, within: &Within) -> Result<Answer, Unanswered> {
         let (rows, may) = (within.rows, within.workspaces.as_deref());
-        let mut begun = self.begin();
+        let mut begun = self.begin(within);
         let started = begun.started;
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         begun.loaded = started.elapsed();
         let (columns, batches, truncated) = loop {
+            let mut scanned = Vec::new();
             let answer = async {
                 let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
+                scanned = self.scanned(frame.logical_plan());
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
@@ -1521,6 +1558,7 @@ impl Engine {
             if !moved {
                 let (columns, batches, truncated, framed, planned) = answer?;
                 (begun.framed, begun.planned) = (framed, planned);
+                begun.scanned = scanned.into_iter().map(|(name, _)| name).collect();
                 break (columns, batches, truncated);
             }
             begun.again += 1;
@@ -1536,12 +1574,14 @@ impl Engine {
     pub async fn rows_within(&self, sql: &str, within: Within) -> Result<Rows, Unanswered> {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let begin = async {
-            let mut begun = self.begin();
+            let mut begun = self.begin(&within);
             let started = begun.started;
             self.load_named(sql).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
             let (columns, plan) = loop {
                 let frame = self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?;
+                let scanned = self.scanned(frame.logical_plan());
+                begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
@@ -1569,13 +1609,16 @@ impl Engine {
 
     /// What answering a question took, from what was counted when it began.
     fn stats(&self, begun: &Begun) -> Value {
-        let Begun { before, started, loaded, framed, planned, again } = begun;
+        let Begun { before, started, loaded, framed, planned, again, scanned, whole } = begun;
         let (loaded, framed, planned, again) = (*loaded, *framed, *planned, *again);
         let elapsed = started.elapsed();
         let after = self.totals();
 
         // What changed while the query ran. With one query at a time, that is
-        // what the query did.
+        // what the query did; with others beside it, theirs is in it as
+        // well, which is why it is said only of the tables this one's plan
+        // scanned, and the reader's own sums only to an asker who may be
+        // told of every workspace.
         let delta = |path: &[&str]| -> Value {
             let get = |root: &Value| path.iter().fold(Some(root), |v, key| v?.get(key)).and_then(Value::as_u64).unwrap_or(0);
             json!(get(&after).saturating_sub(get(before)))
@@ -1591,55 +1634,69 @@ impl Engine {
         if again > 0 {
             stats.insert("answered_again".into(), json!(again));
         }
-        // Whether every table's files came from its file list.
-        stats.insert("file_list".into(), json!(self.tables().iter().all(|(_, table)| table.listed() == Some(true))));
-        stats.insert("gets".into(), delta(&["gets"]));
-        stats.insert("bytes".into(), delta(&["bytes"]));
-        // Time waiting for response headers, summed over the requests, and
-        // from there to the end of each body.
-        stats.insert("get_wait_us".into(), delta(&["get_wait_us"]));
-        stats.insert("body_wait_us".into(), delta(&["body_wait_us"]));
-        if delta(&["pace_wait_us"]) != json!(0) {
-            stats.insert("pace_wait_us".into(), delta(&["pace_wait_us"]));
-        }
-        // The longest a body stood still part way.
-        stats.insert("longest_body_gap_ms".into(), json!(self.reads.take_longest_gap() as f64 / 1e6));
-        // Each ranged read, when they are listed: its bytes, when it was
-        // sent and how long it took in microseconds, when it was sent a
-        // second time (0: it was not) and whether the second finished first.
-        let listed = self.reads.take_listed();
-        if !listed.is_empty() {
-            let first = listed.iter().map(|read| read.sent_us).min().unwrap_or(0);
-            let reads: Vec<Value> = listed.iter().map(|read| json!([read.bytes, read.sent_us - first, read.took_us, read.second_us.unwrap_or(0), read.second_won as u8])).collect();
-            stats.insert("reads".into(), json!(reads));
-        }
-        // Requests slow to answer or to finish, and reads sent a second time
-        // for it.
-        let slow = store::SLOW_MS.iter().flat_map(|limit| [format!("gets_over_{limit}ms"), format!("bodies_over_{limit}ms")]);
-        for key in slow.chain(["second_requests".to_string(), "second_requests_first".to_string(), "kept_reads".to_string(), "kept_bytes".to_string()]) {
-            let value = delta(&[&key]);
-            if value != json!(0) {
-                stats.insert(key, value);
+        // Whether the files of every table the question scanned came from
+        // its file list.
+        stats.insert("file_list".into(), json!(self.tables().iter().filter(|(name, _)| scanned.contains(name)).all(|(_, table)| table.listed() == Some(true))));
+        // What the whole reader asked of the store meanwhile, and its slowest
+        // lookups: these count every asker's questions, of whatever
+        // workspace, and are said to an asker who may be told of them all.
+        if *whole {
+            stats.insert("gets".into(), delta(&["gets"]));
+            stats.insert("bytes".into(), delta(&["bytes"]));
+            // Time waiting for response headers, summed over the requests, and
+            // from there to the end of each body.
+            stats.insert("get_wait_us".into(), delta(&["get_wait_us"]));
+            stats.insert("body_wait_us".into(), delta(&["body_wait_us"]));
+            if delta(&["pace_wait_us"]) != json!(0) {
+                stats.insert("pace_wait_us".into(), delta(&["pace_wait_us"]));
             }
-        }
-        // The slowest file's lookup, and the slowest of each of its parts.
-        let mut longest = [0u64; index::PARTS.len()];
-        for (_, table) in &self.tables() {
-            for (longest, took) in longest.iter_mut().zip(table.indexes.work.take_longest()) {
-                *longest = (*longest).max(took);
+            // The longest a body stood still part way.
+            stats.insert("longest_body_gap_ms".into(), json!(self.reads.take_longest_gap() as f64 / 1e6));
+            // Each ranged read, when they are listed: its bytes, when it was
+            // sent and how long it took in microseconds, when it was sent a
+            // second time (0: it was not) and whether the second finished first.
+            let listed = self.reads.take_listed();
+            if !listed.is_empty() {
+                let first = listed.iter().map(|read| read.sent_us).min().unwrap_or(0);
+                let reads: Vec<Value> = listed.iter().map(|read| json!([read.bytes, read.sent_us - first, read.took_us, read.second_us.unwrap_or(0), read.second_won as u8])).collect();
+                stats.insert("reads".into(), json!(reads));
             }
-        }
-        if longest[0] > 0 {
-            for (part, took) in index::PARTS.iter().zip(longest) {
-                stats.insert(format!("longest_{part}_ms"), json!(took as f64 / 1e6));
+            // Requests slow to answer or to finish, and reads sent a second time
+            // for it.
+            let slow = store::SLOW_MS.iter().flat_map(|limit| [format!("gets_over_{limit}ms"), format!("bodies_over_{limit}ms")]);
+            for key in slow.chain(["second_requests".to_string(), "second_requests_first".to_string(), "kept_reads".to_string(), "kept_bytes".to_string()]) {
+                let value = delta(&[&key]);
+                if value != json!(0) {
+                    stats.insert(key, value);
+                }
             }
+            // The slowest file's lookup, and the slowest of each of its parts.
+            let mut longest = [0u64; index::PARTS.len()];
+            for (_, table) in &self.tables() {
+                for (longest, took) in longest.iter_mut().zip(table.indexes.work.take_longest()) {
+                    *longest = (*longest).max(took);
+                }
+            }
+            if longest[0] > 0 {
+                for (part, took) in index::PARTS.iter().zip(longest) {
+                    stats.insert(format!("longest_{part}_ms"), json!(took as f64 / 1e6));
+                }
+            }
+        } else {
+            // What was listed is let go of all the same: nothing else takes it.
+            let _ = self.reads.take_listed();
+            stats.insert("left_out".into(), json!(STATS_LEFT_OUT));
         }
-        let tables = self.tables();
-        for (name, _) in &tables {
+        // Of the tables the question's plan scanned and of no other: a
+        // table of another workspace is not named here, whatever was read
+        // of it meanwhile. A reader of one table says its keys alone, as it
+        // did, to an asker who may know that it is one.
+        let alone = *whole && self.tables().len() == 1;
+        for name in scanned {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = delta(&["tables", name, key]);
                 if value != json!(0) {
-                    let key = if tables.len() == 1 { key.to_string() } else { format!("{name}.{key}") };
+                    let key = if alone { key.to_string() } else { format!("{name}.{key}") };
                     stats.insert(key, value);
                 }
             }

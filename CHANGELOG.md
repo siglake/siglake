@@ -319,6 +319,19 @@
   CSV, Arrow and Parquet, which a client sees as a transfer that failed
   (`siglake sql` ends with `incomplete`, exit 13, and leaves no file),
   and with a last line of the kind `failed` in lines of JSON.
+- **An answer's `stats` say nothing of a table the question did not
+  read.** They are what the reader counted while the question ran, and in
+  1.0.0 that was said of every table the reader had read and with the
+  reader's own sums, to whoever asked: a token for one workspace, asking
+  anything that took a while, was told the names of other workspaces'
+  tables and what other askers read of them meanwhile. The figures of
+  tables are now those of the tables the question's plan read, and
+  `file_list` is of those. The reader's own sums (`gets`, `bytes`, the
+  waits, `reads`, the counts of slow requests, `kept_*`, `longest_*`) are
+  left out for a token that is not for every workspace, whose `stats`
+  have `left_out` to say so; a token for every workspace, and a reader
+  without tokens, are told them as before. The figures are still counted
+  by the reader and not by the question.
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the

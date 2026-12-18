@@ -50,6 +50,14 @@ text. It reads no row.
   the first the question gave; without an `ORDER BY` that is any of them.
 - `stats`: what answering took. `elapsed_ms` is always there; the other
   keys say what was read of the store and may change between versions.
+  What they say of tables is of the tables the question's plan read, and
+  of no other. The figures are counted by the reader and not by the
+  question, so a question that ran beside others has their reads of the
+  same tables in its own. The reader's own sums (`gets`, `bytes`, the
+  waits, the slowest lookups) count every asker's questions of every
+  workspace: on a reader with tokens they are said to a token that may
+  ask of every workspace (`"ask": ["*"]`), and anyone else has
+  `left_out` in their place, which says so.
 
 The reader holds a whole answer in memory before it sends it, which is why
 there is a most to its rows.
