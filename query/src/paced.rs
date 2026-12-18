@@ -447,6 +447,91 @@ mod tests {
         }
     }
 
+    /// Whether the join in `plan` says that it keeps the order of the rows
+    /// it probes with, its second input's.
+    fn keeps_order(plan: &Arc<dyn ExecutionPlan>) -> Option<bool> {
+        match plan.is::<HashJoinExec>() || plan.is::<NestedLoopJoinExec>() {
+            true => Some(plan.maintains_input_order()[1]),
+            false => plan.children().into_iter().find_map(keeps_order),
+        }
+    }
+
+    /// The plan of `sql` as `ctx` makes it, in words, whether its join
+    /// keeps the order of the rows it probes with, and its rows in the
+    /// order they come.
+    async fn planned(ctx: &datafusion::prelude::SessionContext, sql: &str) -> (String, bool, RecordBatch) {
+        let plan = ctx.sql(sql).await.unwrap_or_else(|err| panic!("{sql}: {err}")).create_physical_plan().await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let rows = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+        let rows = arrow::compute::concat_batches(&plan.schema(), &rows).unwrap();
+        let words = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        let keeps = keeps_order(&plan).unwrap_or_else(|| panic!("no join in {words}"));
+        (words, keeps, rows)
+    }
+
+    /// `rows` by the values of their columns, for rows that come in no
+    /// order of their own.
+    fn in_order(rows: &RecordBatch) -> RecordBatch {
+        let by: Vec<_> = rows.columns().iter().map(|column| arrow::compute::SortColumn { values: column.clone(), options: None }).collect();
+        arrow::compute::take_record_batch(rows, &arrow::compute::lexsort_to_indices(&by, None).unwrap()).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn joins_of_every_kind_answer_row_for_row_as_the_same_plan_does_unpaced() {
+        use datafusion::execution::session_state::SessionStateBuilder;
+        // Each kind of join, what it may name of its two sides, and how many rows there are of 2000 and
+        // 3000 joined where three times the one is twice the other: a thousand pairs.
+        let kinds = [
+            ("left join", "a.value as x, b.value as y", "x, y", 2000),
+            ("right join", "a.value as x, b.value as y", "x, y", 3000),
+            ("full join", "a.value as x, b.value as y", "x, y", 4000),
+            ("left semi join", "a.value as x", "x", 1000),
+            ("left anti join", "a.value as x", "x", 1000),
+            ("right semi join", "b.value as y", "y", 1000),
+            ("right anti join", "b.value as y", "y", 2000),
+        ];
+        // By a column; by a column and a condition besides; by a condition alone.
+        let by = [
+            ("a.value * 3 = b.value * 2", "HashJoinExec", true),
+            ("a.value * 3 = b.value * 2 and (a.value + b.value) % 3 = 0", "HashJoinExec", false),
+            ("a.value + b.value < 700 and (a.value * b.value) % 5 = 1", "NestedLoopJoinExec", false),
+        ];
+        // On one stream of rows, where a plan's rows come in one order whether paced or not: as they
+        // come, and put in order. And on four streams, put in order.
+        for (streams, ordered) in [(1, false), (1, true), (4, true)] {
+            let engine = Engine::with_catalog(&[], &Options { target_partitions: streams, ..Options::default() }, None).unwrap();
+            // The same reader without the rule: every other rule, in the same order.
+            let state = engine.ctx.state();
+            let rules: Vec<_> = state.physical_optimizers().iter().filter(|rule| rule.name() != "PacedJoins").cloned().collect();
+            assert_eq!(rules.len() + 1, state.physical_optimizers().len());
+            let unpaced = datafusion::prelude::SessionContext::new_with_state(SessionStateBuilder::new_from_existing(state).with_physical_optimizer_rules(rules).build());
+            for (kind, columns, order, pairs) in kinds {
+                for (on, join, counted) in by {
+                    let sql = format!("select {columns} from generate_series(1, 2000) a {kind} generate_series(1, 3000) b on {on}{}", if ordered { format!(" order by {order}") } else { String::new() });
+                    let (plan, keeps, rows) = planned(&engine.ctx, &sql).await;
+                    let (plain, kept, same) = planned(&unpaced, &sql).await;
+                    assert_eq!(keeps, kept, "{sql}");
+                    // The same plan but for what the rule puts in: the join's second input paced, and
+                    // what holds rows counted.
+                    let without = |plan: &str| plan.lines().map(str::trim).filter(|line| !line.starts_with("PacedExec") && !line.starts_with("CooperativeExec")).map(str::to_string).collect::<Vec<_>>();
+                    assert!(plan.contains(join) && plan.lines().filter(|line| line.trim().starts_with("PacedExec")).count() == 1 && !plain.contains("PacedExec"), "{sql}:\n{plan}\n{plain}");
+                    assert_eq!(without(&plan), without(&plain), "{sql}");
+                    assert!(rows.num_rows() > 0 && (!counted || rows.num_rows() == pairs), "{sql}: {} rows", rows.num_rows());
+                    // Row for row as they come, where the question puts them in order or the join says
+                    // that it keeps the order of the rows it probes with. Where it says that it does
+                    // not (a join by a condition alone, which sets a batch of those rows against the
+                    // rows it holds; a full join by a column, which hands on a batch's rows that met
+                    // none after those that met some) the order its rows come in depends on where the
+                    // batches end, without the rule as with it: those are compared as the same rows.
+                    let (rows, same) = match ordered || keeps {
+                        true => (rows, same),
+                        false => (in_order(&rows), in_order(&same)),
+                    };
+                    assert!(rows == same, "{sql} on {streams}: {} rows paced and {} unpaced, or the same rows in another order", rows.num_rows(), same.num_rows());
+                }
+            }
+        }
+    }
+
     /// The tasks alive on this runtime, the one that asks among them.
     fn tasks() -> usize {
         tokio::runtime::Handle::current().metrics().num_alive_tasks()

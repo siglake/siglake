@@ -777,6 +777,10 @@ pub struct Endpoint {
     /// How long that work takes besides, for a test of where it is done.
     #[cfg(test)]
     diagnosing_takes: std::sync::Mutex<Duration>,
+    /// How often work begun for a request ([`Endpoint::begin`]) was given a
+    /// thread: for a test that work nobody waits for is given none.
+    #[cfg(test)]
+    work_run: Arc<AtomicU64>,
     /// How long an answer sent whole waits before it is written out, and
     /// how long after before it is said to be the reply: for a test of
     /// what happens when either is not done in time.
@@ -797,6 +801,8 @@ impl Endpoint {
             #[cfg(test)]
             diagnosing_takes: std::sync::Mutex::default(),
             #[cfg(test)]
+            work_run: Arc::default(),
+            #[cfg(test)]
             writing_takes: std::sync::Mutex::default(),
         })
     }
@@ -811,6 +817,14 @@ impl Endpoint {
         W: Future + Send + 'static,
         W::Output: Send + 'static,
     {
+        #[cfg(test)]
+        let work = {
+            let run = self.work_run.clone();
+            async move {
+                run.fetch_add(1, Relaxed);
+                work.await
+            }
+        };
         Work(match self.questions.get() {
             Some(questions) => questions.spawn(work),
             // Not served: asked as it is, on the threads of whoever asks.
@@ -1601,9 +1615,14 @@ mod tests {
     /// An endpoint served, with `threads` threads for its questions: where
     /// it listens, and the threads.
     fn served_on(threads: usize, limits: Limits) -> (SocketAddr, tokio::runtime::Runtime) {
+        served(endpoint(limits), threads)
+    }
+
+    /// `endpoint` served, its questions answered on `threads` threads.
+    fn served(endpoint: Arc<Endpoint>, threads: usize) -> (SocketAddr, tokio::runtime::Runtime) {
         let questions = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().unwrap();
         let (bound, at) = tokio::sync::oneshot::channel();
-        questions.spawn(serve_and_say(endpoint(limits), "127.0.0.1:0".parse().unwrap(), Some(bound)));
+        questions.spawn(serve_and_say(endpoint, "127.0.0.1:0".parse().unwrap(), Some(bound)));
         (at.blocking_recv().unwrap(), questions)
     }
 
@@ -1748,11 +1767,20 @@ mod tests {
         use std::io::Write;
         let (at, questions) = served_on(2, Limits::default());
         // A sum that would take hours, with no row to send until it ends; and rows that flow for hours.
-        for (accept, query) in [
-            ("application/json", "select sum(value % 7) as n from generate_series(1, 1000000000000)"),
-            ("application/x-ndjson", "select sum(value % 7) as n from generate_series(1, 1000000000000)"),
-            ("application/x-ndjson", "select value from generate_series(1, 1000000000000)"),
-        ] {
+        // In every form an answer is sent in: before the reply has begun, and with it under way.
+        let (sum, rows) = ("select sum(value % 7) as n from generate_series(1, 1000000000000)", "select value from generate_series(1, 1000000000000)");
+        let asked = [
+            ("application/json", sum),
+            ("application/x-ndjson", sum),
+            ("application/x-ndjson", rows),
+            ("text/csv", sum),
+            ("text/csv", rows),
+            ("application/vnd.apache.arrow.stream", sum),
+            ("application/vnd.apache.arrow.stream", rows),
+            ("application/vnd.apache.parquet", sum),
+            ("application/vnd.apache.parquet", rows),
+        ];
+        for (accept, query) in asked {
             let mut asker = std::net::TcpStream::connect(at).unwrap();
             asker.write_all(post(accept, &format!(r#"{{"query": "{query}"}}"#)).replace("connection: close\r\n", "").as_bytes()).unwrap();
             let began = Instant::now();
@@ -1769,7 +1797,52 @@ mod tests {
             }
         }
         let metrics = over_the_wire(at, get("/metrics"));
-        assert!(metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 3\n") && metrics.contains("siglake_query_questions_out_of_time 0\n"), "{metrics}");
+        let asked = asked.len();
+        assert!(metrics.contains(&format!("siglake_query_questions {asked}\n")) && metrics.contains(&format!("siglake_query_questions_failed {asked}\n")) && metrics.contains("siglake_query_questions_out_of_time 0\n"), "{metrics}");
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_plan_and_a_list_of_tables_whose_asker_has_gone_are_not_worked_out() {
+        use std::io::Write;
+        let endpoint = endpoint(Limits::default());
+        let (at, questions) = served(endpoint.clone(), 2);
+        let explain = |query: &str| post("application/json", &format!(r#"{{"query": "{query}"}}"#)).replace("/api/v1/sql", "/api/v1/explain");
+        let run = || endpoint.work_run.load(Relaxed);
+        // Asked by an asker that stays, each is worked out on a thread questions are answered on.
+        assert!(over_the_wire(at, explain("select 1 as one")).starts_with("HTTP/1.1 200"));
+        assert!(over_the_wire(at, get("/api/v1/tables")).starts_with("HTTP/1.1 200"));
+        assert_eq!(run(), 2);
+        // With every one of those threads taken, each waits for one;
+        let taken = every_thread_taken(&questions, 2);
+        let mut askers = Vec::new();
+        for request in [explain("select 1 as one"), get("/api/v1/tables")] {
+            let mut asker = std::net::TcpStream::connect(at).unwrap();
+            asker.write_all(request.replace("connection: close\r\n", "").as_bytes()).unwrap();
+            askers.push(asker);
+        }
+        // and the reader, which still takes requests, has taken these two.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(over_the_wire(at, get("/api/v1/version")).starts_with("HTTP/1.1 200"));
+        assert_eq!(run(), 2);
+        // Their askers go: what was begun for them is let go of with their requests,
+        drop(askers);
+        std::thread::sleep(Duration::from_millis(500));
+        // and when there are threads again it is given none.
+        drop(taken);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(run(), 2, "what was asked by an asker that went was worked out all the same");
+        // An asker that stays, asking while the threads are taken, is answered once they are not.
+        let taken = every_thread_taken(&questions, 2);
+        let mut asker = std::net::TcpStream::connect(at).unwrap();
+        asker.write_all(get("/api/v1/tables").as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(run(), 2);
+        drop(taken);
+        let mut reply = String::new();
+        asker.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        std::io::Read::read_to_string(&mut asker, &mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200") && run() == 3, "{reply}");
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 
