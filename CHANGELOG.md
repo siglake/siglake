@@ -287,7 +287,9 @@
   it is ended and its processors given back within 0.05 s. For that a
   join gives its processor up each thousandth of a second while it works
   through pairs of which none passes, which DataFusion's joins do not by
-  themselves, and what a sort, groups and a window hand on is counted as
+  themselves: no sooner than one row of the side it probes with has been
+  set against all that is held of the other, which is the least a join
+  can be handed. And what a sort, groups and a window hand on is counted as
   what is read from a table is: a window over 120 million rows in order
   ran 11 s past its time, and gives its processors back within 0.25 s.
   **What is finished first** is a step over rows held in memory that is
@@ -296,13 +298,45 @@
   columns (3 s for 200 million groups), the table a join probes (0.25 s
   for 150 million rows). Its time is told when it is over all the same
   (`scripts/reader_limits_check.sh`).
+- **An asker that reads nothing of an answer does not keep its question.**
+  An answer sent as its rows are read waits for its asker, and its
+  question's time is now watched whether the asker takes anything or not:
+  when it is over the question's place among those answered at once, its
+  memory and its reads are given back, and 30 s after that the connection
+  is closed. How a question ended is said once and counted as it was
+  said: an answer sent whole is written out within its time and counted
+  as given only if it is the reply, and an answer whose rows were all
+  read in time ends with its count of rows however late its asker takes
+  the last of it.
+- **A token is held to its workspaces by what a question's plan reads, as
+  well as by the names in its words.** Every table a plan reads, in a
+  subquery as well, must be of a workspace the token may ask of, or the
+  question is 403 with the kind `token`: asked, explained or described.
+  1.0.0 read only the words, and `public.logs` names the `logs` a reader
+  was started with, which is the default workspace's: a token for a
+  workspace named `public` was answered it.
+- **What a reader says of itself at length is for a token for every
+  workspace**, on a reader that has tokens: `/stats`, `/held`, `/heap`
+  and `/heap/allocator` name every workspace's tables, and are 401 or 403
+  as a question is without `"ask": ["*"]`. `/readyz`, `/metrics` and
+  `/api/v1/version` stay open, and without tokens all of them are.
+  `/held` and the two of the heap are worked out on a thread of their
+  own, one at a time: two askers of them had both of the threads that
+  take requests.
+- **A statement that would change something is refused alike** asked or
+  explained: 400 with the kind `question`, where the plan of one that
+  named a table that is not there was 404. **A table first read a commit
+  behind** is brought to the newest by the question after it even when
+  the first was ended while it waited to hear of a later version.
 - **A table that is not there has a kind of its own**: 404 with the kind
   `table`, where it was 400 with the kind `question`. **A token that may
   only send is refused every question** (403), where it was answered one
   that names no table (`select 1`). **A question of rows SQL makes
   itself** (`generate_series`) is answered for any token that may ask,
   where it was refused unless the token might ask of the workspace
-  `default`. **`GET /api/v1/version`** says the release and its commit
+  `default`: a name is taken for such rows only where it is called, as
+  one word without quotes, in every place the question has it.
+  **`GET /api/v1/version`** says the release and its commit
   as JSON, to a client that does not read `/metrics`.
 
 ## 1.0.0, 18 December 2026

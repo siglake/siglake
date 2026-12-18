@@ -210,17 +210,36 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 0 for any of the reader's own means no most.
 
 - **Time** is counted from when the reader begins on the question to its
-  last row, sending included for an answer sent as its rows are read. It
-  is told when it is over and no later than a tenth of a second after: by
-  the threads the question runs on, or failing them by the two that take
-  requests, on which no question runs. A question given up stops asking
-  the store; what it had already asked for is taken and let go.
+  last row. An answer sent whole is written out within it. An answer sent
+  as its rows are read waits for its asker, two parts of it ahead and no
+  more, so the time its asker takes to read counts; once the last row is
+  read the question is ended and counted as answered, and what is left of
+  the reply waits for its asker without it. The time is told when it is
+  over and no later than a tenth of a second after: by the threads the
+  question runs on, or failing them by the two that take requests, on
+  which no question runs. It is told once, and counted as it was told. A
+  question given up stops asking the store; what it had already asked for
+  is taken and let go.
+- **An asker that reads nothing** of an answer sent as its rows are read
+  does not keep its question. The question is ended when its time is over
+  as any other is, by a watch of its own that does not wait for the
+  connection to take anything: its place among the questions answered at
+  once, its memory and its reads are given back then. What was made waits
+  for the asker 30 s longer, with `time` as its last line in lines of
+  JSON, and then the reader closes the connection. A question given no
+  time (`--max-seconds 0`) has no such end: it waits for as long as its
+  asker keeps the connection open.
 - **An asker who closes the connection** ends the question, in whichever
   form its answer is and whether or not a row of it has been sent.
 - **A question that is ended**, by its time or by its asker, gives its
   processors back as each comes to the end of the turn it is in. Where
   rows pass from one step of a plan to the next a turn is a thousandth of
-  a second or so, and so it is in a join that passes none on. On 16
+  a second or so, and so it is in a join that passes none on, on one
+  condition: the least a join can be handed is one row of the side it
+  probes with, to set against every row held of the other side, and a
+  turn is never shorter than that takes. Against a held side of very many
+  rows that all have the one row's key it is longer than a thousandth of
+  a second, by as much as the pairs take. On 16
   processors a join of 200,000 rows with 2 million by a pattern that no
   pair meets gave them back within 0.05 s of either; 1.0.0 told it that
   its 2 s were over after 36 s, and ran it to its end without its asker.
@@ -294,7 +313,7 @@ change.
 | 400 | `request` | the body is not what is described above |
 | 400 | `question` | the SQL: it does not parse, names a column or a function that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero) |
 | 401 | `token` | the reader has tokens and the question bears none it knows |
-| 403 | `token` | the token is not for every workspace the question names, or is for asking of none: a token that may only send is refused every question |
+| 403 | `token` | the token is not for every workspace the question names, or not for every workspace its plan reads a table of, or is for asking of none: a token that may only send is refused every question |
 | 404 | `table` | a table the question names is not there, whether it is asked of, described or explained. With tokens, a table of a workspace the token may not ask of is 403 whether it is there or not |
 | 404 | `request` | no such path |
 | 413 | `size` | the body is longer than it may be |
@@ -444,7 +463,21 @@ is.
 A question that names no table (`select 1`), or only rows SQL makes itself
 (`generate_series(1, 10)`, `range`), is of no workspace: with tokens it is
 answered for any token that may ask of some workspace, and not for one that
-may only send.
+may only send. A name is taken for rows SQL makes only where it is called,
+as one word without quotes, in every place the question has it: `"range"`
+in quotes, and `range` with nothing called, are a table of the default
+workspace.
+
+A token is held to its workspaces twice. Before a question is planned, by
+the names in its words. And once it is planned, by the tables its plan
+reads, in a subquery as well and whatever the words said: a plan that
+reads a table of a workspace the token is not for is 403 with the kind
+`token`, asked, explained or described, and is counted with the questions
+refused. `public.logs` is the `logs` the reader was started with, which is
+the default workspace's (DataFusion's name for where a session's own
+tables are): it is refused a token that is not for the default workspace,
+and a workspace of the catalog that is itself named `public` cannot be
+asked of by that name.
 
 ## Values in rows
 
@@ -476,7 +509,7 @@ what its port says, and `/readyz` the rest.
 |---|---|
 | `GET /readyz` | 200 once each table's version and list of files are read, and with a catalog once it has answered; 503 until then. It stays 200 when the catalog goes away later |
 | `GET /metrics` | for Prometheus, under `siglake_query_`. It names each table the reader has read (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of |
-| `GET /api/v1/version` | which release answers, as JSON: `{"program": "siglake-query", "version": "1.0.1", "commit": "..."}`. `commit` is `null` in a build that was not told which commit it is of (`SIGLAKE_COMMIT`) |
+| `GET /api/v1/version` | which release answers, as JSON: `{"program": "siglake-query", "version": "1.0.1", "commit": "..."}`. `version` is the release's own number, the one `--version` and `siglake_query_build_info` say: a build made of the source before a release is numbered says the release before it. `commit` is `null` in a build that was not told which commit it is of (`SIGLAKE_COMMIT`) |
 
 What the reader says of itself at length names its tables and what each
 holds. With tokens these are for a token that may ask of every workspace
@@ -501,8 +534,9 @@ and whoever asks meanwhile waits for a turn.
 
 Of `/metrics`, about questions: `questions_under_way`, `questions` (ended,
 answered or not), `questions_failed`, `questions_out_of_time`,
-`questions_out_of_memory`, `questions_refused` (told to come back, and not
-counted as ended), `question_seconds` (a histogram),
+`questions_out_of_memory`, `questions_refused` (told to come back, or
+refused for its token once its plan was made, and not counted as ended),
+`question_seconds` (a histogram),
 `questions_memory_bytes` (held now), `questions_memory_limit_bytes` (the
 most they may hold, 0 for none) and `questions_memory_peak_bytes` (the most
 they have held since the reader started).
