@@ -21,7 +21,7 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::client::{DnsFuture, DnsResolver, SpawnedReqwestConnector};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as StorePath;
-use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutPayload, RetryConfig, UpdateVersion, WriteMultipart};
+use object_store::{Attribute, Attributes, ClientOptions, GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, RetryConfig, UpdateVersion, WriteMultipart};
 use parquet::file::metadata::ParquetMetaData;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -262,12 +262,53 @@ pub struct Rewrites {
 pub struct Version {
     /// The table's version the writing is of.
     pub of: u64,
-    /// The version that bytes found under the name are of, if they say.
+    /// The table's own id (`table-uuid`), where whoever writes knows it.
+    /// It goes on the object beside the version, and a name found holding
+    /// another table's writing is written over whatever version that is
+    /// of: a table made where another was is not held up by what the other
+    /// left.
+    pub table: Option<uuid::Uuid>,
+    /// The version that bytes found under the name are of, if they say:
+    /// for a writing that does not say on the object itself, made by a
+    /// program from before these were written there.
     pub read: fn(&[u8]) -> Option<u64>,
-    /// Whether the table has a version, in one request. A name found
+    /// Whether the table has a version, in one request: asked where a name
+    /// is found holding a later version and it is not said whose. A name
     /// holding a later version than the table has was left by a table that
     /// was there before, and is written over.
     pub has: fn(Store, u64) -> BoxFuture<'static, Result<bool>>,
+}
+
+/// What a writing of such a name says of itself on the object, beside its
+/// bytes, as the object's own metadata (`x-goog-meta-siglake-version` and
+/// `-table` in Google Cloud Storage): the table's version it is of, and
+/// the table's id. A writer that finds another's writing there asks for
+/// the object's head and need not fetch its bytes, which for a file list
+/// grow with the table, nor be able to read them.
+const SAYS_VERSION: &str = "siglake-version";
+const SAYS_TABLE: &str = "siglake-table";
+
+/// A writing of such a name as a read finds it.
+#[derive(Debug)]
+struct Seen {
+    /// Which writing of the name.
+    version: UpdateVersion,
+    /// The table's version it is of, if it says: on the object, or else in
+    /// its bytes.
+    rank: Option<u64>,
+    /// The table it is of, if the object says.
+    table: Option<uuid::Uuid>,
+}
+
+/// How a writing of such a name is sent: on `mode`, and saying on the
+/// object which version of which table it is of.
+fn put_options(mode: PutMode, version: &Version) -> PutOptions {
+    let mut attributes = Attributes::new();
+    attributes.insert(Attribute::Metadata(SAYS_VERSION.into()), version.of.to_string().into());
+    if let Some(table) = version.table {
+        attributes.insert(Attribute::Metadata(SAYS_TABLE.into()), table.to_string().into());
+    }
+    PutOptions { mode, attributes, ..Default::default() }
 }
 
 /// One name that every commit writes again.
@@ -413,8 +454,11 @@ const REWRITE_WAITED_GOES: usize = 8;
 pub struct RewriteCounts {
     /// Writes handed to the task, not sent at once or not taken at once.
     pub put_off: u64,
-    /// Requests that write a name, and that read one, with the bytes read.
+    /// Requests that write a name; that ask for a name's head, which says
+    /// what writing it holds; and that read a name's bytes, with the bytes
+    /// read, where the head did not say.
     pub puts: u64,
+    pub heads: u64,
     pub gets: u64,
     pub get_bytes: u64,
     /// Requests that take a name away.
@@ -447,6 +491,7 @@ pub struct RewriteCounts {
 struct Counted {
     put_off: AtomicU64,
     puts: AtomicU64,
+    heads: AtomicU64,
     gets: AtomicU64,
     get_bytes: AtomicU64,
     deletes: AtomicU64,
@@ -463,6 +508,7 @@ struct Counted {
 static COUNTED: Counted = Counted {
     put_off: AtomicU64::new(0),
     puts: AtomicU64::new(0),
+    heads: AtomicU64::new(0),
     gets: AtomicU64::new(0),
     get_bytes: AtomicU64::new(0),
     deletes: AtomicU64::new(0),
@@ -595,13 +641,32 @@ impl Rewrites {
         Rewrites { by, waits: true, names: Mutex::new(HashMap::new()), tasks: AtomicU64::new(0) }
     }
 
-    /// What the name holds: which writing of it, and its bytes. `None`
-    /// where the name is not there.
-    async fn read(&self, key: &StorePath) -> object_store::Result<Option<(UpdateVersion, Bytes)>> {
+    /// What the name holds: which writing of it, and the table's version
+    /// that is of. `None` where the name is not there. The object's head
+    /// is asked for, which says; where it does not, the writing is from
+    /// before a program said so there, and its bytes are read for
+    /// `in_bytes` to tell.
+    async fn read(&self, key: &StorePath, in_bytes: fn(&[u8]) -> Option<u64>) -> object_store::Result<Option<Seen>> {
+        COUNTED.heads.fetch_add(1, Relaxed);
+        let head = match self.by.get_opts(key, GetOptions::new().with_head(true)).await {
+            Ok(head) => head,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let says = |what: &'static str| head.attributes.get(&Attribute::Metadata(what.into())).map(|said| said.as_ref().to_string());
+        if let Some(rank) = says(SAYS_VERSION).and_then(|version| version.parse().ok()) {
+            let version = UpdateVersion { e_tag: head.meta.e_tag.clone(), version: head.meta.version.clone() };
+            return Ok(Some(Seen { version, rank: Some(rank), table: says(SAYS_TABLE).and_then(|table| table.parse().ok()) }));
+        }
+        drop(head);
+        COUNTED.gets.fetch_add(1, Relaxed);
         match self.by.get(key).await {
             Ok(got) => {
+                // The writing these bytes are of: it may be a later one than the head was of.
                 let version = UpdateVersion { e_tag: got.meta.e_tag.clone(), version: got.meta.version.clone() };
-                Ok(Some((version, got.bytes().await?)))
+                let bytes = got.bytes().await?;
+                COUNTED.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
+                Ok(Some(Seen { version, rank: in_bytes(&bytes), table: None }))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(err),
@@ -639,8 +704,7 @@ impl Rewrites {
             // read before it is: a later writing of another's, which this
             // handle has not met, would go with it.
             if known.look || asked.body.is_none() {
-                COUNTED.gets.fetch_add(1, Relaxed);
-                let read = match within(left(answer, until), self.read(key)).await {
+                let read = match within(left(answer, until), self.read(key, asked.version.read)).await {
                     Ok(read) => read,
                     Err(err) => {
                         known.last = Some(Moment::now());
@@ -649,14 +713,19 @@ impl Rewrites {
                 };
                 match read {
                     None => (known.there, known.rank) = (None, None),
-                    Some((version, bytes)) => {
-                        COUNTED.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                        let own = known.mine.as_ref().is_some_and(|mine| same(mine, &version));
+                    Some(seen) => {
+                        let own = known.mine.as_ref().is_some_and(|mine| same(mine, &seen.version));
                         met = known.mine.is_some() && !own;
-                        (known.there, known.rank, known.gone) = (Some(version), (asked.version.read)(&bytes), None);
+                        (known.there, known.rank, known.gone) = (Some(seen.version), seen.rank, None);
+                        // Whose it is, where the writing and whoever asks both say: this table's, or one's that was at this place before it.
+                        let this_tables = seen.table.zip(asked.version.table).map(|(theirs, ours)| theirs == ours);
                         let as_new = match known.rank {
+                            // Another table's, left here: written over, or taken away, whatever version it is of.
+                            _ if this_tables == Some(false) => false,
                             Some(holds) if holds == asked.version.of => asked.body.is_some(),
-                            // A later version: if the table has it. Else it was left by a table that is gone.
+                            // A later version of this table.
+                            Some(holds) if holds > asked.version.of && this_tables == Some(true) => true,
+                            // A later version, and whose is not said: if the table has it. Else it was left by a table that is gone.
                             Some(holds) if holds > asked.version.of => {
                                 COUNTED.asked_of_the_table.fetch_add(1, Relaxed);
                                 let has = (asked.version.has)(store.clone(), holds);
@@ -712,7 +781,7 @@ impl Rewrites {
                 None => PutMode::Create,
             };
             COUNTED.puts.fetch_add(1, Relaxed);
-            match within(left(answer, until), self.by.put_opts(key, PutPayload::from(body.clone()), mode.into())).await {
+            match within(left(answer, until), self.by.put_opts(key, PutPayload::from(body.clone()), put_options(mode, &asked.version))).await {
                 Ok(put) => {
                     let version = UpdateVersion::from(put);
                     // A store that says nothing of what it wrote: the name is read before the next.
@@ -857,6 +926,7 @@ pub fn rewrites_counted() -> RewriteCounts {
     RewriteCounts {
         put_off: COUNTED.put_off.load(Relaxed),
         puts: COUNTED.puts.load(Relaxed),
+        heads: COUNTED.heads.load(Relaxed),
         gets: COUNTED.gets.load(Relaxed),
         get_bytes: COUNTED.get_bytes.load(Relaxed),
         deletes: COUNTED.deletes.load(Relaxed),
@@ -1151,7 +1221,7 @@ impl Rewrites {
             None => PutMode::Create,
         };
         COUNTED.puts.fetch_add(1, Relaxed);
-        let sent = tokio::time::timeout(REWRITE_AT_ONCE, again.by.put_opts(key, PutPayload::from(body.clone()), mode.into())).await;
+        let sent = tokio::time::timeout(REWRITE_AT_ONCE, again.by.put_opts(key, PutPayload::from(body.clone()), put_options(mode, &asked.version))).await;
         let failed = match sent {
             Ok(Ok(put)) => {
                 let version = UpdateVersion::from(put);
@@ -1641,7 +1711,9 @@ mod tests {
     struct Told {
         inner: Arc<dyn ObjectStore>,
         puts: AtomicU64,
+        /// Reads, whether of a name's head or of its bytes; and those of its bytes.
         gets: AtomicU64,
+        bodies: AtomicU64,
         deletes: AtomicU64,
         next: Mutex<std::collections::VecDeque<Next>>,
         /// Every write is refused for there being too many.
@@ -1687,6 +1759,9 @@ mod tests {
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             self.gets.fetch_add(1, Relaxed);
+            if !options.head {
+                self.bodies.fetch_add(1, Relaxed);
+            }
             match self.get_ms.load(Relaxed) {
                 0 => {}
                 ms => tokio::time::sleep(Duration::from_millis(ms)).await,
@@ -1719,7 +1794,7 @@ mod tests {
     }
 
     fn told(over: &Arc<dyn ObjectStore>) -> Arc<Told> {
-        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0) })
+        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0) })
     }
 
     /// A handle on the table in the store under `by` that writes such
@@ -1754,7 +1829,7 @@ mod tests {
 
     /// Write the hint of `version`.
     async fn write(store: &Store, key: &StorePath, version: u64) -> object_store::Result<()> {
-        store.rewrite(key, Bytes::from(version.to_string()), Version { of: version, read: number, has }).await
+        store.rewrite(key, Bytes::from(version.to_string()), Version { of: version, table: None, read: number, has }).await
     }
 
     /// The version the hint in `over` is of.
@@ -2082,7 +2157,7 @@ mod tests {
         settling(async {}).await;
         assert_eq!(held(&over, &key).await, Some(500));
         let store = handle(&told(&over));
-        store.rewrite(&key, Bytes::from_static(b"1"), Version { of: 1, read: number, has: has_not }).await.unwrap();
+        store.rewrite(&key, Bytes::from_static(b"1"), Version { of: 1, table: None, read: number, has: has_not }).await.unwrap();
         settling(async {}).await;
         assert_eq!(held(&over, &key).await, Some(1));
         // One that says nothing a version can be read from is written over too.
@@ -2141,9 +2216,67 @@ mod tests {
         assert_eq!(rewrites_counted().left - before.left, 1);
     }
 
+    /// A writing says on the object which version of which table it is of.
+    /// A writer that meets another's there asks for the object's head: it
+    /// reads no bytes, and asks nothing of the table where the writing is
+    /// its own table's. A later version of its table is left, though its
+    /// bytes are none this program can read; another table's is written
+    /// over whatever its version; and a writing from before, which says
+    /// nothing on the object, has its bytes read as it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_writing_says_on_the_object_which_version_of_which_table_it_is() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let (by_one, by_other) = (told(&over), told(&over));
+        let (one, other, key) = (handle(&by_one), handle(&by_other), hint());
+        let (ours, theirs) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        let of = |version: u64, table: uuid::Uuid| Version { of: version, table: Some(table), read: number, has: has_not };
+        let before = rewrites_counted();
+        // Two programs of one table, turn about: each finds the other's writing and writes over it.
+        for version in 1..=6 {
+            let store = if version % 2 == 1 { &one } else { &other };
+            store.rewrite(&key, Bytes::from(version.to_string()), of(version, ours)).await.unwrap();
+            settling(async {}).await;
+            assert_eq!(held(&over, &key).await, Some(version));
+            apart().await;
+        }
+        // The other's 6 is there, and its bytes are none that can be read: the one leaves it for an earlier version.
+        other.rewrite(&key, Bytes::from_static(b"of a later program"), of(7, ours)).await.unwrap();
+        settling(async {}).await;
+        apart().await;
+        one.rewrite(&key, Bytes::from_static(b"5"), of(5, ours)).await.unwrap();
+        settling(async {}).await;
+        assert_eq!(over.get(&key).await.unwrap().bytes().await.unwrap().as_ref(), b"of a later program");
+        // No bytes were read for any of it, and the table was asked nothing: it has no version, were it asked.
+        let counted = rewrites_counted();
+        assert_eq!((by_one.bodies.load(Relaxed) + by_other.bodies.load(Relaxed), counted.get_bytes - before.get_bytes, counted.asked_of_the_table - before.asked_of_the_table), (0, 0, 0));
+        assert!(counted.heads - before.heads >= 8, "{}", counted.heads - before.heads);
+        // A table made where that one was: its first version is written over the other's seventh.
+        let made = handle(&told(&over));
+        made.rewrite(&key, Bytes::from_static(b"1"), Version { has, ..of(1, theirs) }).await.unwrap();
+        settling(async {}).await;
+        assert_eq!(held(&over, &key).await, Some(1));
+        // A writing from before, which says nothing on the object: its bytes are read, and the table asked.
+        over.put(&key, PutPayload::from(Bytes::from_static(b"9"))).await.unwrap();
+        let by = told(&over);
+        let later = handle(&by);
+        later.rewrite(&key, Bytes::from_static(b"2"), Version { has, ..of(2, theirs) }).await.unwrap();
+        settling(async {}).await;
+        let counted = rewrites_counted();
+        assert_eq!((held(&over, &key).await, by.bodies.load(Relaxed), counted.asked_of_the_table - before.asked_of_the_table), (Some(9), 1, 1));
+        // What it writes there says, and the next to meet it reads no bytes.
+        apart().await;
+        later.rewrite(&key, Bytes::from_static(b"10"), Version { has, ..of(10, theirs) }).await.unwrap();
+        settling(async {}).await;
+        let by = told(&over);
+        handle(&by).rewrite(&key, Bytes::from_static(b"3"), of(3, theirs)).await.unwrap();
+        settling(async {}).await;
+        assert_eq!((held(&over, &key).await, by.bodies.load(Relaxed), by.puts.load(Relaxed)), (Some(10), 0, 0));
+    }
+
     /// Take the name away as of `version`.
     async fn unwrite(store: &Store, key: &StorePath, version: u64) -> object_store::Result<()> {
-        store.unwrite(key, Version { of: version, read: number, has }).await
+        store.unwrite(key, Version { of: version, table: None, read: number, has }).await
     }
 
     /// A table that has come to hold more files than a list is written for

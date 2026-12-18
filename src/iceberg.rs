@@ -1826,6 +1826,11 @@ impl Table {
         }
     }
 
+    /// The table's own id, as its metadata has it (`table-uuid`).
+    fn uuid(&self) -> Option<uuid::Uuid> {
+        self.state.doc.get("table-uuid")?.as_str()?.parse().ok()
+    }
+
     pub fn version(&self) -> u64 {
         self.state.version
     }
@@ -2394,7 +2399,7 @@ impl Table {
         let held: usize = self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum();
         if held > FILE_LIST_MAX_FILES {
             // No list of this version: none of an earlier one may stand in its name.
-            let _ = self.store.unwrite(&current_list_key(&self.store), Version { of: self.state.version, read: list_version, has: table_has }).await;
+            let _ = self.store.unwrite(&current_list_key(&self.store), Version { of: self.state.version, table: self.uuid(), read: list_version, has: table_has }).await;
             return Ok(0);
         }
         let store = &self.store;
@@ -2423,7 +2428,7 @@ impl Table {
         let size = body.len() as u64;
         // Under its version's name, and under the name a first read asks for.
         let (versioned, current) = (file_list_key(store, self.state.version), current_list_key(store));
-        let of = Version { of: self.state.version, read: list_version, has: table_has };
+        let of = Version { of: self.state.version, table: self.uuid(), read: list_version, has: table_has };
         let (versioned, current) = tokio::join!(store.store.put(&versioned, PutPayload::from(body.clone())), store.rewrite(&current, body.clone(), of));
         versioned.context("put the file list")?;
         if let Err(err) = current {
@@ -2470,7 +2475,7 @@ impl Table {
     /// After a commit has landed: the hint and the file list, for readers.
     /// Best effort both, at once. Returns the time the list took and its size.
     async fn publish(&mut self) -> (u64, u64) {
-        let (store, version) = (self.store.clone(), self.state.version);
+        let (store, version, table) = (self.store.clone(), self.state.version, self.uuid());
         let list = async {
             let started = Instant::now();
             let bytes = match self.put_file_list().await {
@@ -2482,7 +2487,7 @@ impl Table {
             };
             (started.elapsed().as_nanos() as u64, bytes)
         };
-        let (_, list) = tokio::join!(write_hint(&store, version), list);
+        let (_, list) = tokio::join!(write_hint(&store, version, table), list);
         list
     }
 
@@ -3464,7 +3469,8 @@ pub async fn raise_hint(store: &Store, version: u64) -> Result<()> {
     }
     match read_hint(store).await? {
         Some(hinted) if hinted >= version => {}
-        _ => write_hint(store, version).await,
+        // Whose the hint is, is not known here: the keeper has the store and a version.
+        _ => write_hint(store, version, None).await,
     }
     Ok(())
 }
@@ -3610,13 +3616,13 @@ async fn put_large_retry(store: &Store, key: &StorePath, body: Bytes) {
 /// Best effort: readers that follow `version-hint.text` find the new version
 /// sooner. Readers that probe forward do not need it. Two writers' hints can
 /// land in the other order than their commits, so a reader looks past it.
-async fn write_hint(store: &Store, version: u64) {
+async fn write_hint(store: &Store, version: u64, table: Option<uuid::Uuid>) {
     // A catalog says where the newest version is, and no file's name does.
     if store.pointer.is_some() {
         return;
     }
     let key = store.key("metadata/version-hint.text");
-    let _ = store.rewrite(&key, Bytes::from(version.to_string().into_bytes()), Version { of: version, read: hint_version, has: table_has }).await;
+    let _ = store.rewrite(&key, Bytes::from(version.to_string().into_bytes()), Version { of: version, table, read: hint_version, has: table_has }).await;
 }
 
 /// The version a hint is of.
