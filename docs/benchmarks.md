@@ -13,6 +13,34 @@ release stored them (`scripts/release_bench.sh`). The ten billion rows are of
 17 December too, by the programs of `0.1.0-test.8`
 (`scripts/ten_billion.sh`).
 
+## The release candidate
+
+`1.0.0-rc.1` was measured on 18 December the same way, six turns each: on
+arm64 by the programs the test machine built of its commit (`rc1`), on x86
+by the programs its release on GitHub holds, which are built for
+`x86-64-v3` (`rcx1`). 1.0.0 differs from it in how a decimal sent as JSON
+is read, and in nothing these benchmarks run. The tables further down are
+the eleventh test release's until 1.0.0's own runs take their place.
+
+| 1.0.0-rc.1 | Hippodrome, arm64 | Hippodrome, x86 | the hard corpus, arm64 | the hard corpus, x86 |
+|---|---|---|---|---|
+| load, acknowledged | 5,630,694 rows/s (2,307 MiB/s) | 3,781,633 rows/s (1,550 MiB/s) | 3,107,237 rows/s (2,438 MiB/s) | 2,187,447 rows/s (1,716 MiB/s) |
+| load, to the last merge | 5,358,097 rows/s (2,196 MiB/s) | 3,665,738 rows/s (1,502 MiB/s) | 3,028,786 rows/s (2,377 MiB/s) | 2,123,879 rows/s (1,667 MiB/s) |
+| stored | 29.8 bytes a row, 99 files | 29.6 bytes a row, 101 files | 54.1 bytes a row, 31 files | 53.9 bytes a row, 28 files |
+| questions, cold | 138.4 ms | 152.2 ms | 118.8 ms | 123.7 ms |
+| questions, warm | 67.4 ms | 76.9 ms | 28.3 ms | 34.1 ms |
+| questions, fully cached | 20.4 ms | 26.6 ms | 7.0 ms | 7.4 ms |
+| the hard table's 57, cold / warm | | | 219.2 / 80.8 ms | 226.8 / 89.8 ms |
+| answers the truth's | 57 of 57 | 57 of 57 | 57 of 57 | 57 of 57 |
+
+Its image as the registry holds it was run end to end on a machine of each
+architecture, and on a cluster of six arm64 machines with its senders,
+askers and catalog outside: a billion rows of logs, twenty million spans
+and fifty million data points through the load balancer at 4,496,993
+rows/s of logs, every row counted by DuckDB and by the readers, and three
+hundred million more while each ingest pod was replaced in turn, none lost
+and none twice (`rc1k`).
+
 ## The machine and the rule
 
 One **m8gd.4xlarge** in us-west-2: 16 Graviton4 vCPU, 64 GiB, local NVMe,
