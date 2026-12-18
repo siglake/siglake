@@ -132,6 +132,14 @@ its sixteen operations. Loaded and asked on 17 December by release
 | operations siglake is ahead on, cold and warm | | 16 of 16, 15 of 16 | 16 of 16, 16 of 16 | 15 of 15, 9 of 15 | 16 of 16, 16 of 16 |
 | answers the same as the oracle's | 16 of 16 | 16 of 16 | 16 of 16 | 15 of 15 | 16 of 16 |
 
+The other engines' times here and in the table of the 41 below are being
+asked again. Their harnesses did not hold one clock, and three of them
+counted more than the time from the sending of a request until its reply
+has been read whole, which is what siglake's figures count: against
+Quickwit, OpenSearch and DuckDB. Each engine is being asked again by that
+one clock, and its figures will stand here in place of these when all have
+been.
+
 ClickHouse and DuckDB are behind on every operation, cold and warm.
 Quickwit is behind on every operation cold, and warm on all but the word
 that is in no row, which it answers in 33.6 ms where siglake takes 53.4.
