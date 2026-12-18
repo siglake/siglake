@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use crate::aggregates::{TableAggregates, SUMMARY_KEY};
 use crate::avro::{container, read_container, Container, Decoder, Encoder};
 use crate::batch::{Partition, Shape};
-use crate::sink::Store;
+use crate::sink::{Store, Version};
 
 /// Snapshots kept in the metadata file. Older ones are dropped from it; the
 /// newest snapshot always lists every live data file.
@@ -1041,10 +1041,7 @@ impl FileList {
 }
 
 async fn read_hint(store: &Store) -> Result<Option<u64>> {
-    Ok(match get(store, &store.key("metadata/version-hint.text")).await? {
-        Some(bytes) => std::str::from_utf8(&bytes).ok().and_then(|s| s.trim().parse::<u64>().ok()),
-        None => None,
-    })
+    Ok(get(store, &store.key("metadata/version-hint.text")).await?.as_deref().and_then(hint_version))
 }
 
 /// Whether the table has a metadata file of `version`: one request. A
@@ -2426,7 +2423,8 @@ impl Table {
         let size = body.len() as u64;
         // Under its version's name, and under the name a first read asks for.
         let (versioned, current) = (file_list_key(store, self.state.version), current_list_key(store));
-        let (versioned, current) = tokio::join!(store.store.put(&versioned, PutPayload::from(body.clone())), store.rewrite(&current, body.clone()));
+        let of = Version { of: self.state.version, read: list_version, has: table_has };
+        let (versioned, current) = tokio::join!(store.store.put(&versioned, PutPayload::from(body.clone())), store.rewrite(&current, body.clone(), of));
         versioned.context("put the file list")?;
         if let Err(err) = current {
             eprintln!("the file list of version {} was not written under its fixed name: {err:#}", self.state.version);
@@ -3618,7 +3616,24 @@ async fn write_hint(store: &Store, version: u64) {
         return;
     }
     let key = store.key("metadata/version-hint.text");
-    let _ = store.rewrite(&key, Bytes::from(version.to_string().into_bytes())).await;
+    let _ = store.rewrite(&key, Bytes::from(version.to_string().into_bytes()), Version { of: version, read: hint_version, has: table_has }).await;
+}
+
+/// The version a hint is of.
+fn hint_version(bytes: &[u8]) -> Option<u64> {
+    std::str::from_utf8(bytes).ok()?.trim().parse().ok()
+}
+
+/// The version a file list is of.
+fn list_version(bytes: &[u8]) -> Option<u64> {
+    FileList::decode(bytes).ok().map(|list| list.version)
+}
+
+/// [`has_version`], for a store that asks it of a name it found holding a
+/// later version than the one it was to write there: see
+/// [`crate::sink::Rewrites`].
+fn table_has(store: Store, version: u64) -> BoxFuture<'static, Result<bool>> {
+    Box::pin(async move { has_version(&store, version).await })
 }
 
 #[cfg(test)]

@@ -140,8 +140,10 @@ struct CommitBenchResult {
     file_list_ms_p50: f64,
     file_list_ms_max: f64,
     /// Writes of the names every commit writes again that the store would
-    /// not take at once and that were put off, see `Store::rewrite`.
+    /// not take at once and that were put off, see `Store::rewrite`; and
+    /// what became of all such writes, with the requests they took.
     rewrites_put_off: u64,
+    rewrites: crate::sink::RewriteCounts,
     /// A reader's first read of the table at the end, a handle opened on it
     /// with every manifest's files, as a server starting or a compactor
     /// finding it has them, and one plan of its merges: the middle of five
@@ -496,6 +498,7 @@ pub fn run_commit_bench(args: CommitBenchArgs) -> Result<()> {
         file_list_ms_p50: pct(&file_list_ms, 0.5),
         file_list_ms_max: file_list_ms.last().copied().unwrap_or(0.0),
         rewrites_put_off: crate::sink::rewrites_put_off(),
+        rewrites: crate::sink::rewrites_counted(),
         first_read_ms: at_end.2,
         open_ms: at_end.3,
         plan_ms: at_end.4,
