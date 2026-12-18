@@ -287,6 +287,7 @@ the table and ends.
 
 `POST /api/v1/sql` on the reader, with `{"query": "..."}`. What it promises is
 in [sql-endpoint.md](sql-endpoint.md): the answer whole or a line at a time,
+or as an Arrow stream, CSV or a Parquet file,
 what a question may take, and a kind for every reply that is no answer.
 
 ```bash
@@ -294,6 +295,7 @@ curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{
   "query": "select timestamp, service_name, body from acme.logs where word_terms(body, '\''timeout'\'') order by timestamp_ns desc limit 20"}'
 curl -s host:7280/api/v1/sql -H 'content-type: application/json' -d '{"query": "describe acme.traces"}'
 curl -s host:7280/api/v1/tables
+curl -s host:7280/api/v1/sql -H 'accept: text/csv' -d '{"query": "select timestamp, service_name, body from acme.logs limit 1000"}' > rows.csv
 ```
 
 The last lists the tables a question may name: with tokens, those of the
@@ -665,7 +667,7 @@ For `siglake-query serve`:
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
 | `--max-seconds` | 300 | The longest a question may run (504). |
-| `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer asked a line at a time is not cut. |
+| `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |

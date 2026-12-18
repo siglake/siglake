@@ -13,6 +13,7 @@
 #![recursion_limit = "256"]
 
 pub mod counts;
+pub mod forms;
 pub mod held;
 pub mod index;
 pub mod kept;
@@ -374,6 +375,8 @@ struct Begun {
 /// A question answered a batch at a time: see [`Engine::rows_within`].
 pub struct Rows {
     pub columns: Vec<String>,
+    /// The columns' types, as the batches have them.
+    pub schema: arrow::datatypes::SchemaRef,
     /// Let go once the answer has ended, been cut or failed.
     stream: Option<datafusion::execution::SendableRecordBatchStream>,
     /// The rows it may still give, when there is a most.
@@ -1276,7 +1279,7 @@ impl Engine {
                 begun.again += 1;
             };
             let stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx()).map_err(Unanswered::of)?;
-            Ok(Rows { columns, stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun })
+            Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun })
         };
         match until {
             Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),

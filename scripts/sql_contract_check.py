@@ -5,10 +5,16 @@ What the reader's SQL endpoint promises (docs/sql-endpoint.md), asked of a
 real table of logs through three readers of it that are already listening:
 A on its defaults, B with no most rows of its own, two questions at once
 and twenty seconds a question, C with 4 GiB for what its questions hold.
+The answers that are not JSON are read back by Python's csv, by curl, and
+by pyarrow where it is installed (`pip install pyarrow`): without it the
+Arrow stream and the Parquet file are taken and not read.
 Prints what it saw as it goes and appends one line of JSON, with "same"
 true when everything was as written.
 """
+import csv
+import datetime
 import http.client
+import io
 import json
 import socket
 import subprocess
@@ -112,6 +118,17 @@ def lines(addr, body, keep=True, stop_after_bytes=None):
                     last = first
     conn.close()
     return resp.status, rows, last, time.time() - began, taken, count
+
+
+def last_columns(addr, sql):
+    """The columns of an answer, as its first line of JSON names them."""
+    conn = connect(addr)
+    conn.request("POST", "/api/v1/sql", json.dumps({"query": sql, "max_rows": 0}).encode(), {"content-type": "application/json", "accept": NDJSON})
+    resp = conn.getresponse()
+    first = resp.readline()
+    resp.read()
+    conn.close()
+    return json.loads(first).get("columns")
 
 
 out = {"label": LABEL}
@@ -311,7 +328,212 @@ expect("a question that needs more than 4 GiB to hold is given up", status == 50
 status, reply, took, _ = whole(C, {"query": grouped})
 expect("and the reader answers the next", status == 200 and reply["row_count"] > 0, [status, round(took, 2)])
 
-# 10. What the readers counted.
+# 10. The forms that are not JSON: the same rows as an Arrow stream, as CSV
+# and as a Parquet file, read back by clients that are not this program:
+# pyarrow where it is installed, Python's csv, curl.
+ARROW, CSV, PARQUET = "application/vnd.apache.arrow.stream", "text/csv", "application/vnd.apache.parquet"
+try:
+    import pyarrow
+    import pyarrow.ipc
+    import pyarrow.parquet
+except ImportError:
+    pyarrow = None
+    print("pyarrow is not installed: the Arrow stream and the Parquet file are taken and not read")
+
+
+def formed(addr, body, accept, keep=True):
+    """(status, what the reply says it is, its bytes or how many, whether it ended as HTTP ends a body, seconds)"""
+    conn = connect(addr)
+    began = time.time()
+    conn.request("POST", "/api/v1/sql", json.dumps(body).encode(), {"content-type": "application/json", "accept": accept})
+    resp = conn.getresponse()
+    kept, taken, ended = [], 0, True
+    try:
+        while True:
+            part = resp.read(1 << 20)
+            if not part:
+                break
+            taken += len(part)
+            if keep:
+                kept.append(part)
+    except (http.client.IncompleteRead, ConnectionError):
+        ended = False
+    took = time.time() - began
+    conn.close()
+    return resp.status, resp.getheader("content-type"), (b"".join(kept) if keep else taken), ended, took
+
+
+def stamp(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def from_arrow(table):
+    """A table pyarrow read, as the rows of the JSON answers: no key for no value, bytes as hexadecimal, a map as an object."""
+    maps = {field.name for field in table.schema if pyarrow.types.is_map(field.type)}
+    rows = []
+    for row in table.to_pylist():
+        plain = {}
+        for name, value in row.items():
+            if value is None:
+                continue
+            if name in maps:
+                value = {key: inner for key, inner in value if inner is not None}
+            elif isinstance(value, bytes):
+                value = value.hex()
+            plain[name] = value
+        rows.append(plain)
+    return rows
+
+
+forms = {"read_by": {"csv": "python csv", "arrow_and_parquet": pyarrow and f"pyarrow {pyarrow.__version__}"}}
+# Every column of a table's rows, of as many rows as are compared one by one.
+narrow, some = window, in_window
+while some > 60000 and narrow > 1000:
+    narrow //= 2
+    status, reply, _, _ = whole(A, {"query": f"select count(*) as n from logs where timestamp_ns > {newest - narrow}"})
+    some = reply["rows"][0]["n"]
+every = f"select * from logs where timestamp_ns > {newest - narrow}"
+status, by_line, last, _, taken, _ = lines(A, {"query": every})
+forms["rows_compared"], forms["columns"] = len(by_line), len(by_line[0]) if by_line else 0
+kinds = {}
+for row in by_line:
+    for name, value in row.items():
+        kinds.setdefault(name, type(value))
+times = {name for name, kind in kinds.items() if kind is str and name == "timestamp"}
+# Text that is empty and no value are one thing to Python's csv, so they are here; the two are told apart in the bytes below.
+canon = lambda row: json.dumps({name: (stamp(value) if name in times and isinstance(value, str) else value) for name, value in row.items() if value != ""}, sort_keys=True, default=str)
+expected = sorted(map(canon, by_line))
+expect("a line at a time: every column of some rows, to compare the other forms with", status == 200 and 0 < len(by_line) == some, [status, len(by_line), some, narrow])
+
+status, said, data, ended, took = formed(A, {"query": every}, CSV)
+csv.field_size_limit(1 << 30)
+read = list(csv.reader(io.StringIO(data.decode(), newline="")))
+names, from_csv = (read[0] if read else []), []
+for cells in read[1:]:
+    row = {}
+    for name, cell in zip(names, cells):
+        kind = kinds.get(name)
+        if cell == "" or kind is None:
+            continue
+        row[name] = cell if kind is str else (cell == "true") if kind is bool else int(cell) if kind is int else float(cell) if kind is float else json.loads(cell)
+    from_csv.append(row)
+forms["csv"] = {"bytes": len(data), "bytes_in_lines": taken, "says_it_is": said}
+print("CSV, its first bytes:", data[:600].decode(errors="replace"))
+expect("CSV read by Python's csv: the columns' names, then the rows the lines of JSON have, cell by cell",
+       status == 200 and ended and said.startswith(CSV) and names == last_columns(A, every) and sorted(map(canon, from_csv)) == expected,
+       [status, ended, said, len(from_csv), names[:6]])
+del read, from_csv
+status, said, data, ended, _ = formed(A, {"query": "select trace_id, '' as a_blank, cast(null as varchar) as no_value, severity_text, 'a \"b\", c' as in_quotes from logs limit 4"}, CSV)
+told = data.decode().split("\n")
+forms["csv_no_value_and_empty"] = told[:3]
+expect("CSV: no value is nothing at all, empty text is a pair of quotes, and quotes are doubled",
+       status == 200 and told[0] == "trace_id,a_blank,no_value,severity_text,in_quotes" and len(told) == 6 and all(line.split(",", 3)[1:3] == ['""', ""] and line.endswith(',"a ""b"", c"') for line in told[1:5]), told)
+
+status, said, data, ended, _ = formed(A, {"query": every}, ARROW)
+forms["arrow"] = {"bytes": len(data), "says_it_is": said}
+if pyarrow:
+    table = pyarrow.ipc.open_stream(data).read_all()
+    forms["arrow"]["schema"] = [f"{field.name}: {field.type}" for field in table.schema]
+    print("the Arrow schema:", "; ".join(forms["arrow"]["schema"]))
+    expect("an Arrow stream read by pyarrow: the rows the lines of JSON have", status == 200 and ended and said == ARROW and sorted(map(canon, from_arrow(table))) == expected, [status, ended, said, table.num_rows])
+    del table
+else:
+    expect("an Arrow stream is sent", status == 200 and ended and said == ARROW and len(data) > 0, [status, ended, said])
+
+status, said, data, ended, _ = formed(A, {"query": every}, PARQUET)
+forms["parquet"] = {"bytes": len(data), "says_it_is": said}
+if pyarrow:
+    file = pyarrow.parquet.ParquetFile(io.BytesIO(data))
+    told = {key.decode(): value.decode() for key, value in (file.metadata.metadata or {}).items() if key.startswith(b"siglake.")}
+    forms["parquet"].update({"row_groups": file.metadata.num_row_groups, "says_of_itself": told})
+    table = file.read()
+    expect("a Parquet file read by pyarrow: the rows the lines of JSON have, and that it was not cut",
+           status == 200 and ended and said == PARQUET and told.get("siglake.truncated") == "false" and "elapsed_ms" in json.loads(told.get("siglake.stats", "{}")) and sorted(map(canon, from_arrow(table))) == expected,
+           [status, ended, said, table.num_rows, told])
+    del table, file
+else:
+    expect("a Parquet file is sent", status == 200 and ended and said == PARQUET and data[:4] == b"PAR1" and data[-4:] == b"PAR1", [status, ended, said])
+del expected, by_line, data
+
+# A large answer in each form: what it weighs, how long it takes to send, and what the reader holds for it.
+forms["one_answer"] = {"rows": in_window, "a_line_at_a_time": both["a_line_at_a_time"], "bytes_in_lines": both["bytes_in_lines"]}
+for name, accept in [("arrow", ARROW), ("csv", CSV), ("parquet", PARQUET)]:
+    time.sleep(1)
+    forget_peak(PID_B)
+    before = rss(PID_B)
+    status, said, data, ended, took = formed(B, {"query": question}, accept)
+    sent = {"bytes": len(data), "seconds": round(took, 2), "reader_gib_before": round(before, 2), "reader_peak_gib": round(rss(PID_B, True), 2)}
+    if name == "csv":
+        sent["rows"] = sum(1 for _ in csv.reader(io.StringIO(data.decode(), newline=""))) - 1
+    elif pyarrow and name == "arrow":
+        sent["rows"] = sum(batch.num_rows for batch in pyarrow.ipc.open_stream(data))
+    elif pyarrow:
+        sent["rows"] = pyarrow.parquet.ParquetFile(io.BytesIO(data)).metadata.num_rows
+    forms["one_answer"][name] = sent
+    del data
+    expect(f"{in_window} rows as {name}: all of them, and the reader holds no more than for lines of JSON",
+           status == 200 and ended and sent.get("rows", in_window) == in_window and sent["reader_peak_gib"] - sent["reader_gib_before"] < grew(both["whole"]) / 2, sent)
+
+# The same answer taken and thrown away, three times in each form that is sent
+# as its rows are read, each turn beginning with another: what a form costs
+# the reader to make. The asker's reading of it is not timed.
+order = [("lines", NDJSON), ("arrow", ARROW), ("csv", CSV), ("parquet", PARQUET)]
+turns = []
+for turn in range(3):
+    for name, accept in order[turn:] + order[:turn]:
+        time.sleep(1)
+        forget_peak(PID_B)
+        before = rss(PID_B)
+        status, said, taken, ended, took = formed(B, {"query": question}, accept, keep=False)
+        turns.append({"form": name, "turn": turn, "status": status, "ended": ended, "bytes": taken, "seconds": round(took, 3), "reader_gib_before": round(before, 2), "reader_peak_gib": round(rss(PID_B, True), 2)})
+forms["one_answer"]["turns"] = turns
+forms["one_answer"]["median_seconds"] = {name: sorted(turn["seconds"] for turn in turns if turn["form"] == name)[1] for name, _ in order}
+expect("the one answer three times in each form, turn about: every reply whole, and the reader holds no more for any than for lines of JSON",
+       all(turn["status"] == 200 and turn["ended"] and turn["reader_peak_gib"] - turn["reader_gib_before"] < grew(both["whole"]) / 2 for turn in turns)
+       and len({turn["bytes"] for turn in turns if turn["form"] == "csv"}) == 1,
+       forms["one_answer"]["median_seconds"])
+
+# Cut at the question's own most rows: said after the reply, to an asker that takes trailers.
+cut = {"query": "select timestamp_ns, severity_text from logs", "max_rows": 1000}
+for name, accept in [("arrow", ARROW), ("csv", CSV), ("parquet", PARQUET)]:
+    curl = subprocess.run(["curl", "-s", "-o", "/tmp/sqlc-forms.out", "-D", "/tmp/sqlc-forms.head", "-H", "content-type: application/json", "-H", f"accept: {accept}", "-H", "te: trailers", "--data-binary", json.dumps(cut), f"http://{A}/api/v1/sql"], capture_output=True, text=True)
+    head = [line.strip().lower() for line in open("/tmp/sqlc-forms.head")]
+    after = sorted(line for line in head if line.startswith("siglake-"))
+    data = open("/tmp/sqlc-forms.out", "rb").read()
+    rows = data.count(b"\n") - 1 if name == "csv" else None
+    if pyarrow and name == "arrow":
+        rows = pyarrow.ipc.open_stream(data).read_all().num_rows
+    if pyarrow and name == "parquet":
+        file = pyarrow.parquet.ParquetFile(io.BytesIO(data))
+        rows = file.metadata.num_rows if (file.metadata.metadata or {}).get(b"siglake.truncated") == b"true" else -1
+    forms.setdefault("cut_at_1000", {})[name] = {"curl": curl.returncode, "said_after": after, "rows": rows}
+    expect(f"{name} cut at the question's own most rows: curl is told after the reply that it was",
+           curl.returncode == 0 and "trailer: siglake-row-count, siglake-truncated, siglake-stats" in head and "siglake-row-count: 1000" in after and "siglake-truncated: true" in after and rows in (1000, None), forms["cut_at_1000"][name])
+
+# What goes wrong after the first rows: the reply ends short of how a body ends, and a client knows.
+forms["ended_short"] = {}
+for name, accept in [("arrow", ARROW), ("csv", CSV), ("parquet", PARQUET)]:
+    status, said, data, ended, took = formed(A, {"query": "select timestamp_ns, body from logs", "timeout_ms": 1500}, accept)
+    curl = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", "content-type: application/json", "-H", f"accept: {accept}", "--data-binary", json.dumps({"query": "select timestamp_ns, body from logs", "timeout_ms": 1500}), f"http://{A}/api/v1/sql"], capture_output=True, text=True)
+    short = {"status": status, "ended_as_a_body_ends": ended, "seconds": round(took, 2), "bytes": len(data), "curl_status": curl.stdout, "curl_exit": curl.returncode}
+    if pyarrow and name != "csv":
+        # What a reader of the bytes alone makes of them, without the HTTP client's word.
+        try:
+            if name == "arrow":
+                short["pyarrow_of_the_bytes_alone"] = f"read {pyarrow.ipc.open_stream(data).read_all().num_rows} rows without complaint"
+            else:
+                short["pyarrow_of_the_bytes_alone"] = f"read {pyarrow.parquet.ParquetFile(io.BytesIO(data)).metadata.num_rows} rows without complaint"
+        except Exception as err:  # whatever pyarrow raises for it
+            short["pyarrow_of_the_bytes_alone"] = f"{type(err).__name__}: {str(err)[:160]}"
+    forms["ended_short"][name] = short
+    del data
+    expect(f"{name}: a question out of time after its first rows ends its reply short, which http.client and curl both tell",
+           status == 200 and not ended and 1.4 < took < 2.5 and curl.stdout == "200" and curl.returncode in (18, 56) and (name != "parquet" or not pyarrow or "without complaint" not in short["pyarrow_of_the_bytes_alone"]), short)
+status, said, data, ended, _ = formed(A, {"query": "select nothing from logs"}, PARQUET)
+expect("what is wrong before any row is told with a status and in JSON, whatever was asked for", status == 400 and ended and said == "application/json" and json.loads(data).get("kind") == "question", [status, said, data[:200].decode()])
+out["forms"] = forms
+
+# 11. What the readers counted.
 time.sleep(0.5)
 a, b = metrics(A), metrics(B)
 out["counted"] = {name: {key: reader[key] for key in ["questions", "questions_failed", "questions_out_of_time", "questions_refused", "questions_under_way"]} for name, reader in [("a", a), ("b", b)]}

@@ -153,7 +153,8 @@ where metric_type = 'gauge' and timestamp > now() - interval '5 minutes' group b
 ```
 
 [docs/sql-endpoint.md](docs/sql-endpoint.md) is the endpoint's contract:
-the answer whole or streamed a line at a time, limits on time, rows and
+the answer whole, streamed a line at a time, or as an Arrow stream, CSV or
+a Parquet file, limits on time, rows and
 memory, and a machine-readable kind for every reply that is not an answer.
 
 ## For agents

@@ -104,6 +104,22 @@
   meant to be two that are the same bytes need an `Idempotency-Key` each;
   the load generator gives its requests one. **A log written by 1.0.1 is
   not read by 1.0.0**: stop a server in order before going back.
+- **An answer as an Arrow stream, as CSV or as a Parquet file**, asked for
+  with `Accept` (`application/vnd.apache.arrow.stream`, `text/csv`,
+  `application/vnd.apache.parquet`) and sent as its rows are read, as
+  lines of JSON are: the reader holds a batch of it, and for a Parquet
+  file 16 MiB. Of a table of ten billion rows, an answer of 3.8 million
+  rows is 464 MB as an Arrow stream and sent in 0.12 s, where it is 717 MB
+  as lines of JSON in 0.47 s; 487 MB as CSV in 0.48 s; 56 MB as a Parquet
+  file in 0.73 s. pyarrow and Python's `csv` read each back to the same
+  rows (`scripts/sql_contract_check.sh`). CSV tells a value that is not
+  there (nothing at all) from text that is empty (`""`). **What goes wrong
+  after the first rows were sent ends the reply short** in these three
+  forms, which have no place to say it: an answer is whole only if its
+  reply ended as HTTP ends a body, which curl and every HTTP client tell.
+  How many rows there were and whether the question's own `max_rows` cut
+  them is said in HTTP trailers to an asker that takes them, and in a
+  Parquet file's own metadata.
 
 ## 1.0.0, 18 December 2026
 

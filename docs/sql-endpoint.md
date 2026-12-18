@@ -80,6 +80,119 @@ JSON, sent as the rows are read:
   `--max-rows` does not apply here; the question's own `max_rows` does.
 - An asker who closes the connection ends the question.
 
+## The answer, in other forms
+
+An asker says the form it takes with `Accept`:
+
+| `Accept` | the answer |
+|---|---|
+| `application/json`, or none of these | one JSON object, sent whole |
+| `application/x-ndjson` | lines of JSON |
+| `application/vnd.apache.arrow.stream` | an Arrow stream |
+| `text/csv` | CSV |
+| `application/vnd.apache.parquet` | a Parquet file |
+
+The form is the first of these the header names, in the order it names
+them. A type named with `q=0` is passed over; no other weight is read.
+
+```bash
+curl -s host:7280/api/v1/sql -H 'accept: text/csv' \
+  -d '{"query": "select timestamp, service_name, body from acme.logs where severity_number >= 17"}' > errors.csv
+curl -s host:7280/api/v1/sql -H 'accept: application/vnd.apache.parquet' \
+  -d '{"query": "select * from acme.logs where timestamp > now() - interval '\''1 hour'\''"}' -o hour.parquet
+```
+
+```python
+import json, urllib.request, pyarrow.ipc
+ask = urllib.request.Request("http://host:7280/api/v1/sql",
+                             json.dumps({"query": "select * from acme.logs limit 100000"}).encode(),
+                             {"accept": "application/vnd.apache.arrow.stream"})
+table = pyarrow.ipc.open_stream(urllib.request.urlopen(ask)).read_all()
+```
+
+The last three are sent as the rows are read, as lines of JSON are, and
+what is said above of those holds for them. The reply does not begin until
+the first rows are read, so what can be told before any row is told with a
+status and in JSON, whatever was asked for. The reader holds a batch of the
+answer and not the whole. `--max-rows` does not apply, and the question's
+own `max_rows` does. An asker who closes the connection ends the question.
+
+- **An Arrow stream** is Arrow's IPC streaming format: the schema, a record
+  batch for each batch of rows read, and the mark of the end. The columns
+  have the types `describe` gives, but for two things. Text and bytes that
+  DataFusion makes as views (`Utf8View` and `BinaryView`, which
+  `cast(x as varchar)` gives) are sent as `Utf8` and `Binary`, which every
+  Arrow library reads. And every column is sent as one that may have no
+  value.
+- **CSV** is as RFC 4180 has it, with lines that end in a line feed. The
+  first line is the columns' names. A number, a truth value or a time is
+  the text `cast(x as varchar)` gives in a question
+  (`2025-12-21T03:14:49.111324Z` for a `Timestamp`); bytes are lowercase
+  hex; a map, a list or a struct is the JSON the JSON answers have for it.
+  A cell with a comma, a quote or the end of a line in it is between
+  quotes, and its own quotes are doubled. **A value that is not there is
+  nothing at all, and text that is empty is `""`**, as PostgreSQL's `COPY`
+  writes them, so a reader that looks can tell them apart; Python's `csv`
+  reads both as empty text. A row of one column with no value is an empty
+  line, which some readers pass over. A cell is the row's own text: a
+  spreadsheet that takes a cell beginning with `=` for a formula will take
+  a log line for one.
+- **A Parquet file** is compressed with zstd and written a row group at a
+  time: rows wait in the reader until the writer counts 16 MiB of them and
+  are then sent as a row group, so a long answer is a file of many row
+  groups. Its types are those of the Arrow stream.
+
+```
+timestamp,timestamp_ns,trace_id,severity_number,service_name,resource_attributes,log_attributes_int
+2025-12-21T03:14:49.111324Z,1766286889111324000,bc1732ac41e9226db92b224b6b3c0fb2,0,svc-hot,"{""service.name"":""svc-hot"",""telemetry.sdk.language"":""nodejs""}",
+```
+
+**What these three cannot say in themselves.** Lines of JSON end with a
+line that counts the rows, or says what went wrong. These have no such
+line.
+
+- *How many rows, and whether the answer was cut.* It is said after the
+  reply, in HTTP trailers, to an asker that sends `TE: trailers`:
+  `siglake-row-count`, `siglake-truncated` (`true` or `false`) and
+  `siglake-stats` (the `stats` of the JSON answers). curl writes them with
+  the headers (`-D`). A Parquet file says the last two in itself as well,
+  as `siglake.truncated` and `siglake.stats` in its own metadata. An
+  answer is cut only at the question's own `max_rows`: one that set none
+  has every row.
+- *What went wrong after the first rows were sent.* **The reply ends
+  short.** The status went before the rows, and there is no place for an
+  error in an Arrow stream, in CSV or in a Parquet file, so the reader
+  closes the connection without the end HTTP gives a body. Every HTTP
+  client tells that from a reply that is whole: curl exits with 18, and
+  Python's `http.client` raises `IncompleteRead`. **An answer in these
+  forms is whole only if its reply ended as HTTP ends a body.** Go by the
+  client and not by the bytes: a Parquet file that ended short has no
+  footer and no reader takes it, but CSV that ended short is still CSV,
+  and pyarrow reads an Arrow stream that ended between two batches as a
+  shorter stream, without complaint. Why it ended is not said in these
+  forms: the same question asked a line at a time says it in its last
+  line, and the reader counts it (`siglake_query_questions_failed`,
+  `siglake_query_questions_out_of_time`).
+
+Measured on 18 December 2026 against a table of ten billion log records
+(`scripts/sql_contract_check.sh`, 16 cores with 61 GiB, asker and reader
+on the one machine): one answer of 3.8 million rows of four columns, taken
+and thrown away three times in each form, turn about.
+
+| form | size | seconds, the middle of three | the reader grew by |
+|---|---|---|---|
+| lines of JSON | 717 MB | 0.47 | under 0.1 GiB |
+| an Arrow stream | 464 MB | 0.12 | 0.2 GiB at the most |
+| CSV | 487 MB | 0.48 | under 0.1 GiB |
+| a Parquet file | 56 MB | 0.73 | 0.3 GiB at the most |
+
+The same answer sent whole as JSON took 1.2 s and the reader grew by 3.1
+to 3.6 GiB. pyarrow 21.0.0 read the Arrow stream and the Parquet file, and
+Python's `csv` the CSV, back to the rows the lines of JSON have: 57,137
+rows of all 27 columns, compared row by row. A question given up at 1.5 s
+had by then sent 3.2 GB as an Arrow stream, 1.4 GB as CSV or 123 MB of a
+Parquet file, and curl and `http.client` both said the reply ended short.
+
 ## What a question may take
 
 | | set with | default | past it |
@@ -94,7 +207,7 @@ JSON, sent as the rows are read:
 0 for any of the reader's own means no most.
 
 - **Time** is counted from when the reader begins on the question to its
-  last row, sending included for an answer sent a line at a time. A question given up
+  last row, sending included for an answer sent as its rows are read. A question given up
   stops asking the store; what it had already asked for is taken and let
   go.
 - **Memory** counts what questions hold to work with: the groups they
@@ -308,6 +421,10 @@ is.
 
 ## Values in rows
 
+CSV has the same text without JSON's quotes, a map as its JSON, and
+nothing at all for no value; an Arrow stream and a Parquet file have each
+column in its own type.
+
 | column type | in JSON |
 |---|---|
 | text | a string |
@@ -346,4 +463,3 @@ they have held since the reader started).
 - A workspace a request's unqualified table names are read in.
 - Limits a token or a workspace: every question takes from the same reader.
 - A most for one question's memory, apart from all of them together.
-- An answer in a form other than JSON.

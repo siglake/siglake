@@ -27,9 +27,12 @@
 //! the server gives ([`Limits`]), and a key that is not known is refused.
 //! Asked with `Accept: application/x-ndjson` the answer is sent a line at a
 //! time as its rows are read, and the reader holds a batch of it and not
-//! the whole. A question without an answer is told why in words and by a
-//! kind: `request`, `question`, `token`, `size`, `busy`, `time`, `memory`,
-//! `failed`.
+//! the whole. So it is sent as an Arrow stream, as CSV and as a Parquet
+//! file, each asked for with `Accept` ([`crate::forms`]). A question
+//! without an answer is told why in words and by a kind: `request`,
+//! `question`, `token`, `size`, `busy`, `time`, `memory`, `failed`. In the
+//! three forms that are not JSON, what goes wrong after the first rows
+//! were sent has no place to be said: the reply ends short ([`Cut`]).
 //!
 //! With tokens ([`siglake::tokens`]) a question is answered only if it bears
 //! one (`Authorization: Bearer <token>`) that may ask of every workspace
@@ -61,10 +64,8 @@ use serde_json::json;
 use siglake::tokens::{Denied, Right, Tokens};
 use tokio::net::TcpListener;
 
+use crate::forms::{Form, Written};
 use crate::{Engine, Unanswered, Within};
-
-/// What an asker says it accepts to have its answer a line at a time.
-const NDJSON: &str = "application/x-ndjson";
 
 /// The seconds the buckets of `siglake_query_question_seconds` end at.
 const WITHIN_SECS: [f64; 12] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
@@ -207,11 +208,27 @@ fn questions(served: &Served, text: &mut String) {
     let _ = writeln!(text, "siglake_query_question_seconds_count {ended}");
 }
 
-/// A reply's body: sent whole, or a line at a time as the rows are read.
-type Body = UnsyncBoxBody<Bytes, Infallible>;
+/// A reply's body: sent whole, or a part at a time as the rows are read.
+type Body = UnsyncBoxBody<Bytes, Cut>;
+
+/// Why a reply ends short: its answer could not be finished after the
+/// first of it was sent, in a form with no place to say so
+/// ([`Form::says_what_went_wrong`]). The connection is closed without the
+/// end HTTP gives a body, which is how the asker's client knows that what
+/// it has is not the whole answer.
+#[derive(Debug)]
+pub struct Cut;
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the answer could not be finished after the first of it was sent")
+    }
+}
+
+impl std::error::Error for Cut {}
 
 fn reply(status: StatusCode, content_type: &str, body: String) -> Response<Body> {
-    Response::builder().status(status).header("content-type", content_type).body(Full::new(Bytes::from(body)).boxed_unsync()).expect("a response")
+    Response::builder().status(status).header("content-type", content_type).body(Full::new(Bytes::from(body)).map_err(|never| match never {}).boxed_unsync()).expect("a response")
 }
 
 /// A reply that is no answer: what went wrong in words, and which kind of
@@ -360,37 +377,33 @@ where
     Ok(Some(Bytes::from(read)))
 }
 
-/// The lines of an answer sent a line at a time, as they are made.
-struct Lines(tokio::sync::mpsc::Receiver<Bytes>);
+/// The parts of an answer sent as its rows are read, as they are made.
+struct Parts(tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, Cut>>);
 
-impl futures::Stream for Lines {
-    type Item = Result<Frame<Bytes>, Infallible>;
+impl futures::Stream for Parts {
+    type Item = Result<Frame<Bytes>, Cut>;
 
     fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx).map(|line| line.map(|line| Ok(Frame::data(line))))
+        self.0.poll_recv(cx)
     }
 }
 
-/// A line of rows: `{"rows":[{...},...]}`.
-fn rows_line(batch: &arrow::array::RecordBatch) -> Result<Bytes> {
-    let mut writer = arrow::json::ArrayWriter::new(br#"{"rows":"#.to_vec());
-    writer.write(batch)?;
-    writer.finish()?;
-    let mut line = writer.into_inner();
-    line.extend_from_slice(b"}\n");
-    Ok(Bytes::from(line))
-}
+/// What is said after an answer in a form that does not count its own rows,
+/// to an asker that takes trailers (`TE: trailers`).
+const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 
-/// Answer a question a line at a time. The reply does not begin until the
-/// first rows are read, so a question that cannot be answered at all is
-/// told so with a status, as one whose answer is sent whole. After that
-/// the status has been sent: a failure is the last line, and an answer is
-/// whole only if its last line counts its rows.
-async fn streamed(engine: Arc<Engine>, served: Arc<Served>, mut question: Question, asked: Asked) -> Response<Body> {
+/// Answer a question as its rows are read, in `form`. The reply does not
+/// begin until the first rows are read, so a question that cannot be
+/// answered at all is told so with a status, as one whose answer is sent
+/// whole. After that the status has been sent. In lines of JSON a failure
+/// is the last line, and an answer is whole only if its last line counts
+/// its rows. The other forms have no place for it: the reply ends short,
+/// and an answer is whole only if its reply ended as HTTP ends a body.
+async fn streamed(engine: Arc<Engine>, served: Arc<Served>, mut question: Question, asked: Asked, form: Form, after: bool) -> Response<Body> {
     let (head, begun) = tokio::sync::oneshot::channel::<Result<(), Unanswered>>();
-    // The lines wait in the reader for the asker to take them: no more
+    // The parts wait in the reader for the asker to take them: no more
     // than two of them, and the reading waits with them.
-    let (lines, taken) = tokio::sync::mpsc::channel::<Bytes>(2);
+    let (parts, taken) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Cut>>(2);
     let counted = served.clone();
     tokio::spawn(async move {
         let mut rows = match engine.rows_within(&asked.query, asked.within).await {
@@ -401,37 +414,64 @@ async fn streamed(engine: Arc<Engine>, served: Arc<Served>, mut question: Questi
             Some(Err(why)) => return drop(head.send(Err(why))),
             next => next,
         };
-        let mut first = json!({"columns": rows.columns}).to_string();
-        first.push('\n');
-        // An asker who has gone takes no line: the reading ends with the task.
-        if head.send(Ok(())).is_err() || lines.send(Bytes::from(first)).await.is_err() {
+        let (mut written, first) = match Written::begin(form, &rows.columns, &rows.schema) {
+            Ok(begun) => begun,
+            Err(err) => return drop(head.send(Err(Unanswered::Failed(err)))),
+        };
+        // An asker who has gone takes no part: the reading ends with the task.
+        if head.send(Ok(())).is_err() || (!first.is_empty() && parts.send(Ok(Frame::data(first))).await.is_err()) {
             return;
         }
-        let last = loop {
-            let line = match next {
-                Some(Ok(batch)) => rows_line(&batch).map_err(Unanswered::Failed),
+        let read = loop {
+            let part = match next {
+                Some(Ok(batch)) => written.rows(&batch).map_err(Unanswered::Failed),
                 Some(Err(why)) => Err(why),
-                None => break json!({"row_count": rows.rows, "truncated": rows.truncated, "stats": rows.stats(&engine)}).to_string(),
+                None => break Ok(()),
             };
-            let line = match line {
-                Ok(line) => line,
-                Err(why) => {
-                    counted.count(&why);
-                    let _ = lines.send(Bytes::from(no_answer(told(&why).1, &why) + "\n")).await;
-                    return;
+            match part {
+                // A Parquet file's rows wait until they make a row group.
+                Ok(part) if part.is_empty() => {}
+                Ok(part) => {
+                    if parts.send(Ok(Frame::data(part))).await.is_err() {
+                        return;
+                    }
                 }
-            };
-            if lines.send(line).await.is_err() {
-                return;
+                Err(why) => break Err(why),
             }
             next = rows.next().await;
         };
-        if lines.send(Bytes::from(last + "\n")).await.is_ok() {
-            question.answered();
+        let stats = rows.stats(&engine);
+        match read.and_then(|()| written.end(rows.rows, rows.truncated, &stats).map_err(Unanswered::Failed)) {
+            Ok(last) => {
+                if !last.is_empty() && parts.send(Ok(Frame::data(last))).await.is_err() {
+                    return;
+                }
+                if after {
+                    let mut said = hyper::HeaderMap::new();
+                    said.insert("siglake-row-count", hyper::header::HeaderValue::from(rows.rows as u64));
+                    said.insert("siglake-truncated", hyper::header::HeaderValue::from_static(if rows.truncated { "true" } else { "false" }));
+                    if let Ok(stats) = hyper::header::HeaderValue::from_str(&stats.to_string()) {
+                        said.insert("siglake-stats", stats);
+                    }
+                    if parts.send(Ok(Frame::trailers(said))).await.is_err() {
+                        return;
+                    }
+                }
+                question.answered();
+            }
+            Err(why) => {
+                counted.count(&why);
+                let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
+                let _ = parts.send(said).await;
+            }
         }
     });
     match begun.await {
-        Ok(Ok(())) => Response::builder().status(StatusCode::OK).header("content-type", NDJSON).body(StreamBody::new(Lines(taken)).boxed_unsync()).expect("a response"),
+        Ok(Ok(())) => {
+            let response = Response::builder().status(StatusCode::OK).header("content-type", form.content_type());
+            let response = if after { response.header("trailer", SAID_AFTER) } else { response };
+            response.body(StreamBody::new(Parts(taken)).boxed_unsync()).expect("a response")
+        }
         Ok(Err(why)) => {
             served.count(&why);
             not_answered(why)
@@ -496,7 +536,12 @@ where
             if let Some(Err(why)) = tokens.as_ref().map(|tokens| tokens.check_all(bearer.as_deref(), Right::Ask, std::iter::empty::<&str>())) {
                 return Ok(denied(why));
             }
-            let lines = request.headers().get_all(hyper::header::ACCEPT).iter().any(|accept| accept.to_str().is_ok_and(|accept| accept.contains(NDJSON)));
+            let form = Form::accepted(request.headers().get_all(hyper::header::ACCEPT).iter().filter_map(|accept| accept.to_str().ok()));
+            // Lines of JSON count their own rows in their last line. What the
+            // other forms have no place for is said after them, to an asker
+            // that takes trailers.
+            let trailers = request.headers().get_all(hyper::header::TE).iter().any(|te| te.to_str().is_ok_and(|te| te.split(',').any(|te| te.trim().eq_ignore_ascii_case("trailers"))));
+            let after = trailers && !form.says_what_went_wrong();
             // No more of a body is held than it may be long. One that says
             // it is too long is refused before any of it is held, and before
             // it is sent by a sender who waits to be told to (`Expect:
@@ -515,7 +560,7 @@ where
                 Err(err) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", err)),
             };
             let explain = path.ends_with("explain");
-            let asked = match asked(&body, limits, lines && !explain) {
+            let asked = match asked(&body, limits, form != Form::Whole && !explain) {
                 Ok(asked) => asked,
                 Err(why) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", why)),
             };
@@ -543,8 +588,8 @@ where
                 response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
                 return Ok(response);
             };
-            if lines {
-                return Ok(streamed(engine, served, question, asked).await);
+            if form != Form::Whole {
+                return Ok(streamed(engine, served, question, asked, form, after).await);
             }
             // On its own task: a query that panics takes its task, not the
             // connection, and one whose asker has gone is under way until it
@@ -889,11 +934,13 @@ mod tests {
         assert_eq!(metric(&endpoint, "siglake_query_questions_failed"), 0);
         // What goes wrong after rows have been sent is the last line: the
         // status went before it. The answer is not whole, and says so by
-        // not counting its rows.
-        let (status, said) = lines(&endpoint, r#"{"query": "select 100 / (20000 - value) as value from generate_series(1, 20000)"}"#).await;
+        // not counting its rows. The row that cannot be worked out is the
+        // last of two million: the rows of a short answer are worked out
+        // together, and the failure may then come before any of them.
+        let (status, said) = lines(&endpoint, r#"{"query": "select 100 / (2000000 - value) as value from generate_series(1, 2000000)"}"#).await;
         let last = said.last().unwrap();
         assert_eq!((status, last["kind"].as_str(), last.get("row_count")), (StatusCode::OK, Some("question"), None), "{last}");
-        assert!(!rows_of(&said).is_empty() && rows_of(&said).len() < 20000);
+        assert!(!rows_of(&said).is_empty() && rows_of(&said).len() < 2_000_000);
         // As running as long as it may.
         let (status, said) = lines(&endpoint, r#"{"query": "select value from generate_series(1, 50000000)", "timeout_ms": 40}"#).await;
         let last = said.last().unwrap();
@@ -901,6 +948,170 @@ mod tests {
         assert!(said.len() > 2);
         settled(&endpoint).await;
         assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_time"), metric(&endpoint, "siglake_query_questions_under_way")), (5, 2, 1, 0));
+    }
+
+    const ARROW: &str = "application/vnd.apache.arrow.stream";
+    const CSV: &str = "text/csv";
+    const PARQUET: &str = "application/vnd.apache.parquet";
+
+    /// What was said after a reply, by an asker that takes trailers.
+    type After = Option<hyper::HeaderMap>;
+
+    /// A reply in the form asked for with `accept`: its status, what it says
+    /// it is and what it says will be said after it, and its bytes with what
+    /// was said after them, or `Err` for a reply that ended short.
+    async fn formed(endpoint: &Arc<Endpoint>, accept: &str, trailers: bool, body: &str) -> (StatusCode, String, Option<String>, Result<(Bytes, After), Cut>) {
+        let request = Request::post("/api/v1/sql").header("accept", accept);
+        let request = if trailers { request.header("te", "trailers") } else { request };
+        let response = handle(endpoint.clone(), request.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await.unwrap();
+        let said = |name: &str| response.headers().get(name).map(|value| value.to_str().unwrap().to_string());
+        let (status, is, after) = (response.status(), said("content-type").unwrap(), said("trailer"));
+        let reply = response.into_body().collect().await.map(|reply| (reply.trailers().cloned(), reply.to_bytes())).map(|(after, bytes)| (bytes, after));
+        (status, is, after, reply)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_is_the_same_rows_in_every_form() {
+        use crate::forms::tests::{arrow_read, as_json, csv_read, parquet_read};
+        use crate::forms::{STATS, TRUNCATED};
+        let endpoint = endpoint(Limits { rows: None, ..Limits::default() });
+        // Every kind of value a question gives: numbers, text with what CSV
+        // puts between quotes, no value and empty text, text DataFusion
+        // makes as a view, a time, a list and a struct.
+        let rows = "select value as n, value / 4.0 as quarter, value % 2 = 0 as even, \
+            case when value % 5 = 0 then null when value % 5 = 1 then '' else concat('a \"', cast(value as varchar), '\", b') end as said, \
+            cast(value as varchar) as shown, to_timestamp_micros(1766000000000000 + value * 1000001) as at, \
+            make_array(value, null, value + 1) as list, named_struct('key', concat('k', cast(value as varchar)), 'value', value) as pair \
+            from generate_series(1, 20000)";
+        let ask = |sql: String, more: Value| {
+            let mut body = json!({"query": sql});
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            body.to_string()
+        };
+        let all = ask(format!("{rows} order by n"), json!({}));
+        let (status, whole_answer) = whole(&endpoint, &all).await;
+        assert_eq!((status, &whole_answer["row_count"]), (StatusCode::OK, &json!(20000)), "{whole_answer}");
+        let expected = whole_answer["rows"].as_array().unwrap();
+        let names = ["n", "quarter", "even", "said", "shown", "at", "list", "pair"];
+        assert_eq!(whole_answer["columns"], json!(names));
+
+        // An Arrow stream: the rows as they are, and after them what the JSON answers say of themselves.
+        let (status, is, after, reply) = formed(&endpoint, ARROW, true, &all).await;
+        assert_eq!((status, is.as_str(), after.as_deref()), (StatusCode::OK, ARROW, Some(SAID_AFTER)));
+        let (bytes, said) = reply.unwrap();
+        let said = said.expect("what is said after");
+        assert_eq!((said["siglake-row-count"].to_str().unwrap(), said["siglake-truncated"].to_str().unwrap()), ("20000", "false"));
+        assert!(serde_json::from_str::<Value>(said["siglake-stats"].to_str().unwrap()).unwrap()["elapsed_ms"].as_f64().is_some());
+        let (schema, read) = arrow_read(&bytes);
+        assert_eq!(schema.fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(), names);
+        assert_eq!(schema.field_with_name("shown").unwrap().data_type(), &arrow::datatypes::DataType::Utf8);
+        assert!(read.len() > 1, "sent as it was read, a batch at a time");
+        assert_eq!(&as_json(&read), expected);
+
+        // A Parquet file: the same, and whether it was cut in its own metadata.
+        let (status, is, _, reply) = formed(&endpoint, PARQUET, true, &all).await;
+        assert_eq!((status, is.as_str()), (StatusCode::OK, PARQUET));
+        let (bytes, said) = reply.unwrap();
+        assert_eq!(said.unwrap()["siglake-row-count"], "20000");
+        let (_, read, said, _) = parquet_read(bytes.to_vec());
+        assert_eq!(&as_json(&read), expected);
+        assert!(said.contains(&(TRUNCATED.to_string(), Some("false".to_string()))) && said.iter().any(|(key, _)| key == STATS), "{said:?}");
+
+        // CSV: the names, then each value as the text a question's own cast
+        // to text gives, a list and a struct as the JSON answers have them,
+        // and no value told from empty text.
+        let (status, is, _, reply) = formed(&endpoint, CSV, true, &all).await;
+        assert_eq!((status, is.as_str()), (StatusCode::OK, "text/csv; charset=utf-8; header=present"));
+        let (bytes, said) = reply.unwrap();
+        assert_eq!(said.unwrap()["siglake-truncated"], "false");
+        let read = csv_read(std::str::from_utf8(&bytes).unwrap());
+        assert_eq!(read[0], names.iter().map(|name| Some(name.to_string())).collect::<Vec<_>>());
+        let as_text = ask(format!("select cast(n as varchar) as n, cast(quarter as varchar) as quarter, cast(even as varchar) as even, said, shown, cast(at as varchar) as at from ({rows}) order by cast(n as bigint)"), json!({}));
+        let (status, as_text) = whole(&endpoint, &as_text).await;
+        assert_eq!(status, StatusCode::OK, "{as_text}");
+        assert_eq!(read.len(), 1 + 20000);
+        for (at, cells) in read[1..].iter().enumerate() {
+            for (cell, name) in names[..6].iter().enumerate() {
+                assert_eq!(cells[cell].as_deref(), as_text["rows"][at].get(name).map(|text| text.as_str().unwrap()), "{name} of row {at}");
+            }
+            for (cell, name) in [(6, "list"), (7, "pair")] {
+                assert_eq!(serde_json::from_str::<Value>(cells[cell].as_deref().unwrap()).unwrap(), expected[at][name], "{name} of row {at}");
+            }
+        }
+        // Row 5 has no value in `said`, row 1 has empty text, and row 2 has quotes and a comma.
+        assert_eq!((&read[5][3], read[1][3].as_deref(), read[2][3].as_deref()), (&None, Some(""), Some(r#"a "2", b"#)));
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("\n1,0.25,false,\"\",1,") && text.contains("\n5,1.25,false,,5,") && text.contains("\n2,0.5,true,\"a \"\"2\"\", b\",2,"), "{}", &text[..400]);
+
+        // The question's own most rows cuts each of them, and each says so
+        // where it can: after the reply for all three, and a Parquet file
+        // in itself. An asker that takes no trailers is told nothing after.
+        let cut = ask(format!("{rows} order by n"), json!({"max_rows": 9000}));
+        for accept in [ARROW, CSV, PARQUET] {
+            let (status, _, after, reply) = formed(&endpoint, accept, true, &cut).await;
+            let (bytes, said) = reply.unwrap();
+            let said = said.unwrap();
+            assert_eq!((status, after.as_deref(), said["siglake-row-count"].to_str().unwrap(), said["siglake-truncated"].to_str().unwrap()), (StatusCode::OK, Some(SAID_AFTER), "9000", "true"), "{accept}");
+            let (status, _, after, reply) = formed(&endpoint, accept, false, &cut).await;
+            let (again, said) = reply.unwrap();
+            assert_eq!((status, after, said.is_none()), (StatusCode::OK, None, true), "{accept}");
+            let rows = match accept {
+                ARROW => as_json(&arrow_read(&bytes).1),
+                PARQUET => {
+                    let (_, read, said, _) = parquet_read(bytes.to_vec());
+                    assert!(said.contains(&(TRUNCATED.to_string(), Some("true".to_string()))), "{said:?}");
+                    as_json(&read)
+                }
+                _ => {
+                    assert_eq!(bytes, again);
+                    let read = csv_read(std::str::from_utf8(&bytes).unwrap());
+                    assert_eq!((read.len(), read[9000][0].as_deref()), (1 + 9000, Some("9000")));
+                    continue;
+                }
+            };
+            assert_eq!(&rows[..], &expected[..9000], "{accept}");
+        }
+
+        // No row at all: the columns, in each form's own way.
+        let none = ask(format!("select * from ({rows}) where n > 99999"), json!({}));
+        let (_, _, _, reply) = formed(&endpoint, ARROW, false, &none).await;
+        let (schema, read) = arrow_read(&reply.unwrap().0);
+        assert_eq!((schema.fields().len(), read.len()), (8, 0));
+        let (_, _, _, reply) = formed(&endpoint, CSV, false, &none).await;
+        assert_eq!(&reply.unwrap().0[..], b"n,quarter,even,said,shown,at,list,pair\n");
+        let (_, _, _, reply) = formed(&endpoint, PARQUET, false, &none).await;
+        let (schema, read, _, _) = parquet_read(reply.unwrap().0.to_vec());
+        assert_eq!((schema.fields().len(), read.iter().map(|batch| batch.num_rows()).sum::<usize>()), (8, 0));
+        // A plan is text whatever is accepted, and lines of JSON say nothing after themselves.
+        let response = handle(endpoint.clone(), Request::post("/api/v1/explain").header("accept", CSV).body(Full::new(Bytes::from(r#"{"query": "select 1"}"#))).unwrap()).await.unwrap();
+        assert_eq!((response.status(), response.headers()["content-type"].to_str().unwrap()), (StatusCode::OK, "text/plain"));
+        let (status, is, after, reply) = formed(&endpoint, "application/x-ndjson", true, r#"{"query": "select 1 as one"}"#).await;
+        assert_eq!((status, is.as_str(), after, reply.unwrap().1.is_none()), (StatusCode::OK, "application/x-ndjson", None, true));
+        settled(&endpoint).await;
+        assert_eq!(metric(&endpoint, "siglake_query_questions_failed"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_goes_wrong_after_the_first_rows_ends_a_reply_that_is_not_json_short() {
+        let endpoint = endpoint(Limits::default());
+        for accept in [ARROW, CSV, PARQUET] {
+            // Before any row is sent it is told with a status and in JSON, whatever was asked for.
+            let (status, is, _, reply) = formed(&endpoint, accept, true, r#"{"query": "select nothing from nowhere"}"#).await;
+            let reply: Value = serde_json::from_slice(&reply.unwrap().0).unwrap();
+            assert_eq!((status, is.as_str(), reply["kind"].as_str()), (StatusCode::BAD_REQUEST, "application/json", Some("question")), "{accept}: {reply}");
+            // After that the status has gone, and these forms have no place
+            // to say it: the reply ends short, which is no end of a body.
+            let (status, is, _, reply) = formed(&endpoint, accept, true, r#"{"query": "select 100 / (2000000 - value) as value from generate_series(1, 2000000)"}"#).await;
+            assert_eq!((status, is.starts_with(accept), reply.is_err()), (StatusCode::OK, true, true), "{accept}");
+            // As running as long as it may.
+            let (status, _, _, reply) = formed(&endpoint, accept, false, r#"{"query": "select value from generate_series(1, 50000000)", "timeout_ms": 40}"#).await;
+            assert_eq!((status, reply.is_err()), (StatusCode::OK, true), "{accept}");
+        }
+        settled(&endpoint).await;
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_time"), metric(&endpoint, "siglake_query_questions_under_way")), (9, 9, 3, 0));
+        // And the reader answers the next.
+        let (status, _, _, reply) = formed(&endpoint, CSV, false, r#"{"query": "select 1 as one"}"#).await;
+        assert_eq!((status, &reply.unwrap().0[..]), (StatusCode::OK, &b"one\n1\n"[..]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
