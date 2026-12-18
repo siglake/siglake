@@ -84,7 +84,7 @@ jobs:
           docker rm "$CID" > /dev/null
           test "$(bin/siglake --version)" = "siglake $VERSION ($COMMIT)"
           test "$(bin/siglake-query --version)" = "siglake-query $VERSION ($COMMIT)"
-          tar -C bin -czf "$TAR" siglake siglake-query
+          tar --owner=0 --group=0 --numeric-owner -C bin -czf "$TAR" siglake siglake-query
           sha256sum "$TAR" > "$TAR.sha256"
       - uses: actions/upload-artifact@v4
         with:

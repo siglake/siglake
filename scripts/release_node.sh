@@ -110,7 +110,7 @@ sudo docker push "$IMAGE:$V-$ARCH" > "$OUT/image-push.log" 2>&1 || fail "the pus
 DIGEST="$(sudo docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$V-$ARCH")"
 # The two programs as the image holds them, for a machine without containers.
 TAR="siglake-$V-linux-$ARCH.tar.gz"
-tar -C "$OUT/bin" -czf "$OUT/$TAR" siglake siglake-query
+tar --owner=0 --group=0 --numeric-owner -C "$OUT/bin" -czf "$OUT/$TAR" siglake siglake-query
 ( cd "$OUT" && sha256sum "$TAR" > "$TAR.sha256" )
 aws s3 cp --only-show-errors "$OUT/$TAR" "$STORE/$V/$TAR" && aws s3 cp --only-show-errors "$OUT/$TAR.sha256" "$STORE/$V/$TAR.sha256" || fail "the programs could not be put in the store"
 

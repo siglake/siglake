@@ -49,7 +49,7 @@ one for arm64 and one for x86-64, each with its `.sha256`:
 
 ```bash
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
-curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.0/siglake-1.0.0-linux-$ARCH.tar.gz | sudo tar xz -C /usr/local/bin
+curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.0/siglake-1.0.0-linux-$ARCH.tar.gz | sudo tar xz --no-same-owner -C /usr/local/bin
 ```
 
 One table of logs in a local directory. No bucket and no catalog:
