@@ -4,6 +4,10 @@
 //! its connection, which is how a reader knows its asker has gone, and a
 //! reply that ends before HTTP says its body is whole is told from one that
 //! is: the forms that have no last line of their own are whole only then.
+//!
+//! No request waits without end unless it is told to: for a connection,
+//! for a reply to begin, and for each part of a reply there is a time after
+//! which the request is given up and its connection closed.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -111,6 +115,9 @@ pub struct Client {
     token: Option<String>,
     tls: Option<Arc<rustls::ClientConfig>>,
     connect_timeout: Duration,
+    /// How long to wait for a reply to begin, and for each part of one
+    /// after the part before; `None` waits without end.
+    wait: Option<Duration>,
     said_by: String,
     /// The profile whose token was held back from this endpoint, for the
     /// words of a reply that asks for one.
@@ -119,11 +126,39 @@ pub struct Client {
 
 pub const AGENT: &str = concat!("siglake-client/", env!("CARGO_PKG_VERSION"));
 
+/// How long a request waits for its reply to begin, and for each part of
+/// it, unless told: as long as a reader lets a question run unless its
+/// operator said otherwise (its `--max-seconds`, 300), and five seconds
+/// more, in which a reader that gave a question up then has said so.
+pub const DEFAULT_WAIT: Duration = Duration::from_secs(305);
+
+/// The task that drives a connection, ended with whatever holds this: a
+/// request given up, for its time or because its asker went away, closes
+/// its connection there and then, and the reader ends the question.
+struct Driven(tokio::task::JoinHandle<()>);
+
+impl Drop for Driven {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl Client {
     pub fn new(resolved: &Resolved) -> Result<Client, Failure> {
         let target = Target::parse(&resolved.endpoint)?;
         let tls = if target.https { Some(Arc::new(trust(resolved.ca_file.as_deref())?)) } else { None };
-        Ok(Client { target, token: resolved.token.clone(), tls, connect_timeout: resolved.connect_timeout, said_by: resolved.said_by.clone(), token_withheld: resolved.token_withheld.clone() })
+        Ok(Client { target, token: resolved.token.clone(), tls, connect_timeout: resolved.connect_timeout, wait: Some(DEFAULT_WAIT), said_by: resolved.said_by.clone(), token_withheld: resolved.token_withheld.clone() })
+    }
+
+    /// The same client, waiting this long for a reply to begin and for each
+    /// part of one; `None` waits without end.
+    pub fn waiting(&self, wait: Option<Duration>) -> Client {
+        Client { wait, ..self.clone() }
+    }
+
+    /// How long this client waits for a reply to begin and for each part of one.
+    pub fn wait(&self) -> Option<Duration> {
+        self.wait
     }
 
     pub fn has_token(&self) -> bool {
@@ -142,6 +177,11 @@ impl Client {
             Err(_) => return Err(self.unreachable(format!("no connection within {:?}", self.connect_timeout))),
         };
         let _ = tcp.set_nodelay(true);
+        // A peer that has gone without a word (a machine switched off, a
+        // path that drops what it carries) is found by TCP's own probes,
+        // also by a client told to wait without end.
+        let probes = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15));
+        let _ = socket2::SockRef::from(&tcp).set_tcp_keepalive(&probes);
         let Some(tls) = &self.tls else { return Ok(Box::new(tcp)) };
         let name = rustls::pki_types::ServerName::try_from(self.target.host.clone()).map_err(|_| self.unreachable("its host is not a name a certificate can be for"))?;
         let shake = tokio_rustls::TlsConnector::from(tls.clone()).connect(name, tcp);
@@ -162,9 +202,9 @@ impl Client {
             .handshake::<_, Full<Bytes>>(TokioIo::new(stream))
             .await
             .map_err(|err| self.unreachable(err))?;
-        let driven = tokio::spawn(async move {
+        let driven = Driven(tokio::spawn(async move {
             let _ = connection.await;
-        });
+        }));
         let mut request = http::Request::builder()
             .method(method)
             .uri(format!("{}{}", self.target.prefix, path))
@@ -187,10 +227,17 @@ impl Client {
             None => request.body(Full::new(Bytes::new())),
         }
         .map_err(|err| Failure::new(Kind::Failed, format!("the request could not be made: {err}")))?;
-        let response = match sender.send_request(request).await {
+        let sent = sender.send_request(request);
+        let response = match self.wait {
+            Some(wait) => match tokio::time::timeout(wait, sent).await {
+                Ok(response) => response,
+                Err(_) => return Err(Failure::new(Kind::Time, format!("no reply from {} within {wait:?}", self.target.url()))),
+            },
+            None => sent.await,
+        };
+        let response = match response {
             Ok(response) => response,
             Err(err) => {
-                driven.abort();
                 return Err(if err.is_incomplete_message() || err.is_closed() || err.is_canceled() {
                     Failure::new(Kind::Incomplete, format!("the reader at {} closed the connection without a reply", self.target.url()))
                 } else {
@@ -199,7 +246,7 @@ impl Client {
             }
         };
         let (parts, body) = response.into_parts();
-        Ok(Reply { status: parts.status.as_u16(), headers: parts.headers, body, trailers: None, ended: false, driven, _sender: sender })
+        Ok(Reply { status: parts.status.as_u16(), headers: parts.headers, body, trailers: None, ended: false, idle: self.wait, driven, _sender: sender })
     }
 }
 
@@ -252,15 +299,11 @@ pub struct Reply {
     body: Incoming,
     trailers: Option<HeaderMap>,
     ended: bool,
-    driven: tokio::task::JoinHandle<()>,
+    /// How long to wait for each part of the body.
+    idle: Option<Duration>,
+    /// The connection goes with the reply: a question still under way ends.
+    driven: Driven,
     _sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-}
-
-impl Drop for Reply {
-    fn drop(&mut self) {
-        // The connection goes with the reply: a question still under way ends.
-        self.driven.abort();
-    }
 }
 
 impl Reply {
@@ -281,7 +324,18 @@ impl Reply {
             if self.ended {
                 return Ok(None);
             }
-            match self.body.frame().await {
+            let frame = match self.idle {
+                Some(idle) => match tokio::time::timeout(idle, self.body.frame()).await {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        self.ended = true;
+                        self.driven.0.abort();
+                        return Err(Failure::new(Kind::Time, format!("the reply stopped: nothing more of it arrived within {idle:?}")));
+                    }
+                },
+                None => self.body.frame().await,
+            };
+            match frame {
                 None => {
                     self.ended = true;
                     return Ok(None);

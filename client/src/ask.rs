@@ -761,7 +761,7 @@ pub async fn pass(client: &Client, asked: &Asked, form: Form, retries: u32, sink
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(mut failure) => {
-                if trailers {
+                if trailers && failure.kind == Kind::Incomplete {
                     failure.hint = Some(format!("{} bytes had arrived. The reader gave the question up after its first rows (its time, its memory, or a failure of its own), or the connection broke: this form has no place to say which. The same question with --format ndjson is told", passed.bytes));
                 }
                 return Err(failure);

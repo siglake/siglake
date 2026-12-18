@@ -75,6 +75,13 @@ says so in `truncated`, and is given the seconds a question has unless said.
 A plan is read as far as those bytes. The reader's list of tables is read
 whole before it is cut, 64 MiB of it at the most.
 
+No call waits without end. Each waits for its reader as long as its
+question may run and five seconds more, and is then a failure of kind
+`time`, its connection closed. The list of tables that is asked for to say
+more of a `describe_table` the reader refused is waited for ten seconds at
+the most, and where it does not come the reader's own words are the
+failure.
+
 ### Failures
 
 What goes wrong with a call is the call's result, with `isError`, so that

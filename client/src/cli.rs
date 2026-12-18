@@ -13,7 +13,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use crate::ask::{self, Asked, Form, Rows};
 use crate::config::{self, parse_time, Connection, Environment, Profile, Profiles};
 use crate::failure::{report, Errors, Failure, Kind, Saying};
-use crate::http::{Client, Target};
+use crate::http::{Client, Target, DEFAULT_WAIT};
 use crate::mcp::McpArgs;
 use crate::out::Sink;
 use crate::render::{cell_of, counted, Expanded, Table};
@@ -95,6 +95,51 @@ pub enum Most {
     Rows(u64),
 }
 
+/// How long a command waits for the reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    For(Duration),
+    NoEnd,
+}
+
+fn parse_wait(text: &str) -> Result<Wait, String> {
+    match text.trim() {
+        "none" => Ok(Wait::NoEnd),
+        time => parse_time(time).map(Wait::For).map_err(|wrong| format!("{wrong}, or none to wait without end")),
+    }
+}
+
+impl Wait {
+    fn time(self) -> Option<Duration> {
+        match self {
+            Wait::For(time) => Some(time),
+            Wait::NoEnd => None,
+        }
+    }
+}
+
+/// The times of a question, from what was said of its time: what the reader
+/// is sent as the question's own, how long the client waits for the whole
+/// answer, and how long for the answer to begin and for each part of it.
+fn times(said: Option<Wait>) -> (Option<Duration>, Option<Duration>, Option<Duration>) {
+    match said {
+        // The reader's own most applies, and the client waits as long as
+        // that is unless the reader's operator said otherwise.
+        None => (None, None, Some(DEFAULT_WAIT)),
+        Some(Wait::For(time)) => (Some(time), Some(time + GRACE), Some(time + GRACE)),
+        Some(Wait::NoEnd) => (None, None, None),
+    }
+}
+
+/// A wait of the client's own that ran out, with what to do about it where
+/// no time was said.
+fn late(failure: Failure, said: Option<Wait>) -> Failure {
+    if failure.kind == Kind::Time && failure.status.is_none() && failure.hint.is_none() && said.is_none() {
+        return failure.hint(format!("unless told, the client waits {DEFAULT_WAIT:?} for a reply to begin and for each part of it, which is as long as a reader lets a question run unless its operator said otherwise: --timeout <time> gives the question that long, --timeout none waits without end"));
+    }
+    failure
+}
+
 fn parse_most(text: &str) -> Result<Most, String> {
     match text.trim() {
         "all" => Ok(Most::All),
@@ -117,9 +162,11 @@ pub struct AnswerArgs {
     /// --output. An answer that was cut says so on standard error
     #[arg(long, value_name = "N|all", value_parser = parse_most, help_heading = "The answer")]
     pub max_rows: Option<Most>,
-    /// Give the question up after this long: 30s, 500ms, 2m
-    #[arg(long, value_name = "TIME", value_parser = parse_time, help_heading = "The answer")]
-    pub timeout: Option<Duration>,
+    /// Give the question up after this long: 30s, 500ms, 2m. Unless said
+    /// the reader's own most applies, and the client waits 305s for the
+    /// answer to begin and for each part of it; none waits without end
+    #[arg(long, value_name = "TIME|none", value_parser = parse_wait, help_heading = "The answer")]
+    pub timeout: Option<Wait>,
     /// Times to ask again when the reader says to: it is busy, or its
     /// catalog or its store is away
     #[arg(long, value_name = "N", default_value_t = 2, help_heading = "The answer")]
@@ -161,6 +208,10 @@ pub struct TablesArgs {
     /// The reader's own list, as JSON, in place of a name a line
     #[arg(long)]
     pub json: bool,
+    /// How long to wait for the reader's reply to begin, and for each part
+    /// of it; none waits without end
+    #[arg(long, value_name = "TIME|none", default_value = "30s", value_parser = parse_wait)]
+    pub timeout: Wait,
     /// Times to ask again when the reader says to
     #[arg(long, value_name = "N", default_value_t = 2)]
     pub retry: u32,
@@ -190,9 +241,10 @@ pub struct ExplainArgs {
     /// Read the question from a file
     #[arg(short = 'f', long, value_name = "FILE", conflicts_with = "question")]
     pub file: Option<PathBuf>,
-    /// Give the plan up after this long: 30s, 500ms, 2m
-    #[arg(long, value_name = "TIME", value_parser = parse_time)]
-    pub timeout: Option<Duration>,
+    /// Give the plan up after this long: 30s, 500ms, 2m. Unless said the
+    /// client waits 305s for it; none waits without end
+    #[arg(long, value_name = "TIME|none", value_parser = parse_wait)]
+    pub timeout: Option<Wait>,
     /// Times to ask again when the reader says to
     #[arg(long, value_name = "N", default_value_t = 2)]
     pub retry: u32,
@@ -207,6 +259,10 @@ pub struct StatusArgs {
     /// As one JSON object
     #[arg(long)]
     pub json: bool,
+    /// How long to wait for each of the reader's replies; none waits
+    /// without end
+    #[arg(long, value_name = "TIME|none", default_value = "10s", value_parser = parse_wait)]
+    pub timeout: Wait,
     #[command(flatten)]
     pub connection: Connection,
     #[command(flatten)]
@@ -406,6 +462,7 @@ async fn sql(args: SqlArgs) -> Result<(), Failure> {
 async fn describe(args: DescribeArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
     let (client, _) = client_for(&args.connection, token)?;
+    let client = client.waiting(times(args.answer.timeout).2);
     match answer(&client, format!("DESCRIBE {}", ask::quoted(&args.table)), &args.answer, args.say.errors, None).await {
         Err(failure) if failure.kind == Kind::Question => Err(no_such_table(&client, &args.table, failure, "siglake tables").await),
         ended => ended,
@@ -467,7 +524,9 @@ async fn answer(client: &Client, query: String, args: &AnswerArgs, errors: Error
         None if file.is_some() => (None, false),
         None => (default_rows, default_rows.is_some()),
     };
-    let asked = Asked { query, max_rows, timeout: args.timeout };
+    let (sent, whole, wait) = times(args.timeout);
+    let client = &client.waiting(wait);
+    let asked = Asked { query, max_rows, timeout: sent };
     let mut sink = match file {
         Some(path) => Sink::file(path)?,
         None => Sink::stdout(),
@@ -478,13 +537,14 @@ async fn answer(client: &Client, query: String, args: &AnswerArgs, errors: Error
             Some(form) => passed(client, &asked, form, args.retry, &mut sink, &says).await,
         }
     };
-    let outcome = match args.timeout {
-        Some(timeout) => match tokio::time::timeout(timeout + GRACE, work).await {
-            Ok(ended) => ended?,
+    let ended = match (whole, sent) {
+        (Some(whole), Some(timeout)) => match tokio::time::timeout(whole, work).await {
+            Ok(ended) => ended,
             Err(_) => return Err(Failure::new(Kind::Time, format!("no answer within {timeout:?}, and the reader did not say it had given the question up"))),
         },
-        None => work.await?,
+        _ => work.await,
     };
+    let outcome = ended.map_err(|failure| late(failure, args.timeout))?;
     sink.finish()?;
 
     if outcome.truncated == Some(true) {
@@ -577,6 +637,7 @@ async fn passed(client: &Client, asked: &Asked, form: Form, retries: u32, sink: 
 async fn tables(args: TablesArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
     let (client, _) = client_for(&args.connection, token)?;
+    let client = client.waiting(args.timeout.time());
     let (tables, body) = ask::tables(&client, args.retry).await?;
     let mut sink = Sink::stdout();
     if args.json {
@@ -599,11 +660,14 @@ async fn tables(args: TablesArgs) -> Result<(), Failure> {
 async fn explain(args: ExplainArgs) -> Result<(), Failure> {
     let (query, token) = question(args.question.as_deref(), args.file.as_deref(), &args.connection)?;
     let (client, _) = client_for(&args.connection, token)?;
-    let asked = Asked { query, max_rows: None, timeout: args.timeout };
-    let plan = match args.timeout {
-        Some(timeout) => tokio::time::timeout(timeout + GRACE, ask::explain(&client, &asked, args.retry)).await.map_err(|_| Failure::new(Kind::Time, format!("no plan within {timeout:?}")))??,
-        None => ask::explain(&client, &asked, args.retry).await?,
+    let (sent, whole, wait) = times(args.timeout);
+    let client = client.waiting(wait);
+    let asked = Asked { query, max_rows: None, timeout: sent };
+    let planned = match (whole, sent) {
+        (Some(whole), Some(timeout)) => tokio::time::timeout(whole, ask::explain(&client, &asked, args.retry)).await.map_err(|_| Failure::new(Kind::Time, format!("no plan within {timeout:?}")))?,
+        _ => ask::explain(&client, &asked, args.retry).await,
     };
+    let plan = planned.map_err(|failure| late(failure, args.timeout))?;
     let mut sink = Sink::stdout();
     sink.write(plan.as_bytes())?;
     if !plan.ends_with('\n') {
@@ -615,6 +679,7 @@ async fn explain(args: ExplainArgs) -> Result<(), Failure> {
 async fn status(args: StatusArgs) -> Result<(), Failure> {
     let token = if args.connection.token_stdin { Some(config::token_from_stdin()?) } else { None };
     let (client, resolved) = client_for(&args.connection, token)?;
+    let client = client.waiting(args.timeout.time());
     let ready = ask::ready(&client).await?;
     let release = ask::release(&client).await;
     let asking = ask::tables(&client, 0).await.map(|(tables, _)| tables.len());
@@ -789,6 +854,24 @@ mod tests {
         assert_eq!(hint, "no table of a workspace \"nobody\" is there for this token to ask of. The tables are: other00.logs, other01.logs, other02.logs");
         assert_eq!(tables_near("logs", &["logs", "spans"], "siglake tables"), "the tables are: logs, spans");
         assert_eq!(tables_near("acme.logs", &[], "siglake tables"), "no table is there for this token to ask of");
+    }
+
+    #[test]
+    fn a_question_without_a_time_still_has_an_end_unless_told_to_have_none() {
+        assert_eq!(parse_wait("none").unwrap(), Wait::NoEnd);
+        assert_eq!(parse_wait("90s").unwrap(), Wait::For(Duration::from_secs(90)));
+        assert!(parse_wait("never").unwrap_err().contains("none"));
+        let five = Duration::from_secs(5);
+        // Nothing said: nothing sent, and the client waits as long as a reader's own most and a little.
+        assert_eq!(times(None), (None, None, Some(Duration::from_secs(305))));
+        assert_eq!(times(Some(Wait::For(five))), (Some(five), Some(five * 2), Some(five * 2)));
+        assert_eq!(times(Some(Wait::NoEnd)), (None, None, None));
+        // The client's own wait that ran out says how to wait longer; a reader's own word for time does not.
+        let waited = Failure::new(Kind::Time, "no reply from http://127.0.0.1:7280 within 305s");
+        assert!(late(waited.clone(), None).hint.unwrap().contains("--timeout none"));
+        assert!(late(waited.clone(), Some(Wait::For(five))).hint.is_none());
+        assert!(late(waited.status(504), None).hint.is_none());
+        assert!(late(Failure::new(Kind::Question, "no"), None).hint.is_none());
     }
 
     #[test]

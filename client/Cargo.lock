@@ -538,6 +538,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "socket2",
  "terminal_size",
  "tokio",
  "tokio-rustls",

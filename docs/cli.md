@@ -72,6 +72,9 @@ client    1.0.0
 `--json` gives the same as one object. The exit code is 0 only when the
 reader is ready and a question may be asked: 16 when it is not ready, 4 when
 the token is refused. The reader's release is read from its `/metrics`.
+`status` waits ten seconds for each of the reader's replies and `tables`
+thirty, unless `--timeout <time>` says another: something at the address
+that takes a request and says nothing is exit 7 then.
 
 ### Profiles
 
@@ -113,7 +116,7 @@ from standard input. What a question may say is the reader's to tell
 | `--format <form>` | `table`, `csv`, `json`, `ndjson`, `arrow`, `parquet` |
 | `-o, --output <file>` | write the answer to a file; the file is there only if the answer is whole |
 | `--max-rows <n\|all>` | the most rows of the answer |
-| `--timeout <time>` | give the question up after `30s`, `500ms`, `2m` |
+| `--timeout <time\|none>` | give the question up after `30s`, `500ms`, `2m` |
 | `--retry <n>` | times to ask again when the reader says to (busy, or its catalog or store away); 2 unless said |
 | `-x, --expanded` | a table with a line for each column of each row |
 | `--max-cell-width <n>` | the widest a table's cell is shown |
@@ -150,8 +153,18 @@ figures for the question.
 
 **`--timeout`** is sent as the question's `timeout_ms`: the reader gives the
 question up then and says so (exit 7). The client waits five seconds more
-for that and then gives up itself, with the same kind. Without it the
-reader's own most applies.
+for that and then gives up itself, with the same kind.
+
+Without it nothing is sent and the reader's own most applies (its
+`--max-seconds`, 300 seconds unless its operator said another). The client
+then waits 305 seconds for the answer to begin, and as long again for each
+part of it after the part before: as long as a reader of that most can
+take, and five seconds in which it says so. A reader let run longer is
+asked with `--timeout` of that length. `--timeout none` sends nothing and
+waits without end; a peer that has gone is then found only by the probes
+of TCP itself, which every connection has on (after a minute of silence,
+every fifteen seconds). A wait that runs out is exit 7, and the connection
+is closed, which ends the question at a reader that is sending its answer.
 
 `siglake describe <table>` is `DESCRIBE` of the table and takes the same
 arguments; a table that is not there is exit 18, with the tables there are.
@@ -202,7 +215,7 @@ kind `reply`.
 | 4 | `token` | no token the reader knows, or one that may not ask of the workspace |
 | 5 | `request` | the reader refused the request's shape, or has no such path |
 | 6 | `size` | the question is longer than the reader takes |
-| 7 | `time` | the question ran as long as it may |
+| 7 | `time` | the question ran as long as it may, or no reply came within the time the client waits |
 | 8 | `busy` | as many questions are under way as may be: ask again |
 | 9 | `memory` | the question needs more memory than questions may hold |
 | 10 | `catalog` | the reader could not reach its catalog: ask again |

@@ -43,6 +43,9 @@ The resource siglake://query-guide tells how tables are named, the attribute map
 
 /// How long past a question's own time a call waits to be told.
 const GRACE: Duration = Duration::from_secs(5);
+/// How long the reader's list of tables is waited for when it is asked for
+/// only to say more of a failure.
+const LISTING: Duration = Duration::from_secs(10);
 /// What is held of one line of an answer past the bytes a call may have:
 /// the line that names the columns, and the reader's own last line.
 const SLACK: usize = 1024 * 1024;
@@ -695,9 +698,16 @@ impl Server {
         Duration::from_secs(self.limits.seconds)
     }
 
+    /// The client for a call given `time`: each of its requests waits as
+    /// long as the call itself does, and no longer.
+    fn client_for(&self, time: Duration) -> Client {
+        self.client.waiting(Some(time + GRACE))
+    }
+
     async fn list_tables(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
         arguments.only(&[])?;
-        let (tables, _) = self.within(self.own_time(), ask::tables(&self.client, self.retries)).await?;
+        let client = self.client_for(self.own_time());
+        let (tables, _) = self.within(self.own_time(), ask::tables(&client, self.retries)).await?;
         let mut lines = Vec::with_capacity(tables.len());
         let mut bytes = 0;
         for table in &tables {
@@ -716,8 +726,9 @@ impl Server {
         arguments.only(&["table"])?;
         let table = arguments.text("table")?.trim();
         let asked = Asked { query: format!("DESCRIBE {}", ask::quoted(table)), max_rows: None, timeout: Some(self.own_time()) };
+        let client = self.client_for(self.own_time());
         let described = self.within(self.own_time(), async {
-            let mut rows = Rows::open_within(&self.client, &asked, self.retries, held(self.limits.most_bytes)).await?;
+            let mut rows = Rows::open_within(&client, &asked, self.retries, held(self.limits.most_bytes)).await?;
             let mut columns: Vec<(String, String, bool)> = Vec::new();
             while let Some(batch) = rows.next().await? {
                 for row in &batch {
@@ -732,7 +743,13 @@ impl Server {
         });
         let columns = match described.await {
             Ok(columns) => columns,
-            Err(failure) if failure.kind == Kind::Question => return Err(crate::cli::no_such_table(&self.client, table, failure, "list_tables has them all").await),
+            Err(failure) if failure.kind == Kind::Question => {
+                // The reader's list says whether it was the table that is
+                // not there. It is waited for a short while, and where it
+                // does not come the reader's own words stand.
+                let listed = tokio::time::timeout(self.own_time().min(LISTING), crate::cli::no_such_table(&client, table, failure.clone(), "list_tables has them all")).await;
+                return Err(listed.unwrap_or(failure));
+            }
             Err(failure) => return Err(failure),
         };
         let mut lines = Vec::with_capacity(columns.len());
@@ -764,10 +781,11 @@ impl Server {
         let time = Duration::from_secs_f64(seconds.max(0.001));
         let asked = Asked { query: sql.to_string(), max_rows: Some(most_rows), timeout: Some(time) };
 
+        let client = self.client_for(time);
         let answered = self.within(time, async {
             // The call's bytes bound what is held of the answer as well as
             // what is given of it.
-            let mut rows = Rows::open_within(&self.client, &asked, self.retries, held(most_bytes)).await?;
+            let mut rows = Rows::open_within(&client, &asked, self.retries, held(most_bytes)).await?;
             let columns = rows.columns.clone();
             // A row as the reader writes it is its values and its columns'
             // names. One whose values are within the call's bytes is no
@@ -828,7 +846,8 @@ impl Server {
         let asked = Asked { query: arguments.text("sql")?.to_string(), max_rows: None, timeout: Some(self.own_time()) };
         // No more of the plan is read than a call may have.
         let most = usize::try_from(self.limits.most_bytes).unwrap_or(usize::MAX);
-        let (plan, whole) = self.within(self.own_time(), ask::explain_first(&self.client, &asked, self.retries, most)).await?;
+        let client = self.client_for(self.own_time());
+        let (plan, whole) = self.within(self.own_time(), ask::explain_first(&client, &asked, self.retries, most)).await?;
         let notice = (!whole).then(|| format!("the plan's first {} bytes, and it is longer", plan.len()));
         let mut structured = json!({"plan": plan, "truncated": notice.is_some()});
         let mut text = plan;
