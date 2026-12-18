@@ -2394,7 +2394,7 @@ impl Table {
         let held: usize = self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum();
         if held > FILE_LIST_MAX_FILES {
             // No list of this version: none of an earlier one may stand in its name.
-            let _ = self.store.store.delete(&current_list_key(&self.store)).await;
+            let _ = self.store.unwrite(&current_list_key(&self.store), Version { of: self.state.version, read: list_version, has: table_has }).await;
             return Ok(0);
         }
         let store = &self.store;
