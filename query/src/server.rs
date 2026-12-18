@@ -46,13 +46,22 @@
 //! question that has every one of those does not keep the reader from
 //! saying that it is ready, what its figures are, or that it is busy.
 //!
+//! A question is ended when it has run as long as it may, and when its
+//! asker has gone, which is when the connection it was asked on is closed:
+//! before its first row as after it. The threads it is answered on say that
+//! its time is over; if they have not [`LATE`] after, the threads that take
+//! requests say it. What was begun for it is let go of at the end of its
+//! turn on a thread ([`crate::paced`]), and it is counted as under way
+//! until then.
+//!
 //! Told to end (SIGTERM), the server takes no more connections, sends the
 //! answers that are under way, and ends: a reader holds nothing that is not
 //! in the store, so one can be taken away at any time.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -78,6 +87,11 @@ const WITHIN_SECS: [f64; 12] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2
 
 /// How long a server told to end waits for the answers under way.
 const LEAVE: Duration = Duration::from_secs(30);
+
+/// How long after a question's time is over the threads that take requests
+/// say so, if the threads it is answered on have not: those say it when it
+/// is over, unless something has every one of them.
+pub const LATE: Duration = Duration::from_millis(100);
 
 /// What the endpoint has been asked.
 #[derive(Default)]
@@ -383,14 +397,72 @@ where
     Ok(Some(Bytes::from(read)))
 }
 
+/// Work begun for a request on the threads questions are answered on. It
+/// is ended when it is let go of: so a request that is let go of, as one is
+/// whose asker has gone, ends what was begun for it, at the end of its turn
+/// on a thread.
+struct Work<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Work<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for Work<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
 /// The parts of an answer sent as its rows are read, as they are made.
-struct Parts(tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, Cut>>);
+struct Parts {
+    taken: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, Cut>>,
+    /// The reading: ended when the reply is let go of, as it is when its
+    /// asker has gone.
+    work: Work<()>,
+    /// When the question will have run [`LATE`] longer than it may, and
+    /// how long it may.
+    due: Option<(std::pin::Pin<Box<tokio::time::Sleep>>, Duration)>,
+    /// Whether the asker has been told why the answer ends short, which is
+    /// said once: by the reading, or here.
+    said_so: Arc<AtomicBool>,
+    served: Arc<Served>,
+    form: Form,
+    ended: bool,
+}
 
 impl futures::Stream for Parts {
     type Item = Result<Frame<Bytes>, Cut>;
 
     fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(part) = this.taken.poll_recv(cx) {
+            return Poll::Ready(part);
+        }
+        // No part is made. Once the question's time is over and the
+        // reading has not said so, it is said here and the reading ended.
+        let Some((due, limit)) = this.due.as_mut() else { return Poll::Pending };
+        if due.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let limit = *limit;
+        this.due = None;
+        if this.said_so.swap(true, Relaxed) {
+            // The reading says it: its last part is on its way.
+            return Poll::Pending;
+        }
+        let why = Unanswered::Time(limit);
+        this.served.count(&why);
+        this.work.0.abort();
+        this.ended = true;
+        Poll::Ready(Some(if this.form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) }))
     }
 }
 
@@ -412,7 +484,12 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     // than two of them, and the reading waits with them.
     let (parts, taken) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Cut>>(2);
     let counted = served.clone();
-    endpoint.begin(async move {
+    // When the threads that take requests say that the time is over, if
+    // the reading has not.
+    let due = asked.within.time.and_then(|limit| Some((tokio::time::Instant::now().checked_add(limit)?.checked_add(LATE)?, limit)));
+    let said_so = Arc::new(AtomicBool::new(false));
+    let saying = said_so.clone();
+    let work = endpoint.begin(async move {
         let mut rows = match engine.rows_within(&asked.query, asked.within).await {
             Ok(rows) => rows,
             Err(why) => return drop(head.send(Err(why))),
@@ -425,7 +502,8 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             Ok(begun) => begun,
             Err(err) => return drop(head.send(Err(Unanswered::Failed(err)))),
         };
-        // An asker who has gone takes no part: the reading ends with the task.
+        // An asker who has gone takes no part, and the reading is ended
+        // with the reply that is let go of then.
         if head.send(Ok(())).is_err() || (!first.is_empty() && parts.send(Ok(Frame::data(first))).await.is_err()) {
             return;
         }
@@ -466,18 +544,27 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                 }
                 question.answered();
             }
-            Err(why) => {
+            // Said once: not if the threads that take requests have said it.
+            Err(why) if !saying.swap(true, Relaxed) => {
                 counted.count(&why);
                 let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
                 let _ = parts.send(said).await;
             }
+            Err(_) => {}
         }
     });
-    match begun.await {
+    // Before the first rows the time may be over as well: the reading says
+    // so, or it is said here and the reading ended with what is let go of.
+    let begun = match due {
+        Some((at, limit)) => tokio::time::timeout_at(at, begun).await.unwrap_or(Ok(Err(Unanswered::Time(limit)))),
+        None => begun.await,
+    };
+    match begun {
         Ok(Ok(())) => {
             let response = Response::builder().status(StatusCode::OK).header("content-type", form.content_type());
             let response = if after { response.header("trailer", SAID_AFTER) } else { response };
-            response.body(StreamBody::new(Parts(taken)).boxed_unsync()).expect("a response")
+            let due = due.map(|(at, limit)| (Box::pin(tokio::time::sleep_until(at)), limit));
+            response.body(StreamBody::new(Parts { taken, work, due, said_so, served, form, ended: false }).boxed_unsync()).expect("a response")
         }
         Ok(Err(why)) => {
             served.count(&why);
@@ -506,19 +593,20 @@ impl Endpoint {
     }
 
     /// Begin `work` on the threads questions are answered on, which are not
-    /// the ones a request is taken on: the request waits for it there. On
-    /// its own task besides, so that work that panics takes its task and
-    /// not the connection.
-    fn begin<W>(&self, work: W) -> tokio::task::JoinHandle<W::Output>
+    /// the ones a request is taken on: the request waits for it there, and
+    /// what was begun is ended if the request is let go of. On its own task
+    /// besides, so that work that panics takes its task and not the
+    /// connection.
+    fn begin<W>(&self, work: W) -> Work<W::Output>
     where
-        W: std::future::Future + Send + 'static,
+        W: Future + Send + 'static,
         W::Output: Send + 'static,
     {
-        match self.questions.get() {
+        Work(match self.questions.get() {
             Some(questions) => questions.spawn(work),
             // Not served: asked as it is, on the threads of whoever asks.
             None => tokio::spawn(work),
-        }
+        })
     }
 }
 
@@ -618,17 +706,21 @@ where
             if form != Form::Whole {
                 return Ok(streamed(&endpoint, question, asked, form, after).await);
             }
-            // One whose asker has gone is under way until it ends or has
-            // run as long as it may.
-            let ran = endpoint
-                .begin(async move {
-                    let answer = engine.run_within(&asked.query, asked.within).await.and_then(|answer| answer.to_json().map_err(Unanswered::Failed));
-                    if answer.is_ok() {
-                        question.answered();
-                    }
-                    answer
-                })
-                .await;
+            // One whose asker has gone is ended with the request, which is
+            // let go of then. One that has run as long as it may is told so
+            // by the threads it is answered on, or here.
+            let limit = asked.within.time;
+            let ran = endpoint.begin(async move {
+                let answer = engine.run_within(&asked.query, asked.within).await.and_then(|answer| answer.to_json().map_err(Unanswered::Failed));
+                if answer.is_ok() {
+                    question.answered();
+                }
+                answer
+            });
+            let ran = match limit {
+                Some(limit) => tokio::time::timeout(limit.saturating_add(LATE), ran).await.unwrap_or(Ok(Err(Unanswered::Time(limit)))),
+                None => ran.await,
+            };
             match ran {
                 Ok(Ok(body)) => reply(StatusCode::OK, "application/json", body),
                 Ok(Err(why)) => {
@@ -1317,6 +1409,94 @@ mod tests {
         drop(taken);
         let first = first.join().unwrap();
         assert!(first.starts_with("HTTP/1.1 200") && first.contains(r#""seven":7"#), "{first}");
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    fn under_way(at: SocketAddr, questions: u64) -> bool {
+        over_the_wire(at, get("/metrics")).contains(&format!("siglake_query_questions_under_way {questions}\n"))
+    }
+
+    #[test]
+    fn a_question_is_told_that_its_time_is_over_while_questions_have_every_thread() {
+        let (at, questions) = served_on(2, Limits::default());
+        let taken = every_thread_taken(&questions, 2);
+        for accept in ["application/json", "application/x-ndjson", "text/csv"] {
+            let began = Instant::now();
+            let reply = over_the_wire(at, post(accept, r#"{"query": "select 7 as seven", "timeout_ms": 300}"#));
+            assert!(reply.starts_with("HTTP/1.1 504") && reply.contains(r#""kind":"time""#) && reply.contains("after 300 ms"), "{accept}: {reply}");
+            assert!((Duration::from_millis(300)..Duration::from_millis(1500)).contains(&began.elapsed()), "{accept}: {:?}", began.elapsed());
+        }
+        // Counted as out of time, and as under way until a thread is free to let each go.
+        let metrics = over_the_wire(at, get("/metrics"));
+        assert!(metrics.contains("siglake_query_questions_out_of_time 3\n") && metrics.contains("siglake_query_questions_under_way 3\n"), "{metrics}");
+        drop(taken);
+        let freed = Instant::now();
+        while !under_way(at, 0) {
+            assert!(freed.elapsed() < Duration::from_secs(2), "still under way");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let metrics = over_the_wire(at, get("/metrics"));
+        assert!(metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 3\n"), "{metrics}");
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_answer_whose_rows_are_flowing_is_told_that_its_time_is_over_while_questions_have_every_thread() {
+        let (at, questions) = served_on(2, Limits::default());
+        let began = Instant::now();
+        let asking = std::thread::spawn(move || over_the_wire(at, post("application/x-ndjson", r#"{"query": "select value from generate_series(1, 1000000000000)", "timeout_ms": 1000}"#)));
+        while !under_way(at, 1) {
+            assert!(began.elapsed() < Duration::from_secs(5), "the question was not taken");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Rows flow; then the threads they are read on are taken.
+        std::thread::sleep(Duration::from_millis(200));
+        let taken = every_thread_taken(&questions, 2);
+        assert!(began.elapsed() < Duration::from_millis(900), "{:?}", began.elapsed());
+        // The last of the reply, before the end HTTP gives a body sent in parts.
+        let reply = asking.join().unwrap();
+        let last = reply.trim_end().trim_end_matches('0').trim_end().lines().last().unwrap_or_default();
+        assert!(reply.starts_with("HTTP/1.1 200") && last.starts_with(r#"{"error":"#) && last.contains(r#""kind":"time""#) && last.contains("after 1000 ms"), "{last}");
+        assert!((Duration::from_millis(1000)..Duration::from_millis(2500)).contains(&began.elapsed()), "{:?}", began.elapsed());
+        assert!(over_the_wire(at, get("/metrics")).contains("siglake_query_questions_out_of_time 1\n"));
+        drop(taken);
+        let freed = Instant::now();
+        while !under_way(at, 0) {
+            assert!(freed.elapsed() < Duration::from_secs(2), "still under way");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Said once, by the threads that take requests.
+        assert!(over_the_wire(at, get("/metrics")).contains("siglake_query_questions_out_of_time 1\n"));
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_question_whose_asker_has_gone_is_ended() {
+        use std::io::Write;
+        let (at, questions) = served_on(2, Limits::default());
+        // A sum that would take hours, with no row to send until it ends; and rows that flow for hours.
+        for (accept, query) in [
+            ("application/json", "select sum(value % 7) as n from generate_series(1, 1000000000000)"),
+            ("application/x-ndjson", "select sum(value % 7) as n from generate_series(1, 1000000000000)"),
+            ("application/x-ndjson", "select value from generate_series(1, 1000000000000)"),
+        ] {
+            let mut asker = std::net::TcpStream::connect(at).unwrap();
+            asker.write_all(post(accept, &format!(r#"{{"query": "{query}"}}"#)).replace("connection: close\r\n", "").as_bytes()).unwrap();
+            let began = Instant::now();
+            while !under_way(at, 1) {
+                assert!(began.elapsed() < Duration::from_secs(5), "{accept}: the question was not taken");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            drop(asker);
+            let gone = Instant::now();
+            while !under_way(at, 0) {
+                assert!(gone.elapsed() < Duration::from_secs(2), "{accept}: {query} is under way {:?} after its asker went", gone.elapsed());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let metrics = over_the_wire(at, get("/metrics"));
+        assert!(metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 3\n") && metrics.contains("siglake_query_questions_out_of_time 0\n"), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 }
