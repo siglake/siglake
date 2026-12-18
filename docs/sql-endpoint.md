@@ -524,13 +524,30 @@ what its port says, and `/readyz` the rest.
 | | |
 |---|---|
 | `GET /readyz` | 200 once each table's version and list of files are read, and with a catalog once it has answered; 503 until then. It stays 200 when the catalog goes away later |
-| `GET /metrics` | for Prometheus, under `siglake_query_`. It names each table the reader has read (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of |
+| `GET /metrics` | for Prometheus, under `siglake_query_`. Three of its series name each table the reader has read (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of: with tokens those three are said only to a token that may ask of every workspace, and left out for anyone else, with one comment line that says so. Everything else is said to anyone |
 | `GET /api/v1/version` | which release answers, as JSON: `{"program": "siglake-query", "version": "1.0.1", "commit": "..."}`. `version` is the release's own number, the one `--version` and `siglake_query_build_info` say: a build made of the source before a release is numbered says the release before it. `commit` is `null` in a build that was not told which commit it is of (`SIGLAKE_COMMIT`) |
 
 What the reader says of itself at length names its tables and what each
 holds. With tokens these are for a token that may ask of every workspace
 (`"ask": ["*"]`), as whoever runs the reader has: 401 without a token the
 file names, 403 with one that is for less. Without tokens they are open.
+
+Prometheus sends such a token with `authorization` in the job that scrapes
+the readers, from a file so that it is not in the configuration:
+
+```yaml
+scrape_configs:
+  - job_name: siglake-query
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/siglake-operators-token
+```
+
+With the Prometheus Operator it is `authorization.credentials`, a key of a
+Secret, in the `PodMonitor` or `ServiceMonitor`. A scrape without it, or
+with a token that is for less, is answered as before and lacks only the
+three series that name tables; a pod's own measures that the autoscalers
+go by are not among them.
 
 | | |
 |---|---|

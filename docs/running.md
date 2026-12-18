@@ -371,7 +371,10 @@ so a token is added or taken away without a restart. `/healthz`, `/readyz`
 and `/metrics` stay open, and so do the server's `/stats` and the reader's
 `/api/v1/version`. A reader's `/stats`, `/held`, `/heap` and
 `/heap/allocator` name its tables, every workspace's: with tokens they are
-for a token that may ask of every workspace (`"ask": ["*"]`). A token
+for a token that may ask of every workspace (`"ask": ["*"]`), and so are
+the three series of its `/metrics` that name tables, which a scrape
+without such a token is answered without
+([how Prometheus sends it](sql-endpoint.md#the-other-paths)). A token
 that may only send is refused every question, one that names no table
 (`select 1`) included; such a question is answered for any token that may
 ask of some workspace.

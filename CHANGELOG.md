@@ -338,7 +338,11 @@
   workspace**, on a reader that has tokens: `/stats`, `/held`, `/heap`
   and `/heap/allocator` name every workspace's tables, and are 401 or 403
   as a question is without `"ask": ["*"]`. `/readyz`, `/metrics` and
-  `/api/v1/version` stay open, and without tokens all of them are.
+  `/api/v1/version` stay open, and without tokens all of them are. Of
+  `/metrics`, the three series that name each table
+  (`siglake_query_table_version`, `_rows`, `_files`) are said to such a
+  token alone on a reader that has tokens: a scrape without one is
+  answered as before, without them, and a comment line says so.
   `/held` and the two of the heap are worked out on a thread of their
   own, one at a time: two askers of them had both of the threads that
   take requests.

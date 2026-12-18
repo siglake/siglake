@@ -219,8 +219,16 @@ impl Drop for Question {
     }
 }
 
-/// What Prometheus reads: a line a number, under `siglake_query_`.
-fn prometheus(engine: &Engine, served: &Served) -> String {
+/// The lines of [`prometheus`] that name a table: each table the reader has
+/// read, with its version, rows and files.
+const NAMES_TABLES: [&str; 3] = ["siglake_query_table_version", "siglake_query_table_rows", "siglake_query_table_files"];
+
+/// What Prometheus reads: a line a number, under `siglake_query_`. The
+/// lines that name tables ([`NAMES_TABLES`]) are left out unless `tables`,
+/// and a comment says that they are: a reader with tokens says them to a
+/// token for every workspace, as it does what else it says of its tables
+/// ([`OF_ITSELF`]).
+fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     use std::fmt::Write;
     let mut text = siglake::version::metric("siglake_query");
     questions(served, &mut text);
@@ -247,6 +255,10 @@ fn prometheus(engine: &Engine, served: &Served) -> String {
         let _ = writeln!(text, "siglake_query_scans_eased_s {}", scans.eased.1);
     }
     let _ = writeln!(text, "siglake_query_tables_read {}", u8::from(engine.tables_read()));
+    if !tables {
+        let _ = writeln!(text, "# {} are left out: they name tables, and this reader says them to a token for every workspace", NAMES_TABLES.join(", "));
+        return text;
+    }
     for (name, table) in &engine.tables() {
         let Some((version, rows, files)) = table.snapshot() else { continue };
         let name = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
@@ -943,7 +955,12 @@ where
         (&Method::GET, "/readyz") if *ready_unread || engine.tables_read() => reply(StatusCode::OK, "text/plain", "ok\n".into()),
         (&Method::GET, "/readyz") => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "reading the tables, or waiting for the catalog\n".into()),
         (&Method::GET, "/stats") => reply(StatusCode::OK, "application/json", engine.totals().to_string()),
-        (&Method::GET, "/metrics") => reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served)),
+        // Open, as what scrapes it expects: but for the lines that name
+        // tables, which are for whoever may be told of every workspace.
+        (&Method::GET, "/metrics") => {
+            let tables = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())).is_ok();
+            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables))
+        }
         (&Method::GET, "/held") => diagnosed(&endpoint, "application/json", move || engine.held().to_string()).await,
         (&Method::GET, "/heap") => diagnosed(&endpoint, "text/plain", || siglake::heap::sites(80)).await,
         (&Method::GET, "/heap/allocator") => diagnosed(&endpoint, "application/json", siglake::heap::allocator).await,
@@ -1381,7 +1398,7 @@ mod tests {
         // The most they held is remembered, and is within what they might.
         let (limit, peak) = (endpoint.engine.questions_memory_limit(), endpoint.engine.questions_memory_peak());
         assert!(limit == 8 << 20 && peak > 0 && peak <= limit, "{peak} of {limit}");
-        let told = super::prometheus(&endpoint.engine, &endpoint.served);
+        let told = super::prometheus(&endpoint.engine, &endpoint.served, true);
         assert!(told.contains(&format!("siglake_query_questions_memory_limit_bytes {limit}\n")) && told.contains(&format!("siglake_query_questions_memory_peak_bytes {peak}\n")), "{told}");
         let (status, reply) = whole(&endpoint, &apart(1000)).await;
         assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "{reply}");
@@ -2285,6 +2302,53 @@ mod tests {
         // A reader has no /healthz: that it is up is what /readyz says.
         assert_eq!(got(&closed, None, "/healthz").await.0, StatusCode::NOT_FOUND);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn metrics_name_tables_to_a_token_for_every_workspace_when_there_are_tokens() {
+        use crate::kept::tests::{made, scratch};
+        let dir = scratch("metrics");
+        let path = std::env::temp_dir().join(format!("siglake-query-metrics-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"tokens": [
+                {"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]},
+                {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]}
+            ]}"#,
+        )
+        .unwrap();
+        let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), logs)], &crate::Options::default(), None).unwrap());
+        engine.read_tables().await.unwrap();
+        let closed = Endpoint::new(engine.clone(), Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default());
+        let open = Endpoint::new(engine, None, true, Limits::default());
+        let got = |endpoint: &Arc<Endpoint>, token: Option<&'static str>| {
+            let (endpoint, request) = (endpoint.clone(), Request::get("/metrics"));
+            let request = match token {
+                Some(token) => request.header("authorization", format!("Bearer {token}")),
+                None => request,
+            };
+            async move { sent(&endpoint, request, "").await }
+        };
+        let names_tables = |text: &str| NAMES_TABLES.iter().filter(|name| text.contains(&format!("{name}{{table=\"logs\"}} "))).count();
+        let left_out = |text: &str| text.lines().filter(|line| line.starts_with('#') && line.contains("left out")).count();
+        // Without tokens, and to the operators' token, every line.
+        for (endpoint, token) in [(&open, None), (&open, Some("anything")), (&closed, Some("all of it"))] {
+            let (status, text) = got(endpoint, token).await;
+            assert_eq!((status, names_tables(&text), left_out(&text)), (StatusCode::OK, 3, 0), "{token:?}: {text}");
+        }
+        // With tokens, to anyone else: answered as before, without a line that names a table, and told so.
+        for token in [None, Some("ask-acme"), Some("nobodys")] {
+            let (status, text) = got(&closed, token).await;
+            assert_eq!((status, names_tables(&text), left_out(&text)), (StatusCode::OK, 0, 1), "{token:?}: {text}");
+            assert!(!text.contains("logs") && text.contains("siglake_query_questions_under_way 0\n") && text.contains("siglake_query_tables_read 1\n"), "{token:?}: {text}");
+            // Every line that is no comment is still a name and a number.
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                assert!(line.rsplit_once(' ').is_some_and(|(_, number)| number.parse::<f64>().is_ok()), "{line}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
