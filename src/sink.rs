@@ -284,9 +284,13 @@ pub struct Version {
 /// `-table` in Google Cloud Storage): the table's version it is of, and
 /// the table's id. A writer that finds another's writing there asks for
 /// the object's head and need not fetch its bytes, which for a file list
-/// grow with the table, nor be able to read them.
+/// grow with the table, nor be able to read them. And where the version
+/// has no such object, that the writing holds nothing
+/// (`x-goog-meta-siglake-holds: nothing`): it has no bytes, which is what a
+/// reader goes by.
 const SAYS_VERSION: &str = "siglake-version";
 const SAYS_TABLE: &str = "siglake-table";
+const SAYS_HOLDS: &str = "siglake-holds";
 
 /// A writing of such a name as a read finds it.
 #[derive(Debug)]
@@ -302,9 +306,12 @@ struct Seen {
 
 /// How a writing of such a name is sent: on `mode`, and saying on the
 /// object which version of which table it is of.
-fn put_options(mode: PutMode, version: &Version) -> PutOptions {
+fn put_options(mode: PutMode, version: &Version, nothing: bool) -> PutOptions {
     let mut attributes = Attributes::new();
     attributes.insert(Attribute::Metadata(SAYS_VERSION.into()), version.of.to_string().into());
+    if nothing {
+        attributes.insert(Attribute::Metadata(SAYS_HOLDS.into()), "nothing".into());
+    }
     if let Some(table) = version.table {
         attributes.insert(Attribute::Metadata(SAYS_TABLE.into()), table.to_string().into());
     }
@@ -340,9 +347,6 @@ struct Known {
     there: Option<UpdateVersion>,
     /// The table's version that writing is of, if it said.
     rank: Option<u64>,
-    /// The version as of which this handle took the name away, or found it
-    /// not there when it was to: nothing has been seen there since.
-    gone: Option<u64>,
     /// This handle's own last writing of it.
     mine: Option<UpdateVersion>,
     /// Whether the next write begins by reading the name: nothing is known
@@ -361,7 +365,7 @@ struct Known {
 
 impl Default for Known {
     fn default() -> Known {
-        Known { last: None, there: None, rank: None, gone: None, mine: None, look: true, failing: None, adrift: None }
+        Known { last: None, there: None, rank: None, mine: None, look: true, failing: None, adrift: None }
     }
 }
 
@@ -380,28 +384,11 @@ struct Failing {
 
 impl Known {
     /// Whether the name, as this handle knows it to stand, needs nothing
-    /// done to it for `asked`: for a handle that knows what the name holds,
-    /// having written or read it and met no other since.
+    /// done to it for `asked`: it holds a writing of that version or a
+    /// later one, which this handle wrote or read, having met no other
+    /// since.
     fn holds(&self, asked: &Asked) -> bool {
-        match (&self.there, &asked.body) {
-            // A writing of that version or a later one.
-            (Some(_), Some(_)) => self.rank.is_some_and(|holds| holds >= asked.version.of),
-            // A writing of a later version than the one it was to be gone as of.
-            (Some(_), None) => self.rank.is_some_and(|holds| holds > asked.version.of),
-            // Nothing, the name having been taken away as of that version or a later one.
-            (None, Some(_)) => self.gone.is_some_and(|gone| gone >= asked.version.of),
-            // Nothing, and nothing is what it is to hold.
-            (None, None) => true,
-        }
-    }
-
-    /// The name needs nothing done for `asked`, and nothing is sent: where
-    /// it was to be gone and is, that is so as of the version asked.
-    fn done(&mut self, asked: &Asked) {
-        COUNTED.skipped.fetch_add(1, Relaxed);
-        if asked.body.is_none() && self.there.is_none() {
-            self.gone = self.gone.max(Some(asked.version.of));
-        }
+        self.there.is_some() && self.rank.is_some_and(|holds| holds >= asked.version.of)
     }
 
     /// A go at the name has failed, with `error`.
@@ -414,12 +401,17 @@ impl Known {
 }
 
 /// What such a name is to hold: the bytes, and the table's version they are
-/// of; or nothing, as of that version (`body` is `None`), where the table
-/// has no such object any more.
+/// of. `nothing`: that version of the table has no such object, and the
+/// name is to say so, in a writing of no bytes that says on the object that
+/// it holds nothing. It is a writing of its version like any other, sent on
+/// the same condition, and is written over by a later version's as theirs
+/// are: the store takes a name away on no condition, so a name is never
+/// taken away here.
 #[derive(Clone, Debug)]
 struct Asked {
-    body: Option<Bytes>,
+    body: Bytes,
     version: Version,
+    nothing: bool,
 }
 
 /// One that waits to be sent.
@@ -465,8 +457,6 @@ pub struct RewriteCounts {
     pub heads: u64,
     pub gets: u64,
     pub get_bytes: u64,
-    /// Requests that take a name away.
-    pub deletes: u64,
     /// Requests asking whether the table has a version a name was found to
     /// hold.
     pub asked_of_the_table: u64,
@@ -498,7 +488,6 @@ struct Counted {
     heads: AtomicU64,
     gets: AtomicU64,
     get_bytes: AtomicU64,
-    deletes: AtomicU64,
     asked_of_the_table: AtomicU64,
     refused_for_anothers: AtomicU64,
     refused_for_too_many: AtomicU64,
@@ -515,7 +504,6 @@ static COUNTED: Counted = Counted {
     heads: AtomicU64::new(0),
     gets: AtomicU64::new(0),
     get_bytes: AtomicU64::new(0),
-    deletes: AtomicU64::new(0),
     asked_of_the_table: AtomicU64::new(0),
     refused_for_anothers: AtomicU64::new(0),
     refused_for_too_many: AtomicU64::new(0),
@@ -708,12 +696,10 @@ impl Rewrites {
             // its own writing or one it read, of this version or a later
             // one, over which a write would be taken whatever its version.
             if !known.look && known.holds(asked) {
-                return Ok(known.done(asked));
+                COUNTED.skipped.fetch_add(1, Relaxed);
+                return Ok(());
             }
-            // The store takes a name away on no condition, so the name is
-            // read before it is: a later writing of another's, which this
-            // handle has not met, would go with it.
-            if known.look || asked.body.is_none() {
+            if known.look {
                 let read = match within(left(answer, until), self.read(key, asked.version.read)).await {
                     Ok(read) => read,
                     Err(err) => {
@@ -735,11 +721,11 @@ impl Rewrites {
                         }
                         let own = known.mine.as_ref().is_some_and(|mine| same(mine, &seen.version));
                         met = known.mine.is_some() && !own;
-                        (known.there, known.rank, known.gone) = (Some(seen.version), seen.rank, None);
+                        (known.there, known.rank) = (Some(seen.version), seen.rank);
                         let as_new = match known.rank {
-                            // Another table's, left here: written over, or taken away, whatever version it is of.
+                            // Another table's, left here: written over, whatever version it is of.
                             _ if this_tables == Some(false) => false,
-                            Some(holds) if holds == asked.version.of => asked.body.is_some(),
+                            Some(holds) if holds == asked.version.of => true,
                             // A later version of this table.
                             Some(holds) if holds > asked.version.of && this_tables == Some(true) => true,
                             // A later version, and whose is not said: if the table has it. Else it was left by a table that is gone.
@@ -767,44 +753,19 @@ impl Rewrites {
                         }
                     }
                 }
-                // Not there, and not to be: or taken away as of this version or a later one.
-                if known.there.is_none() && known.holds(asked) {
-                    known.look = false;
-                    return Ok(known.done(asked));
-                }
             }
-            let Some(body) = &asked.body else {
-                // Taken away. Where another's later writing came between
-                // the read and this, it goes too, and the name has nothing:
-                // a reader takes that as it takes a name that is behind.
-                COUNTED.deletes.fetch_add(1, Relaxed);
-                return match within(left(answer, until), self.by.delete(key)).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => {
-                        (known.last, known.look) = (Some(Moment::now()), false);
-                        (known.there, known.mine, known.rank, known.gone) = (None, None, None, Some(asked.version.of));
-                        Ok(())
-                    }
-                    Err(err) => {
-                        if too_many(&err) {
-                            COUNTED.refused_for_too_many.fetch_add(1, Relaxed);
-                        }
-                        (known.last, known.look) = (Some(Moment::now()), true);
-                        Err(err)
-                    }
-                };
-            };
             let mode = match &known.there {
                 Some(there) => PutMode::Update(there.clone()),
                 None => PutMode::Create,
             };
             COUNTED.puts.fetch_add(1, Relaxed);
-            match within(left(answer, until), self.by.put_opts(key, PutPayload::from(body.clone()), put_options(mode, &asked.version))).await {
+            match within(left(answer, until), self.by.put_opts(key, PutPayload::from(asked.body.clone()), put_options(mode, &asked.version, asked.nothing))).await {
                 Ok(put) => {
                     let version = UpdateVersion::from(put);
                     // A store that says nothing of what it wrote: the name is read before the next.
                     let said = version.version.is_some() || version.e_tag.is_some();
                     (known.last, known.look) = (Some(Moment::now()), met || !said);
-                    (known.there, known.mine, known.rank, known.gone) = (Some(version.clone()), Some(version), Some(asked.version.of), None);
+                    (known.there, known.mine, known.rank) = (Some(version.clone()), Some(version), Some(asked.version.of));
                     known.adrift = None;
                     return Ok(());
                 }
@@ -950,7 +911,6 @@ pub fn rewrites_counted() -> RewriteCounts {
         heads: COUNTED.heads.load(Relaxed),
         gets: COUNTED.gets.load(Relaxed),
         get_bytes: COUNTED.get_bytes.load(Relaxed),
-        deletes: COUNTED.deletes.load(Relaxed),
         asked_of_the_table: COUNTED.asked_of_the_table.load(Relaxed),
         refused_for_anothers: COUNTED.refused_for_anothers.load(Relaxed),
         refused_for_too_many: COUNTED.refused_for_too_many.load(Relaxed),
@@ -1174,23 +1134,26 @@ impl Store {
     pub async fn rewrite(&self, key: &StorePath, body: Bytes, version: Version) -> object_store::Result<()> {
         match &self.again {
             None => self.store.put(key, PutPayload::from(body)).await.map(|_| ()),
-            Some(again) => again.ask(self, key, Asked { body: Some(body), version }).await,
+            Some(again) => again.ask(self, key, Asked { body, version, nothing: false }).await,
         }
     }
 
-    /// Take away an object whose name every commit writes again, as of
-    /// `version` of the table, which has none: the newest file list under
-    /// its fixed name, where the table has come to hold more files than a
-    /// list is written for. In S3 and in a directory the name is deleted as
-    /// any is. In Google Cloud Storage this goes the way a write of the
-    /// name does and takes its place among them by its version: a write of
-    /// an earlier version that waits is dropped for it, one on its way is
-    /// followed by it, and a handle that knows the name to be gone sends
-    /// nothing, at this commit and at each after it.
+    /// `version` of the table has no object under a name that every commit
+    /// writes again: the newest file list under its fixed name, where the
+    /// table has come to hold more files than a list is written for. In S3
+    /// and in a directory the name is deleted, as any is. In Google Cloud
+    /// Storage it is written, as [`Store::rewrite`] writes it and on the
+    /// same condition, with no bytes and the word on the object that it
+    /// holds nothing: the store takes a name away on no condition, so a
+    /// delete could take a later version's writing with it, and a name
+    /// that is not there says nothing of the version it is not there as
+    /// of, for an earlier version's writing to be kept from it by. A
+    /// reader takes a writing of no bytes as it takes a name that is not
+    /// there ([`crate::iceberg::no_list`]).
     pub async fn unwrite(&self, key: &StorePath, version: Version) -> object_store::Result<()> {
         match &self.again {
             None => self.store.delete(key).await,
-            Some(again) => again.ask(self, key, Asked { body: None, version }).await,
+            Some(again) => again.ask(self, key, Asked { body: Bytes::new(), version, nothing: true }).await,
         }
     }
 }
@@ -1219,18 +1182,16 @@ impl Rewrites {
             }
             return went;
         }
-        let mut free = gate.try_lock().ok().filter(|known| !known.look && known.last.is_none_or(|at| at.elapsed() >= REWRITES_APART));
-        // What this handle knows the name to hold needs nothing done: its
-        // own last writing of this version or a later one, or nothing where
-        // nothing is asked. Else a writing is sent at once, and a name is
-        // taken away by the task, which reads it first.
-        if let Some(known) = free.as_mut().filter(|known| known.holds(&asked)) {
-            return Ok(known.done(&asked));
-        }
-        let (Some(mut known), Some(body)) = (free, &asked.body) else {
+        let free = gate.try_lock().ok().filter(|known| !known.look && known.last.is_none_or(|at| at.elapsed() >= REWRITES_APART));
+        let Some(mut known) = free else {
             again.put_off(store, key, asked, false);
             return Ok(());
         };
+        // This handle's own last writing is of this version or a later one: done with, unsent.
+        if known.holds(&asked) {
+            COUNTED.skipped.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         // Sent now: what waited and is no newer goes with it.
         if let Some(name) = again.names.lock().expect("the names written again").get_mut(key) {
             if name.waiting.as_ref().is_some_and(|waiting| waiting.asked.version.of <= asked.version.of) {
@@ -1242,13 +1203,13 @@ impl Rewrites {
             None => PutMode::Create,
         };
         COUNTED.puts.fetch_add(1, Relaxed);
-        let sent = tokio::time::timeout(REWRITE_AT_ONCE, again.by.put_opts(key, PutPayload::from(body.clone()), put_options(mode, &asked.version))).await;
+        let sent = tokio::time::timeout(REWRITE_AT_ONCE, again.by.put_opts(key, PutPayload::from(asked.body.clone()), put_options(mode, &asked.version, asked.nothing))).await;
         let failed = match sent {
             Ok(Ok(put)) => {
                 let version = UpdateVersion::from(put);
                 let said = version.version.is_some() || version.e_tag.is_some();
                 (known.last, known.look) = (Some(Moment::now()), !said);
-                (known.there, known.mine, known.rank, known.gone) = (Some(version.clone()), Some(version), Some(asked.version.of), None);
+                (known.there, known.mine, known.rank) = (Some(version.clone()), Some(version), Some(asked.version.of));
                 (known.failing, known.adrift) = (None, None);
                 return Ok(());
             }
@@ -1799,7 +1760,7 @@ mod tests {
             let read = self.inner.get_opts(location, options).await;
             let rival = self.rivals.lock().unwrap().pop_front();
             if let Some(version) = rival {
-                let says = put_options(PutMode::Overwrite, &Version { of: version, table: None, read: number, has });
+                let says = put_options(PutMode::Overwrite, &Version { of: version, table: None, read: number, has }, false);
                 self.inner.put_opts(location, PutPayload::from(Bytes::from(version.to_string())), says).await?;
             }
             read
@@ -2382,7 +2343,7 @@ mod tests {
         // Three reads and three writes, the last of each a turn of the pace after.
         assert_eq!((by.gets.load(Relaxed), by.puts.load(Relaxed)), (3, 3));
         // And where what is there after the second is later, it is left: one write refused at once, and one by the task.
-        let anothers_writing = put_options(PutMode::Overwrite, &Version { of: 52, table: None, read: number, has });
+        let anothers_writing = put_options(PutMode::Overwrite, &Version { of: 52, table: None, read: number, has }, false);
         over.put_opts(&key, PutPayload::from(Bytes::from_static(b"52")), anothers_writing).await.unwrap();
         by.rivals.lock().unwrap().extend([60, 61]);
         apart().await;
@@ -2607,7 +2568,7 @@ mod tests {
         let name = StorePath::from("table/metadata/version-hint.text");
         let of = Version { of: 3, table: Some(uuid::Uuid::from_u128(7)), read: number, has };
         let over = |generation: &str| PutMode::Update(UpdateVersion { e_tag: None, version: Some(generation.to_string()) });
-        let put = |mode: PutMode| client.put_opts(&name, PutPayload::from(Bytes::from_static(b"3")), put_options(mode, &of));
+        let put = |mode: PutMode| client.put_opts(&name, PutPayload::from(Bytes::from_static(b"3")), put_options(mode, &of, false));
         let refuses = |status: &'static str| answers.lock().unwrap().push_back(status);
 
         refuses("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 4\r\n\r\nrate");
@@ -2716,98 +2677,174 @@ mod tests {
         assert_eq!((held(&over, &key).await, by.bodies.load(Relaxed), by.puts.load(Relaxed)), (Some(10), 0, 0));
     }
 
-    /// Take the name away as of `version`.
-    async fn unwrite(store: &Store, key: &StorePath, version: u64) -> object_store::Result<()> {
-        store.unwrite(key, Version { of: version, table: None, read: number, has }).await
+    /// What stands under the name: the version of the table its writing
+    /// says on the object that it is of, and whether it says it holds
+    /// nothing. `None` where the name is not there.
+    async fn stands(over: &Arc<dyn ObjectStore>, key: &StorePath) -> Option<(u64, bool)> {
+        let head = over.get_opts(key, GetOptions::new().with_head(true)).await.ok()?;
+        let says = |what: &'static str| head.attributes.get(&Attribute::Metadata(what.into())).map(|said| said.as_ref().to_string());
+        Some((says(SAYS_VERSION)?.parse().ok()?, says(SAYS_HOLDS).as_deref() == Some("nothing")))
     }
 
-    /// A table that has come to hold more files than a list is written for
-    /// has no list under the fixed name. A write of an earlier version's
-    /// list that waited is dropped for that; one on its way is followed by
-    /// it, and does not stand; and with the name gone, a commit sends
-    /// nothing for it, nor does an earlier version's write asked late.
+    fn of_table(version: u64, table: uuid::Uuid) -> Version {
+        Version { of: version, table: Some(table), read: number, has: has_not }
+    }
+
+    /// The list of `version` of `table`, asked to be written under the name.
+    async fn list(store: &Store, key: &StorePath, version: u64, table: uuid::Uuid) {
+        store.rewrite(key, Bytes::from(version.to_string()), of_table(version, table)).await.unwrap();
+    }
+
+    /// `version` of `table` has no list: the name is asked to say so.
+    async fn no_list(store: &Store, key: &StorePath, version: u64, table: uuid::Uuid) {
+        store.unwrite(key, of_table(version, table)).await.unwrap();
+    }
+
+    /// One writer's list of version 10 was refused, another's being there,
+    /// and is read for while a third version, 11, comes to have no list.
+    /// The earlier list does not come to stand after that, and the name
+    /// says at each version after that there is none.
     #[tokio::test(start_paused = true)]
-    async fn a_name_taken_away_takes_its_place_among_the_writes_by_its_version() {
+    async fn a_list_put_off_does_not_stand_after_a_later_version_has_none() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let (by_a, by_b) = (told(&over), told(&over));
+        let (a, b, key, table) = (handle(&by_a), handle(&by_b), hint(), uuid::Uuid::now_v7());
+        list(&b, &key, 8, table).await;
+        settling(async {}).await;
+        list(&a, &key, 9, table).await;
+        settling(async {}).await;
+        apart().await;
+        by_b.get_ms.store(50, Relaxed);
+        list(&b, &key, 10, table).await;
+        no_list(&a, &key, 11, table).await;
+        settling(async {}).await;
+        assert_eq!(stands(&over, &key).await, Some((11, true)));
+        for version in [12, 13] {
+            apart().await;
+            no_list(&a, &key, version, table).await;
+        }
+        settling(async {}).await;
+        assert_eq!(stands(&over, &key).await, Some((13, true)));
+    }
+
+    /// One writer: a list sent at once is not answered, the next version
+    /// has none, and then the list lands. It does not stand.
+    #[tokio::test(start_paused = true)]
+    async fn a_list_not_answered_that_lands_after_a_later_version_has_none_does_not_stand() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
         let by = told(&over);
-        let (store, key) = (handle(&by), hint());
-        write(&store, &key, 1).await.unwrap();
+        let (store, key, table) = (handle(&by), hint(), uuid::Uuid::now_v7());
+        list(&store, &key, 1, table).await;
         settling(async {}).await;
-        // The second version's writing waits, too soon after the first: the third has none.
-        write(&store, &key, 2).await.unwrap();
-        unwrite(&store, &key, 3).await.unwrap();
-        assert_eq!(held(&over, &key).await, Some(1));
-        settling(async {}).await;
-        assert_eq!(held(&over, &key).await, None);
-        // One request did it: the second version's was never sent.
-        assert_eq!((by.puts.load(Relaxed), by.deletes.load(Relaxed)), (1, 1));
-        // Gone, and known to be: nothing is sent at the commits after, and nothing for an earlier version's writing.
-        for version in 4..=6 {
-            apart().await;
-            unwrite(&store, &key, version).await.unwrap();
-        }
-        write(&store, &key, 5).await.unwrap();
-        settling(async {}).await;
-        assert_eq!((held(&over, &key).await, by.puts.load(Relaxed), by.deletes.load(Relaxed)), (None, 1, 1));
-        // The table holds fewer again: a later version's list is written.
         apart().await;
-        write(&store, &key, 7).await.unwrap();
-        assert_eq!((held(&over, &key).await, by.puts.load(Relaxed)), (Some(7), 2));
-        // A write on its way when the name is to go: the name goes after it.
+        no_list(&store, &key, 2, table).await;
+        settling(async {}).await;
         apart().await;
-        by.next.lock().unwrap().push_back(Next::Late(Duration::from_millis(50)));
-        let slow = {
-            let (store, key) = (store.clone(), key.clone());
-            tokio::spawn(async move { write(&store, &key, 8).await })
-        };
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        unwrite(&store, &key, 9).await.unwrap();
-        slow.await.unwrap().unwrap();
-        assert_eq!(held(&over, &key).await, Some(8));
+        by.next.lock().unwrap().push_back(Next::Late(REWRITE_AT_ONCE + Duration::from_millis(300)));
+        list(&store, &key, 3, table).await;
+        no_list(&store, &key, 4, table).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         settling(async {}).await;
-        assert_eq!((held(&over, &key).await, by.deletes.load(Relaxed)), (None, 2));
-        // What a plain delete did before: the write that waited landed after it, and the earlier list stood.
-        let plain = handle(&told(&over));
-        write(&plain, &key, 10).await.unwrap();
+        assert_eq!(stands(&over, &key).await, Some((4, true)));
+        apart().await;
+        no_list(&store, &key, 5, table).await;
         settling(async {}).await;
-        write(&plain, &key, 11).await.unwrap();
-        plain.store.delete(&key).await.unwrap();
-        settling(async {}).await;
-        assert_eq!(held(&over, &key).await, Some(11));
+        assert_eq!(stands(&over, &key).await, Some((5, true)));
     }
 
-    /// Another program's later writing is left where a name was to go as
-    /// of an earlier version, and a name another took away is not made
-    /// again by a handle that was itself to take it away as of that version.
+    /// A request for a version with no list is given up, the next version
+    /// has a list again, and then the request lands: the later list stands.
     #[tokio::test(start_paused = true)]
-    async fn a_name_to_be_taken_away_is_left_where_it_holds_a_later_version() {
+    async fn a_request_given_up_that_lands_later_does_not_take_a_later_list() {
         let _one = one_at_a_time().lock().await;
         let over = memory();
-        let (by_one, by_other) = (told(&over), told(&over));
-        let (one, other, key) = (handle(&by_one), handle(&by_other), hint());
-        write(&one, &key, 1).await.unwrap();
-        settling(async {}).await;
-        write(&other, &key, 3).await.unwrap();
+        let by = told(&over);
+        let (store, key, table) = (handle(&by), hint(), uuid::Uuid::now_v7());
+        list(&store, &key, 1, table).await;
         settling(async {}).await;
         apart().await;
-        // The one last saw its own writing there and has met no other. It reads the name before it takes it
-        // away, since the store would take the other's away with no word.
-        unwrite(&one, &key, 2).await.unwrap();
+        by.next.lock().unwrap().push_back(Next::Late(REWRITE_ANSWER + Duration::from_millis(500)));
+        no_list(&store, &key, 2, table).await;
+        tokio::time::sleep(REWRITE_ANSWER + Duration::from_millis(50)).await;
+        list(&store, &key, 3, table).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         settling(async {}).await;
-        assert_eq!((held(&over, &key).await, by_one.deletes.load(Relaxed)), (Some(3), 0));
-        // As of a later version it goes.
+        assert_eq!(stands(&over, &key).await, Some((3, false)));
+    }
+
+    /// Three writers: one's list of version 10 is refused and read for,
+    /// another's of 12 is written, and the third finds 13 to have none.
+    /// The name does not go from 12 to 10.
+    #[tokio::test(start_paused = true)]
+    async fn three_writers_and_a_version_with_no_list() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let (by_a, by_b, by_c) = (told(&over), told(&over), told(&over));
+        let (a, b, c, key, table) = (handle(&by_a), handle(&by_b), handle(&by_c), hint(), uuid::Uuid::now_v7());
+        list(&b, &key, 8, table).await;
+        settling(async {}).await;
+        list(&c, &key, 9, table).await;
+        settling(async {}).await;
         apart().await;
-        unwrite(&one, &key, 4).await.unwrap();
+        by_b.get_ms.store(80, Relaxed);
+        list(&b, &key, 10, table).await;
+        list(&c, &key, 12, table).await;
+        assert_eq!(stands(&over, &key).await, Some((12, false)));
+        no_list(&a, &key, 13, table).await;
         settling(async {}).await;
-        assert_eq!((held(&over, &key).await, by_one.deletes.load(Relaxed)), (None, 1));
-        // The other was to take it away as of 5 and finds it gone: it sends nothing, and makes no writing of 4 after.
+        assert_eq!(stands(&over, &key).await, Some((13, true)));
+    }
+
+    /// A version with no list is a writing of its version: a list of an
+    /// earlier version that waits is dropped for it, one asked late is not
+    /// sent, the versions after are one request each, and a later list is
+    /// written over it. In S3 and in a directory the name is taken away.
+    #[tokio::test(start_paused = true)]
+    async fn a_version_with_no_list_is_a_writing_of_its_version() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key, table) = (handle(&by), hint(), uuid::Uuid::now_v7());
+        list(&store, &key, 1, table).await;
+        settling(async {}).await;
+        // The second version's list waits, too soon after the first: the third has none.
+        list(&store, &key, 2, table).await;
+        no_list(&store, &key, 3, table).await;
+        assert_eq!(stands(&over, &key).await, Some((1, false)));
+        settling(async {}).await;
+        assert_eq!(stands(&over, &key).await, Some((3, true)));
+        // No bytes, which no reader can take for a list; and the second version's list was never sent.
+        assert!(over.get(&key).await.unwrap().bytes().await.unwrap().is_empty());
+        assert_eq!((by.puts.load(Relaxed), by.deletes.load(Relaxed)), (2, 0));
+        // An earlier version's list asked late, and the third's none again: nothing is sent.
         apart().await;
-        unwrite(&other, &key, 5).await.unwrap();
+        list(&store, &key, 2, table).await;
+        no_list(&store, &key, 3, table).await;
         settling(async {}).await;
-        write(&other, &key, 4).await.unwrap();
+        assert_eq!((stands(&over, &key).await, by.puts.load(Relaxed)), (Some((3, true)), 2));
+        // The versions after have none either: one request each, sent at once.
+        for version in 4..=5 {
+            apart().await;
+            no_list(&store, &key, version, table).await;
+            assert_eq!(stands(&over, &key).await, Some((version, true)));
+        }
+        assert_eq!((by.puts.load(Relaxed), by.gets.load(Relaxed)), (4, 1));
+        // The table holds fewer again: its list is written over that.
+        apart().await;
+        list(&store, &key, 6, table).await;
+        assert_eq!((stands(&over, &key).await, held(&over, &key).await), (Some((6, false)), Some(6)));
+        // Another program of the table, asked for a version with none that is earlier than what stands, leaves it.
+        let other = handle(&told(&over));
+        no_list(&other, &key, 5, table).await;
         settling(async {}).await;
-        assert_eq!((held(&over, &key).await, by_other.deletes.load(Relaxed)), (None, 0));
+        assert_eq!(stands(&over, &key).await, Some((6, false)));
+        // Where a name is written as any object is, it is taken away as any is.
+        let plain = Store { again: None, ..store.clone() };
+        no_list(&plain, &key, 7, table).await;
+        assert!(over.get(&key).await.is_err());
+        assert_eq!(by.deletes.load(Relaxed), 1);
     }
 
     /// One handle is asked for an earlier version after a later one: the

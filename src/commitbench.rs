@@ -303,6 +303,10 @@ async fn write(store: Store, args: std::sync::Arc<CommitBenchArgs>, writer: usiz
     let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await?;
     table.write_as(Some(&name));
     table.keep_snapshots_for(Some(Duration::from_secs_f64(args.keep_secs)));
+    // For a run that is to have versions with no file list: the most files one is written for. A test's alone.
+    if let Some(files) = std::env::var("SIGLAKE_BENCH_FILE_LIST_MAX").ok().and_then(|files| files.parse().ok()) {
+        table.lists_up_to(files);
+    }
     if args.no_look {
         table.never_look();
     }

@@ -774,6 +774,18 @@ fn readable(format: u32) -> bool {
 /// manifest are listed beside it, once, and do not count.
 const FILE_LIST_MAX_FILES: usize = 200_000;
 
+/// Whether what the fixed name of the newest file list holds says that
+/// the version it was written for has no list: a writing of no bytes,
+/// which is what [`Store::unwrite`] leaves there in Google Cloud Storage
+/// where it deletes the name elsewhere. It is no list of no files, and a
+/// reader that finds it goes on as it does where the name is not there.
+/// No bytes, because nothing that reads a list, of this release or a
+/// later one, can make a list of them, whatever it knows of what else
+/// the object says.
+pub fn no_list(bytes: &[u8]) -> bool {
+    bytes.is_empty()
+}
+
 /// Every data file of one metadata version, in one object beside it:
 /// `metadata/v{N}.files.json.zst`. It is what the manifests of version N say,
 /// written down again where one request finds it. The table is whole without
@@ -1092,7 +1104,8 @@ pub async fn read_snapshot_first(store: &Store, shape: Shape) -> Result<Option<(
     let current_key = current_list_key(store);
     let (current, hinted) = tokio::join!(get(store, &current_key), read_hint(store));
     let hinted = hinted?;
-    if let Some(bytes) = current? {
+    // A name that says its version has no list is as one that is not there.
+    if let Some(bytes) = current?.filter(|bytes| !no_list(bytes)) {
         match FileList::decode(&bytes) {
             Ok(list) if readable(list.format) && hinted.is_none_or(|hinted| hinted <= list.version) => {
                 if let Some(snapshot) = list.checked(store, shape).await? {
@@ -1184,7 +1197,7 @@ async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointe
     };
     let Some(at) = at? else { return Ok(None) };
     if lists {
-        let this_version = |bytes: &Bytes| FileList::decode(bytes).ok().filter(|list| readable(list.format) && list.version == at.version);
+        let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| FileList::decode(bytes).ok()).filter(|list| readable(list.format) && list.version == at.version);
         // A failure to read the list under the fixed name is not the table's.
         let list = match first.ok().flatten().as_ref().and_then(this_version) {
             Some(list) => Some(list),
@@ -1599,6 +1612,8 @@ pub struct Table {
     /// The files of the manifests this handle has written or read, by the
     /// manifest's location. A manifest never changes.
     listed: HashMap<String, Arc<Vec<LiveFile>>>,
+    /// The most files a file list is written for, see [`FILE_LIST_MAX_FILES`].
+    list_max: usize,
     /// How long a snapshot stays in the metadata after another has taken
     /// its place, see [`Table::keep_snapshots_for`].
     keep_ms: Option<i64>,
@@ -1778,7 +1793,7 @@ impl Table {
                 if stored != partition_fields {
                     bail!("the table at {} is not divided the way --partition {partition} divides it", store.url);
                 }
-                let mut table = Table { store, state, options, listed: HashMap::new(), keep_ms: None, writer: None, looks: 0, blind: false, kept: None, apart: None };
+                let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, kept: None, apart: None };
                 table.take_file_list().await;
                 return Ok(table);
             }
@@ -1816,7 +1831,7 @@ impl Table {
             match made.landed {
                 true => {
                     let state = TableState { version: 1, doc, manifests: Vec::new(), aggregates: None, location: made.location };
-                    let mut table = Table { store, state, options, listed: HashMap::new(), keep_ms: None, writer: None, looks: 0, blind: false, kept: None, apart: None };
+                    let mut table = Table { store, state, options, listed: HashMap::new(), list_max: FILE_LIST_MAX_FILES, keep_ms: None, writer: None, looks: 0, blind: false, kept: None, apart: None };
                     table.publish().await;
                     return Ok(table);
                 }
@@ -2390,6 +2405,13 @@ impl Table {
         Ok(self.state.manifests.iter().map(|m| self.listed[&m.path].clone()).collect())
     }
 
+    /// Write a file list for no more than `files` files, where the table's
+    /// own bound is [`FILE_LIST_MAX_FILES`]: for a test, and for the commit
+    /// benchmark, of versions that have no list.
+    pub fn lists_up_to(&mut self, files: usize) {
+        self.list_max = files;
+    }
+
     /// Write the list of the current version's files, see [`FileList`].
     /// Returns its size: zero when the table has too many files for one.
     pub async fn put_file_list(&mut self) -> Result<u64> {
@@ -2397,8 +2419,8 @@ impl Table {
         // What the list holds itself: the files of a gathered manifest are
         // listed beside the manifest, and the list says how many.
         let held: usize = self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum();
-        if held > FILE_LIST_MAX_FILES {
-            // No list of this version: none of an earlier one may stand in its name.
+        if held > self.list_max {
+            // No list of this version: none of an earlier one may stand in its name, which is made to say so.
             let _ = self.store.unwrite(&current_list_key(&self.store), Version { of: self.state.version, table: self.uuid(), read: list_version, has: table_has }).await;
             return Ok(0);
         }
@@ -4042,6 +4064,49 @@ mod tests {
             a.append(&[file(21)], None).await.unwrap();
             crate::sink::rewrites_settled().await;
             assert_eq!((a.version(), names().await), (15, (Some(15), Some(15))));
+        });
+    }
+
+    /// A version that has no file list, in Google Cloud Storage: the fixed
+    /// name says so in a writing of no bytes. A reader that finds it reads
+    /// the table by its hint, as where the name is not there, and finds
+    /// every file of the table: never a table of none. When the table
+    /// holds few enough again, its list is written over that.
+    #[test]
+    fn a_reader_takes_a_name_that_says_no_list_for_no_list_and_never_for_no_files() {
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let over: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            let store = Store::putting_off(over.clone());
+            let plain = Store { again: None, ..store.clone() };
+            let shape = TableOptions::default().shape;
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            for n in 1..=3 {
+                table.append(&[file(n)], None).await.unwrap();
+            }
+            crate::sink::rewrites_settled().await;
+            let (listed, by_hint) = read_snapshot_first(&plain, shape).await.unwrap().unwrap();
+            assert_eq!((listed.version, listed.files.len(), listed.listed, by_hint), (4, 3, true, false));
+            // The next version has more files than a list is written for.
+            table.lists_up_to(3);
+            table.append(&[file(4)], None).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            let name = get(&plain, &current_list_key(&plain)).await.unwrap().unwrap();
+            assert!(name.is_empty() && no_list(&name));
+            // Which no reading of a list makes a list of.
+            assert!(FileList::decode(&name).is_err() && list_version(&name).is_none());
+            let (read, by_hint) = read_snapshot_first(&plain, shape).await.unwrap().unwrap();
+            assert_eq!((read.version, read.files.len(), read.rows, by_hint), (5, 4, 100, true));
+            // A writer that opens the table finds its files too.
+            let mut opened = Table::open(Store::putting_off(over.clone()), TableOptions::default()).await.unwrap().unwrap();
+            assert_eq!(opened.list_files().await.unwrap().iter().map(|files| files.len()).sum::<usize>(), 4);
+            // Fewer again, by the bound: the list is written over the name that said there was none.
+            table.lists_up_to(10);
+            table.append(&[file(5)], None).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            let (read, by_hint) = read_snapshot_first(&plain, shape).await.unwrap().unwrap();
+            assert_eq!((read.version, read.files.len(), read.listed, by_hint), (6, 5, true, false));
         });
     }
 
