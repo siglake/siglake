@@ -126,7 +126,10 @@ pub struct LoadgenArgs {
     /// Send a request that failed on the way again, on a new connection,
     /// until it is accepted: what a collector does with a request that was
     /// not acknowledged. For a server that is stopped and started under
-    /// the load.
+    /// the load. A request that was sent and is owed its answer when the
+    /// load's time is up is sent again all the same until the answer
+    /// comes, for a minute more at the most: no new request is started
+    /// then, and what was given up is counted (`unanswered`).
     #[arg(long)]
     pub retry_failed: bool,
     /// Give no request a name. Without this every request bears an
@@ -168,6 +171,7 @@ struct Counters {
     reconnects: AtomicU64,
     resent: AtomicU64,
     timed_out: AtomicU64,
+    unanswered: AtomicU64,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,6 +204,12 @@ struct LoadResult {
     resent: u64,
     /// Requests given up because no answer came in the time allowed.
     timed_out: u64,
+    /// Requests that were sent, were not answered and were not sent again
+    /// until they were: the server may hold their rows, and nothing here
+    /// counts them as acknowledged. With --retry-failed there is one only
+    /// where the server stayed away longer past the load's time than the
+    /// sender goes on asking.
+    unanswered: u64,
     /// First request sent to last acknowledgement received.
     send_seconds: f64,
     rows_per_s: f64,
@@ -333,6 +343,24 @@ impl Conn {
             Conn::Http2(sender) => sender.is_closed(),
         }
     }
+}
+
+/// How long past the load's time a sender that sends again what failed
+/// (`--retry-failed`) goes on asking for the answer to a request it has
+/// sent: a server that is started again answers in seconds, and one that
+/// stays away is not waited for without end.
+const OWED_FOR: Duration = Duration::from_secs(60);
+
+/// Whether a sender gives up the request it has in hand: never while the
+/// load's time is not up. Once it is, a request is given up unless
+/// `asked_again`: it was sent, no answer came, and this sender sends again
+/// what failed. That one is given up `owed_for` after the first time this
+/// was asked of it, which `until` keeps.
+fn gives_up(stop: &AtomicBool, asked_again: bool, until: &mut Option<Instant>, owed_for: Duration) -> bool {
+    if !stop.load(Relaxed) {
+        return false;
+    }
+    !asked_again || Instant::now() >= *until.get_or_insert_with(|| Instant::now() + owed_for)
 }
 
 /// Whether the server has ended the connection, looked for over a few
@@ -655,6 +683,10 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                     let name = names.as_ref().map(|(sender, next)| format!("{sender}-{}", next.fetch_add(1, Relaxed)));
                     let name = name.as_deref();
                     let (mut attempt, mut sent_again) = (0u32, false);
+                    // Sent, with no answer to it: the server may have taken
+                    // it. And, past the load's time, until when a sender
+                    // that sends again goes on asking for that answer.
+                    let (mut owed, mut owed_until) = (false, None);
                     loop {
                         // A server ends a connection at an age it chooses,
                         // after answering what was under way on it.
@@ -663,10 +695,18 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                             conn = loop {
                                 match connect(&target, grpc).await {
                                     Ok(conn) => break conn,
-                                    Err(_) if stop.load(Relaxed) => return Ok(lat),
+                                    // The load's time is up: a request
+                                    // not sent yet is not started.
+                                    Err(_) if gives_up(&stop, retry_failed && owed, &mut owed_until, OWED_FOR) => {
+                                        counters.unanswered.fetch_add(u64::from(owed), Relaxed);
+                                        return Ok(lat);
+                                    }
                                     // The server is away: wait for it.
                                     Err(_) if retry_failed => tokio::time::sleep(Duration::from_millis(50)).await,
-                                    Err(err) => return Err(err),
+                                    Err(err) => {
+                                        counters.unanswered.fetch_add(u64::from(owed), Relaxed);
+                                        return Err(err);
+                                    }
                                 }
                             };
                         }
@@ -704,31 +744,36 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                             // Sent as the server was ending the connection,
                             // and not acknowledged: once more on another.
                             Err(_) if !sent_again && !stop.load(Relaxed) && ended(&conn).await => {
-                                sent_again = true;
+                                (sent_again, owed) = (true, true);
                                 counters.resent.fetch_add(1, Relaxed);
                             }
                             Err(err) => {
+                                owed = true;
                                 if counters.errors.fetch_add(1, Relaxed) == 0 {
                                     eprintln!("request failed: {err:#}");
                                 }
-                                if stop.load(Relaxed) {
+                                if gives_up(&stop, retry_failed, &mut owed_until, OWED_FOR) {
+                                    counters.unanswered.fetch_add(1, Relaxed);
                                     return Ok::<_, anyhow::Error>(lat);
                                 }
                                 if retry_failed {
                                     // It was not acknowledged: the same
-                                    // request again once the server answers.
+                                    // request again once the server
+                                    // answers, past the load's time too.
                                     counters.retries.fetch_add(1, Relaxed);
                                     conn = loop {
                                         tokio::time::sleep(Duration::from_millis(50)).await;
                                         if let Ok(conn) = connect(&target, grpc).await {
                                             break conn;
                                         }
-                                        if stop.load(Relaxed) {
+                                        if gives_up(&stop, true, &mut owed_until, OWED_FOR) {
+                                            counters.unanswered.fetch_add(1, Relaxed);
                                             return Ok(lat);
                                         }
                                     };
                                     continue;
                                 }
+                                counters.unanswered.fetch_add(1, Relaxed);
                                 conn = connect(&target, grpc).await?;
                                 break;
                             }
@@ -841,6 +886,7 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         reconnects: counters.reconnects.load(Relaxed),
         resent: counters.resent.load(Relaxed),
         timed_out: counters.timed_out.load(Relaxed),
+        unanswered: counters.unanswered.load(Relaxed),
         send_seconds,
         rows_per_s: rows as f64 / send_seconds,
         otlp_mb_per_s: counters.raw_bytes.load(Relaxed) as f64 / 1e6 / send_seconds,
@@ -907,4 +953,29 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         server_retention_rows: merges(|s| s.retention_rows),
     };
     append_result(&args.out, &result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_owed_its_answer_is_asked_again_past_the_loads_time_and_not_for_ever() {
+        let (stop, mut until, owed_for) = (AtomicBool::new(false), None, Duration::from_millis(40));
+        // While the load's time is not up nothing is given up, and no clock is started.
+        assert!(!gives_up(&stop, false, &mut until, owed_for));
+        assert!(!gives_up(&stop, true, &mut until, owed_for));
+        assert!(until.is_none());
+        stop.store(true, Relaxed);
+        // Once it is: a request that was not sent, or one of a sender that does not send again.
+        assert!(gives_up(&stop, false, &mut until, owed_for));
+        assert!(until.is_none());
+        // One that is owed its answer is asked again, for so long from the first time and no longer.
+        assert!(!gives_up(&stop, true, &mut until, owed_for));
+        let first = until.expect("the time it is given up at");
+        assert!(!gives_up(&stop, true, &mut until, owed_for));
+        assert_eq!(until, Some(first));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(gives_up(&stop, true, &mut until, owed_for));
+    }
 }

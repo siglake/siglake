@@ -93,9 +93,9 @@
   committed requests are kept beside the log. A request it took before is
   answered 200 with a partial success that says so, and
   `siglake_sent_twice` counts it. A server killed six times under senders
-  that sent again whatever was not answered held the 360,603,648 rows
+  that sent again whatever was not answered held the 480,831,264 rows
   acknowledged and none more, where one that remembered nothing held
-  192,000 more than it had acknowledged (`scripts/once_check.sh`); the
+  72,000 more than it had acknowledged (`scripts/once_check.sh`); the
   OpenTelemetry Collector (contrib 0.167.0), seven of whose answers were
   taken away on their way, sent each request again as the same bytes and
   was told each time (`scripts/senders_check.sh`). It costs about 1% of the

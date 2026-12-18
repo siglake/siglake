@@ -8,12 +8,15 @@
 # log records:
 #
 #   a server on its defaults, which remembers what it takes, and a load
-#     generator of 64 connections that sends for ninety seconds as fast as
+#     generator of 64 connections that sends for two minutes as fast as
 #     it is answered, to the workspace <label>_once. Six times in that the
-#     server is killed (SIGKILL) and started again on its log. A request
-#     the server had in its log and had not answered is sent again by its
-#     sender when the server is back: the table is to hold exactly the rows
-#     the senders were acknowledged, none twice.
+#     server is killed (SIGKILL) and started again on its log, the sixth
+#     time some ninety-five seconds in: the load is to outlast the kills,
+#     and whether each kill fell within it is kept and looked at. A
+#     request the server had in its log and had not answered is sent again
+#     by its sender when the server is back, past the load's two minutes
+#     too (the load generator's --retry-failed): the table is to hold
+#     exactly the rows the senders were acknowledged, none twice.
 #   the same with a server told to remember nothing (--remember-requests
 #     0), to the workspace <label>_twice: its table holds more rows than
 #     were acknowledged, which is what the first part does away with.
@@ -35,7 +38,10 @@ BUCKET=${SIGLAKE_TEST_BUCKET}
 T="s3://$BUCKET/runs/$L-$(date -u +%m%d%H%M)"
 A=127.0.0.1:4334; READER=127.0.0.1:7297
 P="${LOGS:-/data/payloads/hippo-days7.zstd.otlp}"
-KILLS="${KILLS:-6}"; EVERY="${EVERY:-9}"; SECS="${SECS:-90}"
+# The kills come EVERY seconds after the server before was ready, and a
+# server takes four to ten seconds to read its log back: six kills are done
+# ninety to a hundred seconds in.
+KILLS="${KILLS:-6}"; EVERY="${EVERY:-9}"; SECS="${SECS:-120}"
 for at in "$A" "$READER"; do
   if curl -s -o /dev/null --max-time 2 "http://$at/"; then echo "something answers at $at already"; exit 1; fi
 done
@@ -59,17 +65,20 @@ killed() {
   echo "$L $name: server ready $(date -u +%H:%M:%S)"
   "$S" loadgen --label "$L-$name" --target "$A" --server-config="killed $KILLS times under the load: $name" --out "$R/once.$L.$name.sent.jsonl" --payloads "$P" --shape otel \
     --connections 64 --seconds "$SECS" --workspaces "$workspace" --retry-failed > /dev/null 2>> "$R/once.$L.$name.loadgen.log" &
-  local sender=$!
+  local sender=$! began at fell=()
+  began="$(date +%s.%N)"
   for n in $(seq "$KILLS"); do
     sleep "$EVERY"
     python3 "$HERE/once_check.py" note "$STATE" "$name" "$A"
-    kill -KILL "$PA"; wait "$PA" 2>/dev/null
-    echo "$L $name: killed the $n. time $(date -u +%H:%M:%S.%N | cut -c1-12), log segments left: $(find "/data/wal-$L-$name" -name '*.wal' | wc -l)"
+    # How far into the load the kill fell is kept: the count says whether every one fell within it.
+    kill -KILL "$PA"; at="$(python3 -c 'import sys, time; print(f"{time.time() - float(sys.argv[1]):.1f}")' "$began")"; wait "$PA" 2>/dev/null
+    fell+=("$at")
+    echo "$L $name: killed the $n. time $(date -u +%H:%M:%S.%N | cut -c1-12), $at s into the load of $SECS, log segments left: $(find "/data/wal-$L-$name" -name '*.wal' | wc -l)"
     serve "$name" "$@"
   done
   wait "$sender" 2>/dev/null
   echo "$L $name: senders done $(date -u +%H:%M:%S)"
-  python3 "$HERE/once_check.py" count "$STATE" "$name" "$workspace" "$A" "$READER" "$R/once.$L.$name.sent.jsonl"
+  python3 "$HERE/once_check.py" count "$STATE" "$name" "$workspace" "$A" "$READER" "$R/once.$L.$name.sent.jsonl" "$SECS" "${fell[@]}"
   kill -TERM "$PA" 2>/dev/null; wait "$PA" 2>/dev/null
 }
 "$Q" serve --listen "$READER" --follow-ms 500 > "$R/once.$L.reader.log" 2>&1 &

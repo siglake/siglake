@@ -2,13 +2,14 @@
 """That a request sent again is taken once, asked of servers that
 scripts/once_check.sh starts, kills and starts again.
 
-    once_check.py note   <state.json> <name> <server>
+    once_check.py note   <state.json> <name> <server> [<when the load began> <its seconds>]
     once_check.py count  <state.json> <name> <workspace> <server> <reader> <the senders' result>
     once_check.py first  <state.json> <label> <server>
     once_check.py second <state.json> <label> <server> <reader> <out.jsonl>
 
 note    just before a kill: what the server that is about to be killed says
-        it answered as taken before, and how many requests it remembers.
+        it answered as taken before, how many requests it remembers, and
+        whether the load's time is not up yet.
 count   the senders being done: waits until the table of <workspace> holds
         what the server has taken and that is committed, and sets what the
         table holds beside what the senders were acknowledged.
@@ -61,8 +62,11 @@ def note(state_path, name, server):
     keep(state_path, state)
 
 
-def count(state_path, name, workspace, server, reader, sent_path):
+def count(state_path, name, workspace, server, reader, sent_path, seconds, *kills_at):
     state = state_of(state_path)
+    # How far into the load each kill fell, by the script, which takes the load's start a moment before its senders
+    # begin and a kill's time a moment after it: a kill within the load's time by these is within it by theirs.
+    kills_at = [float(at) for at in kills_at]
     with open(sent_path) as file:
         sent = json.loads(file.read().splitlines()[-1])
     # The server that is up now took some of the rows and read the rest
@@ -82,14 +86,18 @@ def count(state_path, name, workspace, server, reader, sent_path):
     more = (held or 0) - sent["rows"]
     out = {"acknowledged_rows": sent["rows"], "acknowledged_requests": sent["requests"], "rows_in_the_table": held, "rows_more_than_acknowledged": more,
            "requests_sent_again": sent["retries"] + sent["resent"], "errors_the_senders_saw": sent["errors"], "rows_per_s": round(sent["rows_per_s"]),
-           "kills": len(noted) - 1, "answered_as_taken_before": sum(int(one["sent_twice"] or 0) for one in noted),
+           "kills": len(noted) - 1, "kills_at_s": kills_at, "kills_under_the_load": sum(1 for at in kills_at if at < float(seconds)),
+           # Sent, not answered and given up by its sender: such a request may be in the table, acknowledged to no one.
+           "unanswered_at_the_end": sent.get("unanswered"),
+           "answered_as_taken_before": sum(int(one["sent_twice"] or 0) for one in noted),
            "rows_answered_as_taken_before": sum(int(one["sent_twice_rows"] or 0) for one in noted),
            "remembered_at_the_end": noted[-1]["remembered"], "forgotten_early": sum(int(one["forgotten_early"] or 0) for one in noted)}
     state[f"{name}_result"] = out
     print(f"{name}: {json.dumps(out)}", flush=True)
     if name == "once":
-        item(f"a server killed {out['kills']} times under senders that send again what was not answered: its table holds what they were acknowledged, and no row more",
-             (sent["rows"], 0), (held, more))
+        item(f"a server killed {out['kills']} times under senders that send again what was not answered, every kill within the load and every request answered in the end: "
+             "its table holds what they were acknowledged, and no row more",
+             (sent["rows"], 0, out["kills"], 0), (held, more, out["kills_under_the_load"], out["unanswered_at_the_end"]))
         item("and it answered some of what was sent again as taken before, which is where the rows it did not take twice went", True, out["answered_as_taken_before"] > 0)
         item("it forgot none of them sooner than it is told to", 0, out["forgotten_early"])
     else:

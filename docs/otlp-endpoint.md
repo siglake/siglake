@@ -295,10 +295,10 @@ nothing), and through a stop or a kill of the server: its log keeps what
 each request is known by, and what it has committed is kept beside the log
 ([running.md](running.md#requests-sent-again) has what that costs). A
 server killed six times under 64 connections that sent again whatever was
-not answered held the 360,603,648 rows its senders were acknowledged and
-none more, having answered 45 requests as taken before. Told to remember
-nothing, the same held 192,000 rows more than the 332,830,384 acknowledged
-(`scripts/once_check.sh`).
+not answered, until it was, held the 480,831,264 rows its senders were
+acknowledged and none more, having answered 57 requests as taken before.
+Told to remember nothing, the same held 72,000 rows more than the
+509,707,520 acknowledged (`scripts/once_check.sh`).
 
 **Each server remembers what it took itself.** Of several servers, one that
 is sent a request another took takes it. So this is delivery exactly once
