@@ -573,13 +573,32 @@ pub(crate) fn no_entries(field: &Field, rows: usize) -> anyhow::Result<ArrayRef>
 /// more than [`LONG_KEYS_MOST`] keys, and for a map that is not of plain
 /// strings.
 pub fn short_copy(of: &Field, map: &MapArray) -> Option<(Field, MapArray, Vec<String>)> {
+    if !any_long(map)? {
+        return None;
+    }
     let field = short_field(of)?;
     let (copy, long_keys) = short_entries(&field, map)?;
     Some((field, copy, long_keys))
 }
 
+/// Whether a value of `map` is long: None for a map that is not of plain
+/// strings. Mostly none is, and a writer asks it of every file it writes,
+/// so nothing but the lengths of the values is looked at, in one pass.
+fn any_long(map: &MapArray) -> Option<bool> {
+    use arrow::array::AsArray;
+    let values = map.values().as_string_opt::<i32>()?;
+    map.keys().as_string_opt::<i32>()?;
+    let rows = map.value_offsets();
+    let ends = &values.value_offsets()[rows[0] as usize..=rows[rows.len() - 1] as usize];
+    let longest = ends.windows(2).map(|pair| pair[1] - pair[0]).max().unwrap_or(0);
+    Some(longest as usize > LONG_VALUE)
+}
+
 /// The same, as a column of `field`, which is the copy's own.
 pub fn short_entries(field: &Field, map: &MapArray) -> Option<(MapArray, Vec<String>)> {
+    if !any_long(map)? {
+        return None;
+    }
     let held = Held::of(map)?;
     if !held.pays() {
         return None;
