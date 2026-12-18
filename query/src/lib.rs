@@ -401,6 +401,14 @@ impl Unanswered {
 }
 
 impl Unanswered {
+    /// What went wrong, for a caller that does not tell the kinds apart.
+    fn said(self) -> anyhow::Error {
+        match self {
+            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) => err,
+            time => anyhow::anyhow!("{time}"),
+        }
+    }
+
     /// A failure that is not DataFusion's: the reader's or the store's,
     /// unless it is the catalog that could not be reached.
     pub(crate) fn failed(err: anyhow::Error) -> Unanswered {
@@ -1259,18 +1267,24 @@ impl Engine {
 
     /// The plan DataFusion would run for `sql`.
     pub async fn explain(&self, sql: &str) -> Result<String> {
-        self.load_named(sql).await?;
-        let plan = self.asked(sql).await?.create_physical_plan().await?;
+        self.explained(sql).await.map_err(Unanswered::said)
+    }
+
+    /// The plan DataFusion would run for `sql`, or why there is none: told
+    /// as it is told of the question itself, so that a statement that does
+    /// not read is refused for that whatever it names, and what is not the
+    /// asker's doing is not said to be.
+    pub async fn explained(&self, sql: &str) -> Result<String, Unanswered> {
+        self.load_named(sql).await.map_err(Unanswered::failed)?;
+        let frame = self.asked(sql).await.map_err(|err| self.unasked(sql, err))?;
+        let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
         let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         Ok(text)
     }
 
     /// The answer to `sql`, however long it takes and however many rows it has.
     pub async fn run(&self, sql: &str) -> Result<Answer> {
-        self.run_within(sql, Within::default()).await.map_err(|why| match why {
-            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) => err,
-            time => anyhow::anyhow!("{time}"),
-        })
+        self.run_within(sql, Within::default()).await.map_err(Unanswered::said)
     }
 
     /// The answer to `sql` within what a question may take, or why there is none.

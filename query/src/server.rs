@@ -700,12 +700,12 @@ where
             }
             if explain {
                 // A plan is made of the tables' versions and lists of files, and reads no row.
-                let plan = async move { engine.explain(&asked.query).await };
+                let plan = async move { engine.explained(&asked.query).await };
                 return Ok(match tokio::time::timeout(asked.within.time.unwrap_or(Duration::MAX), endpoint.begin(plan)).await {
                     Ok(Ok(Ok(plan))) => reply(StatusCode::OK, "text/plain", plan),
-                    // A plan is of a question: a table it names that is not there is said as it is of the question.
-                    Ok(Ok(Err(err))) if err.downcast_ref().is_some_and(crate::no_such_table) => unanswered(StatusCode::NOT_FOUND, "table", format!("{err:#}")),
-                    Ok(Ok(Err(err))) => unanswered(StatusCode::BAD_REQUEST, "question", format!("{err:#}")),
+                    // A plan is of a question: why there is none is said as it is of the question,
+                    // with the same status and the same kind.
+                    Ok(Ok(Err(why))) => not_answered(why),
                     Ok(Err(err)) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
                     Err(_) => unanswered(StatusCode::GATEWAY_TIMEOUT, "time", "the plan was given up, as long as it might take"),
                 });
@@ -1566,6 +1566,34 @@ mod tests {
             let (status, reply) = whole(&endpoint, &format!(r#"{{"query": "{query}"}}"#)).await;
             assert_eq!((status, reply["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("question")), "{query}: {reply}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_statement_that_does_not_read_is_refused_alike_as_a_question_and_as_a_plan() {
+        let endpoint = endpoint(Limits::default());
+        // One that would put rows in, take rows out, or make or unmake a table, of a table that
+        // is not there and of none: no question, whichever path it is sent to.
+        let statements = [
+            "insert into nowhere values (1)",
+            "insert into nowhere select value from generate_series(1, 2)",
+            "delete from nowhere",
+            "delete from nowhere where value = 1",
+            "update nowhere set value = 1",
+            "truncate table nowhere",
+            "drop table nowhere",
+            "create table made as select 1 as one",
+            "create table made as select * from nowhere",
+        ];
+        for path in ["/api/v1/sql", "/api/v1/explain"] {
+            for query in statements {
+                let (status, reply) = sent(&endpoint, Request::post(path), &format!(r#"{{"query": "{query}"}}"#)).await;
+                let reply: Value = serde_json::from_str(&reply).unwrap_or_else(|err| panic!("{path} {query}: {err}: {reply}"));
+                assert_eq!((status, reply["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("question")), "{path} {query}: {reply}");
+            }
+        }
+        // A question's plan that names a table that is not there is still told so.
+        let (status, reply) = sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select count(*) from nowhere"}"#).await;
+        assert!(status == StatusCode::NOT_FOUND && reply.contains(r#""kind":"table""#), "{reply}");
     }
 
     #[tokio::test]
