@@ -635,7 +635,17 @@ impl Engine {
         // Workers flush and exit; that drops the last uploader handle once
         // in-flight uploads finish, which ends the committer's input.
         self.pipeline.shutdown();
-        let done = self.io.runtime().block_on(crate::sink::settling(self.committer.join()));
+        let (store, committer) = (self.store, self.committer);
+        let done = self.io.runtime().block_on(async {
+            let done = committer.join().await;
+            // The names this table's commits write again, where a write of
+            // one was put off: this table's, and not every table's of a
+            // server that closes one of many and goes on.
+            if let Some(store) = &store {
+                store.rewrites_settled().await;
+            }
+            done
+        });
         // Every merge has ended by now.
         if let Some(merge_rt) = self.merge_rt {
             merge_rt.end();

@@ -252,6 +252,8 @@ pub struct Rewrites {
     waits: bool,
     /// The names written so, each as it stands.
     names: Mutex<HashMap<StorePath, Name>>,
+    /// This handle's tasks still sending writes that were put off.
+    tasks: AtomicU64,
 }
 
 /// The version of the table that a writing of such a name is of, and how
@@ -405,7 +407,8 @@ static COUNTED: Counted = Counted {
     left: AtomicU64::new(0),
 };
 
-/// The tasks still sending writes that were put off.
+/// The tasks still sending writes that were put off, of every handle of the
+/// process: each handle counts its own as well ([`Rewrites::tasks`]).
 static REWRITES_WAITING: AtomicU64 = AtomicU64::new(0);
 
 /// The task that sends what waits for one name, until nothing does.
@@ -426,6 +429,7 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         REWRITES_WAITING.fetch_sub(1, Relaxed);
+        self.of.tasks.fetch_sub(1, Relaxed);
         // Gone before it was done, its runtime ending under it: the name is
         // another's to send, and what waited goes with the next one asked.
         // A program that ends so leaves the name behind the table, and
@@ -473,13 +477,13 @@ async fn within<T>(answer: Option<Duration>, asked: impl std::future::Future<Out
 
 impl Rewrites {
     fn new(once: Arc<dyn ObjectStore>) -> Rewrites {
-        Rewrites { by: once, waits: false, names: Mutex::new(HashMap::new()) }
+        Rewrites { by: once, waits: false, names: Mutex::new(HashMap::new()), tasks: AtomicU64::new(0) }
     }
 
     /// The same where a write is waited for, by a client that sends again
     /// what the store refuses for there being too many.
     fn waited_for(by: Arc<dyn ObjectStore>) -> Rewrites {
-        Rewrites { by, waits: true, names: Mutex::new(HashMap::new()) }
+        Rewrites { by, waits: true, names: Mutex::new(HashMap::new()), tasks: AtomicU64::new(0) }
     }
 
     /// What the name holds: which writing of it, and its bytes. `None`
@@ -609,6 +613,7 @@ impl Rewrites {
         // task's going says so under the names: with them held here, this
         // thread would wait for itself.
         REWRITES_WAITING.fetch_add(1, Relaxed);
+        self.tasks.fetch_add(1, Relaxed);
         let store = store.clone();
         let mut writer = Writer { of: self.clone(), key: key.clone(), there: true };
         tokio::spawn(async move {
@@ -697,10 +702,17 @@ const REWRITES_SETTLE: Duration = Duration::from_secs(10);
 
 /// Wait for the writes [`Store::rewrite`] has put off, ten seconds at the
 /// most: for a process that has committed and is about to end, which would
-/// else leave such a name saying the version before its last.
+/// else leave such a name saying the version before its last. Every
+/// handle's: a server that closes one table of many waits for that table's
+/// alone ([`Store::rewrites_settled`]).
 pub async fn rewrites_settled() {
+    settled(&REWRITES_WAITING).await
+}
+
+/// Until no task counted in `tasks` is left, ten seconds at the most.
+async fn settled(tasks: &AtomicU64) {
     let until = Moment::now() + REWRITES_SETTLE;
-    while REWRITES_WAITING.load(Relaxed) > 0 && Moment::now() < until {
+    while tasks.load(Relaxed) > 0 && Moment::now() < until {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -858,6 +870,17 @@ impl Store {
     /// The fully qualified URL for a path relative to the table location.
     pub fn url_for(&self, relative: &str) -> String {
         format!("{}/{}", self.url.trim_end_matches('/'), relative)
+    }
+
+    /// Wait for the writes of this handle that [`Store::rewrite`] has put
+    /// off, ten seconds at the most: for a table that is closed while the
+    /// process goes on. Other tables' writes are not waited for: in a
+    /// server of many tables one of them may be owed a write for a minute,
+    /// and every table closed meanwhile would wait ten seconds for it.
+    pub async fn rewrites_settled(&self) {
+        if let Some(again) = &self.again {
+            settled(&again.tasks).await;
+        }
     }
 
     /// Write an object whose name every commit writes again and whose
@@ -1850,6 +1873,37 @@ mod tests {
         one_shot_on(&paused(), async { write(&store, &key, 1).await.unwrap() });
         assert_eq!(paused().block_on(held(&over, &key)), Some(1));
         assert_eq!(rewrites_counted().left - before.left, 1);
+    }
+
+    /// A table that is closed waits for the writes it put off itself, and
+    /// not for another table's that the store is refusing; a program about
+    /// to end waits for every table's.
+    #[tokio::test(start_paused = true)]
+    async fn a_table_that_is_closed_waits_for_its_own_names_alone() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let (by_one, by_other) = (told(&over), told(&over));
+        let (one, other) = (handle(&by_one), handle(&by_other));
+        let (key, others) = (hint(), StorePath::from("other/metadata/version-hint.text"));
+        write(&one, &key, 1).await.unwrap();
+        one.rewrites_settled().await;
+        assert_eq!(held(&over, &key).await, Some(1));
+        // The other table's name is owed: its store takes no write of it.
+        by_other.never.store(true, Relaxed);
+        write(&other, &others, 1).await.unwrap();
+        let began = Moment::now();
+        one.rewrites_settled().await;
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        // Its own, put off for coming too soon after its last, it waits for.
+        write(&one, &key, 2).await.unwrap();
+        assert_eq!(held(&over, &key).await, Some(1));
+        one.rewrites_settled().await;
+        assert_eq!(held(&over, &key).await, Some(2));
+        assert!(began.elapsed() <= REWRITES_APART + Duration::from_millis(20), "{:?}", began.elapsed());
+        // The wait of a program about to end is for the other's too, which is owed until it is given up.
+        rewrites_settled().await;
+        assert!(began.elapsed() >= REWRITE_OWED_FOR, "{:?}", began.elapsed());
+        assert_eq!(held(&over, &others).await, None);
     }
 
     /// A write put off on a runtime that is ending: the runtime drops the
