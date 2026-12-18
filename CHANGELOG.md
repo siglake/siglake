@@ -139,6 +139,34 @@
   How many rows there were and whether the question's own `max_rows` cut
   them is said in HTTP trailers to an asker that takes them, and in a
   Parquet file's own metadata.
+- **A command-line client and an MCP server**, the crate `client/` and its
+  one program, `siglake` ([docs/cli.md](docs/cli.md),
+  [docs/mcp.md](docs/mcp.md)). `siglake sql`, `tables`, `describe`,
+  `explain` and `status` ask a reader: the answer on standard output and
+  nothing else there, a table on a terminal and CSV elsewhere, and the
+  reader's JSON, lines of JSON, CSV, Arrow stream and Parquet file passed
+  on as they arrive. Passing on two million spans (2.0 GB as CSV) the
+  client held under 5 MiB, and 10 MiB drawing them as a table; a small
+  answer takes 2 ms from start to exit. **An answer that was cut says so**
+  on standard error, **a reply that ended short is a failure** and leaves
+  no file, and **each kind of failure has an exit code of its own** and is
+  one line of JSON where standard error is not a terminal. A token is the
+  environment's, a file's or standard input's and never an argument's;
+  profiles keep addresses and tokens in a file readable by its owner alone.
+  Where something on the way drops HTTP trailers the client says what it
+  then cannot know, and `siglake status` says whether they arrive.
+  `siglake mcp` is a Model Context Protocol server on standard input and
+  output: four tools that only read (the tables, a table's columns, a
+  question in SQL, a question's plan) with limits on rows, bytes and time
+  that a call may raise up to a most set where the server is started, a
+  guide to the tables and the SQL as a resource, and failures as a tool's
+  own result with their kind, in revision 2026-07-28 and the four before
+  it. `scripts/cli_check.sh` is 329 checks of both: every form read back
+  by pyarrow and Python's `csv`, each kind of failure, the profiles file,
+  and the server asked by the official Python SDK's client and the MCP
+  inspector's command line. Built for Linux on arm64 and amd64, with musl
+  one file of 3.6 MB and 4.2 MB that needs nothing else; **a build for
+  macOS has not been tried.**
 
 ## 1.0.0, 18 December 2026
 

@@ -1,0 +1,236 @@
+# The command-line client
+
+`siglake` asks a reader ([docs/sql-endpoint.md](sql-endpoint.md)) from a
+terminal, a script or an agent. It is made for all three alike:
+
+- **An answer goes to standard output and nothing else does.** What is said
+  beside it (that an answer was cut, a failure) goes to standard error.
+- **A failure has a kind**, a word that does not change between releases,
+  **and each kind its own exit code**. Where standard error is not a
+  terminal a failure is one line of JSON.
+- **An answer that was cut says so, and a reply that ended short is a
+  failure**, never an answer.
+- **No flag takes a token's value**, so a token is in no process's
+  arguments.
+
+```sh
+siglake sql "select service_name, count(*) from acme.logs group by 1 order by 2 desc"
+siglake sql -f question.sql --format parquet -o answer.parquet
+echo "select count(*) from acme.traces" | siglake sql
+siglake tables
+siglake describe acme.logs
+siglake explain "select count(*) from acme.logs where word_terms(body, 'timeout')"
+siglake status
+siglake mcp          # an MCP server for an agent's host: docs/mcp.md
+```
+
+The client is the crate in `client/`: `cargo build --release` there makes
+the one program, `target/release/siglake`. This build holds the client only:
+`siglake serve`, `ingest`, `compact` and `query` answer that the servers are
+in the release for Linux and in the image, and exit 19.
+
+What this page says was checked by `scripts/cli_check.sh`, 329 checks
+against readers over a table of each signal, on Linux on arm64 with the
+program built for glibc and, as one file that needs nothing else, for musl
+(`--target aarch64-unknown-linux-musl`). The build for amd64 with musl was
+run for a part of them by an emulator on the same machine, not on a
+processor of its own. **A build for macOS has not been tried.**
+
+## Where it asks
+
+The reader's address, the first of these that is said:
+
+1. `--endpoint <url>`, or `SIGLAKE_ENDPOINT`
+2. a profile: `--profile <name>`, or `SIGLAKE_PROFILE`, or the profile in use
+3. `http://127.0.0.1:7280`
+
+An address is `http://host:port` or `https://host[:port]`, and may end in a
+path where the reader is behind one. `https` trusts the system's
+certificates (and `SSL_CERT_FILE` where it is set); `--ca-file <pem>`,
+`SIGLAKE_CA_FILE` or a profile's `ca_file` names others to trust in their
+place.
+
+The token, where the reader wants one (`--tokens`), the first of these:
+
+1. `--token-stdin`, or `--token-file <file>`: a file holding the token and
+   nothing else
+2. `SIGLAKE_TOKEN`
+3. the profile's own token, and only when the address asked is the
+   profile's own: a profile's token is never sent anywhere else
+
+`siglake status` says what was chosen and whether it works:
+
+```
+endpoint  https://ask.example.com  (profile work)
+reader    1.0.0
+ready     yes
+asking    allowed with a token, of 3 tables
+trailers  arrive: the count of an answer's rows, and whether it was cut, in every form
+client    1.0.0
+```
+
+`--json` gives the same as one object. The exit code is 0 only when the
+reader is ready and a question may be asked: 16 when it is not ready, 4 when
+the token is refused. The reader's release is read from its `/metrics`.
+
+### Profiles
+
+```sh
+siglake profile set work --endpoint https://ask.example.com --token-stdin < token.txt
+siglake profile set dev --endpoint http://127.0.0.1:7280
+siglake profile list            # which is in use; a token is never shown
+siglake profile use dev
+siglake profile remove work
+```
+
+A profile keeps an address, and with `--token-stdin` its token, or with
+`--token-file` the path of a file that holds it, or neither; `--ca-file`
+keeps certificates to trust. The first profile set is the one in use.
+They are kept in `~/.config/siglake/config.toml` (`$XDG_CONFIG_HOME` where
+it is set; `SIGLAKE_CONFIG` names the file itself):
+
+```toml
+current = "work"
+
+[profiles.work]
+endpoint = "https://ask.example.com"
+token = "..."
+```
+
+The file is written readable by its owner alone (0600, its directory 0700).
+One that others can read or write is refused, exit 14, with what to do
+(`chmod 600`): it may hold a token. What the file holds that this release
+does not know is kept when it is written again.
+
+## Asking
+
+`siglake sql` takes one statement: as its argument, from `-f <file>`, or
+from standard input. What a question may say is the reader's to tell
+([docs/sql-endpoint.md](sql-endpoint.md)).
+
+| | |
+|---|---|
+| `--format <form>` | `table`, `csv`, `json`, `ndjson`, `arrow`, `parquet` |
+| `-o, --output <file>` | write the answer to a file; the file is there only if the answer is whole |
+| `--max-rows <n\|all>` | the most rows of the answer |
+| `--timeout <time>` | give the question up after `30s`, `500ms`, `2m` |
+| `--retry <n>` | times to ask again when the reader says to (busy, or its catalog or store away); 2 unless said |
+| `-x, --expanded` | a table with a line for each column of each row |
+| `--max-cell-width <n>` | the widest a table's cell is shown |
+| `--stats` | say on standard error how many rows there were and what answering took |
+| `-q, --quiet` | say nothing on standard error but failures |
+
+**The form**, unless said: a table on a terminal; **CSV** where standard
+output is not one; with `-o`, what the file's name says (`.csv`, `.json`,
+`.ndjson` or `.jsonl`, `.arrow`, `.parquet`). CSV, JSON, lines of JSON, the
+Arrow stream and the Parquet file are the reader's own bytes, passed on as
+they arrive and not held: the client's memory does not grow with the answer.
+A table is drawn by the client from lines of JSON; it is for people, and
+shows a row's own control characters escaped.
+
+**The most rows**, unless said: 1,000, and all of them with `-o`. A most is
+sent to the reader as the question's `max_rows`, so the reader stops reading
+there. `--max-rows all` sends none. An answer as one JSON object (`--format
+json`) is held whole by the reader and cut at the reader's own `--max-rows`
+whatever is asked; the other forms have no such most.
+
+**An answer that was cut says so** on standard error, and the exit code is
+still 0: the rows are the answer's first.
+
+```
+$ siglake sql "select * from acme.traces" > spans.csv
+{"notice":"truncated","row_count":1000,"max_rows":1000,"message":"the answer was cut at 1,000 rows and there are more: 1,000 is the most unless told: --max-rows <n>, or --max-rows all"}
+```
+
+On a terminal the same is said in words. `--stats` adds a line of the same
+kind (`"notice":"stats"`) with the reader's count of the rows and its own
+figures for the question.
+
+**`--timeout`** is sent as the question's `timeout_ms`: the reader gives the
+question up then and says so (exit 7). The client waits five seconds more
+for that and then gives up itself, with the same kind. Without it the
+reader's own most applies.
+
+`siglake describe <table>` is `DESCRIBE` of the table and takes the same
+arguments; a table that is not there is exit 18, with the tables there are.
+`siglake tables` writes a name a line, or with `--json` the reader's own
+list. `siglake explain` writes the question's plan and reads no row.
+
+## What is said after a reply
+
+For CSV, the Arrow stream and the Parquet file the reader says the count of
+rows, and whether the answer was cut, after the reply, in HTTP trailers.
+Something between the client and the reader may drop them. The client then
+says what it still knows and guesses nothing:
+
+- CSV: the client counts the rows itself. Fewer than the most asked for is
+  a whole answer. As many as the most: a notice that whether there are more
+  is not known (`"notice":"truncation_unknown"`).
+- Arrow and Parquet with a most: the same notice. With `--max-rows all`
+  nothing could have been cut.
+- Lines of JSON, and so a table, say it in their own last line and are not
+  affected.
+
+`siglake status` says whether trailers arrive.
+
+## Failures
+
+A failure is said on standard error, and the exit code is its kind's. With
+`--errors json`, or `SIGLAKE_ERRORS=json`, or where standard error is not a
+terminal (`--errors text` to have words there), it is one line:
+
+```
+{"error":"SQL error: ParserError(\"Expected: an SQL statement, found: selec at Line: 1, Column: 1\")","kind":"question","exit":3,"status":400}
+```
+
+`error` is the reader's own words where the reader said them, `status` the
+HTTP status where there was one, `hint` what to do where the client knows,
+`retry_after_s` the reader's own, and `reader_kind` the reader's word where
+this release does not know it. A body that is not the reader's own error is
+never shown: what a gateway or a sign-in page says in a reader's place is
+kind `reply`.
+
+| exit | kind | what |
+|---|---|---|
+| 0 | | an answer, whole or cut at its most |
+| 1 | `failed` | the reader itself failed, or said a kind this release does not know |
+| 2 | `usage` | the command was not said as it must be |
+| 3 | `question` | the SQL: it does not parse, names what is not there, or would change something |
+| 4 | `token` | no token the reader knows, or one that may not ask of the workspace |
+| 5 | `request` | the reader refused the request's shape, or has no such path |
+| 6 | `size` | the question is longer than the reader takes |
+| 7 | `time` | the question ran as long as it may |
+| 8 | `busy` | as many questions are under way as may be: ask again |
+| 9 | `memory` | the question needs more memory than questions may hold |
+| 10 | `catalog` | the reader could not reach its catalog: ask again |
+| 11 | `store` | a read from the reader's store failed: ask again |
+| 12 | `connect` | the reader could not be reached, or its certificate is not trusted |
+| 13 | `incomplete` | the reply ended before it was whole: what arrived is not the answer |
+| 14 | `config` | the client's own settings: a profile, the profiles file, an address |
+| 15 | `reply` | what answered is not a reader, or said what a reader does not say |
+| 16 | `not_ready` | the reader is there and not yet ready |
+| 17 | `output` | the answer could not be written where it was to go |
+| 18 | `table` | no table of that name |
+| 19 | `absent` | a command this build does not hold |
+
+`busy`, `catalog` and `store` are asked again by the client itself, after
+the time the reader names, `--retry` times.
+
+**A reply that ends short** is kind `incomplete`. The reader gives a
+question up after its first rows by ending the reply without the end HTTP
+gives one (its time, its memory, a failure of its own); a broken connection
+looks the same. With `-o` no file is left. To standard output, what had
+arrived has been written: the exit code says it is not the answer. Lines of
+JSON say why in their last line, so `--format ndjson` gives the reader's own
+kind (`time`, `memory`) where the others can only say `incomplete`. An Arrow
+stream, a Parquet file and a JSON object are also known by their own ends,
+so one that was ended short and passed on as if whole is still a failure;
+CSV has no end of its own.
+
+A pipe whose reader went away (`siglake sql ... | head`) ends the client
+quietly, exit 0.
+
+A client that is stopped closes its connection. The reader ends a question
+whose answer it is sending as soon as that happens; one that has not sent a
+row yet it runs until the question's time is up, so `--timeout` is what
+bounds a question nobody waits for.

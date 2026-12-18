@@ -158,10 +158,17 @@ the answer whole, streamed a line at a time, or as an Arrow stream, CSV or
 a Parquet file, limits on time, rows and
 memory, and a machine-readable kind for every reply that is not an answer.
 
+From a terminal or a script, `siglake sql "select ..."` asks the same
+endpoint: a table on a terminal and CSV elsewhere, the reader's other forms
+by `--format`, a notice when an answer was cut, and a kind and an exit code
+of its own for each failure ([docs/cli.md](docs/cli.md)).
+
 ## For agents
 
 Everything an agent needs is over HTTP on the reader, and nothing it can
-send changes data.
+send changes data. An agent whose host speaks the Model Context Protocol
+is given the reader by `siglake mcp`: four tools that only read, with
+limits on rows, bytes and time ([docs/mcp.md](docs/mcp.md)).
 
 1. **Find the tables.** `GET /api/v1/tables` lists what may be asked:
    `{"tables": [{"name": "acme.logs", "workspace": "acme", "table": "logs"}, ...]}`.
@@ -259,8 +266,9 @@ and each step under [For agents](#for-agents).
 |---|---|
 | `src/` | `siglake`: ingest, the indexes, merges, compaction, the catalog, and the command line |
 | `query/` | `siglake-query`: the reader, which `siglake query` starts |
+| `client/` | the command-line client and the MCP server |
 | `deploy/` | the image and the Kubernetes manifests |
-| `docs/` | running it, the two endpoints' contracts, the benchmarks |
+| `docs/` | running it, the two endpoints' contracts, the client and the MCP server, the benchmarks |
 | `bench/` | the benchmarks' questions and the published figures they are set beside |
 | `scripts/` | the checks and measurements the docs name, as they were run |
 
