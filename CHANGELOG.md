@@ -269,6 +269,41 @@
   the same file took 6 s and its `iceberg_scan` of the 70 or so files
   before the merge 7 s. A bound on a merged file's bytes would be the
   mend, and is not in this release.
+- **A reader stays answerable under a question that has every processor.**
+  Health, metrics, and the taking and refusing of questions are done by
+  two threads of their own, on which no question runs. On 16 processors
+  `/readyz` and `/metrics` answer in 0.015 s at the slowest under a sum
+  over a cross join, where `/metrics` took 5 s, and under a join by
+  nothing but a pattern, where `/readyz` was not answered for as long as
+  the join ran. In Kubernetes a reader that does not answer `/readyz` is
+  taken out: one asker's question took a reader from everyone.
+- **A question is ended when its time is over and when its asker has
+  gone, before its first row as after it.** The time is told no later
+  than a tenth of a second after it is over, by the threads that take
+  requests if the question's own have not said it: a join by a pattern
+  given 2 s was told after 36 s, and is told after 2.03 s. A question
+  whose asker closed the connection before its first row ran to its end
+  (7.7 s of a sum that takes 8 s, and the join for as long as it ran);
+  it is ended and its processors given back within 0.05 s. For that a
+  join gives its processor up each thousandth of a second while it works
+  through pairs of which none passes, which DataFusion's joins do not by
+  themselves, and what a sort, groups and a window hand on is counted as
+  what is read from a table is: a window over 120 million rows in order
+  ran 11 s past its time, and gives its processors back within 0.25 s.
+  **What is finished first** is a step over rows held in memory that is
+  not made of batches: the first rows of an order asked for with a large
+  `LIMIT` or `OFFSET` (3.4 s for 10 million rows), groups made into
+  columns (3 s for 200 million groups), the table a join probes (0.25 s
+  for 150 million rows). Its time is told when it is over all the same
+  (`scripts/reader_limits_check.sh`).
+- **A table that is not there has a kind of its own**: 404 with the kind
+  `table`, where it was 400 with the kind `question`. **A token that may
+  only send is refused every question** (403), where it was answered one
+  that names no table (`select 1`). **A question of rows SQL makes
+  itself** (`generate_series`) is answered for any token that may ask,
+  where it was refused unless the token might ask of the workspace
+  `default`. **`GET /api/v1/version`** says the release and its commit
+  as JSON, to a client that does not read `/metrics`.
 
 ## 1.0.0, 18 December 2026
 

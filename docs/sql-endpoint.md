@@ -3,7 +3,8 @@
 What a reader (`siglake query`) promises to whoever asks it questions
 over HTTP. Everything here is checked: by the tests of `query/src/server.rs`,
 and against a real table through the program itself by
-`scripts/sql_contract_check.sh`.
+`scripts/sql_contract_check.sh`; what a reader does under a question that
+has every processor, by `scripts/reader_limits_check.sh`.
 
 ## Asking
 
@@ -78,7 +79,8 @@ JSON, sent as the rows are read:
 - The reader holds a batch of the answer, not the whole, and waits for the
   asker to take what it has sent before it reads more. So the reader's
   `--max-rows` does not apply here; the question's own `max_rows` does.
-- An asker who closes the connection ends the question.
+- An asker who closes the connection ends the question, before its first
+  row as after it.
 
 ## The answer, in other forms
 
@@ -115,7 +117,8 @@ what is said above of those holds for them. The reply does not begin until
 the first rows are read, so what can be told before any row is told with a
 status and in JSON, whatever was asked for. The reader holds a batch of the
 answer and not the whole. `--max-rows` does not apply, and the question's
-own `max_rows` does. An asker who closes the connection ends the question.
+own `max_rows` does. An asker who closes the connection ends the question,
+before its first row as after it.
 
 - **An Arrow stream** is Arrow's IPC streaming format: the schema, a record
   batch for each batch of rows read, and the mark of the end. The columns
@@ -207,9 +210,27 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 0 for any of the reader's own means no most.
 
 - **Time** is counted from when the reader begins on the question to its
-  last row, sending included for an answer sent as its rows are read. A question given up
-  stops asking the store; what it had already asked for is taken and let
-  go.
+  last row, sending included for an answer sent as its rows are read. It
+  is told when it is over and no later than a tenth of a second after: by
+  the threads the question runs on, or failing them by the two that take
+  requests, on which no question runs. A question given up stops asking
+  the store; what it had already asked for is taken and let go.
+- **An asker who closes the connection** ends the question, in whichever
+  form its answer is and whether or not a row of it has been sent.
+- **A question that is ended**, by its time or by its asker, gives its
+  processors back as each comes to the end of the turn it is in. Where
+  rows pass from one step of a plan to the next a turn is a thousandth of
+  a second or so, and so it is in a join that passes none on. On 16
+  processors a join of 200,000 rows with 2 million by a pattern that no
+  pair meets gave them back within 0.05 s of either; 1.0.0 told it that
+  its 2 s were over after 36 s, and ran it to its end without its asker.
+  A step over rows the question holds in memory is no turn, and is
+  finished first: the first rows of an order asked for with a large
+  `LIMIT` or `OFFSET` (3.4 s for 10 million rows, on one processor),
+  groups made into columns (3 s for 200 million groups, on four to eight
+  of the processors), the table a join probes (0.25 s for 150 million
+  rows). The time is told when it is over all the same, and other
+  questions, `/readyz` and `/metrics` are answered meanwhile.
 - **Memory** counts what questions hold to work with: the groups they
   count, the rows they sort or join, and what a file's index holds for
   them: a set of the file's rows, a bit a row, for each word, value or
@@ -271,9 +292,10 @@ change.
 | status | kind | |
 |---|---|---|
 | 400 | `request` | the body is not what is described above |
-| 400 | `question` | the SQL: it does not parse, names a table or column that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero) |
+| 400 | `question` | the SQL: it does not parse, names a column or a function that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero) |
 | 401 | `token` | the reader has tokens and the question bears none it knows |
-| 403 | `token` | the token is not for every workspace the question names |
+| 403 | `token` | the token is not for every workspace the question names, or is for asking of none: a token that may only send is refused every question |
+| 404 | `table` | a table the question names is not there, whether it is asked of, described or explained. With tokens, a table of a workspace the token may not ask of is 403 whether it is there or not |
 | 404 | `request` | no such path |
 | 413 | `size` | the body is longer than it may be |
 | 503 | `busy` | as many questions are under way as may be; ask again (`Retry-After: 1`) |
@@ -419,6 +441,11 @@ with the kind `question`: they would say every table to anyone. `DESCRIBE`
 is asked of a table or of a question, and of a workspace as any question
 is.
 
+A question that names no table (`select 1`), or only rows SQL makes itself
+(`generate_series(1, 10)`, `range`), is of no workspace: with tokens it is
+answered for any token that may ask of some workspace, and not for one that
+may only send.
+
 ## Values in rows
 
 CSV has the same text without JSON's quotes, a map as its JSON, and
@@ -449,6 +476,13 @@ Open with or without tokens: they are what Kubernetes and Prometheus read.
 | `GET /metrics` | for Prometheus, under `siglake_query_` |
 | `GET /stats` | what the process has read so far, as JSON |
 | `GET /held` | what is held of the tables' files |
+| `GET /api/v1/version` | which release answers, as JSON: `{"program": "siglake-query", "version": "1.0.1", "commit": "..."}`. `commit` is `null` in a build that was not told which commit it is of (`SIGLAKE_COMMIT`) |
+
+These are answered, and questions taken and refused, by two threads of
+their own, on which no question runs: while a question has every processor
+they answer as they do at rest, 0.015 s at the slowest on 16 processors.
+(1.0.0 took 5 s to answer `/metrics` under a sum that took 8 s, and did not
+answer `/readyz` for as long as a join by a pattern ran.)
 
 Of `/metrics`, about questions: `questions_under_way`, `questions` (ended,
 answered or not), `questions_failed`, `questions_out_of_time`,

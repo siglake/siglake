@@ -108,9 +108,10 @@ exits 19.
 
 Each program says which release it is with `--version`, and each role in
 `siglake_build_info` (`siglake_query_build_info` for the reader) at
-`/metrics`. `siglake --help` lists the commands and `siglake <command>
---help` what each takes; `siglake query --help` is the reader's own help,
-which names its program.
+`/metrics`. The reader says it as JSON as well, at `GET /api/v1/version`.
+`siglake --help` lists the commands and `siglake <command> --help` what
+each takes; `siglake query --help` is the reader's own help, which names
+its program.
 
 In release 1.0.0 ingest was `siglake serve` and a reader was started by
 its program's name, `siglake-query serve`. `siglake serve` is still taken
@@ -367,7 +368,10 @@ workspace whose tables the question names (`Authorization: Bearer <token>`):
 `sha256` is the token's SHA-256 in hex, for a file kept where the tokens
 themselves should not be. The file is read again within seconds of a change,
 so a token is added or taken away without a restart. `/healthz`, `/readyz`,
-`/metrics` and `/stats` stay open.
+`/metrics`, `/stats` and the reader's `/api/v1/version` stay open. A token
+that may only send is refused every question, one that names no table
+(`select 1`) included; such a question is answered for any token that may
+ask of some workspace.
 
 ## What a workspace may send
 
@@ -714,7 +718,7 @@ For `siglake query`:
 | `--dictionary-cache-mb` | 256 | Dictionary blocks of the word index kept between questions. |
 | `--keep-no-data` | off | Keep nothing of the files' contents between questions: what the published warm figures are measured with. |
 | `--follow-ms` | 1000 | How often a newer version of each table is looked for. |
-| `--max-seconds` | 300 | The longest a question may run (504). |
+| `--max-seconds` | 300 | The longest a question may run (504). It is told within a tenth of a second of being over, whatever the question is doing, and the question is ended: how soon its processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
@@ -732,7 +736,10 @@ once it has read its tables' lists of files, and with a catalog once the
 catalog has answered; a server of several tables once the catalog has
 answered and the tables an earlier run left rows of in its log are open.
 Either goes on saying so when the catalog goes away later. A compactor
-answers only where it is told to listen (`--listen`).
+answers only where it is told to listen (`--listen`). A reader answers
+these on two threads of its own, on which no question runs: a question
+that has every processor does not keep `/readyz` waiting, and Kubernetes
+does not take a reader out for one asker's question.
 
 - **Ingest** grows with processor use: at full rate every processor of a
   server is at work. Per table, `siglake_table_requests`,
