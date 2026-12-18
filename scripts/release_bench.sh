@@ -25,6 +25,10 @@
 # /data/results/e2e.jsonl, verify.jsonl and stored.jsonl; asks are lines of
 # hippo-bench.jsonl and hippo-bench-summary.jsonl. Each says which program
 # made it.
+#
+# RELEASE_PUBLISHED=1 runs the programs the release on GitHub holds, as the
+# tag's workflow built them, and not the ones a test machine built before
+# the tag (scripts/release_programs.sh).
 set -uo pipefail
 cd ~/siglake
 V="${1:?a version}"; STEM="${2:?a stem for the labels}"; shift 2
@@ -37,7 +41,7 @@ mkdir -p "$R" /data/scratch /data/wal
 unset SIGLAKE_CATALOG
 PROGRAMS="$(scripts/release_programs.sh "$V")" || { echo "RELEASE-BENCH-FAILED the programs of $V could not be fetched"; exit 1; }
 eval "$PROGRAMS"
-echo "RELEASE-BENCH $V $STEM: $("$SIGLAKE_BIN" --version); $("$SIGLAKE_QUERY_BIN" --version) $(date -u +%H:%M:%S)"
+echo "RELEASE-BENCH $V $STEM${RELEASE_PUBLISHED:+ (as published)}: $("$SIGLAKE_BIN" --version); $("$SIGLAKE_QUERY_BIN" --version) $(date -u +%H:%M:%S)"
 BENCH_INDEX="--index time-buckets,group-counts,seg3,positions,fields,minutes,keys"
 LABELS=(); TABLES=(); ASKS=()
 for corpus in "${CORPORA[@]}"; do
