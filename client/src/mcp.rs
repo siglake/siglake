@@ -43,6 +43,69 @@ The resource siglake://query-guide tells how tables are named, the attribute map
 
 /// How long past a question's own time a call waits to be told.
 const GRACE: Duration = Duration::from_secs(5);
+/// What is held of one line of an answer past the bytes a call may have:
+/// the line that names the columns, and the reader's own last line.
+const SLACK: usize = 1024 * 1024;
+/// The most bytes of one message. A longer line is refused and not held.
+pub const MOST_MESSAGE: usize = 4 * 1024 * 1024;
+
+/// The most bytes held of one line of an answer to a call of `bytes` bytes.
+fn held(bytes: u64) -> usize {
+    usize::try_from(bytes).unwrap_or(usize::MAX).saturating_add(SLACK)
+}
+
+/// What standard input said next.
+#[derive(Debug, PartialEq, Eq)]
+enum Heard {
+    Line(String),
+    /// A line that is not text.
+    NotText,
+    /// A line longer than a message may be: none of it is kept.
+    TooLong,
+}
+
+/// The next line of `input`, of which `most` bytes at the most are held;
+/// `None` at its end. A last line without its line end is still a line.
+fn hear(input: &mut impl BufRead, most: usize) -> std::io::Result<Option<Heard>> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut over = false;
+    let mut any = false;
+    loop {
+        let available = match input.fill_buf() {
+            Ok(available) => available,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if !any {
+                return Ok(None);
+            }
+            break;
+        }
+        any = true;
+        let end = available.iter().position(|byte| *byte == b'\n');
+        let part = &available[..end.unwrap_or(available.len())];
+        if !over && line.len() + part.len() > most {
+            over = true;
+            line = Vec::new();
+        }
+        if !over {
+            line.extend_from_slice(part);
+        }
+        let taken = part.len() + usize::from(end.is_some());
+        input.consume(taken);
+        if end.is_some() {
+            break;
+        }
+    }
+    if over {
+        return Ok(Some(Heard::TooLong));
+    }
+    Ok(Some(match String::from_utf8(line) {
+        Ok(line) => Heard::Line(line),
+        Err(_) => Heard::NotText,
+    }))
+}
 /// How long the lists are good for, as a request of the modern era is told.
 const FRESH_MS: u64 = 3_600_000;
 
@@ -654,7 +717,7 @@ impl Server {
         let table = arguments.text("table")?.trim();
         let asked = Asked { query: format!("DESCRIBE {}", ask::quoted(table)), max_rows: None, timeout: Some(self.own_time()) };
         let described = self.within(self.own_time(), async {
-            let mut rows = Rows::open(&self.client, &asked, self.retries).await?;
+            let mut rows = Rows::open_within(&self.client, &asked, self.retries, held(self.limits.most_bytes)).await?;
             let mut columns: Vec<(String, String, bool)> = Vec::new();
             while let Some(batch) = rows.next().await? {
                 for row in &batch {
@@ -702,17 +765,34 @@ impl Server {
         let asked = Asked { query: sql.to_string(), max_rows: Some(most_rows), timeout: Some(time) };
 
         let answered = self.within(time, async {
-            let mut rows = Rows::open(&self.client, &asked, self.retries).await?;
+            // The call's bytes bound what is held of the answer as well as
+            // what is given of it.
+            let mut rows = Rows::open_within(&self.client, &asked, self.retries, held(most_bytes)).await?;
             let columns = rows.columns.clone();
+            // A row as the reader writes it is its values and its columns'
+            // names. One whose values are within the call's bytes is no
+            // longer than this, and of a longer one no more is held.
+            let names: usize = columns.iter().map(|column| Value::from(column.as_str()).to_string().len() + 1).sum();
+            rows.hold_of_a_row(usize::try_from(most_bytes).unwrap_or(usize::MAX).saturating_add(names).saturating_add(16));
             let mut lines: Vec<String> = Vec::new();
             let mut bytes = 0;
-            let mut did_not_fit = None;
-            'answer: while let Some(batch) = rows.next().await? {
+            // The row that did not fit, and its bytes where it was held to be measured.
+            let mut did_not_fit: Option<Option<usize>> = None;
+            'answer: loop {
+                let batch = match rows.next().await {
+                    Ok(Some(batch)) => batch,
+                    Ok(None) => break,
+                    Err(_) if rows.a_row_was_too_long() => {
+                        did_not_fit = Some(None);
+                        break;
+                    }
+                    Err(failure) => return Err(failure),
+                };
                 for row in &batch {
                     let line = row_of(&columns, row);
                     if bytes + line.len() as u64 + 2 > most_bytes {
                         // Enough: the reader is told by the connection's end, which leaving here is.
-                        did_not_fit = Some(line.len());
+                        did_not_fit = Some(Some(line.len()));
                         break 'answer;
                     }
                     bytes += line.len() as u64 + 2;
@@ -725,7 +805,10 @@ impl Server {
 
         let raise = |name: &str, used: u64, most: u64| if used < most { format!("or ask with {name} up to {most}") } else { format!("{name} is at the most this server gives, {most}") };
         let notice = match (did_not_fit, &end) {
-            (Some(size), _) if lines.is_empty() => Some(("bytes", format!("the first row alone is {size} bytes, more than max_bytes {most_bytes}: select fewer columns, {}", raise("max_bytes", most_bytes, limits.most_bytes)))),
+            (Some(size), _) if lines.is_empty() => {
+                let size = size.map(|size| format!("{size} bytes, ")).unwrap_or_default();
+                Some(("bytes", format!("the first row alone is {size}more than max_bytes {most_bytes}: select fewer columns, {}", raise("max_bytes", most_bytes, limits.most_bytes))))
+            }
             (Some(_), _) => Some(("bytes", format!("cut at {} rows by max_bytes {most_bytes}, and the question has more: select fewer columns, count or aggregate, narrow the WHERE, {}", lines.len(), raise("max_bytes", most_bytes, limits.most_bytes)))),
             (None, Some(end)) if end.truncated => {
                 let over = said_rows.filter(|said| *said > limits.most_rows).map(|said| format!(" (max_rows {said} was asked for, more than this server gives)")).unwrap_or_default();
@@ -743,18 +826,10 @@ impl Server {
     async fn explain_query(&self, arguments: Arguments<'_>) -> Result<Told, Failure> {
         arguments.only(&["sql"])?;
         let asked = Asked { query: arguments.text("sql")?.to_string(), max_rows: None, timeout: Some(self.own_time()) };
-        let mut plan = self.within(self.own_time(), ask::explain(&self.client, &asked, self.retries)).await?;
-        let whole = plan.len();
-        let most = self.limits.most_bytes as usize;
-        let mut notice = None;
-        if whole > most {
-            let mut at = most;
-            while !plan.is_char_boundary(at) {
-                at -= 1;
-            }
-            plan.truncate(at);
-            notice = Some(format!("the plan's first {at} bytes of {whole}"));
-        }
+        // No more of the plan is read than a call may have.
+        let most = usize::try_from(self.limits.most_bytes).unwrap_or(usize::MAX);
+        let (plan, whole) = self.within(self.own_time(), ask::explain_first(&self.client, &asked, self.retries, most)).await?;
+        let notice = (!whole).then(|| format!("the plan's first {} bytes, and it is longer", plan.len()));
         let mut structured = json!({"plan": plan, "truncated": notice.is_some()});
         let mut text = plan;
         if let Some(notice) = notice {
@@ -782,17 +857,14 @@ pub async fn serve(args: McpArgs) -> Result<(), Failure> {
     }
     let server = Arc::new(Server::new(client, limits, args.retry));
 
-    // Standard input is read by a thread of its own: a line a message.
-    // `None` is a line that is not text.
-    let (lines, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    // Standard input is read by a thread of its own: a line a message, of
+    // which no more is held than a message may be long. The lines not yet
+    // taken are few: a host that writes faster than it is answered waits.
+    let (lines, mut incoming) = tokio::sync::mpsc::channel::<Heard>(16);
     std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
-            let line = match line {
-                Ok(line) => Some(line),
-                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => None,
-                Err(_) => break,
-            };
-            if lines.send(line).is_err() {
+        let mut input = std::io::stdin().lock();
+        while let Ok(Some(heard)) = hear(&mut input, MOST_MESSAGE) {
+            if lines.blocking_send(heard).is_err() {
                 break;
             }
         }
@@ -817,11 +889,15 @@ pub async fn serve(args: McpArgs) -> Result<(), Failure> {
             line = incoming.recv() => line,
             Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
         };
-        let Some(line) = line else { break };
-        let message = match line.as_deref().map(str::trim) {
-            Some("") => continue,
-            Some(line) => serde_json::from_str::<Value>(line).ok(),
-            None => None,
+        let Some(heard) = line else { break };
+        let message = match heard {
+            Heard::Line(line) if line.trim().is_empty() => continue,
+            Heard::Line(line) => serde_json::from_str::<Value>(line.trim()).ok(),
+            Heard::NotText => None,
+            Heard::TooLong => {
+                let _ = out.send(refusal_line(&Value::Null, Refusal::request(format!("Invalid Request: a message is longer than {MOST_MESSAGE} bytes"))));
+                continue;
+            }
         };
         let Some(message) = message else {
             let _ = out.send(PARSE_ERROR.to_string());
@@ -1062,6 +1138,19 @@ mod tests {
         assert_eq!(ask(json!({"jsonrpc": "2.0", "id": [1], "method": "ping"})).unwrap()["error"]["code"], -32600);
         assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [1]})).unwrap()["error"]["code"], -32602);
         assert!(serde_json::from_str::<Value>(PARSE_ERROR).unwrap()["id"].is_null());
+    }
+
+    #[test]
+    fn a_line_of_input_is_held_no_longer_than_a_message_may_be() {
+        let said = [b"short\n".to_vec(), vec![b'x'; 40], b"\n\nnot \xff text\nexactly-10\nlast, without its end".to_vec()].concat();
+        // Read a few bytes at a time, as a pipe gives them.
+        let mut input = std::io::BufReader::with_capacity(7, std::io::Cursor::new(said));
+        let mut heard = Vec::new();
+        while let Some(line) = hear(&mut input, 10).unwrap() {
+            heard.push(line);
+        }
+        assert_eq!(heard, [Heard::Line("short".into()), Heard::TooLong, Heard::Line(String::new()), Heard::NotText, Heard::Line("exactly-10".into()), Heard::TooLong]);
+        assert_eq!(hear(&mut std::io::Cursor::new(b"".to_vec()), 10).unwrap(), None);
     }
 
     #[test]

@@ -3,162 +3,18 @@
 //! real reader does is checked against one, on a machine that has one
 //! (`scripts/cli_check.sh` of the benchmark rig).
 
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+mod common;
+
 use std::time::Duration;
 
+use common::*;
 use serde_json::{json, Value};
-use siglake_client::ask::{self, Asked, Form, Rows};
+use siglake_client::ask::{self, Form, Rows};
 use siglake_client::config::Resolved;
 use siglake_client::failure::Kind;
 use siglake_client::http::Client;
 use siglake_client::mcp::{Limits, Server};
 use siglake_client::out::Sink;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-/// What a connection is answered with.
-#[derive(Clone)]
-struct Canned {
-    bytes: Vec<u8>,
-    /// Hold the connection open after the bytes, as a reader does that has more to send.
-    hold: bool,
-}
-
-fn reply(bytes: impl Into<Vec<u8>>) -> Canned {
-    Canned { bytes: bytes.into(), hold: false }
-}
-
-struct Fake {
-    addr: SocketAddr,
-    /// The requests as they arrived, a text each.
-    seen: Arc<Mutex<Vec<String>>>,
-}
-
-impl Fake {
-    /// Answer the connections in turn with `replies`, and any after them with the last.
-    async fn start(replies: Vec<Canned>) -> Fake {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let record = seen.clone();
-        tokio::spawn(async move {
-            let mut turn = 0;
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else { break };
-                let canned = replies[turn.min(replies.len() - 1)].clone();
-                turn += 1;
-                let record = record.clone();
-                tokio::spawn(async move {
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    let body_from = loop {
-                        let Ok(read) = socket.read(&mut buffer).await else { return };
-                        if read == 0 {
-                            return;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
-                        if let Some(at) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                            break at + 4;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&request[..body_from]).to_lowercase();
-                    let length: usize = head.lines().find_map(|line| line.strip_prefix("content-length:")).map(|length| length.trim().parse().unwrap()).unwrap_or(0);
-                    while request.len() < body_from + length {
-                        let Ok(read) = socket.read(&mut buffer).await else { return };
-                        if read == 0 {
-                            return;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
-                    }
-                    record.lock().unwrap().push(String::from_utf8_lossy(&request).into_owned());
-                    let _ = socket.write_all(&canned.bytes).await;
-                    let _ = socket.flush().await;
-                    if canned.hold {
-                        // Until the asker goes.
-                        while matches!(socket.read(&mut buffer).await, Ok(read) if read > 0) {}
-                    }
-                });
-            }
-        });
-        Fake { addr, seen }
-    }
-
-    fn client(&self, token: Option<&str>) -> Client {
-        let resolved = Resolved {
-            endpoint: format!("http://{}", self.addr),
-            token: token.map(str::to_string),
-            ca_file: None,
-            said_by: "a test".into(),
-            token_withheld: None,
-            connect_timeout: Duration::from_secs(5),
-        };
-        Client::new(&resolved).unwrap()
-    }
-
-    fn requests(&self) -> Vec<String> {
-        self.seen.lock().unwrap().clone()
-    }
-}
-
-fn head(status: &str, content_type: &str, more: &str) -> String {
-    format!("HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{more}")
-}
-
-/// A body sent in chunks, as a reader sends what it reads; `trailers` after
-/// it, or the plain end.
-fn chunked(status: &str, content_type: &str, parts: &[&str], trailers: &[(&str, &str)]) -> Vec<u8> {
-    let mut bytes = head(status, content_type, "transfer-encoding: chunked\r\n").into_bytes();
-    if !trailers.is_empty() {
-        let names: Vec<&str> = trailers.iter().map(|(name, _)| *name).collect();
-        bytes.extend_from_slice(format!("trailer: {}\r\n", names.join(", ")).as_bytes());
-    }
-    bytes.extend_from_slice(b"\r\n");
-    for part in parts {
-        bytes.extend_from_slice(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes());
-    }
-    bytes.extend_from_slice(b"0\r\n");
-    for (name, value) in trailers {
-        bytes.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
-    }
-    bytes.extend_from_slice(b"\r\n");
-    bytes
-}
-
-/// The same with no end: the reader closed the connection in the middle.
-fn cut_short(content_type: &str, parts: &[&str]) -> Vec<u8> {
-    let mut bytes = head("200 OK", content_type, "transfer-encoding: chunked\r\n\r\n").into_bytes();
-    for part in parts {
-        bytes.extend_from_slice(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes());
-    }
-    bytes
-}
-
-fn whole(status: &str, content_type: &str, more: &str, body: &str) -> Vec<u8> {
-    format!("{}content-length: {}\r\n\r\n{body}", head(status, content_type, more), body.len()).into_bytes()
-}
-
-/// A reply sent with its length, of bytes that need not be text.
-fn whole_bytes(content_type: &str, body: &[u8]) -> Vec<u8> {
-    let mut reply = format!("{}content-length: {}\r\n\r\n", head("200 OK", content_type, ""), body.len()).into_bytes();
-    reply.extend_from_slice(body);
-    reply
-}
-
-const ARROW_END: &[u8] = &[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
-
-fn run<T>(test: impl std::future::Future<Output = T>) -> T {
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test)
-}
-
-fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("siglake-client-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
-}
-
-fn asked(max_rows: Option<u64>) -> Asked {
-    Asked { query: "select a, b from t".into(), max_rows, timeout: Some(Duration::from_secs(5)) }
-}
 
 const CSV: &[&str] = &["a,b\n1,\"two\nlines\"\n", "2,\n"];
 
@@ -437,20 +293,6 @@ fn readiness_and_the_release_are_read_where_a_reader_says_them() {
     });
 }
 
-fn call(id: u64, name: &str, arguments: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
-}
-
-/// A tool's result: what it said, as the text and as the structured content.
-async fn called(server: &Server, name: &str, arguments: Value) -> (Value, Value) {
-    let line = server.answer(&call(1, name, arguments)).await.unwrap();
-    assert!(!line.contains('\n'), "a message is one line");
-    let answer: Value = serde_json::from_str(&line).unwrap();
-    let result = answer["result"].clone();
-    assert!(result.is_object(), "{answer}");
-    (result.clone(), serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap_or(Value::Null))
-}
-
 #[test]
 fn a_tools_answer_is_cut_at_its_rows_and_at_its_bytes_and_says_so() {
     run(async {
@@ -480,7 +322,7 @@ fn a_tools_answer_is_cut_at_its_rows_and_at_its_bytes_and_says_so() {
 
         // Bytes: 50 rows of some 115 bytes each are more than 4096, and the reader would send more yet.
         let long = format!("{{\"columns\":[\"n\",\"body\"]}}\n{{\"rows\":[{}]}}\n", rows.join(","));
-        let fake = Fake::start(vec![Canned { bytes: cut_short("application/x-ndjson", &[&long]), hold: true }]).await;
+        let fake = Fake::start(vec![holding(cut_short("application/x-ndjson", &[&long]))]).await;
         let server = Server::new(fake.client(None), limits, 0);
         let (result, said) = called(&server, "query_sql", json!({"sql": "select n, body from t", "max_rows": 3})).await;
         assert_eq!(result["isError"], false);
@@ -493,7 +335,7 @@ fn a_tools_answer_is_cut_at_its_rows_and_at_its_bytes_and_says_so() {
         assert!(said.get("stats").is_none());
 
         // A first row that alone is over: no row, and words that say why.
-        let fake = Fake::start(vec![Canned { bytes: cut_short("application/x-ndjson", &[&long]), hold: true }]).await;
+        let fake = Fake::start(vec![holding(cut_short("application/x-ndjson", &[&long]))]).await;
         let server = Server::new(fake.client(None), limits, 0);
         let (_, said) = called(&server, "query_sql", json!({"sql": "select n, body from t", "max_bytes": 50})).await;
         assert_eq!((said["rows"].as_array().unwrap().len(), said["truncated_by"].as_str()), (0, Some("bytes")));

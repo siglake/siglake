@@ -64,12 +64,16 @@ true`, `truncated_by` (`rows` or `bytes`) and a `notice` in words that says
 what to do; a call that asked for more than the most gets the most, and the
 notice says so. `max_rows` is sent to the reader, which stops reading there.
 At `max_bytes` the server stops reading the answer and closes the
-connection. The time is sent to the reader as the question's own, and every
-question has one.
+connection, so the bytes bound what the server holds as well as what it
+gives: a row longer than the call's bytes is not read to its end, and the
+answer is cut before it. The time is sent to the reader as the question's
+own, and every question has one.
 
 `list_tables`, `describe_table` and `explain_query` take no limits of their
 own: each is cut at the most bytes a call may ask for (`--max-bytes`) and
 says so in `truncated`, and is given the seconds a question has unless said.
+A plan is read as far as those bytes. The reader's list of tables is read
+whole before it is cut, 64 MiB of it at the most.
 
 ### Failures
 
@@ -99,7 +103,9 @@ The server speaks revision `2026-07-28` and the revisions that begin with
 request that carries the newer revision's `_meta` is answered in it, with
 nothing kept between requests; `initialize` is answered in the revision
 asked for, or in `2025-11-25` when that is not one of them. Nothing is
-written to standard output but messages, one a line. A call that is
+written to standard output but messages, one a line. A message is 4 MiB at
+the most: a longer line is not held, is refused (`-32600`), and the line
+after it is read; a line that is not text or not JSON is `-32700`. A call that is
 cancelled (`notifications/cancelled`) is not answered and its connection to
 the reader is closed. The server ends when its input does, after the calls
 under way.

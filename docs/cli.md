@@ -126,7 +126,9 @@ output is not one; with `-o`, what the file's name says (`.csv`, `.json`,
 Arrow stream and the Parquet file are the reader's own bytes, passed on as
 they arrive and not held: the client's memory does not grow with the answer.
 A table is drawn by the client from lines of JSON; it is for people, and
-shows a row's own control characters escaped.
+shows a row's own control characters escaped. It holds a row at a time: one
+row, or one line of the answer that is not rows, of more than 64 MiB is
+kind `reply` and is not held to see where it ends.
 
 **The most rows**, unless said: 1,000, and all of them with `-o`. A most is
 sent to the reader as the question's `max_rows`, so the reader stops reading
@@ -183,7 +185,8 @@ terminal (`--errors text` to have words there), it is one line:
 {"error":"SQL error: ParserError(\"Expected: an SQL statement, found: selec at Line: 1, Column: 1\")","kind":"question","exit":3,"status":400}
 ```
 
-`error` is the reader's own words where the reader said them, `status` the
+`error` is the reader's own words where the reader said them (1 MiB of a
+refusal is read, and a longer one is kind `reply`), `status` the
 HTTP status where there was one, `hint` what to do where the client knows,
 `retry_after_s` the reader's own, and `reader_kind` the reader's word where
 this release does not know it. A body that is not the reader's own error is

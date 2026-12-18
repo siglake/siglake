@@ -73,6 +73,14 @@ struct Said {
     kind: String,
 }
 
+/// The most bytes read of a reply that is not an answer.
+pub const MOST_REFUSAL: usize = 1024 * 1024;
+
+/// The most bytes held of one line of an answer, and of one row of a line
+/// of rows, unless a caller holds less: a reader's own batch of rows is not
+/// held whole, and nothing a reader writes on one line is as long as this.
+pub const MOST_HELD: usize = 64 * 1024 * 1024;
+
 /// The failure a reply that is not an answer says.
 ///
 /// A reader's own words are shown; a body that is not a reader's error is
@@ -81,8 +89,15 @@ pub async fn refused(client: &Client, reply: &mut Reply) -> Failure {
     let status = reply.status;
     let retry_after = reply.header("retry-after").and_then(|seconds| seconds.trim().parse::<u64>().ok());
     let is_json = reply.content_type() == "application/json";
-    let body = reply.collect(64 * 1024).await.ok().flatten();
-    let said = body.filter(|_| is_json).and_then(|body| serde_json::from_slice::<Said>(&body).ok());
+    // A reader's words for a question that names a column that is not
+    // there list the columns that are, which of a wide table is long.
+    let said = match reply.collect(MOST_REFUSAL).await {
+        Ok(Some(body)) if is_json => serde_json::from_slice::<Said>(&body).ok(),
+        Ok(None) if is_json => {
+            return Failure::new(Kind::Reply, format!("HTTP {status} from {}, in more words than are read of a refusal ({MOST_REFUSAL} bytes)", client.target.url())).status(status);
+        }
+        _ => None,
+    };
     let Some(said) = said else {
         return Failure::new(Kind::Reply, format!("HTTP {status} from {}, and not in a reader's words", client.target.url())).status(status).hint("is the address a siglake reader's?");
     };
@@ -190,17 +205,34 @@ struct Splitter {
     depth: u32,
     in_string: bool,
     escaped: bool,
+    /// The most bytes held of a line read whole, and of one row: what does
+    /// not end within them is not held to see whether it ever does.
+    most_line: usize,
+    most_row: usize,
+    /// It was a row that was longer than is held.
+    row_over: bool,
 }
 
 impl Splitter {
     const ROWS: &'static [u8] = b"{\"rows\":[";
 
-    fn new() -> Splitter {
-        Splitter { reading: Reading::Head, head: 0, line: Vec::new(), row: Vec::new(), depth: 0, in_string: false, escaped: false }
+    fn new(most: usize) -> Splitter {
+        Splitter { reading: Reading::Head, head: 0, line: Vec::new(), row: Vec::new(), depth: 0, in_string: false, escaped: false, most_line: most, most_row: most, row_over: false }
     }
 
     fn not_a_readers(what: impl std::fmt::Display) -> Failure {
         Failure::new(Kind::Reply, format!("a line of the answer is not what a reader writes: {what}"))
+    }
+
+    fn a_line_too_long(&mut self) -> Failure {
+        self.line = Vec::new();
+        Failure::new(Kind::Reply, format!("a line of the answer is longer than {} bytes and has not ended: no more of it is held", self.most_line))
+    }
+
+    fn a_row_too_long(&mut self) -> Failure {
+        self.row = Vec::new();
+        self.row_over = true;
+        Failure::new(Kind::Reply, format!("a row of the answer is longer than {} bytes and has not ended: no more of it is held", self.most_row))
     }
 
     fn a_line(&mut self, pieces: &mut VecDeque<Piece>) -> Result<(), Failure> {
@@ -236,10 +268,18 @@ impl Splitter {
                         self.a_line(pieces)?;
                         continue;
                     }
-                    self.line.push(byte);
                     if byte.is_ascii_whitespace() {
+                        // Before a line's first byte it is no part of the
+                        // line; within its first bytes it is kept, and counted.
+                        if !self.line.is_empty() {
+                            self.line.push(byte);
+                            if self.line.len() > self.most_line {
+                                return Err(self.a_line_too_long());
+                            }
+                        }
                         continue;
                     }
+                    self.line.push(byte);
                     if byte != Self::ROWS[self.head] {
                         self.reading = Reading::Whole;
                         continue;
@@ -250,17 +290,19 @@ impl Splitter {
                         self.reading = Reading::Between;
                     }
                 }
-                Reading::Whole => match bytes[at..].iter().position(|byte| *byte == b'\n') {
-                    Some(end) => {
-                        self.line.extend_from_slice(&bytes[at..at + end]);
-                        at += end + 1;
+                Reading::Whole => {
+                    let end = bytes[at..].iter().position(|byte| *byte == b'\n');
+                    let more = end.unwrap_or(bytes.len() - at);
+                    if self.line.len() + more > self.most_line {
+                        return Err(self.a_line_too_long());
+                    }
+                    self.line.extend_from_slice(&bytes[at..at + more]);
+                    at += more;
+                    if end.is_some() {
+                        at += 1;
                         self.a_line(pieces)?;
                     }
-                    None => {
-                        self.line.extend_from_slice(&bytes[at..]);
-                        at = bytes.len();
-                    }
-                },
+                }
                 Reading::Between => {
                     let byte = bytes[at];
                     match byte {
@@ -309,6 +351,9 @@ impl Splitter {
                             _ => {}
                         }
                     }
+                    if self.row.len() + (at - from) > self.most_row {
+                        return Err(self.a_row_too_long());
+                    }
                     self.row.extend_from_slice(&bytes[from..at]);
                     if ended {
                         self.a_row(pieces)?;
@@ -348,16 +393,32 @@ pub struct Rows {
     pub columns: Vec<String>,
     end: Option<End>,
     seen: u64,
+    /// What went wrong in the bytes last read, said once the rows that came
+    /// whole before it have been given.
+    failed: Option<Failure>,
 }
 
 impl Rows {
+    /// Ask, holding of one line or one row `MOST_HELD` bytes at the most.
     pub async fn open(client: &Client, asked: &Asked, retries: u32) -> Result<Rows, Failure> {
+        Rows::open_within(client, asked, retries, MOST_HELD).await
+    }
+
+    /// Ask, holding of one line or one row `most` bytes at the most: a line
+    /// or a row that has not ended within them is a failure of the kind
+    /// `reply`, and is not held to see how long it grows.
+    pub async fn open_within(client: &Client, asked: &Asked, retries: u32, most: usize) -> Result<Rows, Failure> {
         let reply = send(client, http::Method::POST, "/api/v1/sql", Some(Form::Ndjson.accept()), Some(&asked.body()), false, retries).await?;
         if reply.content_type() != Form::Ndjson.accept() {
             return Err(not_the_form(client, &reply, "lines of JSON"));
         }
-        let mut rows = Rows { reply, splitter: Splitter::new(), pieces: VecDeque::new(), ended: false, columns: Vec::new(), end: None, seen: 0 };
+        let mut rows = Rows { reply, splitter: Splitter::new(most), pieces: VecDeque::new(), ended: false, columns: Vec::new(), end: None, seen: 0, failed: None };
         while rows.pieces.is_empty() && rows.more().await? {}
+        if rows.pieces.is_empty() {
+            if let Some(failure) = rows.failed.take() {
+                return Err(failure);
+            }
+        }
         match rows.pieces.pop_front() {
             Some(Piece::Line(Line { columns: Some(columns), .. })) => rows.columns = columns,
             Some(Piece::Line(Line { error: Some(error), kind, .. })) => return Err(failed_after_rows(error, kind.unwrap_or_default(), 0)),
@@ -373,13 +434,30 @@ impl Rows {
             return Ok(false);
         }
         match self.reply.chunk().await? {
-            Some(chunk) => self.splitter.feed(&chunk, &mut self.pieces)?,
+            Some(chunk) => {
+                if let Err(failure) = self.splitter.feed(&chunk, &mut self.pieces) {
+                    // No more is read. The rows that came whole before it
+                    // in the same bytes are given first.
+                    self.ended = true;
+                    self.failed = Some(failure);
+                }
+            }
             None => {
                 self.splitter.finish(&mut self.pieces)?;
                 self.ended = true;
             }
         }
         Ok(true)
+    }
+
+    /// From here on hold `most` bytes of one row at the most.
+    pub fn hold_of_a_row(&mut self, most: usize) {
+        self.splitter.most_row = most;
+    }
+
+    /// The failure `next` gave was a row longer than is held of one.
+    pub fn a_row_was_too_long(&self) -> bool {
+        self.splitter.row_over
     }
 
     /// The next rows; `None` when the answer has ended whole, after which
@@ -401,6 +479,9 @@ impl Rows {
                 Some(Piece::Line(Line { error: Some(error), kind, .. })) => return Err(failed_after_rows(error, kind.unwrap_or_default(), self.seen)),
                 Some(Piece::Line(_)) => return Err(Failure::new(Kind::Reply, "a line of the answer is not one a reader writes")),
                 None => {
+                    if let Some(failure) = self.failed.take() {
+                        return Err(failure);
+                    }
                     if !self.more().await? {
                         return Err(Failure::new(Kind::Incomplete, format!("the reply ended before its last line, after {} rows: the answer is not whole", self.seen)));
                     }
@@ -760,6 +841,37 @@ pub async fn explain(client: &Client, asked: &Asked, retries: u32) -> Result<Str
     String::from_utf8(body).map_err(|_| Failure::new(Kind::Reply, "the plan is not text"))
 }
 
+/// A question's plan, of which `most` bytes at the most are read and held:
+/// the plan's first bytes, and whether they are the whole of it.
+pub async fn explain_first(client: &Client, asked: &Asked, retries: u32, most: usize) -> Result<(String, bool), Failure> {
+    let mut reply = send(client, http::Method::POST, "/api/v1/explain", Some("text/plain"), Some(&asked.body()), false, retries).await?;
+    if reply.content_type() != "text/plain" {
+        return Err(not_the_form(client, &reply, "a plan as text"));
+    }
+    let mut plan: Vec<u8> = Vec::new();
+    let mut whole = true;
+    while let Some(chunk) = reply.chunk().await? {
+        let room = most - plan.len();
+        if chunk.len() > room {
+            plan.extend_from_slice(&chunk[..room]);
+            whole = false;
+            break;
+        }
+        plan.extend_from_slice(&chunk);
+    }
+    match String::from_utf8(plan) {
+        Ok(plan) => Ok((plan, whole)),
+        // Cut inside a character: the plan to the character before.
+        Err(cut) if !whole && cut.utf8_error().error_len().is_none() => {
+            let to = cut.utf8_error().valid_up_to();
+            let mut plan = cut.into_bytes();
+            plan.truncate(to);
+            Ok((String::from_utf8(plan).unwrap_or_default(), false))
+        }
+        Err(_) => Err(Failure::new(Kind::Reply, "the plan is not text")),
+    }
+}
+
 /// Whether the reader says it is ready, and its words when it is not.
 pub async fn ready(client: &Client) -> Result<Result<(), String>, Failure> {
     let mut reply = client.send(http::Method::GET, "/readyz", None, None, false).await?;
@@ -816,7 +928,7 @@ mod tests {
 
     /// The rows and the other lines that bytes fed in these parts come to.
     fn split(parts: &[&[u8]]) -> Result<(Vec<String>, Vec<String>), Failure> {
-        let mut splitter = Splitter::new();
+        let mut splitter = Splitter::new(MOST_HELD);
         let mut pieces = VecDeque::new();
         for part in parts {
             splitter.feed(part, &mut pieces)?;
@@ -893,6 +1005,40 @@ mod tests {
             let failure = split(&[wrong]).unwrap_err();
             assert_eq!(failure.kind, Kind::Reply, "{:?}", String::from_utf8_lossy(wrong));
         }
+    }
+
+    #[test]
+    fn what_is_held_of_a_line_and_of_a_row_has_a_most() {
+        let mut splitter = Splitter::new(32);
+        let mut pieces = VecDeque::new();
+        // White space before a line is no part of it, however much there is.
+        splitter.feed(&[b' '; 4096], &mut pieces).unwrap();
+        splitter.feed(b"\t\r", &mut pieces).unwrap();
+        assert!(splitter.line.is_empty() && splitter.row.is_empty());
+        splitter.feed(b"{\"columns\":[\"a\"]}\n", &mut pieces).unwrap();
+        assert_eq!(pieces.len(), 1);
+        // A row within the most, and one past it.
+        splitter.feed(b"{\"rows\":[{\"a\":\"twenty-four bytes\"},", &mut pieces).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let failure = splitter.feed(b"{\"a\":\"0123456789012345678901234567890123456789", &mut pieces).unwrap_err();
+        assert_eq!(failure.kind, Kind::Reply);
+        assert!(failure.message.contains("a row of the answer is longer than 32 bytes"), "{failure:?}");
+        assert!(splitter.row_over && splitter.row.capacity() == 0, "and nothing of it is kept");
+
+        // A line that is not rows, past the most; and one whose first bytes are white space without end.
+        let spaces = [b"{".as_slice(), &[b' '; 64]].concat();
+        for long in [&b"{\"columns\":[\"0123456789\",\"0123456789\",\"0123456789\"]}\n"[..], &spaces[..]] {
+            let mut splitter = Splitter::new(32);
+            let failure = splitter.feed(long, &mut VecDeque::new()).unwrap_err();
+            assert_eq!(failure.kind, Kind::Reply);
+            assert!(failure.message.contains("a line of the answer is longer than 32 bytes") && !splitter.row_over, "{failure:?}");
+            assert_eq!(splitter.line.capacity(), 0);
+        }
+        // The same a byte at a time.
+        let mut splitter = Splitter::new(32);
+        let mut pieces = VecDeque::new();
+        let fed: Result<Vec<()>, Failure> = b"{\"error\":\"0123456789012345678901234567890123456789\"}".chunks(1).map(|byte| splitter.feed(byte, &mut pieces)).collect();
+        assert_eq!(fed.unwrap_err().kind, Kind::Reply);
     }
 
     #[test]
