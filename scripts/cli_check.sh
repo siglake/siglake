@@ -22,7 +22,10 @@
 # The exit status is the checks': 0 only when every check that ran is true
 # and they came to their end. The line names the parts that were not run
 # for want of a tool (`skipped`).
-# CLIENT is the client's program (/data/target-client/release/siglake), PY a
+# CLIENT is the client's program (/data/target-client/release/siglake): the
+# client alone, or the full program, whose commands that ask a reader are
+# the same ones (the check asks the program which it is, and where it is the
+# full one checks what that changes: a server's command, the help). PY a
 # Python with pyarrow, jsonschema and the MCP SDK (/data/venv-mcp/bin/python),
 # INSPECTOR the MCP inspector's launcher, if it is to be run.
 # CLAUDE_CODE Claude Code's launcher, if the server is to be added to it.

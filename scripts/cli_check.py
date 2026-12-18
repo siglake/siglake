@@ -102,6 +102,12 @@ def run(args, endpoint=OPEN, stdin=b"", timeout=600, **more):
     return done.returncode, done.stdout, done.stderr.decode(errors="replace")
 
 
+# Which program this is: the client alone answers a server's command that it holds none (exit 19); the full
+# program, which has the client's commands among its own, prints the server's help. The checks are the same
+# for both but for what each says of a server's command.
+FULL = run(["ingest", "--help"])[0] == 0
+
+
 def said(err):
     """Standard error's lines, each as the JSON it is; None for one that is not."""
     out = []
@@ -267,10 +273,16 @@ class Fake(socketserver.StreamRequestHandler):
             return
         elif case == "words":
             reply = whole("400 Bad Request", "application/json", json.dumps({"error": f"SQL error: {ESCAPES} is not a statement", "kind": "question"}).encode())
-        elif case == "gateway":
-            # Something in front of a reader, with a page of its own for what it could not reach.
+        elif case in ("gateway", "gateway0"):
+            # Something in front of a reader, with a page of its own for what it could not reach. The reader
+            # behind `gateway` says its release at a path of its own, as one from 1.0.1 does; the one behind
+            # `gateway0` has no such path, as one of 1.0.0, and says it at /metrics.
             if path.endswith("/readyz"):
                 reply = whole("503 Service Unavailable", "text/plain", (f"upstream connect error {ESCAPES}\n" + "the gateway's own long account of itself. " * 80).encode())
+            elif path.endswith("/api/v1/version") and case == "gateway":
+                reply = whole("200 OK", "application/json", json.dumps({"program": "siglake-query", "version": f"1.0.1{ESCAPES}", "commit": "abc\x1b]0;title\x07"}).encode())
+            elif path.endswith("/api/v1/version"):
+                reply = whole("404 Not Found", "application/json", b'{"error":"no such path","kind":"request"}')
             elif path.endswith("/metrics"):
                 reply = whole("200 OK", "text/plain", f'siglake_query_build_info{{version="1.0.1{ESCAPES}",commit="abc\x1b]0;title\x07"}} 1\n'.encode())
             else:
@@ -360,6 +372,10 @@ code, out, err = run(["explain"], stdin=question.encode())
 check("explain: the question from standard input", code == 0 and out.decode().strip() == plan.decode().strip(), (code, out[:200], err))
 
 reader_version = next((line.split('version="')[1].split('"')[0] for line in api("/metrics")[1].decode().splitlines() if line.startswith("siglake_query_build_info{")), None)
+# A reader from 1.0.1 says its release at a path of its own and tells a table that is not there by a kind of
+# its own (404, `table`); a reader of 1.0.0 does neither. The client is checked against whichever this is.
+NEW_READER = api("/api/v1/version")[0] == 200
+figures["reader_says_a_missing_table_itself"] = NEW_READER
 code, out, err = run(["status"])
 text = out.decode()
 check("status: the address, the reader's release, ready, that it may ask, and that what the reader says after a reply arrives", code == 0 and OPEN in text and f"reader    {reader_version}" in text and "ready     yes" in text and "allowed without a token" in text and "trailers  arrive" in text and err == "", (code, text, err))
@@ -621,7 +637,7 @@ kinds = [
     ("question: a statement that would change something", ["sql", f"drop table {L}.logs"], OPEN, 3, "question", 400),
     ("question: SHOW TABLES, which is off", ["sql", "show tables"], OPEN, 3, "question", 400),
     ("question: a division by zero", ["sql", f"select 1 / (severity_number - severity_number) from {L}.logs"], OPEN, 3, "question", 400),
-    ("table: describe of a table that is not there", ["describe", f"{L}.nope"], OPEN, 18, "table", 400),
+    ("table: describe of a table that is not there", ["describe", f"{L}.nope"], OPEN, 18, "table", 404 if NEW_READER else 400),
     ("token: none, where the reader has tokens", ["sql", question], TOK, 4, "token", 401),
     ("request: a path the reader does not have", ["tables"], OPEN + "/nope", 5, "request", 404),
     ("size: a question longer than the reader takes", ["sql", "-f", f"{W}/long.sql"], OPEN, 6, "size", 413),
@@ -638,8 +654,8 @@ kinds = [
     ("usage: a most that is not a number", ["sql", "select 1", "--max-rows", "-5"], OPEN, 2, "usage", None),
     ("usage: the token and the question both from standard input", ["sql", "--token-stdin"], OPEN, 2, "usage", None),
     ("output: a file where there is no directory", ["sql", "select 1", "-o", f"{W}/no/such/dir/a.csv"], OPEN, 17, "output", None),
-    ("absent: a server's command in the client's build", ["serve", "--listen", "0.0.0.0:4318"], OPEN, 19, "absent", None),
-    ("absent: another", ["ingest"], OPEN, 19, "absent", None),
+    # In the full program these two are a server's own commands: see below.
+    *([] if FULL else [("absent: a server's command in the client's build", ["serve", "--listen", "0.0.0.0:4318"], OPEN, 19, "absent", None), ("absent: another", ["ingest"], OPEN, 19, "absent", None)]),
     ("a reader's store that failed (made of bytes)", ["sql", "select 1", "--retry", "0"], FAKE + "/kind-store-503", 11, "store", 503),
     ("a reader's catalog away (made of bytes)", ["sql", "select 1", "--retry", "0"], FAKE + "/kind-catalog-503", 10, "catalog", 503),
     ("a reader that itself failed (made of bytes)", ["sql", "select 1"], FAKE + "/kind-failed-500", 1, "failed", 500),
@@ -657,7 +673,34 @@ for name, args, endpoint, exit_code, kind, http_status in kinds:
         ok = ok and out == b""
     check(f"{name}: exit {exit_code}, kind {kind}, one line of JSON", ok and "INTERNAL-NAME" not in err, (code, err[:500], out[:100], holding))
 code, out, err = run(["describe", f"{L}.nope"])
-check("table: the line names the tables there are", f"{L}.logs" in (said(err)[0] or {}).get("hint", ""), err[:400])
+if NEW_READER:
+    # The reader said it itself: a program is told where the tables are to be had and nothing more is asked; a person is told the tables.
+    check("table: the line says where the tables there are are to be had", "siglake tables" in (said(err)[0] or {}).get("hint", ""), err[:400])
+    code, out, err = run(["describe", f"{L}.nope", "--errors", "text"])
+    check("table: said in words, the tables there are go with it", code == 18 and f"no table named \"{L}.nope\"" in err and f"{L}.logs" in err, (code, err[:400]))
+    code, out, err = run(["sql", f"select count(*) from {L}.nope"])
+    check("table: a question that names a table that is not there: exit 18, kind table, in the reader's words", code == 18 and (said(err)[0] or {}).get("kind") == "table" and (said(err)[0] or {}).get("status") == 404 and "nope" in (said(err)[0] or {}).get("error", ""), (code, err[:400]))
+else:
+    check("table: the line names the tables there are", f"{L}.logs" in (said(err)[0] or {}).get("hint", ""), err[:400])
+    code, out, err = run(["describe", f"{L}.nope", "--errors", "text"])
+    check("table: said in words, the tables there are go with it", code == 18 and f"no table named \"{L}.nope\"" in err and f"{L}.logs" in err, (code, err[:400]))
+    code, out, err = run(["sql", f"select count(*) from {L}.nope"])
+    check("table: a question that names a table that is not there is, of this reader, a question it could not answer: exit 3", code == 3 and (said(err)[0] or {}).get("kind") == "question", (code, err[:400]))
+if FULL:
+    # The full program: a server's command is its own, the client's are listed after the roles, and what a merge is told is no flag of theirs.
+    code, out, err = run(["ingest", "--help"])
+    check("the full program: a server's command is the server's own", code == 0 and "--listen" in out.decode() and "--wal-dir" in out.decode(), (code, out[:200], err[:200]))
+    code, out, err = run(["--help"])
+    listed = [line.split()[0] for line in out.decode().split("Commands:\n", 1)[-1].split("\n\n", 1)[0].splitlines() if line.startswith("  ")]
+    wanted = ["ingest", "compact", "query", "sql", "tables", "describe", "explain", "status", "mcp", "profile"]
+    check("the full program: its help lists the roles, then what asks a reader", code == 0 and listed[:len(wanted)] == wanted, listed)
+    code, out, err = run(["sql", "select 1", "--merge-uploads", "2"])
+    line = (said(err) or [None])[-1] or {}
+    check("the full program: what a merge is told is no flag of a command that asks: usage, exit 2, one line of JSON", code == 2 and line.get("kind") == "usage" and out == b"" and len(said(err)) == 1, (code, err[:300]))
+    code, out, err = run(["sql", "--help"])
+    check("the full program: nor is it in such a command's help", code == 0 and "--merge-" not in out.decode() and "--scratch-dir" not in out.decode() and "--endpoint" in out.decode(), out[:300])
+    code, out, err = run(["--merge-uploads", "2", "sql", "select 1 as one", "--format", "csv"])
+    check("the full program: told before the command, it is taken and the question asked all the same", code == 0 and out == b"one\n1\n", (code, out[:100], err[:300]))
 code, out, err = run(["sql", question], endpoint=TOK)
 check("token: the line says that no token was sent", "no token was sent" in (said(err)[0] or {}).get("hint", ""), err[:400])
 code, out, err = run(["sql", "select 1"], endpoint=FAKE + "/kind-quota-429")
@@ -951,6 +994,11 @@ for more in ([], ["--json"]):
         check("status: what answers 503 in plain text may be a gateway's page: a short piece of it on one line, and nothing of it or of a reader's release that a terminal acts on",
               code == 16 and shows_nothing_a_terminal_acts_on(text + err) and ready.startswith("ready     no: upstream connect error") and ready.endswith("…") and all(len(line) < 300 for line in text.splitlines()) and f"1.0.1{ESCAPED}" in text, (code, text[:600], err[:300]))
 before = len(fake_seen)
+code, out, err = run(["status"], endpoint=FAKE + "/gateway0")
+asked = [seen["path"].split("/", 2)[-1] for seen in fake_seen[before:]]
+check("status: and so is the release of a reader of 1.0.0, which is asked for at /metrics once the reader has said it has no path for it",
+      code == 16 and shows_nothing_a_terminal_acts_on(out.decode() + err) and f"1.0.1{ESCAPED}" in out.decode() and asked[:3] == ["readyz", "api/v1/version", "metrics"], (code, out[:600], err[:300], asked))
+before = len(fake_seen)
 code, out, err = run(["sql", "select 1"], endpoint=FAKE + "/moved", SIGLAKE_TOKEN="a-token-of-the-check")
 after = fake_seen[before:]
 check("a reader that sends the asker elsewhere (307) is not followed: exit 15, and the token goes nowhere else", code == 15 and (said(err)[0] or {}).get("status") == 307 and [seen["case"] for seen in after] == ["moved"] and after[0]["authorization"], (code, err[:300], after))
@@ -1103,6 +1151,11 @@ if OTHER:
         return done.returncode, done.stdout, done.stderr.decode(errors="replace")
 
     check(f"{tag}: --version is this build's", other(["--version"])[:2] == run(["--version"])[:2], other(["--version"]))
+    if FULL:
+        # The other build is then the client alone: each command's help is the full program's, to the byte.
+        same = [name for name in ("sql", "tables", "describe", "explain", "status", "mcp", "profile") if other([name, "--help"])[:2] == run([name, "--help"])[:2] and run([name, "--help"])[0] == 0]
+        check(f"{tag}: the help of each command that asks is the full program's, to the byte", len(same) == 7, same)
+        check(f"{tag}: and it answers a server's command that it holds none: exit 19", other(["ingest"])[0] == 19 and other(["serve", "--listen", "0.0.0.0:4318"])[0] == 19, other(["ingest"]))
     code, out, err = other(["status", "--json"])
     state = json.loads(out) if code == 0 else {}
     check(f"{tag}: status: ready, asking allowed, and what the reader says after a reply arrives", state.get("ready") is True and state.get("asking", {}).get("allowed") is True and state.get("trailers") is True and state.get("reader", {}).get("version") == reader_version, (code, out, err[:300]))

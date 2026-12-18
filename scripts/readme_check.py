@@ -6,6 +6,7 @@ Run on a machine with both programs built. Everything is kept under
 
   1  One table of logs in a local directory, with no bucket and no catalog:
      the two commands, the record sent as JSON, the question that finds it,
+     the same question by `siglake sql` and the tools of `siglake mcp`,
      and each of the steps the page gives an agent.
   2  With a catalog (SIGLAKE_CATALOG): a workspace made, the three roles
      started, logs, spans and points sent under the workspace's header, and
@@ -164,6 +165,34 @@ expect("the answer is as the page shows it",
 expect("every answer says what it cost", isinstance(reply.get("stats"), dict), list(reply))
 out["answer"] = {key: value for key, value in reply.items() if key != "stats"}
 out["stats_keys"] = sorted(reply.get("stats", {}))
+
+# From a terminal or a script, and for an agent's host: `siglake sql` and `siglake mcp`, commands of the same
+# program, with nothing of this machine's settings.
+bare = {"PATH": os.environ["PATH"], "HOME": str(D), "SIGLAKE_ENDPOINT": "http://" + ASK}
+asked = subprocess.run([SERVER, "sql", found, "--format", "json"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=bare)
+try:
+    by_command = json.loads(asked.stdout)
+except ValueError:
+    by_command = {}
+expect("siglake sql asks the same endpoint: the same rows, and nothing beside them", asked.returncode == 0 and by_command.get("rows") == reply.get("rows") and asked.stderr == "",
+       [asked.returncode, asked.stdout[:300], asked.stderr[:300]])
+asked = subprocess.run([SERVER, "sql", found], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=bare)
+expect("where it is not a terminal the answer is CSV", asked.returncode == 0 and asked.stdout.splitlines()[:1] == ["timestamp,service_name,body,log_attributes_int"] and len(asked.stdout.splitlines()) == 2,
+       [asked.returncode, asked.stdout[:300], asked.stderr[:300]])
+refused = subprocess.run([SERVER, "sql", "selec 1"], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=bare)
+try:
+    line = json.loads(refused.stderr)
+except ValueError:
+    line = {}
+expect("a failure has a kind and an exit code of its own", refused.returncode == 3 and line.get("kind") == "question" and line.get("exit") == 3 and refused.stdout == "", [refused.returncode, refused.stderr[:300]])
+hello = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "readme-check", "version": "0"}}},
+         {"jsonrpc": "2.0", "method": "notifications/initialized"}, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
+spoken = subprocess.run([SERVER, "mcp"], input="".join(json.dumps(message) + "\n" for message in hello), capture_output=True, text=True, env=bare, timeout=60)
+try:
+    tools = sorted(tool["name"] for tool in json.loads(spoken.stdout.splitlines()[-1])["result"]["tools"])
+except (ValueError, KeyError, IndexError, TypeError):
+    tools = []
+expect("siglake mcp gives an agent's host four tools", spoken.returncode == 0 and tools == ["describe_table", "explain_query", "list_tables", "query_sql"], [spoken.returncode, spoken.stdout[:300], spoken.stderr[:300]])
 
 # For agents.
 status, text = http("GET", ASK + "/api/v1/tables")

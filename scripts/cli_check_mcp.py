@@ -105,7 +105,8 @@ async def sdk(mode):
         kind, told = await fails("explain_query", {"sql": f"select nope from {L}.logs"})
         check(f"{tag}: explain_query of a wrong question: kind question", kind == "question", told)
         kind, told = await fails("describe_table", {"table": f"{L}.nope"})
-        check(f"{tag}: describe_table of a table that is not there: kind table, and the tables there are", kind == "table" and f"{L}.logs" in told.get("hint", ""), told)
+        # A reader that says it itself is asked nothing more, and the model is told where the tables are to be had.
+        check(f"{tag}: describe_table of a table that is not there: kind table, and the tables there are", kind == "table" and ("list_tables" if NEW_READER else f"{L}.logs") in told.get("hint", ""), told)
         kind, told = await fails("query_sql", {})
         check(f"{tag}: a call without its question: kind usage", kind == "usage" and "sql is required" in told.get("error", ""), told)
         kind, told = await fails("query_sql", {"sql": "select 1", "limit": 5})
