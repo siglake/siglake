@@ -146,10 +146,19 @@
   second to a name, so the two names every commit writes again are not
   waited for there and are sent no oftener than it takes them, each on
   the condition that the name still holds what the writer last saw
-  there: the store refuses a write that would come over another's, so
-  neither name goes from a version to an earlier one whichever of two
-  writers' writes lands last. Both names were read ten times a second
-  through six runs of two writers, and neither went back. In S3 and in a
+  there, and each saying on the object which version of which table it
+  is: the store refuses a write that would come over another's, and the
+  writer then asks for the name's head, reads no bytes of it and leaves
+  a later version of its table. So among siglake's own programs neither
+  name goes from a version to an earlier one whichever of two writers'
+  writes lands last; a table made anew where another stood begins them
+  again, and a file list that is taken away, past 200,000 files, can
+  take a later one with it and leave the name with nothing. Both names
+  were read ten times a second through nine runs of two writers, and
+  neither went back. A name that takes no write for a minute is said to
+  be behind and counted, a program that ends waits ten seconds for
+  what it has put off and says what it leaves, and `/stats` and
+  `/metrics` count all of it (`rewrites_*`). In S3 and in a
   directory the two names are written as in 1.0.0, where nothing puts
   two writers' writes of them in order. Deletes go one object a
   request. Not run: credentials from a key file, and anything in GKE.

@@ -1315,67 +1315,136 @@ What the store does otherwise than S3, and what is done about it:
   version's own metadata file, and nothing needs either at once: a
   reader that finds them behind reads the version they name whole and
   looks for the next before it replies, and a writer goes on from the
-  hint to the newest. So neither holds a commit. A program sends one
-  write of such a name at a time and no two within 1.2 seconds. A write
-  asked for sooner is put off, as one is that the store did not take or
-  did not answer within half a second: a task sends what the name is to
-  hold, the newest asked, when the name's time has come, with nobody
-  waiting, and sends it again at that pace for as long as the store
-  refuses it. After a minute of that it gives the write up and says so
-  on standard error, and the name is behind until the next commit
-  writes it. A program that ends waits for the writes put off, ten
-  seconds at the most.
+  hint to the newest. So neither holds a commit. A table that a program
+  has open sends one request for such a name at a time, and after a
+  write of it that the store took, refused for there being too many, or
+  did not answer, sends none for that name for 1.2 seconds. That is each
+  open table's own pace: two programs, or one program with a table open
+  twice, each keep it by themselves, and the store refuses what is too
+  many between them. A write asked for sooner is put off, as one is that
+  the store did not take or did not answer within half a second: a task
+  sends what the name is to hold, the newest asked, when the name's time
+  has come, with nobody waiting, and sends it again at that pace while
+  the store does not take it.
+
+  A name that has taken no write for a minute, counted from the first
+  that failed since it last took one, is behind the table. The program
+  says so on standard error, with the store's own words for the last
+  failure, once for every minute that lasts, and counts each saying
+  (`rewrites_given_up`). Commits that come meanwhile do not begin the
+  minute again. Past the minute the newest writing asked is still sent,
+  once, at the pace; with no newer one asked since the last was sent,
+  the task stops, and the name is behind until the next commit writes
+  it. One request is given ten seconds for its answer, and one go at a
+  name, which is a request or a few, what is left of the minute or ten
+  seconds, whichever is more: so a write is owed for seventy seconds at
+  the most.
+
+  A program about to end waits for the writes it has put off, ten
+  seconds at the most, and a server or a compactor that closes a table
+  waits so for that table's. What is still owed then is said on standard
+  error, the name and the version, and counted (`rewrites_left`). The
+  programs that commit and end wait so too, `make-table`,
+  `make-workspace` and `retention` among them. A program that is killed
+  waits for nothing, and its names are behind until the next commit.
+  `/stats` and `/metrics` have these counts, a process's own since its
+  start: `rewrites_put_off`, `rewrites_sent_again`,
+  `rewrites_refused_for_anothers`, `rewrites_refused_for_too_many`,
+  `rewrites_late` (not answered within the half second),
+  `rewrites_given_up` and `rewrites_left`.
 - **Two writers' writes of such a name are put in order by the store.**
   Each of two programs that write one table keeps to that pace by
   itself, and nothing of theirs says whose write lands last. So every
   such write is sent on a condition (`x-goog-if-generation-match`): that
   the name still holds what this program last saw it hold. A write that
   comes over anything else is refused by the store (412), however late
-  it lands. Refused so, the program reads the name. Where it holds the
-  writing of this version of the table, or of a later version that the
-  table has, the write is done with; else it is sent again over what
-  was read. (A later version that the table has not was left by a table
-  that stood at that location before, and is written over.) So neither
-  name goes from a version to an earlier one, whoever writes it. A
-  table's only writer sends one request a write, as it would with no
-  condition, but for a read of each name when it starts and after a
-  write the store did not take; a writer that has met another's write
-  of a name reads the name before its next.
+  it lands. And every such writing says on the object, as the object's
+  own metadata, which version of which table it is
+  (`x-goog-meta-siglake-version`, and `x-goog-meta-siglake-table` with
+  the table's `table-uuid`). Refused, the program asks for the name's
+  head, which gives the generation and that metadata and none of the
+  bytes. Where the name holds this table's writing of this version or a
+  later one, the write is done with, whether or not this program could
+  read the bytes; else it is sent again over what the head said. A
+  writing of another table, left by one that stood at that location
+  before, is written over whatever version it is of. A writing that
+  does not say its version (one put there by another program, or by a
+  build of 1.0.1 from before its release) has its bytes read for it; and
+  where a later version is found whose table is not said, as with the
+  hint that `upkeep` raises, which says its version alone, the table is
+  asked in one request whether it has that version: the writing is left
+  if it has, and written over if not.
+
+  So among siglake's own programs a name does not go from a version of
+  the table to an earlier one, whichever write lands last; and one
+  program asked for an earlier version after a later sends nothing. Two
+  things are outside that. A table made anew where another stood begins
+  the names again at its own first version. And the store takes a name
+  away on no condition, which happens to one name: the file list of a
+  table that has come to hold more than 200,000 files, for which none is
+  written. That goes the way a write does and has its version: a write
+  of an earlier version that waits is dropped for it, the name is read
+  first and a later list is left, and a program that knows the name to
+  be gone sends nothing at the commits after. But a later list that
+  lands between that read and the delete goes with it, and the name has
+  nothing until a commit writes it, which a reader takes as it takes a
+  name that is behind. The store did not refuse a delete for pace: of
+  one absent name 60 in 0.7 seconds; of one name made and deleted turn
+  about 30 in 2.2 seconds, 21 of them of a name that was there, the
+  store having refused the other 9 writes; and 12 sent at once after
+  writes 1.3 seconds apart.
+
+  A table's only writer sends one request for each write the store
+  takes, as it would with no condition; beside those, one for the head
+  of each name before its first write of it, and one after a write the
+  store refused or did not answer. A writer that has met another's
+  writing of a name asks for its head before its next write of it.
 
   Measured with no catalog, each writer making a version a second for 40
   seconds and a third program reading both names ten times a second:
 
-  - Two writers, six runs of 89 to 94 versions. Neither name went back
-    in any of 6,664 readings, and after every run both said the newest
-    version. While the versions came, 2.2 a second, a name was at the
-    newest in 12 to 33 of a hundred readings, one or two versions behind
-    in 55 to 73 and three or more behind in 11 to 22; at the most it
-    was 5 to 7 versions and 1.7 to 3.1 seconds behind. It said the last
-    version 0.3 to 1.4 seconds after that was made. A commit took 0.24
-    to 0.27 s at the middle, 0.28 to 0.38 s at the ninth in ten and 0.36
-    to 0.71 s at the 99th in a hundred. A version took 1.5 to 1.6 writes
-    of the two names, 1.4 to 1.6 reads of them (0.8 to 1.0 kB read a
-    version, the file list being about 2 kB) and 0.02 to 0.28 requests
-    that ask whether the table has a version. Of the 136 to 148 writes of a
-    run the store refused 9 to 14 for the other writer's write and 9 to
-    17 for there being too many, and none was given up. In two more
-    runs that printed each request, a name stood longest, 1.8 to 1.9
-    seconds, where the store refused a write of each writer in turn.
-  - One writer, three runs of 50 to 52 versions: 1.3 to 1.4 writes a
-    version and four or five reads in a run. A commit took 0.17 to
-    0.18 s at the middle. A name was at the most 2 or 3 versions and
-    1.2 to 2.0 seconds behind, and never went back.
+  - Two writers, nine runs of 89 to 95 versions, the last three of them
+    with the version on the object. Neither name went back in any of
+    10,012 readings, and after every run both said the newest version.
+    While the versions came, 2.2 a second, a name was at the newest in
+    12 to 33 of a hundred readings, one or two versions behind in 55 to
+    73 and three or more behind in 8 to 22; at the most it was 4 to 7
+    versions and 1.4 to 3.1 seconds behind. It said the last version 0.3
+    to 1.4 seconds after that was made. A commit took 0.24 to 0.27 s at
+    the middle, 0.27 to 0.38 s at the ninth in ten and 0.36 to 0.71 s at
+    the 99th in a hundred. In the last three runs a version took 1.5
+    writes of the two names and 1.4 to 1.5 requests for a head; no bytes
+    of either name were read and the table was asked nothing. Of the 140
+    to 144 writes of a run the store refused 9 or 10 for the other
+    writer's write and 5 to 9 for there being too many, and none was
+    given up or left. Before the version was on the object, in two runs
+    on that machine the same hour as in the six earlier, a version took
+    as many reads of the names as it now takes heads, 1.4 to 1.6, with
+    0.8 to 1.0 kB read (the whole file list, about 2 kB here, at each
+    read of that name) and 0.02 to 0.28 requests that ask whether the
+    table has a version. In two more runs that printed each request, a
+    name stood longest, 1.8 to 1.9 seconds, where the store refused a
+    write of each writer in turn.
+  - One writer, four runs of 50 to 53 versions: 1.3 to 1.4 writes a
+    version and four or five reads in a run (heads, in the last). A
+    commit took 0.17 to 0.18 s at the middle. A name was at the most 2
+    or 3 versions and 1.2 to 2.0 seconds behind, and never went back.
   - One writer at a server's own pace, a commit every five seconds with
     its merges between, 13 versions: all but the first writes of each
     name were sent at once, 24 of 28, none was refused and none took
     half a second. A name was behind in 10 of 400 readings, by one
     version, for 0.1 to 0.2 seconds at the most.
   - Two writers whose commits wait for such writes, as the store's
-    client does by itself, on the same condition: three runs of 78 to
-    79 versions. A commit took 0.31 to 0.34 s at the middle, 0.63 to
+    client does by itself, on the same condition: four runs of 78 to
+    79 versions. A commit took 0.31 to 0.35 s at the middle, 0.62 to
     0.66 s at the ninth in ten and 0.96 to 1.01 s at the 99th in a
     hundred. A name was at the most 2 versions and 0.4 to 1.3 seconds
     behind, and never went back.
+  - `make-table` and `retention`, each a program that makes one version
+    and ends, seven times one after another with a catalog and with
+    none: each ended in 0.2 to 0.5 seconds and had no word on standard
+    error for the names, and after each the file list, and with no
+    catalog the hint, said the version it had made.
 
   **In S3 and in a directory** the two names are written as any object
   is, as 1.0.0 writes them, and nothing puts two writers' writes of a
