@@ -202,6 +202,17 @@ fn no_reader(looked: &Path) -> String {
     format!("siglake query starts the reader's program, {READER}, which is looked for beside this one and nowhere else: there is none at {}", looked.display())
 }
 
+/// What the reader's program is started with: `serve` and what was told
+/// after `query`, as it stands. Asked its version and nothing else, it is
+/// the program that says it, as `siglake-query --version`: `serve` has no
+/// version of its own to say.
+fn readers_command(arguments: Vec<OsString>) -> Vec<OsString> {
+    if matches!(arguments.as_slice(), [only] if only == "--version" || only == "-V") {
+        return arguments;
+    }
+    std::iter::once(OsString::from("serve")).chain(arguments).collect()
+}
+
 /// Become the reader: `siglake-query serve` with these arguments, in place
 /// of this process, so that what started `siglake query` has the reader
 /// itself to signal and to wait for. Comes back only where that could not
@@ -216,7 +227,7 @@ fn become_reader(arguments: Vec<OsString>) -> anyhow::Error {
     if !program.is_file() {
         return anyhow::Error::msg(no_reader(&program));
     }
-    let err = std::process::Command::new(&program).arg("serve").args(arguments).exec();
+    let err = std::process::Command::new(&program).args(readers_command(arguments)).exec();
     anyhow!("the reader's program at {} could not be started: {err}", program.display())
 }
 
@@ -404,6 +415,21 @@ mod tests {
         }
         // It says whose help to ask for instead, and what it starts.
         assert!(query.contains("siglake query --help") && query.contains("siglake-query serve"), "{query}");
+    }
+
+    #[test]
+    fn asked_its_version_alone_the_readers_program_says_it() {
+        let asked = |words: &[&str]| readers_command(words.iter().map(OsString::from).collect());
+        // `serve` has no version to say: the program has.
+        assert_eq!(asked(&["--version"]), ["--version"].map(OsString::from));
+        assert_eq!(asked(&["-V"]), ["-V"].map(OsString::from));
+        // Anything else is the reader's to run on, as it stands.
+        assert_eq!(asked(&[]), ["serve"].map(OsString::from));
+        assert_eq!(asked(&["--help"]), ["serve", "--help"].map(OsString::from));
+        assert_eq!(asked(&["--table", "logs=s3://bucket/logs"]), ["serve", "--table", "logs=s3://bucket/logs"].map(OsString::from));
+        assert_eq!(asked(&["--version", "--listen", "0.0.0.0:7280"]), ["serve", "--version", "--listen", "0.0.0.0:7280"].map(OsString::from));
+        // And it is what follows `query` that is so read, where `query` is the first thing told.
+        assert_eq!(given(&["siglake", "query", "--version"]).map(readers_command), Some(vec![OsString::from("--version")]));
     }
 
     #[test]
