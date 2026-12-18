@@ -34,6 +34,9 @@ pub struct Segment {
     /// to be told ([`crate::repairs::Untold`]), if it has one to tell:
     /// empty for a segment read back from the log.
     pub from: Vec<Option<Arc<crate::repairs::Untold>>>,
+    /// What its requests are remembered by, where the server remembers
+    /// them ([`crate::seen`]).
+    pub keys: Vec<crate::seen::Key>,
     pub bytes: usize,
     pub records: u64,
     pub created: Instant,
@@ -51,6 +54,8 @@ pub struct SegmentToken {
     wal_path: Option<PathBuf>,
     /// The bytes of that file.
     logged: u64,
+    /// What the requests in it are remembered by.
+    keys: Vec<crate::seen::Key>,
 }
 
 impl SegmentToken {
@@ -90,6 +95,13 @@ impl BatchTokens {
     /// The WAL files behind the batch's rows.
     pub fn wal_paths(&self) -> Vec<PathBuf> {
         self.tokens.lock().expect("no holder panics").iter().filter_map(|token| token.wal_path.clone()).collect()
+    }
+
+    /// What the requests behind the batch's rows are remembered by, given
+    /// once: to the commit that puts them in the table, which keeps them
+    /// beside the log before the log lets go of them.
+    pub fn take_keys(&self) -> Vec<crate::seen::Key> {
+        self.tokens.lock().expect("no holder panics").iter_mut().flat_map(|token| std::mem::take(&mut token.keys)).collect()
     }
 
     /// One of the batch's files is in the table.
@@ -762,7 +774,7 @@ impl Worker {
                     oldest.get_or_insert(segment.created);
                     // Dropping the segment frees the payloads and its permit;
                     // only the claim on the WAL file lives on.
-                    tokens.push(SegmentToken { wal_path: segment.wal_path, logged: segment.logged });
+                    tokens.push(SegmentToken { wal_path: segment.wal_path, logged: segment.logged, keys: segment.keys });
                 }
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => closed = true,

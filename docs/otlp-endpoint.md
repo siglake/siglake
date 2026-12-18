@@ -220,9 +220,9 @@ from the log when it starts again and writes its rows to the table. The rows
 are in the table, and can be asked, within a commit or two (five seconds a
 commit by default).
 
-What is acknowledged is in the table **at least once**. A request the server
-had synced and not yet answered when it was killed is in the table twice if
-its sender, having had no answer, sends it again.
+What is acknowledged is in the table. What a sender sends again, having
+had no answer, is in the table **once** where it is sent again to the
+server that took it: "Sent again", below.
 
 A request with no records in it is answered 200 and nothing is written.
 
@@ -254,6 +254,60 @@ what was mended either way. A request with nothing to be told costs a lock
 that nothing else waits for and one look, and no record is read before its
 request is acknowledged.
 
+**Sent again.** A sender that has no answer to a request sends it again,
+and does not know whether the first was taken: the server may have been
+killed with the request in its log and no answer given, or the answer lost
+on its way. A server remembers the requests it takes, and one it took
+before it does not take again. Its answer is 200 (`OK`) with OTLP's partial
+success, which rejects nothing and says what became of the request:
+
+```json
+{"partialSuccess":{"errorMessage":"this request was taken before and is not taken again: its rows are in the table once"}}
+```
+
+So for a request sent as JSON; as protobuf for one sent as protobuf, and
+over gRPC in the response message. If the sender is owed word of what was
+mended too, the message has both. The answer is given once the first is
+synced to the log, which is what any 200 says. A request that arrives
+while the same request is still on its way into the log is answered 503
+(`UNAVAILABLE`), "the same request is being taken: send again".
+
+Two requests are the same when they are for the same table and their
+bodies are the same bytes once decompressed. So one sent again compressed
+another way, or over gRPC where the first went over HTTP, is known, and a
+request sent as JSON is known by the protobuf it is rewritten as. The
+OpenTelemetry Collector sends a request again as the bytes it sent before
+([below](#senders-it-has-been-tried-with)).
+
+Two requests that are meant to be two and are the same bytes, which takes
+records with the same times or with none, are told apart by a header:
+`Idempotency-Key`, over gRPC metadata of that name. Its value is part of
+what a request is known by, so requests with different values are two and
+one with the value it had before is the same. Without the header the
+second of two such requests is not taken, as when one example is sent
+twice with `curl`, and its answer says so. siglake's load generator, which
+sends the requests of a file over and over, gives each request a value of
+its own (`--unnamed-requests` sends none).
+
+A request is remembered for ten minutes at the least and twenty at the
+most (`--remember-requests`, in seconds, is the least; 0 remembers
+nothing), and through a stop or a kill of the server: its log keeps what
+each request is known by, and what it has committed is kept beside the log
+([running.md](running.md#requests-sent-again) has what that costs). A
+server killed six times under 64 connections that sent again whatever was
+not answered held the 360,603,648 rows its senders were acknowledged and
+none more, having answered 45 requests as taken before. Told to remember
+nothing, the same held 192,000 rows more than the 332,830,384 acknowledged
+(`scripts/once_check.sh`).
+
+**Each server remembers what it took itself.** Of several servers, one that
+is sent a request another took takes it. So this is delivery exactly once
+for one server, and for a sender that comes back to the server it sent to.
+Behind something that gives a sender another server when its own is gone,
+a request the first server had in its log and had not answered is in the
+table twice, as it was before: once from the log when that server starts
+again, once from the server the sender was given.
+
 **Not taken**, with a line of text that says why:
 
 | HTTP | gRPC | when | send again? |
@@ -265,7 +319,7 @@ request is acknowledged.
 | 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold | no |
 | 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd | no |
 | 429 | `UNAVAILABLE` | the server is well and has had no room for the request for as long as one may wait (`--max-wait-secs`), over HTTP with `Retry-After: 1`; or the request's workspace has sent what it may (`--limits`), over HTTP with `Retry-After` the seconds until it has something left | yes |
-| 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1` | yes |
+| 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1`. Or the same request, sent before, is still on its way into the log | yes |
 
 A token is checked before the body is read, for the workspace the headers
 name. Whether that workspace has sent what it may
@@ -395,6 +449,24 @@ without its time and the Collector's own resource):
 Partial success response  {"otelcol.component.id": "otlphttp/told", "otelcol.signal": "logs", "message": "every row was taken; in 1 earlier request on this connection for this table something malformed inside records was mended: 1 text that was not UTF-8 (its bad bytes replaced)", "dropped_log_records": 0}
 ```
 
+The Collector's answers were taken away on their way, against the server
+of 1.0.1. A sixth exporter beside the five, OTLP/HTTP with the exporter's
+defaults, sent the same batches by a way that passed each request on to
+the server and, for seven of them, closed the Collector's connection with
+no answer on it (`scripts/answers_lost.py`): two requests of spans, two of
+log records and three of metric points, each of which the server had
+taken. The Collector sent each of the seven again, the same bytes as
+before, as they arrived and decompressed. The server answered each as
+taken before, and the Collector wrote to its log, as a warning (the line
+without its time and the Collector's own resource):
+
+```
+Partial success response  {"otelcol.component.id": "otlphttp/lost", "otelcol.signal": "traces", "message": "this request was taken before and is not taken again: its rows are in the table once", "dropped_spans": 0}
+```
+
+Its workspace held the same rows in every column as the other five's:
+5,000 log records, 4,000 spans and 6,000 points, none of them twice.
+
 One thing of the sender's own to know when counting: `telemetrygen` sends
 spans through the SDK's queue, and told not to pace itself (`--rate 0`) it
 delivered 1,074 to 1,674 of 2,000 traces, to the Collector as to the
@@ -411,4 +483,6 @@ server. Paced at 400 traces a second it delivered every one.
   all, and the partial success says only what was mended, afterwards.
 - One limit for a workspace across several servers: each server holds a
   workspace to its limit by itself.
-- De-duplication of a request sent twice.
+- One memory of the requests taken across several servers: each server
+  remembers what it took itself, and a request sent again to another
+  server is taken there.

@@ -129,6 +129,14 @@ pub struct LoadgenArgs {
     /// the load.
     #[arg(long)]
     pub retry_failed: bool,
+    /// Give no request a name. Without this every request bears an
+    /// `Idempotency-Key` of its own, the same each time that request is
+    /// sent again: a payload file is sent over and over, and a server that
+    /// remembers requests takes the same bytes for one table once unless
+    /// their sender names them apart. With this that is what it does with
+    /// a file's second round.
+    #[arg(long)]
+    pub unnamed_requests: bool,
     /// Seconds a request may wait for its answer before it counts as failed
     /// and its connection is given up; 0 waits for ever. A server that is
     /// gone, machine and all, closes nothing and answers nothing: only the
@@ -373,12 +381,14 @@ enum Outcome {
     Refused(String),
 }
 
-async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&'static str, String)], frame: &Frame, (encoding, form): (Encoding, Form)) -> Result<Outcome> {
+async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&'static str, String)], name: Option<&str>, frame: &Frame, (encoding, form): (Encoding, Form)) -> Result<Outcome> {
+    // The request's own name goes with the headers of every request.
+    let headers = headers.iter().map(|(header, value)| (*header, value.as_str())).chain(name.map(|name| (crate::server::KEY_HEADER, name)));
     match conn {
         Conn::Http1(sender) => {
             let mut req = Request::post(routes.0).header(HOST, target).header(CONTENT_TYPE, form.content_type());
             for (header, value) in headers {
-                req = req.header(*header, value.as_str());
+                req = req.header(header, value);
             }
             if let Some(enc) = encoding.header() {
                 req = req.header(CONTENT_ENCODING, enc);
@@ -402,7 +412,7 @@ async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&
             .header(CONTENT_TYPE, "application/grpc")
             .header("te", "trailers");
             for (header, value) in headers {
-                req = req.header(*header, value.as_str());
+                req = req.header(header, value);
             }
             if let Some(enc) = encoding.header() {
                 req = req.header("grpc-encoding", enc);
@@ -604,10 +614,13 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
 
     // Rows whose turn has been given out, where the sender is held to a rate.
     let pace = args.rows_per_second.filter(|rate| *rate > 0.0).map(|rate| (rate, Arc::new(AtomicU64::new(0))));
+    // What this sender's requests are named by, each with its number, where
+    // they are named: no two senders', and no two requests of this one.
+    let names = (!args.unnamed_requests).then(|| (uuid::Uuid::now_v7().simple().to_string(), Arc::new(AtomicU64::new(0))));
     let mut latencies: Vec<u32> = rt.block_on(async {
         let mut tasks = Vec::new();
         for n in 0..args.connections {
-            let (rx, counters, target, stop) = (rx.clone(), counters.clone(), target.clone(), stop.clone());
+            let (rx, counters, target, stop, names) = (rx.clone(), counters.clone(), target.clone(), stop.clone(), names.clone());
             // The table or the workspace this connection's requests name,
             // and the token they bear.
             let named: Option<(&'static str, String)> = match (args.tables.is_empty(), args.workspaces.is_empty()) {
@@ -638,6 +651,9 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                         None => frame,
                     };
                     let frame = if times_now { retimed(signal, encoding, frame, within_ns)? } else { frame };
+                    // Named once: sent again, it is the same request.
+                    let name = names.as_ref().map(|(sender, next)| format!("{sender}-{}", next.fetch_add(1, Relaxed)));
+                    let name = name.as_deref();
                     let (mut attempt, mut sent_again) = (0u32, false);
                     loop {
                         // A server ends a connection at an age it chooses,
@@ -656,14 +672,14 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                         }
                         let t = Instant::now();
                         let answer = match limit {
-                            Some(limit) => match tokio::time::timeout(limit, send(&mut conn, &target, routes, &headers, &frame, (encoding, form))).await {
+                            Some(limit) => match tokio::time::timeout(limit, send(&mut conn, &target, routes, &headers, name, &frame, (encoding, form))).await {
                                 Ok(answer) => answer,
                                 Err(_) => {
                                     counters.timed_out.fetch_add(1, Relaxed);
                                     Err(anyhow!("no answer in {} s", limit.as_secs_f64()))
                                 }
                             },
-                            None => send(&mut conn, &target, routes, &headers, &frame, (encoding, form)).await,
+                            None => send(&mut conn, &target, routes, &headers, name, &frame, (encoding, form)).await,
                         };
                         match answer {
                             Ok(Outcome::Accepted) => {

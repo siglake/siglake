@@ -4,6 +4,7 @@ that scripts/otlp_contract_check.sh starts.
 
     otlp_contract_check.py contract <state.json> <label> <server> <one-table server>
     otlp_contract_check.py burst    <state.json> <label> <server>
+    otlp_contract_check.py again    <state.json> <label> <server>
     otlp_contract_check.py count    <state.json> <label> <reader> <the one table's reader> <out.jsonl>
 
 contract  every row of the page: what is taken, over HTTP and gRPC, plain and
@@ -15,6 +16,9 @@ contract  every row of the page: what is taken, over HTTP and gRPC, plain and
           3,000 rows a request.
 burst     requests one after another on one connection, and ends the moment
           the last is acknowledged: the script then kills the server.
+again     the server having been started again on its log, twenty of the
+          burst's requests and one of long before are sent again, as a
+          sender does that had no answer: each is answered as taken before.
 count     waits until the readers count in each table what was acknowledged
           for it, the server having been started again on its log. The one
           table is kept without a catalog, and so has a reader of its own.
@@ -34,6 +38,17 @@ import time
 
 TMP = tempfile.mkdtemp(prefix="otlp-check-")
 ITEMS = []
+# A server remembers the requests it took and takes the same bytes for one
+# table once. This check sends the same bytes many times and means each to
+# be taken, so every request it sends bears a name of its own, an
+# Idempotency-Key, but where it says which name or none.
+NAMED = [f"check-{os.getpid()}-{time.time_ns()}", 0]
+TAKEN_BEFORE = "this request was taken before and is not taken again: its rows are in the table once"
+
+
+def a_name():
+    NAMED[1] += 1
+    return f"idempotency-key: {NAMED[0]}-{NAMED[1]}"
 
 
 def varint(n):
@@ -151,8 +166,11 @@ def zstd(body):
     return subprocess.run(["zstd", "-q", "-c"], input=body, stdout=subprocess.PIPE, check=True).stdout
 
 
-def send(server, path, body, headers=(), http2=False, method="POST"):
-    """One request by curl: (status, headers and trailers, body)."""
+def send(server, path, body, headers=(), http2=False, method="POST", name=True):
+    """One request by curl: (status, headers and trailers, body). It bears a
+    name of its own, or the header `name`, or with None no name."""
+    if method == "POST" and name:
+        headers = tuple(headers) + (name if isinstance(name, str) else a_name(),)
     sent, got, head = (os.path.join(TMP, name) for name in ("sent", "got", "head"))
     with open(sent, "wb") as file:
         file.write(body)
@@ -190,7 +208,7 @@ def send_many(server, requests, http2=False):
             open(name, "wb").close()
         command += (["--next"] if at else []) + ["-s", "-o", got, "-D", head, "-w", "%{http_code} %{num_connects}\\n", "--max-time", "60", "-X", "POST",
                                                  "--http2-prior-knowledge" if http2 else "--http1.1", "--data-binary", "@" + sent]
-        for header in headers:
+        for header in tuple(headers) + (a_name(),):
             command += ["-H", header]
         command.append(f"http://{server}{path}")
         answers.append((got, head))
@@ -228,10 +246,10 @@ GRPC = {
 }
 
 
-def grpc(server, kind, message, *headers, compressed=False):
+def grpc(server, kind, message, *headers, compressed=False, name=True):
     """One unary call: the gRPC status of its trailers, or of its headers."""
     frame = bytes([1 if compressed else 0]) + struct.pack(">I", len(message)) + message
-    status, said, _ = send(server, GRPC[kind], frame, ("content-type: application/grpc", "te: trailers") + headers, http2=True)
+    status, said, _ = send(server, GRPC[kind], frame, ("content-type: application/grpc", "te: trailers") + headers, http2=True, name=name)
     return int(said["grpc-status"]) if "grpc-status" in said else f"http {status}, no grpc-status"
 
 
@@ -402,6 +420,46 @@ def contract(state_path, label, server, one):
     took("logs", 7)
     counted = send(server, "/metrics", b"", method="GET")[2].decode()
     item("the server counts the three answers that told a sender", ["siglake_partial_success 3"], [line for line in counted.splitlines() if line.startswith("siglake_partial_success ")])
+
+    print("8. a request sent again is taken once")
+    # A server remembers what it took: a request by its bytes once they are
+    # decompressed, its table, and the name its sender gave it if it gave
+    # one. Every request above bore a name of its own. These bear none, or
+    # the names said here.
+    before = ld(1, ld(2, TAKEN_BEFORE.encode()))  # a partial success that rejects nothing, with the message
+    remembered = lambda: sum(int(line.split()[1]) for line in send(server, "/metrics", b"", method="GET")[2].decode().splitlines() if line.startswith("siglake_requests_remembered "))
+    remembered_before = remembered()
+    twice = logs(4, words="sent twice")
+    first = http(server, "logs", twice, workspace, bearer, name=None)
+    if item("a request that bears no name is taken", (200, b"".hex()), (first[0], first[2].hex())):
+        took("logs", 4)
+    second = http(server, "logs", twice, workspace, bearer, name=None)
+    item("the same bytes for the same table again: 200, with a partial success that rejects nothing and says it was taken before", (200, before.hex()), (second[0], second[2].hex()))
+    third = http(server, "logs", gzip.compress(twice), workspace, bearer, "content-encoding: gzip", name=None)
+    item("and again compressed, which they were not the first time: the same request", (200, before.hex()), (third[0], third[2].hex()))
+    frame = bytes([0]) + struct.pack(">I", len(twice)) + twice
+    _, said, body = send(server, GRPC["logs"], frame, ("content-type: application/grpc", "te: trailers", workspace, bearer), http2=True, name=None)
+    item("and over gRPC: OK, with the partial success in the response", ("0", framed(before)), (said.get("grpc-status"), body.hex()))
+    other = http(server, "logs", twice, f"siglake-table: {label}.audit", bearer, name=None)
+    if item("the same bytes for another table are another request", (200, b"".hex()), (other[0], other[2].hex())):
+        took("audit", 4)
+    named = [http(server, "logs", twice, workspace, bearer, name=f"idempotency-key: {label}-{name}") for name in ("a", "b", "a")]
+    if item("under names of its sender's the same bytes are taken once a name: taken, taken, and the first name's second told",
+            [(200, b"".hex()), (200, b"".hex()), (200, before.hex())], [(got[0], got[2].hex()) for got in named]):
+        took("logs", 8)
+    twice_json = json_logs(3, words="sent twice in the other writing", numbered=False)
+    answers = [send(server, "/v1/logs", twice_json, ("content-type: application/json", workspace, bearer), name=None) for _ in range(2)]
+    try:
+        said = [json.loads(got[2]) for got in answers]
+    except ValueError:
+        said = [got[2].decode(errors="replace")[:200] for got in answers]
+    if item("a request sent twice as JSON is told in JSON", [(200, {}), (200, {"partialSuccess": {"errorMessage": TAKEN_BEFORE}})], [(got[0], told) for got, told in zip(answers, said)]):
+        took("logs", 3)
+    counted = send(server, "/metrics", b"", method="GET")[2].decode()
+    item("the server counts the five it did not take again, and their rows, and remembers five more requests than before: those it took",
+         ["siglake_sent_twice 5", "siglake_sent_twice_rows 19", 5],
+         [line for line in counted.splitlines() if line.startswith(("siglake_sent_twice ", "siglake_sent_twice_rows "))] + [remembered() - remembered_before])
+    state["contract_now"] = NOW
     keep(state_path, state)
 
 
@@ -418,10 +476,13 @@ def burst(state_path, label, server):
         # Every other request as JSON, which the log keeps in another
         # writing than it arrived in: both are to be read back from it.
         # Without the word and the number the earlier JSON is found by.
+        # The same bytes each time, and each under a name of its own, by
+        # which twenty of them are sent again after the kill ([again]).
+        name = {"idempotency-key": f"{label}-burst-{n}"}
         if n % 2:
-            connection.request("POST", "/v1/logs", json_logs(500, words="after the kill in the other writing", numbered=False), as_json)
+            connection.request("POST", "/v1/logs", json_logs(500, words="after the kill in the other writing", numbered=False), {**as_json, **name})
         else:
-            connection.request("POST", "/v1/logs", logs(500, words="after the kill"), headers)
+            connection.request("POST", "/v1/logs", logs(500, words="after the kill"), {**headers, **name})
         reply = connection.getresponse()
         reply.read()
         if reply.status != 200:
@@ -430,6 +491,44 @@ def burst(state_path, label, server):
     item("two hundred requests acknowledged one after another, then the server is killed", 100_000, acknowledged)
     state["taken"]["logs"] = state["taken"].get("logs", 0) + acknowledged
     state["burst_ended"] = time.time()
+    state["burst_now"] = NOW
+    keep(state_path, state)
+
+
+def again(state_path, label, server):
+    """Once the server that was killed is started again: requests it had
+    acknowledged are sent again, as a sender does that had no answer. They
+    are known, the burst's from the log the server read back and the one of
+    long before from the keys it kept beside the log when it committed it,
+    and are answered as taken before. Were any taken twice, the tables
+    would hold more than was acknowledged, which [count] looks at next."""
+    global NOW
+    state = state_of(state_path)
+    before = ld(1, ld(2, TAKEN_BEFORE.encode()))
+    workspace, bearer = f"siglake-workspace: {label}", f"authorization: Bearer send-{label}"
+    # The requests as they were made then: their times are their makers'.
+    NOW = state["burst_now"]
+    answers = []
+    for n in list(range(10)) + list(range(190, 200)):
+        name = f"idempotency-key: {label}-burst-{n}"
+        if n % 2:
+            status, _, body = send(server, "/v1/logs", json_logs(500, words="after the kill in the other writing", numbered=False), ("content-type: application/json", workspace, bearer), name=name)
+            try:
+                said = json.loads(body).get("partialSuccess", {}).get("errorMessage")
+            except ValueError:
+                said = body[:120].decode(errors="replace")
+        else:
+            status, _, body = http(server, "logs", logs(500, words="after the kill"), workspace, bearer, name=name)
+            said = TAKEN_BEFORE if body == before else body[:120].hex()
+        answers.append([status, said])
+    item("the server killed and started again, twenty of the requests it had acknowledged are sent again under their names: each is answered as taken before",
+         [[200, TAKEN_BEFORE]] * 20, answers)
+    NOW = state["contract_now"]
+    status, _, body = http(server, "logs", logs(4, words="sent twice"), workspace, bearer, name=None)
+    item("and so is one with no name that it had committed before it was killed: known by its bytes", (200, before.hex()), (status, body.hex()))
+    counted = send(server, "/metrics", b"", method="GET")[2].decode()
+    item("the server that started counts them: 21 not taken again, 10,004 rows",
+         ["siglake_sent_twice 21", "siglake_sent_twice_rows 10004"], [line for line in counted.splitlines() if line.startswith(("siglake_sent_twice ", "siglake_sent_twice_rows "))])
     keep(state_path, state)
 
 
@@ -495,4 +594,4 @@ def count(state_path, label, reader, one_reader, out_path):
 
 
 if __name__ == "__main__":
-    {"contract": contract, "burst": burst, "count": count}[sys.argv[1]](*sys.argv[2:])
+    {"contract": contract, "burst": burst, "again": again, "count": count}[sys.argv[1]](*sys.argv[2:])

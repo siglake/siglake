@@ -479,7 +479,14 @@ pub fn spawn_committer(
                 merger.plan(table).await;
             }
             // Only now are the rows in the table: let go of their WAL files,
-            // for good before the next commit says nothing of them.
+            // for good before the next commit says nothing of them. What
+            // their requests are remembered by goes with the files, and is
+            // kept beside the log first: a server that starts after this
+            // knows them still ([`crate::seen`]).
+            let keys: Vec<crate::seen::Key> = batch.iter().flat_map(|file| file.tokens.take_keys()).collect();
+            if let Err(err) = crate::seen::keep(&logged, &keys) {
+                eprintln!("the keys of {} committed requests were not kept beside the log, and a server that starts now does not know them: {err:#}", keys.len());
+            }
             for file in batch {
                 file.tokens.committed();
             }

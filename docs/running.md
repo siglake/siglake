@@ -256,20 +256,19 @@ does not add to it: make a new table for what is sent from then on.
 A request is answered once it is synced to the write-ahead log (200, an
 empty body), and its rows are in the table within a commit or two (a commit
 every five seconds, `--commit-interval-secs`). What is acknowledged is in the
-table at least once. A request a server had taken into its log and not yet
-answered when it was killed is in the table twice if its sender sends it
-again.
+table, and a request sent again to the server that took it is in the table
+once: see "Requests sent again".
 
 | reply | when |
 |---|---|
-| 200 | taken, and synced to the log |
+| 200 | taken, and synced to the log; or taken before and not taken again, which the answer's partial success says |
 | 400 | the body is not an export request or does not decompress, a header's name is not a name, or the table named holds another kind |
 | 401, 403 | with tokens: no token, or one that may not send to the workspace |
 | 404 | no table of that name (make it, or start the server with `--new-tables`) |
 | 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`) |
 | 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none |
 | 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or the request's workspace has sent what it may (`--limits`) |
-| 503 | send again: the server has as many tables open as it may, cannot open the table now, or is stopping |
+| 503 | send again: the server has as many tables open as it may, cannot open the table now, is stopping, or is still taking the same request |
 
 Over gRPC the same are `INVALID_ARGUMENT`, `UNAUTHENTICATED`,
 `PERMISSION_DENIED`, `NOT_FOUND`, `RESOURCE_EXHAUSTED`, `UNIMPLEMENTED` and,
@@ -377,6 +376,75 @@ does not parse changes nothing, and the server's log says so.
 `siglake_workspace_refused_limit`, labelled by workspace, counts the
 requests refused, with a line for every workspace that is held to anything
 and has sent; `siglake_refused_limit` is all of them.
+
+## Requests sent again
+
+A sender that had no answer to a request sends it again, and a server that
+had taken the first has its rows twice unless it knows the request. A
+server remembers what it takes: a request for the same table with the same
+bytes once decompressed, and the same `Idempotency-Key` header if it has
+one, is answered 200 as taken before and is not taken again
+([the answer](otlp-endpoint.md#the-answer) has what its sender sees).
+
+For how long is `--remember-requests`, in seconds, 600 unless said. Time
+is cut into stretches of that length, and what was taken in this stretch
+and in the one before it is remembered: a request is known for ten minutes
+at the least and twenty at the most. That is meant to be longer than a
+sender goes on sending a request again. `--remember-requests 0` remembers
+nothing, and a request sent again is then in its table twice, as it was
+before 1.0.1.
+
+What a server took before it was stopped or killed it knows when it starts
+again. The log keeps, beside each request, the sixteen bytes it is known
+by, and a server reading its log back remembers them. When a commit lets go
+of the log behind it, those of its requests are written first to a file in
+`seen/` beside the table's log: one file a stretch for each table, added to
+and synced with each commit, read when the table is next opened and deleted
+two stretches on.
+
+What it costs:
+
+- **Rate.** A hash of each request's bytes, by the thread that takes it.
+  300 million log records of the hard corpus from 16 connections, three
+  times with requests remembered and three with none, in turn about, on one
+  m8gd.4xlarge: 3.14 to 3.20 million rows a second (2,458 to 2,502 MiB/s)
+  remembered, and 3.21 to 3.22 million (2,514 to 2,520 MiB/s) with nothing
+  remembered once the first load of all, at 2.94 million, is left out.
+  About 1%, and 1% more of the processors' time.
+- **The log.** Sixteen bytes a request: 2.4 MB in the 20.9 GB of that load.
+- **Memory.** 29 to 57 bytes a request remembered, of two stretches. A
+  server taking 1,600 requests a second, which is that load, remembers up
+  to 1.9 million after twenty minutes: about 100 MiB.
+- **Disk beside the log.** Sixteen bytes a request committed, for two to
+  three stretches: 15 MB a stretch at that rate.
+
+No more than `--remember-requests-most` requests of one stretch are
+remembered, 2,097,152 unless said, which is 200 MiB at the most for the
+two. Past it the oldest are forgotten sooner than their time to make room
+for the newest, since what was taken latest is what is sent again soonest,
+and `siglake_requests_forgotten_early` counts them. That is a server taking
+more than 3,495 requests a second for ten minutes on end: one sent many
+small requests. Raise the number for it, at the memory above.
+
+`siglake_sent_twice` counts the requests answered as taken before and
+`siglake_sent_twice_rows` their rows; they are not among `siglake_requests`
+and `siglake_records_in`, and they are counted against what their workspace
+may send like any other. `siglake_requests_remembered` is how many requests
+the server knows now.
+
+Each server remembers what it took itself. One server, or senders that
+each come back to the server they sent to, are covered whole. Of several
+servers behind something that gives a sender another when its own is gone,
+which is what a Kubernetes Service does, a request that the first server
+had in its log and had not answered is sent to another and taken there,
+and is in the table twice once the first starts again and writes its log
+out: as it was before 1.0.1 for every request sent again. One memory
+across servers is not there yet.
+
+A log written by 1.0.1 is not read by 1.0.0, which takes a request with its
+sixteen bytes for the torn end of a log and reads no further. Before going
+back to 1.0.0 on the same `--wal-dir`, stop the server in order, which
+writes its log out. 1.0.1 reads the log of 1.0.0.
 
 ## How long rows are kept
 
@@ -575,6 +643,7 @@ For `siglake serve`:
 | `--max-tables` | 16 | Named tables open at once. One more is refused with 503 until a table has been idle for `--table-evict-secs` (10). What each costs is under "Many small tables on one server". |
 | `--max-body-mb`, `--max-decompressed-mb`, `--max-grpc-message-mb` | 10, 256, 20 | The largest request. |
 | `--max-request-rows` | 1,048,576 | The most rows in one request, and the rows at which a shard's segment goes to the workers whatever its bytes: a row takes memory whatever it says, see [the limits of a request](otlp-endpoint.md#the-body). |
+| `--remember-requests`, `--remember-requests-most` | 600, 2,097,152 | For how many seconds at the least a request is remembered, so that the same request sent again is not taken twice, and the most requests remembered of one such stretch. About 1% of the ingest rate, sixteen bytes a request in the log and 29 to 57 bytes of memory for each remembered: see "Requests sent again". 0 remembers nothing. |
 | `--upkeep-keep-secs` | 1920 | How long a version of the table that has been replaced is kept for the questions still reading it. |
 
 For `siglake compact`: `--namespace` or `--all-namespaces` (or `--table`),
@@ -631,6 +700,14 @@ answers only where it is told to listen (`--listen`).
   the server took had waited for room. `siglake_partial_success` counts
   the requests whose answer told their sender what had been mended in its
   earlier ones ([the answer](otlp-endpoint.md#the-answer)).
+  `siglake_sent_twice` counts the requests that were sent again and not
+  taken again, and `siglake_sent_twice_rows` their rows: a few after a
+  server was killed or an answer lost, and many where a sender sends the
+  same bytes on purpose and gives them no `Idempotency-Key`.
+  `siglake_requests_remembered` is how many requests the server knows, and
+  `siglake_requests_forgotten_early` how many it forgot sooner than
+  `--remember-requests` for room: none unless more arrive in a stretch than
+  `--remember-requests-most`.
   `siglake_refused_limit` counts the
   requests told to send again because their workspace had sent what it
   may, and `siglake_workspace_refused_limit` the same for each workspace:
@@ -669,6 +746,9 @@ What a server holds is, for the most part:
   of a server together.
 - **Requests taken and not yet in a batch.** When there is no more room
   for them a request waits, and after `--max-wait-secs` is refused.
+- **The requests it remembers**, so that one sent again is not taken
+  twice: 29 to 57 bytes each, 200 MiB at the most unless
+  `--remember-requests-most` is raised. See "Requests sent again".
 
 A server of seven tables that took 1.5 million log records a second
 (1,177 MiB/s) for twenty minutes (`scripts/soak.sh`), before workers rested
@@ -1153,7 +1233,10 @@ holds, a compactor gives the tables it keeps up as it leaves, a reader sends
 the answers under way first. (With the catalog away a server cannot write
 it out, and waits: see above.) A server that was killed reads its log back
 when it starts with the same `--wal-dir` and writes those rows to the table;
-on Kubernetes the volume follows the pod's name.
+on Kubernetes the volume follows the pod's name. It knows again the
+requests it had taken, those in the log and those it committed in the
+twenty minutes before, and does not take one of them twice ("Requests sent
+again").
 
 A server's name among a table's writers (`--writer`, the host's name by
 default) is on its commits: two servers must not share one.

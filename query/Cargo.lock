@@ -3273,6 +3273,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "twox-hash",
  "uuid",
  "zstd 0.13.6",
 ]

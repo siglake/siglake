@@ -43,6 +43,8 @@ tokio-postgres = "0.7"
 tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
+# xxhash3_128: what a request is remembered by (src/seen.rs). The crate is in the tree already, through parquet.
+twox-hash = { version = "2", default-features = false, features = ["std", "xxhash3_128"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
 uuid = { version = "1", features = ["v7"] }
 zstd = "0.13"

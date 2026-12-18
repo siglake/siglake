@@ -46,6 +46,7 @@ pub mod processor;
 pub mod retime;
 pub mod version;
 pub mod s3bench;
+pub mod seen;
 pub mod seg2;
 pub mod server;
 pub mod sink;

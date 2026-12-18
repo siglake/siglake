@@ -26,8 +26,13 @@
 //! ([`record`]), under the log's own name ([`log_name`]), and the files of
 //! one batch go into the table in one commit, so a segment's rows are in the
 //! table whole or not at all. A request the server made durable and could
-//! not answer is another matter: its sender sends it again, OTLP gives a
-//! request no name to know it by, and its rows are then in the table twice.
+//! not answer is another matter: its sender sends it again, and OTLP gives a
+//! request no name to know it by. A server that remembers what it took
+//! ([`crate::seen`]) knows it by its bytes: the log keeps each request's key
+//! in its frame, after the body and under the frame's checksum, with a bit
+//! of the encoding's byte that says so, and a server that starts remembers
+//! what its log holds. The keys of the segments a commit lets go of are kept
+//! beside the log first ([`crate::seen::keep`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -43,6 +48,7 @@ use tokio::sync::watch;
 
 use crate::metrics::Metrics;
 use crate::pipeline::Segment;
+use crate::seen::Key;
 use crate::wire::{inflate, Encoding};
 
 /// When a request may be acknowledged.
@@ -73,7 +79,7 @@ type SegmentId = (u64, u64);
 
 enum Msg {
     Open { id: SegmentId, path: PathBuf },
-    Append { id: SegmentId, body: Bytes, encoding: Encoding, seq: u64 },
+    Append { id: SegmentId, body: Bytes, encoding: Encoding, seq: u64, key: Option<Key> },
     Close { id: SegmentId },
     /// The log is let go of: whatever segments it left open are closed.
     Gone { log: u64 },
@@ -109,6 +115,9 @@ pub struct WalWriter {
 }
 
 pub(crate) const FRAME_HEADER: usize = 9;
+/// The bit of a frame's encoding byte that says the request's key follows
+/// its body.
+const KEYED: u8 = 0x80;
 /// Largest body a recovered frame may inflate to.
 const RECOVER_LIMIT: usize = 1 << 30;
 /// Appends handled per sync at most, so one burst cannot delay acks without
@@ -141,6 +150,12 @@ impl WalThread {
         Ok(WalThread(Arc::new(Thread { sync, tx, durable, next_seq: std::sync::Mutex::new(1), next_log: Default::default() })))
     }
 
+    /// What this thread has synced, as the number of the last append its
+    /// syncs cover: none where an answer waits for no sync.
+    pub fn synced(&self) -> Option<watch::Receiver<u64>> {
+        (self.0.sync == WalSync::Data).then(|| self.0.durable.clone())
+    }
+
     /// A log in `dir`, which this thread writes.
     pub fn writer(&self, dir: PathBuf) -> Result<WalWriter> {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -161,13 +176,14 @@ impl WalWriter {
         path
     }
 
-    /// Queue a request body, as it arrived, for segment `id`. Returns the
-    /// sequence number to pass to [`WalWriter::wait_durable`].
-    pub fn append(&self, id: u64, body: Bytes, encoding: Encoding) -> u64 {
+    /// Queue a request body, as it arrived, for segment `id`, with the key
+    /// the request is remembered by if it is. Returns the sequence number
+    /// to pass to [`WalWriter::wait_durable`].
+    pub fn append(&self, id: u64, body: Bytes, encoding: Encoding, key: Option<Key>) -> u64 {
         let mut next = self.thread.0.next_seq.lock().expect("the log's numbers");
         let seq = *next;
         *next += 1;
-        let _ = self.thread.0.tx.send(Msg::Append { id: (self.log, id), body, encoding, seq });
+        let _ = self.thread.0.tx.send(Msg::Append { id: (self.log, id), body, encoding, seq, key });
         seq
     }
 
@@ -263,15 +279,20 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
                     let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
                     files.insert(id, Arc::new(file));
                 }
-                Msg::Append { id, body, encoding, seq } => {
+                Msg::Append { id, body, encoding, seq, key } => {
                     let mut file: &File = files.get(&id).context("append to a segment that is not open")?;
                     let mut header = [0u8; FRAME_HEADER];
                     header[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
-                    header[4..8].copy_from_slice(&crc32fast::hash(&body).to_le_bytes());
-                    header[8] = encoding.to_byte();
+                    let mut crc = crc32fast::Hasher::new();
+                    crc.update(&body);
+                    let key = key.as_ref().map_or(&[][..], |key| &key[..]);
+                    crc.update(key);
+                    header[4..8].copy_from_slice(&crc.finalize().to_le_bytes());
+                    header[8] = encoding.to_byte() | if key.is_empty() { 0 } else { KEYED };
                     file.write_all(&header)?;
                     file.write_all(&body)?;
-                    metrics.wal_bytes.fetch_add((FRAME_HEADER + body.len()) as u64, Relaxed);
+                    file.write_all(key)?;
+                    metrics.wal_bytes.fetch_add((FRAME_HEADER + body.len() + key.len()) as u64, Relaxed);
                     if !dirty.contains(&id) {
                         dirty.push(id);
                     }
@@ -416,10 +437,46 @@ pub fn sync_dirs(paths: &[PathBuf]) {
     }
 }
 
+/// One whole frame of a segment file.
+struct Frame {
+    encoding: Encoding,
+    /// Where its body lies in the file.
+    body: std::ops::Range<usize>,
+    /// What its request is remembered by, if the server that wrote it
+    /// remembered requests.
+    key: Option<Key>,
+}
+
+/// The whole frames `data` begins with. A frame that is cut short or fails
+/// its checksum ends them: it is the torn tail of a write that was never
+/// acknowledged as durable.
+fn frames(data: &[u8]) -> impl Iterator<Item = Frame> + '_ {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        if pos + FRAME_HEADER > data.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+        let keyed = data[pos + 8] & KEYED != 0;
+        let (start, end) = (pos + FRAME_HEADER, pos + FRAME_HEADER + len);
+        let whole = end + if keyed { std::mem::size_of::<Key>() } else { 0 };
+        if whole > data.len() || crc32fast::hash(&data[start..whole]) != crc {
+            return None;
+        }
+        let encoding = Encoding::from_byte(data[pos + 8] & !KEYED).ok()?;
+        pos = whole;
+        Some(Frame { encoding, body: start..end, key: keyed.then(|| data[end..whole].try_into().expect("a key's bytes")) })
+    })
+}
+
 /// The segment files left under `wal_dir` by an earlier run, oldest first
 /// in each shard. A segment among `committed` is in the table already
-/// ([`record`]): its file is deleted and is not among them. Returns the
-/// files to replay ([`read_segment`]) and how many were let go so.
+/// ([`record`]): its file is deleted and is not among them, once the keys
+/// its requests are remembered by are kept beside the log
+/// ([`crate::seen::keep`]), which the server that stopped had not done or
+/// the file would be gone. Returns the files to replay ([`read_segment`])
+/// and how many were let go so.
 pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<PathBuf>, usize)> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if !wal_dir.exists() {
@@ -446,6 +503,14 @@ pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<Pat
         }
         !committed
     });
+    let mut keys: Vec<Key> = Vec::new();
+    for path in &gone {
+        // One that cannot be read is let go all the same: its rows are in the table.
+        if let Ok(data) = std::fs::read(path) {
+            keys.extend(frames(&data).filter_map(|frame| frame.key));
+        }
+    }
+    crate::seen::keep(&gone, &keys)?;
     for path in &gone {
         std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
     }
@@ -462,28 +527,21 @@ pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<Pat
 /// holds nothing acknowledged: it is deleted, and the answer is `None`.
 pub fn read_segment(path: &Path, shape: crate::batch::Shape) -> Result<Option<Segment>> {
     let data = Bytes::from(std::fs::read(path).with_context(|| format!("read {}", path.display()))?);
-    let mut payloads = Vec::new();
-    let (mut pos, mut bytes, mut records) = (0usize, 0usize, 0u64);
-    while pos + FRAME_HEADER <= data.len() {
-        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        let (start, end) = (pos + FRAME_HEADER, pos + FRAME_HEADER + len);
-        if end > data.len() || crc32fast::hash(&data[start..end]) != crc {
-            break;
-        }
-        let Ok(encoding) = Encoding::from_byte(data[pos + 8]) else { break };
-        let Ok(payload) = inflate(encoding, data.slice(start..end), RECOVER_LIMIT) else { break };
+    let (mut payloads, mut keys) = (Vec::new(), Vec::new());
+    let (mut bytes, mut records) = (0usize, 0u64);
+    for frame in frames(&data) {
+        let Ok(payload) = inflate(frame.encoding, data.slice(frame.body), RECOVER_LIMIT) else { break };
         let Ok(n) = shape.count_rows(&payload) else { break };
         records += n;
         bytes += payload.len();
         payloads.push(payload);
-        pos = end;
+        keys.extend(frame.key);
     }
     if payloads.is_empty() {
         std::fs::remove_file(path).ok();
         return Ok(None);
     }
-    Ok(Some(Segment { payloads, from: Vec::new(), bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None }))
+    Ok(Some(Segment { payloads, from: Vec::new(), keys, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None }))
 }
 
 /// Every segment an earlier run left under `wal_dir`, read at once.
@@ -526,7 +584,7 @@ mod tests {
         let mut last = 0;
         for round in 0..3 {
             for (n, log) in logs.iter().enumerate() {
-                last = log.append(0, request(n + round + 1), Encoding::Identity);
+                last = log.append(0, request(n + round + 1), Encoding::Identity, None);
             }
         }
         logs[5].wait_durable(last).await.unwrap();
@@ -543,11 +601,11 @@ mod tests {
         // as they were: theirs are appended to and closed as before.
         let mut logs = logs;
         drop(logs.remove(0));
-        let seq = logs[0].append(0, request(9), Encoding::Identity);
+        let seq = logs[0].append(0, request(9), Encoding::Identity, None);
         logs[0].wait_durable(seq).await.unwrap();
         logs[0].close_segment(0);
         let next = logs[0].open_segment(1);
-        let seq = logs[0].append(1, request(4), Encoding::Identity);
+        let seq = logs[0].append(1, request(4), Encoding::Identity, None);
         logs[0].wait_durable(seq).await.unwrap();
         assert_eq!(read_segment(&paths[1], crate::batch::Shape::Otel).unwrap().unwrap().payloads.len(), 4);
         assert_eq!(read_segment(&next, crate::batch::Shape::Otel).unwrap().unwrap().payloads, vec![request(4)]);
@@ -562,9 +620,10 @@ mod tests {
         let wal = WalWriter::spawn(shard_dir, 0, WalSync::Data, Arc::new(Metrics::default())).unwrap();
         let path = wal.open_segment(7);
         let (a, b) = (request(3), request(2));
-        wal.append(7, a.clone(), Encoding::Identity);
+        // The first with the key it is remembered by, the second with none.
+        wal.append(7, a.clone(), Encoding::Identity, Some([7; 16]));
         let zipped = Bytes::from(crate::bench::compress(Encoding::Zstd, &b).unwrap());
-        let seq = wal.append(7, zipped, Encoding::Zstd);
+        let seq = wal.append(7, zipped, Encoding::Zstd, None);
         wal.wait_durable(seq).await.unwrap();
         wal.close_segment(7);
 
@@ -576,15 +635,20 @@ mod tests {
         let (segments, let_go) = recover(&dir, crate::batch::Shape::Otel, &HashSet::new()).unwrap();
         assert_eq!((segments.len(), let_go), (1, 0));
         assert_eq!(segments[0].payloads, vec![a, b]);
+        assert_eq!(segments[0].keys, vec![[7; 16]]);
         assert_eq!(segments[0].records, 5);
         assert_eq!(segments[0].wal_path.as_deref(), Some(path.as_path()));
 
-        // A commit that names the segment: it is not read again, and its file goes.
+        // A commit that names the segment: it is not read again, and its
+        // file goes, once the key in it is kept beside the log.
         let committed = recorded(&record(1, [path.clone()]));
         assert_eq!(committed.len(), 1);
         let (segments, let_go) = recover(&dir, crate::batch::Shape::Otel, &committed).unwrap();
         assert_eq!((segments.len(), let_go), (0, 1));
         assert!(!path.exists());
+        let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("seen")).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), vec![7; 16]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

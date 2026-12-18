@@ -314,6 +314,7 @@ pub fn run_bench(args: BenchArgs) -> Result<()> {
                         let mut segment = Segment {
                             payloads: Vec::new(),
                             from: Vec::new(),
+                            keys: Vec::new(),
                             bytes: 0,
                             records: 0,
                             created: Instant::now(),

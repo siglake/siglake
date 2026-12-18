@@ -83,6 +83,27 @@
   `siglake_table_repaired_text`, `siglake_table_repaired_cut` and
   `siglake_table_repaired_ids`, labelled by workspace and table, so that
   whoever sends malformed records can be found by the table they send to.
+- **A request sent again to the server that took it is taken once.** A
+  sender that had no answer sends its request again, and the server that
+  had taken the first had its rows twice. A server now remembers what it
+  takes, by a hash of the request's bytes once decompressed, its table and
+  its `Idempotency-Key` header if it has one, for ten minutes at the least
+  (`--remember-requests`; 0 for none) and through a stop or a kill: the
+  write-ahead log keeps sixteen bytes beside each request, and those of
+  committed requests are kept beside the log. A request it took before is
+  answered 200 with a partial success that says so, and
+  `siglake_sent_twice` counts it. A server killed six times under senders
+  that sent again whatever was not answered held the 360,603,648 rows
+  acknowledged and none more, where one that remembered nothing held
+  192,000 more than it had acknowledged (`scripts/once_check.sh`); the
+  OpenTelemetry Collector (contrib 0.167.0), seven of whose answers were
+  taken away on their way, sent each request again as the same bytes and
+  was told each time (`scripts/senders_check.sh`). It costs about 1% of the
+  ingest rate. **Each server remembers what it took itself**: a request
+  sent again to another server of several is taken there. Two requests
+  meant to be two that are the same bytes need an `Idempotency-Key` each;
+  the load generator gives its requests one. **A log written by 1.0.1 is
+  not read by 1.0.0**: stop a server in order before going back.
 
 ## 1.0.0, 18 December 2026
 

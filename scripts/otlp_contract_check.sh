@@ -14,8 +14,9 @@
 # scripts/otlp_contract_check.py sends every kind of request the page names
 # and looks at each answer. Then a hundred thousand rows are acknowledged
 # one request after another and the first server is killed (SIGKILL) the
-# moment the last is; it is started again on its log, and every table is to
-# hold exactly what was acknowledged for it. The line appended to
+# moment the last is; it is started again on its log, twenty of the requests
+# it had acknowledged are sent to it again, and every table is to hold
+# exactly what was acknowledged for it, once. The line appended to
 # /data/results/otlp-contract-check.jsonl has "same" true when everything
 # was as written; the tables are then taken out of the store and the
 # catalog again.
@@ -74,6 +75,8 @@ kill -KILL "$PA"; wait "$PA" 2>/dev/null
 echo "$L server killed $(date -u +%H:%M:%S.%N | cut -c1-12), log segments left: $(find "/data/wal-$L" -name '*.wal' | wc -l)"
 serve; PA=$!
 for _ in $(seq 300); do curl -sf -o /dev/null "http://$A/healthz" && break; sleep 0.1; done
+# What it had acknowledged, sent again: not taken twice, which the count then shows.
+python3 "$HERE/otlp_contract_check.py" again "$STATE" "$L" "$A"
 python3 "$HERE/otlp_contract_check.py" count "$STATE" "$L" "$READER" "$ONE_READER" "$R/otlp-contract-check.jsonl"
 kill -TERM "$PQ" "$PO" "$PA" "$PB" 2>/dev/null; wait "$PQ" "$PO" "$PA" "$PB" 2>/dev/null
 grep -v '^final:' "$R/otlpc.$L.server.log" | grep -ciE 'panic' | sed "s/^/$L panics of the server: /"

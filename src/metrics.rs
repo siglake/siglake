@@ -61,6 +61,11 @@ counters! {
     /// Requests acknowledged with a partial success that told their
     /// sender what had been mended in its earlier ones.
     partial_success,
+    /// Requests that had been taken before and were not taken again
+    /// ([`crate::seen`]): answered as taken, and counted here and not among
+    /// the requests acknowledged. And the rows they held.
+    sent_twice,
+    sent_twice_rows,
     /// How long acknowledged requests waited for room before they were
     /// taken, in all and the longest of them.
     request_wait_ns,

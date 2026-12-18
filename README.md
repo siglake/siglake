@@ -220,8 +220,10 @@ Measured and supported today:
   since Haswell, AMD since Excavator), against Amazon S3; the figures above are
   Graviton's. `file://` is there for a trial on one machine. Other stores
   have not been run.
-- Delivery is at least once: what is acknowledged is in the table, and a
-  request re-sent after a crash may be there twice.
+- What is acknowledged is in the table, and a request sent again to the
+  server that took it is there once: a server remembers what it took for
+  ten minutes at the least, through a restart. Of several servers each
+  remembers its own, so a request sent again to another may be there twice.
 - Rows leave a table by retention only. There is no delete by query yet.
 
 Not in 1.0, from 0.x: the MCP server and the command-line client, which

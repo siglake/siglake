@@ -6,9 +6,10 @@ the tables are asked:
 
   each exporter's workspace holds what the Collector says it sent that
     exporter, and the Collector says none failed
-  the five workspaces the Collector fed with the same batches (protobuf
-    with gzip, JSON, protobuf with zstd, gRPC, the OTel-Arrow exporter)
-    hold the same rows, column for column
+  the six workspaces the Collector fed with the same batches (protobuf
+    with gzip, JSON, protobuf with zstd, gRPC, the OTel-Arrow exporter,
+    and protobuf with gzip by a way on which answers are lost) hold the
+    same rows, column for column
   the OTel-Arrow exporter said it found no Arrow service here, and what
     it sent arrived all the same: as OTLP/gRPC, which it goes back to
   what telemetrygen sent the server by itself, over gRPC and over HTTP, is
@@ -18,6 +19,10 @@ the tables are asked:
   a line of a file that is not UTF-8, which the Collector read and sent
     as it was, is a row with its bad bytes replaced, and the Collector
     was told so with its next export: a partial success, in its log
+  the requests whose answers were lost on their way the Collector sent
+    again, the same bytes once decompressed, and the server answered each
+    as taken before: the rows are in that workspace's tables once, which
+    the comparison of the six has said already
 
 One line is appended to the results file, with "same" true when all was so.
 """
@@ -26,11 +31,12 @@ import hashlib, json, pathlib, re, sys, time, urllib.error, urllib.request
 label, ASK, directory = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
 n_traces, n_logs, n_metrics = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
 results = sys.argv[7]
-EXPORTERS = {"otlphttp/proto": "p", "otlphttp/json": "j", "otlphttp/zstd": "z", "otlp/grpc": "g", "otelarrow/arrow": "a", "otlphttp/host": "h"}
+EXPORTERS = {"otlphttp/proto": "p", "otlphttp/json": "j", "otlphttp/zstd": "z", "otlp/grpc": "g", "otelarrow/arrow": "a", "otlphttp/lost": "l", "otlphttp/host": "h"}
 # The workspaces the Collector feeds the same batches.
-FED = "pjzga"
+FED = "pjzgal"
 HOW = {"p": "the Collector, OTLP/HTTP as protobuf with gzip", "j": "the Collector, OTLP/HTTP as JSON", "z": "the Collector, OTLP/HTTP as protobuf with zstd",
-       "g": "the Collector, OTLP/gRPC", "a": "the Collector, the OTel-Arrow exporter gone back to OTLP/gRPC", "d": "telemetrygen by itself, OTLP/gRPC", "e": "telemetrygen by itself, OTLP/HTTP", "h": "the Collector's host metrics, OTLP/HTTP"}
+       "g": "the Collector, OTLP/gRPC", "a": "the Collector, the OTel-Arrow exporter gone back to OTLP/gRPC",
+       "l": "the Collector, OTLP/HTTP as protobuf with gzip by a way that loses answers", "d": "telemetrygen by itself, OTLP/gRPC", "e": "telemetrygen by itself, OTLP/HTTP", "h": "the Collector's host metrics, OTLP/HTTP"}
 KINDS = {"spans": "traces", "log_records": "logs", "metric_points": "metrics"}
 items, wrong = [], []
 
@@ -116,7 +122,7 @@ for table in ("logs", "traces", "metrics"):
            all(said.get(("exporter_sent", table, exporter)) == accepted[table] for exporter, w in EXPORTERS.items() if w in FED),
            {exporter: said.get(("exporter_sent", table, exporter)) for exporter in EXPORTERS})
 
-# ---------------------------------------------------------------- the five hold the same rows
+# ---------------------------------------------------------------- the six hold the same rows
 digests, first = {}, {}
 for table in ("logs", "traces", "metrics"):
     kept = {}
@@ -189,6 +195,26 @@ expect("the Collector was told with its next export and says so in its log, as a
        len(warned) == 1 and "\twarn\t" in warned[0] and "1 text that was not UTF-8" in warned[0] and '"dropped_log_records": 0' in warned[0].replace('":0', '": 0'),
        [line[:700] for line in warned] or [line[:300] for line in log if "told" in line][:4])
 
+# ---------------------------------------------------------------- answers lost on their way
+# One exporter's requests went by scripts/answers_lost.py, which passed each on and took some of the server's answers
+# away. The Collector heard nothing of those, as from a server killed between taking and answering, and sent them again.
+try:
+    lost = json.loads((directory / "lost.json").read_text())
+except (OSError, ValueError):
+    lost = {"answers_taken_away": 0, "requests": []}
+again = lost["requests"]
+expect(f"by the way that loses answers, {lost['answers_taken_away']} requests had theirs taken away, and the Collector sent each again: the same bytes once decompressed",
+       lost["answers_taken_away"] >= 1 and len(again) == lost["answers_taken_away"] and all(one.get("came_again") and one.get("same_decompressed") for one in again), lost)
+expect("the server had taken each the first time, and answered it the second time as taken before: 200, a partial success",
+       bool(again) and all(one.get("first_answered") == 200 and one.get("answered") == 200 and one.get("told_taken_before") for one in again), again)
+counts = dict(line.rsplit(" ", 1) for line in (directory / "server.metrics").read_text().splitlines() if " " in line) if (directory / "server.metrics").exists() else {}
+expect("and it counts as many requests not taken again as answers were lost, of all that every sender here sent",
+       bool(again) and counts.get("siglake_sent_twice") == str(lost["answers_taken_away"]), {key: value for key, value in counts.items() if key.startswith("siglake_sent_twice") or key.startswith("siglake_requests_")})
+warned_lost = [line for line in log if "artial success" in line and "otlphttp/lost" in line]
+expect("the Collector says so in its log each time, as a warning: taken before, nothing dropped",
+       bool(again) and len(warned_lost) == len(again) and all("\twarn\t" in line and "taken before and is not taken again" in line and re.search(r'"dropped_[a-z_]+": ?0\b', line) for line in warned_lost),
+       [line[:500] for line in warned_lost][:3] or [line[:300] for line in log if "otlphttp/lost" in line][:4])
+
 # ---------------------------------------------------------------- the host's own metrics
 status, reply = sql(f"select metric_name, metric_type, is_monotonic, count(*) as n from {label}h.metrics group by 1, 2, 3 order by 1")
 host = reply.get("rows", []) if status == 200 else []
@@ -204,7 +230,9 @@ out = {"label": label, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
        "asked_for": {"traces": n_traces, "logs": n_logs, "metric_points_of_each_of_three_kinds": n_metrics},
        "collector_accepted": accepted, "collector_sent": {f"{who} {table}": value for (measure, table, who), value in sorted(said.items()) if measure == "exporter_sent"},
        "collector_failed": failed, "held": held, "digests": digests, "host_metrics": {"sent_when_read": sent_host, "names": len(host), "rows": sum(row["n"] for row in host)},
-       "told": [line.split("\t", 3)[-1][:600] for line in warned], "first_rows": first, "items": len(items), "ok": len(items) - len(wrong), "wrong": wrong, "same": not wrong}
+       "told": [line.split("\t", 3)[-1][:600] for line in warned],
+       "lost": {key: value for key, value in lost.items() if key != "requests"}, "sent_again": again, "told_taken_before": [line.split("\t", 3)[-1][:400] for line in warned_lost][:2],
+       "first_rows": first, "items": len(items), "ok": len(items) - len(wrong), "wrong": wrong, "same": not wrong}
 with open(results, "a") as file:
     file.write(json.dumps(out) + "\n")
 print(f"SENDERS-CHECK {label}: {len(items) - len(wrong)} of {len(items)}", flush=True)
