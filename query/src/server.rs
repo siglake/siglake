@@ -610,18 +610,23 @@ struct Watch {
 async fn watched(watch: Watch) {
     let Watch { due: (at, limit), said_so, served, form, parts, reading, closing, taken } = watch;
     tokio::time::sleep_until(at).await;
+    // The reply is held open before anything is said. A reading that finds
+    // the end said lets go of the reply at once, as does one that is ended
+    // here: if that were all that held it, the reply would end as a whole
+    // answer's does, short and without a word of why.
+    let parts = parts.upgrade();
     if !said_so.swap(true, Relaxed) {
         let why = Unanswered::Time(limit);
         served.count(&why);
-        // Held before the reading is ended, which would end the reply
-        // with it as an answer that is whole ends.
-        let parts = parts.upgrade();
         reading.abort();
-        if let Some(parts) = parts {
+        if let Some(parts) = &parts {
             let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
             let _ = tokio::time::timeout(taken, parts.send((said, true))).await;
         }
     }
+    // Not held any longer: a reply whose reading ended it ends when its
+    // last part is taken.
+    drop(parts);
     let Some(closed_at) = at.checked_add(taken) else { return };
     tokio::time::sleep_until(closed_at).await;
     if let Some(Closing(closing)) = closing {
@@ -1991,6 +1996,43 @@ mod tests {
                 }
             }
             assert_eq!(counted(&endpoint), [before[0] + 1, before[1], before[2]], "{accept}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn a_reply_whose_reading_ends_as_its_time_is_said_to_be_over_is_told_so_all_the_same() {
+        // A reading that lets go of the reply the moment it finds the end said, as one does
+        // that read its last row just then: many times over, for the moment to be met.
+        for form in [Form::Lines, Form::Csv] {
+            for _ in 0..200 {
+                let (parts, mut taken) = tokio::sync::mpsc::channel::<Part>(2);
+                let (said_so, limit) = (Arc::new(AtomicBool::new(false)), Duration::from_millis(1));
+                let watch = Watch {
+                    due: (tokio::time::Instant::now() + limit, limit),
+                    said_so: said_so.clone(),
+                    served: Arc::new(Served::default()),
+                    form,
+                    parts: parts.downgrade(),
+                    reading: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                    closing: None,
+                    taken: Duration::from_secs(5),
+                };
+                let reading = std::thread::spawn(move || {
+                    while !said_so.load(Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                    drop(parts);
+                });
+                let watch = tokio::spawn(watched(watch));
+                match (taken.recv().await, form.says_what_went_wrong()) {
+                    (Some((Ok(said), true)), true) => assert!(std::str::from_utf8(said.data_ref().unwrap()).unwrap().contains(r#""kind":"time""#)),
+                    (Some((Err(Cut), true)), false) => {}
+                    (other, _) => panic!("{form:?}: the reply ended with {:?}", other.map(|(part, last)| (part.is_ok(), last))),
+                }
+                assert!(taken.recv().await.is_none());
+                watch.abort();
+                reading.join().unwrap();
+            }
         }
     }
 
