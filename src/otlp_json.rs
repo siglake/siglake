@@ -741,8 +741,9 @@ fn write(field: &Field, element: bool, out: &mut Vec<u8>, token: Token<'_>) -> R
 /// 64-bit whole number as a string of digits, the ids of traces and spans
 /// in hexadecimal and other bytes in base64, an enum as its number, and a
 /// decimal that is no number as one of the three strings. A field the
-/// protobuf does not hold is left out, and one this does not know is
-/// passed over.
+/// protobuf does not hold is left out, as is one it holds as the default a
+/// protobuf encoder need not write (0, false, nothing), and one this does
+/// not know is passed over.
 ///
 /// A server has no use for this. The load generator's JSON payload files
 /// are made with it (`siglake payload-json`), so that what a server does
@@ -781,6 +782,11 @@ fn object(message: &'static Message, bytes: &[u8], out: &mut Vec<u8>) -> Result<
         let run = rest.iter().take_while(|(other, _)| other.number == field.number).count();
         let (values, after) = rest.split_at(run);
         rest = after;
+        // A default that need not have been written is not written here:
+        // nor is it kept when the JSON is read.
+        if field.rep == Rep::One && defaulted(field.kind, values[run - 1].1) {
+            continue;
+        }
         if !std::mem::replace(&mut first, false) {
             out.push(b',');
         }
@@ -799,6 +805,18 @@ fn object(message: &'static Message, bytes: &[u8], out: &mut Vec<u8>) -> Result<
     }
     out.push(b'}');
     Ok(())
+}
+
+/// Whether a value is its kind's default: 0, false, nothing. A message is
+/// never: an empty one says that it is there.
+fn defaulted(kind: Kind, value: Value<'_>) -> bool {
+    match (kind, value) {
+        (Kind::Message(_), _) => false,
+        (Kind::Double, Value::Fixed64(bits)) => f64::from_bits(bits) == 0.0,
+        (_, Value::Varint(v)) | (_, Value::Fixed64(v)) => v == 0,
+        (_, Value::Fixed32(v)) => v == 0,
+        (_, Value::Bytes(bytes)) => bytes.is_empty(),
+    }
 }
 
 /// A field's name as a key: lowerCamelCase, and the colon after it.
@@ -1261,6 +1279,19 @@ mod tests {
         object(&BUCKETS, &buckets, &mut out).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), r#"{"offset":-3,"bucketCounts":["0","300","18446744073709551615"]}"#);
 
+        // A default an encoder wrote all the same is left out; one of a field that is there or is not, never.
+        let mut sum = Vec::new();
+        put_varint_field(&mut sum, 2, 2);
+        put_varint_field(&mut sum, 3, 0);
+        let mut out = Vec::new();
+        object(&SUM, &sum, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"aggregationTemporality":2}"#);
+        let mut value = Vec::new();
+        put_varint_field(&mut value, 3, 0);
+        let mut out = Vec::new();
+        object(&ANY_VALUE, &value, &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), r#"{"intValue":"0"}"#);
+
         // Bytes that are no id are base64, padded.
         for (bytes, written) in [(&b"a"[..], "YQ=="), (b"ab", "YWI="), (b"abc", "YWJj"), (&[0xfb, 0xff, 0xfe][..], "+//+")] {
             let mut value = Vec::new();
@@ -1453,6 +1484,51 @@ mod tests {
             let json = format!(r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{{"attributes":[{{"key":"k","value":{{"doubleValue":{digits}}}}}]}}]}}]}}]}}"#);
             let request = ExportLogsServiceRequest::decode(to_protobuf(Signal::Logs, json.as_bytes()).unwrap().as_slice()).unwrap();
             assert_eq!(request.resource_logs[0].scope_logs[0].log_records[0].attributes[0].value, any(any_value::Value::DoubleValue(digits.parse().unwrap())), "{digits}");
+        }
+    }
+
+    /// How many decimals do not come back from their JSON as the number
+    /// they were, by the bits:
+    /// `cargo test --release decimals_from_json -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn decimals_from_json() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Of any size; of a few digits; a mean of whole numbers; a share of one.
+        let mut kinds = [("any bits", 0u64, 0u64, String::new()), ("three decimals", 0, 0, String::new()), ("a quotient", 0, 0, String::new()), ("of one", 0, 0, String::new())];
+        for _ in 0..3_000_000 {
+            let values = [f64::from_bits(next()), (next() % 1_000_000_000) as f64 / 1000.0, (next() % 1_000_000) as f64 / ((next() % 9973) + 1) as f64, next() as f64 / u64::MAX as f64];
+            for (kind, v) in kinds.iter_mut().zip(values) {
+                if !v.is_finite() {
+                    continue;
+                }
+                let mut point = Vec::new();
+                put_fixed64(&mut point, 4, v.to_bits());
+                let mut request = Vec::new();
+                for field in [1u32, 5, 2, 2, 1] {
+                    // In a gauge, a metric, a scope's metrics, a resource's, a request.
+                    request.clear();
+                    put_bytes(&mut request, field, &point);
+                    point = request.clone();
+                }
+                let json = to_json(Signal::Metrics, &request).unwrap();
+                kind.1 += 1;
+                if to_protobuf(Signal::Metrics, &json).unwrap() != request {
+                    kind.2 += 1;
+                    if kind.3.is_empty() {
+                        kind.3 = String::from_utf8(json).unwrap();
+                    }
+                }
+            }
+        }
+        for (name, asked, other, first) in kinds {
+            println!("{name}: {other} of {asked} came back another number; the first: {first}");
         }
     }
 

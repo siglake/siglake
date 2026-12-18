@@ -9,7 +9,7 @@
 #      JSON beside it (<name>.json.otlp for <name>.otlp) by
 #      `siglake payload-json`, unless that is there: a line of
 #      /data/results/json-bench-payloads.jsonl, which says how large the
-#      requests are each way and how many did not come back as the protobuf
+#      requests are each way and how many did not come back as the request
 #      they were written from.
 #   2. LOADS turns (2) of each payload: its requests as protobuf and as
 #      JSON, turn about, through a server on its defaults into a new table
@@ -58,7 +58,15 @@ d = json.loads(open(sys.argv[1]).read()); print(json.dumps({'label': os.environ[
       echo "$L $T" >> $R/json-bench-tables.txt
       rows=$(grep "\"label\":\"$L\"" $R/json-bench-e2e.jsonl | tail -n 1 | python3 -c "import sys, json; print(json.loads(sys.stdin.read())['rows'])")
       [[ -n "$rows" ]] || { echo "JSON-BENCH-FAILED the load $L left no result line"; exit 1; }
-      python3 scripts/verify_table.py "$T" "$rows" 2>/dev/null | tail -n 1 | L="$L" python3 -c "
+      # Logs are counted; spans and data points are held to what their generator wrote down beside the payload file.
+      SUMMARY="${P%.otlp}"; SUMMARY="${SUMMARY%.zstd}.json"
+      case "$shape" in
+        traces) CHECK="scripts/verify_traces.py $T $SUMMARY" ;;
+        metrics) CHECK="scripts/verify_metrics.py $T $SUMMARY" ;;
+        *) CHECK="scripts/verify_table.py $T $rows" ;;
+      esac
+      # shellcheck disable=SC2086
+      python3 $CHECK 2>/dev/null | tail -n 1 | L="$L" python3 -c "
 import sys, json, os
 d = json.loads(sys.stdin.read()); print(json.dumps({'label': os.environ['L'], **d}))" | tee -a $R/json-bench-verify.jsonl | cut -c1-200
       [[ -z "$FIRST_JSON" && "$arm" == j && "$shape" == otel ]] && FIRST_JSON="$T"
