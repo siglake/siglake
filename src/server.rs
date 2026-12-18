@@ -1624,12 +1624,13 @@ thread_local! {
 /// zstd's ordinary ones, which leaves OTLP protobuf at about a tenth.
 const LOG_ZSTD_LEVEL: i32 = 1;
 
-/// A request that arrived as JSON, as the log keeps it. The log holds
-/// protobuf, so that what reads it back reads one writing; a request sent
-/// as protobuf is kept as it arrived, which from most senders is
-/// compressed. The protobuf made here of JSON is compressed here: written
-/// as it is, a server that takes JSON writes ten times the bytes to its
-/// log that one taking compressed protobuf does, and the log's disk bounds
+/// A request's protobuf as the log keeps it, where no sender compressed
+/// it: one that arrived as JSON, which the server rewrote, or one sent as
+/// protobuf and plain ([`take_sent`]). The log holds protobuf, so that
+/// what reads it back reads one writing, and a request its sender
+/// compressed is kept as it arrived. What nobody compressed is compressed
+/// here: written as it is, a server writes ten times the bytes to its log
+/// that one taking compressed protobuf does, and the log's disk bounds
 /// what it can take long before its processors do. A server without a log
 /// has nothing to compress for.
 fn for_the_log(shard: &Shard, payload: &Bytes) -> (Bytes, Encoding) {
@@ -1648,6 +1649,18 @@ fn for_the_log(shard: &Shard, payload: &Bytes) -> (Bytes, Encoding) {
         // What does not compress, or could not be: as it is.
         _ => (payload.clone(), Encoding::Identity),
     }
+}
+
+/// Take a request that arrived as protobuf. One its sender compressed is
+/// kept in the log as it arrived. One sent plain is compressed for the log
+/// by this thread ([`for_the_log`]) and counted by the bytes that arrived.
+async fn take_sent(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Encoding, payload: Bytes) -> Result<(), Refusal> {
+    if encoding != Encoding::Identity {
+        return take(shard, to, wire, encoding, payload).await;
+    }
+    let arrived = wire.len() as u64;
+    let (wire, kept) = for_the_log(shard, &payload);
+    take_arrived(shard, to, wire, kept, payload, arrived).await
 }
 
 /// Check and append one export request of the signal the table holds: it
@@ -1719,7 +1732,7 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
         // An export response with nothing to say.
         return Ok(respond(StatusCode::OK, "application/json", Bytes::from_static(b"{}")));
     }
-    take(shard, named.addressed(signal), body, encoding, payload).await?;
+    take_sent(shard, named.addressed(signal), body, encoding, payload).await?;
     // An empty ExportLogsServiceResponse encodes to zero bytes.
     Ok(respond(StatusCode::OK, "application/x-protobuf", Bytes::new()))
 }
@@ -1757,7 +1770,7 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
         // A set flag with no usable grpc-encoding cannot be decoded.
         let encoding = if compressed { encoding_of(encoding.as_deref().or(Some("unknown")))? } else { Encoding::Identity };
         let payload = decompress(encoding, message.clone(), shard.limits.grpc_message)?;
-        take(shard, named.addressed(signal), message, encoding, payload).await
+        take_sent(shard, named.addressed(signal), message, encoding, payload).await
     }
     .await;
     match result {
@@ -2555,6 +2568,37 @@ mod tests {
         assert_eq!(for_the_log(&bare, &payload), (payload.clone(), Encoding::Identity));
         drop(bare);
         engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn protobuf_sent_plain_is_compressed_for_the_log_and_what_its_sender_compressed_is_kept() {
+        let dir = scratch("plain-log");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let header = HeaderValue::from_static("acme.logs");
+        let payload = logs(2000);
+        // Sent plain: the log is written it compressed, and it is counted by the bytes that arrived.
+        let (wire, kept) = for_the_log(&shard, &payload);
+        assert_eq!(kept, Encoding::Zstd);
+        let taken = rt.block_on(take_sent(&shard, Addressed::logs(Some(&header)), payload.clone(), Encoding::Identity, payload.clone()));
+        assert_eq!(taken.map_err(|Refusal(status, _)| status), Ok(()));
+        assert_eq!((metrics.wire_bytes_in.load(Relaxed), metrics.bytes_in.load(Relaxed)), (payload.len() as u64, payload.len() as u64));
+        assert_eq!(metrics.wal_bytes.load(Relaxed), (crate::wal::FRAME_HEADER + wire.len()) as u64);
+        // Compressed by its sender, with gzip here: the log is written what arrived.
+        let sent = Bytes::from(crate::bench::compress(Encoding::Gzip, &payload).unwrap());
+        assert!(sent.len() < payload.len());
+        let before = metrics.wal_bytes.load(Relaxed);
+        let taken = rt.block_on(take_sent(&shard, Addressed::logs(Some(&header)), sent.clone(), Encoding::Gzip, payload.clone()));
+        assert_eq!(taken.map_err(|Refusal(status, _)| status), Ok(()));
+        assert_eq!(metrics.wal_bytes.load(Relaxed) - before, (crate::wal::FRAME_HEADER + sent.len()) as u64);
+        assert_eq!(metrics.wire_bytes_in.load(Relaxed), (payload.len() + sent.len()) as u64);
+        rt.block_on(shard.seal_now());
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(4000));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

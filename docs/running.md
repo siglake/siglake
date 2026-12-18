@@ -25,7 +25,10 @@ prototype's repository, before the code moved here.
   request is acknowledged once it is synced there, so the disk's sync rate
   bounds the ingest rate. Measured on local NVMe and on EBS gp3 at 8,000 IOPS
   and 350 MiB/s, which is what the Kubernetes manifests ask for. The log is
-  small: it holds what is not yet committed to the table.
+  small: it holds what is not yet committed to the table. What is written
+  to it is compressed, by the sender or else by the server: 150 to 270 MB/s
+  at five to six and a half million spans or data points a second and at
+  two and a half to three million log records.
 - **A scratch disk for merges** (`--scratch-dir`), for the server and the
   compactor: a merge puts parts of an index there in place of holding them in
   memory. Without the setting it is the system's place for temporary files,

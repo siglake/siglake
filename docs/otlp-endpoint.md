@@ -43,6 +43,22 @@ Over HTTP: the export request of the endpoint's kind, as protobuf
 `content-encoding: gzip` or `zstd`. Over gRPC: one message, as it is or
 compressed with `grpc-encoding: gzip` or `zstd`.
 
+A sender that can compress should. A request its sender compressed goes
+into the write-ahead log as it arrived; one sent plain is compressed for
+the log (zstd) by the thread that takes it, since plain protobuf is seven to
+twelve times the bytes and a log written that way is held by its disk
+before the server's processors are busy. That costs the server what the
+sender saved itself. The same requests sent to one server of sixteen
+processors over sixteen connections, plain and as their sender compressed
+them (`loadgen --plain`, the sender on the server's machine, 18 December
+2026; rows acknowledged a second, and what the log's disk was written):
+
+| | plain | compressed by the sender (zstd) |
+|---|---|---|
+| 100 million spans | 5.2 to 5.4 million, 222 to 234 MB/s | 6.6 million, 269 MB/s |
+| 200 million data points | 5.4 million, 148 MB/s | 6.3 million, 168 MB/s |
+| 300 million of the hard corpus's log records | 2.5 to 2.6 million, 172 to 184 MB/s | 3.2 million, 218 MB/s |
+
 **As JSON** a request is what the OTLP specification lays down for it:
 
 ```bash

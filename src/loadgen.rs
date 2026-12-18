@@ -76,6 +76,12 @@ pub struct LoadgenArgs {
     /// sender sends is moments old.
     #[arg(long)]
     pub times_within_secs: Option<f64>,
+    /// Send each request of a payload file uncompressed, whatever the file
+    /// stores it as: what a sender that does not compress sends. It costs
+    /// the sender a decompression of each request. With --payloads, stored
+    /// plain or as zstd.
+    #[arg(long)]
+    pub plain: bool,
     /// Use OTLP/gRPC over HTTP/2 instead of OTLP/HTTP over HTTP/1.1.
     #[arg(long)]
     pub grpc: bool,
@@ -334,6 +340,18 @@ async fn ended(conn: &Conn) -> bool {
     conn.is_closed()
 }
 
+/// The request of `frame` as it was before the payload file compressed it.
+fn plain(stored: Encoding, frame: Frame) -> Result<Frame> {
+    match stored {
+        Encoding::Identity => Ok(frame),
+        Encoding::Zstd => {
+            let raw = zstd::bulk::decompress(&frame.body, frame.raw_len as usize).context("decompress a request of the payload file")?;
+            Ok(Frame { body: Bytes::from(raw), rows: frame.rows, raw_len: frame.raw_len })
+        }
+        Encoding::Gzip => bail!("--plain reads a payload file stored plain or as zstd"),
+    }
+}
+
 /// The request of `frame` with its times moved to now, encoded as the file's requests are.
 fn retimed(signal: crate::batch::Signal, encoding: Encoding, frame: Frame, within_ns: Option<u64>) -> Result<Frame> {
     let mut raw = match encoding {
@@ -434,6 +452,8 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
     let (tx, rx) = flume::bounded::<Frame>(args.connections * 2);
     let mut producers = Vec::new();
     let encoding;
+    // What the payload file stores its requests as, where they are to be sent plain.
+    let stored;
     let form;
     let mode;
 
@@ -442,7 +462,11 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         if file.is_empty() {
             bail!("payload file has no frames");
         }
-        encoding = file.encoding;
+        if args.plain && file.encoding == Encoding::Gzip {
+            bail!("--plain reads a payload file stored plain or as zstd");
+        }
+        stored = args.plain.then_some(file.encoding);
+        encoding = if args.plain { Encoding::Identity } else { file.encoding };
         form = file.form;
         // gRPC carries protobuf, and the times of a request are moved in its protobuf.
         if form != Form::Protobuf && (args.grpc || args.times_now) {
@@ -492,6 +516,10 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         if args.times_now {
             bail!("--times-now moves the times of a payload file's requests: give --payloads");
         }
+        if args.plain {
+            bail!("--plain sends a payload file's requests uncompressed: give --payloads, or leave --encoding at none");
+        }
+        stored = None;
         encoding = args.encoding;
         form = Form::Protobuf;
         mode = "convert";
@@ -605,6 +633,10 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                         }
                     }
                     // When its turn has come, so that now is when it is sent.
+                    let frame = match stored {
+                        Some(stored) => plain(stored, frame)?,
+                        None => frame,
+                    };
                     let frame = if times_now { retimed(signal, encoding, frame, within_ns)? } else { frame };
                     let (mut attempt, mut sent_again) = (0u32, false);
                     loop {

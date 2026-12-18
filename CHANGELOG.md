@@ -18,6 +18,15 @@
   for the compressing. On a slower volume the log held more and the gain
   is larger. `siglake_wire_bytes_in` counts a JSON request's body as it
   arrived, where it counted the protobuf's length.
+- **Protobuf that its sender does not compress is kept compressed in the
+  write-ahead log too**, over HTTP and over gRPC. It was written as it
+  arrived, at some 900 MB a second whatever was sent, and the log's disk
+  held such a load with half the processors idle. On a machine with a local
+  NVMe disk, the same requests sent plain: the hard corpus's log records at
+  2.50 to 2.65 million rows a second where they were at 1.10 million, spans
+  at 5.2 to 5.4 million where 2.9 to 3.0 million, data points at 5.4 million
+  where 4.1 million, with the log written at 150 to 230 MB a second. The
+  load generator sends a payload file's requests so with `--plain`.
 - **The Collector's OTel-Arrow exporter is among the senders checked**
   (`scripts/senders_check.sh`): told there is no Arrow here, it sends OTLP
   over gRPC by itself, and its rows are the other exporters' rows.
