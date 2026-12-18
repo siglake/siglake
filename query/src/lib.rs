@@ -19,6 +19,7 @@ pub mod index;
 pub mod kept;
 pub mod newest;
 pub mod pack;
+pub mod paced;
 pub mod parquet_io;
 pub mod program;
 pub mod provider;
@@ -664,7 +665,16 @@ impl Engine {
                 0 => env,
                 _ => env.with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)),
             };
-            SessionContext::new_with_config_rt(config, env.build_arc()?)
+            // As `SessionContext::new_with_config_rt` makes it, with one rule
+            // more, the last a plan is made by: joins give their thread back,
+            // and what hands on rows it holds is counted ([`paced`]).
+            let state = datafusion::execution::SessionStateBuilder::new()
+                .with_config(config)
+                .with_runtime_env(env.build_arc()?)
+                .with_default_features()
+                .with_physical_optimizer_rule(Arc::new(paced::PacedJoins))
+                .build();
+            SessionContext::new_with_state(state)
         };
         for function in udf::all() {
             ctx.register_udf(function);

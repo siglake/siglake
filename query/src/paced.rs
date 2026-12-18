@@ -1,0 +1,402 @@
+//! Joins that give their processor back.
+//!
+//! The reader's threads are shared by taking turns: a task that has worked
+//! for a while lets the next one work, and a question that is ended, because
+//! its limit has passed or its asker has gone, is let go of at the end of a
+//! turn and no sooner. DataFusion ends a turn by counting the batches that
+//! come into a plan, 128 of them a turn, where they are read from a table
+//! or passed between threads. That is a measure of the work when each batch
+//! that comes in is worked with once.
+//!
+//! A join works with each batch as many times as it has rows on its other
+//! side. A cross join makes one batch for each of them and hands each on, so
+//! whatever takes them has all it wants without one more batch being read. A
+//! join by nothing but a condition (`a join b on a.x like b.y`), or by a
+//! column and a condition as well, sets each row it probes with against
+//! every row held for it and hands on nothing while no pair passes: a
+//! question of two hundred thousand rows against two million then holds
+//! each thread for as long as it runs, minutes, with no turn ending in
+//! between.
+//!
+//! [`PacedJoins`] is the rule that sees to both, last of the rules a plan is
+//! made by. What a join hands on is counted as what comes into a plan is
+//! (`CooperativeExec` above it), and the rows a join probes with are handed
+//! to it by [`PacedExec`]: few enough at a time that it is back for more
+//! within [`AIM`], which is learnt from how long it was the last time, and
+//! with the thread given up once a turn has lasted [`TURN`]. Rows and their
+//! order are as they were; only where one batch ends and the next begins is
+//! not.
+//!
+//! The same rule counts what is handed on by an operator that holds rows
+//! and hands them on once it has them all: a sort, groups, a window. None
+//! of those reads a batch while it hands its rows on, so one above it that
+//! takes them and hands nothing on itself (a window over a sort's rows
+//! takes every one of them first) had the thread until the last: twelve
+//! seconds for 120 million rows in order, measured.
+//!
+//! What is left is a step that is not made of batches. The least a join
+//! can be handed is one row, set against every row held for it, and a row
+//! that meets many times more pairs than the rows before it is worked with
+//! once at the size the rows before it had earned. The first rows of an
+//! order asked for with a large `LIMIT` or `OFFSET` are put in order in one
+//! step, groups are made into columns in one, and so is the table a join
+//! probes. All of these are over rows held in memory, so what questions
+//! may hold bounds them, and a question in one is ended when the step is.
+
+use std::fmt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::error::Result;
+use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::windows::WindowAggExec;
+use datafusion::physical_plan::{ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, ReplaceChildrenOptions};
+use futures::{Stream, StreamExt};
+
+/// How long a join is to be away with the rows it was handed.
+pub const AIM: Duration = Duration::from_millis(1);
+
+/// How long a turn lasts before the thread is given up. Short: the threads
+/// look for what has arrived from the store and for whose time is over
+/// once in 61 turns, so that is how often every other question hears of
+/// either while joins have every thread.
+pub const TURN: Duration = Duration::from_millis(1);
+
+/// The rule: the output counted of each join and of each operator that
+/// hands on rows it holds, and the rows a join probes with paced.
+#[derive(Debug, Default)]
+pub struct PacedJoins;
+
+impl PhysicalOptimizerRule for PacedJoins {
+    fn name(&self) -> &str {
+        "PacedJoins"
+    }
+
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|plan| {
+            // The two that work through pairs without handing anything on. Each probes with its second input.
+            let probes = plan.is::<NestedLoopJoinExec>() || plan.is::<HashJoinExec>();
+            // Those that hand on rows they hold, reading nothing meanwhile.
+            let holds = plan.is::<SortExec>() || plan.is::<AggregateExec>() || plan.is::<WindowAggExec>();
+            if !probes && !holds && !plan.is::<CrossJoinExec>() {
+                return Ok(Transformed::no(plan));
+            }
+            let plan = match probes {
+                true => {
+                    let mut inputs: Vec<Arc<dyn ExecutionPlan>> = plan.children().into_iter().cloned().collect();
+                    if inputs.len() == 2 && !inputs[1].is::<PacedExec>() {
+                        let probe = inputs[1].clone();
+                        inputs[1] = Arc::new(PacedExec::new(probe));
+                    }
+                    plan.replace_children(inputs, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?
+                }
+                false => plan,
+            };
+            Ok(Transformed::yes(Arc::new(CooperativeExec::new(plan))))
+        })
+        .map(|plan| plan.data)
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// Its input's rows, handed on a few at a time: see the module.
+#[derive(Debug)]
+pub struct PacedExec {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+}
+
+impl PacedExec {
+    pub fn new(input: Arc<dyn ExecutionPlan>) -> PacedExec {
+        let properties = input.properties().clone();
+        PacedExec { input, properties }
+    }
+}
+
+impl DisplayAs for PacedExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "PacedExec")
+    }
+}
+
+impl ExecutionPlan for PacedExec {
+    fn name(&self) -> &str {
+        "PacedExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        match children.pop() {
+            Some(input) if children.is_empty() => Ok(Arc::new(PacedExec::new(input))),
+            _ => Err(datafusion::error::DataFusionError::Internal("PacedExec has one input".to_string())),
+        }
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        Ok(Box::pin(Paced::new(self.input.execute(partition, context)?)))
+    }
+}
+
+/// The stream of a [`PacedExec`].
+pub(crate) struct Paced {
+    input: SendableRecordBatchStream,
+    /// What is left of the batch being handed on.
+    left: Option<RecordBatch>,
+    /// How many rows are handed on next.
+    rows: usize,
+    /// When rows were last handed on, until they are asked for again.
+    handed: Option<Instant>,
+    /// When this turn began, as far as is known here.
+    turn: Instant,
+    /// The task has been away since the stream was last asked: a turn begins.
+    away: bool,
+}
+
+impl Paced {
+    pub(crate) fn new(input: SendableRecordBatchStream) -> Paced {
+        // A row at first: nothing is known of the join's other side yet.
+        Paced { input, left: None, rows: 1, handed: None, turn: Instant::now(), away: true }
+    }
+
+    /// How many rows are handed on next, after `rows` took `took`: twice as
+    /// many after a short time, and after a long one as many as would have
+    /// taken [`AIM`].
+    fn learnt(rows: usize, took: Duration) -> usize {
+        if took < AIM / 2 {
+            rows.saturating_mul(2)
+        } else if took > AIM * 2 {
+            ((rows as f64 * AIM.as_secs_f64() / took.as_secs_f64()) as usize).max(1)
+        } else {
+            rows
+        }
+    }
+}
+
+impl Stream for Paced {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let now = Instant::now();
+        if let Some(handed) = this.handed.take() {
+            this.rows = Paced::learnt(this.rows, now.duration_since(handed));
+        }
+        if std::mem::take(&mut this.away) {
+            this.turn = now;
+        } else if now.duration_since(this.turn) >= TURN {
+            // The thread is given up: the task is asked again after the others that wait.
+            this.away = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let batch = match this.left.take() {
+            Some(batch) => batch,
+            None => match this.input.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                Poll::Ready(other) => return Poll::Ready(other),
+                Poll::Pending => {
+                    this.away = true;
+                    return Poll::Pending;
+                }
+            },
+        };
+        let batch = match batch.num_rows() > this.rows {
+            true => {
+                this.left = Some(batch.slice(this.rows, batch.num_rows() - this.rows));
+                batch.slice(0, this.rows)
+            }
+            false => batch,
+        };
+        this.handed = Some(Instant::now());
+        Poll::Ready(Some(Ok(batch)))
+    }
+}
+
+impl RecordBatchStream for Paced {
+    fn schema(&self) -> SchemaRef {
+        self.input.schema()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, Options, Unanswered, Within};
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+
+    fn numbers(from: i64, rows: i64) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(from..from + rows))]).unwrap()
+    }
+
+    #[test]
+    fn how_many_rows_are_handed_on_is_learnt_from_how_long_the_last_took() {
+        assert_eq!(Paced::learnt(1, Duration::from_micros(10)), 2);
+        assert_eq!(Paced::learnt(4096, AIM / 3), 8192);
+        assert_eq!(Paced::learnt(4096, AIM), 4096);
+        assert_eq!(Paced::learnt(8192, AIM * 8), 1024);
+        assert_eq!(Paced::learnt(3, Duration::from_secs(5)), 1);
+        assert_eq!(Paced::learnt(1, Duration::from_secs(5)), 1);
+        assert_eq!(Paced::learnt(usize::MAX, Duration::ZERO), usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn the_rows_are_the_same_in_the_same_order_however_many_are_handed_on_at_a_time() {
+        let batches = vec![numbers(0, 5000), numbers(5000, 0), numbers(5000, 1), numbers(5001, 8192)];
+        let schema = batches[0].schema();
+        let input = RecordBatchStreamAdapter::new(schema.clone(), futures::stream::iter(batches.into_iter().map(Ok)));
+        let mut paced = Paced::new(Box::pin(input));
+        assert_eq!(paced.schema(), schema);
+        let (mut next, mut sizes) = (0i64, Vec::new());
+        while let Some(batch) = paced.next().await {
+            let batch = batch.unwrap();
+            sizes.push(batch.num_rows());
+            for value in batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values() {
+                assert_eq!(*value, next);
+                next += 1;
+            }
+        }
+        assert_eq!(next, 13193);
+        // A row first, then more each time while they are taken at once.
+        assert_eq!(sizes[0], 1);
+        assert!(sizes.iter().any(|rows| *rows > 1000) && sizes.len() < 100, "{sizes:?}");
+    }
+
+    #[test]
+    fn rows_that_take_long_are_handed_on_fewer_at_a_time_and_the_thread_is_given_up() {
+        let schema = numbers(0, 1).schema();
+        let input = RecordBatchStreamAdapter::new(schema, futures::stream::iter((0..4).map(|batch| Ok(numbers(batch * 8192, 8192)))));
+        let mut paced = Paced::new(Box::pin(input));
+        // Asked by hand, to see each time the thread is given up.
+        let (mut sizes, mut given_up, mut rows) = (Vec::new(), 0, 0);
+        let nobody = futures::task::noop_waker();
+        let mut asked = Context::from_waker(&nobody);
+        loop {
+            match Pin::new(&mut paced).poll_next(&mut asked) {
+                Poll::Ready(Some(batch)) => {
+                    let batch = batch.unwrap();
+                    rows += batch.num_rows();
+                    sizes.push(batch.num_rows());
+                    // Each row costs 20 microseconds once there are a few of them.
+                    if batch.num_rows() >= 64 {
+                        std::thread::sleep(Duration::from_micros(20) * batch.num_rows() as u32);
+                    }
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => given_up += 1,
+            }
+        }
+        assert_eq!(rows, 4 * 8192);
+        // Fifty rows take the millisecond: never many times more at once.
+        assert!(sizes.iter().all(|rows| *rows <= 512), "{sizes:?}");
+        assert!(sizes.iter().filter(|rows| **rows >= 32).count() > sizes.len() / 2, "{sizes:?}");
+        // 32,768 rows at 20 microseconds are 650 ms: a turn each millisecond or so, and none without rows handed on.
+        assert!((100..=sizes.len()).contains(&given_up), "{given_up} in {sizes:?}");
+    }
+
+    fn engine() -> Engine {
+        Engine::with_catalog(&[], &Options::default(), None).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joins_are_planned_paced_and_answer_as_before() {
+        let engine = engine();
+        // By a condition alone; by a column and a condition; with no condition.
+        let by_condition = "select count(*) as n from generate_series(1, 300) a join generate_series(1, 5000) b on a.value + b.value < 100";
+        let by_column = "select count(*) as n from generate_series(1, 3000) a join generate_series(1, 5000) b on a.value % 10 = b.value % 10 and a.value + b.value < 100";
+        let crossed = "select sum(a.value + b.value) as n from generate_series(1, 300) a cross join generate_series(1, 5000) b";
+        for (sql, join, n) in [(by_condition, "NestedLoopJoinExec", 4851u64), (by_column, "HashJoinExec", 481), (crossed, "CrossJoinExec", 3_976_500_000)] {
+            let plan = engine.explain(sql).await.unwrap();
+            let lines: Vec<&str> = plan.lines().map(str::trim).collect();
+            let at = lines.iter().position(|line| line.starts_with(join)).unwrap_or_else(|| panic!("no {join} in {plan}"));
+            assert!(lines[at - 1].starts_with("CooperativeExec"), "{plan}");
+            assert_eq!(lines.iter().filter(|line| line.starts_with("PacedExec")).count(), usize::from(join != "CrossJoinExec"), "{plan}");
+            let answer = engine.run(sql).await.unwrap().to_json().unwrap();
+            assert!(answer.contains(&format!(r#""n":{n}"#)), "{sql}: {answer}");
+        }
+        // A question with no join has no rows paced.
+        let plain = engine.explain("select value % 7 as m, count(*) as n from generate_series(1, 300) group by 1 order by 1").await.unwrap();
+        assert!(!plain.contains("PacedExec"), "{plain}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_hands_on_rows_it_holds_is_counted_and_answers_as_before() {
+        let engine = engine();
+        // Groups, put in order, and a sum over the whole of each of two windows of rows in order.
+        let grouped = "select value % 7 as m, count(*) as n from generate_series(1, 300) group by 1 order by 2 desc, 1 limit 1";
+        let windowed = "select max(s) as n from (select sum(value) over (partition by value % 2 order by value % 5 rows between unbounded preceding and unbounded following) as s from generate_series(1, 300))";
+        for (sql, holders, answer) in [(grouped, &["AggregateExec", "SortExec"][..], r#"{"m":1,"n":43}"#), (windowed, &["SortExec", "WindowAggExec", "AggregateExec"][..], r#"{"n":22650}"#)] {
+            let plan = engine.explain(sql).await.unwrap();
+            let lines: Vec<&str> = plan.lines().map(str::trim).collect();
+            for holder in holders {
+                let at: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| line.starts_with(holder)).map(|(at, _)| at).collect();
+                assert!(!at.is_empty() && at.iter().all(|at| lines[at - 1].starts_with("CooperativeExec")), "{holder} in {plan}");
+            }
+            let said = engine.run(sql).await.unwrap().to_json().unwrap();
+            assert!(said.contains(answer), "{sql}: {said}");
+        }
+    }
+
+    /// The tasks alive on this runtime, the one that asks among them.
+    fn tasks() -> usize {
+        tokio::runtime::Handle::current().metrics().num_alive_tasks()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_that_hands_nothing_on_is_ended_when_its_limit_passes() {
+        let engine = Arc::new(engine());
+        let before = tasks();
+        // Forty thousand million pairs, of which none passes: minutes on two threads.
+        for sql in [
+            "select count(*) as n from generate_series(1, 20000) a join generate_series(1, 2000000) b on a.value + b.value < 0",
+            "select count(*) as n from generate_series(1, 200000) a join generate_series(1, 200000) b on a.value % 2 = b.value % 2 and a.value + b.value < 0",
+        ] {
+            let began = Instant::now();
+            let asked = {
+                let (engine, sql) = (engine.clone(), sql.to_string());
+                tokio::spawn(async move { engine.run_within(&sql, Within { time: Some(Duration::from_millis(400)), rows: None }).await })
+            };
+            let told = tokio::time::timeout(Duration::from_secs(20), asked).await.expect("told within 20 s").unwrap();
+            assert!(matches!(told, Err(Unanswered::Time(_))), "{sql}: {:?}", told.map(|_| ()));
+            let told_after = began.elapsed();
+            assert!(told_after < Duration::from_millis(1400), "{sql}: told after {told_after:?}");
+            // And its tasks are gone, the threads with them.
+            while tasks() > before {
+                assert!(began.elapsed() < told_after + Duration::from_secs(1), "{sql}: {} tasks more than before, {:?} after the limit was told", tasks() - before, began.elapsed() - told_after);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+}
