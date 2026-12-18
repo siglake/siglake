@@ -26,11 +26,22 @@
 //! their numbers whatever order the JSON has them in, and a field that
 //! holds its default (0, false, an empty string) is left out, both as a
 //! protobuf encoder does it.
+//!
+//! Rewriting a request's JSON costs a server as much as what it then does
+//! with the rows, or more, so it is kept spare. The request's protobuf is
+//! written into one buffer: a message goes straight after the
+//! room left for its length, which is as many bytes as the last message of
+//! its kind took, and is moved only when it takes more or fewer. A key is
+//! compared with names made when the program was compiled. The order of a
+//! message's fields is looked at only where a key came out of it. And the
+//! body is checked to be UTF-8 once, whole, where the JSON reader would
+//! check each string.
 
 use crate::batch::Signal;
-use crate::pb::{put_bytes, put_fixed32, put_fixed64, put_varint, put_varint_field, Reader, Value};
+use crate::pb::{put_bytes, put_fixed32, put_fixed64, put_tag, put_varint, put_varint_field, varint_len, Reader, Value};
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// What a field holds, as its .proto file says it.
 #[derive(Clone, Copy)]
@@ -94,55 +105,72 @@ impl Rep {
 struct Field {
     /// The name the .proto file has, from which the JSON name follows.
     name: &'static str,
+    /// The name in lowerCamelCase, as OTLP writes a key, and how long it is.
+    camel: ([u8; NAME], u8),
     number: u32,
     kind: Kind,
     rep: Rep,
 }
 
+impl Field {
+    fn camel(&self) -> &[u8] {
+        &self.camel.0[..usize::from(self.camel.1)]
+    }
+}
+
 struct Message {
+    /// How many bytes the length of the last message of this kind took: the
+    /// room left for the next one's. It is a guess and no more, so that
+    /// threads which write it over each other do no harm.
+    room: AtomicU8,
     fields: &'static [Field],
 }
 
 impl Message {
+    /// The field a JSON key says: by its lowerCamelCase name, as OTLP
+    /// writes it, or by the name the .proto file has.
     fn field(&'static self, key: &str) -> Option<&'static Field> {
-        self.fields.iter().find(|field| same(key, field.name))
+        let key = key.as_bytes();
+        self.fields.iter().find(|field| key == field.camel() || key == field.name.as_bytes())
     }
 }
 
-/// Whether a JSON key says a field: by its lowerCamelCase name, as OTLP
-/// writes it, or by the name the .proto file has.
-fn same(key: &str, name: &str) -> bool {
-    if key == name {
-        return true;
-    }
-    let mut key = key.bytes();
-    let mut upper = false;
-    for c in name.bytes() {
+/// More letters than any field's name has. A longer name does not compile.
+const NAME: usize = 32;
+
+/// A field's name in lowerCamelCase: each underscore gone and the letter
+/// after it a capital.
+const fn camel(name: &str) -> ([u8; NAME], u8) {
+    let name = name.as_bytes();
+    let mut out = [0u8; NAME];
+    let (mut at, mut len, mut upper) = (0, 0, false);
+    while at < name.len() {
+        let c = name[at];
+        at += 1;
         if c == b'_' {
             upper = true;
             continue;
         }
-        let want = if upper { c.to_ascii_uppercase() } else { c };
+        out[len] = if upper { c.to_ascii_uppercase() } else { c };
         upper = false;
-        if key.next() != Some(want) {
-            return false;
-        }
+        len += 1;
     }
-    key.next().is_none()
+    (out, len as u8)
 }
 
 macro_rules! field {
     ($name:literal, $number:literal, $kind:expr) => {
-        Field { name: $name, number: $number, kind: $kind, rep: Rep::One }
+        Field { name: $name, camel: camel($name), number: $number, kind: $kind, rep: Rep::One }
     };
     ($name:literal, $number:literal, $kind:expr, $rep:ident) => {
-        Field { name: $name, number: $number, kind: $kind, rep: Rep::$rep }
+        Field { name: $name, camel: camel($name), number: $number, kind: $kind, rep: Rep::$rep }
     };
 }
 
 // opentelemetry/proto/common/v1/common.proto and resource/v1/resource.proto
 
 static ANY_VALUE: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("string_value", 1, Kind::Str, Set),
         field!("bool_value", 2, Kind::Bool, Set),
@@ -153,10 +181,11 @@ static ANY_VALUE: Message = Message {
         field!("bytes_value", 7, Kind::Base64, Set),
     ],
 };
-static ARRAY_VALUE: Message = Message { fields: &[field!("values", 1, Kind::Message(&ANY_VALUE), Many)] };
-static KEY_VALUE_LIST: Message = Message { fields: &[field!("values", 1, Kind::Message(&KEY_VALUE), Many)] };
-static KEY_VALUE: Message = Message { fields: &[field!("key", 1, Kind::Str), field!("value", 2, Kind::Message(&ANY_VALUE))] };
+static ARRAY_VALUE: Message = Message { room: AtomicU8::new(1), fields: &[field!("values", 1, Kind::Message(&ANY_VALUE), Many)] };
+static KEY_VALUE_LIST: Message = Message { room: AtomicU8::new(1), fields: &[field!("values", 1, Kind::Message(&KEY_VALUE), Many)] };
+static KEY_VALUE: Message = Message { room: AtomicU8::new(1), fields: &[field!("key", 1, Kind::Str), field!("value", 2, Kind::Message(&ANY_VALUE))] };
 static SCOPE: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("name", 1, Kind::Str),
         field!("version", 2, Kind::Str),
@@ -165,7 +194,7 @@ static SCOPE: Message = Message {
     ],
 };
 static RESOURCE: Message =
-    Message { fields: &[field!("attributes", 1, Kind::Message(&KEY_VALUE), Many), field!("dropped_attributes_count", 2, Kind::Uint32)] };
+    Message { room: AtomicU8::new(1), fields: &[field!("attributes", 1, Kind::Message(&KEY_VALUE), Many), field!("dropped_attributes_count", 2, Kind::Uint32)] };
 
 // opentelemetry/proto/logs/v1/logs.proto
 
@@ -197,6 +226,7 @@ static SEVERITY_NUMBER: [(&str, u64); 25] = [
     ("SEVERITY_NUMBER_FATAL4", 24),
 ];
 static LOG_RECORD: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("time_unix_nano", 1, Kind::Fixed64),
         field!("severity_number", 2, Kind::Enum(&SEVERITY_NUMBER)),
@@ -212,12 +242,14 @@ static LOG_RECORD: Message = Message {
     ],
 };
 static SCOPE_LOGS: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[field!("scope", 1, Kind::Message(&SCOPE)), field!("log_records", 2, Kind::Message(&LOG_RECORD), Many), field!("schema_url", 3, Kind::Str)],
 };
 static RESOURCE_LOGS: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[field!("resource", 1, Kind::Message(&RESOURCE)), field!("scope_logs", 2, Kind::Message(&SCOPE_LOGS), Many), field!("schema_url", 3, Kind::Str)],
 };
-static LOGS_REQUEST: Message = Message { fields: &[field!("resource_logs", 1, Kind::Message(&RESOURCE_LOGS), Many)] };
+static LOGS_REQUEST: Message = Message { room: AtomicU8::new(1), fields: &[field!("resource_logs", 1, Kind::Message(&RESOURCE_LOGS), Many)] };
 
 // opentelemetry/proto/trace/v1/trace.proto
 
@@ -230,8 +262,9 @@ static SPAN_KIND: [(&str, u64); 6] = [
     ("SPAN_KIND_CONSUMER", 5),
 ];
 static STATUS_CODE: [(&str, u64); 3] = [("STATUS_CODE_UNSET", 0), ("STATUS_CODE_OK", 1), ("STATUS_CODE_ERROR", 2)];
-static SPAN_STATUS: Message = Message { fields: &[field!("message", 2, Kind::Str), field!("code", 3, Kind::Enum(&STATUS_CODE))] };
+static SPAN_STATUS: Message = Message { room: AtomicU8::new(1), fields: &[field!("message", 2, Kind::Str), field!("code", 3, Kind::Enum(&STATUS_CODE))] };
 static SPAN_EVENT: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("time_unix_nano", 1, Kind::Fixed64),
         field!("name", 2, Kind::Str),
@@ -240,6 +273,7 @@ static SPAN_EVENT: Message = Message {
     ],
 };
 static SPAN_LINK: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("trace_id", 1, Kind::Hex),
         field!("span_id", 2, Kind::Hex),
@@ -250,6 +284,7 @@ static SPAN_LINK: Message = Message {
     ],
 };
 static SPAN: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("trace_id", 1, Kind::Hex),
         field!("span_id", 2, Kind::Hex),
@@ -270,17 +305,19 @@ static SPAN: Message = Message {
     ],
 };
 static SCOPE_SPANS: Message =
-    Message { fields: &[field!("scope", 1, Kind::Message(&SCOPE)), field!("spans", 2, Kind::Message(&SPAN), Many), field!("schema_url", 3, Kind::Str)] };
+    Message { room: AtomicU8::new(1), fields: &[field!("scope", 1, Kind::Message(&SCOPE)), field!("spans", 2, Kind::Message(&SPAN), Many), field!("schema_url", 3, Kind::Str)] };
 static RESOURCE_SPANS: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[field!("resource", 1, Kind::Message(&RESOURCE)), field!("scope_spans", 2, Kind::Message(&SCOPE_SPANS), Many), field!("schema_url", 3, Kind::Str)],
 };
-static TRACES_REQUEST: Message = Message { fields: &[field!("resource_spans", 1, Kind::Message(&RESOURCE_SPANS), Many)] };
+static TRACES_REQUEST: Message = Message { room: AtomicU8::new(1), fields: &[field!("resource_spans", 1, Kind::Message(&RESOURCE_SPANS), Many)] };
 
 // opentelemetry/proto/metrics/v1/metrics.proto
 
 static AGGREGATION_TEMPORALITY: [(&str, u64); 3] =
     [("AGGREGATION_TEMPORALITY_UNSPECIFIED", 0), ("AGGREGATION_TEMPORALITY_DELTA", 1), ("AGGREGATION_TEMPORALITY_CUMULATIVE", 2)];
 static EXEMPLAR: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("time_unix_nano", 2, Kind::Fixed64),
         field!("as_double", 3, Kind::Double, Set),
@@ -291,6 +328,7 @@ static EXEMPLAR: Message = Message {
     ],
 };
 static NUMBER_POINT: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("start_time_unix_nano", 2, Kind::Fixed64),
         field!("time_unix_nano", 3, Kind::Fixed64),
@@ -302,6 +340,7 @@ static NUMBER_POINT: Message = Message {
     ],
 };
 static HISTOGRAM_POINT: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("start_time_unix_nano", 2, Kind::Fixed64),
         field!("time_unix_nano", 3, Kind::Fixed64),
@@ -316,8 +355,9 @@ static HISTOGRAM_POINT: Message = Message {
         field!("max", 12, Kind::Double, Set),
     ],
 };
-static BUCKETS: Message = Message { fields: &[field!("offset", 1, Kind::Sint32), field!("bucket_counts", 2, Kind::Uint64, Packed)] };
+static BUCKETS: Message = Message { room: AtomicU8::new(1), fields: &[field!("offset", 1, Kind::Sint32), field!("bucket_counts", 2, Kind::Uint64, Packed)] };
 static EXPONENTIAL_POINT: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("attributes", 1, Kind::Message(&KEY_VALUE), Many),
         field!("start_time_unix_nano", 2, Kind::Fixed64),
@@ -335,8 +375,9 @@ static EXPONENTIAL_POINT: Message = Message {
         field!("zero_threshold", 14, Kind::Double),
     ],
 };
-static QUANTILE: Message = Message { fields: &[field!("quantile", 1, Kind::Double), field!("value", 2, Kind::Double)] };
+static QUANTILE: Message = Message { room: AtomicU8::new(1), fields: &[field!("quantile", 1, Kind::Double), field!("value", 2, Kind::Double)] };
 static SUMMARY_POINT: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("start_time_unix_nano", 2, Kind::Fixed64),
         field!("time_unix_nano", 3, Kind::Fixed64),
@@ -347,8 +388,9 @@ static SUMMARY_POINT: Message = Message {
         field!("flags", 8, Kind::Uint32),
     ],
 };
-static GAUGE: Message = Message { fields: &[field!("data_points", 1, Kind::Message(&NUMBER_POINT), Many)] };
+static GAUGE: Message = Message { room: AtomicU8::new(1), fields: &[field!("data_points", 1, Kind::Message(&NUMBER_POINT), Many)] };
 static SUM: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("data_points", 1, Kind::Message(&NUMBER_POINT), Many),
         field!("aggregation_temporality", 2, Kind::Enum(&AGGREGATION_TEMPORALITY)),
@@ -356,13 +398,16 @@ static SUM: Message = Message {
     ],
 };
 static HISTOGRAM: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[field!("data_points", 1, Kind::Message(&HISTOGRAM_POINT), Many), field!("aggregation_temporality", 2, Kind::Enum(&AGGREGATION_TEMPORALITY))],
 };
 static EXPONENTIAL_HISTOGRAM: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[field!("data_points", 1, Kind::Message(&EXPONENTIAL_POINT), Many), field!("aggregation_temporality", 2, Kind::Enum(&AGGREGATION_TEMPORALITY))],
 };
-static SUMMARY: Message = Message { fields: &[field!("data_points", 1, Kind::Message(&SUMMARY_POINT), Many)] };
+static SUMMARY: Message = Message { room: AtomicU8::new(1), fields: &[field!("data_points", 1, Kind::Message(&SUMMARY_POINT), Many)] };
 static METRIC: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[
         field!("name", 1, Kind::Str),
         field!("description", 2, Kind::Str),
@@ -376,11 +421,12 @@ static METRIC: Message = Message {
     ],
 };
 static SCOPE_METRICS: Message =
-    Message { fields: &[field!("scope", 1, Kind::Message(&SCOPE)), field!("metrics", 2, Kind::Message(&METRIC), Many), field!("schema_url", 3, Kind::Str)] };
+    Message { room: AtomicU8::new(1), fields: &[field!("scope", 1, Kind::Message(&SCOPE)), field!("metrics", 2, Kind::Message(&METRIC), Many), field!("schema_url", 3, Kind::Str)] };
 static RESOURCE_METRICS: Message = Message {
+    room: AtomicU8::new(1),
     fields: &[field!("resource", 1, Kind::Message(&RESOURCE)), field!("scope_metrics", 2, Kind::Message(&SCOPE_METRICS), Many), field!("schema_url", 3, Kind::Str)],
 };
-static METRICS_REQUEST: Message = Message { fields: &[field!("resource_metrics", 1, Kind::Message(&RESOURCE_METRICS), Many)] };
+static METRICS_REQUEST: Message = Message { room: AtomicU8::new(1), fields: &[field!("resource_metrics", 1, Kind::Message(&RESOURCE_METRICS), Many)] };
 
 /// An export request of one kind of telemetry, sent as JSON, as the
 /// protobuf it is. An error says what is wrong with the JSON and where, in
@@ -393,10 +439,20 @@ pub fn to_protobuf(signal: Signal, json: &[u8]) -> Result<Vec<u8>, String> {
     };
     // The protobuf of a request is shorter than its JSON.
     let mut out = Vec::with_capacity(json.len() / 2);
-    let mut json = serde_json::Deserializer::from_slice(json);
-    Whole { message: request, out: &mut out }.deserialize(&mut json).map_err(|err| err.to_string())?;
-    json.end().map_err(|err| err.to_string())?;
+    // A body that is UTF-8 throughout, as JSON is, is read as text, and its
+    // strings are not each checked again. One that is not is read as
+    // before, which says where it is wrong, or takes it where the bytes
+    // that are no text are in a value that is passed over.
+    match std::str::from_utf8(json) {
+        Ok(text) => whole(request, serde_json::Deserializer::from_str(text), &mut out)?,
+        Err(_) => whole(request, serde_json::Deserializer::from_slice(json), &mut out)?,
+    }
     Ok(out)
+}
+
+fn whole<'de, R: serde_json::de::Read<'de>>(request: &'static Message, mut json: serde_json::Deserializer<R>, out: &mut Vec<u8>) -> Result<(), String> {
+    Whole { message: request, out }.deserialize(&mut json).map_err(|err| err.to_string())?;
+    json.end().map_err(|err| err.to_string())
 }
 
 /// The request itself: an object.
@@ -452,8 +508,9 @@ impl<'de> Visitor<'de> for Key {
 /// order of their numbers.
 fn message<'de, A: MapAccess<'de>>(message: &'static Message, mut map: A, out: &mut Vec<u8>) -> Result<(), A::Error> {
     let start = out.len();
-    // Each field as it was written: its number and where its bytes are.
-    let mut written: Vec<(u32, usize, usize)> = Vec::new();
+    // The number of the field written last, and whether every field so far
+    // came after one of a number no greater.
+    let (mut last, mut ordered) = (0, true);
     while let Some(field) = map.next_key_seed(Key(message))? {
         let Some(field) = field else {
             map.next_value::<IgnoredAny>()?;
@@ -462,20 +519,62 @@ fn message<'de, A: MapAccess<'de>>(message: &'static Message, mut map: A, out: &
         let from = out.len();
         map.next_value_seed(Slot { field, out: &mut *out, element: false })?;
         if out.len() > from {
-            written.push((field.number, from, out.len()));
+            ordered &= field.number >= last;
+            last = field.number;
         }
     }
     // JSON written by an OTLP encoder has its keys in the fields' order, or
     // nearly; what is not is put in order here.
-    if written.windows(2).any(|pair| pair[0].0 > pair[1].0) {
-        written.sort_by_key(|part| part.0);
-        let body = out[start..].to_vec();
-        out.truncate(start);
-        for (_, from, to) in written {
-            out.extend_from_slice(&body[from - start..to - start]);
-        }
+    if !ordered {
+        put_in_order(out, start);
     }
     Ok(())
+}
+
+/// The fields of the message written from `start` on, put in the order of
+/// their numbers, those of one number in the order they came in.
+#[cold]
+fn put_in_order(out: &mut Vec<u8>, start: usize) {
+    let body = out[start..].to_vec();
+    // Each field as it was written: its number and where its bytes are.
+    let mut written: Vec<(u32, usize, usize)> = Vec::new();
+    let mut reader = Reader::new(&body);
+    loop {
+        let from = reader.position();
+        match reader.next() {
+            Ok(Some((number, _))) => written.push((number, from, reader.position())),
+            Ok(None) => break,
+            // What was written here is protobuf.
+            Err(_) => return,
+        }
+    }
+    written.sort_by_key(|part| part.0);
+    out.truncate(start);
+    for (_, from, to) in written {
+        out.extend_from_slice(&body[from..to]);
+    }
+}
+
+/// Write the length of what was written to `out` after the `room` bytes
+/// left for it at `at`, and say how many bytes the length took. What was
+/// written is moved where that is more or fewer than the room.
+fn put_length(out: &mut Vec<u8>, at: usize, room: usize) -> usize {
+    let len = out.len() - at - room;
+    let took = varint_len(len as u64);
+    if took != room {
+        if took > room {
+            out.resize(out.len() + took - room, 0);
+        }
+        out.copy_within(at + room..at + room + len, at + took);
+        out.truncate(at + took + len);
+    }
+    let mut left = len as u64;
+    for byte in &mut out[at..at + took - 1] {
+        *byte = (left as u8) | 0x80;
+        left >>= 7;
+    }
+    out[at + took - 1] = left as u8;
+    took
 }
 
 /// The value of a field, or with `element` one value of a repeated field.
@@ -555,10 +654,18 @@ impl<'de> Visitor<'de> for Slot<'_> {
             while seq.next_element_seed(Slot { field, out: &mut *out, element: true })?.is_some() {}
             return Ok(());
         }
-        let mut values = Vec::new();
-        while seq.next_element_seed(Slot { field, out: &mut values, element: true })?.is_some() {}
-        if !values.is_empty() {
-            put_bytes(out, field.number, &values);
+        // The numbers together, after their length; none, and the field is
+        // left out.
+        let start = out.len();
+        put_tag(out, field.number, 2);
+        let at = out.len();
+        out.push(0);
+        while seq.next_element_seed(Slot { field, out: &mut *out, element: true })?.is_some() {}
+        match out.len() == at + 1 {
+            true => out.truncate(start),
+            false => {
+                put_length(out, at, 1);
+            }
         }
         Ok(())
     }
@@ -571,11 +678,20 @@ impl<'de> Visitor<'de> for Slot<'_> {
         if !self.element && field.rep.many() {
             return Err(de::Error::custom(format!("{} is a list", field.name)));
         }
-        // A message is written after its length, so it is written apart
-        // first. An empty one is still written: it says that it is there.
-        let mut body = Vec::new();
-        message(inner, map, &mut body)?;
-        put_bytes(self.out, field.number, &body);
+        // A message is written after its length, which is not known until
+        // it is written: room is left for it, as much as the last message
+        // of this kind took. An empty one is still written: it says that
+        // it is there.
+        let out = self.out;
+        put_tag(out, field.number, 2);
+        let at = out.len();
+        let room = usize::from(inner.room.load(Ordering::Relaxed)).clamp(1, 10);
+        out.extend_from_slice(&[0; 10][..room]);
+        message(inner, map, out)?;
+        let took = put_length(out, at, room);
+        if took != room {
+            inner.room.store(took as u8, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -614,20 +730,43 @@ fn double(token: &Token<'_>) -> Option<f64> {
     }
 }
 
-fn hex(s: &str) -> Option<Vec<u8>> {
-    fn digit(c: u8) -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
+/// What each byte is worth as a hexadecimal digit, in either case; 255 for
+/// one that is none.
+const HEX: [u8; 256] = {
+    let mut worth = [255u8; 256];
+    let mut c = 0;
+    while c < 256 {
+        worth[c] = match c as u8 {
+            b'0'..=b'9' => c as u8 - b'0',
+            b'a'..=b'f' => c as u8 - b'a' + 10,
+            b'A'..=b'F' => c as u8 - b'A' + 10,
+            _ => 255,
+        };
+        c += 1;
     }
+    worth
+};
+
+/// The bytes a string of hexadecimal digits says, written to `out` as the
+/// field `number`: an id, which is 8 or 16 bytes where it is rightly made.
+/// None where the string is not pairs of such digits; `out` is then of no
+/// use, as it is after any error.
+fn put_hex(out: &mut Vec<u8>, number: u32, s: &str) -> Option<()> {
     let s = s.as_bytes();
     if s.len() % 2 != 0 {
         return None;
     }
-    s.chunks_exact(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
+    put_tag(out, number, 2);
+    put_varint(out, (s.len() / 2) as u64);
+    out.reserve(s.len() / 2);
+    for pair in s.chunks_exact(2) {
+        let (high, low) = (HEX[usize::from(pair[0])], HEX[usize::from(pair[1])]);
+        if (high | low) > 15 {
+            return None;
+        }
+        out.push(high << 4 | low);
+    }
+    Some(())
 }
 
 /// Base64 as protobuf's JSON takes it: either alphabet, padded or not.
@@ -719,14 +858,16 @@ fn write(field: &Field, element: bool, out: &mut Vec<u8>, token: Token<'_>) -> R
                 false => {}
             }
         }
-        Kind::Hex | Kind::Base64 => {
+        Kind::Hex => {
             let Token::Str(s) = token else { return Err(wrong()) };
-            let bytes = match field.kind {
-                Kind::Hex => hex(s),
-                _ => base64(s),
-            }
-            .ok_or_else(wrong)?;
             // An id that is not there is written by some as an empty string.
+            if kept || !s.is_empty() {
+                put_hex(out, number, s).ok_or_else(wrong)?;
+            }
+        }
+        Kind::Base64 => {
+            let Token::Str(s) = token else { return Err(wrong()) };
+            let bytes = base64(s).ok_or_else(wrong)?;
             if kept || !bytes.is_empty() {
                 put_bytes(out, number, &bytes);
             }
@@ -1534,22 +1675,145 @@ mod tests {
 
     #[test]
     fn a_key_is_the_fields_name_either_way() {
-        assert!(same("timeUnixNano", "time_unix_nano"));
-        assert!(same("time_unix_nano", "time_unix_nano"));
-        assert!(same("body", "body"));
-        assert!(!same("timeunixnano", "time_unix_nano"));
-        assert!(!same("TimeUnixNano", "time_unix_nano"));
-        assert!(!same("timeUnixNanos", "time_unix_nano"));
-        assert!(!same("timeUnix", "time_unix_nano"));
-        assert!(!same("", "body"));
+        let named = |key: &str| LOG_RECORD.field(key).map(|field| field.name);
+        assert_eq!(named("timeUnixNano"), Some("time_unix_nano"));
+        assert_eq!(named("time_unix_nano"), Some("time_unix_nano"));
+        assert_eq!(named("droppedAttributesCount"), Some("dropped_attributes_count"));
+        assert_eq!(named("body"), Some("body"));
+        for none in ["timeunixnano", "TimeUnixNano", "timeUnixNanos", "timeUnix", "time_unixNano", "timeUnix_nano", "", "Body", "bod", "body\0"] {
+            assert_eq!(named(none), None, "{none:?}");
+        }
+        // Every field of every message is found by both of its names, and
+        // by no other field's.
+        let mut messages: Vec<&'static Message> = vec![&LOGS_REQUEST, &TRACES_REQUEST, &METRICS_REQUEST];
+        let (mut at, mut fields) = (0, 0);
+        while at < messages.len() {
+            let message = messages[at];
+            at += 1;
+            for field in message.fields {
+                let camel = std::str::from_utf8(field.camel()).unwrap();
+                assert!(!camel.contains('_') && camel.len() == field.name.len() - field.name.matches('_').count(), "{camel}");
+                for key in [camel, field.name] {
+                    assert_eq!(message.field(key).map(|found| found.number), Some(field.number), "{key}");
+                }
+                fields += 1;
+                if let Kind::Message(inner) = field.kind {
+                    if !messages.iter().any(|known| std::ptr::eq(*known, inner)) {
+                        messages.push(inner);
+                    }
+                }
+            }
+        }
+        assert!(messages.len() >= 33 && fields >= 144, "{} messages, {fields} fields", messages.len());
+    }
+
+    /// A message is written after the room left for its length, which is
+    /// what the last message of its kind took: here each kind's lengths go
+    /// from one byte to two, three and four and back, and what is written
+    /// is the reference encoder's to the byte each time.
+    #[test]
+    fn a_length_of_any_size_after_any_other() {
+        let sizes = [0, 1, 100, 127, 128, 129, 5, 16_383, 16_384, 3, 300, 2_097_151, 2_097_152, 0, 70_000, 127, 128];
+        let record = |size: usize| LogRecord {
+            time_unix_nano: 7,
+            body: any(any_value::Value::StringValue("b".repeat(size))),
+            attributes: vec![text("k", &"v".repeat(size)), kv("list", any_value::Value::ArrayValue(ArrayValue { values: vec![any(any_value::Value::StringValue("a".repeat(size))).unwrap()] }))],
+            ..Default::default()
+        };
+        // Each size alone, so that the request's own messages change their
+        // lengths with it, and then all in one request.
+        let mut requests: Vec<ExportLogsServiceRequest> = sizes
+            .iter()
+            .map(|size| ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs { resource: resource(), scope_logs: vec![ScopeLogs { scope: scope(), log_records: vec![record(*size)], ..Default::default() }], ..Default::default() }],
+            })
+            .collect();
+        requests.push(ExportLogsServiceRequest {
+            resource_logs: sizes
+                .iter()
+                .map(|size| ResourceLogs { resource: None, scope_logs: vec![ScopeLogs { scope: None, log_records: vec![record(*size), record(1)], ..Default::default() }], ..Default::default() })
+                .collect(),
+        });
+        for _ in 0..2 {
+            for request in &requests {
+                let bytes = to_protobuf(Signal::Logs, &serde_json::to_vec(request).unwrap()).unwrap();
+                assert!(bytes == request.encode_to_vec(), "a request of {} bytes is not the reference encoder's", bytes.len());
+            }
+        }
+        // Packed numbers, which have a length too: none, a few, and more
+        // than 127 bytes of them.
+        for counts in [0usize, 1, 15, 16, 17, 400, 2] {
+            let point = HistogramDataPoint { time_unix_nano: 9, count: 3, bucket_counts: (0..counts as u64).map(|n| n * 1_000_003).collect(), explicit_bounds: (0..counts).map(|n| n as f64 + 0.5).collect(), ..Default::default() };
+            let metric = Metric { name: "h".into(), data: Some(Data::Histogram(Histogram { data_points: vec![point], aggregation_temporality: 2 })), ..Default::default() };
+            let request = ExportMetricsServiceRequest { resource_metrics: vec![ResourceMetrics { scope_metrics: vec![ScopeMetrics { metrics: vec![metric], ..Default::default() }], ..Default::default() }] };
+            let bytes = to_protobuf(Signal::Metrics, &serde_json::to_vec(&request).unwrap()).unwrap();
+            assert_eq!(ExportMetricsServiceRequest::decode(&bytes[..]).unwrap(), request, "{counts} buckets");
+        }
+    }
+
+    /// Keys out of the order of their fields, at every depth and with a
+    /// field that comes twice: the fields are put in order, those of one
+    /// number as they came.
+    #[test]
+    fn fields_out_of_order_at_any_depth() {
+        let json = r#"{"resourceLogs": [
+          {"schemaUrl": "u", "scopeLogs": [
+            {"schemaUrl": "s", "logRecords": [
+              {"eventName": "e", "attributes": [{"value": {"stringValue": "1"}, "key": "a"}], "body": {"stringValue": "x"}, "timeUnixNano": "5",
+               "attributes": [{"key": "b", "value": {"kvlistValue": {"values": [{"value": {"intValue": "2"}, "key": "c"}]}}}]},
+              {"timeUnixNano": "6", "body": {"stringValue": "in order"}}
+            ], "scope": {"version": "2", "name": "lib"}}
+          ], "resource": {"droppedAttributesCount": 1, "attributes": [{"key": "service.name", "value": {"stringValue": "cart"}}]}}
+        ]}"#;
+        let record = LogRecord {
+            time_unix_nano: 5,
+            body: any(any_value::Value::StringValue("x".into())),
+            attributes: vec![text("a", "1"), kv("b", any_value::Value::KvlistValue(KeyValueList { values: vec![kv("c", any_value::Value::IntValue(2))] }))],
+            event_name: "e".into(),
+            ..Default::default()
+        };
+        let second = LogRecord { time_unix_nano: 6, body: any(any_value::Value::StringValue("in order".into())), ..Default::default() };
+        let request = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource { attributes: vec![text("service.name", "cart")], dropped_attributes_count: 1, ..Default::default() }),
+                scope_logs: vec![ScopeLogs { scope: Some(InstrumentationScope { name: "lib".into(), version: "2".into(), ..Default::default() }), log_records: vec![record, second], schema_url: "s".into() }],
+                schema_url: "u".into(),
+            }],
+        };
+        assert_eq!(to_protobuf(Signal::Logs, json.as_bytes()).unwrap(), request.encode_to_vec());
+    }
+
+    /// A body that is not UTF-8: where the bytes are in a string that is
+    /// kept, it is refused and the place is said; where they are in the
+    /// value of a key that names no field, the request is taken, as it was
+    /// before the body was checked whole.
+    #[test]
+    fn a_body_that_is_not_utf8() {
+        let mut kept = br#"{"resourceLogs": [{"schemaUrl": "ab"}]}"#.to_vec();
+        let at = kept.windows(4).position(|four| four == b"\"ab\"").unwrap();
+        kept[at + 1] = 0xff;
+        let said = to_protobuf(Signal::Logs, &kept).unwrap_err();
+        assert!(said.contains("line 1"), "{said}");
+        let mut passed = br#"{"resourceLogs": [{"later": "ab", "schemaUrl": "u"}]}"#.to_vec();
+        let at = passed.windows(4).position(|four| four == b"\"ab\"").unwrap();
+        passed[at + 1] = 0xff;
+        let request = ExportLogsServiceRequest { resource_logs: vec![ResourceLogs { schema_url: "u".into(), ..Default::default() }] };
+        assert_eq!(to_protobuf(Signal::Logs, &passed).unwrap(), request.encode_to_vec());
     }
 
     #[test]
     fn bytes_from_their_two_writings() {
-        assert_eq!(hex("00ff7A"), Some(vec![0, 255, 0x7a]));
-        assert_eq!(hex(""), Some(vec![]));
-        assert_eq!(hex("abc"), None);
-        assert_eq!(hex("zz"), None);
+        let hex = |s: &str| {
+            let mut out = Vec::new();
+            // After the field's tag and the length, a byte each here.
+            put_hex(&mut out, 1, s).map(|()| (out[1], out[2..].to_vec()))
+        };
+        assert_eq!(hex("00ff7A"), Some((3, vec![0, 255, 0x7a])));
+        assert_eq!(hex("4BF92F3577B34DA6A3CE929D0E0E4736"), Some((16, vec![0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36])));
+        assert_eq!(hex(""), Some((0, vec![])));
+        for wrong in ["abc", "zz", "0g", "g0", "0 ", "+1", "0x", "\u{e9}"] {
+            assert_eq!(hex(wrong), None, "{wrong:?}");
+        }
         assert_eq!(base64("aGVsbG8="), Some(b"hello".to_vec()));
         assert_eq!(base64("aGVsbG8"), Some(b"hello".to_vec()));
         assert_eq!(base64("-_-_"), Some(vec![0xfb, 0xff, 0xbf]));
