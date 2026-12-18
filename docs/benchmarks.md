@@ -7,47 +7,11 @@
 The newest run of each benchmark, what it was run on, and how to run it
 again. Every figure here is from a result line under `results/`, and the
 status dashboard's data is built from the same lines
-(`dashboard/build_data.py`). The two benchmarks of a billion rows are of 17
-December 2026, run with the programs of test release `0.1.0-test.11` as the
-release stored them (`scripts/release_bench.sh`). The ten billion rows are of
-17 December too, by the programs of `0.1.0-test.8`
-(`scripts/ten_billion.sh`).
-
-## The release candidate
-
-`1.0.0-rc.1` was measured on 18 December the same way, six turns each: on
-arm64 by the programs the test machine built of its commit (`rc1`), on x86
-by the programs its release on GitHub holds, which are built for
-`x86-64-v3` (`rcx1`). 1.0.0 differs from it in how a decimal sent as JSON
-is read, and in nothing these benchmarks run. The tables further down are
-the eleventh test release's until 1.0.0's own runs take their place.
-
-| 1.0.0-rc.1 | Hippodrome, arm64 | Hippodrome, x86 | the hard corpus, arm64 | the hard corpus, x86 |
-|---|---|---|---|---|
-| load, acknowledged | 5,630,694 rows/s (2,307 MiB/s) | 3,781,633 rows/s (1,550 MiB/s) | 3,107,237 rows/s (2,438 MiB/s) | 2,187,447 rows/s (1,716 MiB/s) |
-| load, to the last merge | 5,358,097 rows/s (2,196 MiB/s) | 3,665,738 rows/s (1,502 MiB/s) | 3,028,786 rows/s (2,377 MiB/s) | 2,123,879 rows/s (1,667 MiB/s) |
-| stored | 29.8 bytes a row, 99 files | 29.6 bytes a row, 101 files | 54.1 bytes a row, 31 files | 53.9 bytes a row, 28 files |
-| questions, cold | 138.4 ms | 152.2 ms | 118.8 ms | 123.7 ms |
-| questions, warm | 67.4 ms | 76.9 ms | 28.3 ms | 34.1 ms |
-| questions, fully cached | 20.4 ms | 26.6 ms | 7.0 ms | 7.4 ms |
-| the hard table's 57, cold / warm | | | 219.2 / 80.8 ms | 226.8 / 89.8 ms |
-| answers the truth's | 57 of 57 | 57 of 57 | 57 of 57 | 57 of 57 |
-
-Its image as the registry holds it was run end to end on a machine of each
-architecture, and on a cluster of six arm64 machines with its senders,
-askers and catalog outside: a billion rows of logs, twenty million spans
-and fifty million data points through the load balancer at 4,496,993
-rows/s of logs, every row counted by DuckDB and by the readers, and three
-hundred million more while each ingest pod was replaced in turn, none lost
-and none twice (`rc1k`).
-
-`1.0.0-rc.2` is the candidate with the decimal mended, and 1.0.0 is its
-source with the version changed. On a machine of each architecture its
-image as the registry holds it was run end to end, and its programs as the
-release on GitHub holds them were asked what the OTLP endpoints promise (62
-of 62, the decimal among them, which the first candidate fails), what the
-SQL endpoint promises (32 of 32) and the 49 steps of the first page (49 of
-49).
+(`dashboard/build_data.py`). The two benchmarks of a billion rows are of 18
+December 2026, run on arm64 and on x86 with the programs of release `1.0.0`
+as its page on GitHub holds them (`scripts/release_bench.sh` with
+`RELEASE_PUBLISHED=1`). The ten billion rows are of 17 December, by the
+programs of `0.1.0-test.8` (`scripts/ten_billion.sh`).
 
 ## The machine and the rule
 
@@ -124,50 +88,51 @@ it.
 ## Hippodrome, a billion rows
 
 The public Hippodrome OTel logs (430 bytes a row as OTLP) and siglake 0.5's
-published benchmark of 57 questions. Loaded and asked on 17 December by
-release 0.1.0-test.11, six turns.
+published benchmark of 57 questions. Loaded and asked on 18 December by
+release 1.0.0, six turns.
 
 | | siglake | CloudPrem, as published |
 |---|---|---|
-| load, acknowledged | 5,833,949 rows/s (2,391 MiB/s) | |
-| load, to the last merge | 5,532,524 rows/s (2,267 MiB/s) | 423,069 rows/s |
-| stored | 29.8 bytes a row (25.0 data, 4.8 index), 96 files | 45.2 bytes a row |
-| 57 questions, cold | 169.0 ms | 515.2 ms |
-| 57 questions, warm | 77.3 ms | 344.4 ms |
-| 57 questions, fully cached | 20.0 ms | |
+| load, acknowledged | 5,757,076 rows/s (2,359 MiB/s) | |
+| load, to the last merge | 5,526,685 rows/s (2,265 MiB/s) | 423,069 rows/s |
+| stored | 29.8 bytes a row (25.0 data, 4.8 index), 97 files | 45.2 bytes a row |
+| 57 questions, cold | 140.1 ms | 515.2 ms |
+| 57 questions, warm | 67.7 ms | 344.4 ms |
+| 57 questions, fully cached | 20.7 ms | |
 | questions ahead, cold and warm | 57 of 57, 57 of 57 | |
 | answers the same as DuckDB's | 57 of 57 | |
 
 The load is 13.1 times the published one. The question nearest its
-published figure takes 90% of that time cold and 74% warm. siglake 0.5's own
+published figure takes 78% of that time cold and 63% warm. siglake 0.5's own
 published run of this benchmark kept nothing between asks and asked the
 store nothing before the first question, and gave 149.9 ms cold and 49.3
 warm. This release's reader asked that way of this table (`--keep-no-data
---metadata-cache-mb 0 --ready-unread`, six turns) gave 184.1 and 120.8, and
-was sooner than siglake 0.5's figure on 11 of the 57 questions cold and on 1
-warm (the tenth's reader of its own table: 185.9 and 122.2): by that rule
-the old siglake 0.5 is ahead, and the figures in the table are by the
-benchmark's own rule, under which an engine is not started again between
-the tries of a question and keeps what it holds of its files' metadata.
+--metadata-cache-mb 0 --ready-unread`, six turns) gave 176.4 and 117.7, and
+was sooner than siglake 0.5's figure on 17 of the 57 questions cold and on 1
+warm (the eleventh test release's reader of its own table: 184.1 and
+120.8): by that rule the old siglake 0.5 is ahead, and the figures in the
+table are by the benchmark's own rule, under which an engine is not started
+again between the tries of a question and keeps what it holds of its files'
+metadata.
 
 ## The hard corpus, a billion rows
 
 Ninety days of logs of 4,096 tenants with half the rows in one, 17,409
 services, rows that arrive late, long rows and planted marker words (823
 bytes a row as OTLP), made by the siglake 0.5 benchmark's own generator; and
-its sixteen operations. Loaded and asked on 17 December by release
-0.1.0-test.11, six turns.
+its sixteen operations. Loaded and asked on 18 December by release 1.0.0,
+six turns.
 
 | | siglake | Quickwit | ClickHouse | OpenSearch | DuckDB over Parquet |
 |---|---|---|---|---|---|
-| load, acknowledged | 3,144,624 rows/s (2,467 MiB/s) | | | | |
-| load: siglake's to the last merge, the others' until every row could be asked for | 3,068,056 rows/s (2,407 MiB/s) | 460,251 rows/s | 2,172,054 rows/s | 95,708 rows/s | 579,259 rows/s |
-| stored, bytes a row | 54.1 (42.4 data, 11.8 index), 29 files | 95.7 | 106.0 | 129.3 | 51.6 |
-| the operations, cold | 132.3 ms | 797.8 ms | 1,053.7 ms | 1,988.8 ms | 6,507.7 ms |
-| the operations, warm | 29.7 ms | 357.0 ms | 654.1 ms | 42.3 ms | 5,396.3 ms |
-| the operations, fully cached | 6.7 ms | | | | |
+| load, acknowledged | 3,101,288 rows/s (2,433 MiB/s) | | | | |
+| load: siglake's to the last merge, the others' until every row could be asked for | 3,030,476 rows/s (2,378 MiB/s) | 460,251 rows/s | 2,172,054 rows/s | 95,708 rows/s | 579,259 rows/s |
+| stored, bytes a row | 54.1 (42.4 data, 11.8 index), 28 files | 95.7 | 106.0 | 129.3 | 51.6 |
+| the operations, cold | 124.2 ms | 797.8 ms | 1,053.7 ms | 1,988.8 ms | 6,507.7 ms |
+| the operations, warm | 27.2 ms | 357.0 ms | 654.1 ms | 42.3 ms | 5,396.3 ms |
+| the operations, fully cached | 6.6 ms | | | | |
 | operations asked | 16 | 16 | 16 | 15 | 16 |
-| operations siglake is ahead on, cold and warm | | 16 of 16, 15 of 16 | 16 of 16, 16 of 16 | 15 of 15, 8 of 15 | 16 of 16, 16 of 16 |
+| operations siglake is ahead on, cold and warm | | 16 of 16, 15 of 16 | 16 of 16, 16 of 16 | 15 of 15, 9 of 15 | 16 of 16, 16 of 16 |
 | answers the same as the oracle's | 16 of 16 | 16 of 16 | 16 of 16 | 15 of 15 | 16 of 16 |
 
 **One clock.** Every time on this page, siglake's and another engine's, runs
@@ -190,22 +155,22 @@ time ClickHouse logs for the query, and it was not asked again.
 
 ClickHouse and DuckDB are behind on every operation, cold and warm.
 Quickwit is behind on every operation cold, and warm on all but the word
-that is in no row, which it answers in 34.4 ms where siglake takes 53.4.
+that is in no row, which it answers in 34.4 ms where siglake takes 35.4.
 OpenSearch is behind on every operation cold. Warm it asked the store
 nothing: what its cold request fetches stays in a file cache on the
 machine's disk until it is started again, so its warm figures are reads of
-that disk, and on seven of its fifteen it is ahead of siglake's warm figure
+that disk, and on six of its fifteen it is ahead of siglake's warm figure
 (a scattered word in the large tenant, the old hour and the recent one, a
-tenant's old day and its recent one, the backfill and the word that is in
-no row). The like of that is siglake fully cached, which is ahead on
-fourteen of the fifteen, all but the scattered word in the large tenant
-(16.9 ms against 20.8): 5.9 ms over the fifteen against 42.3, where
-siglake's cold and warm over the same fifteen are 131.7 and 27.3.
+tenant's old day, the backfill and the word that is in no row). The like
+of that is siglake fully cached, which is ahead on fourteen of the
+fifteen, all but the scattered word in the large tenant (16.9 ms against
+21.3): 5.8 ms over the fifteen against 42.3, where siglake's cold and warm
+over the same fifteen are 120.0 and 24.9.
 OpenSearch was not asked the sixteenth, the newest 25 rows:
 its published setup holds times to the millisecond and cannot order rows by
 a span's id.
 
-siglake's load is 6.7 times Quickwit's, 1.4 times ClickHouse's, 5.3 times
+siglake's load is 6.6 times Quickwit's, 1.4 times ClickHouse's, 5.2 times
 DuckDB's and 32 times OpenSearch's. ClickHouse's rate is to the end of its inserts; its merges
 ended 464 s after.
 
@@ -219,52 +184,79 @@ truth): 23 counts, 8 counts by a column or by the minute, and 10 that ask
 for the newest hundred rows or any hundred. They are a group of their own
 and are in no figure above.
 
-| | siglake | Quickwit | ClickHouse |
-|---|---|---|---|
-| the 41, cold | 309.6 ms | 842.9 ms | 1,468.0 ms |
-| the 41, warm | 137.0 ms | 453.9 ms | 966.0 ms |
-| the 41, fully cached | 34.1 ms | | |
-| the 23 counts, cold and warm | 256.1 ms, 81.1 ms | 578.7 ms, 232.0 ms | 1,249.0 ms, 783.3 ms |
-| the 8 counts by a column or the minute, cold and warm | 560.6 ms, 420.4 ms | 1,113.9 ms, 892.1 ms | 1,846.6 ms, 1,317.3 ms |
-| the 10 of a hundred rows, cold and warm | 298.1 ms, 186.8 ms | 1,601.7 ms, 1,237.8 ms | 1,771.7 ms, 1,220.7 ms |
-| questions siglake is ahead on, cold and warm | | 41 of 41, 39 of 41 | 41 of 41, 41 of 41 |
-| answers the same as the truth's | 41 of 41 | 41 of 41 | 41 of 41 |
+| | siglake | Quickwit | ClickHouse | OpenSearch | DuckDB over Parquet |
+|---|---|---|---|---|---|
+| questions with a figure | 41 | 41 | 41 | 34 | 39 |
+| those, cold | 290.5 ms | 842.9 ms | 1,468.0 ms | 5,251.2 ms | 7,183.0 ms |
+| those, warm | 131.9 ms | 453.9 ms | 966.0 ms | 152.6 ms | 5,803.7 ms |
+| the 41, fully cached | 35.5 ms | | | | |
+| siglake over the same questions, cold and warm | | 290.5 ms, 131.9 ms | 290.5 ms, 131.9 ms | 273.9 ms, 116.6 ms | 282.6 ms, 124.3 ms |
+| the 23 counts, cold and warm | 234.2 ms, 77.8 ms | 578.7 ms, 232.0 ms | 1,249.0 ms, 783.3 ms | 3,850.1 ms, 113.9 ms | 10,471.7 ms, 9,644.7 ms |
+| the 8 counts by a column or the minute, cold and warm | 555.9 ms, 425.5 ms | 1,113.9 ms, 892.1 ms | 1,846.6 ms, 1,317.3 ms | 11,048.3 ms, 365.4 ms | 6,796.7 ms, 5,437.9 ms (6 of the 8) |
+| the 10 of a hundred rows, cold and warm | 283.5 ms, 173.8 ms | 1,601.7 ms, 1,237.8 ms | 1,771.7 ms, 1,220.7 ms | 7,801.3 ms, 139.9 ms (3 of the 10) | 3,120.1 ms, 1,876.4 ms |
+| questions siglake is ahead on, cold and warm | | 41 of 41, 37 of 41 | 41 of 41, 41 of 41 | 34 of 34, 18 of 34 | 39 of 39, 37 of 39 |
+| answers the same as the truth's | 41 of 41 | 41 of 41 | 41 of 41 | 34 of 34 | 39 of 39 |
 
-Quickwit was asked them of the table its sixteen operations were asked of
-and ClickHouse of one loaded the same way, by the same rule and the same
-clock (`bench/hard-1b-shaped-engines.json`). Warm, Quickwit is ahead on
-two: the word that is in no row, 28.5 ms against 33.0, and a middling pair
-of words as a phrase, 97.3 against 128.9. DuckDB and OpenSearch are being
-asked the 41 and are not here yet. The sixteen and the
-41 together, siglake's own: 243.9 ms cold, 89.2 warm, 21.6 fully cached, all
-57 answers the same.
+Quickwit, OpenSearch and DuckDB were asked them of the tables their
+sixteen operations were asked of and ClickHouse of one loaded the same
+way, by the same rule and the same clock
+(`bench/hard-1b-shaped-engines.json`). Warm, Quickwit is ahead on four: a
+rare word, 75.4 ms against 76.5; the word that is in no row, 28.5 against
+34.0; two middling words together, 90.7 against 100.8; and a middling pair
+of words as a phrase, 97.3 against 109.6.
+
+DuckDB has a figure for 39. Two counts by a column, of a middling word by
+service and of either of two common words by severity and service, took
+longer than the rule's 60 s in each of its three rounds (90 to 100 s and
+153 to 157 s); their answers, read to the end, were the truth's. Warm it
+is ahead on two, the count by severity of a common word in one service
+(166.9 ms against 188.4) and the newest rows of one service in the last
+tenth of the time (169.2 against 187.5). Its adapter makes words of ASCII
+letters and digits only, so it is held to the truth by that meaning, which
+gives three of the 41 another count.
+
+OpenSearch has a figure for 34: the seven that ask for the newest rows are
+not asked of it, for the reason the sixteenth operation is not. It is
+behind on all 34 cold. Warm, reading what its cold requests left on the
+machine's disk, it is ahead on 16 of them. Set beside siglake fully
+cached, as above, it is 152.6 ms over the 34 against 34.8, and ahead on 8.
+
+The sixteen and the 41 together, siglake's own: 228.9 ms cold, 84.7 warm,
+22.1 fully cached, all 57 answers the same.
 
 ## The same release on x86
 
 The release is built for x86-64 as for arm64, and the same script ran its
-x86 programs the same hour on one **m8id.4xlarge** in the same zone: 16
-vCPU of an Intel Xeon 6975P-C, 64 GiB, local NVMe. The two machines are not
-alike in what a vCPU is: the Graviton machine's sixteen are sixteen cores,
-this one's are eight cores of two threads. Six turns. The x86 table of the
-hard corpus gave the oracle's answers to the sixteen and DuckDB's to all 57
-of Hippodrome's questions, as arm64's did. Hippodrome's own table on x86
-was counted by DuckDB (a billion rows). Its 57 answers were not compared in
-this run, the file of DuckDB's answers not being on that machine; they were
-two hours later, four turns by the release's reader, and all 57 are
-DuckDB's (`xv3p-qr-*`). The file is in the checkout since
-(`bench/hippodrome-truth.json`), and a run that cannot read it fails.
+x86 programs, as the release's page holds them, the same hour on one
+**m8id.4xlarge** in the same zone: 16 vCPU of an Intel Xeon 6975P-C, 64
+GiB, local NVMe. The two machines are not alike in what a vCPU is: the
+Graviton machine's sixteen are sixteen cores, this one's are eight cores of
+two threads. Six turns. Both x86 tables were counted by DuckDB (a billion
+rows each), and in every turn Hippodrome's 57 answers were DuckDB's and
+the hard corpus's 57 the oracle's and the truth's, as arm64's were.
 
 | | Hippodrome, x86 | of arm64's | the hard corpus, x86 | of arm64's |
 |---|---|---|---|---|
-| load, acknowledged | 3,741,887 rows/s (1,533 MiB/s) | 64% | 2,139,822 rows/s (1,679 MiB/s) | 68% |
-| load, to the last merge | 3,603,886 rows/s (1,477 MiB/s) | 65% | 2,102,155 rows/s (1,649 MiB/s) | 69% |
-| stored | 29.6 bytes a row, 101 files | | 53.9 bytes a row, 27 files | |
-| questions, cold | 188.0 ms | 111% | 137.1 ms | 104% |
-| questions, warm | 95.2 ms | 123% | 31.0 ms | 104% |
-| questions, fully cached | 34.5 ms | 172% | 8.4 ms | 125% |
+| load, acknowledged | 3,762,217 rows/s (1,542 MiB/s) | 65% | 2,186,657 rows/s (1,716 MiB/s) | 71% |
+| load, to the last merge | 3,648,787 rows/s (1,495 MiB/s) | 66% | 2,139,023 rows/s (1,678 MiB/s) | 71% |
+| stored | 29.6 bytes a row, 100 files | | 53.9 bytes a row, 30 files | |
+| questions, cold | 153.8 ms | 110% | 125.9 ms | 101% |
+| questions, warm | 76.8 ms | 113% | 40.9 ms | 150% |
+| questions, fully cached | 26.6 ms | 129% | 7.6 ms | 115% |
+| the hard table's 41, cold / warm / fully cached | | | 277.3 / 126.8 / 36.5 ms | 95% / 96% / 103% |
 
 Every figure of another system above is of a Graviton machine, so nothing
 of x86 is set beside one here.
+
+The sixteen's warm figure on x86 is of its table more than of its
+processor. Two operations make the difference, the counts of a scattered
+word and of a word in bursts: on arm64's table what the reader keeps of
+each index answers them with no request (1.3 ms), on x86's each ask made
+one request of the store, of 799 bytes (27 ms). The other fourteen come
+to 43.2 ms warm on x86 against 42.0 on arm64. The x86 table's smallest
+file is of 438,703 late rows, where arm64's has none under 3.2 million,
+and a file that small does not list words as rare as these two in what
+the reader keeps of it; the end of this section tells why.
 
 **A build for newer processors only.** Through the eleventh test release
 the programs were built for the baseline every processor of the
@@ -316,22 +308,20 @@ questions took 228.4 / 78.2 / 24.5 ms cold, warm and fully cached against
 release's table, 149.1 / 74.9 / 26.6 against 162.0 / 84.0 / 33.6, which is
 8%, 11% and 21% sooner. Every answer of both was the truth's.
 
-The x86 comparison's table of the hard corpus is one it loaded itself, of
-30 files where the release's has 27, and its sixteen come to 40.1 ms warm
-where the release's table gave 31.0 by the same reader. Two operations
-make the difference, the counts of a scattered word and of a word in
-bursts: on the release's table what the reader keeps of each index answers
-them with no request (1.2 ms), on this one each ask read one dictionary
-block of 4,220 bytes (27 and 22 ms). The block is of the table's smallest
+That comparison's table of the hard corpus is one it loaded itself, of
+30 files where the eleventh release's had 27, and its sixteen came to 40.1
+ms warm where that release's table gave 31.0 by the same reader: the two
+operations named above, the counts of a scattered word and of a word in
+bursts, each read one dictionary block of 4,220 bytes of its smallest
 file, 369,147 late rows. A file's directory lists a term that one row in
 16,384 holds, but none that fewer than 64 rows of a row group hold, so
 that a small file does not list its whole dictionary
 (`SEG3_LISTED_ROWS`); each of the two words is in one row of some 8,200,
-which is about 45 rows of that file. The release's table has no file
-under 1.3 million rows. A table that is being written always has small
-files, so of such a table a count of a word like these takes a request
-for each small file under the warm rule; with the reader's caches as
-they are by default the blocks are kept and it takes none.
+which is about 45 rows of that file, and about 54 of the 438,703 of
+1.0.0's x86 table. A table that is being written always has small files,
+so of such a table a count of a word like these takes a request for each
+small file under the warm rule; with the reader's caches as they are by
+default the blocks are kept and it takes none.
 
 ## The hard corpus, ten billion rows
 
@@ -376,6 +366,8 @@ cold, warm and fully cached:
 
 | release | Hippodrome's 57 | the sixteen operations |
 |---|---|---|
+| 1.0.0, 18 December | 140.1, 67.7, 20.7 | 124.2, 27.2, 6.6 |
+| 1.0.0-rc.1, 18 December | 138.4, 67.4, 20.4 | 118.8, 28.3, 7.0 |
 | 0.1.0-test.11, 17 December | 169.0, 77.3, 20.0 | 132.3, 29.7, 6.7 |
 | 0.1.0-test.10, 17 December | 152.3, 71.5, 20.3 | 137.7, 28.8, 6.8 |
 | 0.1.0-test.9, 17 December | 154.3, 73.3, 20.0 | 128.6, 29.3, 6.5 |
@@ -389,7 +381,7 @@ The sixth's 48.5 ms is a defect of that release, which its run found and
 the seventh mends: a day's late rows were kept apart in a table that does
 not fold them, and three operations that ask for a planted word read a
 block of a dictionary from the store in the two small files that left.
-The sixteen fully cached have been 5.7 to 6.7 ms from set to set; whether
+The sixteen fully cached have been 5.7 to 7.0 ms from set to set; whether
 the millisecond between the second release's set and the fifth's was a
 change between the two has not been looked into.
 
@@ -419,9 +411,45 @@ the eleventh's reader, 149.0 and 71.0 with the tenth's.
 
 Of the sixteen, the word that is in no row moves most from set to set:
 41.9 ms warm in the seventh's, 34.2 in the tenth's, 53.4 in the
-eleventh's. It is twelve to seventeen small requests of the store
+eleventh's, 35.4 in 1.0.0's. It is twelve to seventeen small requests of
+the store
 whichever release asks, and its asks again in the eleventh's set took from
 32 ms to 92.
+
+## The release's candidates
+
+`1.0.0-rc.1` was measured on 18 December the same way, six turns each, a
+few hours before the release: on arm64 by the programs the test machine
+built of its commit (`rc1`), on x86 by the programs its release on GitHub
+holds, which are built for `x86-64-v3` (`rcx1`). 1.0.0 differs from it in
+how a decimal sent as JSON is read, and in nothing these benchmarks run.
+
+| 1.0.0-rc.1 | Hippodrome, arm64 | Hippodrome, x86 | the hard corpus, arm64 | the hard corpus, x86 |
+|---|---|---|---|---|
+| load, acknowledged | 5,630,694 rows/s (2,307 MiB/s) | 3,781,633 rows/s (1,550 MiB/s) | 3,107,237 rows/s (2,438 MiB/s) | 2,187,447 rows/s (1,716 MiB/s) |
+| load, to the last merge | 5,358,097 rows/s (2,196 MiB/s) | 3,665,738 rows/s (1,502 MiB/s) | 3,028,786 rows/s (2,377 MiB/s) | 2,123,879 rows/s (1,667 MiB/s) |
+| stored | 29.8 bytes a row, 99 files | 29.6 bytes a row, 101 files | 54.1 bytes a row, 31 files | 53.9 bytes a row, 28 files |
+| questions, cold | 138.4 ms | 152.2 ms | 118.8 ms | 123.7 ms |
+| questions, warm | 67.4 ms | 76.9 ms | 28.3 ms | 34.1 ms |
+| questions, fully cached | 20.4 ms | 26.6 ms | 7.0 ms | 7.4 ms |
+| the hard table's 57, cold / warm | | | 219.2 / 80.8 ms | 226.8 / 89.8 ms |
+| answers the truth's | 57 of 57 | 57 of 57 | 57 of 57 | 57 of 57 |
+
+Its image as the registry holds it was run end to end on a machine of each
+architecture, and on a cluster of six arm64 machines with its senders,
+askers and catalog outside: a billion rows of logs, twenty million spans
+and fifty million data points through the load balancer at 4,496,993
+rows/s of logs, every row counted by DuckDB and by the readers, and three
+hundred million more while each ingest pod was replaced in turn, none lost
+and none twice (`rc1k`).
+
+`1.0.0-rc.2` is the candidate with the decimal mended, and 1.0.0 is its
+source with the version changed. On a machine of each architecture its
+image as the registry holds it was run end to end, and its programs as the
+release on GitHub holds them were asked what the OTLP endpoints promise (62
+of 62, the decimal among them, which the first candidate fails), what the
+SQL endpoint promises (32 of 32) and the 49 steps of the first page (49 of
+49).
 
 ## The most for what questions hold
 
@@ -429,14 +457,14 @@ A reader told nothing lets the questions under way hold half of its memory
 together (`--questions-memory-mib`; since 0.1.0-test.8, half of what its
 memory leaves beside what it keeps between questions), and every figure
 above is with that default. Since 0.1.0-test.8 what an index holds for a
-question is counted with it: the most any question held in the sets above
-was 499 MiB of Hippodrome's 57, 306 MiB of the sixteen operations and 1.9
+question is counted with it: the most any question held in 1.0.0's sets
+was 503 MiB of Hippodrome's 57, 605 MiB of the sixteen operations and 1.9
 GiB of the hard corpus's 57.
 
-What the default costs was asked two ways, under the warm rule. In the six
-turns above, where the reader without a most was always asked last of three,
-it gave Hippodrome's questions 71.2 ms warm against 71.5 and the sixteen
-operations 29.6 against 28.8. In four turns of release 0.1.0-test.2 with the
+What the default costs was asked two ways, under the warm rule. In 1.0.0's
+six turns, where the reader without a most was always asked last of three,
+it gave Hippodrome's questions 67.5 ms warm against 67.7 and the sixteen
+operations 27.6 against 27.2. In four turns of release 0.1.0-test.2 with the
 order of the two changing each turn, Hippodrome's questions were 68.8 ms
 warm with the most and 67.9 without, the sixteen 27.1 and 26.3 (116.6 and
 110.9 cold), and all 57 questions asked of the hard corpus 80.4 with it and

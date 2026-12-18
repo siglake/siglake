@@ -28,9 +28,9 @@ One 16-core Graviton machine (m8gd.4xlarge) writing to S3:
 
 | | Hippodrome logs, 1 billion rows | hard 90-day corpus, 1 billion rows | the same corpus, 10 billion rows |
 |---|---|---|---|
-| ingest, to a fully merged table | 5.53M rows/s (2,267 MiB/s of OTLP) | 3.07M rows/s (2,407 MiB/s) | 3.10M rows/s (2,430 MiB/s) |
+| ingest, to a fully merged table | 5.53M rows/s (2,265 MiB/s of OTLP) | 3.03M rows/s (2,378 MiB/s) | 3.10M rows/s (2,430 MiB/s) |
 | stored, data and index together | 29.8 bytes a row | 54.1 bytes a row | 53.0 bytes a row |
-| benchmark questions: cold / warm / fully cached | 169 / 77 / 20 ms | 132 / 30 / 6.7 ms | 236 / 95 / 11.5 ms |
+| benchmark questions: cold / warm / fully cached | 140 / 68 / 21 ms | 124 / 27 / 6.6 ms | 236 / 95 / 11.5 ms |
 
 Times are geometric means over a benchmark's questions: 57 for Hippodrome,
 16 operations for the hard corpus. Cold is the first ask of a reader that
