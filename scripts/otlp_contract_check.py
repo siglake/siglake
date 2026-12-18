@@ -123,8 +123,15 @@ def json_spans(rows, service="checkout"):
     return json.dumps({"resourceSpans": [{"resource": json_resource(service), "scopeSpans": [{"spans": made}]}]}).encode()
 
 
+# A decimal of as many digits as a double has: a mean, say. Read from JSON without care it is stored as the
+# double next to it.
+JSON_DECIMAL = 213.24929859719438
+
+
 def json_points(rows, service="checkout"):
-    made = [{"attributes": [{"key": "host", "value": {"stringValue": f"h{i % 5}"}}], "startTimeUnixNano": str(NOW), "timeUnixNano": str(NOW + i), "asDouble": float(i)}
+    # The first point's value is the decimal where it would be 0, so the values below 100 sum as they did.
+    made = [{"attributes": [{"key": "host", "value": {"stringValue": f"h{i % 5}"}}], "startTimeUnixNano": str(NOW), "timeUnixNano": str(NOW + i),
+             "asDouble": float(i) if i else JSON_DECIMAL}
             for i in range(rows)]
     metric = {"name": "contract.check.json.gauge", "unit": "1", "gauge": {"dataPoints": made}}
     return json.dumps({"resourceMetrics": [{"resource": json_resource(service), "scopeMetrics": [{"metrics": [metric]}]}]}).encode()
@@ -386,7 +393,9 @@ def count(state_path, label, reader, one_reader, out_path):
          first(f"SELECT count(*) AS n FROM {label}.traces WHERE duration_ns = 1000000 AND span_attributes['sent.as'] = 'json'"))
     item("a span sent as JSON is found by its trace's id", 1, first(f"SELECT count(*) AS n FROM {label}.traces WHERE trace_id = X'{state.get('json_trace', '00')}'"))
     item("the data points sent as JSON hold their values", sum(range(12)),
-         first(f"SELECT sum(value_double) AS n FROM {label}.metrics WHERE metric_name = 'contract.check.json.gauge'"))
+         first(f"SELECT sum(value_double) AS n FROM {label}.metrics WHERE metric_name = 'contract.check.json.gauge' AND value_double < 100"))
+    item("a decimal sent as JSON is the number its digits say, to the last", JSON_DECIMAL,
+         first(f"SELECT max(value_double) AS n FROM {label}.metrics WHERE metric_name = 'contract.check.json.gauge'"))
     keep(state_path, state)
     items = state["items"]
     line = {
