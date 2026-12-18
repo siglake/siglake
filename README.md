@@ -8,14 +8,15 @@ writes an index beside every data file: the words of each log line, the
 values of the columns and attributes you filter by, the spans of each trace.
 A search reads a few byte ranges from the store instead of scanning files.
 
-It is three programs that share nothing but the bucket and a Postgres
-catalog, so ingest, compaction and query run and scale apart:
+It is one command, `siglake`, with three roles. Each runs as processes of
+its own that share nothing but the bucket and a Postgres catalog, so
+ingest, compaction and query run and scale apart:
 
-| program | what it does | add more when |
+| role | what it does | add more when |
 |---|---|---|
-| `siglake serve` | Takes OTLP over HTTP and gRPC on one port. Acknowledges a request once it is synced to a local write-ahead log, then writes Parquet and index files and commits them to the table. | senders need more throughput: any server takes any request |
+| `siglake ingest` | Takes OTLP over HTTP and gRPC on one port. Acknowledges a request once it is synced to a local write-ahead log, then writes Parquet and index files and commits them to the table. | senders need more throughput: any server takes any request |
 | `siglake compact` | Merges small files into large ones, expires old table versions, applies retention. | merges fall behind: compactors divide a workspace's tables among themselves |
-| `siglake-query serve` | Answers SQL over HTTP. Keeps nothing that is not in the store. | questions queue: readers are interchangeable |
+| `siglake query` | Answers SQL over HTTP. Keeps nothing that is not in the store. | questions queue: readers are interchangeable |
 
 The tables are plain Iceberg, with no Siglake process needed to read them:
 pyiceberg opens one by its name through the same catalog, DuckDB by
@@ -42,7 +43,7 @@ again.
 
 ## Try it
 
-The two programs are in the image `ghcr.io/siglake/siglake:1.0.0`, and for
+It is in the image `ghcr.io/siglake/siglake:1.0.0`, and for
 a machine without containers in a tarball on the
 [release's page](https://github.com/siglake/siglake/releases/tag/v1.0.0),
 one for arm64 and one for x86-64, each with its `.sha256`:
@@ -55,8 +56,8 @@ curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.0/siglake-1.
 One table of logs in a local directory. No bucket and no catalog:
 
 ```bash
-siglake serve --sink file:///var/lib/siglake/logs --wal-dir /var/lib/siglake/wal &
-siglake-query serve --table logs=file:///var/lib/siglake/logs --listen 127.0.0.1:7280 &
+siglake ingest --sink file:///var/lib/siglake/logs --wal-dir /var/lib/siglake/wal &
+siglake query --table logs=file:///var/lib/siglake/logs --listen 127.0.0.1:7280 &
 ```
 
 Send a record, as an OTLP exporter would or with `curl`:
@@ -100,9 +101,9 @@ ROOT=s3://my-bucket/tables
 # A workspace is three tables: acme.logs, acme.traces, acme.metrics.
 siglake make-workspace acme --tables-root $ROOT
 
-siglake serve --sink null --tables-root $ROOT --compactor --wal-dir /var/lib/siglake/wal &
+siglake ingest --sink null --tables-root $ROOT --compactor --wal-dir /var/lib/siglake/wal &
 siglake compact --all-namespaces --listen 0.0.0.0:9090 &
-siglake-query serve --listen 0.0.0.0:7280 &
+siglake query --listen 0.0.0.0:7280 &
 ```
 
 Point any OTLP exporter at port 4318, over HTTP (protobuf or JSON) or gRPC,
@@ -237,11 +238,15 @@ planned and for which release.
 
 ## Building
 
-Two programs, each with its own lock file; the reader is in `query/`:
+Two programs, each with its own lock file. `siglake` is ingest and
+compaction; the reader is a program of its own, `siglake-query` in
+`query/`, that `siglake query` becomes. It looks for it beside itself and
+nowhere else, which is where the last line below puts it:
 
 ```bash
 cargo build --release --locked && cargo test --release --locked
 (cd query && cargo build --release --locked && cargo test --release --locked)
+cp query/target/release/siglake-query target/release/
 docker build -f deploy/Dockerfile -t siglake:dev .
 ```
 
@@ -252,8 +257,8 @@ and each step under [For agents](#for-agents).
 
 | path | what |
 |---|---|
-| `src/` | `siglake`: ingest, the indexes, merges, compaction, the catalog |
-| `query/` | `siglake-query`: the reader |
+| `src/` | `siglake`: ingest, the indexes, merges, compaction, the catalog, and the command line |
+| `query/` | `siglake-query`: the reader, which `siglake query` starts |
 | `deploy/` | the image and the Kubernetes manifests |
 | `docs/` | running it, the two endpoints' contracts, the benchmarks |
 | `bench/` | the benchmarks' questions and the published figures they are set beside |

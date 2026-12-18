@@ -20,12 +20,15 @@ straight to a pull request.
 Fork the repository and create a branch from `main`. Install Rust with
 [rustup](https://rustup.rs/); it selects the toolchain pinned in
 [`rust-toolchain.toml`](rust-toolchain.toml). There are two packages, each
-with its own lock file: the ingest and compaction program at the root, and
-the reader in `query/`.
+with its own lock file: `siglake`, the program of ingest and compaction, at
+the root, and the reader's program, `siglake-query`, in `query/`. The
+reader is started as `siglake query`, which looks for its program beside
+`siglake`: the last line puts it there.
 
 ```sh
 cargo build --release --locked && cargo test --release --locked
 (cd query && cargo build --release --locked && cargo test --release --locked)
+cp query/target/release/siglake-query target/release/
 ```
 
 The tests need no network and no cloud credentials. Those that try the
@@ -37,7 +40,8 @@ report of how it builds and behaves elsewhere is a welcome contribution in
 itself.
 
 [`scripts/readme_check.py`](scripts/readme_check.py) starts the programs
-you built and tries everything the README shows against them. The pages
+you built, each role as the README starts it, and tries everything the
+README shows against them. The pages
 under [`docs/`](docs/) name the script behind each check and measurement
 they describe.
 

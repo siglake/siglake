@@ -1,6 +1,6 @@
 # The OTLP endpoints
 
-What `siglake serve` takes and what it answers. This is what the program
+What `siglake ingest` takes and what it answers. This is what the program
 promises: it is checked as written against a running server by
 `scripts/otlp_contract_check.sh`.
 

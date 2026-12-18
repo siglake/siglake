@@ -16,11 +16,13 @@ ten billion rows on arm64.
 ## The machine and the rule
 
 One **m8gd.4xlarge** in us-west-2: 16 Graviton4 vCPU, 64 GiB, local NVMe,
-the table in S3 in the same region. The rows go through `siglake serve` on its
-defaults from sixteen connections of a load generator on the same machine,
-each request synced to the write-ahead log on the NVMe before its reply. The
-questions are then asked of the table the server left, by `siglake-query` on
-the same machine.
+the table in S3 in the same region. The rows go through the ingest role
+(`siglake ingest`; in release 1.0.0, which these figures are of, `siglake
+serve`) on its defaults from sixteen connections of a load generator on the
+same machine, each request synced to the write-ahead log on the NVMe before
+its reply. The questions are then asked of the table the server left, by
+the reader (`siglake query`; in 1.0.0 `siglake-query serve`) on the same
+machine.
 
 - **Rates.** *Acknowledged* is rows a second while sending. *To the last
   merge* is the rows over the time from the first request to the last merge
@@ -551,7 +553,7 @@ in this repository:
 bash infra/up.sh <name>                 # an m8gd.4xlarge
 bash infra/node.sh <name> setup         # the disk, the toolchain, a shutdown timer
 bash infra/node.sh <name> sync          # this checkout
-bash infra/node.sh <name> build         # both programs, with every test
+bash infra/node.sh <name> build         # both programs, the reader's beside /data/target/release/siglake
 bash infra/node.sh <name> ssh           # then, on the machine, from ~/siglake:
 ```
 
@@ -565,6 +567,11 @@ rule with no most for what questions hold.
 ```bash
 scripts/release_bench.sh <release> <stem>   # both; add "hippo" or "hard" for one
 ```
+
+The scripts of this checkout start a reader as `siglake query`, which a
+release has since 1.0.1. Release 1.0.0, whose figures these are, started
+it as `siglake-query serve`: its benchmark is run again with the scripts
+of its own tag.
 
 It expects the payload files under `/data/payloads`. Hippodrome's is the
 public Hippodrome parquet turned into OTLP requests once (`siglake prep`).

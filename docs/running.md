@@ -4,10 +4,10 @@
 > scripts that drive them (`release.sh`, `eks_*.sh`, `cluster_writers.sh`) are the project's test rig on AWS,
 > which is kept outside this repository. They are named here as the record of how a figure was measured.
 
-What it needs, how the three programs are started, how telemetry is sent and
+What it needs, how its three roles are started, how telemetry is sent and
 asked, and what each setting that matters does and costs. Every setting has
-its default and its cost in the program's own help (`siglake serve --help`,
-`siglake compact --help`, `siglake-query serve --help`); the defaults are the
+its default and its cost in the program's own help (`siglake ingest --help`,
+`siglake compact --help`, `siglake query --help`); the defaults are the
 configuration the published measurements were made with, unless a measurement
 says otherwise.
 
@@ -41,8 +41,8 @@ prototype's repository, before the code moved here.
 - **Machines.** Linux on arm64 or x86-64; a release holds both. The figures
   on these pages are measured on Graviton (arm64) with 16 processors and
   64 GiB.
-  The programs size themselves by the processors and memory their container
-  is held to.
+  A process of any role sizes itself by the processors and memory its
+  container is held to.
   The arm64 programs run on any ARMv8 processor. The x86-64 programs are
   built for the level `x86-64-v3` (AVX2, BMI2, FMA and what goes with
   them): Intel's processors since Haswell of 2013 and AMD's since Excavator
@@ -52,18 +52,28 @@ prototype's repository, before the code moved here.
 
 ## The programs
 
-The image `ghcr.io/siglake/siglake:<version>` holds both programs; it starts
-`siglake`, and the reader is at `/usr/local/bin/siglake-query`. The name is a
+There is one command, `siglake`, and a process's role is its first
+argument. The image `ghcr.io/siglake/siglake:<version>` starts `siglake`,
+so a container's arguments begin with the role. The name is a
 list of two images, one for arm64 and one for x86-64 (the same name with
 `-arm64` or `-amd64` after the version), and a machine pulls its own by it.
-The same two programs are attached to the release on GitHub as tarballs,
-for a machine without containers (`siglake-<version>-linux-arm64.tar.gz`,
-`siglake-<version>-linux-amd64.tar.gz`, each with its `.sha256`).
+
+Behind the command are two programs. `siglake` is ingest and compaction.
+The reader is a program of its own, `siglake-query`, and `siglake query`
+becomes it: what follows `query` is given to `siglake-query serve` as it
+stands, in the same process, so whatever started `siglake query` signals
+and waits for the reader itself. `siglake` looks for `siglake-query`
+beside itself and nowhere else, not along `PATH`. The image holds the two
+in `/usr/local/bin`, and the tarball attached to the release on GitHub for
+a machine without containers holds the two as well
+(`siglake-<version>-linux-arm64.tar.gz`,
+`siglake-<version>-linux-amd64.tar.gz`, each with its `.sha256`): keep
+them in one directory.
 
 ```
-siglake serve          ingest: OTLP in, files and commits out
-siglake compact        compaction, upkeep and retention, apart from ingest
-siglake-query serve    SQL over the tables
+siglake ingest     OTLP in, files and commits out
+siglake compact    compaction, upkeep and retention, apart from ingest
+siglake query      SQL over the tables
 
 siglake make-workspace <name> --tables-root <root>    a workspace's three tables
 siglake make-table [namespace.]name --tables-root <root>
@@ -71,8 +81,16 @@ siglake retention [namespace.]name --tables-root <root> [--retention-secs N | --
 siglake catalog list|namespaces|where|register|forget
 ```
 
-Each says which release it is with `--version` and in `siglake_build_info`
-(`siglake_query_build_info` for the reader) at `/metrics`.
+Each program says which release it is with `--version`, and each role in
+`siglake_build_info` (`siglake_query_build_info` for the reader) at
+`/metrics`. `siglake --help` lists the commands and `siglake <command>
+--help` what each takes; `siglake query --help` is the reader's own help,
+which names its program.
+
+In release 1.0.0 ingest was `siglake serve` and a reader was started by
+its program's name, `siglake-query serve`. `siglake serve` is still taken
+as another name for `siglake ingest` in this release, and what started
+`siglake-query serve` starts `siglake query` with the same arguments.
 
 ### Workspaces, with a catalog
 
@@ -86,10 +104,10 @@ ROOT=s3://my-bucket/tables
 siglake make-workspace acme --tables-root $ROOT                      # acme.logs, acme.traces, acme.metrics
 siglake make-table acme.audit --tables-root $ROOT --retention-secs 31536000   # one more table of logs
 
-siglake serve --sink null --tables-root $ROOT --compactor \
+siglake ingest --sink null --tables-root $ROOT --compactor \
     --wal-dir /var/lib/siglake/wal --scratch-dir /var/lib/siglake/scratch
 siglake compact --all-namespaces --scratch-dir /var/lib/siglake/scratch --listen 0.0.0.0:9090
-siglake-query serve --listen 0.0.0.0:7280
+siglake query --listen 0.0.0.0:7280
 ```
 
 - `--sink null` with `--tables-root`: the server has no table of its own and
@@ -200,8 +218,8 @@ No difference that is more than the difference between two runs.
 ### One table, no catalog
 
 ```bash
-siglake serve --sink s3://my-bucket/tables/logs --wal-dir /var/lib/siglake/wal
-siglake-query serve --table logs=s3://my-bucket/tables/logs --listen 0.0.0.0:7280
+siglake ingest --sink s3://my-bucket/tables/logs --wal-dir /var/lib/siglake/wal
+siglake query --table logs=s3://my-bucket/tables/logs --listen 0.0.0.0:7280
 ```
 
 The server takes the table's kind of telemetry alone (`--shape`, logs by
@@ -626,7 +644,7 @@ and no other.
 
 ## Settings that matter
 
-For `siglake serve`:
+For `siglake ingest`:
 
 | setting | default | what it does, and what it costs |
 |---|---|---|
@@ -656,7 +674,7 @@ old files may need together (0.5), `--fold-late` and `--fold-day-rows` for
 late rows folded into their days (on, 2,500,000 a day), `--retention-secs`,
 and `--listen` for `/metrics`.
 
-For `siglake-query serve`:
+For `siglake query`:
 
 | setting | default | what it does, and what it costs |
 |---|---|---|
@@ -677,7 +695,7 @@ For `siglake-query serve`:
 
 ## What to watch
 
-Every program answers `GET /metrics` (Prometheus text) and `/stats` (JSON).
+Every role answers `GET /metrics` (Prometheus text) and `/stats` (JSON).
 The server and the compactor answer `/healthz`, which says the process is
 alive. The server and the reader answer `/readyz`: a reader says it is ready
 once it has read its tables' lists of files, and with a catalog once the
@@ -982,7 +1000,7 @@ seconds. That release counted it, and its readers were killed still:
 | `components/catalog-ca` | For a catalog database whose certificate the machine's own authorities do not vouch for, as a managed database's, signed by its provider's authority: every pod checks the certificate against the key `ca.pem` of the Secret `siglake-catalog`. |
 | `overlays/aws` | EBS gp3 volumes for the log at 8,000 IOPS and 350 MiB/s, the pods' IAM role, and two network load balancers, for senders and for those who ask from outside the cluster (they need the AWS Load Balancer Controller). The namespace is labelled so that the controller holds a new pod not ready until its load balancer passes it connections. |
 | `overlays/eks-test`, `overlays/eks-test-tables` | The test cluster of `infra/eks-up.sh`, with the sender and a Postgres for the catalog inside it; they name this release's image. |
-| `overlays/eks-outside` | The same cluster with nothing in it but the three programs: senders and askers outside it through the load balancers, each with a token, several tables, and the catalog's database outside it over TLS. It names this release's image. |
+| `overlays/eks-outside` | The same cluster with nothing in it but the three roles: senders and askers outside it through the load balancers, each with a token, several tables, and the catalog's database outside it over TLS. It names this release's image. |
 | `overlays/eks-measures` | `eks-outside` with `components/own-measures`, for a cluster given a Prometheus and its adapter by `infra/eks-measures.sh`. It names this release's image. |
 | `overlays/single-node` | One of each on one machine. Renders; not yet applied to a cluster. |
 
@@ -1230,7 +1248,7 @@ the same code.
 
 ## Stopping and starting again
 
-Every program ends cleanly on SIGTERM: a server writes out what its log
+Every role ends cleanly on SIGTERM: a server writes out what its log
 holds, a compactor gives the tables it keeps up as it leaves, a reader sends
 the answers under way first. (With the catalog away a server cannot write
 it out, and waits: see above.) A server that was killed reads its log back

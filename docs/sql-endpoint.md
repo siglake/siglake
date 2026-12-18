@@ -1,6 +1,6 @@
 # The SQL endpoint
 
-What a reader (`siglake-query serve`) promises to whoever asks it questions
+What a reader (`siglake query`) promises to whoever asks it questions
 over HTTP. Everything here is checked: by the tests of `query/src/server.rs`,
 and against a real table through the program itself by
 `scripts/sql_contract_check.sh`.

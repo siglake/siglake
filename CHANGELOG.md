@@ -2,6 +2,25 @@
 
 ## 1.0.1, not yet released
 
+- **One command for every role.** `siglake ingest` takes OTLP in (1.0.0's
+  `siglake serve`), `siglake compact` compacts, and `siglake query` answers
+  SQL (1.0.0's `siglake-query serve`), each with the arguments it had.
+  The reader is still a program of its own, `siglake-query`, and the image
+  and a release's tarball still hold the two files: `siglake query
+  <arguments>` becomes `siglake-query serve <arguments>` in the same
+  process, so `siglake query --help` is the reader's own help and what
+  started it signals the reader itself. It looks for the reader's program
+  beside itself and nowhere else, not along `PATH`: keep the two in one
+  directory, as the image and the tarball have them. Nothing that starts
+  a reader by its program's name has to change, and `siglake serve` is
+  still taken as `siglake ingest` in this release. The manifests under
+  `deploy/k8s` start every role by the one command, and their objects,
+  ports, settings and metrics keep their names. `siglake --help` lists the
+  three roles and then the commands for tables and the catalog; the tools
+  that make and send test data are in the program still and are not
+  listed. Two programs and not one, because they are built to end
+  differently: a reader's question that panics fails alone, and ingest
+  built so took 1.5% fewer rows a second for 1.6% more processor time.
 - **OTLP as JSON is rewritten as protobuf at twice the rate.** One
   processor takes 339 MiB of JSON a second where it took 164: a message is
   written in place after room left for its length, a key is found by a
