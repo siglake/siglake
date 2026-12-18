@@ -64,6 +64,8 @@ curl -s host:4318/v1/logs -H 'content-type: application/json' -H 'siglake-worksp
 - A 64-bit whole number is a string of digits or a number. An enum is its
   number; its name (`SPAN_KIND_SERVER`) is taken too.
 - A decimal is a number, or one of `"NaN"`, `"Infinity"` and `"-Infinity"`.
+  A number is stored as the double nearest its digits, so that the digits
+  an encoder writes for a double give that double again.
 
 The server rewrites the JSON as the protobuf it says and takes that: the
 rows are the rows a protobuf sender's would be, and the write-ahead log

@@ -1158,6 +1158,25 @@ mod tests {
         );
     }
 
+    /// A decimal sent as JSON is the number its digits say, to the last
+    /// bit, where the digits are as many as a double has: sixteen or
+    /// seventeen, as a mean or a share has them. serde_json reads such a
+    /// number to a double that may be the next one unless it is told to
+    /// take the care (`float_roundtrip` in Cargo.toml).
+    #[test]
+    fn a_decimal_is_the_number_its_digits_say() {
+        for digits in ["213.24929859719438", "0.9259338926496359", "1.5860846119992697e-265", "0.30000000000000004", "5e-324", "1.7976931348623157e308", "-0.1", "17"] {
+            let json = format!(r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"gauge":{{"dataPoints":[{{"asDouble":{digits}}}]}}}}]}}]}}]}}"#);
+            let request = ExportMetricsServiceRequest::decode(to_protobuf(Signal::Metrics, json.as_bytes()).unwrap().as_slice()).unwrap();
+            let Some(Data::Gauge(gauge)) = &request.resource_metrics[0].scope_metrics[0].metrics[0].data else { panic!("{request:?}") };
+            assert_eq!(gauge.data_points[0].value, Some(number_data_point::Value::AsDouble(digits.parse().unwrap())), "{digits}");
+            // And as the value of an attribute.
+            let json = format!(r#"{{"resourceLogs":[{{"scopeLogs":[{{"logRecords":[{{"attributes":[{{"key":"k","value":{{"doubleValue":{digits}}}}}]}}]}}]}}]}}"#);
+            let request = ExportLogsServiceRequest::decode(to_protobuf(Signal::Logs, json.as_bytes()).unwrap().as_slice()).unwrap();
+            assert_eq!(request.resource_logs[0].scope_logs[0].log_records[0].attributes[0].value, any(any_value::Value::DoubleValue(digits.parse().unwrap())), "{digits}");
+        }
+    }
+
     #[test]
     fn a_key_is_the_fields_name_either_way() {
         assert!(same("timeUnixNano", "time_unix_nano"));

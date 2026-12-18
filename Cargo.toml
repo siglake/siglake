@@ -33,7 +33,10 @@ object_store = { version = "0.14", features = ["aws"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap", "lz4"] }
 ryu = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: a decimal sent as JSON is read to the double its digits say. Without it serde_json reads a
+# number of sixteen or seventeen digits to a double that may be the next one, and a value would be stored one
+# bit from what was sent (see a_decimal_is_the_number_its_digits_say in src/otlp_json.rs).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 simdutf8 = "0.1"
 tokio-postgres = "0.7"
