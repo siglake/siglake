@@ -1313,25 +1313,87 @@ What the store does otherwise than S3, and what is done about it:
   (`metadata/current.files.json.zst`) and, where there is no catalog,
   `metadata/version-hint.text`. Neither is the commit, which is the
   version's own metadata file, and nothing needs either at once: a
-  reader that finds them a version behind reads that version whole and
+  reader that finds them behind reads the version they name whole and
   looks for the next before it replies, and a writer goes on from the
-  hint to the newest. So neither holds a commit: a program sends one
-  write of such a name at a time and no two within 1.2 seconds, and a
-  write asked for sooner, or one the store did not take, is put off and
-  sent a little later with nobody waiting, always the newest asked. A
-  program that ends waits for those first.
-  What a commit waits where such writes are waited for, as the store's
-  client does by itself: two writers of one table with no catalog, each
-  making a version a second for 40 seconds, three times, made 75 to 79
-  versions, and a commit took 0.33 to 0.34 s at the middle, 0.57 to
-  0.82 s at the ninth in ten and 1.0 to 1.7 s at the 99th in a hundred.
-  One writer at that pace took 0.20 s at the middle, and at a server's
-  own pace, a commit every five seconds with its merges between, no such
-  write was refused.
+  hint to the newest. So neither holds a commit. A program sends one
+  write of such a name at a time and no two within 1.2 seconds. A write
+  asked for sooner is put off, as one is that the store did not take or
+  did not answer within half a second: a task sends what the name is to
+  hold, the newest asked, when the name's time has come, with nobody
+  waiting, and sends it again at that pace for as long as the store
+  refuses it. After a minute of that it gives the write up and says so
+  on standard error, and the name is behind until the next commit
+  writes it. A program that ends waits for the writes put off, ten
+  seconds at the most.
+- **Two writers' writes of such a name are put in order by the store.**
+  Each of two programs that write one table keeps to that pace by
+  itself, and nothing of theirs says whose write lands last. So every
+  such write is sent on a condition (`x-goog-if-generation-match`): that
+  the name still holds what this program last saw it hold. A write that
+  comes over anything else is refused by the store (412), however late
+  it lands. Refused so, the program reads the name. Where it holds the
+  writing of this version of the table, or of a later version that the
+  table has, the write is done with; else it is sent again over what
+  was read. (A later version that the table has not was left by a table
+  that stood at that location before, and is written over.) So neither
+  name goes from a version to an earlier one, whoever writes it. A
+  table's only writer sends one request a write, as it would with no
+  condition, but for a read of each name when it starts and after a
+  write the store did not take; a writer that has met another's write
+  of a name reads the name before its next.
+
+  Measured with no catalog, each writer making a version a second for 40
+  seconds and a third program reading both names ten times a second:
+
+  - Two writers, six runs of 89 to 94 versions. Neither name went back
+    in any of 6,664 readings, and after every run both said the newest
+    version. While the versions came, 2.2 a second, a name was at the
+    newest in 12 to 33 of a hundred readings, one or two versions behind
+    in 55 to 73 and three or more behind in 11 to 22; at the most it
+    was 5 to 7 versions and 1.7 to 3.1 seconds behind. It said the last
+    version 0.3 to 1.4 seconds after that was made. A commit took 0.24
+    to 0.27 s at the middle, 0.28 to 0.38 s at the ninth in ten and 0.36
+    to 0.71 s at the 99th in a hundred. A version took 1.5 to 1.6 writes
+    of the two names, 1.4 to 1.6 reads of them (0.8 to 1.0 kB read a
+    version, the file list being about 2 kB) and 0.02 to 0.28 requests
+    that ask whether the table has a version. Of the 136 to 148 writes of a
+    run the store refused 9 to 14 for the other writer's write and 9 to
+    17 for there being too many, and none was given up. In two more
+    runs that printed each request, a name stood longest, 1.8 to 1.9
+    seconds, where the store refused a write of each writer in turn.
+  - One writer, three runs of 50 to 52 versions: 1.3 to 1.4 writes a
+    version and four or five reads in a run. A commit took 0.17 to
+    0.18 s at the middle. A name was at the most 2 or 3 versions and
+    1.2 to 2.0 seconds behind, and never went back.
+  - One writer at a server's own pace, a commit every five seconds with
+    its merges between, 13 versions: all but the first writes of each
+    name were sent at once, 24 of 28, none was refused and none took
+    half a second. A name was behind in 10 of 400 readings, by one
+    version, for 0.1 to 0.2 seconds at the most.
+  - Two writers whose commits wait for such writes, as the store's
+    client does by itself, on the same condition: three runs of 78 to
+    79 versions. A commit took 0.31 to 0.34 s at the middle, 0.63 to
+    0.66 s at the ninth in ten and 0.96 to 1.01 s at the 99th in a
+    hundred. A name was at the most 2 versions and 0.4 to 1.3 seconds
+    behind, and never went back.
+
+  **In S3 and in a directory** the two names are written as any object
+  is, as 1.0.0 writes them, and nothing puts two writers' writes of a
+  name in order: one of an earlier version that lands after one of a
+  later leaves the name at the earlier until a commit writes it again.
+  siglake's own readers and writers look past what the names say, as
+  above. A program that takes the hint's word for the newest version
+  reads the version it names: a whole version of the table, and an
+  earlier one. That was looked for and not seen. Two writers in S3 at
+  the same pace, from a machine in the bucket's region, six runs of 98
+  to 99 versions: the hint did not go back in 3,158 readings nor the
+  file list in 1,463 (three of the runs), and after every run both said
+  the newest version. A commit's writes of its file list took 0.05 s
+  there at the middle, and versions came 0.4 seconds apart.
 - **The version itself** is made as in S3, by a write that is refused when
-  the name is there already. In every one of those runs each version was
-  one writer's and no version was made twice: 2 to 14 times in a run a
-  writer found the name taken and made the next.
+  the name is there already. In every run of two writers above each
+  version was one writer's and no version was made twice: 3 to 10 times
+  in a run a writer found the name taken and made the next.
 - **Deletes go one object a request**, ten at a time, where S3 takes a
   thousand in one request. `siglake upkeep` took the 850 objects of
   sixteen old versions out in about four seconds.
@@ -1348,11 +1410,10 @@ one volume for the log), with every table in the bucket:
   of 1,000 million rows: all 48 items as written.
 - The OTLP endpoints' contract (`scripts/otlp_contract_check.sh`), with a
   workspace under a catalog, a table without one, and a server killed and
-  started again on its log: 75 of 83 items as written. The other eight
-  have one cause that is not the store's: seven need several requests
-  sent by one `curl --rate`, which that machine's curl (7.76) does not
-  know, so they were never sent, and the eighth counts the 19 rows of
-  those requests among what the tables are to hold.
+  started again on its log: all 83 items as written, sent by curl 8.14.
+  Seven of them are several requests sent by one `curl --rate`, and an
+  eighth counts their rows: a machine whose curl was 7.76, which does
+  not know `--rate`, had 75 of the 83.
 - A table's own retention, with a compactor and its upkeep beside the
   server (`scripts/table_settings_check.sh`): all as written. Rows past
   their table's hour or the compactor's day left within 3 seconds, rows
@@ -1378,6 +1439,12 @@ one volume for the log), with every table in the bucket:
 - **HTTP/2 allowed**, turn about with the default: the loads were all
   committed after 36 to 40 seconds where 34 to 39, and the questions'
   cold geometric mean was 109 to 139 ms where 104 to 111.
+- **With the two names written on a condition**, one more load and one
+  turn of the questions, the same way: 100 million rows acknowledged at
+  3.64 million rows a second (2,848 MiB/s) and all committed 39 seconds
+  after the first request, no request failed and no upload tried again,
+  62.9 bytes a row; every answer the corpus generator's own, cold a
+  geometric mean of 125 ms, warm 3.7 ms.
 
 These are one machine's, of another make than the Graviton machines the
 other figures on these pages are measured on: they say that the store is

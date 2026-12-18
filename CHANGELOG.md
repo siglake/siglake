@@ -137,16 +137,23 @@
   credentials, or the machine's own service account, which is the one
   that was run. On one machine in the bucket's region, with every table in
   the bucket: the SQL endpoint's contract on 1,000 million rows, the OTLP
-  endpoints' (75 of its 83 items, the rest wanting a newer curl than that
-  machine's), a table's own retention with a compactor beside the server,
+  endpoints' (all 83 items), a table's own retention with a compactor
+  beside the server,
   and two writers of one table with no catalog, where every version was
   one writer's. 100 million rows of the hard corpus were acknowledged at
   3.5 to 3.7 million rows a second and 1,000 million at 3.1 million, on
   16 of Google's Axion processors. The store takes about one write a
   second to a name, so the two names every commit writes again are not
-  waited for there and are sent no oftener than it takes them, the
-  newest always the one that lands. Deletes go one object a request. Not run: credentials from a key file, and
-  anything in GKE. See "Google Cloud Storage" in docs/running.md.
+  waited for there and are sent no oftener than it takes them, each on
+  the condition that the name still holds what the writer last saw
+  there: the store refuses a write that would come over another's, so
+  neither name goes from a version to an earlier one whichever of two
+  writers' writes lands last. Both names were read ten times a second
+  through six runs of two writers, and neither went back. In S3 and in a
+  directory the two names are written as in 1.0.0, where nothing puts
+  two writers' writes of them in order. Deletes go one object a
+  request. Not run: credentials from a key file, and anything in GKE.
+  See "Google Cloud Storage" in docs/running.md.
 - **An answer as an Arrow stream, as CSV or as a Parquet file**, asked for
   with `Accept` (`application/vnd.apache.arrow.stream`, `text/csv`,
   `application/vnd.apache.parquet`) and sent as its rows are read, as
