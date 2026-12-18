@@ -3,6 +3,8 @@
 
 use std::io::IsTerminal;
 
+use crate::render::{json_plain, plain};
+
 /// A kind of failure. Each has a word and an exit code of its own, and
 /// neither changes between releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,13 +214,18 @@ impl Failure {
         // Keys in the order a person reads them, whatever order a map keeps.
         let order = ["error", "kind", "exit", "reader_kind", "status", "retry_after_s", "hint"];
         let parts: Vec<String> = order.iter().filter_map(|key| line.get(*key).map(|value| format!("{}:{}", serde_json::Value::from(*key), value))).collect();
-        format!("{{{}}}", parts.join(","))
+        // The words may be a reader's, or name what a table holds: the line
+        // may be read on a terminal, and is sent nothing a terminal acts on.
+        json_plain(&format!("{{{}}}", parts.join(",")))
     }
 
+    /// The failure in words for a person: one line, and the hint on a line
+    /// of its own. Whatever the words hold that a terminal would act on or
+    /// hide is written as its escape: they may be a reader's own.
     pub fn to_text(&self) -> String {
         match &self.hint {
-            Some(hint) => format!("siglake: {}\n  {}", self.message, hint),
-            None => format!("siglake: {}", self.message),
+            Some(hint) => format!("siglake: {}\n  {}", plain(&self.message), plain(hint)),
+            None => format!("siglake: {}", plain(&self.message)),
         }
     }
 }

@@ -872,15 +872,23 @@ pub async fn explain_first(client: &Client, asked: &Asked, retries: u32, most: u
     }
 }
 
+/// The most characters shown of what answers at `/readyz` in place of `ok`.
+pub const READY_WORDS: usize = 160;
+
 /// Whether the reader says it is ready, and its words when it is not.
+///
+/// A reader says why it is not ready in plain text, and so may a gateway
+/// in front of one that is away: nothing tells the two apart, so only a
+/// short piece of the words is given, their first.
 pub async fn ready(client: &Client) -> Result<Result<(), String>, Failure> {
     let mut reply = client.send(http::Method::GET, "/readyz", None, None, false).await?;
     let status = reply.status;
-    let body = reply.collect(4096).await.ok().flatten().unwrap_or_default();
-    let words = String::from_utf8_lossy(&body).trim().to_string();
+    let body = reply.first(4096).await;
+    let text = String::from_utf8_lossy(&body);
+    let words = text.trim();
     match status {
         200 if words == "ok" => Ok(Ok(())),
-        503 if reply.content_type() == "text/plain" => Ok(Err(words)),
+        503 if reply.content_type() == "text/plain" => Ok(Err(if words.chars().count() > READY_WORDS { format!("{}…", words.chars().take(READY_WORDS).collect::<String>()) } else { words.to_string() })),
         _ => Err(Failure::new(Kind::Reply, format!("HTTP {status} from {}/readyz, and not as a reader says whether it is ready", client.target.url())).status(status).hint("is the address a siglake reader's?")),
     }
 }
@@ -908,10 +916,11 @@ pub async fn release(client: &Client) -> Option<(String, Option<String>)> {
     let body = reply.collect(16 * 1024 * 1024).await.ok()??;
     let text = String::from_utf8_lossy(&body);
     let line = text.lines().find(|line| line.starts_with("siglake_query_build_info{"))?;
+    // A release is a few characters, and no more of a label is taken for one.
     let label = |name: &str| {
         let from = line.find(&format!("{name}=\""))? + name.len() + 2;
         let to = line[from..].find('"')? + from;
-        Some(line[from..to].to_string())
+        Some(line[from..to].chars().take(64).collect::<String>())
     };
     Some((label("version")?, label("commit").filter(|commit| !commit.is_empty())))
 }

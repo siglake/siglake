@@ -16,7 +16,7 @@ use crate::failure::{report, Errors, Failure, Kind, Saying};
 use crate::http::{Client, Target, DEFAULT_WAIT};
 use crate::mcp::McpArgs;
 use crate::out::Sink;
-use crate::render::{cell_of, counted, Expanded, Table};
+use crate::render::{cell_of, counted, json_plain, plain, Expanded, Table};
 
 /// The rows of an answer whose most nobody said.
 pub const DEFAULT_ROWS: u64 = 1000;
@@ -412,9 +412,9 @@ impl Says {
             return;
         }
         if self.errors.json() {
-            eprintln!("{json}");
+            eprintln!("{}", json_plain(&json.to_string()));
         } else {
-            eprintln!("siglake: {words}");
+            eprintln!("siglake: {}", plain(words));
         }
     }
 }
@@ -647,7 +647,7 @@ async fn tables(args: TablesArgs) -> Result<(), Failure> {
         }
     } else {
         for table in &tables {
-            sink.write(format!("{}\n", crate::render::plain(&table.name)).as_bytes())?;
+            sink.write(format!("{}\n", plain(&table.name)).as_bytes())?;
         }
     }
     sink.finish()?;
@@ -702,7 +702,7 @@ async fn status(args: StatusArgs) -> Result<(), Failure> {
             "trailers": trailers,
             "client": env!("CARGO_PKG_VERSION"),
         });
-        sink.write(format!("{report}\n").as_bytes())?;
+        sink.write(format!("{}\n", json_plain(&report.to_string())).as_bytes())?;
     } else {
         let mut lines = vec![format!("endpoint  {}  ({})", client.target.url(), resolved.said_by)];
         lines.push(match &release {
@@ -712,7 +712,7 @@ async fn status(args: StatusArgs) -> Result<(), Failure> {
         });
         lines.push(match &ready {
             Ok(()) => "ready     yes".to_string(),
-            Err(words) => format!("ready     no: {}", crate::render::plain(words)),
+            Err(words) => format!("ready     no: {words}"),
         });
         let token = if client.has_token() { "with a token" } else { "without a token" };
         lines.push(match &asking {
@@ -725,6 +725,9 @@ async fn status(args: StatusArgs) -> Result<(), Failure> {
             None => {}
         }
         lines.push(format!("client    {}", env!("CARGO_PKG_VERSION")));
+        // The reader's release, its words and its refusal are a reader's:
+        // each line is shown as one line, with nothing a terminal acts on.
+        let lines: Vec<String> = lines.iter().map(|line| plain(line)).collect();
         sink.write(format!("{}\n", lines.join("\n")).as_bytes())?;
     }
     sink.finish()?;

@@ -203,8 +203,24 @@ refusal is read, and a longer one is kind `reply`), `status` the
 HTTP status where there was one, `hint` what to do where the client knows,
 `retry_after_s` the reader's own, and `reader_kind` the reader's word where
 this release does not know it. A body that is not the reader's own error is
-never shown: what a gateway or a sign-in page says in a reader's place is
-kind `reply`.
+not shown: what a gateway or a sign-in page says in a reader's place is
+kind `reply`. The one exception is `/readyz`. A reader says there in plain
+text why it is not ready, and a gateway may answer `503` in plain text in
+its place, which nothing tells apart: `siglake status` shows the first 160
+characters of what was said and no more.
+
+**What a reader said, on a terminal.** A reader's words, the names of
+tables and columns, a plan, and every value of a row were written by other
+systems. Whatever of them the client writes for a person is written with
+the characters a terminal would act on or hide shown as escapes
+(`\u{1b}`): the control characters, those that turn the direction of text
+around, and those that take no room. That is so on standard error always,
+in words and in the line of JSON (where they are JSON's own `\u001b`, and
+the line says what it said), and on standard output when it is a terminal,
+for every form that is text; lines and tabs stay as they are. Standard
+output that is not a terminal is given the reader's bytes untouched. The
+text of `siglake status` and the names of `siglake tables` are a line
+each wherever they go.
 
 | exit | kind | what |
 |---|---|---|

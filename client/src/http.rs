@@ -366,6 +366,18 @@ impl Reply {
         self.trailers.is_some()
     }
 
+    /// The body's first bytes, `most` of them at the most. No more is read.
+    pub async fn first(&mut self, most: usize) -> Vec<u8> {
+        let mut first = Vec::new();
+        while first.len() < most {
+            match self.chunk().await {
+                Ok(Some(chunk)) => first.extend_from_slice(&chunk[..chunk.len().min(most - first.len())]),
+                _ => break,
+            }
+        }
+        first
+    }
+
     /// The whole body, when it is `most` bytes or fewer; `Ok(None)` when it is longer.
     pub async fn collect(&mut self, most: usize) -> Result<Option<Vec<u8>>, Failure> {
         let mut whole = Vec::new();
