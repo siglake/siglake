@@ -1138,6 +1138,19 @@ impl Store {
         }
     }
 
+    /// What this handle knows of `key`, a name every commit writes again,
+    /// is not to be gone by: whoever holds the handle has read the name and
+    /// found it other than as the handle last wrote it, taken away or
+    /// written over on no condition. The next write of it asks first what
+    /// is there, and is sent where the handle's own word, that it wrote
+    /// this version, would have had nothing sent.
+    pub async fn look_again(&self, key: &StorePath) {
+        if let Some(again) = &self.again {
+            let gate = again.names.lock().expect("the names written again").entry(key.clone()).or_default().gate.clone();
+            gate.lock().await.look = true;
+        }
+    }
+
     /// `version` of the table has no object under a name that every commit
     /// writes again: the newest file list under its fixed name, where the
     /// table has come to hold more files than a list is written for. In S3

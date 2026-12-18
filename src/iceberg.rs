@@ -2486,12 +2486,31 @@ impl Table {
     /// and its file list left an earlier one there, and a table written
     /// before there was such a list has none. Says whether it wrote.
     pub async fn republish(&mut self) -> Result<bool> {
-        let current = get(&self.store, &current_list_key(&self.store)).await?;
-        if current.and_then(|bytes| FileList::decode(&bytes).ok()).is_some_and(|list| readable(list.format) && list.version == self.state.version) {
+        let key = current_list_key(&self.store);
+        let current = get(&self.store, &key).await?;
+        let as_it_should_be = match &current {
+            Some(bytes) if !no_list(bytes) => FileList::decode(bytes).ok().is_some_and(|list| readable(list.format) && list.version == self.state.version),
+            // It says there is none, or is not there where a version with
+            // none has its name taken away: so it should be, if this
+            // version has none.
+            _ => (current.is_some() || self.store.again.is_none()) && self.list_holds().await? > self.list_max,
+        };
+        if as_it_should_be {
             return Ok(false);
         }
+        // What is there is not what this handle last wrote there, or it
+        // would be this version's: the handle asks what is there before it
+        // writes, and does not take its own word that it has written it.
+        self.store.look_again(&key).await;
         self.publish().await;
         Ok(true)
+    }
+
+    /// How many files the list of the current version holds itself: those
+    /// of a gathered manifest are listed beside the manifest.
+    async fn list_holds(&mut self) -> Result<usize> {
+        let groups = self.list_files().await?;
+        Ok(self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum())
     }
 
     /// After a commit has landed: the hint and the file list, for readers.
@@ -4064,6 +4083,52 @@ mod tests {
             a.append(&[file(21)], None).await.unwrap();
             crate::sink::rewrites_settled().await;
             assert_eq!((a.version(), names().await), (15, (Some(15), Some(15))));
+        });
+    }
+
+    /// A table that is closed sees that the file list under the fixed name
+    /// is its newest version's, and writes it again where it is not. Where
+    /// the name was taken away or written over behind the handle's back,
+    /// on no condition, the handle's own word that it wrote this version
+    /// is not gone by: the list is really sent.
+    #[test]
+    fn a_list_found_missing_or_behind_at_close_is_really_written_again() {
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let over: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            let store = Store::putting_off(over.clone());
+            let plain = Store { again: None, ..store.clone() };
+            let key = current_list_key(&plain);
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            table.append(&[file(1)], None).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            let says = || async { get(&plain, &key).await.unwrap().as_deref().and_then(list_version) };
+            assert_eq!(says().await, Some(2));
+            assert!(!table.republish().await.unwrap());
+            // Taken away.
+            over.delete(&key).await.unwrap();
+            assert!(table.republish().await.unwrap());
+            crate::sink::rewrites_settled().await;
+            assert_eq!(says().await, Some(2));
+            // Written over with the first version's list.
+            let earlier = get(&plain, &file_list_key(&plain, 1)).await.unwrap().unwrap();
+            over.put(&key, PutPayload::from(earlier)).await.unwrap();
+            assert_eq!(says().await, Some(1));
+            assert!(table.republish().await.unwrap());
+            crate::sink::rewrites_settled().await;
+            assert_eq!(says().await, Some(2));
+            assert!(!table.republish().await.unwrap());
+            // A version with no list: a name that says so is as it should be, and is made to say so again where it is gone.
+            table.lists_up_to(0);
+            table.append(&[file(2)], None).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            assert!(get(&plain, &key).await.unwrap().is_some_and(|bytes| no_list(&bytes)));
+            assert!(!table.republish().await.unwrap());
+            over.delete(&key).await.unwrap();
+            assert!(table.republish().await.unwrap());
+            crate::sink::rewrites_settled().await;
+            assert!(get(&plain, &key).await.unwrap().is_some_and(|bytes| no_list(&bytes)));
         });
     }
 
