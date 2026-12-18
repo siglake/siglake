@@ -72,7 +72,9 @@ JSON, sent as the rows are read:
   is sent before the rows, so what goes wrong after the first of them
   cannot change it: the last line is then `{"error": "...", "kind": "..."}`
   as below, and the rows before it are not the whole answer. A reply that
-  ends with neither is one the reader did not finish.
+  ends with neither is one the reader did not finish. A reading that ends
+  inside the reader without having said how (a fault of the reader's own)
+  has `"kind": "failed"` as its last line too.
 - What can be told before any row is sent is told with a status, as for an
   answer sent whole: the reply does not begin until the first rows are
   read.
@@ -172,7 +174,10 @@ line.
   client and not by the bytes: a Parquet file that ended short has no
   footer and no reader takes it, but CSV that ended short is still CSV,
   and pyarrow reads an Arrow stream that ended between two batches as a
-  shorter stream, without complaint. Why it ended is not said in these
+  shorter stream, without complaint. So is a reply ended whose reading
+  ended inside the reader without having said how, a fault of the
+  reader's own: in 1.0.0 such a reply ended as a whole one does. Why it
+  ended is not said in these
   forms: the same question asked a line at a time says it in its last
   line, and the reader counts it (`siglake_query_questions_failed`,
   `siglake_query_questions_out_of_time`).

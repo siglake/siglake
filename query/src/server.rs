@@ -541,6 +541,49 @@ struct Parts {
     /// The watch on the question's time, ended with the reply.
     watch: Option<tokio::task::JoinHandle<()>>,
     ended: bool,
+    /// How the reply ends if no more parts come and the last was not said
+    /// to be the last.
+    end: End,
+}
+
+/// How a reply sent in parts ends when the parts stop coming without one
+/// that was said to be the last: by the reading having handed on the whole
+/// answer (`whole`), or else short. The reading sets `whole` once the
+/// answer's last bytes are among the parts; a reading that ends without
+/// that (it panicked, or its task was ended and what would have said why
+/// was not taken in time) has not answered, and its reply is not to end as
+/// a whole answer's does.
+struct End {
+    form: Form,
+    whole: Arc<AtomicBool>,
+    /// Whether the watch ended the question for its time, and that time.
+    timed: Arc<AtomicBool>,
+    limit: Option<Duration>,
+    /// Whether how the question ended has been said, and counted.
+    said_so: Arc<AtomicBool>,
+    served: Arc<Served>,
+}
+
+impl End {
+    /// The part a reply ends with when its parts stopped short of the
+    /// answer's end: why, as the last line, in a form that has a place for
+    /// it; the reply cut in the others ([`Cut`]). `None` for a whole
+    /// answer.
+    fn short(&self) -> Option<Result<Frame<Bytes>, Cut>> {
+        if self.whole.load(Relaxed) {
+            return None;
+        }
+        let why = match (self.timed.load(Relaxed), self.limit) {
+            (true, Some(limit)) => Unanswered::Time(limit),
+            _ => Unanswered::Failed(anyhow::anyhow!("the reading of the answer ended before the answer did")),
+        };
+        // Counted here if nothing has said how the question ended: a
+        // reading that panicked said nothing.
+        if !self.said_so.swap(true, Relaxed) {
+            self.served.count(&why);
+        }
+        Some(if self.form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) })
+    }
 }
 
 impl futures::Stream for Parts {
@@ -557,9 +600,12 @@ impl futures::Stream for Parts {
                 this.ended = last || part.is_err();
                 Poll::Ready(Some(part))
             }
+            // No more parts, and none was said to be the last: the answer
+            // is whole if the reading said so, and else the reply says
+            // that it is not.
             Poll::Ready(None) => {
                 this.ended = true;
-                Poll::Ready(None)
+                Poll::Ready(this.end.short())
             }
             Poll::Pending => Poll::Pending,
         }
@@ -591,6 +637,9 @@ struct Watch {
     reading: tokio::task::AbortHandle,
     closing: Option<Closing>,
     taken: Duration,
+    /// Set when the watch ends the question: for what the reply says if
+    /// what is said here is not taken in time ([`End`]).
+    timed: Arc<AtomicBool>,
 }
 
 /// The watch on the time of a question whose answer is sent in parts. A
@@ -608,7 +657,7 @@ struct Watch {
 /// question: by then nothing of the question is held but the parts not
 /// taken.
 async fn watched(watch: Watch) {
-    let Watch { due: (at, limit), said_so, served, form, parts, reading, closing, taken } = watch;
+    let Watch { due: (at, limit), said_so, served, form, parts, reading, closing, taken, timed } = watch;
     tokio::time::sleep_until(at).await;
     // The reply is held open before anything is said. A reading that finds
     // the end said lets go of the reply at once, as does one that is ended
@@ -617,6 +666,7 @@ async fn watched(watch: Watch) {
     let parts = parts.upgrade();
     if !said_so.swap(true, Relaxed) {
         let why = Unanswered::Time(limit);
+        timed.store(true, Relaxed);
         served.count(&why);
         reading.abort();
         if let Some(parts) = &parts {
@@ -658,6 +708,13 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     let due = asked.within.time.and_then(|limit| Some((tokio::time::Instant::now().checked_add(limit)?.checked_add(LATE)?, limit)));
     let said_so = Arc::new(AtomicBool::new(false));
     let saying = said_so.clone();
+    // Set by the reading once the answer's last bytes are among the parts.
+    let whole = Arc::new(AtomicBool::new(false));
+    let handed_on = whole.clone();
+    #[cfg(test)]
+    let reading_ends_after = *endpoint.reading_ends_after.lock().expect("a test's end");
+    #[cfg(test)]
+    let mut batches_read = 0usize;
     let work = endpoint.begin(async move {
         let rows = engine.rows_within(&asked.query, asked.within).await;
         question.came_to(&rows);
@@ -694,6 +751,11 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                 }
                 Err(why) => break Err(why),
             }
+            #[cfg(test)]
+            {
+                batches_read += 1;
+                assert!(reading_ends_after.is_none_or(|after| batches_read < after), "a test's end of the reading after {batches_read} batches");
+            }
             next = rows.next().await;
         };
         let stats = rows.stats(&engine);
@@ -719,6 +781,9 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                 if !last.is_empty() && parts.send((Ok(Frame::data(last)), false)).await.is_err() {
                     return;
                 }
+                // The whole answer is among the parts: the reply may end
+                // as a whole answer's does.
+                handed_on.store(true, Relaxed);
                 if after {
                     let mut said = hyper::HeaderMap::new();
                     said.insert("siglake-row-count", hyper::header::HeaderValue::from(count));
@@ -755,8 +820,10 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             let response = Response::builder().status(StatusCode::OK).header("content-type", form.content_type());
             let response = if after { response.header("trailer", SAID_AFTER) } else { response };
             // From here on the time is watched by a task of its own: see [`watched`].
-            let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, reading: work.0.abort_handle(), closing, taken: endpoint.limits.taken })));
-            response.body(StreamBody::new(Parts { taken, _work: work, watch, ended: false }).boxed_unsync()).expect("a response")
+            let timed = Arc::new(AtomicBool::new(false));
+            let end = End { form, whole, timed: timed.clone(), limit: due.map(|(_, limit)| limit), said_so: said_so.clone(), served: served.clone() };
+            let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, reading: work.0.abort_handle(), closing, taken: endpoint.limits.taken, timed })));
+            response.body(StreamBody::new(Parts { taken, _work: work, watch, ended: false, end }).boxed_unsync()).expect("a response")
         }
         Ok(Err(why)) => {
             served.count(&why);
@@ -791,6 +858,11 @@ pub struct Endpoint {
     /// what happens when either is not done in time.
     #[cfg(test)]
     writing_takes: std::sync::Mutex<(Duration, Duration)>,
+    /// After how many batches of rows the reading of an answer sent in
+    /// parts ends without a word, as one that panics does: for a test of
+    /// how such a reply ends.
+    #[cfg(test)]
+    reading_ends_after: std::sync::Mutex<Option<usize>>,
 }
 
 impl Endpoint {
@@ -809,6 +881,8 @@ impl Endpoint {
             work_run: Arc::default(),
             #[cfg(test)]
             writing_takes: std::sync::Mutex::default(),
+            #[cfg(test)]
+            reading_ends_after: std::sync::Mutex::default(),
         })
     }
 
@@ -1999,6 +2073,46 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reading_that_ends_without_a_word_does_not_end_its_reply_as_a_whole_answer_ends() {
+        let endpoint = endpoint(Limits { rows: None, ..Limits::default() });
+        let counted = |endpoint: &Endpoint| ["siglake_query_questions", "siglake_query_questions_failed"].map(|name| metric(endpoint, name));
+        let body = json!({"query": "select value, concat('row ', cast(value as varchar)) as said from generate_series(1, 200000)"}).to_string();
+        const LINES: &str = "application/x-ndjson";
+        // Read to its end, the answer is whole in each form.
+        for accept in [LINES, CSV, ARROW, PARQUET] {
+            let (status, _, _, reply) = formed(&endpoint, accept, false, &body).await;
+            assert!(status == StatusCode::OK && reply.is_ok(), "{accept}");
+        }
+        // The reading ends after its second batch of rows without a word, as one that panics does:
+        // by then the reply has begun, and what has been sent of it is no whole answer.
+        *endpoint.reading_ends_after.lock().unwrap() = Some(2);
+        for (accept, trailers) in [(LINES, false), (LINES, true), (CSV, false), (CSV, true), (ARROW, false), (ARROW, true), (PARQUET, false), (PARQUET, true)] {
+            settled(&endpoint).await;
+            let before = counted(&endpoint);
+            let (status, _, _, reply) = formed(&endpoint, accept, trailers, &body).await;
+            assert_eq!(status, StatusCode::OK, "{accept}");
+            match accept {
+                // Lines of JSON have a place for it: the last line says so, and no line counts the rows.
+                LINES => {
+                    let (bytes, after) = reply.expect("lines end as a body ends");
+                    let text = String::from_utf8(bytes.to_vec()).unwrap();
+                    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+                    assert_eq!(last["kind"], "failed", "{last}");
+                    assert!(text.lines().count() > 1 && !text.contains("row_count") && after.is_none(), "{last}");
+                }
+                // The others have none: the reply is cut, which an asker's client sees as a transfer that failed.
+                _ => assert!(reply.is_err(), "{accept} {trailers}: the reply ended as a whole answer's does"),
+            }
+            // It is a question that ended, and failed.
+            settled(&endpoint).await;
+            assert_eq!(counted(&endpoint), [before[0] + 1, before[1] + 1], "{accept}");
+        }
+        *endpoint.reading_ends_after.lock().unwrap() = None;
+        let (status, _, _, reply) = formed(&endpoint, CSV, false, &body).await;
+        assert!(status == StatusCode::OK && reply.is_ok());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn a_reply_whose_reading_ends_as_its_time_is_said_to_be_over_is_told_so_all_the_same() {
         // A reading that lets go of the reply the moment it finds the end said, as one does
@@ -2016,6 +2130,7 @@ mod tests {
                     reading: tokio::spawn(std::future::pending::<()>()).abort_handle(),
                     closing: None,
                     taken: Duration::from_secs(5),
+                    timed: Arc::default(),
                 };
                 let reading = std::thread::spawn(move || {
                     while !said_so.load(Relaxed) {

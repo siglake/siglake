@@ -308,6 +308,15 @@
   as given only if it is the reply, and an answer whose rows were all
   read in time ends with its count of rows however late its asker takes
   the last of it.
+- **A reply is whole only if the reader said so.** An answer sent as its
+  rows are read ended as a whole answer does whenever its reading ended,
+  however that came about: one that ended by a fault of the reader's own,
+  after its first rows were sent, left CSV, an Arrow stream or lines of
+  JSON that looked whole and were not. The reading now says when the
+  answer's last bytes are sent, and a reply without that ends short in
+  CSV, Arrow and Parquet, which a client sees as a transfer that failed
+  (`siglake sql` ends with `incomplete`, exit 13, and leaves no file),
+  and with a last line of the kind `failed` in lines of JSON.
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the
