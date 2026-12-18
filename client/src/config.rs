@@ -287,8 +287,16 @@ impl Connection {
     }
 }
 
-fn same_endpoint(one: &str, other: &str) -> bool {
-    one.trim().trim_end_matches('/').eq_ignore_ascii_case(other.trim().trim_end_matches('/'))
+/// Whether two addresses are one reader's: the same scheme and host, in
+/// whatever case they are written, the same port, with the scheme's own
+/// where none is written, and the same path before the reader's own, to
+/// the letter. Behind one gateway `/teama` and `/TeamA` may be two readers,
+/// and what is no address at all is the same as nothing.
+pub(crate) fn same_endpoint(one: &str, other: &str) -> bool {
+    match (crate::http::Target::parse(one), crate::http::Target::parse(other)) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => false,
+    }
 }
 
 #[cfg(test)]

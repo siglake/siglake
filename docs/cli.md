@@ -56,7 +56,10 @@ The token, where the reader wants one (`--tokens`), the first of these:
    nothing else
 2. `SIGLAKE_TOKEN`
 3. the profile's own token, and only when the address asked is the
-   profile's own: a profile's token is never sent anywhere else
+   profile's own: a profile's token is never sent anywhere else. The
+   address is the profile's own when its scheme, host and port are (in
+   whatever case, `:443` and `:80` said or not) and its path is, to the
+   letter: behind one gateway `/teama` and `/TeamA` may be two readers
 
 `siglake status` says what was chosen and whether it works:
 
