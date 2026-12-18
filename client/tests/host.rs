@@ -176,15 +176,18 @@ fn what_a_model_is_told_and_how_a_number_reaches_it() {
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
         }
 
-        // Decimals of sixteen and seventeen digits, and a number no double is: their digits, as text.
-        let rows = "{\"columns\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"m\"]}\n{\"rows\":[{\"a\":1234567890.123456,\"b\":0.12345678901234567,\"c\":1e400,\"d\":1234567890.12345,\"e\":0.1,\"m\":{\"k\" :\r [ 2.5 , 9007199254740993 ]}}]}\n{\"row_count\":1,\"truncated\":false}\n";
+        // Decimals of sixteen and seventeen digits that a double does not
+        // give back as written, and a number no double is: their digits, as
+        // text. What a double does give back stays a number: fifteen digits,
+        // and a floating-point value as a reader writes one.
+        let rows = "{\"columns\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"m\"]}\n{\"rows\":[{\"a\":99999999999999.99,\"b\":0.12345678901234567,\"c\":1e400,\"d\":1234567890.12345,\"e\":0.30000000000000004,\"m\":{\"k\" :\r [ 2.5 , 9007199254740993 ]}}]}\n{\"row_count\":1,\"truncated\":false}\n";
         let fake = Fake::start(vec![reply(chunked("200 OK", NDJSON, &[rows], &[]))]).await;
         let server = Server::new(fake.client(None), limits, 0);
         let line = server.answer(&call(1, "query_sql", json!({"sql": "select a, b, c, d, e, m from t"}))).await.unwrap();
         assert!(!line.contains('\r') && !line.contains('\n'), "a message is one line, whatever stood between a value's parts");
         let answer: Value = serde_json::from_str(&line).unwrap();
         let text = answer["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("[\"1234567890.123456\",\"0.12345678901234567\",\"1e400\",1234567890.12345,0.1,{\"k\":[2.5,\"9007199254740993\"]}]"), "{text}");
+        assert!(text.contains("[\"99999999999999.99\",\"0.12345678901234567\",\"1e400\",1234567890.12345,0.30000000000000004,{\"k\":[2.5,\"9007199254740993\"]}]"), "{text}");
         assert_eq!(text.lines().count(), 3, "a row a line: {text}");
 
         // A plan that was cut: the plan as the reader wrote it, and what the server says of it apart.

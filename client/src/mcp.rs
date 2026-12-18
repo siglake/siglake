@@ -324,36 +324,41 @@ fn result_line(id: &str, answered: Answered, era: Era) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}")
 }
 
+/// The digits of a number that count and the power of ten of the first of
+/// them: what the number is, however it is written. Nothing is no digits.
+fn digits_of(number: &str) -> Option<(String, i64)> {
+    let number = number.strip_prefix('-').unwrap_or(number);
+    let (mantissa, exponent) = match number.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?.clamp(-1_000_000, 1_000_000)),
+        None => (number, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.len() + fraction.len() == 0 || !whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let all = format!("{whole}{fraction}");
+    let before = (all.len() - all.trim_start_matches('0').len()) as i64;
+    let counted = all.trim_matches('0');
+    if counted.is_empty() {
+        return Some((String::new(), 0));
+    }
+    Some((counted.to_string(), whole.len() as i64 - 1 - before + exponent))
+}
+
 /// A number written so that a program which reads JSON numbers as doubles
-/// reads it right: a whole number within ±2^53, or a decimal of no more
-/// than 15 digits that count, which is as many as every double gives back
-/// as they were written, and neither too large nor too small to be one.
+/// reads it right. A whole number: within ±2^53. A decimal: one that a
+/// double, read from these digits and written out again, gives back as it
+/// was written. Every decimal of 15 digits that count or fewer is one, of
+/// 16 and 17 some are, and so is every value of a floating-point column,
+/// which is written by the reader as the fewest digits that give the
+/// double back. One too large or too small to be a double is not.
 fn a_double_holds(number: &str) -> bool {
     let digits = number.strip_prefix('-').unwrap_or(number);
     if digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return digits.len() < 16 || (digits.len() == 16 && digits <= "9007199254740992");
     }
-    let (mantissa, exponent) = match digits.split_once(['e', 'E']) {
-        Some((mantissa, exponent)) => match exponent.parse::<i64>() {
-            Ok(exponent) => (mantissa, exponent.clamp(-100_000, 100_000)),
-            Err(_) => return false,
-        },
-        None => (digits, 0),
-    };
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if !whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    let whole = whole.trim_start_matches('0');
-    let all = format!("{whole}{fraction}");
-    let counted = all.trim_start_matches('0').trim_end_matches('0');
-    if counted.is_empty() {
-        // Nothing, however it is written.
-        return true;
-    }
-    // The power of ten of its first digit that counts: 1 to 9 is 0.
-    let first = if whole.is_empty() { -1 - (fraction.len() - fraction.trim_start_matches('0').len()) as i64 } else { whole.len() as i64 - 1 };
-    counted.len() <= 15 && (-307..=307).contains(&(first + exponent))
+    let (Some(written), Ok(read)) = (digits_of(digits), digits.parse::<f64>()) else { return false };
+    read.is_finite() && digits_of(&format!("{read:e}")).is_some_and(|given_back| given_back == written)
 }
 
 /// A value's JSON with every number a double does not hold made a string of
@@ -687,7 +692,7 @@ impl Server {
                         "rows": {
                             "type": "array",
                             "items": {"type": "array"},
-                            "description": "Each row as its values in the order of `columns`; null where it has none. Text is a string, a time a string as 2025-12-21T03:14:49.111324Z, bytes a string of hex, a map an object. A number a double does not hold exactly (a whole number past 2^53, a decimal of more than 15 digits that count, or one too large or too small for a double) is a string of its digits.",
+                            "description": "Each row as its values in the order of `columns`; null where it has none. Text is a string, a time a string as 2025-12-21T03:14:49.111324Z, bytes a string of hex, a map an object. A number a double does not hold as it is written (a whole number past 2^53, a decimal a double does not give back digit for digit, which may be so from 16 digits on, or one too large or too small for a double) is a string of its digits.",
                         },
                         "row_count": {"type": "integer", "description": "The rows in `rows`."},
                         "truncated": cut,
@@ -1351,22 +1356,31 @@ mod tests {
             ("1234567890.12345", true),
             ("123456789012345e3", true),
             ("0.000000123456789012345", true),
-            // Sixteen digits that count, and seventeen: a double gives fifteen back as written.
-            ("1234567890.123456", false),
-            ("0.1234567890123456", false),
-            ("0.000012345678901234567", false),
+            // What a floating-point column holds, as a reader writes it: the fewest digits that give the double back.
+            ("0.30000000000000004", true),
+            ("1234.5678901234567", true),
+            ("1.7976931348623157e308", true),
+            ("5e-324", true),
+            // Sixteen digits that count and seventeen: some a double gives back as written, and some it does not.
+            ("1234567890.123456", true),
+            ("8.123456789012346", true),
+            ("8.123456789012345", false),
+            ("99999999999999.99", false),
+            ("0.12345678901234566", true),
+            ("0.12345678901234567", false),
             ("12345678901234567.0", false),
             ("9007199254740993.0", false),
             ("3.14159265358979323846", false),
             // Too large and too small to be a double at all.
             ("1e300", true),
             ("1E-300", true),
-            ("1e308", false),
+            ("1.7976931348623159e308", false),
             ("1e400", false),
             ("-1.5e400", false),
             ("1e-400", false),
-            ("0.5e-310", false),
             ("1e99999999999999999999", false),
+            ("1e", false),
+            (".", false),
         ] {
             assert_eq!(a_double_holds(number), held, "{number}");
         }
@@ -1374,7 +1388,7 @@ mod tests {
         assert_eq!(careful("41"), "41");
         assert!(matches!(careful("{\"a\":1,\"b\":\"9007199254740993\"}"), Cow::Borrowed(_)), "digits inside text are text");
         assert_eq!(careful("{\"pid\":4711,\"t\":1766286889111324000,\"s\":\"a \\\" 99999999999999999999\",\"l\":[1,-9007199254740993]}"), "{\"pid\":4711,\"t\":\"1766286889111324000\",\"s\":\"a \\\" 99999999999999999999\",\"l\":[1,\"-9007199254740993\"]}");
-        assert_eq!(careful("[0.1234567890123456,1e400,1.5]"), "[\"0.1234567890123456\",\"1e400\",1.5]");
+        assert_eq!(careful("[99999999999999.99,1e400,1.5,0.30000000000000004]"), "[\"99999999999999.99\",\"1e400\",1.5,0.30000000000000004]");
         // The white space a writer put between a value's parts is not the
         // value's, and a line end among it would break the row's line in two.
         assert_eq!(careful("{\"a\" :\r\n [ 1 ,\t\"two  words\\r\" ] }"), "{\"a\":[1,\"two  words\\r\"]}");

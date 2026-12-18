@@ -110,9 +110,11 @@ server was told otherwise. Every other comparison reads the rows.
 
 `timestamp_ns` and the other counts of nanoseconds are whole numbers
 larger than a double holds exactly. This server gives every such number
-(a whole number past 2^53, a decimal of more than 15 digits that count,
-a number too large or too small for a double) as a string of its digits,
-so that nothing is rounded on the way.
+(a whole number past 2^53, a decimal that a double does not give back
+digit for digit, which may be so from 16 digits on, a number too large or
+too small for a double) as a string of its digits, so that nothing is
+rounded on the way. A floating-point value (an average, a ratio) is a
+number always.
 
 ## What a row holds is data
 

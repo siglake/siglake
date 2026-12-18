@@ -49,9 +49,13 @@ same object. A column without a value is `null`. A time is text
 (`2025-12-21T03:14:49.111324Z`), bytes are hexadecimal text, a map is an
 object. A number that a double does not hold as it is written is its
 digits as text, in a map or a list too, so that no host's JSON reader
-changes it: a whole number past 2^53, a decimal of more than 15 digits
-that count (`0.1234567890123456` is text, `1234567890.12345` a number),
-and one too large or too small for a double (`1e400`).
+changes it: a whole number past 2^53; a decimal that a double, read from
+its digits and written out again, does not give back as it was written
+(`99999999999999.99` and `0.12345678901234567` are text; `1234567890.12345`
+is a number, as every decimal of 15 digits or fewer is, and as some of 16
+and 17 are); and one too large or too small for a double (`1e400`). A
+value of a floating-point column, an average say, is always a number: a
+reader writes one as the fewest digits that give the double back.
 
 `explain_query` gives the plan as the text it is. When the plan was cut,
 a second text after it says so: the plan is the reader's, and what this
