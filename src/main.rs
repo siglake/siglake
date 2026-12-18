@@ -1,11 +1,14 @@
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Result};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 #[global_allocator]
 static GLOBAL: siglake::heap::Counted = siglake::heap::Counted::new();
 
 #[derive(Parser)]
-#[command(name = "siglake", version = siglake::version::version(), about = "OTLP in, Parquet and Iceberg out: ingest and compaction")]
+#[command(name = "siglake", version = siglake::version::version(), about = "OTLP in, Parquet and Iceberg out, SQL over them: ingest, compaction and query")]
 struct Cli {
     /// Where a merge puts by the sections of an index that it cannot send
     /// to the store yet: a directory on a local disk, made if it is not
@@ -37,51 +40,145 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Convert a slice of the source corpus into a file of OTLP requests.
-    Prep(siglake::bench::PrepArgs),
-    /// Write a file of OTLP trace requests, made up from a seed.
-    GenTraces(siglake::spangen::SpanGenArgs),
-    /// Write a payload file of generated OTLP metrics requests.
-    GenMetrics(siglake::pointgen::PointGenArgs),
-    /// Convert NDJSON log documents into a file of OTLP request payloads.
-    PrepNdjson(siglake::ndjson::NdjsonArgs),
-    /// Drive the worker pool from a payload file, with no network.
-    Bench(siglake::bench::BenchArgs),
-    /// Time the text-index builders alone on decoded files.
-    IndexBench(siglake::indexbench::IndexBenchArgs),
-    /// Run the OTLP endpoint.
-    Serve(siglake::server::ServeArgs),
-    /// Send OTLP log requests to a server.
-    Loadgen(siglake::loadgen::LoadgenArgs),
-    /// Rewrite a payload file so that its records' times span many days.
-    StretchTime(siglake::stretch::StretchArgs),
-    /// Write a payload file's requests again as OTLP's JSON.
-    PayloadJson(siglake::payload_json::PayloadJsonArgs),
-    /// Measure how fast this machine can put objects into the store.
-    S3Bench(siglake::s3bench::S3BenchArgs),
-    /// Many writers committing to one table, and nothing else.
-    CommitBench(siglake::commitbench::CommitBenchArgs),
-    /// Put a table's small data files together into large ones.
-    Merge(siglake::merge::MergeArgs),
-    /// Keep a table compacted from a machine of its own.
+    // The roles.
+    /// Take OTLP in, as logs, traces and metrics, and write it to tables: the ingest role.
+    #[command(alias = "serve", display_order = 1)]
+    Ingest(siglake::server::ServeArgs),
+    /// Keep tables compacted from a machine of its own: the compaction role.
+    #[command(display_order = 2)]
     Compact(siglake::compact::CompactArgs),
-    /// Write the list of a table's files that a reader gets in one request.
-    FileList(siglake::merge::FileListArgs),
+    /// Answer SQL over the tables, over HTTP: the query role.
+    ///
+    /// The reader is a program of its own, `siglake-query`, and this one
+    /// becomes it: what follows `query` is given to `siglake-query serve`
+    /// as it stands, so `siglake query --help` is the reader's own help.
+    /// The reader's program is looked for beside this one and nowhere
+    /// else.
+    #[command(display_order = 3, disable_help_flag = true)]
+    Query {
+        /// What the reader is told: `siglake query --help` lists it.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGUMENTS")]
+        arguments: Vec<OsString>,
+    },
+
+    // What is done to tables and to the catalog.
+    /// Make a workspace's tables of logs, traces and metrics under that root.
+    #[command(display_order = 10)]
+    MakeWorkspace(siglake::server::MakeWorkspaceArgs),
+    /// Make a table under the root that servers of several tables write, ahead of any request for it.
+    #[command(display_order = 11)]
+    MakeTable(siglake::server::MakeTableArgs),
+    /// Say how long a table keeps its rows, or write down how long it is to.
+    #[command(display_order = 12)]
+    Retention(siglake::server::RetentionArgs),
+    /// What the catalog that SIGLAKE_CATALOG names holds, and tables put into it or taken out.
+    #[command(display_order = 13)]
+    Catalog(siglake::catalog::CatalogArgs),
+    /// Put a table's small data files together into large ones.
+    #[command(display_order = 14)]
+    Merge(siglake::merge::MergeArgs),
     /// Take old versions of a table, and the files they alone name, out of the store.
+    #[command(display_order = 15)]
     Upkeep(siglake::upkeep::UpkeepArgs),
     /// Gather the rows of a table's common terms from the index of every file into one object.
+    #[command(display_order = 16)]
     Pack(siglake::pack::PackArgs),
-    /// What the catalog that SIGLAKE_CATALOG names holds, and tables put into it or taken out.
-    Catalog(siglake::catalog::CatalogArgs),
-    /// Make a table under the root that servers of several tables write, ahead of any request for it.
-    MakeTable(siglake::server::MakeTableArgs),
-    /// Make a workspace's tables of logs, traces and metrics under that root.
-    MakeWorkspace(siglake::server::MakeWorkspaceArgs),
-    /// Say how long a table keeps its rows, or write down how long it is to.
-    Retention(siglake::server::RetentionArgs),
+    /// Write the list of a table's files that a reader gets in one request.
+    #[command(display_order = 17)]
+    FileList(siglake::merge::FileListArgs),
+
+    // The tools that make payloads and measure: there, and not listed.
+    /// Convert a slice of the source corpus into a file of OTLP requests.
+    #[command(hide = true)]
+    Prep(siglake::bench::PrepArgs),
+    /// Convert NDJSON log documents into a file of OTLP request payloads.
+    #[command(hide = true)]
+    PrepNdjson(siglake::ndjson::NdjsonArgs),
+    /// Write a file of OTLP trace requests, made up from a seed.
+    #[command(hide = true)]
+    GenTraces(siglake::spangen::SpanGenArgs),
+    /// Write a payload file of generated OTLP metrics requests.
+    #[command(hide = true)]
+    GenMetrics(siglake::pointgen::PointGenArgs),
+    /// Write a payload file's requests again as OTLP's JSON.
+    #[command(hide = true)]
+    PayloadJson(siglake::payload_json::PayloadJsonArgs),
+    /// Rewrite a payload file so that its records' times span many days.
+    #[command(hide = true)]
+    StretchTime(siglake::stretch::StretchArgs),
+    /// Send OTLP log requests to a server.
+    #[command(hide = true)]
+    Loadgen(siglake::loadgen::LoadgenArgs),
+    /// Drive the worker pool from a payload file, with no network.
+    #[command(hide = true)]
+    Bench(siglake::bench::BenchArgs),
+    /// Time the text-index builders alone on decoded files.
+    #[command(hide = true)]
+    IndexBench(siglake::indexbench::IndexBenchArgs),
+    /// Measure how fast this machine can put objects into the store.
+    #[command(hide = true)]
+    S3Bench(siglake::s3bench::S3BenchArgs),
+    /// Many writers committing to one table, and nothing else.
+    #[command(hide = true)]
+    CommitBench(siglake::commitbench::CommitBenchArgs),
+}
+
+/// The command line. What a merge is told, which every command of this
+/// program takes, is left out of the help `siglake help query` prints: the
+/// reader takes none of it.
+fn command() -> clap::Command {
+    let mut command = Cli::command();
+    command.build();
+    command.mut_subcommand("query", |query| query.mut_args(|arg| if arg.is_global_set() { arg.hide(true) } else { arg }))
+}
+
+/// The reader's program, which `siglake query` becomes.
+const READER: &str = "siglake-query";
+
+/// What follows `query` where that is the first thing this program is
+/// told: the reader's arguments as they stand, its `--help` among them.
+fn readers_arguments(mut told: impl Iterator<Item = OsString>) -> Option<Vec<OsString>> {
+    told.next()?;
+    (told.next()? == "query").then(|| told.collect())
+}
+
+/// Where the reader's program is looked for: beside this one, and nowhere
+/// else. A program found by a search of PATH could be any release's.
+fn readers_program(this: &Path) -> PathBuf {
+    this.with_file_name(READER)
+}
+
+/// What is said where it is not there.
+fn no_reader(looked: &Path) -> String {
+    format!("siglake query starts the reader's program, {READER}, which is looked for beside this one and nowhere else: there is none at {}", looked.display())
+}
+
+/// Become the reader: `siglake-query serve` with these arguments, in place
+/// of this process, so that what started `siglake query` has the reader
+/// itself to signal and to wait for. Comes back only where that could not
+/// be done, with why.
+fn become_reader(arguments: Vec<OsString>) -> anyhow::Error {
+    use std::os::unix::process::CommandExt;
+    let this = match std::env::current_exe() {
+        Ok(this) => this,
+        Err(err) => return anyhow!("siglake query starts the reader's program, {READER}, from beside this one, and where this one is could not be told: {err}"),
+    };
+    let program = readers_program(&this);
+    if !program.is_file() {
+        return anyhow::Error::msg(no_reader(&program));
+    }
+    let err = std::process::Command::new(&program).arg("serve").args(arguments).exec();
+    anyhow!("the reader's program at {} could not be started: {err}", program.display())
 }
 
 fn main() -> Result<()> {
+    // `siglake query`, before anything else: what this program does as it
+    // starts is for its own commands, and the reader does its own (it
+    // checks the processor, and makes room for file descriptors unless it
+    // is told not to, which a limit raised here would undo).
+    if let Some(arguments) = readers_arguments(std::env::args_os()) {
+        return Err(become_reader(arguments));
+    }
     // Before anything else: see the module.
     siglake::processor::check();
     siglake::heap::count_if_asked();
@@ -89,7 +186,7 @@ fn main() -> Result<()> {
     if let Err(err) = siglake::descriptors::make_room() {
         eprintln!("no room was made for file descriptors ahead of need: {err}");
     }
-    let cli = Cli::parse();
+    let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|err| err.exit());
     if let Some(dir) = cli.scratch_dir {
         siglake::merge::set_scratch((dir.as_os_str() != "none").then_some(dir));
     }
@@ -98,26 +195,129 @@ fn main() -> Result<()> {
         siglake::merge::set_small_group_rows(rows);
     }
     match cli.command {
-        Command::Prep(args) => siglake::bench::run_prep(args),
-        Command::GenTraces(args) => siglake::spangen::run_span_gen(args),
-        Command::GenMetrics(args) => siglake::pointgen::run_point_gen(args),
-        Command::PrepNdjson(args) => siglake::ndjson::run_prep_ndjson(args),
-        Command::Bench(args) => siglake::bench::run_bench(args),
-        Command::IndexBench(args) => siglake::indexbench::run_index_bench(args),
-        Command::Serve(args) => siglake::server::run_serve(args),
-        Command::Loadgen(args) => siglake::loadgen::run_loadgen(args),
-        Command::StretchTime(args) => siglake::stretch::run_stretch(args),
-        Command::PayloadJson(args) => siglake::payload_json::run_payload_json(args),
-        Command::S3Bench(args) => siglake::s3bench::run_s3_bench(args),
-        Command::CommitBench(args) => siglake::commitbench::run_commit_bench(args),
-        Command::Merge(args) => siglake::merge::run_merge(args),
+        Command::Ingest(args) => siglake::server::run_serve(args),
         Command::Compact(args) => siglake::compact::run_compact(args),
-        Command::FileList(args) => siglake::merge::run_file_list(args),
+        // Told something of this program's own before `query`: the reader is given the rest all the same.
+        Command::Query { arguments } => Err(become_reader(arguments)),
+        Command::MakeWorkspace(args) => siglake::server::run_make_workspace(args),
+        Command::MakeTable(args) => siglake::server::run_make_table(args),
+        Command::Retention(args) => siglake::server::run_retention(args),
+        Command::Catalog(args) => siglake::catalog::run_catalog(args),
+        Command::Merge(args) => siglake::merge::run_merge(args),
         Command::Upkeep(args) => siglake::upkeep::run_upkeep(args),
         Command::Pack(args) => siglake::pack::run_pack(args),
-        Command::Catalog(args) => siglake::catalog::run_catalog(args),
-        Command::MakeTable(args) => siglake::server::run_make_table(args),
-        Command::MakeWorkspace(args) => siglake::server::run_make_workspace(args),
-        Command::Retention(args) => siglake::server::run_retention(args),
+        Command::FileList(args) => siglake::merge::run_file_list(args),
+        Command::Prep(args) => siglake::bench::run_prep(args),
+        Command::PrepNdjson(args) => siglake::ndjson::run_prep_ndjson(args),
+        Command::GenTraces(args) => siglake::spangen::run_span_gen(args),
+        Command::GenMetrics(args) => siglake::pointgen::run_point_gen(args),
+        Command::PayloadJson(args) => siglake::payload_json::run_payload_json(args),
+        Command::StretchTime(args) => siglake::stretch::run_stretch(args),
+        Command::Loadgen(args) => siglake::loadgen::run_loadgen(args),
+        Command::Bench(args) => siglake::bench::run_bench(args),
+        Command::IndexBench(args) => siglake::indexbench::run_index_bench(args),
+        Command::S3Bench(args) => siglake::s3bench::run_s3_bench(args),
+        Command::CommitBench(args) => siglake::commitbench::run_commit_bench(args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn told(words: &[&str]) -> Result<Cli, clap::Error> {
+        let matches = command().try_get_matches_from(std::iter::once("siglake").chain(words.iter().copied()))?;
+        Cli::from_arg_matches(&matches)
+    }
+
+    /// The help of one command, as `siglake help <command>` prints it.
+    fn help_of(name: &str) -> String {
+        command().find_subcommand_mut(name).unwrap().render_long_help().to_string()
+    }
+
+    /// What the reader is given of a command line whose first word is the program's name.
+    fn given(words: &[&str]) -> Option<Vec<OsString>> {
+        readers_arguments(words.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn the_command_line_is_sound() {
+        Cli::command().debug_assert();
+        command().debug_assert();
+    }
+
+    #[test]
+    fn each_role_is_a_command() {
+        assert!(matches!(told(&["ingest", "--sink", "file:///tmp/t"]).map(|cli| cli.command), Ok(Command::Ingest(_))));
+        assert!(matches!(told(&["compact", "--table", "file:///tmp/t"]).map(|cli| cli.command), Ok(Command::Compact(_))));
+        assert!(matches!(told(&["query", "--table", "logs=file:///tmp/t"]).map(|cli| cli.command), Ok(Command::Query { .. })));
+        // What a merge may hold is told before the command or after it.
+        assert!(told(&["--merge-uploads", "2", "compact", "--table", "file:///tmp/t"]).is_ok());
+        assert!(told(&["compact", "--table", "file:///tmp/t", "--merge-uploads", "2"]).is_ok());
+        assert!(told(&["read"]).is_err());
+    }
+
+    #[test]
+    fn ingest_is_still_answered_to_as_serve() {
+        // The name 1.0.0 had for it, kept for a release and not listed.
+        assert!(matches!(told(&["serve", "--sink", "file:///tmp/t"]).map(|cli| cli.command), Ok(Command::Ingest(_))));
+        let help = command().render_help().to_string();
+        assert!(!help.lines().any(|line| line.trim_start().starts_with("serve")), "{help}");
+    }
+
+    #[test]
+    fn help_lists_the_roles_first_and_no_tool() {
+        let help = command().render_help().to_string();
+        let listed: Vec<&str> = help
+            .lines()
+            .skip_while(|line| !line.starts_with("Commands:"))
+            .skip(1)
+            .take_while(|line| line.starts_with("  "))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(listed, ["ingest", "compact", "query", "make-workspace", "make-table", "retention", "catalog", "merge", "upkeep", "pack", "file-list", "help"], "{help}");
+        // The tools that make payloads and measure are there, and not listed.
+        for tool in ["prep", "gen-traces", "gen-metrics", "prep-ndjson", "bench", "index-bench", "loadgen", "stretch-time", "payload-json", "s3-bench", "commit-bench"] {
+            assert!(command().find_subcommand(tool).is_some_and(|command| command.is_hide_set()), "{tool}");
+        }
+    }
+
+    #[test]
+    fn query_gives_the_reader_what_follows_it_as_it_stands() {
+        // As it is started: `query` first, and all after it the reader's, its help and what this program would take for its own.
+        let all = ["siglake", "query", "--table", "logs=s3://bucket/logs", "--listen", "0.0.0.0:7280", "--scratch-dir", "/tmp/s", "--help", "-h", "--version", "--no-such-thing"];
+        assert_eq!(given(&all), Some(all[2..].iter().map(OsString::from).collect()));
+        assert_eq!(given(&["siglake", "query"]), Some(vec![]));
+        // Not another command's word of that name, nor a program told nothing.
+        assert_eq!(given(&["siglake", "ingest", "query"]), None);
+        assert_eq!(given(&["siglake", "--merge-uploads", "2", "query"]), None);
+        assert_eq!(given(&["siglake"]), None);
+        assert_eq!(given(&[]), None);
+        // Told something of its own first, this program gives the reader the rest all the same.
+        let Command::Query { arguments } = told(&["--merge-uploads", "2", "query", "--listen", "0.0.0.0:7280", "--help", "--no-such-thing"]).unwrap().command else { panic!("not the reader") };
+        assert_eq!(arguments, ["--listen", "0.0.0.0:7280", "--help", "--no-such-thing"].map(OsString::from));
+        let Command::Query { arguments } = told(&["--merge-uploads", "2", "query"]).unwrap().command else { panic!("not the reader") };
+        assert!(arguments.is_empty());
+    }
+
+    #[test]
+    fn the_readers_program_is_looked_for_beside_this_one() {
+        assert_eq!(readers_program(Path::new("/usr/local/bin/siglake")), Path::new("/usr/local/bin/siglake-query"));
+        assert_eq!(readers_program(Path::new("/data/target/release/siglake")), Path::new("/data/target/release/siglake-query"));
+        // Where it is not there, what is said names where it was looked for.
+        let said = no_reader(Path::new("/opt/siglake/siglake-query"));
+        assert!(said.ends_with("there is none at /opt/siglake/siglake-query") && said.contains("beside this one and nowhere else"), "{said}");
+    }
+
+    #[test]
+    fn what_a_merge_is_told_is_not_in_querys_help() {
+        let flags = ["--scratch-dir", "--merge-read-ahead-mib", "--merge-uploads", "--merge-small-group-rows"];
+        let (ingest, compact, query) = (help_of("ingest"), help_of("compact"), help_of("query"));
+        for flag in flags {
+            assert!(ingest.contains(flag) && compact.contains(flag), "{flag}");
+            assert!(!query.contains(flag), "{flag} in {query}");
+        }
+        // It says whose help to ask for instead, and what it starts.
+        assert!(query.contains("siglake query --help") && query.contains("siglake-query serve"), "{query}");
     }
 }
