@@ -1551,8 +1551,11 @@ impl Engine {
             // A table read for the first time may have been read a commit
             // behind, see [`LogsTable::settle`]: then the newest version is
             // held by now, and the answer, or the failure, is not kept.
+            // Of the tables its plan scans, and of no other: a question
+            // neither waits for the look at a table it does not read, of
+            // another workspace it may be, nor is told that the look failed.
             let mut moved = false;
-            for (_, table) in &self.tables() {
+            for (_, table) in &scanned {
                 moved |= table.settle().await.map_err(Unanswered::failed)?;
             }
             if !moved {
@@ -1588,9 +1591,10 @@ impl Engine {
                 begun.planned = started.elapsed();
                 // The look for a later version of a table read for the
                 // first time is waited for before any row is given: a row
-                // given cannot be taken back.
+                // given cannot be taken back. Of the tables the plan
+                // scans, as in [`Engine::answer`].
                 let mut moved = false;
-                for (_, table) in &self.tables() {
+                for (_, table) in &scanned {
                     moved |= table.settle().await.map_err(Unanswered::failed)?;
                 }
                 if !moved {

@@ -332,6 +332,12 @@
   have `left_out` to say so; a token for every workspace, and a reader
   without tokens, are told them as before. The figures are still counted
   by the reader and not by the question.
+- **A question waits for, and is failed by, only the tables it reads.**
+  A table first read from its list of files is looked at once more for a
+  later version, and every question waited for that look and was told if
+  it failed, of whichever table it was: a question of one workspace
+  could wait for a table of another, and be told of its store. A
+  question now settles the tables its plan reads.
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the

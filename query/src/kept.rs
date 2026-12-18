@@ -575,6 +575,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_settles_the_tables_its_plan_scans_and_no_other() {
+        let dir = scratch("settles");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        made(Some(&catalog), &dir, "other.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog.clone())).unwrap();
+        let within = |of: &[&str]| Within { workspaces: Some(of.iter().map(|workspace| workspace.to_string()).collect()), ..Within::default() };
+        for sql in ["select count(*) from acme.logs", "select count(*) from other.logs"] {
+            engine.run(sql).await.unwrap();
+        }
+        let other = engine.tables().into_iter().find(|(named, _)| named == "other.logs").unwrap().1;
+        // The look for a later version of the other workspace's table has failed, and no question has been told yet.
+        const WHY: &str = "the store of the other workspace's table did not answer";
+        other.look_failed(WHY);
+        // A question of acme's is answered, whole and a batch at a time, and so is one of no table: none is told of it.
+        for sql in ["select count(*) from acme.logs", "select count(*) from acme.logs a join acme.logs b on a.body = b.body", "select count(*) from generate_series(1, 3)"] {
+            engine.run_within(sql, within(&["acme"])).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            let mut rows = engine.rows_within(sql, within(&["acme"])).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            while let Some(batch) = rows.next().await {
+                batch.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            }
+        }
+        // The question that reads the table is the one told, once: the next finds nothing left to wait for.
+        let why = engine.run_within("select count(*) from other.logs", within(&["other"])).await.err().expect("the look failed");
+        assert!(matches!(why, Unanswered::Failed(_)) && why.to_string().contains(WHY), "{why}");
+        engine.run_within("select count(*) from other.logs", within(&["other"])).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn public_is_a_workspaces_name_and_default_the_readers_own() {
         let dir = scratch("public");
         let catalog = Catalog::memory();
