@@ -387,6 +387,8 @@ pub fn ran(command: Command, within: Duration) -> Ran {
 }
 
 /// `siglake mcp` as a host has it: a line in, a line out.
+/// The MCP server as a host starts it. Its standard output is read only as
+/// far as the test hears: a few lines ahead, and what a pipe holds.
 pub struct Mcp {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -400,7 +402,7 @@ impl Mcp {
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let (said, lines) = std::sync::mpsc::channel();
+        let (said, lines) = std::sync::mpsc::sync_channel(4);
         std::thread::spawn(move || {
             for line in stdout.lines() {
                 let Ok(line) = line else { break };
@@ -410,6 +412,15 @@ impl Mcp {
             }
         });
         Mcp { child, stdin, lines }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Its standard input, for a test that writes to it from a thread of its own.
+    pub fn take_stdin(&mut self) -> ChildStdin {
+        self.stdin.take().unwrap()
     }
 
     pub fn say_bytes(&mut self, line: &[u8]) {

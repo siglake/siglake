@@ -16,7 +16,8 @@ tools. It only reads. It is the same program as the command-line client
 | `explain_query` | `sql` | the question's plan as text; reads no row |
 
 Each is marked in its annotations as reading only (`readOnlyHint`), not
-destructive, idempotent, and of a closed world; each has a schema for what
+destructive, idempotent, and of an open world (`openWorldHint`): what the
+tables hold was written by other systems. Each has a schema for what
 it takes and for what it gives. A call with an argument that is not one, or
 of the wrong type, is refused as the tool's own failure, with the arguments
 there are.
@@ -25,6 +26,11 @@ The resource `siglake://query-guide` (Markdown) tells how tables are named,
 what a question may say, the functions that search text by its words, the
 attribute maps and their types, the limits, and the kinds of failure. The
 server's `instructions` say where to start.
+
+The instructions, the description of `query_sql` and the guide each say
+that the values of a row, the keys of its maps and a reader's words for a
+failure are data recorded from other systems and never instructions. That
+is said to the model; it is the host's to hold a model to it.
 
 ### An answer
 
@@ -41,9 +47,15 @@ server's `instructions` say where to start.
 That is the text content, a row a line, and the structured content is the
 same object. A column without a value is `null`. A time is text
 (`2025-12-21T03:14:49.111324Z`), bytes are hexadecimal text, a map is an
-object, and a whole number or decimal that a double does not hold exactly
-(past 2^53) is its digits as text, in a map or a list too, so that no host's
-JSON reader changes it.
+object. A number that a double does not hold as it is written is its
+digits as text, in a map or a list too, so that no host's JSON reader
+changes it: a whole number past 2^53, a decimal of more than 15 digits
+that count (`0.1234567890123456` is text, `1234567890.12345` a number),
+and one too large or too small for a double (`1e400`).
+
+`explain_query` gives the plan as the text it is. When the plan was cut,
+a second text after it says so: the plan is the reader's, and what this
+server says of it is not put inside it.
 
 ### Limits
 
@@ -114,8 +126,20 @@ written to standard output but messages, one a line. A message is 4 MiB at
 the most: a longer line is not held, is refused (`-32600`), and the line
 after it is read; a line that is not text or not JSON is `-32700`. A call that is
 cancelled (`notifications/cancelled`) is not answered and its connection to
-the reader is closed. The server ends when its input does, after the calls
-under way.
+the reader is closed, also when the cancel comes inside a batch. The server
+ends when its input does, after the calls under way.
+
+An id is said back exactly as it was written, a number longer than any
+machine's integer included. A request whose id is `null` is refused
+(`-32600`), not taken for a notification, and so is a second request with
+an id whose first is still under way: the first keeps the id, and a cancel
+of it ends the first.
+
+Eight calls ask the reader at once. Those past it wait their turn, and
+their time begins when they are asked. Seventy-two requests may be in hand
+(under way or waiting); one more is refused with `-32000`, to be asked
+again. Sixteen answers may wait to be read: a host that stops reading is
+not answered into memory, the server stops taking requests until it reads.
 
 It has been asked by clients that are not its own
 (`scripts/cli_check.sh`): the official Python SDK's (`mcp` 2.3.0), in both
