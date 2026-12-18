@@ -41,6 +41,14 @@ rows/s of logs, every row counted by DuckDB and by the readers, and three
 hundred million more while each ingest pod was replaced in turn, none lost
 and none twice (`rc1k`).
 
+`1.0.0-rc.2` is the candidate with the decimal mended, and 1.0.0 is its
+source with the version changed. On a machine of each architecture its
+image as the registry holds it was run end to end, and its programs as the
+release on GitHub holds them were asked what the OTLP endpoints promise (62
+of 62, the decimal among them, which the first candidate fails), what the
+SQL endpoint promises (32 of 32) and the 49 steps of the first page (49 of
+49).
+
 ## The machine and the rule
 
 One **m8gd.4xlarge** in us-west-2: 16 Graviton4 vCPU, 64 GiB, local NVMe,
