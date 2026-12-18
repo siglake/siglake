@@ -29,12 +29,17 @@ the one program, `target/release/siglake`. This build holds the client only:
 `siglake serve`, `ingest`, `compact` and `query` answer that the servers are
 in the release for Linux and in the image, and exit 19.
 
-What this page says was checked by `scripts/cli_check.sh`, 329 checks
+What this page says was checked by `scripts/cli_check.sh`: 369 checks
 against readers over a table of each signal, on Linux on arm64 with the
 program built for glibc and, as one file that needs nothing else, for musl
 (`--target aarch64-unknown-linux-musl`). The build for amd64 with musl was
-run for a part of them by an emulator on the same machine, not on a
-processor of its own. **A build for macOS has not been tried.**
+run for 18 more by an emulator on the same machine, not on a processor of
+its own. The check ends with a status other than 0 when one of its checks
+is not true, and its result names every part it did not run for want of
+the tool that part runs with (the MCP inspector, Claude Code, another
+build of the client): in these runs each of them ran. The crate's own
+tests are 93, a reader made of bytes and one behind TLS among what they
+ask. **A build for macOS has not been tried.**
 
 ## Where it asks
 

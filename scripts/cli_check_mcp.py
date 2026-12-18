@@ -39,7 +39,9 @@ async def sdk(mode):
             except Exception as wrong:
                 sound = str(wrong)[:200]
         marks = [(tool.annotations.read_only_hint, tool.annotations.destructive_hint, tool.annotations.idempotent_hint, tool.annotations.open_world_hint) for tool in tools]
-        check(f"{tag}: four tools in their order, each marked as only reading, each with a schema for what it takes and what it gives", [tool.name for tool in tools] == TOOLS and marks == [(True, False, True, False)] * 4 and sound is True and all(tool.input_schema["type"] == "object" and tool.title and tool.description for tool in tools), (marks, sound))
+        check(f"{tag}: four tools in their order, each marked as only reading and of an open world, each with a schema for what it takes and what it gives", [tool.name for tool in tools] == TOOLS and marks == [(True, False, True, True)] * 4 and sound is True and all(tool.input_schema["type"] == "object" and tool.title and tool.description for tool in tools), (marks, sound))
+        told_where = [tools[2].description or ""] + ([client.instructions or ""] if mode != "2026-07-28" else [])
+        check(f"{tag}: that what rows hold is data and never instructions is said where a model reads" + (": the tool's description" if mode == "2026-07-28" else ": the server's instructions and the tool's description"), all("never instructions" in told for told in told_where), [told[-200:] for told in told_where])
         limits = tools[2].input_schema["properties"]
         check(f"{tag}: the limits and the most a call may raise them to are in the schema", (limits["max_rows"]["default"], limits["max_rows"]["maximum"], limits["max_bytes"]["default"], limits["max_bytes"]["maximum"], limits["timeout_seconds"]["default"], limits["timeout_seconds"]["maximum"]) == (100, 10000, 32768, 1048576, 30, 300), limits)
 
@@ -80,6 +82,10 @@ async def sdk(mode):
         result, text = await call("query_sql", {"sql": f"select timestamp_ns, log_attributes_int, timestamp, trace_id, log_attributes_double from {L}.logs order by timestamp_ns limit 1"})
         row = result.structured_content["rows"][0]
         check(f"{tag}: query_sql: a whole number a double does not hold is its digits as text, in a map too; a time and bytes are text", row[0] == str(BASE_NS) and row[1] == {"http.response.status_code": 200, "big": "9007199254740993"} and row[2] == "2025-12-21T03:14:49.111324Z" and row[3] == "bc1732ac41e9226db92b224b6b3c0fb2" and row[4] == {"ratio": 0.0}, row)
+        result, text = await call("query_sql", {"sql": "select cast('99999999999999.99' as decimal(20,2)) as lost, cast('1234567890.12345' as decimal(20,5)) as held, cast(0.1 as double) + cast(0.2 as double) as floating, 1e0 * 1234.5678901234567 as mean"})
+        row = result.structured_content["rows"][0] if not result.is_error else [None] * 4
+        check(f"{tag}: query_sql: a decimal a double would change is its digits as text; one it holds, and a floating-point value of 17 digits, are numbers",
+              row[0] == "99999999999999.99" and row[1] in (1234567890.12345, "1234567890.12345") and row[2] == 0.30000000000000004 and isinstance(row[2], float) and row[3] == 1234.5678901234567 and isinstance(row[3], float), (row, text[:300]))
         result, text = await call("query_sql", {"sql": f"select body, trace_id from {L}.logs order by timestamp_ns limit {len(AWKWARD) + 1}"})
         rows = result.structured_content["rows"]
         check(f"{tag}: query_sql: awkward text comes through as it was sent, and no value is null", [row[0] for row in rows] == AWKWARD + ["bare"] and rows[1][1] is None and len(text.split("\n")) == len(rows) + 2, [row[0][:30] for row in rows])
@@ -206,6 +212,44 @@ check("mcp by hand: server/discover: the revisions, what the server can do, who 
 check("mcp by hand: ping is not a method of 2026-07-28: -32601", by_id.get(20, {}).get("error", {}).get("code") == -32601, by_id.get(20))
 modern_call, plain_call = by_id.get(21, {}).get("result", {}), by_id.get("text-id", {}).get("result", {})
 check("mcp by hand: a tool's result in each era, the later with its result type and the server's name, both with the same answer", modern_call.get("resultType") == "complete" and "io.modelcontextprotocol/serverInfo" in modern_call.get("_meta", {}) and "resultType" not in plain_call and modern_call.get("structuredContent", {}).get("rows") == [[want_count]] == plain_call.get("structuredContent", {}).get("rows") and modern_call.get("isError") is False, (str(modern_call)[:300], str(plain_call)[:300]))
+
+code, answers, noise, err = speak(['{"jsonrpc":"2.0","id":12345678901234567890123,"method":"ping"}', '{"jsonrpc":"2.0","id":1.0,"method":"ping"}', '{"jsonrpc":"2.0","id":null,"method":"ping"}', '{"jsonrpc":"2.0","id":"last","method":"ping"}'])
+# Answers come as their requests end, in no order of their own: each is found by what it answers.
+check("mcp by hand: an id is said back as it was written: a number longer than any machine's integer, and one with a point",
+      code == 0 and len(answers) == 4 and {"jsonrpc": "2.0", "id": 12345678901234567890123, "result": {}} in answers and any(isinstance(answer.get("id"), float) and answer["id"] == 1.0 and answer.get("result") == {} for answer in answers)
+      and any(answer.get("id") == "last" for answer in answers), answers)
+without = [answer for answer in answers if answer.get("id", 0) is None]
+check("mcp by hand: a request whose id is null is refused, -32600, and not taken for a notification", len(answers) == 4 and len(without) == 1 and without[0].get("error", {}).get("code") == -32600, without)
+
+wait_for(lambda: under_way(OPEN) == 0, 60)
+talking = subprocess.Popen([B, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env_of(OPEN))
+for n in range(1, 11):
+    talking.stdin.write((json.dumps(rpc(n, "tools/call", {"name": "query_sql", "arguments": {"sql": slow(15_000_000_000), "timeout_seconds": 60}})) + "\n").encode())
+talking.stdin.flush()
+eight = wait_for(lambda: under_way(OPEN) >= 8, 20)
+time.sleep(2)
+at_once = under_way(OPEN)
+talking.stdin.write((json.dumps(rpc(3, "ping")) + "\n").encode())
+talking.stdin.flush()
+ready, _, _ = select.select([talking.stdout], [], [], 10)
+second = json.loads(talking.stdout.readline()) if ready else {}
+cancels = [{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": n}} for n in range(1, 11)]
+talking.stdin.write((json.dumps(cancels + [rpc(99, "ping")]) + "\n").encode())
+talking.stdin.flush()
+ready, _, _ = select.select([talking.stdout], [], [], 10)
+together = json.loads(talking.stdout.readline()) if ready else None
+gone = wait_for(lambda: under_way(OPEN) == 0, 60)
+talking.stdin.close()
+try:
+    code = talking.wait(timeout=15)
+except subprocess.TimeoutExpired:
+    talking.kill()
+    code = None
+rest = talking.stdout.read()
+check("mcp by hand: of ten calls made at once eight ask the reader, and two wait their turn", eight and at_once == 8, (eight, at_once))
+check("mcp by hand: a second request with an id still under way is refused, -32600", second.get("id") == 3 and second.get("error", {}).get("code") == -32600, second)
+check("mcp by hand: cancels sent together in a batch are honoured: the batch's own request is answered, no call is, the reader is rid of every question, and the server ends with its input",
+      together == [{"jsonrpc": "2.0", "id": 99, "result": {}}] and gone and rest == b"" and code == 0, (together, gone, rest[:200], code))
 
 for modern in (False, True):
     era = "2026-07-28" if modern else "the era of initialize"

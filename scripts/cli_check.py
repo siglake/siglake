@@ -14,7 +14,7 @@ The exit status is 0 only when every check that ran is true: 1 when one is
 not, and 1 with a line that says `"finished": false` when the checks did
 not come to their end.
 """
-import asyncio, csv, datetime, fcntl, io, json, os, pty, re, select, shlex, shutil, socket, socketserver, ssl, stat, struct, subprocess, sys, termios, threading, time, urllib.error, urllib.request
+import asyncio, csv, datetime, fcntl, io, json, os, pty, re, select, shlex, shutil, signal, socket, socketserver, ssl, stat, struct, subprocess, sys, termios, threading, time, urllib.error, urllib.request
 
 BASE_NS = 1766286889111324000
 AWKWARD = ["plain words", "a comma, a \"quote\" and\na second line", "", "Ошибка: заказ не оплачен", "日本語のログ、失败", "=SUM(A1:A2) looks like a formula",
@@ -181,6 +181,10 @@ def ended(running, base, seconds=15.0):
 fake_seen = []
 fake_turns = {}
 ARROW_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+# What a terminal would act on or hide: an escape that clears it, the same begun by its one 8-bit character,
+# text turned around, and a character that takes no room.
+ESCAPES = "\x1b[2J\u009b31m \u202etxt.exe\u200b"
+ESCAPED = "\\u{1b}[2J\\u{9b}31m \\u{202e}txt.exe\\u{200b}"
 
 
 def whole(status, ctype, body, more=""):
@@ -236,6 +240,43 @@ class Fake(socketserver.StreamRequestHandler):
             reply = whole(f"{status} Said", "application/json", json.dumps({"error": f"the fake's words for {word}", "kind": word}).encode(), "retry-after: 1\r\n" if status == "503" else "")
         elif case == "notready":
             reply = whole("503 Service Unavailable", "text/plain", b"reading the tables, or waiting for the catalog\n") if path.endswith("/readyz") else whole("404 Not Found", "application/json", b'{"error":"no such path","kind":"request"}')
+        elif case == "silent":
+            # The request is taken and nothing is said, for longer than any check waits.
+            time.sleep(40)
+            return
+        elif case == "stall":
+            # A reply begun and then left: its head, a first part, and nothing more.
+            try:
+                self.wfile.write(chunked(accept, [b"n\n1\n"], end=False))
+                self.wfile.flush()
+            except OSError:
+                pass
+            time.sleep(40)
+            return
+        elif case == "longline":
+            # A line of rows that does not end: 300 MiB of it, or as much as is taken.
+            poured = 0
+            try:
+                self.wfile.write(b"HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\n\r\n" + b'{"columns":["a"]}\n{"rows":[{"a":"')
+                for _ in range(300):
+                    self.wfile.write(b"a" * (1024 * 1024))
+                    poured += 1
+            except OSError:
+                pass
+            fake_turns["longline-mib"] = poured
+            return
+        elif case == "words":
+            reply = whole("400 Bad Request", "application/json", json.dumps({"error": f"SQL error: {ESCAPES} is not a statement", "kind": "question"}).encode())
+        elif case == "gateway":
+            # Something in front of a reader, with a page of its own for what it could not reach.
+            if path.endswith("/readyz"):
+                reply = whole("503 Service Unavailable", "text/plain", (f"upstream connect error {ESCAPES}\n" + "the gateway's own long account of itself. " * 80).encode())
+            elif path.endswith("/metrics"):
+                reply = whole("200 OK", "text/plain", f'siglake_query_build_info{{version="1.0.1{ESCAPES}",commit="abc\x1b]0;title\x07"}} 1\n'.encode())
+            else:
+                reply = whole("401 Unauthorized", "application/json", json.dumps({"error": f"no token {ESCAPES}", "kind": "token"}).encode())
+        elif case == "moved":
+            reply = whole("307 Temporary Redirect", "text/html", b"<a href=elsewhere>moved</a>", f"location: {FAKE}/elsewhere{path[len('/moved'):]}\r\n")
         elif case == "busyonce":
             reply = whole("503 Service Unavailable", "application/json", b'{"error":"come back","kind":"busy"}', "retry-after: 1\r\n") if turn == 1 else chunked(accept, [b"n\n1\n"])
         else:
@@ -849,6 +890,204 @@ os.remove(f"{W}/large.out")
 figures["large_answer"] = {"rows": spans, "json_rows_the_readers_most": 100000, "peak": "VmHWM of the client, read every 4 ms", "forms": large}
 check("a large answer in each form: the client holds a small part of it, whatever the answer's size", all(one["exit"] == 0 and 0 < one["peak_rss_mib"] < 64 for one in large.values()) and large["csv"]["bytes"] > 500_000_000, large)
 
+# ---------------------------------------------------------------- bounds, time, a reader's words, files and tokens
+def shows_nothing_a_terminal_acts_on(text):
+    return not any(mark in text for mark in ("\x1b", "\x07", "\u009b", "\u202e", "\u200b"))
+
+
+began = time.time()
+code, out, err = run(["tables", "--timeout", "1s"], endpoint=FAKE + "/silent")
+check("time: something that takes a request and says nothing: tables --timeout 1s is exit 7 after about a second", code == 7 and (said(err)[0] or {}).get("kind") == "time" and time.time() - began < 6, (code, err[:300], time.time() - began))
+began = time.time()
+code, out, err = run(["status", "--timeout", "1s"], endpoint=FAKE + "/silent")
+check("time: and status --timeout 1s likewise", code == 7 and (said(err)[0] or {}).get("kind") == "time" and time.time() - began < 6, (code, err[:300], time.time() - began))
+began = time.time()
+code, out, err = run(["tables"], endpoint=FAKE + "/silent")
+check("time: tables told nothing waits thirty seconds, not without end", code == 7 and 25 < time.time() - began < 40, (code, err[:300], time.time() - began))
+began = time.time()
+code, out, err = run(["sql", "select 1", "--timeout", "1s"], endpoint=FAKE + "/stall")
+check("time: a reply that begins and then stops is given up: exit 7", code == 7 and (said(err)[-1] or {}).get("kind") == "time" and time.time() - began < 15, (code, err[:300], time.time() - began))
+
+child = subprocess.Popen([B, "sql", "select 1", "--format", "table"], env=env_of(FAKE + "/longline"), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+peak = peak_of(child.pid, child)
+out, err = child.communicate()
+told = (said(err.decode(errors="replace")) or [None])[-1] or {}
+figures["a_line_without_end"] = {"poured_mib": fake_turns.get("longline-mib"), "peak_rss_mib": round(peak / 1024, 1), "exit": child.returncode}
+check("bounds: a line of an answer that does not end is refused at 64 MiB (exit 15), and the client has held no more than that of 300 MiB poured",
+      child.returncode == 15 and told.get("kind") == "reply" and "longer than 67108864 bytes" in told.get("error", "") and 0 < peak / 1024 < 256, (child.returncode, err[:300], peak))
+
+code, out, err = on_a_terminal(["sql", "selec 1", "--errors", "text", "--endpoint", FAKE + "/words"])
+check("words: a reader's words for a failure, on a terminal: what a terminal would act on or hide is shown as escapes", code == 3 and shows_nothing_a_terminal_acts_on(err) and f"SQL error: {ESCAPED} is not a statement" in err, (code, err))
+code, out, err = run(["sql", "selec 1"], endpoint=FAKE + "/words")
+try:
+    told = json.loads(err.strip())
+except ValueError:
+    told = {}
+check("words: and as JSON: one line that says them, and holds none of those characters as itself", code == 3 and shows_nothing_a_terminal_acts_on(err) and told.get("error") == f"SQL error: {ESCAPES} is not a statement", (code, err))
+red = f"select body from {L}.logs where body like '%red%' limit 1"
+code, out, err = on_a_terminal(["sql", red, "--format", "csv"])
+code2, out2, err2 = run(["sql", red, "--format", "csv"])
+check("on a terminal: CSV asked for there shows a row's escape codes too, and is the reader's own bytes anywhere else", code == 0 and "\x1b" not in out and "\\u{1b}[31mred" in out and code2 == 0 and b"\x1b[31mred" in out2, (code, out, out2))
+code, out, err = on_a_terminal(["tables"])
+check("on a terminal: the list of tables, a name a line as anywhere else", code == 0 and f"{L}.logs" in out.split() and out.split() == run(["tables"])[1].decode().split(), (code, out, err))
+escaping = "select '\x1b[31mred' as c"
+code2, out2, err2 = run(["explain", escaping])
+if code2 == 0 and b"\x1b[31mred" in out2:
+    code, out, err = on_a_terminal(["explain", escaping])
+    check("on a terminal: a plan's own escape codes are shown and not obeyed", code == 0 and "\x1b" not in out and "\\u{1b}[31mred" in out, (code, out, err))
+else:
+    skipped.append("a plan with an escape code in it, on a terminal: this reader's plan of such a question holds none")
+for more in ([], ["--json"]):
+    code, out, err = run(["status", *more], endpoint=FAKE + "/gateway")
+    text = out.decode()
+    ready = next((line for line in text.splitlines() if line.startswith("ready ")), "")
+    if more:
+        try:
+            piece = json.loads(text).get("not_ready", "")
+        except ValueError:
+            piece = None
+        check("status --json at such a page: the object, with as short a piece", code == 16 and shows_nothing_a_terminal_acts_on(text + err) and piece is not None and len(piece) == 161 and piece.startswith("upstream connect error"), (code, text[:400], err[:300]))
+    else:
+        check("status: what answers 503 in plain text may be a gateway's page: a short piece of it on one line, and nothing of it or of a reader's release that a terminal acts on",
+              code == 16 and shows_nothing_a_terminal_acts_on(text + err) and ready.startswith("ready     no: upstream connect error") and ready.endswith("…") and all(len(line) < 300 for line in text.splitlines()) and f"1.0.1{ESCAPED}" in text, (code, text[:600], err[:300]))
+before = len(fake_seen)
+code, out, err = run(["sql", "select 1"], endpoint=FAKE + "/moved", SIGLAKE_TOKEN="a-token-of-the-check")
+after = fake_seen[before:]
+check("a reader that sends the asker elsewhere (307) is not followed: exit 15, and the token goes nowhere else", code == 15 and (said(err)[0] or {}).get("status") == 307 and [seen["case"] for seen in after] == ["moved"] and after[0]["authorization"], (code, err[:300], after))
+
+twenty = f"select trace_id, span_id from {L}.traces order by trace_id, span_id limit 20"
+_, plain, _ = run(["sql", twenty, "--format", "csv"])
+code, out, err = run(["sql", twenty, "--format", "csv", "-o", "/dev/stdout"])
+check("-o /dev/stdout: standard output by its name is written to, and is given the same answer", code == 0 and out == plain and plain.count(b"\n") == 21, (code, out[:200], err[:300]))
+code, out, err = run(["sql", twenty, "--format", "csv", "-o", "-"])
+check("-o -: standard output", code == 0 and out == plain, (code, out[:200], err[:300]))
+code, out, err = run(["sql", twenty, "--format", "csv", "-o", "/dev/null"])
+check("-o /dev/null: written to, and still the device it was", code == 0 and out == b"" and stat.S_ISCHR(os.stat("/dev/null").st_mode), (code, err[:300]))
+kept = f"{W}/kept.csv"
+with open(kept, "w") as older:
+    older.write("an older answer")
+os.chmod(kept, 0o640)
+code, out, err = run(["sql", twenty, "-o", kept])
+check("-o a file that was there: the answer in its place, with the mode it had", code == 0 and open(kept, "rb").read() == plain and stat.S_IMODE(os.stat(kept).st_mode) == 0o640, (code, err[:300], oct(os.stat(kept).st_mode)))
+fifo = f"{W}/answers.fifo"
+if os.path.lexists(fifo):
+    os.remove(fifo)
+os.mkfifo(fifo)
+reading = subprocess.Popen(["cat", fifo], stdout=subprocess.PIPE)
+try:
+    code, out, err = run(["sql", twenty, "--format", "csv", "-o", fifo], timeout=30)
+    got = reading.communicate(timeout=10)[0]
+except subprocess.TimeoutExpired:
+    code, got = None, None
+    reading.kill()
+check("-o a FIFO: its reader is given the answer, and it is still a FIFO", code == 0 and got == plain and stat.S_ISFIFO(os.stat(fifo).st_mode), (code, got and got[:100]))
+os.remove(fifo)
+interrupted = f"{W}/interrupted"
+shutil.rmtree(interrupted, ignore_errors=True)
+os.makedirs(interrupted)
+with open(f"{interrupted}/answer.csv", "w") as older:
+    older.write("an older answer")
+wait_for(lambda: under_way(OPEN) == 0, 30)
+child = subprocess.Popen([B, "sql", slow(20_000_000_000), "-o", f"{interrupted}/answer.csv", "--timeout", "60s"], env=env_of(OPEN), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+asking = wait_for(lambda: under_way(OPEN) >= 1)
+parts = [name for name in os.listdir(interrupted) if name != "answer.csv"]
+child.send_signal(signal.SIGTERM)
+try:
+    code = child.wait(timeout=20)
+except subprocess.TimeoutExpired:
+    child.kill()
+    code = None
+said_then = child.stderr.read()
+left = sorted(os.listdir(interrupted))
+check("-o, interrupted (SIGTERM): the part beside the file has a name of 16 digits nobody can tell beforehand, it is taken away, the file is what it was, and the command ends by the signal without a word",
+      asking and len(parts) == 1 and re.fullmatch(r"\.answer\.csv\.[0-9a-f]{16}\.part", parts[0]) and code == -signal.SIGTERM and left == ["answer.csv"] and open(f"{interrupted}/answer.csv").read() == "an older answer" and said_then == b"", (asking, parts, code, left, said_then[:200]))
+check("-o, interrupted: and the reader is rid of the question", wait_for(lambda: under_way(OPEN) == 0, 45), under_way(OPEN))
+
+code, out, err = run(["sql", "select 1", "--connect-timeout", "300ms"], endpoint="http://192.0.2.1:9", SIGLAKE_TOKEN=asker)
+notes = [note for note in said(err) if note and note.get("notice")]
+check("a token over plain http to another machine: said once, before it is sent (token_in_the_clear), and the token itself never", code == 12 and len(notes) == 1 and notes[0]["notice"] == "token_in_the_clear" and asker not in err, (code, err[:400].replace(asker, "<token>")))
+code, out, err = run(["sql", question], endpoint=TOK, SIGLAKE_TOKEN=asker)
+check("and to this machine nothing is said of it", code == 0 and err == "", (code, err[:300].replace(asker, "<token>")))
+with open(os.open(f"{W}/token.long", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as long_one:
+    long_one.write("a" * (1 << 20))
+code, out, err = run(["sql", question, "--token-file", f"{W}/token.long"], endpoint=TOK)
+check("a token file longer than a token may be: refused, exit 14", code == 14 and "longer than 65536 bytes" in (said(err)[0] or {}).get("error", ""), (code, err[:300]))
+os.remove(f"{W}/token.long")
+os.chmod(f"{W}/token.asker", 0o644)
+code, out, err = run(["sql", question, "--token-file", f"{W}/token.asker"], endpoint=TOK)
+os.chmod(f"{W}/token.asker", 0o600)
+check("a token file others may read is taken: who may read it is its keeper's to say", code == 0 and out == f"n\n{want_count}\n".encode(), (code, err[:300]))
+moved = f"{W}/moved.toml"
+if os.path.exists(moved):
+    os.remove(moved)
+code0, _, _ = run(["profile", "set", "gw", "--endpoint", FAKE + "/rows2", "--token-stdin"], endpoint=None, stdin=asker.encode() + b"\n", SIGLAKE_CONFIG=moved)
+before = len(fake_seen)
+for address in (None, f"HTTP://127.0.0.1:{FAKE_PORT}/rows2/", FAKE + "/Rows2"):
+    run(["sql", "select 1", "--profile", "gw"] + (["--endpoint", address] if address else []), endpoint=None, SIGLAKE_CONFIG=moved)
+seen = fake_seen[before:]
+check("a profile's token goes to the profile's address however that is written, and not to the same path in other letters", code0 == 0 and [one["authorization"] for one in seen] == [True, True, False] and [one["case"] for one in seen] == ["rows2", "rows2", "Rows2"], seen)
+code, out, err = run(["profile", "set", "gw", "--endpoint", OPEN], endpoint=None, SIGLAKE_CONFIG=moved)
+check("profile set with another address and no token for it: the kept token is taken away, and the command says so", code == 0 and "was taken away with that address" in out.decode() and asker not in open(moved).read() and asker not in out.decode() + err, (code, out.decode().replace(asker, "<token>"), err[:300]))
+many = f"{W}/many.toml"
+for name in (many, f"{W}/.many.toml.lock"):
+    if os.path.exists(name):
+        os.remove(name)
+setting = [subprocess.Popen([B, "profile", "set", f"p{n:02}", "--endpoint", f"http://127.0.0.1:{7000 + n}"], env=env_of(None, SIGLAKE_CONFIG=many), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) for n in range(24)]
+codes = [one.wait(timeout=60) for one in setting]
+for one in setting:
+    one.stderr.close()
+code, out, err = run(["profile", "list", "--json"], endpoint=None, SIGLAKE_CONFIG=many)
+check("twenty-four commands that each keep a profile, at once: every one is kept", codes == [0] * 24 and code == 0 and len(json.loads(out)["profiles"]) == 24, (codes, out[:300], err[:300]))
+
+
+def typed_at_a_terminal(args, typed, interrupt=False, **more):
+    """The client with one terminal for its standard input and standard error: its exit code, its standard output,
+    what the terminal showed, and whether the terminal shows what is typed: before, at the prompt, and after."""
+    master, slave = pty.openpty()
+    echoes = lambda: bool(termios.tcgetattr(slave)[3] & termios.ECHO)
+    before = echoes()
+    child = subprocess.Popen([B] + args, stdin=slave, stdout=subprocess.PIPE, stderr=slave, env=env_of(**more))
+    shown = b""
+
+    def more_shown(seconds):
+        nonlocal shown
+        ready, _, _ = select.select([master], [], [], seconds)
+        if ready:
+            try:
+                shown += os.read(master, 65536)
+            except OSError:
+                return False
+        return bool(ready)
+
+    until = time.time() + 10
+    while b"Token: " not in shown and time.time() < until and child.poll() is None:
+        more_shown(0.2)
+    at_prompt = echoes()
+    if interrupt:
+        child.send_signal(signal.SIGINT)
+    else:
+        os.write(master, typed + b"\n")
+    try:
+        code = child.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+        code = None
+    while more_shown(0.3):
+        pass
+    out = child.stdout.read()
+    after = echoes()
+    os.close(master)
+    os.close(slave)
+    return code, out, shown, before, at_prompt, after
+
+
+code, out, shown, before, at_prompt, after = typed_at_a_terminal(["sql", question, "--token-stdin"], asker.encode(), endpoint=TOK)
+check("--token-stdin at a terminal: the token is asked for, is not shown as it is typed, and the terminal shows what is typed again afterwards",
+      code == 0 and out == f"n\n{want_count}\n".encode() and shown.startswith(b"Token: ") and asker.encode() not in shown and before and not at_prompt and after, (code, out[:100], shown.replace(asker.encode(), b"<token>")[:200], before, at_prompt, after))
+code, out, shown, before, at_prompt, after = typed_at_a_terminal(["sql", question, "--token-stdin"], b"", interrupt=True, endpoint=TOK)
+check("--token-stdin at a terminal, interrupted at the prompt: the command ends by the signal, and the terminal is put back as it was", code == -signal.SIGINT and before and not at_prompt and after, (code, shown[:100], before, at_prompt, after))
+
 # ---------------------------------------------------------------- the MCP server, by clients that are not its own
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli_check_mcp.py")).read())
 
@@ -897,6 +1136,17 @@ if OTHER:
     done = subprocess.run(OTHER + ["mcp"], input=lines.encode(), capture_output=True, env=env_of(OPEN), timeout=300)
     answers = {answer["id"]: answer for answer in map(json.loads, done.stdout.decode().splitlines())}
     check(f"{tag}: the MCP server: four tools, a question answered, a wrong one its own failure with its kind", done.returncode == 0 and [tool["name"] for tool in answers[1]["result"]["tools"]] == TOOLS and answers[2]["result"]["structuredContent"]["rows"] == [[want_count]] and answers[3]["result"]["isError"] is True and json.loads(answers[3]["result"]["content"][0]["text"])["kind"] == "question", (done.returncode, done.stdout[:300], done.stderr[:300]))
+    code, out, err = other(["sql", twenty, "--format", "csv", "-o", "/dev/stdout"])
+    check(f"{tag}: -o /dev/stdout is given the same answer", code == 0 and out == plain, (code, out[:200], err[:300]))
+    with open(kept, "w") as older:
+        older.write("an older answer")
+    os.chmod(kept, 0o640)
+    code, out, err = other(["sql", twenty, "-o", kept])
+    check(f"{tag}: -o a file that was there keeps its mode", code == 0 and open(kept, "rb").read() == plain and stat.S_IMODE(os.stat(kept).st_mode) == 0o640, (code, err[:300]))
+    code, out, err = other(["tables", "--timeout", "1s"], endpoint=FAKE + "/silent")
+    check(f"{tag}: something that says nothing is given up: exit 7", code == 7, (code, err[:300]))
+    code, out, err = other(["sql", "selec 1", "--errors", "text"], endpoint=FAKE + "/words")
+    check(f"{tag}: a reader's words are shown without what a terminal acts on", code == 3 and shows_nothing_a_terminal_acts_on(err) and ESCAPED in err, (code, err))
     figures["other_client"] = {"name": tag, "command": " ".join(os.path.basename(part) if n == 0 else part for n, part in enumerate(OTHER)), "bytes": os.path.getsize(OTHER[-1]), "file": subprocess.run(["file", "-b", OTHER[-1]], capture_output=True).stdout.decode().strip()[:120]}
 else:
     skipped.append("another build of the client: none was named (OTHER_CLIENT)")

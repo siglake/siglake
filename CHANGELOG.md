@@ -146,8 +146,8 @@
   nothing else there, a table on a terminal and CSV elsewhere, and the
   reader's JSON, lines of JSON, CSV, Arrow stream and Parquet file passed
   on as they arrive. Passing on two million spans (2.0 GB as CSV) the
-  client held under 5 MiB, and 10 MiB drawing them as a table; a small
-  answer takes 2 ms from start to exit. **An answer that was cut says so**
+  client held under 5 MiB, and 11 MiB drawing them as a table; a small
+  answer takes under 2 ms from start to exit. **An answer that was cut says so**
   on standard error, **a reply that ended short is a failure** and leaves
   no file, and **each kind of failure has an exit code of its own** and is
   one line of JSON where standard error is not a terminal. A token is the
@@ -161,11 +161,14 @@
   that a call may raise up to a most set where the server is started, a
   guide to the tables and the SQL as a resource, and failures as a tool's
   own result with their kind, in revision 2026-07-28 and the four before
-  it. `scripts/cli_check.sh` is 329 checks of both: every form read back
+  it. No request waits without end, what the client holds of a reply is
+  bounded, and nothing of a reader's words or of a row that a terminal
+  would act on is shown there as itself. `scripts/cli_check.sh` is 369
+  checks of both, and fails when one is not true: every form read back
   by pyarrow and Python's `csv`, each kind of failure, the profiles file,
   and the server asked by the official Python SDK's client and the MCP
   inspector's command line. Built for Linux on arm64 and amd64, with musl
-  one file of 3.6 MB and 4.2 MB that needs nothing else; **a build for
+  one file of 3.8 MB and 4.3 MB that needs nothing else; **a build for
   macOS has not been tried.**
 
 ## 1.0.0, 18 December 2026
