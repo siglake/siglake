@@ -20,7 +20,10 @@ prototype's repository, before the code moved here.
 - **An object store.** S3 (`s3://bucket/prefix`) is what it is measured
   against; `file:///dir` is there for a trial on one machine. Credentials
   come from the environment as the AWS SDK finds them: a role of the
-  machine or the pod is what the tests use.
+  machine or the pod is what the tests use. Google Cloud Storage
+  (`gs://bucket/prefix`) is taken wherever S3 is: how its credentials
+  are found and what has been run there is under
+  [Google Cloud Storage](#google-cloud-storage).
 - **A disk for each ingest server's write-ahead log** (`--wal-dir`). A
   request is acknowledged once it is synced there, so the disk's sync rate
   bounds the ingest rate. Measured on local NVMe and on EBS gp3 at 8,000 IOPS
@@ -1272,6 +1275,113 @@ faults that is the judge:
 The compactor's own merges, of files a day old, were not due within these
 checks: what was tried of merging under faults is the server's, which is
 the same code.
+
+## Google Cloud Storage
+
+Since 1.0.1 a location that begins `gs://` names a bucket of Google Cloud
+Storage, and is taken wherever one that begins `s3://` is: `--sink`,
+`--tables-root`, `--table`, and the locations a catalog keeps. `--region`
+is S3's and says nothing for it.
+
+Whose requests they are is found by the store's client (the crate
+`object_store`, 0.14), which takes the first of these that the environment
+gives it:
+
+1. `GOOGLE_BEARER_TOKEN`: a token, sent as it is and never renewed.
+2. A service account's key: the file `GOOGLE_SERVICE_ACCOUNT` names
+   (`GOOGLE_SERVICE_ACCOUNT_PATH` and `SERVICE_ACCOUNT` name it too), or
+   the key itself in `GOOGLE_SERVICE_ACCOUNT_KEY`. Both is an error.
+3. Application default credentials: the file
+   `GOOGLE_APPLICATION_CREDENTIALS` names, or else
+   `~/.config/gcloud/application_default_credentials.json` where there is
+   one. A service account's key and a user's own credentials (`gcloud auth
+   application-default login`) are read; a file of any other kind is an
+   error, and the program does not start.
+4. With none of these, the service account of the machine, asked of its
+   metadata server.
+
+Only the last has been run: on a Compute Engine machine whose service
+account was given the scope `devstorage.read_write`, which lists, reads,
+writes and deletes a bucket's objects and changes nothing of the bucket.
+The first three have not been run, and nothing has been run in GKE, its
+Workload Identity among it.
+
+What the store does otherwise than S3, and what is done about it:
+
+- **A name takes about one write a second**, and the store refuses more
+  (429). A commit writes two names again each time: the newest file list
+  (`metadata/current.files.json.zst`) and, where there is no catalog,
+  `metadata/version-hint.text`. Neither is the commit, which is the
+  version's own metadata file, and nothing needs either at once: a
+  reader that finds them a version behind reads that version whole and
+  looks for the next before it replies, and a writer goes on from the
+  hint to the newest. So a write of one that fails is not waited for: it
+  is sent again 1.2 seconds later unless a newer one has been asked for
+  since, and a program that ends waits for those first.
+  Two writers of one table with no catalog, each making a version a
+  second for 40 seconds, three times each way turn about: with the
+  writes waited for, as the store's client does by itself, 75 to 79
+  versions were made and a commit took 0.33 to 0.34 s at the middle, 0.57
+  to 0.82 s at the ninth in ten and 1.0 to 1.7 s at the 99th in a hundred;
+  not waited for, 87 to 90 versions, 0.26 to 0.28 s, 0.30 to 0.46 s and
+  0.41 to 0.76 s, with 39 to 45 such writes put off of some 180. One
+  writer at that pace took 0.20 s at the middle either way, and at a
+  server's own pace, a commit every five seconds with its merges between,
+  no such write was refused.
+- **The version itself** is made as in S3, by a write that is refused when
+  the name is there already. In every one of those runs each version was
+  one writer's and no version was made twice: 2 to 14 times in a run a
+  writer found the name taken and made the next.
+- **Deletes go one object a request**, ten at a time, where S3 takes a
+  thousand in one request. `siglake upkeep` took the 850 objects of
+  sixteen old versions out in about four seconds.
+- **Requests go over HTTP/1.1**, which is the client's own choice. With
+  HTTP/2 allowed, the load and the questions below were no faster.
+- Nothing else was met: no request was refused but those writes, and what
+  the upkeep listed was what the table's versions named.
+
+What was run, on one machine in the bucket's region (`c4a-standard-16-lssd`
+in us-west1: 16 processors of Google's Axion, 64 GiB, four local SSDs as
+one volume for the log), with every table in the bucket:
+
+- The SQL endpoint's contract (`scripts/sql_contract_check.sh`) on a table
+  of 1,000 million rows: all 48 items as written.
+- The OTLP endpoints' contract (`scripts/otlp_contract_check.sh`), with a
+  workspace under a catalog, a table without one, and a server killed and
+  started again on its log: 75 of 83 items as written. The other eight
+  have one cause that is not the store's: seven need several requests
+  sent by one `curl --rate`, which that machine's curl (7.76) does not
+  know, so they were never sent, and the eighth counts the 19 rows of
+  those requests among what the tables are to hold.
+- A table's own retention, with a compactor and its upkeep beside the
+  server (`scripts/table_settings_check.sh`): all as written. Rows past
+  their table's hour or the compactor's day left within 3 seconds, rows
+  to be kept stayed, and each table's counter is what its sender was
+  acknowledged.
+
+- **Load.** The hard corpus's log records, sent with zstd over 16
+  connections to a server on its defaults. Six loads of 100 million rows
+  (76.4 GiB of OTLP) were acknowledged at 3.51 to 3.73 million rows a
+  second (2,744 to 2,913 MiB/s) and all committed 34 to 40 seconds after
+  the first request. One of 1,000 million rows was acknowledged at 3.14
+  million rows a second (2,458 MiB/s) for 318 seconds, and all committed
+  and merged 7 seconds after the last request. No request failed and no
+  upload was tried again. Stored: 62.3 to 62.8 bytes a row, 43.1 to 43.2
+  of them data and 19.2 to 19.6 index.
+- **Questions.** The sixteen operations of the 90-day workload on the
+  table of 100 million rows in eight files, a new reader each turn with
+  the page cache dropped, three turns: every answer the corpus
+  generator's own; cold, a geometric mean of 109 to 135 ms, warm 3.8 to
+  3.9 ms. A cold question made 0 to 30 requests of the store, 13 on
+  average, and read 0 to 22 MiB, 11 on average; a request waited 35 to 41
+  ms on average.
+- **HTTP/2 allowed**, turn about with the default: the loads were all
+  committed after 36 to 40 seconds where 34 to 39, and the questions'
+  cold geometric mean was 109 to 139 ms where 104 to 111.
+
+These are one machine's, of another make than the Graviton machines the
+other figures on these pages are measured on: they say that the store is
+taken, not how it compares.
 
 ## Stopping and starting again
 

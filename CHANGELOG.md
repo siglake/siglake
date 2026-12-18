@@ -130,6 +130,24 @@
   meant to be two that are the same bytes need an `Idempotency-Key` each;
   the load generator gives its requests one. **A log written by 1.0.1 is
   not read by 1.0.0**: stop a server in order before going back.
+- **Google Cloud Storage as a store.** A location that begins `gs://` is
+  taken wherever one that begins `s3://` is: by the server, the compactor,
+  the upkeep, the catalog and the reader. Its credentials are found as the
+  store's client finds them: a service account's key, application default
+  credentials, or the machine's own service account, which is the one
+  that was run. On one machine in the bucket's region, with every table in
+  the bucket: the SQL endpoint's contract on 1,000 million rows, the OTLP
+  endpoints' (75 of its 83 items, the rest wanting a newer curl than that
+  machine's), a table's own retention with a compactor beside the server,
+  and two writers of one table with no catalog, where every version was
+  one writer's. 100 million rows of the hard corpus were acknowledged at
+  3.5 to 3.7 million rows a second and 1,000 million at 3.1 million, on
+  16 of Google's Axion processors. The store takes about one write a
+  second to a name, so the two names every commit writes again are not
+  waited for there: two writers' commits, at a version a second each,
+  took 0.4 to 0.8 s at the 99th in a hundred where 1.0 to 1.7 s. Deletes
+  go one object a request. Not run: credentials from a key file, and
+  anything in GKE. See "Google Cloud Storage" in docs/running.md.
 - **An answer as an Arrow stream, as CSV or as a Parquet file**, asked for
   with `Accept` (`application/vnd.apache.arrow.stream`, `text/csv`,
   `application/vnd.apache.parquet`) and sent as its rows are read, as
@@ -276,7 +294,6 @@ Planned for 1.0.1:
 - JSON taken faster: its cost measured beside protobuf's on a whole server,
   and OTLP's Arrow protocol looked into.
 - More checks of what a server does with a malformed request.
-- Google Cloud Storage as a store.
 
 Planned for 1.0.2:
 

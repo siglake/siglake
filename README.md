@@ -230,8 +230,10 @@ Measured and supported today:
 
 - Linux on arm64 and on x86-64 (processors of the level `x86-64-v3`: Intel
   since Haswell, AMD since Excavator), against Amazon S3; the figures above are
-  Graviton's. `file://` is there for a trial on one machine. Other stores
-  have not been run.
+  Graviton's. Google Cloud Storage (`gs://`) is taken wherever S3 is, and
+  has been through the checks docs/running.md names, on one machine there.
+  `file://` is there for a trial on one machine. Other stores have not
+  been run.
 - What is acknowledged is in the table, and a request sent again to the
   server that took it is there once: a server remembers what it took for
   ten minutes at the least, through a restart. Of several servers each
