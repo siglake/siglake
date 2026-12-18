@@ -376,6 +376,10 @@
   `/held` and the two of the heap are worked out on a thread of their
   own, one at a time: two askers of them had both of the threads that
   take requests.
+- **`EXPLAIN` is of a question that reads rows**: `EXPLAIN` of `SHOW`,
+  of `DESCRIBE` or of another `EXPLAIN` is 400 with the kind `question`.
+  1.0.0 planned them, and so explained a `SHOW` that it refuses when
+  asked.
 - **A statement that would change something is refused alike** asked or
   explained: 400 with the kind `question`, where the plan of one that
   named a table that is not there was 404. **A table first read a commit

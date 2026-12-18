@@ -275,6 +275,21 @@ pub struct Within {
     pub workspaces: Option<Arc<[String]>>,
 }
 
+/// What is said of a request for the plan of what is not a question that
+/// reads rows.
+pub const PLAN_OF_A_QUERY: &str = "EXPLAIN is of a question that reads rows (a SELECT), and of nothing else: not of SHOW, of DESCRIBE or of another EXPLAIN";
+
+/// What a statement asks, as far as it decides whether a plan is made of
+/// it ([`Engine::asks_what`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asks {
+    /// The plan (EXPLAIN) of what is not a question that reads rows.
+    PlanOfAnother,
+    /// Anything else: rows, the plan of a question that reads rows, a
+    /// table's columns.
+    Another,
+}
+
 /// What is said of a question its asker's token is not for.
 pub const NOT_FOR: &str = "the token is not for asking of every workspace the question names";
 
@@ -1353,6 +1368,19 @@ impl Engine {
         }
     }
 
+    /// What kind of statement `sql` is, where that decides what may be
+    /// asked of it; `None` of one that does not parse.
+    fn asks_what(&self, sql: &str) -> Option<Asks> {
+        use datafusion::sql::parser::Statement;
+        use datafusion::sql::sqlparser::ast::Statement as Sql;
+        let state = self.ctx.state();
+        let query = |statement: &Statement| matches!(statement, Statement::Statement(read) if matches!(read.as_ref(), Sql::Query { .. }));
+        Some(match state.sql_to_statement(sql, &state.config_options().sql_parser.dialect).ok()? {
+            Statement::Explain(explain) if !query(explain.statement.as_ref()) => Asks::PlanOfAnother,
+            _ => Asks::Another,
+        })
+    }
+
     /// A question as DataFusion holds it. A question reads: one that would
     /// make, change or set anything is refused. So is one whose plan reads
     /// a table of a workspace that is not among `may`, when that is given:
@@ -1365,6 +1393,12 @@ impl Engine {
             if !self.reads_within(sql, frame.logical_plan(), may).await? {
                 return Err(datafusion::error::DataFusionError::External(Box::new(NotFor)));
             }
+        }
+        // A plan is of a question that reads rows. EXPLAIN of anything
+        // else (of SHOW, which is off when it is asked itself, of
+        // DESCRIBE, of another EXPLAIN) is refused as the asker's.
+        if self.asks_what(sql) == Some(Asks::PlanOfAnother) {
+            return Err(datafusion::error::DataFusionError::Plan(PLAN_OF_A_QUERY.to_string()));
         }
         // DESCRIBE, of a table or of a question, says a column's type as
         // a question meets it. Nothing else of SHOW's kind is answered:

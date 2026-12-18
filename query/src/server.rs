@@ -2271,6 +2271,35 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_is_of_a_question_that_reads_rows_and_of_nothing_else() {
+        let endpoint = endpoint(Limits::default());
+        let asked = |path: &'static str, sql: &'static str| {
+            let endpoint = endpoint.clone();
+            async move { sent(&endpoint, Request::post(path), &json!({"query": sql}).to_string()).await }
+        };
+        let refused = |path: &'static str, sql: &'static str, (status, reply): (StatusCode, String)| {
+            let said: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{path} {sql}: {reply}"));
+            assert_eq!((status, said["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("question")), "{path} {sql}: {reply}");
+        };
+        // Asked for with EXPLAIN: of a question, and not of what shows, describes, explains or changes.
+        for sql in ["explain select 7 as seven", "explain with s as (select 7 as seven) select seven from s", "explain values (1), (2)"] {
+            assert_eq!(asked("/api/v1/sql", sql).await.0, StatusCode::OK, "{sql}");
+        }
+        for sql in ["explain show tables", "explain describe select 7 as seven", "explain explain select 7 as seven", "explain create table made as select 1", "explain set datafusion.execution.batch_size = 1"] {
+            refused("/api/v1/sql", sql, asked("/api/v1/sql", sql).await);
+        }
+        // Sent to the path of plans, the same of each.
+        for sql in ["select 7 as seven", "explain select 7 as seven", "describe select 7 as seven"] {
+            assert_eq!(asked("/api/v1/explain", sql).await.0, StatusCode::OK, "{sql}");
+        }
+        for sql in ["show tables", "explain show tables", "explain describe select 7 as seven", "explain explain select 7 as seven", "create table made as select 1"] {
+            refused("/api/v1/explain", sql, asked("/api/v1/explain", sql).await);
+        }
+        // What describes is still answered when it is asked itself.
+        assert_eq!(asked("/api/v1/sql", "describe select 7 as seven").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_request_of_http_1_0_is_not_answered_in_a_form_that_cannot_say_it_was_cut() {
         let endpoint = endpoint(Limits::default());
         let asked = |version: hyper::Version, path: &'static str, accept: &'static str| {

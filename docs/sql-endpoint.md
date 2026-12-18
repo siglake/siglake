@@ -28,7 +28,11 @@ the three is refused, and not passed over: a limit misspelt would be no
 limit.
 
 `POST /api/v1/explain` takes the same body and replies with the plan as
-text. It reads no row.
+text. It reads no row. `EXPLAIN` is of a question that reads rows:
+`EXPLAIN` of `SHOW`, of `DESCRIBE` or of another `EXPLAIN` is 400 with the
+kind `question`, asked as a question or sent here. A request for a plan is
+not counted among the questions answered at once (`--max-questions`), by
+intent: it reads no row and holds none, and is not told to come back.
 
 ## The answer, whole
 
