@@ -213,6 +213,8 @@ pub struct ServeArgs {
 struct OpenSegment {
     id: u64,
     payloads: Vec<Bytes>,
+    /// For each payload, where its sender is to be told what was mended in it.
+    from: Vec<Option<Arc<crate::repairs::Untold>>>,
     bytes: usize,
     records: u64,
     created: Instant,
@@ -339,14 +341,86 @@ struct Addressed<'a> {
     signal: Signal,
     table: Option<&'a HeaderValue>,
     workspace: Option<&'a HeaderValue>,
+    /// Where what is mended in the request is kept for its sender to be
+    /// told ([`Sender`]), if it has one that can be.
+    untold: Option<&'a Arc<crate::repairs::Untold>>,
 }
 
 impl<'a> Addressed<'a> {
     /// Log records for the table named, or with none named.
     #[cfg(test)]
     fn logs(table: Option<&'a HeaderValue>) -> Self {
-        Addressed { signal: Signal::Logs, table, workspace: None }
+        Addressed { signal: Signal::Logs, table, workspace: None, untold: None }
     }
+
+    /// The same, from a sender that is told what is mended in it.
+    fn telling(self, untold: &'a Arc<crate::repairs::Untold>) -> Self {
+        Addressed { untold: Some(untold), ..self }
+    }
+}
+
+/// One connection, as far as telling its sender what was mended in its
+/// requests goes ([`crate::repairs::Untold`]): for each table it has sent
+/// to, as its headers named it, what there is to tell. Kept by connection
+/// and by table, so that a sender is told of its own requests, and behind
+/// something that puts several senders' requests on one connection at
+/// least of its own table's.
+#[derive(Default)]
+struct Sender {
+    untold: std::sync::Mutex<Vec<(Box<[u8]>, Arc<crate::repairs::Untold>)>>,
+}
+
+impl Sender {
+    /// As many tables as one connection is kept told of: of the one it
+    /// has gone longest without naming, nothing is said once there are more.
+    const TABLES: usize = 8;
+
+    /// Where what is mended in a request of the kind `signal` with these
+    /// headers is kept for this connection.
+    fn untold(&self, named: &Named, signal: Signal) -> Arc<crate::repairs::Untold> {
+        let (which, value): (u8, &[u8]) = match (&named.table, &named.workspace) {
+            (Some(table), _) => (b't', table.as_bytes()),
+            (None, Some(workspace)) => (b'w', workspace.as_bytes()),
+            (None, None) => (b'o', b""),
+        };
+        let key = [&[signal as u8, which][..], value].concat();
+        let mut untold = self.untold.lock().expect("a connection's tables");
+        // The one named last is first.
+        if let Some(at) = untold.iter().position(|(known, _)| **known == *key) {
+            let known = untold.remove(at);
+            untold.insert(0, known);
+        } else {
+            untold.truncate(Self::TABLES - 1);
+            untold.insert(0, (key.into_boxed_slice(), Arc::default()));
+        }
+        untold[0].1.clone()
+    }
+}
+
+/// What a request that was taken is answered with: nothing, or what was
+/// mended in the earlier requests of its connection for its table, which
+/// is told once.
+fn told(shard: &Shard, untold: &crate::repairs::Untold) -> Option<String> {
+    let (requests, mended) = untold.take()?;
+    shard.metrics.partial_success.fetch_add(1, Relaxed);
+    Some(crate::repairs::said(requests, mended))
+}
+
+/// An export response whose partial success rejects nothing and says
+/// `message`: the form OTLP gives a server for telling a sender something
+/// of a request it took whole. The three kinds' responses are the same
+/// bytes: the partial success is field 1 of each, and its message field 2.
+fn partial_success(message: &str) -> Bytes {
+    let mut partial = Vec::with_capacity(message.len() + 4);
+    crate::pb::put_bytes(&mut partial, 2, message.as_bytes());
+    let mut response = Vec::with_capacity(partial.len() + 4);
+    crate::pb::put_bytes(&mut response, 1, &partial);
+    Bytes::from(response)
+}
+
+/// The same as JSON.
+fn partial_success_json(message: &str) -> Bytes {
+    Bytes::from(serde_json::json!({"partialSuccess": {"errorMessage": message}}).to_string())
 }
 
 /// The two headers of a request that say where its rows go, taken from it
@@ -362,7 +436,7 @@ impl Named {
     }
 
     fn addressed(&self, signal: Signal) -> Addressed<'_> {
-        Addressed { signal, table: self.table.as_ref(), workspace: self.workspace.as_ref() }
+        Addressed { signal, table: self.table.as_ref(), workspace: self.workspace.as_ref(), untold: None }
     }
 
     /// The workspace the request is for as far as its headers say, which is
@@ -1385,7 +1459,7 @@ impl Shard {
     ///
     /// Says `false`, with nothing added, when the lane's table has been
     /// closed since the request found the lane.
-    async fn append(&self, lane: &Lane, payload: Bytes, records: u64, wire: Bytes, encoding: Encoding, arrived: u64) -> Result<bool> {
+    async fn append(&self, lane: &Lane, payload: Bytes, records: u64, wire: Bytes, encoding: Encoding, arrived: u64, untold: Option<Arc<crate::repairs::Untold>>) -> Result<bool> {
         let began = Instant::now();
         let until = self.max_wait.map(|most| tokio::time::Instant::now() + most);
         let wal_seq = {
@@ -1414,6 +1488,7 @@ impl Shard {
                     st.open = Some(OpenSegment {
                         id,
                         payloads: Vec::with_capacity(64),
+                        from: Vec::with_capacity(64),
                         bytes: 0,
                         records: 0,
                         created: Instant::now(),
@@ -1455,6 +1530,7 @@ impl Shard {
             seg.bytes += payload.len();
             seg.records += records;
             seg.payloads.push(payload);
+            seg.from.push(untold);
             // At its bytes, or at as many rows as one request may hold: rows
             // that say little are many to the byte, and a worker decodes a
             // whole segment into the batch it writes a file from.
@@ -1495,7 +1571,7 @@ impl Lane {
         if let Some(wal) = &self.wal {
             wal.close_segment(seg.id);
         }
-        self.sender.send(Segment { payloads: seg.payloads, bytes: seg.bytes, records: seg.records, created: seg.created, wal_path: seg.wal_path, logged: seg.logged, permit: Some(seg.permit) });
+        self.sender.send(Segment { payloads: seg.payloads, from: seg.from, bytes: seg.bytes, records: seg.records, created: seg.created, wal_path: seg.wal_path, logged: seg.logged, permit: Some(seg.permit) });
     }
 
     async fn seal(&self, st: &mut ShardState) {
@@ -1506,6 +1582,7 @@ impl Lane {
         self.sender
             .send_async(Segment {
                 payloads: seg.payloads,
+                from: seg.from,
                 bytes: seg.bytes,
                 records: seg.records,
                 created: seg.created,
@@ -1664,7 +1741,7 @@ async fn take_arrived(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: E
     // then.
     for _ in 0..16 {
         let lane = shard.lane(to).await?;
-        if accept(shard, &lane, wire.clone(), encoding, payload.clone(), arrived).await? {
+        if accept(shard, &lane, wire.clone(), encoding, payload.clone(), arrived, to.untold).await? {
             return Ok(());
         }
     }
@@ -1725,7 +1802,7 @@ async fn take_sent(shard: &Shard, to: Addressed<'_>, wire: Bytes, encoding: Enco
 /// is counted where it is taken ([`Shard::append`]). Says `false`, with
 /// nothing taken or counted, when the lane's table has been closed since
 /// the request found the lane.
-async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes, arrived: u64) -> Result<bool, Refusal> {
+async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, payload: Bytes, arrived: u64, untold: Option<&Arc<crate::repairs::Untold>>) -> Result<bool, Refusal> {
     let records = lane.shape.count_rows(&payload).map_err(|_| Refusal(StatusCode::BAD_REQUEST, "malformed export request"))?;
     if records > shard.limits.rows {
         return Err(Refusal(StatusCode::PAYLOAD_TOO_LARGE, "more rows than a request may hold"));
@@ -1733,7 +1810,7 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
     let m = &shard.metrics;
     let len = payload.len() as u64;
     if records > 0 {
-        let taken = shard.append(lane, payload, records, wire, encoding, arrived).await.map_err(|err| match err.is::<NoRoom>() {
+        let taken = shard.append(lane, payload, records, wire, encoding, arrived, untold.cloned()).await.map_err(|err| match err.is::<NoRoom>() {
             true => {
                 m.refused_full.fetch_add(1, Relaxed);
                 // The server is well and its senders are to slow down: 429,
@@ -1769,7 +1846,7 @@ fn counted(m: &Metrics, lane: &Lane, records: u64, bytes: u64, wire_bytes: u64) 
     taken.wire_bytes.fetch_add(wire_bytes, Relaxed);
 }
 
-async fn ingest_http(req: Request<Incoming>, shard: &Shard, signal: Signal) -> Result<Response<RespBody>, Refusal> {
+async fn ingest_http(req: Request<Incoming>, shard: &Shard, sender: &Sender, signal: Signal) -> Result<Response<RespBody>, Refusal> {
     let content_type = req.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     // OTLP over HTTP is protobuf or JSON, and a request is answered in
     // whichever it was sent as.
@@ -1787,6 +1864,7 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
         return Ok(refused_limit(json, over));
     }
     let payload = decompress(encoding, body.clone(), shard.limits.decompressed)?;
+    let untold = sender.untold(&named, signal);
     if json {
         // JSON is taken as the protobuf it says: that is what the log
         // holds, and what the request is counted by.
@@ -1798,31 +1876,45 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
             }
         };
         let (wire, kept) = for_the_log(shard, &payload);
-        take_arrived(shard, named.addressed(signal), wire, kept, payload, body.len() as u64).await?;
-        // An export response with nothing to say.
-        return Ok(respond(StatusCode::OK, "application/json", Bytes::from_static(b"{}")));
+        take_arrived(shard, named.addressed(signal).telling(&untold), wire, kept, payload, body.len() as u64).await?;
+        // An export response with nothing to say, unless something was
+        // mended in what the sender sent before.
+        let said = told(shard, &untold).map_or(Bytes::from_static(b"{}"), |message| partial_success_json(&message));
+        return Ok(respond(StatusCode::OK, "application/json", said));
     }
-    take_sent(shard, named.addressed(signal), body, encoding, payload).await?;
+    take_sent(shard, named.addressed(signal).telling(&untold), body, encoding, payload).await?;
     // An empty ExportLogsServiceResponse encodes to zero bytes.
-    Ok(respond(StatusCode::OK, "application/x-protobuf", Bytes::new()))
+    let said = told(shard, &untold).map_or(Bytes::new(), |message| partial_success(&message));
+    Ok(respond(StatusCode::OK, "application/x-protobuf", said))
 }
 
 fn grpc_response(status: u32, message: &'static str) -> Response<RespBody> {
+    grpc_answer(status, message, &[])
+}
+
+/// A unary call's answer: the response message `said`, which for an export
+/// response with nothing to say is no bytes, and the status in trailers.
+fn grpc_answer(status: u32, message: &'static str, said: &[u8]) -> Response<RespBody> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from(status));
     if !message.is_empty() {
         trailers.insert("grpc-message", HeaderValue::from_static(message));
     }
-    // One length-prefixed, empty response message, then the status trailers.
-    let body = Full::new(Bytes::from_static(&[0, 0, 0, 0, 0])).with_trailers(std::future::ready(Some(Ok(trailers))));
+    // One length-prefixed response message, then the status trailers.
+    let mut framed = Vec::with_capacity(5 + said.len());
+    framed.push(0);
+    framed.extend_from_slice(&(said.len() as u32).to_be_bytes());
+    framed.extend_from_slice(said);
+    let body = Full::new(Bytes::from(framed)).with_trailers(std::future::ready(Some(Ok(trailers))));
     let mut resp = Response::new(body.boxed());
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
     resp
 }
 
-async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, signal: Signal) -> Response<RespBody> {
+async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, sender: &Sender, signal: Signal) -> Response<RespBody> {
     let encoding = req.headers().get("grpc-encoding").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let named = Named::of(req.headers());
+    let untold = sender.untold(&named, signal);
     let may = allowed(shard, req.headers().get(AUTHORIZATION), &named, signal);
     let result: Result<(), Refusal> = async {
         may?;
@@ -1841,11 +1933,15 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
         // A set flag with no usable grpc-encoding cannot be decoded.
         let encoding = if compressed { encoding_of(encoding.as_deref().or(Some("unknown")))? } else { Encoding::Identity };
         let payload = decompress(encoding, message.clone(), shard.limits.grpc_message)?;
-        take_sent(shard, named.addressed(signal), message, encoding, payload).await
+        take_sent(shard, named.addressed(signal).telling(&untold), message, encoding, payload).await
     }
     .await;
     match result {
-        Ok(()) => grpc_response(0, ""),
+        // With what was mended in what the sender sent before, if anything was.
+        Ok(()) => match told(shard, &untold) {
+            Some(message) => grpc_answer(0, "", &partial_success(&message)),
+            None => grpc_response(0, ""),
+        },
         Err(Refusal(status, why)) => {
             shard.metrics.rejected.fetch_add(1, Relaxed);
             grpc_response(grpc_status(status), why)
@@ -1853,7 +1949,7 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
     }
 }
 
-async fn handle(req: Request<Incoming>, shard: Arc<Shard>) -> Result<Response<RespBody>, Infallible> {
+async fn handle(req: Request<Incoming>, shard: Arc<Shard>, sender: Arc<Sender>) -> Result<Response<RespBody>, Infallible> {
     // The endpoint says which kind of telemetry a request is. A server of
     // one table has only its own kind's.
     let posted = (req.method() == Method::POST).then(|| Signal::of_path(req.uri().path())).flatten();
@@ -1862,7 +1958,7 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>) -> Result<Response<Re
         Some((signal, false)) => {
             // A request sent as JSON is refused in JSON.
             let json = req.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(is_json);
-            match ingest_http(req, &shard, signal).await {
+            match ingest_http(req, &shard, &sender, signal).await {
                 Ok(resp) => resp,
                 Err(Refusal(status, why)) => {
                     shard.metrics.rejected.fetch_add(1, Relaxed);
@@ -1873,7 +1969,7 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>) -> Result<Response<Re
                 }
             }
         }
-        Some((signal, true)) => ingest_grpc(req, &shard, signal).await,
+        Some((signal, true)) => ingest_grpc(req, &shard, &sender, signal).await,
         None => match (req.method(), req.uri().path()) {
             (&Method::GET, "/stats") => {
                 let body = serde_json::to_vec(&shard.metrics.snapshot()).unwrap_or_default();
@@ -1943,7 +2039,9 @@ fn ingest_thread(
                 shard.metrics.connections.fetch_add(1, Relaxed);
                 tokio::spawn(async move {
                     let (age, metrics) = (shard.max_connection_age.map(about), shard.metrics.clone());
-                    if serve_one(&server, stream, move |req| handle(req, shard.clone()), age, leaving).await {
+                    // What the connection's sender is still to be told.
+                    let sender = Arc::new(Sender::default());
+                    if serve_one(&server, stream, move |req| handle(req, shard.clone(), sender.clone()), age, leaving).await {
                         metrics.connections_aged.fetch_add(1, Relaxed);
                     }
                     drop(open);
@@ -2278,7 +2376,7 @@ mod tests {
     fn send(rt: &tokio::runtime::Runtime, shard: &Arc<Shard>, signal: Signal, table: Option<&str>, workspace: Option<&str>, body: Bytes) -> Result<(), StatusCode> {
         let header = |value: &str| HeaderValue::from_str(value).unwrap();
         let (table, workspace) = (table.map(header), workspace.map(header));
-        let to = Addressed { signal, table: table.as_ref(), workspace: workspace.as_ref() };
+        let to = Addressed { signal, table: table.as_ref(), workspace: workspace.as_ref(), untold: None };
         let answer = rt.block_on(async { tokio::time::timeout(Duration::from_secs(30), take(shard, to, body.clone(), Encoding::Identity, body)).await.expect("an answer") });
         answer.map_err(|Refusal(status, _)| status)
     }
@@ -2743,7 +2841,7 @@ mod tests {
         let memory = Arc::new(Semaphore::new(8));
         let open = |id: u64, rows: usize| {
             let payload = logs(rows);
-            Some(OpenSegment { id, bytes: payload.len(), payloads: vec![payload], records: rows as u64, created: Instant::now(), wal_path: None, logged: 0, permit: memory.clone().try_acquire_many_owned(1).unwrap(), room: PERMIT_BYTES })
+            Some(OpenSegment { id, bytes: payload.len(), payloads: vec![payload], from: vec![None], records: rows as u64, created: Instant::now(), wal_path: None, logged: 0, permit: memory.clone().try_acquire_many_owned(1).unwrap(), room: PERMIT_BYTES })
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
@@ -2816,7 +2914,7 @@ mod tests {
         }
         // The lane takes nothing more, and the request is not counted.
         let body = logs(4);
-        assert_eq!(said(rt.block_on(accept(&shard, &lane, body.clone(), Encoding::Identity, body.clone(), body.len() as u64))), Ok(false));
+        assert_eq!(said(rt.block_on(accept(&shard, &lane, body.clone(), Encoding::Identity, body.clone(), body.len() as u64, None))), Ok(false));
         assert_eq!(metrics.records_in.load(Relaxed), 3);
         drop(lane);
         // Asked for again, the table is opened once it has been closed, and
@@ -2974,6 +3072,70 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2100));
         assert_eq!(send(Some("acme.logs"), None, 1), Ok(()));
         assert_eq!(send(Some("acme.logs"), None, 1), Ok(()));
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_mended_in_a_request_is_told_its_sender_with_its_next() {
+        let dir = scratch("told");
+        let root = format!("file://{}", dir.join("root").display());
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables"]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // A string of three bytes that are no text, as a body, in a record, a scope's and a resource's.
+        let mut malformed = Vec::new();
+        for field in [1, 5, 2, 2, 1] {
+            let inner = if malformed.is_empty() { vec![0xff, 0xfe, b'a'] } else { std::mem::take(&mut malformed) };
+            crate::pb::put_bytes(&mut malformed, field, &inner);
+        }
+        let malformed = Bytes::from(malformed);
+        let named = |table: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(TABLE_HEADER, HeaderValue::from_static(table));
+            Named::of(&headers)
+        };
+        // As a request is taken and answered: what its answer says.
+        let send = |sender: &Sender, table: &'static str, body: Bytes| {
+            let named = named(table);
+            let untold = sender.untold(&named, Signal::Logs);
+            let taken = rt.block_on(take_sent(&shard, named.addressed(Signal::Logs).telling(&untold), body.clone(), Encoding::Identity, body));
+            assert!(taken.is_ok());
+            told(&shard, &untold)
+        };
+        // Two connections that send to one table. The door takes the
+        // records, since their framing is right, and their own answers say
+        // nothing: they are not decoded yet.
+        let (one, other) = (Sender::default(), Sender::default());
+        assert_eq!(send(&one, "acme.logs", malformed.clone()), None);
+        assert_eq!(send(&one, "acme.logs", malformed.clone()), None);
+        rt.block_on(shard.seal_now());
+        let from = Instant::now();
+        while metrics.repaired_text.load(Relaxed) < 2 && from.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(metrics.repaired_text.load(Relaxed), 2);
+        // The connection that did not send them is told nothing, and the
+        // one that did nothing with a request for another table.
+        assert_eq!(send(&other, "acme.logs", logs(1)), None);
+        assert_eq!(send(&one, "acme.more", logs(1)), None);
+        // With its next request for the table it is told, once.
+        assert_eq!(send(&one, "acme.logs", logs(1)), Some(crate::repairs::said(2, [2, 0, 0])));
+        assert_eq!(send(&one, "acme.logs", logs(1)), None);
+        assert_eq!((metrics.partial_success.load(Relaxed), metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed)), (1, 6, 6));
+        // What the answer is then: a partial success that rejects nothing, with the message.
+        assert_eq!(partial_success("ab").as_ref(), [0x0a, 4, 0x12, 2, b'a', b'b']);
+        assert_eq!(partial_success_json("ab").as_ref(), br#"{"partialSuccess":{"errorMessage":"ab"}}"#);
+        // A connection is kept told of the tables it named last, and of no more than so many.
+        let first = one.untold(&named("acme.logs"), Signal::Logs);
+        assert!(Arc::ptr_eq(&first, &one.untold(&named("acme.logs"), Signal::Logs)));
+        assert!(!Arc::ptr_eq(&first, &one.untold(&named("acme.logs"), Signal::Traces)));
+        for table in ["a.t1", "a.t2", "a.t3", "a.t4", "a.t5", "a.t6", "a.t7", "a.t8"] {
+            one.untold(&named(table), Signal::Logs);
+        }
+        assert_eq!(one.untold.lock().unwrap().len(), Sender::TABLES);
+        assert!(!Arc::ptr_eq(&first, &one.untold(&named("acme.logs"), Signal::Logs)));
         drop(shard);
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();

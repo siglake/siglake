@@ -628,7 +628,10 @@ answers only where it is told to listen (`--listen`).
   commits cannot be made. `siglake_refused_full` counts the requests told
   to send again because the server had no room for them in time: none
   while all is well. `siglake_request_wait_max_ns` is the longest a request
-  the server took had waited for room. `siglake_refused_limit` counts the
+  the server took had waited for room. `siglake_partial_success` counts
+  the requests whose answer told their sender what had been mended in its
+  earlier ones ([the answer](otlp-endpoint.md#the-answer)).
+  `siglake_refused_limit` counts the
   requests told to send again because their workspace had sent what it
   may, and `siglake_workspace_refused_limit` the same for each workspace:
   see "What a workspace may send".

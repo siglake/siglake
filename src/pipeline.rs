@@ -30,6 +30,10 @@ use crate::sink::{FileJob, Uploader};
 /// A run of acknowledged request payloads from one ingest thread.
 pub struct Segment {
     pub payloads: Vec<Bytes>,
+    /// For each payload, where what is mended in it is kept for its sender
+    /// to be told ([`crate::repairs::Untold`]), if it has one to tell:
+    /// empty for a segment read back from the log.
+    pub from: Vec<Option<Arc<crate::repairs::Untold>>>,
     pub bytes: usize,
     pub records: u64,
     pub created: Instant,
@@ -719,13 +723,24 @@ impl Worker {
                     m.queue_depth.fetch_sub(1, Relaxed);
                     let t = Instant::now();
                     let mut rows = 0usize;
-                    for payload in &segment.payloads {
+                    let mut mended = [0u64; 3];
+                    for (at, payload) in segment.payloads.iter().enumerate() {
                         rows += batch.decode(payload);
+                        // What was mended in this request, for its sender
+                        // to be told when it next sends.
+                        let here = crate::repairs::take();
+                        if here != [0; 3] {
+                            for (sum, one) in mended.iter_mut().zip(here) {
+                                *sum += one;
+                            }
+                            if let Some(Some(untold)) = segment.from.get(at) {
+                                untold.add(here);
+                            }
+                        }
                     }
                     // What was malformed inside a record and mended: counted, and said
-                    // in the log at most once a minute, since nothing else tells a
-                    // sender's operator.
-                    let mended = crate::repairs::take();
+                    // in the log at most once a minute, for an operator whose
+                    // senders say nothing of what they are told.
                     if mended != [0; 3] {
                         m.repaired_text.fetch_add(mended[0], Relaxed);
                         m.repaired_cut.fetch_add(mended[1], Relaxed);

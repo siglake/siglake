@@ -14,6 +14,9 @@
 #     here and is to go on as OTLP/gRPC by itself
 #   telemetrygen by itself, over gRPC (<label>d) and over HTTP (<label>e)
 #   the Collector's own host metrics, as real gauges and sums (<label>h)
+#   the lines of a file the Collector reads as they are, one of them not
+#     UTF-8, and a line added six seconds later (<label>t): the server
+#     mends the record and tells the Collector with its next export
 #
 # scripts/senders_check.py then asks the tables: every exporter's workspace
 # holds what the Collector says it sent that exporter, the five hold the
@@ -23,8 +26,8 @@
 # and the directory again.
 #
 # The containers get a network of their own and reach the server at the
-# host's address on it. Nothing of this node is given to them but the two
-# files of settings under /data/scratch/senders-<label>.
+# host's address on it. Nothing of this node is given to them but the file
+# of settings and the file of lines under /data/scratch/senders-<label>.
 set -uo pipefail
 L="${1:?a label}"
 S="${SIGLAKE_BIN:-/data/target/release/siglake}"
@@ -43,7 +46,7 @@ done
 mkdir -p "$D/wal" "$D/scratch"
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 ROOT="file://$D/tables"
-for w in p j z g a d e h; do "$S" make-workspace "$L$w" --tables-root "$ROOT" > /dev/null || { echo "workspace $L$w could not be made"; exit 1; }; done
+for w in p j z g a d e h t; do "$S" make-workspace "$L$w" --tables-root "$ROOT" > /dev/null || { echo "workspace $L$w could not be made"; exit 1; }; done
 "$S" serve --listen "0.0.0.0:$PORT" --sink null --tables-root "$ROOT" --max-tables 32 --wal-dir "$D/wal" --scratch-dir "$D/scratch" > "$D/server.log" 2>&1 &
 PS=$!
 "$Q" serve --listen "$ASK" --follow-ms 500 > "$D/reader.log" 2>&1 &
@@ -67,6 +70,11 @@ receivers:
   otlp:
     protocols:
       grpc: {endpoint: 0.0.0.0:4317}
+  filelog/told:
+    include: [/told/lines.log]
+    start_at: beginning
+    encoding: utf8-raw
+    poll_interval: 500ms
   hostmetrics:
     collection_interval: 5s
     scrapers: {cpu: {}, memory: {}, load: {}, network: {}}
@@ -79,6 +87,7 @@ $(exporter otlphttp/zstd "http://host.docker.internal:$PORT" "${L}z" "    compre
 $(exporter otlp/grpc "host.docker.internal:$PORT" "${L}g" "    tls: {insecure: true}")
 $(exporter otelarrow/arrow "host.docker.internal:$PORT" "${L}a" "    tls: {insecure: true}")
 $(exporter otlphttp/host "http://host.docker.internal:$PORT" "${L}h" "")
+$(exporter otlphttp/told "http://host.docker.internal:$PORT" "${L}t" "")
 service:
   telemetry:
     metrics:
@@ -92,13 +101,19 @@ service:
     logs: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc, otelarrow/arrow]}
     metrics: {receivers: [otlp], processors: [batch], exporters: [otlphttp/proto, otlphttp/json, otlphttp/zstd, otlp/grpc, otelarrow/arrow]}
     metrics/host: {receivers: [hostmetrics], processors: [batch], exporters: [otlphttp/host]}
+    logs/told: {receivers: [filelog/told], processors: [batch], exporters: [otlphttp/told]}
 YAML
+# Two lines for the Collector to read as they are: the second is no text.
+mkdir -p "$D/told"; printf 'a line that is text\n\xff\xfe a line that is not\n' > "$D/told/lines.log"; chmod 755 "$D/told"; chmod 644 "$D/told/lines.log"
 sudo docker network create "$NET" > /dev/null || { echo "no network"; kill "$PS" "$PQ"; exit 1; }
 sudo docker pull -q "$COLLECTOR_IMAGE" > "$D/pull.log" 2>&1; sudo docker pull -q "$TELEMETRYGEN_IMAGE" >> "$D/pull.log" 2>&1
 sudo docker run --rm "$COLLECTOR_IMAGE" --version > "$D/collector.version" 2>&1
 sudo docker image inspect --format '{{index .RepoDigests 0}}' "$COLLECTOR_IMAGE" "$TELEMETRYGEN_IMAGE" > "$D/images.txt" 2>&1
 sudo docker run -d --name "$COL" --network "$NET" --add-host host.docker.internal:host-gateway -p 127.0.0.1:18888:8888 \
-  -v "$D/collector.yaml:/etc/otelcol-contrib/config.yaml:ro" "$COLLECTOR_IMAGE" > /dev/null
+  -v "$D/collector.yaml:/etc/otelcol-contrib/config.yaml:ro" -v "$D/told:/told:ro" "$COLLECTOR_IMAGE" > /dev/null
+# A third line once the first two are sent and decoded: the export that is told of them.
+(sleep 6; printf 'a line after them\n' >> "$D/told/lines.log") &
+PT=$!
 for _ in $(seq 100); do curl -sf -o /dev/null http://127.0.0.1:18888/metrics && break; sleep 0.2; done
 if ! sudo docker ps --format '{{.Names}}' | grep -qx "$COL"; then echo "the Collector did not stay up:"; sudo docker logs "$COL" 2>&1 | tail -n 20; fi
 echo "$L Collector: $(head -n 1 "$D/collector.version") $(date -u +%H:%M:%S)"
@@ -125,6 +140,7 @@ for kind in Gauge Sum Histogram; do gen http metrics --otlp-http --otlp-endpoint
 cat "$D/telemetrygen.rc"
 # What the Collector says it sent, once it has stopped moving for the telemetrygen pipelines.
 sent() { curl -s http://127.0.0.1:18888/metrics | grep -E '^otelcol_exporter_(sent|send_failed|enqueue_failed)_' | grep -v 'otlphttp/host' | LC_ALL=C sort; }
+wait "$PT" 2>/dev/null
 before=""; for _ in $(seq 60); do now="$(sent)"; [[ -n "$now" && "$now" == "$before" ]] && break; before="$now"; sleep 2; done
 curl -s http://127.0.0.1:18888/metrics > "$D/collector.metrics"
 sudo docker logs "$COL" > "$D/collector.log" 2>&1
@@ -132,6 +148,6 @@ python3 "$HERE/senders_check.py" "$L" "$ASK" "$D" "$N_TRACES" "$N_LOGS" "$N_METR
 sudo docker rm -f "$COL" > /dev/null 2>&1; sudo docker network rm "$NET" > /dev/null 2>&1
 kill -TERM "$PQ" "$PS" 2>/dev/null; wait "$PQ" "$PS" 2>/dev/null
 grep -ciE 'panic' "$D/server.log" "$D/reader.log" | sed "s/^/$L panics in /"
-for w in p j z g a d e h; do for t in logs traces metrics; do "$S" catalog forget "$L$w.$t" > /dev/null 2>&1; done; done
+for w in p j z g a d e h t; do for t in logs traces metrics; do "$S" catalog forget "$L$w.$t" > /dev/null 2>&1; done; done
 if tail -n 1 "$R/senders-check.jsonl" | grep -q '"same": true'; then python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$D"; fi
 echo "SENDERS-CHECK-DONE $L $(date -u +%H:%M:%S)"

@@ -15,6 +15,9 @@ the tables are asked:
     as many rows as the same commands gave the Collector
   a span's parent is a span of its trace; a histogram's buckets add up to
     its count; the host's own metrics are there as gauges and sums
+  a line of a file that is not UTF-8, which the Collector read and sent
+    as it was, is a row with its bad bytes replaced, and the Collector
+    was told so with its next export: a partial success, in its log
 
 One line is appended to the results file, with "same" true when all was so.
 """
@@ -167,6 +170,25 @@ for table in ("logs", "traces", "metrics"):
         expect("metrics: a gauge and a sum each have a value", all(point.get("value_int") is not None or point.get("value_double") is not None
                                                                 for point in points if point.get("metric_type") in ("gauge", "sum")))
 
+# ---------------------------------------------------------------- what was mended, told to the Collector
+# The Collector read three lines of a file as they were, the second of them no text, the third six seconds after
+# the others. The server takes the record, replaces the bad bytes when it decodes it, which is after its answer,
+# and says so in its answer to the Collector's next export on the connection.
+sent_told = said.get(("exporter_sent", "logs", "otlphttp/told"))
+got = counted("t", "logs")
+while got != 3 and time.time() < deadline:
+    time.sleep(1)
+    got = counted("t", "logs")
+expect("a file's three lines, one of them not UTF-8: the Collector sent three records and the table holds three", sent_told == 3 and got == 3, {"sent": sent_told, "held": got})
+status, reply = sql(f"select body from {label}t.logs")
+bodies = sorted(row.get("body") or "" for row in reply.get("rows", [])) if status == 200 else []
+expect("the line that was not UTF-8 is a row, its bad bytes replaced and the rest of it kept",
+       bodies == sorted(["a line that is text", "\ufffd\ufffd a line that is not", "a line after them"]), [status, bodies])
+warned = [line for line in log if "artial success" in line and "otlphttp/told" in line]
+expect("the Collector was told with its next export and says so in its log, as a warning: one text that was not UTF-8, nothing dropped",
+       len(warned) == 1 and "\twarn\t" in warned[0] and "1 text that was not UTF-8" in warned[0] and '"dropped_log_records": 0' in warned[0].replace('":0', '": 0'),
+       [line[:700] for line in warned] or [line[:300] for line in log if "told" in line][:4])
+
 # ---------------------------------------------------------------- the host's own metrics
 status, reply = sql(f"select metric_name, metric_type, is_monotonic, count(*) as n from {label}h.metrics group by 1, 2, 3 order by 1")
 host = reply.get("rows", []) if status == 200 else []
@@ -182,7 +204,7 @@ out = {"label": label, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
        "asked_for": {"traces": n_traces, "logs": n_logs, "metric_points_of_each_of_three_kinds": n_metrics},
        "collector_accepted": accepted, "collector_sent": {f"{who} {table}": value for (measure, table, who), value in sorted(said.items()) if measure == "exporter_sent"},
        "collector_failed": failed, "held": held, "digests": digests, "host_metrics": {"sent_when_read": sent_host, "names": len(host), "rows": sum(row["n"] for row in host)},
-       "first_rows": first, "items": len(items), "ok": len(items) - len(wrong), "wrong": wrong, "same": not wrong}
+       "told": [line.split("\t", 3)[-1][:600] for line in warned], "first_rows": first, "items": len(items), "ok": len(items) - len(wrong), "wrong": wrong, "same": not wrong}
 with open(results, "a") as file:
     file.write(json.dumps(out) + "\n")
 print(f"SENDERS-CHECK {label}: {len(items) - len(wrong)} of {len(items)}", flush=True)

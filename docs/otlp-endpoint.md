@@ -163,10 +163,10 @@ several tables counts them for each table too
 (`siglake_table_repaired_text`, `siglake_table_repaired_cut` and
 `siglake_table_repaired_ids`, labelled by workspace and table), which says
 whose sender writes them. The server also
-says so in its log, at most once a minute for each of its workers; nothing
-tells the sender, whose request was acknowledged before its records were
-read (partial success is under "Not there yet"). An id of zeros is no id, as
-OTLP has it, and is not counted. A record with no time takes the time it
+says so in its log, at most once a minute for each of its workers, and
+tells the sender with the answer to its next request (under "The answer"):
+the request itself was acknowledged before its records were read. An id of
+zeros is no id, as OTLP has it, and is not counted. A record with no time takes the time it
 says it was observed, or else the server's own. Whether a time is one a
 clock could show is not checked.
 
@@ -208,9 +208,9 @@ now on.
 
 ## The answer
 
-A request is taken whole or not at all: there is no partial success. Its
-framing is checked down to each record, span or data point before anything
-of it is kept.
+A request is taken whole or not at all: no answer rejects some of a
+request's rows. Its framing is checked down to each record, span or data
+point before anything of it is kept.
 
 **Taken** is 200 with an empty protobuf body (gRPC status `OK`; `{}` as
 JSON for a request sent as JSON), sent once
@@ -225,6 +225,34 @@ had synced and not yet answered when it was killed is in the table twice if
 its sender, having had no answer, sends it again.
 
 A request with no records in it is answered 200 and nothing is written.
+
+**Taken, and told what was mended.** What is mended inside a request's
+records (the table under "What is checked, and what is mended") is found
+after the request is answered. Its sender is told with the answer to its
+next request: the next on the same connection for the same table, as the
+headers name it. That answer is 200 (`OK`) like any other, and its body is
+the export response with OTLP's partial success, which rejects nothing
+(`rejected_log_records`, `rejected_spans` or `rejected_data_points` is 0)
+and whose message says what was mended:
+
+```json
+{"partialSuccess":{"errorMessage":"every row was taken; in 1 earlier request on this connection for this table something malformed inside records was mended: 3 texts that were not UTF-8 (their bad bytes replaced), 3 trace or span ids of the wrong length (kept as no value)"}}
+```
+
+So for a request sent as JSON; for one sent as protobuf the same as
+protobuf, and over gRPC in the response message. It is told once. The
+OpenTelemetry Collector writes it to its log as a warning, "Partial success
+response" with the message and `dropped_log_records: 0`, and sends nothing
+again, as the specification has it: so it did here, reading a file with a
+line that was not UTF-8 (below). `siglake_partial_success` counts the
+answers that told.
+
+A sender that sends nothing more on the connection is not told, and behind
+something that puts several senders' requests on one connection a sender
+may be told of another's for the same table. The table's counters hold
+what was mended either way. A request with nothing to be told costs a lock
+that nothing else waits for and one look, and no record is read before its
+request is acknowledged.
 
 **Not taken**, with a line of text that says why:
 
@@ -355,6 +383,18 @@ log ("arrow is not supported", as information, not as an error) and sends
 OTLP over gRPC from then on by itself. Its workspace held the same rows in
 every column as the other four.
 
+The Collector's `filelog` receiver, reading a file as it is
+(`encoding: utf8-raw`), sent a line that was not UTF-8 as a log record
+whose body is not text, and a line added six seconds later, through an
+exporter of its own, against the server of 1.0.1. The record was a row,
+its two bad bytes replaced and the rest of the line kept, and the Collector
+was told with its next export and wrote to its log, as a warning (the line
+without its time and the Collector's own resource):
+
+```
+Partial success response  {"otelcol.component.id": "otlphttp/told", "otelcol.signal": "logs", "message": "every row was taken; in 1 earlier request on this connection for this table something malformed inside records was mended: 1 text that was not UTF-8 (its bad bytes replaced)", "dropped_log_records": 0}
+```
+
 One thing of the sender's own to know when counting: `telemetrygen` sends
 spans through the SDK's queue, and told not to pace itself (`--rate 0`) it
 delivered 1,074 to 1,674 of 2,000 traces, to the Collector as to the
@@ -367,7 +407,8 @@ server. Paced at 400 traces a second it delivered every one.
 - For a request sent as protobuf, the refusal's body as the protobuf
   `Status` message the OTLP specification asks for: it is a line of text,
   and the status says what a sender needs. A request sent as JSON has it.
-- Partial success.
+- A partial success that rejects rows: a request is taken whole or not at
+  all, and the partial success says only what was mended, afterwards.
 - One limit for a workspace across several servers: each server holds a
   workspace to its limit by itself.
 - De-duplication of a request sent twice.

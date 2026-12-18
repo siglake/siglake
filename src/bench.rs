@@ -313,6 +313,7 @@ pub fn run_bench(args: BenchArgs) -> Result<()> {
                     while !stop.load(Relaxed) {
                         let mut segment = Segment {
                             payloads: Vec::new(),
+                            from: Vec::new(),
                             bytes: 0,
                             records: 0,
                             created: Instant::now(),

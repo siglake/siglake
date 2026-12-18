@@ -58,6 +58,9 @@ counters! {
     /// And the ones told to send again because their workspace had sent
     /// what it may for now (--limits).
     refused_limit,
+    /// Requests acknowledged with a partial success that told their
+    /// sender what had been mended in its earlier ones.
+    partial_success,
     /// How long acknowledged requests waited for room before they were
     /// taken, in all and the longest of them.
     request_wait_ns,

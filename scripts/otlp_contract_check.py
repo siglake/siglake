@@ -177,6 +177,46 @@ def send(server, path, body, headers=(), http2=False, method="POST"):
         return int(done.stdout.decode() or 0), said, file.read()
 
 
+def send_many(server, requests, http2=False):
+    """Several requests by one curl, one after another on one connection and
+    three seconds apart: (status, headers and trailers, body, connections
+    opened for it) of each. A request is (path, body, headers)."""
+    command, answers = ["curl", "--rate", "20/m"], []
+    for at, (path, body, headers) in enumerate(requests):
+        sent, got, head = (os.path.join(TMP, f"{name}{at}") for name in ("sent", "got", "head"))
+        with open(sent, "wb") as file:
+            file.write(body)
+        for name in (got, head):
+            open(name, "wb").close()
+        command += (["--next"] if at else []) + ["-s", "-o", got, "-D", head, "-w", "%{http_code} %{num_connects}\\n", "--max-time", "60", "-X", "POST",
+                                                 "--http2-prior-knowledge" if http2 else "--http1.1", "--data-binary", "@" + sent]
+        for header in headers:
+            command += ["-H", header]
+        command.append(f"http://{server}{path}")
+        answers.append((got, head))
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    lines = done.stdout.decode().split()
+    out = []
+    for at, (got, head) in enumerate(answers):
+        said = {}
+        with open(head, "rb") as file:
+            for line in file.read().decode("latin-1").splitlines():
+                if ":" in line and not line.startswith("HTTP/"):
+                    name, value = line.split(":", 1)
+                    said[name.strip().lower()] = value.strip()
+        with open(got, "rb") as file:
+            status, connects = (int(lines[2 * at]), int(lines[2 * at + 1])) if len(lines) >= 2 * at + 2 else (0, -1)
+            out.append((status, said, file.read(), connects))
+    return out
+
+
+def malformed_logs(rows):
+    """Log records right in their framing and wrong inside: a body that is no
+    text, and a trace id of three bytes."""
+    records = b"".join(ld(2, fixed64(1, NOW + i) + number(2, 9) + ld(5, ld(1, b"\xff\xfe told " + str(i).encode())) + ld(9, b"\x01\x02\x03")) for i in range(rows))
+    return ld(1, ld(1, resource("checkout")) + ld(2, records))
+
+
 def http(server, kind, body, *headers, **more):
     return send(server, f"/v1/{kind}", body, ("content-type: application/x-protobuf",) + headers, **more)
 
@@ -332,6 +372,36 @@ def contract(state_path, label, server, one):
     item("and over gRPC: RESOURCE_EXHAUSTED", 8, grpc(one, "logs", many))
     if item("as many rows as one may hold are taken", 200, http(one, "logs", logs(3000))[0]):
         took("one", 3000)
+
+    print("7. what was mended inside records, told to their sender")
+    # A request is answered before it is decoded, so its sender is told with
+    # the answer to its next request on the connection for the table.
+    message = ("every row was taken; in 1 earlier request on this connection for this table something malformed inside records was mended: "
+               "3 texts that were not UTF-8 (their bad bytes replaced), 3 trace or span ids of the wrong length (kept as no value)")
+    partial = ld(1, ld(2, message.encode()))  # Export*ServiceResponse.partial_success.error_message, and nothing rejected
+    protobuf, as_json = ("content-type: application/x-protobuf", workspace, bearer), ("content-type: application/json", workspace, bearer)
+    first, second, third = send_many(server, [("/v1/logs", malformed_logs(3), protobuf), ("/v1/logs", logs(2), protobuf), ("/v1/logs", logs(2), protobuf)])
+    item("three requests went one after another over one connection", [1, 0, 0], [first[3], second[3], third[3]])
+    item("records with something malformed inside are taken, and their own answer says nothing", (200, b"".hex()), (first[0], first[2].hex()))
+    item("the next request on the connection is told: taken, with a partial success that rejects nothing and says what was mended",
+         (200, "application/x-protobuf", partial.hex()), (second[0], second[1].get("content-type"), second[2].hex()))
+    item("and the one after it is told nothing: once is enough", (200, b"".hex()), (third[0], third[2].hex()))
+    took("logs", 7)
+    first, second = send_many(server, [("/v1/logs", malformed_logs(3), protobuf), ("/v1/logs", json_logs(2, words="told row", numbered=False), as_json)])
+    try:
+        said = json.loads(second[2])
+    except ValueError:
+        said = second[2].decode(errors="replace")[:200]
+    item("a sender of JSON is told in JSON", (200, {"partialSuccess": {"errorMessage": message}}), (second[0], said))
+    took("logs", 5)
+    call = lambda body: (GRPC["logs"], bytes([0]) + struct.pack(">I", len(body)) + body, ("content-type: application/grpc", "te: trailers", workspace, bearer))
+    first, second, third = send_many(server, [call(malformed_logs(3)), call(logs(2)), call(logs(2))], http2=True)
+    framed = lambda message_: (bytes([0]) + struct.pack(">I", len(message_)) + message_).hex()
+    item("over gRPC the same: OK with an empty response, OK with the partial success in the response, OK with an empty one",
+         [("0", framed(b"")), ("0", framed(partial)), ("0", framed(b""))], [(one_[1].get("grpc-status"), one_[2].hex()) for one_ in (first, second, third)])
+    took("logs", 7)
+    counted = send(server, "/metrics", b"", method="GET")[2].decode()
+    item("the server counts the three answers that told a sender", ["siglake_partial_success 3"], [line for line in counted.splitlines() if line.startswith("siglake_partial_success ")])
     keep(state_path, state)
 
 

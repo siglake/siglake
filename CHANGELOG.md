@@ -53,6 +53,20 @@
   across several servers is not there yet. In Kubernetes,
   `deploy/k8s/components/limits`. `scripts/limits_check.sh` asks all of it
   of a server.
+- **A sender is told what was mended in its records**, in OTLP's partial
+  success. A request is acknowledged before its records are read, so what
+  is mended in it (text that is not UTF-8, a field cut short, an id of the
+  wrong length) is told with the answer to the sender's next request on the
+  same connection for the same table: 200 with a partial success that
+  rejects nothing and a message that says what was mended, as protobuf, as
+  JSON, and in the response message over gRPC, once. The OpenTelemetry
+  Collector (contrib 0.167.0), sending a file's line that was not UTF-8,
+  wrote it to its log as a warning with `dropped_log_records: 0`
+  (`scripts/senders_check.sh`). `siglake_partial_success` counts the
+  answers that told. No record is read before its request is acknowledged
+  for it: the decoder says what it mended in each request, and the answer
+  to the next looks once.
+  A request is still taken whole or not at all.
 - **Requests made wrong on purpose, by the hundred thousand**
   (`src/malformed.rs`). A request with every field of its kind is cut at
   every length, has every byte changed a dozen ways and is changed sixty

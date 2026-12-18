@@ -483,7 +483,7 @@ pub fn read_segment(path: &Path, shape: crate::batch::Shape) -> Result<Option<Se
         std::fs::remove_file(path).ok();
         return Ok(None);
     }
-    Ok(Some(Segment { payloads, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None }))
+    Ok(Some(Segment { payloads, from: Vec::new(), bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None }))
 }
 
 /// Every segment an earlier run left under `wal_dir`, read at once.
