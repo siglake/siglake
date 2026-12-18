@@ -303,7 +303,9 @@
   question's time is now watched whether the asker takes anything or not:
   when it is over the question's place among those answered at once, its
   memory and its reads are given back, and 30 s after that the connection
-  is closed. How a question ended is said once and counted as it was
+  is closed if it is one of HTTP/1; one of HTTP/2 may carry other
+  questions and is left open, with what was made of the reply waiting in
+  its stream. How a question ended is said once and counted as it was
   said: an answer sent whole is written out within its time and counted
   as given only if it is the reply, and an answer whose rows were all
   read in time ends with its count of rows however late its asker takes

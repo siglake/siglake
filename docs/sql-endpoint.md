@@ -231,9 +231,15 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   connection to take anything: its place among the questions answered at
   once, its memory and its reads are given back then. What was made waits
   for the asker 30 s longer, with `time` as its last line in lines of
-  JSON, and then the reader closes the connection. A question given no
-  time (`--max-seconds 0`) has no such end: it waits for as long as its
-  asker keeps the connection open.
+  JSON, and then the reader closes the connection, if it is one of
+  HTTP/1. A connection of HTTP/2 may carry other questions, another
+  asker's among them where a proxy stands between, and is left open: the
+  stream of such a reply keeps the two parts made for it and what HTTP/2
+  had taken for the asker's window, until the asker takes it, resets the
+  stream or goes, and taken at last it ends short (or with `time` as its
+  last line) as any reply does that is not the whole answer. A question
+  given no time (`--max-seconds 0`) has no such end: it waits for as long
+  as its asker keeps the connection open.
 - **An asker who closes the connection** ends the question, in whichever
   form its answer is and whether or not a row of it has been sent.
 - **A question that is ended**, by its time or by its asker, gives its

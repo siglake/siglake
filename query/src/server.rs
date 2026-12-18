@@ -68,9 +68,14 @@
 //! that take requests ([`watched`]). The place it had among the questions
 //! there may be at once, the memory it held and its scans are given back
 //! then. What was made for the asker and why the answer ends wait for it
-//! [`Limits::taken`] longer, and then the connection is closed. A question
-//! given no time has no such end: it waits for its asker as long as the
-//! connection is open.
+//! [`Limits::taken`] longer, and then the connection is closed if it is
+//! one of HTTP/1, which carries nothing else meanwhile. One of HTTP/2 may
+//! carry other questions, and is left: the stream of such a reply holds
+//! the two parts made for it and what HTTP/2 had already taken of the
+//! reply for the asker's window, until the asker takes it, resets the
+//! stream or goes; taken at last, it ends short as any reply does whose
+//! answer was not whole. A question given no time has no such end: it
+//! waits for its asker as long as the connection is open.
 //!
 //! Told to end (SIGTERM), the server takes no more connections, sends the
 //! answers that are under way, and ends: a reader holds nothing that is not
@@ -112,8 +117,9 @@ const LEAVE: Duration = Duration::from_secs(30);
 pub const LATE: Duration = Duration::from_millis(100);
 
 /// How long what is left of a reply sent in parts waits for its asker once
-/// its question's time is over, before the connection is closed
-/// ([`Limits::taken`]). Nothing of the question is held meanwhile: the
+/// its question's time is over, before the connection is closed if it is
+/// one of HTTP/1 ([`Limits::taken`]); one of HTTP/2 is left open, as the
+/// module's own words say. Nothing of the question is held meanwhile: the
 /// parts made and not taken, three at the most.
 pub const TAKEN: Duration = Duration::from_secs(30);
 
@@ -654,8 +660,10 @@ struct Watch {
 /// and the scans it held, and why put after the parts already made, for an
 /// asker that takes them. [`Limits::taken`] after that, a reply that has
 /// not been taken to its end has its connection closed, whoever ended the
-/// question: by then nothing of the question is held but the parts not
-/// taken.
+/// question, where there is a `closing` to tell: a request that came over
+/// HTTP/1 has one, and one over HTTP/2 has none, since its connection may
+/// carry other questions. By then nothing of the question is held but the
+/// parts not taken.
 async fn watched(watch: Watch) {
     let Watch { due: (at, limit), said_so, served, form, parts, reading, closing, taken, timed } = watch;
     tokio::time::sleep_until(at).await;
@@ -920,7 +928,12 @@ where
     let Endpoint { engine, served, tokens, ready_unread, limits, .. } = endpoint.as_ref();
     let (engine, served) = (engine.clone(), served.clone());
     let path = request.uri().path().to_string();
-    let closing = request.extensions().get::<Closing>().cloned();
+    // A connection of HTTP/1 carries one reply at a time, and is closed
+    // under one whose asker takes nothing ([`watched`]). One of HTTP/2 may
+    // carry other questions beside it, another asker's among them where
+    // something stands between askers and the reader: it is left open, and
+    // what is left of such a reply is its stream's.
+    let closing = request.extensions().get::<Closing>().filter(|_| request.version() < hyper::Version::HTTP_2).cloned();
     if request.method() == Method::GET && OF_ITSELF.contains(&path.as_str()) {
         if let Err(refused) = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())) {
             return Ok(refused);
@@ -2193,6 +2206,37 @@ mod tests {
         let metrics = over_the_wire(at, get("/metrics"));
         let asked = forms.len();
         assert!(metrics.contains(&format!("siglake_query_questions_failed {asked}\n")) && metrics.contains(&format!("siglake_query_questions {}\n", asked * 2)), "{metrics}");
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn over_http2_an_asker_that_takes_nothing_keeps_the_connection_its_other_questions_are_on() {
+        let (limit, taken) = (Duration::from_millis(600), Duration::from_millis(300));
+        let (at, questions) = served_on(2, Limits { at_once: Some(1), time: Some(limit), taken, ..Limits::default() });
+        let asker = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        asker.block_on(async {
+            let stream = tokio::net::TcpStream::connect(at).await.unwrap();
+            let (mut ask, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).initial_stream_window_size(65_535).handshake(TokioIo::new(stream)).await.unwrap();
+            let connection = tokio::spawn(connection);
+            let post = |accept: &str, sql: &str| Request::post(format!("http://{at}/api/v1/sql")).header("accept", accept).body(Full::new(Bytes::from(json!({"query": sql}).to_string()))).unwrap();
+            // An answer of many times what a stream holds unread, asked for and not read.
+            let began = Instant::now();
+            let unread = ask.send_request(post("text/csv", "select value, value * 3 as thrice from generate_series(1, 1000000000000)")).await.unwrap();
+            assert_eq!((unread.status(), unread.version()), (StatusCode::OK, hyper::Version::HTTP_2));
+            // Its time is over, and then as long again as a connection of HTTP/1 is given before it is closed.
+            tokio::time::sleep((limit + LATE + taken + Duration::from_millis(500)).saturating_sub(began.elapsed())).await;
+            assert!(!connection.is_finished(), "the connection was closed under whatever else is asked on it");
+            // The place it had was given back at its time, and another question on the same connection is answered.
+            let other = ask.send_request(post("application/json", "select 8 as eight")).await.expect("the connection is there");
+            assert_eq!(other.status(), StatusCode::OK);
+            let reply = other.into_body().collect().await.unwrap().to_bytes();
+            assert!(String::from_utf8_lossy(&reply).contains(r#""eight":8"#), "{reply:?}");
+            // Taken at last, the reply left unread ends short, and not as a whole answer's does.
+            assert!(unread.into_body().collect().await.is_err(), "the reply ended as a whole answer's does");
+            assert!(!connection.is_finished());
+        });
+        let metrics = over_the_wire(at, get("/metrics"));
+        assert!(metrics.contains("siglake_query_questions_out_of_time 1\n") && metrics.contains("siglake_query_questions 2\n") && metrics.contains("siglake_query_questions_failed 1\n"), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 
