@@ -174,8 +174,9 @@ fn become_reader(arguments: Vec<OsString>) -> anyhow::Error {
 fn main() -> Result<()> {
     // `siglake query`, before anything else: what this program does as it
     // starts is for its own commands, and the reader does its own (it
-    // checks the processor, and makes room for file descriptors unless it
-    // is told not to, which a limit raised here would undo).
+    // checks the processor, and makes room in its table of open files
+    // unless it is told not to, which room made here would undo: the table
+    // is kept by the program this one becomes).
     if let Some(arguments) = readers_arguments(std::env::args_os()) {
         return Err(become_reader(arguments));
     }
@@ -197,7 +198,8 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Ingest(args) => siglake::server::run_serve(args),
         Command::Compact(args) => siglake::compact::run_compact(args),
-        // Told something of this program's own before `query`: the reader is given the rest all the same.
+        // Told something of this program's own before `query`: the reader is given the rest all the same,
+        // in a process that has made this program's room for descriptors by then.
         Command::Query { arguments } => Err(become_reader(arguments)),
         Command::MakeWorkspace(args) => siglake::server::run_make_workspace(args),
         Command::MakeTable(args) => siglake::server::run_make_table(args),
