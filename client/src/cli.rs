@@ -15,7 +15,7 @@ use crate::config::{self, parse_time, Connection, Environment, Profile, Profiles
 use crate::failure::{report, Errors, Failure, Kind, Saying};
 use crate::http::{Client, Target, DEFAULT_WAIT};
 use crate::mcp::McpArgs;
-use crate::out::Sink;
+use crate::out::{Sink, Stops};
 use crate::render::{cell_of, counted, json_plain, plain, Expanded, Table};
 
 /// The rows of an answer whose most nobody said.
@@ -155,7 +155,8 @@ pub struct AnswerArgs {
     #[arg(long, value_enum, value_name = "FORM", help_heading = "The answer")]
     pub format: Option<Format>,
     /// Write the answer to a file in place of standard output. The file is
-    /// there only if the answer is whole
+    /// there only if the answer is whole. What is no file (/dev/stdout, a
+    /// pipe) is written to as it is
     #[arg(short, long, value_name = "FILE", help_heading = "The answer")]
     pub output: Option<PathBuf>,
     /// The most rows of the answer, or all. Unless said: 1000, and all with
@@ -527,22 +528,44 @@ async fn answer(client: &Client, query: String, args: &AnswerArgs, errors: Error
     let (sent, whole, wait) = times(args.timeout);
     let client = &client.waiting(wait);
     let asked = Asked { query, max_rows, timeout: sent };
+    // With a file named, the signals that end a command are heard from
+    // before anything is written beside its name.
+    let mut stops = file.and_then(|_| Stops::watch());
     let mut sink = match file {
         Some(path) => Sink::file(path)?,
         None => Sink::stdout(),
     };
     let work = async {
-        match format.form() {
-            None => table(client, &asked, args, &mut sink, stdout_is_terminal).await,
-            Some(form) => passed(client, &asked, form, args.retry, &mut sink, &says).await,
+        let work = async {
+            match format.form() {
+                None => table(client, &asked, args, &mut sink, stdout_is_terminal).await,
+                Some(form) => passed(client, &asked, form, args.retry, &mut sink, &says).await,
+            }
+        };
+        match (whole, sent) {
+            (Some(whole), Some(timeout)) => match tokio::time::timeout(whole, work).await {
+                Ok(ended) => ended,
+                Err(_) => Err(Failure::new(Kind::Time, format!("no answer within {timeout:?}, and the reader did not say it had given the question up"))),
+            },
+            _ => work.await,
         }
     };
-    let ended = match (whole, sent) {
-        (Some(whole), Some(timeout)) => match tokio::time::timeout(whole, work).await {
-            Ok(ended) => ended,
-            Err(_) => return Err(Failure::new(Kind::Time, format!("no answer within {timeout:?}, and the reader did not say it had given the question up"))),
+    let ended = match &mut stops {
+        None => Ok(work.await),
+        Some(stops) => tokio::select! {
+            ended = work => Ok(ended),
+            signal = stops.next() => Err(signal),
         },
-        _ => work.await,
+    };
+    let ended = match ended {
+        Ok(ended) => ended,
+        Err(signal) => {
+            // The answer is not whole. What was written of it beside the
+            // file's name is taken away, and the command ends as the
+            // signal ends one, without a word.
+            drop(sink);
+            crate::out::ended_by(signal)
+        }
     };
     let outcome = ended.map_err(|failure| late(failure, args.timeout))?;
     sink.finish()?;

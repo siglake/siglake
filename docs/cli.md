@@ -114,7 +114,7 @@ from standard input. What a question may say is the reader's to tell
 | | |
 |---|---|
 | `--format <form>` | `table`, `csv`, `json`, `ndjson`, `arrow`, `parquet` |
-| `-o, --output <file>` | write the answer to a file; the file is there only if the answer is whole |
+| `-o, --output <file>` | write the answer to a file; the file is there only if the answer is whole (below) |
 | `--max-rows <n\|all>` | the most rows of the answer |
 | `--timeout <time\|none>` | give the question up after `30s`, `500ms`, `2m` |
 | `--retry <n>` | times to ask again when the reader says to (busy, or its catalog or store away); 2 unless said |
@@ -132,6 +132,23 @@ A table is drawn by the client from lines of JSON; it is for people, and
 shows a row's own control characters escaped. It holds a row at a time: one
 row, or one line of the answer that is not rows, of more than 64 MiB is
 kind `reply` and is not held to see where it ends.
+
+**A file** (`-o`) is written beside its name, as `.<name>.<16 digits>.part`
+in the same directory, and takes its name when the answer is whole: an
+answer that fails, runs out of time or is interrupted (`SIGINT`, `SIGTERM`,
+`SIGHUP`) leaves the file that was there as it was and nothing beside it,
+and the command then ends as the signal ends any. The part's name cannot be
+told beforehand and a name that is already there is never written to. A
+file that was there keeps its mode (its owner is whoever runs the command);
+a new one has the mode any new file has. A name that is a link is written
+where the link leads, and the link stays.
+
+What is at the name and is no file is written to as the answer arrives and
+is never replaced: `/dev/stdout`, `/dev/null`, a FIFO, another program's
+input (`-o >(gzip > answer.csv.gz)`), and everything under `/dev` and
+`/proc` (`/dev/shm` apart). Such a name says no form: say one with
+`--format`. There is no part and no taking away: what was written before a
+failure has been written.
 
 **The most rows**, unless said: 1,000, and all of them with `-o`. A most is
 sent to the reader as the question's `max_rows`, so the reader stops reading
