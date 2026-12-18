@@ -1,0 +1,430 @@
+{
+ "source": "the benchmark repository's trials (trials/records), one run of three rounds an engine, each on a machine of its own with its table in S3",
+ "protocol": "Each question: the engine's process stopped, the host page cache dropped, the engine started and ready, then one cold request and 5 warm ones; 3 rounds. Medians of the cold and of the warm requests.",
+ "set": "shaped",
+ "clock": "cold_ms and warm_ms are medians by the rule's clock, from the sending of a request until its reply's body has been read whole; each engine's own clock line says what its figures held",
+ "engines": [
+  {
+   "engine": "Quickwit 0.9.3",
+   "machine": "m8gd.4xlarge",
+   "record": "shaped-10b-quickwit.json",
+   "source": "siglake-benchmarks trials/hard/shaped.py timed (run cmpq10b, 2026-12-18): the hard corpus's second question set on the official release image quickwit/quickwit:0.9.3 (Apache-2.0), stopped, started and counted by the sixteen's own runner",
+   "rows": 10000000000,
+   "clock": "Clock: cold_request_ms and warm_request_ms run from the sending of a request until its reply's body has been read whole, before the reply is decoded or compared. cold_ms and warm_ms run on until the answer was decoded, put in the truth's shape and compared with it.",
+   "table": "the table of hard-10b-quickwit.json (run cmpq10b): its index on S3, asked on the node that loaded it, of the searcher and metastore of that record's timed run",
+   "truth": "letters and digits of any script (trials/hard/shaped/truth-10b.json.gz), which is what Quickwit's default tokenizer splits on; G10, G11 and G22 have other counts by ASCII words (truth-10b-ascii-words.json.gz), and the answers are these",
+   "queries": [
+    {
+     "id": "G01",
+     "name": "a common word",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1281.8,
+     "warm_ms": 771.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G02",
+     "name": "a middling word",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1094.1,
+     "warm_ms": 357.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G03",
+     "name": "a rare word",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1621.4,
+     "warm_ms": 311.6,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G04",
+     "name": "a word no row holds",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 345.4,
+     "warm_ms": 42.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G05",
+     "name": "two common words together",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1849.2,
+     "warm_ms": 1508.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G06",
+     "name": "a common and a middling word together",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1332.6,
+     "warm_ms": 983.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G07",
+     "name": "two middling words together",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1704.8,
+     "warm_ms": 402.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G08",
+     "name": "a middling and a rare word together",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1099.4,
+     "warm_ms": 360.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G09",
+     "name": "either of two common words",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1701.3,
+     "warm_ms": 1427.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G10",
+     "name": "any of three middling words",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1616.2,
+     "warm_ms": 479.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G11",
+     "name": "any of three rare words",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1530.4,
+     "warm_ms": 383.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G12",
+     "name": "the commonest pair of words, as a phrase",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 11650.0,
+     "warm_ms": 11120.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G13",
+     "name": "a middling pair of words, as a phrase",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1801.2,
+     "warm_ms": 580.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G14",
+     "name": "four words of one row, as a phrase",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 3057.6,
+     "warm_ms": 2417.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G15",
+     "name": "words that begin like a common word",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 2350.5,
+     "warm_ms": 1692.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G16",
+     "name": "words that begin like a middling word",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1246.8,
+     "warm_ms": 441.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G17",
+     "name": "words that end like a middling word",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 22860.6,
+     "warm_ms": 23079.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G18",
+     "name": "a common word without another",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1919.4,
+     "warm_ms": 1417.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G19",
+     "name": "either of two words without a third",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1532.9,
+     "warm_ms": 1209.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G20",
+     "name": "a common word in the last tenth of the time",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 4240.7,
+     "warm_ms": 5169.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G21",
+     "name": "a middling word in a hundredth of the time",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 15773.6,
+     "warm_ms": 28344.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G22",
+     "name": "any of three words in the last tenth of the time",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 3654.0,
+     "warm_ms": 5613.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G23",
+     "name": "a middling word in one service",
+     "family": "count",
+     "status": "passed",
+     "cold_ms": 1254.6,
+     "warm_ms": 402.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G24",
+     "name": "by severity: either of two words",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 3498.2,
+     "warm_ms": 4815.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G25",
+     "name": "by service: a middling word",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 17571.3,
+     "warm_ms": 18678.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G26",
+     "name": "by scope: a common word, the twenty largest",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 14741.5,
+     "warm_ms": 17557.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G27",
+     "name": "by minute: a common word",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 3671.0,
+     "warm_ms": 5543.0,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G28",
+     "name": "by minute: a middling word",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 3560.3,
+     "warm_ms": 5349.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G29",
+     "name": "by minute: a phrase",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 3755.0,
+     "warm_ms": 5210.6,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G30",
+     "name": "by severity and service: either of two common words",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 22437.4,
+     "warm_ms": 24652.3,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G31",
+     "name": "by severity: a common word in one service",
+     "family": "group_by",
+     "status": "passed",
+     "cold_ms": 3467.4,
+     "warm_ms": 5367.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G32",
+     "name": "latest rows with a common word, in the last tenth of the time",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 4585.0,
+     "warm_ms": 5913.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G33",
+     "name": "latest rows with a middling word",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 8064.6,
+     "warm_ms": 10418.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G34",
+     "name": "latest rows with a rare word",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 8136.1,
+     "warm_ms": 10626.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G35",
+     "name": "latest rows with a phrase",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 7693.0,
+     "warm_ms": 10012.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G36",
+     "name": "latest rows with words that begin alike",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 7108.4,
+     "warm_ms": 10405.5,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G37",
+     "name": "latest rows with any of three words, in the last tenth of the time",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 3888.3,
+     "warm_ms": 5731.0,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G38",
+     "name": "latest rows of one service, in the last tenth of the time",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 3802.3,
+     "warm_ms": 5581.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G39",
+     "name": "any hundred rows with a common word, in the last tenth of the time",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 3578.2,
+     "warm_ms": 5819.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G40",
+     "name": "any hundred rows with a middling word",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 449.1,
+     "warm_ms": 191.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "G41",
+     "name": "any hundred rows with a phrase",
+     "family": "recent",
+     "status": "passed",
+     "cold_ms": 750.3,
+     "warm_ms": 404.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    }
+   ]
+  }
+ ]
+}

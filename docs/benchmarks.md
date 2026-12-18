@@ -7,11 +7,11 @@
 The newest run of each benchmark, what it was run on, and how to run it
 again. Every figure here is from a result line under `results/`, and the
 status dashboard's data is built from the same lines
-(`dashboard/build_data.py`). The two benchmarks of a billion rows are of 18
-December 2026, run on arm64 and on x86 with the programs of release `1.0.0`
-as its page on GitHub holds them (`scripts/release_bench.sh` with
-`RELEASE_PUBLISHED=1`). The ten billion rows are of 17 December, by the
-programs of `0.1.0-test.8` (`scripts/ten_billion.sh`).
+(`dashboard/build_data.py`). Every benchmark here is of 18 December 2026,
+run with the programs of release `1.0.0` as its page on GitHub holds them
+(`scripts/release_bench.sh` and `scripts/ten_billion.sh` with
+`RELEASE_PUBLISHED=1`): the two of a billion rows on arm64 and on x86, the
+ten billion rows on arm64.
 
 ## The machine and the rule
 
@@ -77,7 +77,9 @@ were not tuned for this corpus. And the loads are each engine's own way in
 disk, Quickwit's loader sends the rows through its ingest API and
 OpenSearch's through its bulk API) and are not
 the same work as siglake's, which is sent the rows as OTLP requests. An
-engine's load rate is until every row could be asked for from S3.
+engine's load rate is until every row could be asked for from S3. Of the
+four, Quickwit alone was run on the ten billion rows
+(`bench/hard-10b-engines.json`).
 
 This is not an even trade in one respect: between the asks of the warm
 figures siglake's reader keeps each file's index directory, which lists the
@@ -326,25 +328,67 @@ default the blocks are kept and it takes none.
 ## The hard corpus, ten billion rows
 
 The same corpus at ten times the rows, on one machine. Loaded and asked on
-17 December by release 0.1.0-test.8 (`scripts/ten_billion.sh`), three turns,
-the table asked as the server left it.
+18 December by release 1.0.0 (`scripts/ten_billion.sh`), three turns, the
+table asked as the server left it.
 
-| | siglake |
-|---|---|
-| load, acknowledged | 3,105,502 rows/s (2,437 MiB/s) |
-| load, to the last merge of the load | 3,097,263 rows/s (2,430 MiB/s) |
-| load, to a table with nothing left to do | 2,477,912 rows/s |
-| stored | 53.0 bytes a row (41.7 data, 11.3 index), 347 files |
-| 16 operations, cold | 235.5 ms |
-| 16 operations, warm | 95.1 ms |
-| 16 operations, fully cached | 11.5 ms |
-| answers the same as the oracle's | 16 of 16 |
+| | siglake | Quickwit |
+|---|---|---|
+| load, acknowledged | 3,084,568 rows/s (2,420 MiB/s) | |
+| load: siglake's to the last merge of the load, Quickwit's until every row could be asked for | 3,074,544 rows/s (2,412 MiB/s) | 469,455 rows/s |
+| load, to a table with nothing left to do | 2,416,326 rows/s | |
+| stored, bytes a row | 53.0 (41.7 data, 11.3 index), 357 files | 96.8 |
+| operations with a figure | 16 | 15 |
+| those, cold | 208.2 ms | 2,356.8 ms |
+| those, warm | 94.3 ms | 1,237.2 ms |
+| the 16, fully cached | 11.3 ms | |
+| siglake over the same fifteen, cold and warm | | 202.5 ms, 89.4 ms |
+| operations siglake is ahead on, cold and warm | | 15 of 15, 15 of 15 |
+| answers the same as the oracle's | 16 of 16 | 15 of 15 |
 
-No other system's run of ten billion rows is set beside it yet. After the
-load's last merge the server worked 807 s more, on old files and on 29 folds of 348,554,796 late rows
-into their days; the third rate counts that time. The table of 14 December
-that this replaces, by that day's build, gave 254.9 ms cold and 107.0 warm in
-210 files.
+After the load's last merge the server worked 886 s more, on old files and
+on 29 folds of 348,642,881 late rows into their days; the third rate
+counts that time. The run of 17 December that this replaces, by
+0.1.0-test.8, gave 235.5 ms cold, 95.1 warm and 11.5 fully cached in 347
+files.
+
+Quickwit 0.9.3 was loaded and asked on 18 December by the benchmark
+repository's trials as at a billion rows: one m8gd.4xlarge, its index in
+S3, every row searchable after 21,301 s. siglake's load is 6.5 times
+Quickwit's. Its sixteen were asked three times, three rounds each, and the
+figures are the second asking's, the first by the one clock. The count of
+the tenants has no figure: its cold request of the third round was refused
+by Quickwit after 30.8 s (the searcher keeps Quickwit's own limit of 30 s
+for a part of a request, which the benchmark's adapter does not set; the
+rule gives a request 60), and the two rounds it completed took 8.8 and 8.9
+s cold. Asked a third time after the 41, another operation was refused
+once in every round and the operations that read most took 1.4 to 1.9
+times as long warm; the record tells all three askings.
+
+**The 41 further questions** were asked of the same tables, siglake's in
+three turns of one cold ask and five more, each answer held to the truth
+at ten billion rows (`bench/corpus-questions/hard1/truth-10b.json`, the
+benchmark repository's, by DuckDB over the corpus's files).
+
+| | siglake | Quickwit |
+|---|---|---|
+| the 41, cold | 720.8 ms | 3,036.7 ms |
+| the 41, warm | 458.2 ms | 2,322.5 ms |
+| the 41, fully cached | 114.8 ms | |
+| the 23 counts, cold and warm | 571.4 ms, 325.9 ms | 2,177.3 ms, 1,162.3 ms |
+| the 8 counts by a column or the minute, cold and warm | 1,911.9 ms, 1,592.3 ms | 6,567.2 ms, 8,682.2 ms |
+| the 10 of a hundred rows, cold and warm | 563.5 ms, 370.5 ms | 3,521.5 ms, 3,974.3 ms |
+| questions siglake is ahead on, cold and warm | | 41 of 41, 41 of 41 |
+| answers the same as the truth's | 41 of 41 | 41 of 41 |
+
+Quickwit's are in `bench/hard-10b-shaped-engines.json`. For 20 of its 41
+the warm median is above the cold one, and its three rounds differ: the
+questions that read most took about half as long in the first as in the
+later two. Its record notes what the machine's network counters said
+meanwhile, as observed and not as a cause: inbound traffic was over the
+instance's allowance for much of its later askings (the counter of
+packets held back rose by 1.95 billion in 106 minutes). siglake's machine,
+of the same type, was looked at for the last three minutes of its 41 only,
+where the same counter rose by 5.0 million.
 
 **Late rows folded and not.** This corpus has 3.9 million late rows a day,
 more than the 2.5 million from which a table folds them. The same load by
@@ -537,6 +581,8 @@ repository's records, one file a size of the corpus:
 ```bash
 python3 scripts/engines_file.py <that repository>/trials/records 1b bench/hard-1b-engines.json
 python3 scripts/engines_file.py <that repository>/trials/records 1b bench/hard-1b-shaped-engines.json shaped
+python3 scripts/engines_file.py <that repository>/trials/records 10b bench/hard-10b-engines.json
+python3 scripts/engines_file.py <that repository>/trials/records 10b bench/hard-10b-shaped-engines.json shaped
 ```
 
 **Ten billion rows**, with a release's programs: loaded on the server's
@@ -547,6 +593,12 @@ operations asked in three turns of the table as it is then.
 ```bash
 scripts/ten_billion.sh <release> <stem> d    # "d n" for both loads
 ```
+
+The 41 further questions of that table are asked by
+`scripts/hippo_bench.py` with the hard corpus's question file, `--only`
+naming `G01` to `G41`, `--truth bench/corpus-questions/hard1/truth-10b.json`
+and `--tries 6`, once under the warm rule and once on the reader's
+defaults in each turn.
 
 Each load appends its line to `/data/results/e2e.jsonl` and each ask to
 `/data/results/hippo-bench.jsonl`; `bash infra/node.sh <name> pull` brings

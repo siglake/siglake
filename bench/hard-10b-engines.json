@@ -1,0 +1,167 @@
+{
+ "source": "the benchmark repository's trials (trials/records), one run of three rounds an engine, each on a machine of its own with its table in S3",
+ "protocol": "Each query: the engine's process stopped, the host page cache dropped, the engine started and ready, then one cold request and five warm ones; three rounds. Medians of the 3 cold and of the 15 warm requests.",
+ "clock": "cold_ms and warm_ms are medians by the rule's clock, from the sending of a request until its reply's body has been read whole; each engine's own clock line says what its figures held",
+ "engines": [
+  {
+   "engine": "Quickwit 0.9.3",
+   "machine": "m8gd.4xlarge",
+   "record": "hard-10b-quickwit.json",
+   "source": "siglake-benchmarks trials/hard/quickwit.sh (run cmpq10b, 2026-12-18) for the load, and bench/hippodrome_stress/scale_query_run.py asked again of that run's table on the node that loaded it (2026-12-18) for the sixteen: the hard corpus's own harness on the official release image quickwit/quickwit:0.9.3 (Apache-2.0)",
+   "rows": 10000000000,
+   "clock": "Clock: cold_ms and warm_ms run from the sending of a request until its reply's body has been read whole; latest_25 takes two requests and both are inside. cold_whole_ms and warm_whole_ms are the same requests by the first asking's clock, which ran on until the asker had decoded the reply and shaped the answer. What that held, as the median over an operation's requests: 0.05 to 0.08 ms for the thirteen counts, 0.65 ms for latest_25, 1.7 ms for distinct_tenants and 15.4 ms (0.15%) for top_services.",
+   "load": {
+    "searchable_seconds": 21301.3,
+    "rows_per_second": 469455,
+    "live_bytes": 968482510853
+   },
+   "queries": [
+    {
+     "id": "H01",
+     "name": "all_rows",
+     "status": "passed",
+     "cold_ms": 53.1,
+     "warm_ms": 3.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H02",
+     "name": "scattered_word",
+     "status": "passed",
+     "cold_ms": 1397.8,
+     "warm_ms": 319.0,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H03",
+     "name": "clustered_word",
+     "status": "passed",
+     "cold_ms": 833.9,
+     "warm_ms": 421.6,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H04",
+     "name": "exact_phrase",
+     "status": "passed",
+     "cold_ms": 1371.1,
+     "warm_ms": 444.7,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H05",
+     "name": "hot_tenant_scattered",
+     "status": "passed",
+     "cold_ms": 8633.2,
+     "warm_ms": 8565.9,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H06",
+     "name": "archived_hour",
+     "status": "passed",
+     "cold_ms": 15166.1,
+     "warm_ms": 15150.3,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H07",
+     "name": "recent_hour",
+     "status": "passed",
+     "cold_ms": 1276.4,
+     "warm_ms": 1055.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H08",
+     "name": "archived_tenant_day",
+     "status": "passed",
+     "cold_ms": 19829.0,
+     "warm_ms": 19611.1,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H09",
+     "name": "recent_tenant_day",
+     "status": "passed",
+     "cold_ms": 1622.4,
+     "warm_ms": 1135.6,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H10",
+     "name": "historical_backfill",
+     "status": "passed",
+     "cold_ms": 15372.6,
+     "warm_ms": 15091.6,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H11",
+     "name": "last_day_phrase",
+     "status": "passed",
+     "cold_ms": 1256.2,
+     "warm_ms": 1062.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H12",
+     "name": "long_document_tail",
+     "status": "passed",
+     "cold_ms": 1453.2,
+     "warm_ms": 512.4,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H13",
+     "name": "absent_word",
+     "status": "passed",
+     "cold_ms": 375.1,
+     "warm_ms": 71.2,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H14",
+     "name": "distinct_tenants",
+     "status": "timeout",
+     "reason": null,
+     "cold_ms": null,
+     "warm_ms": null,
+     "answers_equal_to_oracle": 12,
+     "requests": 13
+    },
+    {
+     "id": "H15",
+     "name": "top_services",
+     "status": "passed",
+     "cold_ms": 10792.4,
+     "warm_ms": 10526.0,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    },
+    {
+     "id": "H16",
+     "name": "latest_25",
+     "status": "passed",
+     "cold_ms": 7414.7,
+     "warm_ms": 6776.3,
+     "answers_equal_to_oracle": 18,
+     "requests": 18
+    }
+   ]
+  }
+ ]
+}
