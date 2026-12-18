@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0, not yet released
+## 1.0.0, 18 December 2026
 
 Siglake 1.0 is a new codebase. Nothing of Siglake 0.x is kept compatible:
 not its tables, endpoints, settings or upgrade path. The 0.x source and its
@@ -79,6 +79,7 @@ Planned for 1.0.1:
 - JSON taken faster: its cost measured beside protobuf's on a whole server,
   and OTLP's Arrow protocol looked into.
 - More checks of what a server does with a malformed request.
+- Google Cloud Storage as a store.
 
 Planned for 1.0.2:
 
@@ -90,7 +91,7 @@ Further out:
 - Deletes by query. Whole files past a table's retention are dropped.
 - Limits a token, and what a workspace's questions may take of a reader.
 - A question divided among several readers.
-- Any store but S3.
+- Any store but S3 and Google Cloud Storage.
 
 ### From 0.x, not in 1.0
 

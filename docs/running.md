@@ -842,7 +842,7 @@ resources: [../../base]            # or ../aws
 components: [../../components/tables]
 images:
   - name: siglake
-    newName: <registry>/siglake
+    newName: ghcr.io/siglake/siglake
     newTag: <version>
 configMapGenerator:
   - name: siglake

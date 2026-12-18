@@ -42,6 +42,16 @@ again.
 
 ## Try it
 
+The two programs are in the image `ghcr.io/siglake/siglake:1.0.0`, and for
+a machine without containers in a tarball on the
+[release's page](https://github.com/siglake/siglake/releases/tag/v1.0.0),
+one for arm64 and one for x86-64, each with its `.sha256`:
+
+```bash
+ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -sSL https://github.com/siglake/siglake/releases/download/v1.0.0/siglake-1.0.0-linux-$ARCH.tar.gz | sudo tar xz -C /usr/local/bin
+```
+
 One table of logs in a local directory. No bucket and no catalog:
 
 ```bash
@@ -261,7 +271,8 @@ Before a tag, the commit is built, tested, run end to end from its image
 and measured on the project's test machines (`scripts/release_node.sh`,
 `scripts/image_check.sh`, `scripts/release_bench.sh`).
 
-1.0.0 is not yet released. Until it is, build the image as above.
+The newest release is 1.0.0, of 18 December 2026. [CHANGELOG.md](CHANGELOG.md) says
+what is in it and what is planned after it.
 
 ## License
 
