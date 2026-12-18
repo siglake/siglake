@@ -292,6 +292,10 @@ fn questions(served: &Served, text: &mut String) {
 }
 
 /// A reply's body: sent whole, or a part at a time as the rows are read.
+/// What a request of HTTP/1.0 for CSV or an Arrow stream is told (400, of
+/// the kind `request`).
+const NEEDS_HTTP_11: &str = "an answer as CSV or as an Arrow stream needs HTTP/1.1 or later: over HTTP/1.0 a reply sent in parts ends only where its connection does, and one that was cut short could not be told from a whole one. Ask over HTTP/1.1 (a proxy that speaks HTTP/1.0 upstream is to be set to 1.1), or for application/x-ndjson, which says its end in its last line, for application/vnd.apache.parquet, which has its footer, or for application/json";
+
 type Body = UnsyncBoxBody<Bytes, Cut>;
 
 /// Why a reply ends short: its answer could not be finished after the
@@ -946,6 +950,7 @@ where
     // something stands between askers and the reader: it is left open, and
     // what is left of such a reply is its stream's.
     let closing = request.extensions().get::<Closing>().filter(|_| request.version() < hyper::Version::HTTP_2).cloned();
+    let version = request.version();
     if request.method() == Method::GET && OF_ITSELF.contains(&path.as_str()) {
         if let Err(refused) = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())) {
             return Ok(refused);
@@ -1022,6 +1027,14 @@ where
                 Err(err) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", err)),
             };
             let explain = path.ends_with("explain");
+            // A reply sent in parts to a request of HTTP/1.0 has no end but
+            // the connection's, so one that is cut short ends as a whole one
+            // does. Lines of JSON say their end in their last line, and a
+            // Parquet file has its footer; CSV and an Arrow stream have
+            // neither, and are not sent so.
+            if !explain && version < hyper::Version::HTTP_11 && matches!(form, Form::Csv | Form::Arrow) {
+                return Ok(unanswered(StatusCode::BAD_REQUEST, "request", NEEDS_HTTP_11));
+            }
             let mut asked = match asked(&body, limits, form != Form::Whole && !explain) {
                 Ok(asked) => asked,
                 Err(why) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", why)),
@@ -2255,6 +2268,39 @@ mod tests {
         let metrics = over_the_wire(at, get("/metrics"));
         assert!(metrics.contains("siglake_query_questions_out_of_time 1\n") && metrics.contains("siglake_query_questions 2\n") && metrics.contains("siglake_query_questions_failed 1\n"), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_of_http_1_0_is_not_answered_in_a_form_that_cannot_say_it_was_cut() {
+        let endpoint = endpoint(Limits::default());
+        let asked = |version: hyper::Version, path: &'static str, accept: &'static str| {
+            let endpoint = endpoint.clone();
+            async move {
+                // An answer as an Arrow stream or a Parquet file is no text.
+                let request = Request::post(path).version(version).header("accept", accept).body(Full::new(Bytes::from(r#"{"query": "select 7 as seven"}"#))).unwrap();
+                let response = handle(endpoint, request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.map(|body| body.to_bytes()).unwrap_or_default();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        // CSV and an Arrow stream end only where a connection of HTTP/1.0 does: refused, and told what to ask.
+        for accept in [CSV, ARROW] {
+            let (status, reply) = asked(hyper::Version::HTTP_10, "/api/v1/sql", accept).await;
+            let said: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{accept}: {reply}"));
+            assert_eq!((status, said["kind"].as_str()), (StatusCode::BAD_REQUEST, Some("request")), "{accept}: {reply}");
+            assert!(["HTTP/1.1", "application/x-ndjson", "application/vnd.apache.parquet", "application/json"].iter().all(|word| reply.contains(word)), "{accept}: {reply}");
+            // Over HTTP/1.1 and HTTP/2 they are answered, as they were.
+            for version in [hyper::Version::HTTP_11, hyper::Version::HTTP_2] {
+                assert_eq!(asked(version, "/api/v1/sql", accept).await.0, StatusCode::OK, "{accept} over {version:?}");
+            }
+            // A plan is sent whole in whatever form was asked for.
+            assert_eq!(asked(hyper::Version::HTTP_10, "/api/v1/explain", accept).await.0, StatusCode::OK, "{accept}");
+        }
+        // The forms that say their own end, and the answer sent whole, are for HTTP/1.0 as well.
+        for accept in ["application/x-ndjson", PARQUET, "application/json"] {
+            assert_eq!(asked(hyper::Version::HTTP_10, "/api/v1/sql", accept).await.0, StatusCode::OK, "{accept}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

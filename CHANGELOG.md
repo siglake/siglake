@@ -343,6 +343,12 @@
   this one asked for. 1.0.0 passed on DataFusion's own, which list the
   operators that hold the most and the expressions each works on,
   whoever's questions they are of. That list is in the reader's log.
+- **A request of HTTP/1.0 is not answered as CSV or as an Arrow stream**
+  (400, of the kind `request`): a reply sent in parts ends there only
+  where its connection does, so one cut short after its first rows ended
+  as a whole one does, and 1.0.0 sent it. It is answered a line of JSON
+  at a time, as a Parquet file, or whole. A proxy that speaks HTTP/1.0
+  upstream is to be set to 1.1.
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the

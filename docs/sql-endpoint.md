@@ -175,9 +175,15 @@ line.
 - *What went wrong after the first rows were sent.* **The reply ends
   short.** The status went before the rows, and there is no place for an
   error in an Arrow stream, in CSV or in a Parquet file, so the reader
-  closes the connection without the end HTTP gives a body. Every HTTP
-  client tells that from a reply that is whole: curl exits with 18, and
-  Python's `http.client` raises `IncompleteRead`. **An answer in these
+  closes the connection without the end HTTP gives a body. A client of
+  HTTP/1.1 or later tells that from a reply that is whole: curl exits
+  with 18, and Python's `http.client` raises `IncompleteRead`. Over
+  HTTP/1.0 a reply sent in parts has no end but the connection's, and
+  nothing could tell: a request of HTTP/1.0 for CSV or for an Arrow
+  stream is refused (400, of the kind `request`), and is answered a line
+  of JSON at a time, as a Parquet file or whole. A proxy that speaks
+  HTTP/1.0 upstream is to be set to 1.1, or it is the one refused. **An
+  answer in these
   forms is whole only if its reply ended as HTTP ends a body.** Go by the
   client and not by the bytes: a Parquet file that ended short has no
   footer and no reader takes it, but CSV that ended short is still CSV,
