@@ -96,8 +96,10 @@ on 17 and 18 December, each set up by the published benchmark's own adapter
 with the settings of its published Hippodrome run (Quickwit's without the
 adapter's section on clustering documents, which 0.9.3 does not have), the
 sixteen operations asked by the hard corpus's rule and every answer
-compared with the oracle's. Three things are to be held against them. Each is one run of three rounds, and
-nothing was run twice. The settings are the publisher's for Hippodrome and
+compared with the oracle's. Three things are to be held against them. Each
+figure is of one run of three rounds; where an engine was run a second time
+it was for the clock, as told below, and the second run is the one here.
+The settings are the publisher's for Hippodrome and
 were not tuned for this corpus. And the loads are each engine's own way in
 (ClickHouse and DuckDB read the corpus's Parquet files from the machine's
 disk, Quickwit's loader sends the rows through its ingest API and
@@ -151,39 +153,51 @@ its sixteen operations. Loaded and asked on 17 December by release
 | | siglake | Quickwit | ClickHouse | OpenSearch | DuckDB over Parquet |
 |---|---|---|---|---|---|
 | load, acknowledged | 3,144,624 rows/s (2,467 MiB/s) | | | | |
-| load: siglake's to the last merge, the others' until every row could be asked for | 3,068,056 rows/s (2,407 MiB/s) | 460,251 rows/s | 2,172,054 rows/s | 95,953 rows/s | 596,600 rows/s |
+| load: siglake's to the last merge, the others' until every row could be asked for | 3,068,056 rows/s (2,407 MiB/s) | 460,251 rows/s | 2,172,054 rows/s | 95,708 rows/s | 579,259 rows/s |
 | stored, bytes a row | 54.1 (42.4 data, 11.8 index), 29 files | 95.7 | 106.0 | 129.3 | 51.6 |
-| the operations, cold | 132.3 ms | 847.8 ms | 1,053.7 ms | 2,078.7 ms | 7,158.8 ms |
-| the operations, warm | 29.7 ms | 358.3 ms | 654.1 ms | 64.0 ms | 5,780.3 ms |
+| the operations, cold | 132.3 ms | 797.8 ms | 1,053.7 ms | 1,988.8 ms | 6,507.7 ms |
+| the operations, warm | 29.7 ms | 357.0 ms | 654.1 ms | 42.3 ms | 5,396.3 ms |
 | the operations, fully cached | 6.7 ms | | | | |
 | operations asked | 16 | 16 | 16 | 15 | 16 |
-| operations siglake is ahead on, cold and warm | | 16 of 16, 15 of 16 | 16 of 16, 16 of 16 | 15 of 15, 9 of 15 | 16 of 16, 16 of 16 |
+| operations siglake is ahead on, cold and warm | | 16 of 16, 15 of 16 | 16 of 16, 16 of 16 | 15 of 15, 8 of 15 | 16 of 16, 16 of 16 |
 | answers the same as the oracle's | 16 of 16 | 16 of 16 | 16 of 16 | 15 of 15 | 16 of 16 |
 
-The other engines' times here and in the table of the 41 below are being
-asked again. Their harnesses did not hold one clock, and three of them
-counted more than the time from the sending of a request until its reply
-has been read whole, which is what siglake's figures count: against
-Quickwit, OpenSearch and DuckDB. Each engine is being asked again by that
-one clock, and its figures will stand here in place of these when all have
-been.
+**One clock.** Every time on this page, siglake's and another engine's, runs
+from the sending of a request until its reply's body has been read whole.
+The harnesses these engines were first asked by did not all stop there, and
+what they held beyond it counted against the engine: Quickwit's ran on
+until the asker had decoded the reply and shaped the answer (15.8 ms on the
+count by service, next to nothing on the counts), DuckDB's until the
+adapter had read and emptied DuckDB's log of its requests (78.6 to 530.9 ms
+on fifteen of the sixteen), and OpenSearch's held two reads of the node's
+statistics (14.1 ms at the warm median, 67.7 cold). Each was asked again by
+the one clock, DuckDB and OpenSearch of a table loaded again and Quickwit
+of the table it had, and those are the figures above; each record says in a
+line what its clock held (`clock` in `bench/hard-1b-engines.json`). By the
+first clocks they were 847.8 ms cold and 358.3 warm for Quickwit, 7,158.8
+and 5,780.3 for DuckDB and 2,078.7 and 64.0 for OpenSearch, which differ
+from the second asking by the run as well as by the clock. ClickHouse's
+clock holds the decoding of a reply of at most 25 rows, 1.1 ms over the
+time ClickHouse logs for the query, and it was not asked again.
 
 ClickHouse and DuckDB are behind on every operation, cold and warm.
 Quickwit is behind on every operation cold, and warm on all but the word
-that is in no row, which it answers in 33.6 ms where siglake takes 53.4.
+that is in no row, which it answers in 34.4 ms where siglake takes 53.4.
 OpenSearch is behind on every operation cold. Warm it asked the store
 nothing: what its cold request fetches stays in a file cache on the
 machine's disk until it is started again, so its warm figures are reads of
-that disk, and on six of its fifteen it is ahead of siglake's warm figure (a
-scattered word in the large tenant, the old hour and the recent one, a
-tenant's old day, the backfill and the word that is in no row). The like of
-that is siglake fully cached, which is ahead on all fifteen: 5.9 ms over the
-fifteen against 64.0, where siglake's cold and warm over the same fifteen are
-131.6 and 27.4. OpenSearch was not asked the sixteenth, the newest 25 rows:
+that disk, and on seven of its fifteen it is ahead of siglake's warm figure
+(a scattered word in the large tenant, the old hour and the recent one, a
+tenant's old day and its recent one, the backfill and the word that is in
+no row). The like of that is siglake fully cached, which is ahead on
+fourteen of the fifteen, all but the scattered word in the large tenant
+(16.9 ms against 20.8): 5.9 ms over the fifteen against 42.3, where
+siglake's cold and warm over the same fifteen are 131.7 and 27.3.
+OpenSearch was not asked the sixteenth, the newest 25 rows:
 its published setup holds times to the millisecond and cannot order rows by
 a span's id.
 
-siglake's load is 6.7 times Quickwit's, 1.4 times ClickHouse's, 5.1 times
+siglake's load is 6.7 times Quickwit's, 1.4 times ClickHouse's, 5.3 times
 DuckDB's and 32 times OpenSearch's. ClickHouse's rate is to the end of its inserts; its merges
 ended 464 s after.
 
@@ -197,20 +211,23 @@ truth): 23 counts, 8 counts by a column or by the minute, and 10 that ask
 for the newest hundred rows or any hundred. They are a group of their own
 and are in no figure above.
 
-| | siglake | Quickwit |
-|---|---|---|
-| the 41, cold | 309.6 ms | 848.7 ms |
-| the 41, warm | 137.0 ms | 486.8 ms |
-| the 41, fully cached | 34.1 ms | |
-| the 23 counts, cold and warm | 256.1 ms, 81.1 ms | 583.6 ms, 256.6 ms |
-| the 8 counts by a column or the minute, cold and warm | 560.6 ms, 420.4 ms | 1,151.6 ms, 963.8 ms |
-| the 10 of a hundred rows, cold and warm | 298.1 ms, 186.8 ms | 1,573.1 ms, 1,229.1 ms |
-| questions siglake is ahead on, cold and warm | | 41 of 41, 40 of 41 |
-| answers the same as the truth's | 41 of 41 | 41 of 41 |
+| | siglake | Quickwit | ClickHouse |
+|---|---|---|---|
+| the 41, cold | 309.6 ms | 842.9 ms | 1,468.0 ms |
+| the 41, warm | 137.0 ms | 453.9 ms | 966.0 ms |
+| the 41, fully cached | 34.1 ms | | |
+| the 23 counts, cold and warm | 256.1 ms, 81.1 ms | 578.7 ms, 232.0 ms | 1,249.0 ms, 783.3 ms |
+| the 8 counts by a column or the minute, cold and warm | 560.6 ms, 420.4 ms | 1,113.9 ms, 892.1 ms | 1,846.6 ms, 1,317.3 ms |
+| the 10 of a hundred rows, cold and warm | 298.1 ms, 186.8 ms | 1,601.7 ms, 1,237.8 ms | 1,771.7 ms, 1,220.7 ms |
+| questions siglake is ahead on, cold and warm | | 41 of 41, 39 of 41 | 41 of 41, 41 of 41 |
+| answers the same as the truth's | 41 of 41 | 41 of 41 | 41 of 41 |
 
-Quickwit was asked them of the table its sixteen operations were asked of,
-by the same rule (`bench/hard-1b-shaped-engines.json`). Warm it is ahead on
-one, the word that is in no row: 30.6 ms against 33.0. The sixteen and the
+Quickwit was asked them of the table its sixteen operations were asked of
+and ClickHouse of one loaded the same way, by the same rule and the same
+clock (`bench/hard-1b-shaped-engines.json`). Warm, Quickwit is ahead on
+two: the word that is in no row, 28.5 ms against 33.0, and a middling pair
+of words as a phrase, 97.3 against 128.9. DuckDB and OpenSearch are being
+asked the 41 and are not here yet. The sixteen and the
 41 together, siglake's own: 243.9 ms cold, 89.2 warm, 21.6 fully cached, all
 57 answers the same.
 
