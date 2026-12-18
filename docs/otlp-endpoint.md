@@ -236,11 +236,13 @@ A request with no records in it is answered 200 and nothing is written.
 | 404 | `NOT_FOUND` | no table of that name; a server of one table asked for a named one; any other path | no |
 | 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold | no |
 | 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd | no |
-| 429 | `UNAVAILABLE` | the server is well and has had no room for the request for as long as one may wait (`--max-wait-secs`); over HTTP with `Retry-After: 1` | yes |
+| 429 | `UNAVAILABLE` | the server is well and has had no room for the request for as long as one may wait (`--max-wait-secs`), over HTTP with `Retry-After: 1`; or the request's workspace has sent what it may (`--limits`), over HTTP with `Retry-After` the seconds until it has something left | yes |
 | 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1` | yes |
 
 A token is checked before the body is read, for the workspace the headers
-name.
+name. Whether that workspace has sent what it may
+([What a workspace may send](running.md#what-a-workspace-may-send)) is asked
+once the body is read and before it is decompressed.
 
 A request sent as JSON is refused in JSON: the body is the `Status` message
 the OTLP specification asks for, `{"code": 5, "message": "..."}`, with the
@@ -366,5 +368,6 @@ server. Paced at 400 traces a second it delivered every one.
   `Status` message the OTLP specification asks for: it is a line of text,
   and the status says what a sender needs. A request sent as JSON has it.
 - Partial success.
-- Limits a workspace: what it may send a second.
+- One limit for a workspace across several servers: each server holds a
+  workspace to its limit by itself.
 - De-duplication of a request sent twice.

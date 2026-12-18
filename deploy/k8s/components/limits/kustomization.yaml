@@ -1,0 +1,45 @@
+# Limits: what each workspace may send a second (src/limits.rs).
+# Added to an overlay of the base (`components: [../../components/limits]`):
+#
+#   ingest   holds each workspace to what the file says of it, in MiB of
+#            decompressed protobuf and in rows: a request of a workspace
+#            that has sent what it may is answered 429 with Retry-After
+#            (over gRPC, UNAVAILABLE), and its sender sends it again
+#
+# The file is the key `limits.json` of the ConfigMap `siglake-limits`, which
+# has to be there: a pod without it does not start.
+#
+#   kubectl -n siglake create configmap siglake-limits --from-file=limits.json
+#
+#   {"default": {"mib_per_second": 64, "rows_per_second": 500000},
+#    "workspaces": {
+#      "acme": {"mib_per_second": 512, "burst_seconds": 5},
+#      "ours": {}
+#    }}
+#
+# A limit is each pod's own. Behind the Service a workspace's senders are
+# spread over the ingest pods, so it is taken at up to as many times the
+# limit as there are pods, and at more when the autoscaler adds one: write
+# a limit as what one pod may take of the workspace.
+#
+# A limit is changed by changing the ConfigMap: a pod reads the file again
+# within seconds of the kubelet bringing the change to it, and is not
+# started again. The readers and the compactor take no requests.
+#
+# The server has run this way on one machine (scripts/limits_check.sh).
+# The component renders (kubectl kustomize) and has not been applied to a
+# cluster.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target: {kind: StatefulSet, name: siglake-ingest}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: SIGLAKE_LIMITS, value: /limits/limits.json}
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts/-
+        value: {name: limits, mountPath: /limits, readOnly: true}
+      - op: add
+        path: /spec/template/spec/volumes/-
+        value: {name: limits, configMap: {name: siglake-limits}}

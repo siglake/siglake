@@ -55,6 +55,9 @@ counters! {
     /// Of those, the ones told to send again because the server had no
     /// room for them in as long as a request may wait (--max-wait-secs).
     refused_full,
+    /// And the ones told to send again because their workspace had sent
+    /// what it may for now (--limits).
+    refused_limit,
     /// How long acknowledged requests waited for room before they were
     /// taken, in all and the longest of them.
     request_wait_ns,

@@ -36,6 +36,23 @@
   that had acknowledged them, again each time it read its log back. A
   shard's segment goes to the workers at as many rows too, whatever its
   bytes. Found by the tests below.
+- **What a workspace may send a second**: a server given a file of limits
+  (`--limits`, or `SIGLAKE_LIMITS`) holds each workspace to what the file
+  says of it, in MiB of decompressed protobuf, in rows, or both, with as
+  many seconds' worth at once as the file says after sending less. A
+  request is taken while its workspace has anything left and what it takes
+  beyond that is owed; while a workspace owes, its requests are answered
+  429 with `Retry-After` (over gRPC, `UNAVAILABLE`), before they are
+  decompressed or counted. A workspace held to 200,000 rows a second and
+  sent to as fast as it was answered was taken at that to within 0.4%, one
+  held to 40 MiB a second to within 0.3%, and a workspace held to nothing
+  was taken beside them at a million rows a second without a refusal. The
+  file is read again when it changes, and a limit doubled under a load was
+  followed in four seconds. `siglake_workspace_refused_limit` counts the
+  refusals for each workspace. The limit is each server's own: one limit
+  across several servers is not there yet. In Kubernetes,
+  `deploy/k8s/components/limits`. `scripts/limits_check.sh` asks all of it
+  of a server.
 - **Requests made wrong on purpose, by the hundred thousand**
   (`src/malformed.rs`). A request with every field of its kind is cut at
   every length, has every byte changed a dozen ways and is changed sixty

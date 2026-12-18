@@ -23,6 +23,7 @@ pub mod heap;
 pub mod iceberg;
 pub mod index;
 pub mod keys;
+pub mod limits;
 pub mod indexbench;
 pub mod loadgen;
 #[cfg(test)]

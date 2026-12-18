@@ -129,6 +129,13 @@ pub struct ServeArgs {
     /// is taken.
     #[arg(long)]
     pub tokens: Option<PathBuf>,
+    /// The file of limits ([`crate::limits`]): what each workspace may send
+    /// this server a second, in MiB and in rows. A request of a workspace
+    /// that has sent what it may is answered 429 and sent again. Default:
+    /// the file the environment's SIGLAKE_LIMITS names, and without either
+    /// no workspace is held to anything.
+    #[arg(long)]
+    pub limits: Option<PathBuf>,
     /// When a request is acknowledged: none (handed to the WAL writer) or
     /// data (after fdatasync).
     #[arg(long, default_value = "data")]
@@ -251,6 +258,8 @@ struct Lane {
     shape: crate::batch::Shape,
     /// What the lane's table has taken, counted for the table alone.
     taken: Arc<Taken>,
+    /// The workspace the lane's table is in, which is what a limit is for.
+    workspace: Arc<str>,
 }
 
 /// What one table has taken since the server started: the counters a table
@@ -373,15 +382,36 @@ impl Named {
 /// with tokens, it bears one that may send to its workspace.
 fn allowed(shard: &Shard, authorization: Option<&HeaderValue>, named: &Named, signal: Signal) -> Result<(), Refusal> {
     let Some(tokens) = &shard.tokens else { return Ok(()) };
-    // As [`Shard::lane`] has it: the server's own table, or the default workspace's.
-    let own = match !shard.own_nowhere && shard.own.shape.signal() == signal {
-        true => shard.own_workspace.as_str(),
-        false => DEFAULT_WORKSPACE,
-    };
-    tokens.check(authorization.map(HeaderValue::as_bytes), Right::Send, named.workspace(own)).map_err(|denied| match denied {
+    tokens.check(authorization.map(HeaderValue::as_bytes), Right::Send, named.workspace(shard.home(signal))).map_err(|denied| match denied {
         Denied::NoToken => Refusal(StatusCode::UNAUTHORIZED, "a token is needed: Authorization: Bearer <token>"),
         Denied::NotFor => Refusal(StatusCode::FORBIDDEN, "the token is not for sending to this workspace"),
     })
+}
+
+/// Why a request is refused whose workspace has sent what it may.
+const SENT_WHAT_IT_MAY: &str = "the workspace has sent what it may for now: send again";
+
+/// Whether the workspace a request is for may send now, by what the server
+/// holds it to ([`crate::limits`]). Asked once the request is read, so that
+/// its sender's connection is as it was, and before it is decompressed or
+/// counted: a request refused costs the server its reading and no more.
+fn may_send(shard: &Shard, named: &Named, signal: Signal) -> Result<(), crate::limits::Over> {
+    let Some(limits) = &shard.limited else { return Ok(()) };
+    limits.may_send(named.workspace(shard.home(signal))).inspect_err(|_| {
+        shard.metrics.refused_limit.fetch_add(1, Relaxed);
+    })
+}
+
+/// What a request sent over HTTP is answered when its workspace has sent
+/// what it may: 429, and in Retry-After the seconds until the workspace
+/// has something left again, a minute at most.
+fn refused_limit(json: bool, over: crate::limits::Over) -> Response<RespBody> {
+    let mut resp = match json {
+        true => refused_json(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY),
+        false => refused(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY),
+    };
+    resp.headers_mut().insert("retry-after", HeaderValue::from(over.seconds.ceil().clamp(1.0, 60.0) as u64));
+    resp
 }
 
 /// The file in a table's directory of the log that says which kind of
@@ -418,6 +448,8 @@ struct OpenTable {
     used: Arc<AtomicU64>,
     /// What the table has taken, which the server keeps by the table's name.
     taken: Arc<Taken>,
+    /// The workspace the table is in.
+    workspace: Arc<str>,
     /// Set once the table is being closed: no thread is given a lane of it.
     closing: AtomicBool,
 }
@@ -592,6 +624,7 @@ impl Tables {
             lanes: (0..self.threads).map(|_| std::sync::Mutex::new(None)).collect(),
             used: Arc::new(AtomicU64::new(unix_ms())),
             taken,
+            workspace: Arc::from(name.namespace.as_str()),
             closing: AtomicBool::new(false),
         })
     }
@@ -790,7 +823,7 @@ impl Tables {
             };
             // No engine: the server is leaving.
             let Some(sender) = table.engine.lock().expect("a table's engine").as_ref().map(Engine::sender) else { return Err(UNOPENED) };
-            let lane = Arc::new(Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender, wal, closed: AtomicBool::new(false), used: table.used.clone(), shape: table.shape, taken: table.taken.clone() });
+            let lane = Arc::new(Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender, wal, closed: AtomicBool::new(false), used: table.used.clone(), shape: table.shape, taken: table.taken.clone(), workspace: table.workspace.clone() });
             *slot = Some(lane.clone());
             return Ok(lane);
         }
@@ -1183,6 +1216,8 @@ struct Shard {
     metrics: Arc<Metrics>,
     /// The tokens a request has to bear one of, if the server was given any.
     tokens: Option<Arc<Tokens>>,
+    /// What each workspace may send a second, if the server was told.
+    limited: Option<Arc<crate::limits::Limits>>,
     /// The workspace the server's own table is in, for a token to be for.
     own_workspace: String,
     /// The age at which a connection's sender is asked to open another.
@@ -1274,6 +1309,16 @@ impl Shard {
     /// workspace's table of the request's kind. One that names neither goes
     /// to the server's own table when that holds the kind, and otherwise to
     /// the default workspace's.
+    /// The workspace a request of the kind `signal` is for when it names
+    /// none, as [`Shard::lane`] has it: the server's own table's, or the
+    /// default one.
+    fn home(&self, signal: Signal) -> &str {
+        match !self.own_nowhere && self.own.shape.signal() == signal {
+            true => self.own_workspace.as_str(),
+            false => DEFAULT_WORKSPACE,
+        }
+    }
+
     async fn lane(&self, to: Addressed<'_>) -> Result<Arc<Lane>, Refusal> {
         let (which, value): (u8, &[u8]) = match (to.table, to.workspace) {
             (Some(table), _) => (b't', table.as_bytes()),
@@ -1703,6 +1748,11 @@ async fn accept(shard: &Shard, lane: &Lane, wire: Bytes, encoding: Encoding, pay
     } else {
         counted(m, lane, 0, len, arrived);
     }
+    // Taken, and counted against what its workspace may send a second
+    // ([`may_send`] asked whether it might, before it was read into).
+    if let Some(limits) = &shard.limited {
+        limits.took(&lane.workspace, records, len);
+    }
     Ok(true)
 }
 
@@ -1732,6 +1782,10 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
     // Before the body is read: a request that may not be taken costs nothing.
     allowed(shard, req.headers().get(AUTHORIZATION), &named, signal)?;
     let body = read_body(req, shard.limits.body).await?;
+    if let Err(over) = may_send(shard, &named, signal) {
+        shard.metrics.rejected.fetch_add(1, Relaxed);
+        return Ok(refused_limit(json, over));
+    }
     let payload = decompress(encoding, body.clone(), shard.limits.decompressed)?;
     if json {
         // JSON is taken as the protobuf it says: that is what the log
@@ -1774,6 +1828,7 @@ async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, signal: Signal) -> R
         may?;
         // The message plus its five-byte prefix.
         let body = read_body(req, shard.limits.grpc_message + 5).await?;
+        may_send(shard, &named, signal).map_err(|_| Refusal(StatusCode::TOO_MANY_REQUESTS, SENT_WHAT_IT_MAY))?;
         if body.len() < 5 {
             return Err(Refusal(StatusCode::BAD_REQUEST, "missing gRPC message"));
         }
@@ -1828,6 +1883,9 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>) -> Result<Response<Re
                 let mut text = crate::metrics::prometheus(&shard.metrics.snapshot());
                 if let Some(tables) = &shard.tables {
                     taken_text(&tables.taken.lock().expect("the tables' counters"), &mut text);
+                }
+                if let Some(limits) = &shard.limited {
+                    limits.refused_text(&mut text);
                 }
                 respond(StatusCode::OK, "text/plain; version=0.0.4", text)
             }
@@ -1983,6 +2041,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     };
 
     let tokens = Tokens::named(args.tokens.as_deref())?;
+    let limited = crate::limits::Limits::named(args.limits.as_deref())?;
     // The table's namespace in the catalog, when it is kept in one.
     let own_workspace = args.engine.catalog_table.as_deref().and_then(|name| name.split_once('.')).map_or(DEFAULT_WORKSPACE, |(namespace, _)| namespace).to_string();
     let mut shards = Vec::with_capacity(threads);
@@ -1993,7 +2052,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         };
         let shard = Arc::new(Shard {
             id,
-            own: Arc::new(Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender: engine.sender(), wal, closed: AtomicBool::new(false), used: Default::default(), shape: args.engine.shape, taken: Default::default() }),
+            own: Arc::new(Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender: engine.sender(), wal, closed: AtomicBool::new(false), used: Default::default(), shape: args.engine.shape, taken: Default::default(), workspace: Arc::from(own_workspace.as_str()) }),
             own_nowhere: tables.is_some() && matches!(args.engine.sink, SinkSpec::Null),
             tables: tables.clone(),
             named: std::sync::Mutex::new(HashMap::new()),
@@ -2009,6 +2068,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
             },
             metrics: metrics.clone(),
             tokens: tokens.clone(),
+            limited: limited.clone(),
             own_workspace: own_workspace.clone(),
             max_connection_age: (args.max_connection_age_secs > 0.0).then(|| Duration::from_secs_f64(args.max_connection_age_secs)),
             max_wait: (args.max_wait_secs > 0.0).then(|| Duration::from_secs_f64(args.max_wait_secs)),
@@ -2679,7 +2739,7 @@ mod tests {
     #[test]
     fn a_segment_reaches_the_workers_though_the_request_that_closed_it_has_gone() {
         let (sender, queue) = SegmentSender::to_a_queue(1);
-        let lane = Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender, wal: None, closed: AtomicBool::new(false), used: Default::default(), shape: crate::batch::Shape::Otel, taken: Default::default() };
+        let lane = Lane { state: Mutex::new(ShardState { open: None, next_id: 0 }), sender, wal: None, closed: AtomicBool::new(false), used: Default::default(), shape: crate::batch::Shape::Otel, taken: Default::default(), workspace: Arc::from("default") };
         let memory = Arc::new(Semaphore::new(8));
         let open = |id: u64, rows: usize| {
             let payload = logs(rows);
@@ -2855,11 +2915,69 @@ mod tests {
         assert_eq!((send(logs(400)), send(logs(400))), (Ok(()), Ok(())));
         rt.block_on(shard.seal_now());
         assert_eq!(metrics.records_in.load(Relaxed), 3800);
-        drop(send);
         drop(shard);
         engine.shutdown().unwrap();
         assert_eq!(metrics.segments.load(Relaxed), 4);
         assert_eq!(metrics.rows_decoded.load(Relaxed), 3800);
+    }
+
+    #[test]
+    fn a_workspace_that_has_sent_what_it_may_is_told_to_send_again() {
+        let dir = scratch("limits");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (root, file) = (format!("file://{}", dir.join("root").display()), dir.join("limits.json"));
+        std::fs::write(&file, r#"{"workspaces": {"acme": {"rows_per_second": 100}}}"#).unwrap();
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--limits", file.to_str().unwrap()]);
+        // As a request is taken: asked whether its workspace may send
+        // before anything in it is read, and counted once it is taken.
+        let send = |table: Option<&str>, workspace: Option<&str>, rows: usize| -> Result<(), u64> {
+            let mut headers = HeaderMap::new();
+            if let Some(table) = table {
+                headers.insert(TABLE_HEADER, HeaderValue::from_str(table).unwrap());
+            }
+            if let Some(workspace) = workspace {
+                headers.insert(WORKSPACE_HEADER, HeaderValue::from_str(workspace).unwrap());
+            }
+            let named = Named::of(&headers);
+            if let Err(over) = may_send(&shard, &named, Signal::Logs) {
+                let said = refused_limit(false, over);
+                assert_eq!(said.status(), StatusCode::TOO_MANY_REQUESTS);
+                return Err(said.headers()["retry-after"].to_str().unwrap().parse().unwrap());
+            }
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let taken = rt.block_on(take(&shard, named.addressed(Signal::Logs), logs(rows), Encoding::Identity, logs(rows)));
+            assert!(taken.is_ok());
+            Ok(())
+        };
+        // A second's worth is there to send, and a request is taken while
+        // anything is left: this one takes ten seconds' worth, and owes nine.
+        assert_eq!(send(Some("acme.logs"), None, 1000), Ok(()));
+        // The workspace is refused in every table of it, however it is
+        // named, and told how long until it has something left.
+        assert_eq!(send(Some("acme.logs"), None, 1), Err(9));
+        assert_eq!(send(Some("acme.more"), None, 1), Err(9));
+        assert_eq!(send(None, Some("acme"), 1), Err(9));
+        // Another is held to nothing, and neither is a request that names none.
+        assert_eq!(send(Some("other.logs"), None, 5000), Ok(()));
+        assert_eq!(send(Some("other.logs"), None, 5000), Ok(()));
+        assert_eq!(send(None, None, 5000), Ok(()));
+        assert_eq!((metrics.refused_limit.load(Relaxed), metrics.refused_full.load(Relaxed), metrics.requests.load(Relaxed), metrics.records_in.load(Relaxed)), (3, 0, 4, 16_000));
+        // Counted for the workspace, and nothing refused was counted as taken.
+        let mut text = String::new();
+        taken_text(&tables.as_ref().unwrap().taken.lock().unwrap(), &mut text);
+        shard.limited.as_ref().unwrap().refused_text(&mut text);
+        assert!(text.contains("siglake_workspace_refused_limit{workspace=\"acme\"} 3\n"), "{text}");
+        assert!(!text.contains("workspace_refused_limit{workspace=\"other\"}"), "{text}");
+        assert!(text.contains("siglake_table_records_in{workspace=\"acme\",table=\"logs\"} 1000\n"), "{text}");
+        // The file is changed, and the workspace is held to nothing.
+        std::fs::write(&file, "{}").unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_eq!(send(Some("acme.logs"), None, 1), Ok(()));
+        assert_eq!(send(Some("acme.logs"), None, 1), Ok(()));
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Whether `closed` comes true within a second.

@@ -268,7 +268,7 @@ again.
 | 404 | no table of that name (make it, or start the server with `--new-tables`) |
 | 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`) |
 | 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none |
-| 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`) |
+| 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or the request's workspace has sent what it may (`--limits`) |
 | 503 | send again: the server has as many tables open as it may, cannot open the table now, or is stopping |
 
 Over gRPC the same are `INVALID_ARGUMENT`, `UNAUTHENTICATED`,
@@ -324,6 +324,59 @@ workspace whose tables the question names (`Authorization: Bearer <token>`):
 themselves should not be. The file is read again within seconds of a change,
 so a token is added or taken away without a restart. `/healthz`, `/readyz`,
 `/metrics` and `/stats` stay open.
+
+## What a workspace may send
+
+Without a file of limits a server takes whatever it is sent. With one
+(`--limits <file>`, or `SIGLAKE_LIMITS`) it holds each workspace to what the
+file says of it:
+
+```json
+{"default": {"mib_per_second": 64, "rows_per_second": 500000},
+ "workspaces": {
+   "acme": {"mib_per_second": 512, "burst_seconds": 5},
+   "ours": {}
+ }}
+```
+
+`mib_per_second` is of the requests' protobuf once decompressed, which is
+what `siglake_bytes_in` counts, whatever a request was sent as.
+`rows_per_second` is of log records, spans and data points together. A
+workspace is held to each that is given. One the file names with neither
+(`ours`) is held to nothing; one it does not name is held to `default`, and
+to nothing where there is none.
+
+A workspace that has sent less than it may has that to send at once, up to
+`burst_seconds` seconds' worth (1 unless said). A request is taken while
+its workspace has anything left, whatever the request's size, and what it
+takes beyond that is owed: no request is too large for a limit, and over
+any long time a workspace is taken at its rate. While it owes, its requests
+are answered 429 (over gRPC, `UNAVAILABLE`), over HTTP with `Retry-After`
+the seconds until it has something left, sixty at the most, and an OTLP
+sender sends them again. A request is refused once it is read and before it
+is decompressed or counted, so one refused costs the server its reading.
+
+Sent to for a minute as fast as it was answered, a workspace held to
+200,000 rows a second was taken at 202,600, which is the minute's worth and
+the second's worth it began with to within 0.4%; one held to 40 MiB a
+second with five seconds' worth at once was taken at 43.2 MiB a second,
+which is the same to within 0.3%; and a third, held to nothing, was taken
+beside them at the million rows a second it sent and not refused once
+(`scripts/limits_check.sh`).
+
+The limit is each server's own. Of several servers each holds a workspace
+to it, so one whose senders are spread over three servers is taken at up to
+three times the rate: write a limit as what one server may take of the
+workspace. One limit kept across servers is not there yet.
+
+The file is read again within seconds of a change, as the tokens' file is,
+so a limit is changed without a restart: one doubled in the file under a
+load was what the workspace was taken at four seconds later. A workspace
+whose limit changed begins with a burst's worth of the new one. A file that
+does not parse changes nothing, and the server's log says so.
+`siglake_workspace_refused_limit`, labelled by workspace, counts the
+requests refused, with a line for every workspace that is held to anything
+and has sent; `siglake_refused_limit` is all of them.
 
 ## How long rows are kept
 
@@ -575,7 +628,10 @@ answers only where it is told to listen (`--listen`).
   commits cannot be made. `siglake_refused_full` counts the requests told
   to send again because the server had no room for them in time: none
   while all is well. `siglake_request_wait_max_ns` is the longest a request
-  the server took had waited for room.
+  the server took had waited for room. `siglake_refused_limit` counts the
+  requests told to send again because their workspace had sent what it
+  may, and `siglake_workspace_refused_limit` the same for each workspace:
+  see "What a workspace may send".
 - **Compaction**: `siglake_old_rows_waiting`, the rows of merges and folds
   that are due and not at work: not begun, or begun and waiting for one of
   the places a process's tables share. A number that stays above nothing
@@ -836,6 +892,7 @@ seconds. That release counted it, and its readers were killed still:
 | `base` | One table: ingest a StatefulSet with a volume a pod for its log, compactor and readers Deployments, a Service in front of ingest and of the readers, an autoscaler for ingest and for the readers. |
 | `components/tables` | Several tables in place of one: ingest takes all three kinds under `SIGLAKE_TABLES_ROOT`, the compactor every namespace of the catalog, the readers any table by name. Needs the catalog. |
 | `components/tokens` | Mounts the Secret `siglake-tokens` (key `tokens.json`) into ingest and the readers. A token is added or taken away by changing the Secret, and no pod is started again: on the test cluster a new token was taken by both ingest pods 27 s after the Secret changed. |
+| `components/limits` | Mounts the ConfigMap `siglake-limits` (key `limits.json`) into ingest: what each workspace may send a pod a second. A limit is changed by changing the ConfigMap, and no pod is started again. Each pod holds a workspace to the limit by itself. It renders, and has not been applied to a cluster. |
 | `components/own-measures` | The readers' and the compactors' autoscalers go by the pods' own measures in place of processor use: the questions a reader has under way (8 a pod) and the rows of old files that wait for a compactor (100 million a pod). Only where the cluster has something that reads the pods' `/metrics` and an adapter that serves the two to the autoscalers (`custom.metrics.k8s.io`): the pods carry the `prometheus.io` annotations, and `adapter-rules.yaml` beside it is the two rules as prometheus-adapter takes them. List it after `components/tables`. |
 | `components/catalog-ca` | For a catalog database whose certificate the machine's own authorities do not vouch for, as a managed database's, signed by its provider's authority: every pod checks the certificate against the key `ca.pem` of the Secret `siglake-catalog`. |
 | `overlays/aws` | EBS gp3 volumes for the log at 8,000 IOPS and 350 MiB/s, the pods' IAM role, and two network load balancers, for senders and for those who ask from outside the cluster (they need the AWS Load Balancer Controller). The namespace is labelled so that the controller holds a new pod not ready until its load balancer passes it connections. |
