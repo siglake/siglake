@@ -40,9 +40,12 @@
 //! one (`Authorization: Bearer <token>`) that may ask of every workspace
 //! whose tables it names: 401 without a token the file names, 403 with one
 //! that is not for them, and 403 for any question with one that may ask of
-//! no workspace, as a token that may only send. The other paths are open
-//! either way: they are what Kubernetes and Prometheus read, and which
-//! release it is.
+//! no workspace, as a token that may only send. What the reader says of
+//! itself at length names its tables, and every workspace's: `/stats`,
+//! `/held`, `/heap` and `/heap/allocator` are then for a token that may ask
+//! of every workspace ([`OF_ITSELF`]), refused as a question is. `/readyz`,
+//! `/metrics` and `/api/v1/version` are open either way: they are what
+//! Kubernetes and Prometheus read, and which release it is.
 //!
 //! Requests are taken, refused and answered on threads of their own
 //! ([`HTTP_THREADS`], named `siglake-http`), and what a question needs
@@ -369,6 +372,24 @@ async fn diagnosed(endpoint: &Endpoint, content_type: &'static str, said: impl F
     match worked.await {
         Ok(said) => reply(StatusCode::OK, content_type, said),
         Err(_) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", "what was asked could not be worked out"),
+    }
+}
+
+/// The paths at which the reader says of itself what names its tables and
+/// what they hold, whatever workspace they are of. With tokens these are
+/// for one that may ask of every workspace (`"ask": ["*"]`), as whoever runs
+/// the reader has.
+const OF_ITSELF: [&str; 4] = ["/stats", "/held", "/heap", "/heap/allocator"];
+
+/// Whether a request for one of [`OF_ITSELF`] may have it, and what it is
+/// told if not: 401 without a token the file names, 403 with one that is
+/// not for every workspace. With no tokens anyone may.
+fn of_itself(tokens: Option<&Tokens>, authorization: Option<&[u8]>) -> Result<(), Response<Body>> {
+    match tokens.map(|tokens| tokens.workspaces(authorization, Right::Ask)) {
+        None => Ok(()),
+        Some(Ok(may_ask_of)) if may_ask_of.iter().any(|workspace| workspace == "*") => Ok(()),
+        Some(Ok(_)) => Err(unanswered(StatusCode::FORBIDDEN, "token", "the token is not for asking of every workspace, as what the reader says of itself is")),
+        Some(Err(why)) => Err(denied(why)),
     }
 }
 
@@ -807,6 +828,11 @@ where
     let (engine, served) = (engine.clone(), served.clone());
     let path = request.uri().path().to_string();
     let closing = request.extensions().get::<Closing>().cloned();
+    if request.method() == Method::GET && OF_ITSELF.contains(&path.as_str()) {
+        if let Err(refused) = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())) {
+            return Ok(refused);
+        }
+    }
     Ok(match (request.method(), path.as_str()) {
         (&Method::GET, "/readyz") if *ready_unread || engine.tables_read() => reply(StatusCode::OK, "text/plain", "ok\n".into()),
         (&Method::GET, "/readyz") => reply(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "reading the tables, or waiting for the catalog\n".into()),
@@ -1938,6 +1964,53 @@ mod tests {
         let asked = forms.len();
         assert!(metrics.contains(&format!("siglake_query_questions_failed {asked}\n")) && metrics.contains(&format!("siglake_query_questions {}\n", asked * 2)), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_reader_with_tokens_says_of_itself_is_for_a_token_for_every_workspace() {
+        let path = std::env::temp_dir().join(format!("siglake-query-of-itself-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"tokens": [
+                {"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]},
+                {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]},
+                {"name": "collector", "token": "send-all", "send": ["*"]}
+            ]}"#,
+        )
+        .unwrap();
+        let engine = || Arc::new(Engine::with_catalog(&[], &crate::Options::default(), None).unwrap());
+        let closed = Endpoint::new(engine(), Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default());
+        let open = Endpoint::new(engine(), None, true, Limits::default());
+        let got = |endpoint: &Arc<Endpoint>, token: Option<&'static str>, path: &'static str| {
+            let (endpoint, request) = (endpoint.clone(), Request::get(path));
+            let request = match token {
+                Some(token) => request.header("authorization", format!("Bearer {token}")),
+                None => request,
+            };
+            async move { sent(&endpoint, request, "").await }
+        };
+        for path in OF_ITSELF {
+            // With no tokens, anyone; with them, the operators' and no other.
+            assert_eq!(got(&open, None, path).await.0, StatusCode::OK, "{path}");
+            assert_eq!(got(&closed, Some("all of it"), path).await.0, StatusCode::OK, "{path}");
+            for (token, status) in [(None, StatusCode::UNAUTHORIZED), (Some("nobodys"), StatusCode::UNAUTHORIZED), (Some("ask-acme"), StatusCode::FORBIDDEN), (Some("send-all"), StatusCode::FORBIDDEN)] {
+                let (said, reply) = got(&closed, token, path).await;
+                assert_eq!(said, status, "{path} with {token:?}: {reply}");
+                assert!(reply.contains(r#""kind":"token""#) && !reply.contains("tables"), "{path} with {token:?}: {reply}");
+            }
+            // Only as they are asked for: not whatever is sent to the path.
+            assert_eq!(sent(&closed, Request::post(path), "").await.0, StatusCode::NOT_FOUND, "{path}");
+        }
+        // What Kubernetes and Prometheus read, and which release it is, are open either way.
+        for path in ["/readyz", "/metrics", "/api/v1/version"] {
+            for endpoint in [&open, &closed] {
+                assert_eq!(got(endpoint, None, path).await.0, StatusCode::OK, "{path}");
+            }
+            assert_eq!(got(&closed, Some("ask-acme"), path).await.0, StatusCode::OK, "{path}");
+        }
+        // A reader has no /healthz: that it is up is what /readyz says.
+        assert_eq!(got(&closed, None, "/healthz").await.0, StatusCode::NOT_FOUND);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

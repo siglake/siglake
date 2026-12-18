@@ -9,14 +9,19 @@ each call as where it stands in the program's file; `addr2line` puts a
 function and a line to each, the inlined ones too. The calls of the
 allocator and of the standard library's containers are left out, so that
 what is read is who asked.
+
+A reader that has tokens answers `/heap` to one that may ask of every
+workspace: TOKEN=<that token>.
 """
+import os
 import subprocess
 import sys
 import urllib.request
 
 source, program = sys.argv[1], sys.argv[2]
 most = int(sys.argv[3]) if len(sys.argv) > 3 else 25
-text = urllib.request.urlopen(source, timeout=60).read().decode() if source.startswith("http") else open(source).read()
+bearing = {"authorization": f"Bearer {os.environ['TOKEN']}"} if os.environ.get("TOKEN") else {}
+text = urllib.request.urlopen(urllib.request.Request(source, headers=bearing), timeout=60).read().decode() if source.startswith("http") else open(source).read()
 lines = text.splitlines()
 print(lines[0])
 places = []

@@ -468,21 +468,36 @@ as doubles should ask for `cast(timestamp_ns as varchar)`, or use
 
 ## The other paths
 
-Open with or without tokens: they are what Kubernetes and Prometheus read.
+Open with or without tokens: what Kubernetes and Prometheus read, and
+which release it is. A reader has no `/healthz`: that the process is up is
+what its port says, and `/readyz` the rest.
 
 | | |
 |---|---|
 | `GET /readyz` | 200 once each table's version and list of files are read, and with a catalog once it has answered; 503 until then. It stays 200 when the catalog goes away later |
-| `GET /metrics` | for Prometheus, under `siglake_query_` |
-| `GET /stats` | what the process has read so far, as JSON |
-| `GET /held` | what is held of the tables' files |
+| `GET /metrics` | for Prometheus, under `siglake_query_`. It names each table the reader has read (`siglake_query_table_version`, `_rows` and `_files`, with the table as a label), whatever workspace it is of |
 | `GET /api/v1/version` | which release answers, as JSON: `{"program": "siglake-query", "version": "1.0.1", "commit": "..."}`. `commit` is `null` in a build that was not told which commit it is of (`SIGLAKE_COMMIT`) |
 
-These are answered, and questions taken and refused, by two threads of
-their own, on which no question runs: while a question has every processor
-they answer as they do at rest, 0.015 s at the slowest on 16 processors.
-(1.0.0 took 5 s to answer `/metrics` under a sum that took 8 s, and did not
-answer `/readyz` for as long as a join by a pattern ran.)
+What the reader says of itself at length names its tables and what each
+holds. With tokens these are for a token that may ask of every workspace
+(`"ask": ["*"]`), as whoever runs the reader has: 401 without a token the
+file names, 403 with one that is for less. Without tokens they are open.
+
+| | |
+|---|---|
+| `GET /stats` | what the process has read so far, as JSON, a table at a time and in all |
+| `GET /held` | what is held of the tables' files |
+| `GET /heap` | the places that hold the most of the heap, for a reader started with `SIGLAKE_HEAP_SITES` |
+| `GET /heap/allocator` | the allocator's own account of its pages |
+
+All of these are answered, and questions taken and refused, by two threads
+of their own, on which no question runs: while a question has every
+processor they answer as they do at rest, 0.015 s at the slowest on 16
+processors. (1.0.0 took 5 s to answer `/metrics` under a sum that took 8 s,
+and did not answer `/readyz` for as long as a join by a pattern ran.)
+`/held`, `/heap` and `/heap/allocator` take work to say, with many tables
+or a large heap: they are worked out on a thread besides, one at a time,
+and whoever asks meanwhile waits for a turn.
 
 Of `/metrics`, about questions: `questions_under_way`, `questions` (ended,
 answered or not), `questions_failed`, `questions_out_of_time`,

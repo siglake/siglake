@@ -21,8 +21,11 @@
 #
 # A token is added or taken away by changing the Secret: a pod reads the
 # file again within seconds of the kubelet bringing the change to it, and
-# is not started again. /healthz, /readyz, /metrics and /stats stay open,
-# for the kubelet and for Prometheus. The compactor takes no requests.
+# is not started again. /healthz, /readyz and /metrics stay open, for the
+# kubelet and for Prometheus, and so does the ingest pods' /stats. A query
+# pod's /stats, /held and /heap name every workspace's tables, and are for
+# a token that may ask of every workspace ("ask": ["*"]). The compactor
+# takes no requests.
 #
 # The processes have run this way on one machine.
 # The component renders (kubectl kustomize) and has not been applied to a

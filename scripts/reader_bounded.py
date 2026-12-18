@@ -27,7 +27,10 @@ GIVEN what else the reader finds in its environment ("NAME=value ..."):
 for a table named as the catalog has it (workspace.table), SIGLAKE_CATALOG
 and what it needs; the reader is then told no table and finds it at the
 first question, as the readers of several tables do,
-QUESTIONS a file of questions other than the hard corpus's.
+QUESTIONS a file of questions other than the hard corpus's,
+TOKEN the token everything is asked with, of a reader given tokens
+(`-- --tokens <file>`): one that may ask of every workspace, which the
+reader's `/stats` and `/heap` are for as well as the questions.
 """
 import re
 import http.client, json, os, signal, subprocess, sys, threading, time
@@ -40,6 +43,7 @@ if "--" in args:
 label, location, askers, seconds = args[0], args[1], int(args[2]), float(args[3])
 reader = os.environ.get("READER") or os.environ.get("SIGLAKE_BIN", "/data/target/release/siglake")
 limit = os.environ.get("LIMIT", "8G")
+token = os.environ.get("TOKEN", "none")
 port = 7293
 unit = f"siglake-reader-{label}"
 group = f"/sys/fs/cgroup/system.slice/{unit}.scope"
@@ -64,7 +68,7 @@ else:
 
 def get(what):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-    connection.request("GET", what)
+    connection.request("GET", what, headers={"authorization": f"Bearer {token}"})
     reply = connection.getresponse()
     return reply.status, reply.read().decode()
 
@@ -138,12 +142,12 @@ def watch():
 # has not yet found or read its table.
 if os.environ.get("FIRST"):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
-    connection.request("POST", "/api/v1/sql", body=json.dumps({"query": f"SELECT count(*) FROM {table}"}), headers={"content-type": "application/json", "authorization": "Bearer none"})
+    connection.request("POST", "/api/v1/sql", body=json.dumps({"query": f"SELECT count(*) FROM {table}"}), headers={"content-type": "application/json", "authorization": f"Bearer {token}"})
     reply = connection.getresponse()
     print("first:", reply.status, reply.read()[:200], file=sys.stderr)
 watcher = threading.Thread(target=watch)
 watcher.start()
-asks = ["asks", f"127.0.0.1:{port}", "none", table, str(askers), str(seconds)] + ([os.environ["QUESTIONS"]] if os.environ.get("QUESTIONS") else [])
+asks = ["asks", f"127.0.0.1:{port}", token, table, str(askers), str(seconds)] + ([os.environ["QUESTIONS"]] if os.environ.get("QUESTIONS") else [])
 asked = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "eks_measures_node.py")] + asks, capture_output=True, text=True)
 over.set()
 watcher.join()

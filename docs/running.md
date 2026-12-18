@@ -367,8 +367,11 @@ workspace whose tables the question names (`Authorization: Bearer <token>`):
 
 `sha256` is the token's SHA-256 in hex, for a file kept where the tokens
 themselves should not be. The file is read again within seconds of a change,
-so a token is added or taken away without a restart. `/healthz`, `/readyz`,
-`/metrics`, `/stats` and the reader's `/api/v1/version` stay open. A token
+so a token is added or taken away without a restart. `/healthz`, `/readyz`
+and `/metrics` stay open, and so do the server's `/stats` and the reader's
+`/api/v1/version`. A reader's `/stats`, `/held`, `/heap` and
+`/heap/allocator` name its tables, every workspace's: with tokens they are
+for a token that may ask of every workspace (`"ask": ["*"]`). A token
 that may only send is refused every question, one that names no table
 (`select 1`) included; such a question is answered for any token that may
 ask of some workspace.
@@ -918,7 +921,8 @@ To see what holds a server's or a reader's memory:
   `GET /heap` with the places that hold the most, and `scripts/heap_sites.py
   http://127.0.0.1:4318/heap /path/to/siglake` names them, given the same
   build of the program as the server runs. `GET /heap/allocator` is the
-  allocator's own account of its pages.
+  allocator's own account of its pages. Of a reader that has tokens both
+  are asked with one for every workspace (`TOKEN=<token>` for the script).
 
 ### What a reader holds
 
