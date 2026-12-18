@@ -245,7 +245,15 @@ says what it was built for and ends. That was tried on an Ivy Bridge Xeon
 (E5-2670 v2, an m3.medium), which has AVX and neither AVX2, BMI2 nor FMA:
 both programs said so and ended with status 1, and the eleventh release's
 programs, built for the baseline, ran there. The table's x86 column is of a
-build with the C for the level as well.
+build with the C for the level as well. The build as it is released, with
+the C at the baseline, was set against the eleventh release's programs the
+same way on 18 December (`xw`). Its two loads were 1,980,160 and 1,942,016
+rows/s against 2,030,341 and 1,930,682, no quicker. The hard table's 57
+questions took 228.4 / 78.2 / 24.5 ms cold, warm and fully cached against
+236.6 / 84.0 / 28.6, which is 3%, 7% and 14% sooner; its sixteen operations
+126.8 / 24.8 / 6.5 against 126.9 / 25.4 / 7.0; and Hippodrome's 57, of the
+release's table, 149.1 / 74.9 / 26.6 against 162.0 / 84.0 / 33.6, which is
+8%, 11% and 21% sooner. Every answer of both was the truth's.
 
 The x86 comparison's table of the hard corpus is one it loaded itself, of
 30 files where the release's has 27, and its sixteen come to 40.1 ms warm
