@@ -1205,11 +1205,23 @@ impl Rewrites {
             COUNTED.skipped.fetch_add(1, Relaxed);
             return Ok(());
         }
-        // Sent now: what waited and is no newer goes with it.
-        if let Some(name) = again.names.lock().expect("the names written again").get_mut(key) {
-            if name.waiting.as_ref().is_some_and(|waiting| waiting.asked.version.of <= asked.version.of) {
+        // Sent now: what waited and is no newer goes with it. Where a newer
+        // one waits, that is what the name is to hold, and this is not
+        // sent before it: the newer is its task's to send, and a task is
+        // made for it where it has none, the runtime of its own having
+        // ended under it.
+        let newer_waits = match again.names.lock().expect("the names written again").get_mut(key) {
+            Some(name) if name.waiting.as_ref().is_some_and(|waiting| waiting.asked.version.of > asked.version.of) => true,
+            Some(name) => {
                 name.waiting = None;
+                false
             }
+            None => false,
+        };
+        if newer_waits {
+            drop(known);
+            again.put_off(store, key, asked, false);
+            return Ok(());
         }
         let mode = match &known.there {
             Some(there) => PutMode::Update(there.clone()),
@@ -2958,6 +2970,37 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
         runtime.block_on(settling(async { write(&store, &key, 2).await.unwrap() }));
         assert_eq!(runtime.block_on(held(&over, &key)), Some(2));
+    }
+
+    /// A write waits, and the runtime its task was on ends. An earlier
+    /// version asked for after that, on a runtime that goes on, is not
+    /// sent in its place and the newer left with no task to send it.
+    #[test]
+    fn what_waits_with_no_task_is_sent_when_an_earlier_version_is_asked() {
+        let _one = one_at_a_time().blocking_lock();
+        let over = memory();
+        let (store, key) = (handle(&told(&over)), hint());
+        let ended = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        ended.block_on(async {
+            write(&store, &key, 1).await.unwrap();
+            rewrites_settled().await;
+            // Too soon after the first: it waits, with a task.
+            write(&store, &key, 3).await.unwrap();
+        });
+        drop(ended);
+        {
+            let names = store.again.as_ref().unwrap().names.lock().unwrap();
+            assert!(!names[&key].writer && names[&key].waiting.as_ref().is_some_and(|owed| owed.asked.version.of == 3));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            // Long after, by this runtime's clock and the other's.
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            write(&store, &key, 2).await.unwrap();
+            rewrites_settled().await;
+        });
+        assert_eq!(runtime.block_on(held(&over, &key)), Some(3));
+        assert!(store.again.as_ref().unwrap().names.lock().unwrap()[&key].waiting.is_none());
     }
 
     #[test]
