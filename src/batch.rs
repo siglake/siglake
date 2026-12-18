@@ -557,7 +557,7 @@ pub fn short_field(map: &Field) -> Option<Field> {
 }
 
 /// A column of `rows` maps of the type of `field`, none with an entry.
-fn no_entries(field: &Field, rows: usize) -> anyhow::Result<ArrayRef> {
+pub(crate) fn no_entries(field: &Field, rows: usize) -> anyhow::Result<ArrayRef> {
     let DataType::Map(entries, sorted) = field.data_type() else { anyhow::bail!("{} is no map", field.name()) };
     let DataType::Struct(of) = entries.data_type() else { anyhow::bail!("{} is no map of entries", field.name()) };
     let none: Vec<ArrayRef> = of.iter().map(|part| arrow::array::new_empty_array(part.data_type())).collect();
@@ -580,24 +580,70 @@ pub fn short_copy(of: &Field, map: &MapArray) -> Option<(Field, MapArray, Vec<St
 
 /// The same, as a column of `field`, which is the copy's own.
 pub fn short_entries(field: &Field, map: &MapArray) -> Option<(MapArray, Vec<String>)> {
+    let held = Held::of(map)?;
+    if !held.pays() {
+        return None;
+    }
+    short_made(field, map, &held)
+}
+
+/// What a map of plain strings holds, counted: its long values, and the
+/// bytes of its entries, keys and values, the short ones and all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    pub long: usize,
+    pub short_bytes: u64,
+    pub all_bytes: u64,
+}
+
+impl Held {
+    /// None for a map that is not of plain strings.
+    pub fn of(map: &MapArray) -> Option<Held> {
+        use arrow::array::AsArray;
+        let (keys, values) = (map.keys().as_string_opt::<i32>()?, map.values().as_string_opt::<i32>()?);
+        let rows = map.value_offsets();
+        let (first, last) = (rows[0] as usize, rows[rows.len() - 1] as usize);
+        let (key_ends, value_ends) = (keys.value_offsets(), values.value_offsets());
+        let length = |ends: &[i32], entry: usize| (ends[entry + 1] - ends[entry]) as usize;
+        let mut held = Held::default();
+        for entry in first..last {
+            let bytes = (length(key_ends, entry) + length(value_ends, entry)) as u64;
+            held.all_bytes += bytes;
+            match length(value_ends, entry) > LONG_VALUE {
+                true => held.long += 1,
+                false => held.short_bytes += bytes,
+            }
+        }
+        Some(held)
+    }
+
+    /// Whether rows that hold this are to have a copy of their short
+    /// entries: some value is long, and the short entries are at most a
+    /// quarter of it all.
+    pub fn pays(&self) -> bool {
+        self.long > 0 && self.short_bytes.saturating_mul(4) <= self.all_bytes
+    }
+
+    pub fn and(&mut self, other: &Held) {
+        self.long += other.long;
+        self.short_bytes += other.short_bytes;
+        self.all_bytes += other.all_bytes;
+    }
+}
+
+/// The short entries of `map`, which holds `held`, as a column of `field`,
+/// the copy's own, and the keys under which a value was long, in order:
+/// whether or not such rows are to have a copy ([`Held::pays`]), which a
+/// merge says of all the rows of a row group and not of some. None where
+/// the long values are under more than [`LONG_KEYS_MOST`] keys.
+pub fn short_made(field: &Field, map: &MapArray, held: &Held) -> Option<(MapArray, Vec<String>)> {
     use arrow::array::{Array, AsArray};
     let (keys, values) = (map.keys().as_string_opt::<i32>()?, map.values().as_string_opt::<i32>()?);
     let rows = map.value_offsets();
     let (first, last) = (rows[0] as usize, rows[rows.len() - 1] as usize);
-    let (key_ends, value_ends) = (keys.value_offsets(), values.value_offsets());
+    let value_ends = values.value_offsets();
     let length = |ends: &[i32], entry: usize| (ends[entry + 1] - ends[entry]) as usize;
-    let (mut long, mut short_bytes, mut all_bytes) = (0usize, 0u64, 0u64);
-    for entry in first..last {
-        let bytes = (length(key_ends, entry) + length(value_ends, entry)) as u64;
-        all_bytes += bytes;
-        match length(value_ends, entry) > LONG_VALUE {
-            true => long += 1,
-            false => short_bytes += bytes,
-        }
-    }
-    if long == 0 || short_bytes.saturating_mul(4) > all_bytes {
-        return None;
-    }
+    let (long, short_bytes) = (held.long, held.short_bytes);
     let mut long_keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut offsets: Vec<i32> = Vec::with_capacity(rows.len());
     offsets.push(0);
