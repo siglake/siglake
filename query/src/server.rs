@@ -700,6 +700,18 @@ mod tests {
         text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or_else(|| panic!("{name} in {text}"))
     }
 
+    /// Wait until no question is under way. A question is counted as ended
+    /// when the task that answers it lets go of it, which for one asked a
+    /// line at a time is a moment after its last line has been read: on a
+    /// machine of few cores the counters are read before that unless they
+    /// are waited for.
+    async fn settled(endpoint: &Endpoint) {
+        let began = Instant::now();
+        while metric(endpoint, "siglake_query_questions_under_way") > 0 && began.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_answer_sent_whole_has_no_more_rows_than_it_may_and_says_when_it_was_cut() {
         let endpoint = endpoint(Limits { rows: Some(1000), ..Limits::default() });
@@ -755,6 +767,7 @@ mod tests {
         // Asked a line at a time: told so with the status while no row has been sent.
         let (status, said) = lines(&endpoint, &format!("{{{long}}}")).await;
         assert_eq!((status, said.len(), said[0]["kind"].as_str()), (StatusCode::GATEWAY_TIMEOUT, 1, Some("time")), "{said:?}");
+        settled(&endpoint).await;
         assert_eq!((metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_time"), metric(&endpoint, "siglake_query_questions_under_way")), (4, 4, 0));
         // And the reader answers the next.
         let (status, reply) = whole(&endpoint, r#"{"query": "select 1 as one"}"#).await;
@@ -765,8 +778,13 @@ mod tests {
     async fn a_question_that_needs_more_than_questions_may_hold_is_given_up() {
         let endpoint = endpoint_of(Limits::default(), crate::Options { questions_memory_bytes: 8 << 20, ..crate::Options::default() });
         // Fifty million numbers to tell apart are more than 8 MiB; a
-        // thousand are not.
-        let apart = |most: u64| format!(r#"{{"query": "select count(distinct value) as n from generate_series(1, {most})"}}"#);
+        // thousand are not. They are told apart by their remainders, which
+        // come in no order. The numbers themselves come in order, and where
+        // DataFusion's plan keeps that order, as it does on a machine of
+        // two cores, it tells them apart as they come and holds next to
+        // nothing: the question then needs no more than it may hold, and
+        // is answered.
+        let apart = |most: u64| format!(r#"{{"query": "select count(distinct value % {most}) as n from generate_series(1, {most})"}}"#);
         let (status, reply) = whole(&endpoint, &apart(50_000_000)).await;
         assert_eq!((status, reply["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory")), "{reply}");
         let (status, said) = lines(&endpoint, &apart(50_000_000)).await;
@@ -787,6 +805,7 @@ mod tests {
         let (status, reply) = whole(&endpoint, &apart(1000)).await;
         assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "{reply}");
         assert_eq!(endpoint.engine.questions_memory(), 0);
+        settled(&endpoint).await;
         assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_memory"), metric(&endpoint, "siglake_query_questions_out_of_time")), (3, 2, 2, 0));
         // With no most, the same question is answered.
         let unheld = super::tests::endpoint(Limits::default());
@@ -880,6 +899,7 @@ mod tests {
         let last = said.last().unwrap();
         assert_eq!((status, last["kind"].as_str(), last.get("row_count")), (StatusCode::OK, Some("time"), None), "{last}");
         assert!(said.len() > 2);
+        settled(&endpoint).await;
         assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_time"), metric(&endpoint, "siglake_query_questions_under_way")), (5, 2, 1, 0));
     }
 
@@ -908,6 +928,7 @@ mod tests {
         assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(whole(&endpoint, r#"{"query": "select 1"}"#).await.0, StatusCode::OK);
         // Those told to come back were not begun: two ended, one of them unanswered.
+        settled(&endpoint).await;
         assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_refused")), (2, 1, 2));
     }
 
