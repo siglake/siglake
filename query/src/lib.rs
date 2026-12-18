@@ -307,6 +307,43 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
+/// The names a question calls for rows and nowhere names as a table:
+/// `generate_series` in `from generate_series(1, 10)`. A name with what it
+/// is called with is planned as a function that makes rows, never as a
+/// table, and the functions there are read nothing of any table. A name
+/// written in quotes or with a namespace is not among them: it is taken for
+/// a table, as it was.
+fn called_for_rows(statement: &datafusion::sql::parser::Statement) -> std::collections::HashSet<String> {
+    use datafusion::sql::sqlparser::ast::{TableFactor, Visit, Visitor};
+    use std::ops::ControlFlow;
+    #[derive(Default)]
+    struct Named {
+        called: std::collections::HashSet<String>,
+        tables: std::collections::HashSet<String>,
+    }
+    impl Visitor for Named {
+        type Break = ();
+
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, args, .. } = factor {
+                let named = name.to_string().to_lowercase();
+                match args {
+                    Some(_) => self.called.insert(named),
+                    None => self.tables.insert(named),
+                };
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut named = Named::default();
+    if let datafusion::sql::parser::Statement::Statement(statement) = statement {
+        let _ = statement.visit(&mut named);
+    }
+    let Named { mut called, tables } = named;
+    called.retain(|name| !tables.contains(name));
+    called
+}
+
 /// Whether `cause` is the store's: what its client says when a request
 /// failed, also where that was handed on as a failure of input and output.
 fn of_the_store(cause: &(dyn std::error::Error + 'static)) -> bool {
@@ -1091,11 +1128,16 @@ impl Engine {
     /// The workspaces whose tables a question names: the namespace of each
     /// table named as `namespace.table`, and the default workspace for one
     /// named alone, which is a table the reader was started with. What a
-    /// token has to be for, for the question to be asked with it.
+    /// token has to be for, for the question to be asked with it. Rows a
+    /// function makes (`from generate_series(1, 10)`) are of no workspace,
+    /// as a question that names no table is of none.
     pub fn workspaces_asked(&self, sql: &str) -> Result<Vec<String>> {
         let state = self.ctx.state();
         let statement = state.sql_to_statement(sql, &state.config_options().sql_parser.dialect)?;
-        let mut workspaces: Vec<String> = state.resolve_table_references(&statement)?.iter().map(|table| table.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE).to_string()).collect();
+        let made = called_for_rows(&statement);
+        let named = state.resolve_table_references(&statement)?;
+        let of_a_workspace = named.iter().filter(|table| table.schema().is_some() || !made.contains(table.table()));
+        let mut workspaces: Vec<String> = of_a_workspace.map(|table| table.schema().unwrap_or(siglake::server::DEFAULT_WORKSPACE).to_string()).collect();
         workspaces.sort();
         workspaces.dedup();
         Ok(workspaces)

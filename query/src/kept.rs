@@ -341,6 +341,14 @@ mod tests {
         assert_eq!(asked(all), ["acme", "default", "shop"]);
         assert_eq!(asked("select 1"), Vec::<String>::new());
         assert!(engine.workspaces_asked("select count(* from acme.logs").is_err());
+        // Rows a function makes are of no workspace; a table named beside them is of its own,
+        // and a name is a table's wherever it is not called.
+        assert_eq!(asked("select count(*) from generate_series(1, 10)"), Vec::<String>::new());
+        assert_eq!(asked("select count(*) from range(1, 10) made join acme.logs on true"), ["acme"]);
+        assert_eq!(asked("select count(*) from generate_series(1, 10) made, mine"), ["default"]);
+        assert_eq!(asked("select count(*) from generate_series(1, 10) made, generate_series"), ["default"]);
+        assert_eq!(asked("select count(*) from acme.generate_series(1, 10)"), ["acme"]);
+        assert_eq!(asked(r#"select count(*) from "Generate_Series"(1, 10)"#), ["default"]);
         // What a table's columns are is asked of its workspace too.
         assert_eq!(asked("describe acme.logs"), ["acme"]);
         assert_eq!(asked("describe select count(*) from shop.traces"), ["shop"]);
