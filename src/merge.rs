@@ -987,6 +987,9 @@ pub(crate) struct Streaming {
     /// this many of them at once.
     pub(crate) uploads: usize,
     /// The merged index goes in parts of this many bytes, this many at once.
+    /// Of both, larger parts and fewer at once where the sources are so
+    /// many bytes that these would be more parts than an upload may have
+    /// ([`Streaming::sized`]).
     pub(crate) index_upload_bytes: usize,
     pub(crate) index_uploads: usize,
     /// A source's index of this many bytes or fewer is fetched whole: of
@@ -1186,7 +1189,108 @@ fn in_memory(dir: &std::path::Path) -> bool {
     }
 }
 
+/// What a store takes of an object sent in parts, S3 and Google Cloud
+/// Storage alike: 10,000 parts, none of more than 5 GiB, and an object of
+/// 5 TiB at the most.
+const PARTS_MOST: u64 = 10_000;
+const PART_BYTES_MOST: u64 = 5 << 30;
+const OBJECT_BYTES_MOST: u64 = 5 << 40;
+
+/// The parts that hold the largest object a store takes: 549,755,814 bytes
+/// each, 524.3 MiB. No object outgrows 10,000 of them.
+const PART_BYTES_ENOUGH: u64 = OBJECT_BYTES_MOST.div_ceil(PARTS_MOST);
+
+/// The parts an object is sent in, and how many at once, where what it is
+/// made of is `sources` stored bytes and the settings are parts of `base`
+/// bytes, `uploads` at once.
+///
+/// The settings' own parts while 10,000 of them hold twice the sources'
+/// bytes, and past that parts of a ten-thousandth of twice the sources'
+/// bytes. A merged file is its sources' row groups copied, which are the
+/// same bytes, and those written again, which may come to more bytes or to
+/// fewer: twice the sources is room for that. So the file a merge makes of
+/// sources of over 78.125 GiB goes in parts of more than 16 MiB, and
+/// whatever it comes to, up to twice its sources, goes in 10,000 parts or
+/// fewer. No part is larger than holds the store's largest object in
+/// 10,000, which nothing outgrows, nor than a part may be. A file that
+/// comes to more than its parts hold all the same is not sent on
+/// ([`Outgrown`]).
+///
+/// What is held of parts ([`Streaming::held_bytes`]) stays what the
+/// settings had it, as far as fewer parts at once keep it so, and no fewer
+/// at once than two: a request moves some 85 MiB/s, and a merge that reads
+/// its sources through one request at a time is not to wait on its
+/// sending. Past that it is four parts.
+fn sent_in(base: usize, uploads: usize, sources: u64) -> (usize, usize) {
+    let wanted = sources.saturating_mul(2).div_ceil(PARTS_MOST).min(PART_BYTES_ENOUGH);
+    let bytes = wanted.max(base as u64).min(PART_BYTES_MOST).max(1);
+    let held = (uploads as u64 + 2).saturating_mul(base as u64);
+    let at_once = (held / bytes).saturating_sub(2).clamp(uploads.clamp(1, 2) as u64, uploads.max(1) as u64);
+    (bytes as usize, at_once as usize)
+}
+
+/// What a merge ends with whose file, or whose index, came to more bytes
+/// than the parts it was being sent in hold: its sources said too little of
+/// it ([`sent_in`]). Nothing of it is in the store, and it is made again
+/// in parts that hold whatever a store takes ([`Streaming::regrown`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Outgrown {
+    data: bool,
+    index: bool,
+}
+
+impl std::fmt::Display for Outgrown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let what = match (self.data, self.index) {
+            (true, true) => "file and its index",
+            (false, true) => "index",
+            _ => "file",
+        };
+        write!(f, "the merged {what} came to more than the {PARTS_MOST} parts an upload may have")
+    }
+}
+
+impl std::error::Error for Outgrown {}
+
 impl Streaming {
+    /// These settings for a merge whose sources are `data` stored bytes and
+    /// their indexes `index`: the same, with the parts the merged file and
+    /// the merged index are sent in, and how many at once, as those bytes
+    /// ask ([`sent_in`]).
+    pub(crate) fn sized(mut self, data: u64, index: u64) -> Streaming {
+        (self.upload_bytes, self.uploads) = sent_in(self.upload_bytes, self.uploads, data);
+        (self.index_upload_bytes, self.index_uploads) = sent_in(self.index_upload_bytes, self.index_uploads, index);
+        self
+    }
+
+    /// [`Streaming::sized`] for a merge of `sources`, by what the table
+    /// says of them.
+    pub(crate) fn sized_for<'a>(self, sources: impl Iterator<Item = &'a LiveFile>) -> Streaming {
+        let (mut data, mut index) = (0u64, 0u64);
+        for file in sources {
+            data = data.saturating_add(file.size);
+            index = index.saturating_add(file.index.as_ref().map_or(0, |index| index.size));
+        }
+        self.sized(data, index)
+    }
+
+    /// These settings for a merge made again because what it made outgrew
+    /// its parts: for the file, the index or both, as `outgrown` says,
+    /// parts that hold the largest object a store takes, two at once at the
+    /// most. Nothing when the parts were that already: what the merge makes
+    /// is more than a store takes, and making it again mends nothing.
+    fn regrown(&self, outgrown: Outgrown) -> Option<Streaming> {
+        let enough = PART_BYTES_ENOUGH as usize;
+        let mut larger = *self;
+        if outgrown.data && self.upload_bytes < enough {
+            (larger.upload_bytes, larger.uploads) = (enough, self.uploads.clamp(1, 2));
+        }
+        if outgrown.index && self.index_upload_bytes < enough {
+            (larger.index_upload_bytes, larger.index_uploads) = (enough, self.index_uploads.clamp(1, 2));
+        }
+        (larger.upload_bytes != self.upload_bytes || larger.index_upload_bytes != self.index_upload_bytes).then_some(larger)
+    }
+
     /// The most a merge holds of rows at one time: what is read ahead, the
     /// part being filled, the one waiting, and those on their way.
     pub(crate) fn held_bytes(&self) -> u64 {
@@ -1541,21 +1645,31 @@ async fn fetch_parts(store: Store, from: Vec<PartFrom>, ahead_bytes: u64, fetche
 }
 
 /// What a file's writer writes, handed on in parts of `part_bytes` as each
-/// fills.
+/// fills: as many parts as an upload may have ([`PARTS_MOST`]) and no
+/// more. A part past those is not handed on, the writer is told so, and
+/// `outgrown` is set ([`Outgrown`]): the store would refuse it, after all
+/// the others had been sent.
 struct PartSink {
     part: Vec<u8>,
     part_bytes: usize,
     to: mpsc::Sender<Bytes>,
     written: u64,
+    handed: u64,
+    outgrown: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PartSink {
-    fn new(part_bytes: usize, to: mpsc::Sender<Bytes>) -> PartSink {
+    fn new(part_bytes: usize, to: mpsc::Sender<Bytes>, outgrown: Arc<std::sync::atomic::AtomicBool>) -> PartSink {
         let part_bytes = part_bytes.max(1);
-        PartSink { part: Vec::with_capacity(part_bytes), part_bytes, to, written: 0 }
+        PartSink { part: Vec::with_capacity(part_bytes), part_bytes, to, written: 0, handed: 0, outgrown }
     }
 
     fn send(&mut self, part: Vec<u8>) -> std::io::Result<()> {
+        if self.handed == PARTS_MOST {
+            self.outgrown.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(std::io::Error::other(format!("more than the {PARTS_MOST} parts an upload may have, of {} bytes each", self.part_bytes)));
+        }
+        self.handed += 1;
         self.to.blocking_send(Bytes::from(part)).map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the upload stopped"))
     }
 
@@ -1612,7 +1726,10 @@ async fn put_parts(store: &Store, key: &StorePath, mut parts: mpsc::Receiver<Byt
 /// are then read a part at a time, in the order they are written, each
 /// part's column chunks copied as they are into a file that goes to the
 /// store in parts as it is written. What the merge holds of rows is what
-/// [`Streaming`] allows, whatever the size of the file it makes.
+/// [`Streaming`] allows, whatever the size of the file it makes, until
+/// that is more than 10,000 parts of 16 MiB hold: such a file goes in
+/// larger parts, and the merge holds a few of those
+/// ([`Streaming::sized`]).
 ///
 /// The index is merged the same way. Of a source's index in the store its
 /// end is read first, where its directory is; its four sections are then
@@ -1634,7 +1751,28 @@ async fn merge_streamed(store: &Store, sources: Vec<MergeSource>, shape: Shape, 
 
 /// [`merge_streamed`] by a process that makes copies of short attributes
 /// ([`Copying::Found`]) or was told to make none ([`Copying::None`]).
+///
+/// What it makes is sent in parts of the sizes its sources' stored bytes
+/// ask for ([`Streaming::sized`]), so that neither the file nor the index
+/// is more parts than an upload may have. Should either come to more all
+/// the same ([`Outgrown`]), the merge is made again, once, in parts that
+/// hold the largest object a store takes.
 async fn merge_streamed_told(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming, copying: Copying) -> Result<Merged> {
+    let how = how.sized_for(sources.iter().map(|source| &source.file));
+    match merge_streamed_in(store, sources.clone(), shape, column_stats, fetches, &how, copying).await {
+        Err(err) => match err.downcast_ref::<Outgrown>().and_then(|outgrown| how.regrown(*outgrown)) {
+            Some(larger) => {
+                eprintln!("a merge is made again in larger parts: {err:#}");
+                merge_streamed_in(store, sources, shape, column_stats, fetches, &larger, copying).await
+            }
+            None => Err(err),
+        },
+        merged => merged,
+    }
+}
+
+/// [`merge_streamed_told`], in the parts `how` has.
+async fn merge_streamed_in(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming, copying: Copying) -> Result<Merged> {
     // Rows written again may turn out to be due a copy of their short
     // attributes that the file has no column for ([`WantsCopy`]): the merge
     // is then made again, from its beginning, with the column.
@@ -1728,6 +1866,10 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     // else sets it, and a merge that is not made again is not stopped.
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let index_stopped = stopped.clone();
+    // Set when the file, or the index, comes to more parts than an upload
+    // may have ([`Outgrown`]).
+    let (outgrown, index_outgrown) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (of_file, of_index) = (outgrown.clone(), index_outgrown.clone());
     let (index_tx, index_rx) = mpsc::channel::<Bytes>(1);
     let (of_store, runtime, index_upload_bytes, step, scratch) = (store.clone(), tokio::runtime::Handle::current(), how.index_upload_bytes, how.index_step_bytes, how.scratch);
     let indexing = tokio::task::spawn_blocking(move || -> Result<(Option<SentFile>, u64)> {
@@ -1735,7 +1877,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         let sent = match &indexes {
             Some(indexes) => {
                 let heads = indexes.iter().map(|(at, rows)| Head::of(at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
-                Some(send_merged_index(&heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx)), stopped: index_stopped }), scratch)?)
+                Some(send_merged_index(&heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx, of_index)), stopped: index_stopped }), scratch)?)
             }
             None => None,
         };
@@ -1766,15 +1908,15 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
             }
             current.clone().context("a row group with no part of its file at hand")
         };
-        let mut sink = PartSink::new(upload_bytes, part_tx);
+        let mut sink = PartSink::new(upload_bytes, part_tx, of_file.clone());
         let footers: Vec<&ParquetMetaData> = footers.iter().collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let spliced = splice_into(&mut sink, &footers, &paths, shape, together, copying, &mut window_of);
-        if matches!(&spliced, Err(err) if err.downcast_ref::<WantsCopy>().is_some()) {
+        let spliced = splice_into(&mut sink, &footers, &paths, shape, together, copying, &mut window_of).and_then(|spliced| Ok((spliced, sink.finish()?)));
+        // The index of a merge that is to be made again is thrown away.
+        if matches!(&spliced, Err(err) if err.downcast_ref::<WantsCopy>().is_some()) || of_file.load(std::sync::atomic::Ordering::Relaxed) {
             stopped.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        let (metadata, again_rows) = spliced?;
-        sink.finish()?;
+        let ((metadata, again_rows), ()) = spliced?;
         Ok((metadata, sink.written, again_rows))
     });
     let spliced = async {
@@ -1816,7 +1958,12 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         if let Some(Some(index_upload)) = index_upload {
             let _ = index_upload.abort().await;
         }
-        return Err(if wants_copy { WantsCopy.into() } else { err });
+        let outgrown = Outgrown { data: outgrown.load(std::sync::atomic::Ordering::Relaxed), index: index_outgrown.load(std::sync::atomic::Ordering::Relaxed) };
+        return Err(match (wants_copy, outgrown.data || outgrown.index) {
+            (true, _) => WantsCopy.into(),
+            (false, true) => err.context(outgrown),
+            (false, false) => err,
+        });
     }
     let (Some(upload), Some(index_upload), Some((metadata, size, again_rows)), Some((sent, index_ns))) = (upload, index_upload, spliced, sent) else { bail!("the merge stopped") };
     let (index_wait_ns, index_pour_ns) = sent.as_ref().map_or((0, 0), |sent| (sent.wait_ns, sent.pour_ns));
@@ -5839,6 +5986,319 @@ mod tests {
         std::fs::remove_file(dir.join("data/s1.parquet")).unwrap();
         assert!(merge_files(&store, in_store(), Shape::Otel, true, 4).await.is_err());
         assert_eq!(files(), (before.0 - 1, before.1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A store that takes of an upload in parts what S3 takes, 10,000
+    /// parts, and refuses the next as S3 does; and that keeps, of each
+    /// upload that ended, its object, the parts it was sent, the bytes of
+    /// the largest, and whether it was finished and not given up.
+    #[derive(Debug)]
+    struct Parted {
+        inner: Arc<dyn object_store::ObjectStore>,
+        ended: Arc<std::sync::Mutex<Vec<(String, u64, usize, bool)>>>,
+        refused: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Parted {
+        /// `store` with its objects behind such a store, and that store.
+        fn over(store: &Store) -> (Store, Arc<Parted>) {
+            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default() });
+            (Store { store: parted.clone(), ..store.clone() }, parted)
+        }
+
+        /// The uploads that have ended since this was last asked, those of
+        /// data files and then those of indexes, each in the order they
+        /// ended: without the objects' names.
+        fn ended(&self) -> (Vec<(u64, usize, bool)>, Vec<(u64, usize, bool)>) {
+            let ended = std::mem::take(&mut *self.ended.lock().unwrap());
+            let of = |kind: &str| ended.iter().filter(|(object, ..)| object.contains(kind)).map(|&(_, parts, largest, finished)| (parts, largest, finished)).collect();
+            (of("/data/"), of("/index/"))
+        }
+
+        fn refused(&self) -> u64 {
+            self.refused.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl std::fmt::Display for Parted {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "parted({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Parted {
+        async fn put_opts(&self, location: &StorePath, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            let upload = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone() }))
+        }
+
+        async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(&self, locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &StorePath, to: &StorePath, options: object_store::CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct PartedUpload {
+        upload: Box<dyn object_store::MultipartUpload>,
+        of: String,
+        parts: u64,
+        largest: usize,
+        ended: Arc<std::sync::Mutex<Vec<(String, u64, usize, bool)>>>,
+        refused: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::MultipartUpload for PartedUpload {
+        fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
+            if self.parts == 10_000 {
+                self.refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let refused = object_store::Error::Generic { store: "parted", source: "InvalidArgument: Part number must be an integer between 1 and 10000, inclusive: 10001".into() };
+                return Box::pin(async move { Err(refused) });
+            }
+            self.parts += 1;
+            self.largest = self.largest.max(data.content_length());
+            self.upload.put_part(data)
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            let put = self.upload.complete().await?;
+            self.ended.lock().unwrap().push((self.of.clone(), self.parts, self.largest, true));
+            Ok(put)
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.ended.lock().unwrap().push((self.of.clone(), self.parts, self.largest, false));
+            self.upload.abort().await
+        }
+    }
+
+    /// The parts a merged file and a merged index are sent in are the
+    /// settings' own while 10,000 of them hold twice the sources' bytes,
+    /// and larger past that: never more parts than an upload may have for
+    /// what is up to twice the sources or the store's largest object,
+    /// never a part of more than a part may be, and fewer at once as they
+    /// grow, so that what a merge holds of them is bounded.
+    #[test]
+    fn the_parts_of_a_merged_file_are_as_large_as_its_sources_ask() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        const TIB: u64 = 1 << 40;
+        let how = Streaming::default();
+        assert_eq!((how.upload_bytes as u64, how.uploads, how.index_upload_bytes as u64, how.index_uploads, how.ahead_bytes), (16 * MIB, 4, 8 * MIB, 4, 64 * MIB));
+        let sized = |data: u64, index: u64| how.sized(data, index);
+        let parts = |sized: &Streaming| (sized.upload_bytes as u64, sized.uploads, sized.index_upload_bytes as u64, sized.index_uploads);
+        // Nothing to write, and whatever 10,000 parts of 16 MiB and of 8 MiB
+        // hold twice over: as before.
+        assert_eq!(parts(&sized(0, 0)), (16 * MIB, 4, 8 * MIB, 4));
+        assert_eq!(parts(&sized(5_000 * 16 * MIB, 5_000 * 8 * MIB)), (16 * MIB, 4, 8 * MIB, 4));
+        // A byte more, and the parts are larger.
+        assert_eq!(parts(&sized(5_000 * 16 * MIB + 1, 5_000 * 8 * MIB + 1)), (16 * MIB + 1, 3, 8 * MIB + 1, 3));
+        // 156.25 GiB is what 10,000 parts of 16 MiB hold: a byte under it
+        // went in them, a byte over it did not. Both do now, and so does
+        // twice as much.
+        let limit = 10_000 * 16 * MIB;
+        assert_eq!(limit, 15_625 * GIB / 100);
+        assert!((limit - 1).div_ceil(16 * MIB) == 10_000 && (limit + 1).div_ceil(16 * MIB) == 10_001);
+        assert_eq!(parts(&sized(limit - 1, 0)), (32 * MIB, 2, 8 * MIB, 4));
+        assert_eq!(parts(&sized(limit + 1, 0)), (32 * MIB + 1, 2, 8 * MIB, 4));
+        assert_eq!(((limit + 1).div_ceil(32 * MIB + 1), (2 * (limit + 1)).div_ceil(32 * MIB + 1)), (5_000, 10_000));
+        // The index the same, at half of it.
+        assert_eq!(parts(&sized(0, limit / 2 + 1)), (16 * MIB, 4, 16 * MIB + 1, 2));
+        // What a merge holds of rows, for sources of 100 GiB, of 300 GiB,
+        // of 1 TiB and of the largest object: 160 MiB before, whatever the
+        // sources, where 10,000 parts of 16 MiB held the file.
+        assert_eq!(how.held_bytes(), 160 * MIB);
+        for (sources, part_bytes, at_once, held) in [
+            (100 * GIB, 21_474_837, 2, 64 * MIB + 4 * 21_474_837),
+            (300 * GIB, 64_424_510, 2, 64 * MIB + 4 * 64_424_510),
+            (TIB, 219_902_326, 2, 64 * MIB + 4 * 219_902_326),
+            (5 * TIB, 549_755_814, 2, 64 * MIB + 4 * 549_755_814),
+            (u64::MAX, 549_755_814, 2, 64 * MIB + 4 * 549_755_814),
+        ] {
+            let sized = sized(sources, sources / 4);
+            assert_eq!((sized.upload_bytes as u64, sized.uploads, sized.held_bytes()), (part_bytes, at_once, held), "sources of {sources} bytes");
+            // The rest is as it was.
+            assert_eq!((sized.part_bytes, sized.ahead_bytes, sized.whole_index_bytes, sized.together), (how.part_bytes, how.ahead_bytes, how.whole_index_bytes, how.together));
+        }
+        assert_eq!((5 * TIB).div_ceil(549_755_814), 10_000);
+        // Whatever the sources: parts no smaller than the settings', none
+        // over 5 GiB, 10,000 or fewer of them for twice the sources or for
+        // the largest object a store takes, as few at once as keeps what is
+        // held to what the settings held or to four parts, and the same
+        // when it is asked twice.
+        let mut all = vec![0, 1, limit / 2 - 1, limit / 2, limit / 2 + 1, limit - 1, limit, limit + 1, 5 * TIB - 1, 5 * TIB, 5 * TIB + 1, u64::MAX / 2, u64::MAX];
+        all.extend((0..64).flat_map(|shift| [(1u64 << shift) - 1, 1 << shift, (1 << shift) + 12_345]));
+        all.extend((1..400).map(|n| n * 13 * GIB + n));
+        for (base, uploads) in [(16 * MIB, 4usize), (8 * MIB, 4), (16 * MIB, 1), (16 * MIB, 2), (16 * MIB, 16), (1000, 3), (1, 1), (6 * GIB, 4)] {
+            let how = Streaming { upload_bytes: base as usize, uploads, ..how };
+            for &sources in &all {
+                let sized = how.sized(sources, 0);
+                let (bytes, at_once) = (sized.upload_bytes as u64, sized.uploads as u64);
+                let named = format!("sources of {sources} bytes, parts of {base}, {uploads} at once: parts of {bytes}, {at_once} at once");
+                assert!(bytes >= base.min(5 * GIB) && bytes <= 5 * GIB, "{named}");
+                assert!(sources.saturating_mul(2).min(5 * TIB).div_ceil(bytes) <= 10_000, "{named}");
+                assert!((1..=uploads as u64).contains(&at_once), "{named}");
+                assert!((at_once + 2) * bytes <= ((uploads as u64 + 2) * base).max(4 * bytes), "{named}");
+                assert_eq!(parts(&sized.sized(sources, 0)), parts(&sized), "{named}");
+            }
+        }
+        // The same by what a table says of a merge's sources, and so what
+        // the merges of old files under way are counted to need.
+        let file = |size: u64, index: Option<u64>| LiveFile { path: String::new(), rows: 1, size, min_ts_ns: 0, max_ts_ns: 0, sorted: true, day: None, index: index.map(|size| crate::iceberg::IndexFile { path: String::new(), size, tail: 0 }) };
+        let files = vec![file(200 * GIB, Some(30 * GIB)), file(100 * GIB, None), file(0, Some(20 * GIB))];
+        let of_files = how.sized_for(files.iter());
+        assert_eq!(parts(&of_files), parts(&sized(300 * GIB, 50 * GIB)));
+        assert_eq!(parts(&of_files), (64_424_510, 2, 10_737_419, 2));
+        let task = Task { manifests: Vec::new(), outputs: vec![files.clone(), vec![file(100, Some(20))]], old: true, fold: false };
+        let index_sizes = || files.iter().filter_map(|file| file.index.as_ref().map(|index| index.size));
+        assert_eq!(crate::merger::need_of(&task), of_files.held_bytes() + of_files.index_held_bytes(index_sizes()) + how.held_bytes() + how.index_held_bytes([20].into_iter()));
+        assert_eq!(how.index_held_bytes(index_sizes()) - of_files.index_held_bytes(index_sizes()), 48 * MIB - 4 * 10_737_419);
+
+        // A merge whose file outgrew its parts is made again in parts that
+        // hold the largest object, for what outgrew them: and not a third
+        // time.
+        let of_file = Outgrown { data: true, index: false };
+        let larger = of_files.regrown(of_file).unwrap();
+        assert_eq!(parts(&larger), (549_755_814, 2, 10_737_419, 2));
+        assert!(larger.regrown(of_file).is_none());
+        let both = how.regrown(Outgrown { data: true, index: true }).unwrap();
+        assert_eq!(parts(&both), (549_755_814, 2, 549_755_814, 2));
+        assert!(both.regrown(Outgrown { data: true, index: true }).is_none() && larger.regrown(Outgrown { data: false, index: true }).is_some());
+        assert_eq!(parts(&Streaming { uploads: 1, ..how }.regrown(of_file).unwrap()), (549_755_814, 1, 8 * MIB, 4));
+    }
+
+    /// A merge whose file and whose index would each be more parts than an
+    /// upload may have, in parts of the size its settings give, sends them
+    /// in larger parts: 10,000 or fewer each, through a store that refuses
+    /// the 10,001st as S3 does, and the file and the index are the ones a
+    /// merge holding its sources whole makes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_sends_its_file_in_no_more_parts_than_an_upload_may_have() {
+        let dir = std::env::temp_dir().join(format!("siglake-merge-parts-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let (store, parted) = Parted::over(&Store::open(&spec, "us-west-2").unwrap().unwrap());
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let mut sources: Vec<Source> = [batch(0, 9000), batch(9000, 300), batch(9300, 6000)].iter().map(|b| source_of_groups(b, set, 2000)).collect();
+        for (i, source) in sources.iter_mut().enumerate() {
+            let (data, index) = (format!("data/s{i}.parquet"), format!("index/s{i}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            let sidecar = source.index.clone().unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            source.file.path = store.url_for(&data);
+            source.file.index = Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) });
+        }
+        let whole = build(&sources, Shape::Otel).unwrap();
+        let (whole_index, _) = whole.index.clone().unwrap();
+        let (data_bytes, index_bytes) = (whole.data.len() as u64, whole_index.len() as u64);
+        // Settings by which the file and the index are 25,000 parts each.
+        let (upload_bytes, index_upload_bytes) = ((data_bytes / 25_000) as usize, (index_bytes / 25_000) as usize);
+        assert!(upload_bytes > 0 && index_upload_bytes > 0);
+        assert!(data_bytes > 10_000 * upload_bytes as u64 && index_bytes > 10_000 * index_upload_bytes as u64);
+        let how = Streaming { part_bytes: 96 << 10, ahead_bytes: 200 << 10, upload_bytes, uploads: 3, index_upload_bytes, index_uploads: 3, whole_index_bytes: 0, index_step_bytes: (4 << 10, 16 << 10), together: Together::NONE, scratch: None };
+        let in_store = || -> Vec<MergeSource> { sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: None }).collect() };
+        let sized = how.sized_for(sources.iter().map(|s| &s.file));
+
+        let merged = merge_streamed(&store, in_store(), Shape::Otel, true, 4, &how).await.unwrap();
+        assert!(fetch(&store, &merged.file.path).await.unwrap() == whole.data);
+        let index = merged.file.index.as_ref().expect("an index");
+        assert!(fetch(&store, &index.path).await.unwrap().as_ref() == whole_index.as_slice());
+        // One upload of each, finished, in the parts the sources asked for:
+        // none refused, and nothing made a second time.
+        let (data, indexes) = parted.ended();
+        assert_eq!(data, [(data_bytes.div_ceil(sized.upload_bytes as u64), sized.upload_bytes, true)]);
+        assert_eq!(indexes, [(index_bytes.div_ceil(sized.index_upload_bytes as u64), sized.index_upload_bytes, true)]);
+        assert!((2..=10_000).contains(&data[0].0) && (2..=10_000).contains(&indexes[0].0), "{data:?} {indexes:?}");
+        assert!(sized.upload_bytes > upload_bytes && sized.index_upload_bytes > index_upload_bytes);
+        assert_eq!(parted.refused(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A merge whose file, or whose index, comes to more than its sources
+    /// said, and so to more than 10,000 of the parts it is sent in, stops
+    /// at the ten-thousandth and is made again in parts that hold whatever
+    /// a store takes: the store refuses nothing, nothing of the first try
+    /// is left in it, and the file and the index are the ones a merge
+    /// holding its sources whole makes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_whose_file_outgrows_its_parts_is_made_again_in_larger_ones() {
+        let dir = std::env::temp_dir().join(format!("siglake-merge-outgrown-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let (store, parted) = Parted::over(&Store::open(&spec, "us-west-2").unwrap().unwrap());
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let mut sources: Vec<Source> = [batch(0, 9000), batch(9000, 300), batch(9300, 6000)].iter().map(|b| source_of_groups(b, set, 2000)).collect();
+        for (i, source) in sources.iter_mut().enumerate() {
+            let sidecar = source.index.clone().unwrap();
+            source.file.path = store.url_for(&format!("data/s{i}.parquet"));
+            source.file.index = Some(IndexFile { path: store.url_for(&format!("index/s{i}.puffin")), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) });
+        }
+        let whole = build(&sources, Shape::Otel).unwrap();
+        let (whole_index, _) = whole.index.clone().unwrap();
+        let (data_bytes, index_bytes) = (whole.data.len() as u64, whole_index.len() as u64);
+        // Sources at hand, of which the table says next to nothing: a byte
+        // each, where they are hundreds of thousands.
+        let said_small = || -> Vec<MergeSource> {
+            sources
+                .iter()
+                .map(|s| MergeSource { file: LiveFile { size: 1, index: s.file.index.clone().map(|index| IndexFile { size: 1, ..index }), ..s.file.clone() }, kept: Some((s.data.clone(), s.index.clone())) })
+                .collect()
+        };
+        let files = || (std::fs::read_dir(dir.join("data")).map_or(0, |files| files.count()), std::fs::read_dir(dir.join("index")).map_or(0, |files| files.count()));
+        let roomy = Streaming { part_bytes: 96 << 10, ahead_bytes: 200 << 10, upload_bytes: 64 << 10, uploads: 3, index_upload_bytes: 64 << 10, index_uploads: 3, whole_index_bytes: 0, index_step_bytes: (4 << 10, 16 << 10), together: Together::NONE, scratch: None };
+        let (small, small_index) = ((data_bytes / 25_000) as usize, (index_bytes / 25_000) as usize);
+        assert!(small > 0 && small_index > 0);
+        let enough = 549_755_814;
+        // The file outgrows its parts, and then the index its own.
+        for (how, of_file) in [(Streaming { upload_bytes: small, ..roomy }, true), (Streaming { index_upload_bytes: small_index, ..roomy }, false)] {
+            // Made once, in the parts given, it ends there: nothing stored.
+            let first = merge_streamed_in(&store, said_small(), Shape::Otel, true, 4, &how, Copying::None).await;
+            let outgrown = first.err().and_then(|err| err.downcast_ref::<Outgrown>().copied());
+            assert_eq!(outgrown, Some(Outgrown { data: of_file, index: !of_file }));
+            let (data, indexes) = parted.ended();
+            let (gave_up, went_on) = if of_file { (&data, &indexes) } else { (&indexes, &data) };
+            assert_eq!(gave_up.as_slice(), [(10_000, if of_file { small } else { small_index }, false)]);
+            assert!(matches!(went_on.as_slice(), [(_, _, false)]), "{went_on:?}");
+            assert_eq!((files(), parted.refused()), ((0, 0), 0));
+
+            let merged = merge_streamed_told(&store, said_small(), Shape::Otel, true, 4, &how, Copying::None).await.unwrap();
+            assert!(fetch(&store, &merged.file.path).await.unwrap() == whole.data);
+            let index = merged.file.index.as_ref().expect("an index");
+            assert!(fetch(&store, &index.path).await.unwrap().as_ref() == whole_index.as_slice());
+            assert_eq!((merged.file.rows, merged.file.size, merged.index_bytes), (15_300, data_bytes, index_bytes));
+            // The first try given up at its ten-thousandth part, and the
+            // second finished: what had outgrown its parts in one part,
+            // the other in the parts it had.
+            let (data, indexes) = parted.ended();
+            let (outgrew, other, other_bytes) = if of_file { (&data, &indexes, index_bytes) } else { (&indexes, &data, data_bytes) };
+            assert_eq!(outgrew.as_slice(), [(10_000, if of_file { small } else { small_index }, false), (1, if of_file { data_bytes } else { index_bytes } as usize, true)]);
+            assert!(matches!(other.as_slice(), [(_, _, false), (parts, largest, true)] if *parts == other_bytes.div_ceil(64 << 10) && *largest <= 64 << 10), "{other:?}");
+            assert!((if of_file { data_bytes } else { index_bytes }) < enough);
+            assert_eq!((files(), parted.refused()), ((1, 1), 0));
+            for kept in [&merged.file.path, &index.path] {
+                std::fs::remove_file(kept.strip_prefix("file://").unwrap()).unwrap();
+            }
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

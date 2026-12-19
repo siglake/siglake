@@ -935,9 +935,16 @@ MiB/s): it is not set unless you set it.
 
 A merge reads its sources from the store a part at a time and sends the
 file it makes as it writes it. Of the rows it has up to 160 MiB on their
-way. A source's index of 4 MiB or less is fetched whole; of a larger one a
-few steps of each section are at hand, and the sections of the merged
-index that wait their turn are put by under `--scratch-dir`.
+way: 64 MiB read ahead, and six parts of 16 MiB being filled, waiting and
+sent. A store takes 10,000 parts of an upload, so a file made of sources of
+over 78 GiB goes in larger parts, each a ten-thousandth of twice its
+sources' bytes, and in fewer at once, two at the least: the merge then has
+64 MiB and four such parts on their way, which is 146 MiB for sources of
+100 GiB, 310 MiB for 300 GiB, 903 MiB for 1 TiB, and 2.1 GiB at the most,
+for the largest object a store takes. A source's index of 4 MiB or less is
+fetched whole; of a larger one a few steps of each section are at hand,
+and the sections of the merged index that wait their turn are put by under
+`--scratch-dir`.
 
 A merge copies its sources' row groups as they are. Only small ones that
 follow one another are read and written again, as larger ones in the order

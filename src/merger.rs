@@ -690,16 +690,22 @@ impl Drop for NoPlace {
 
 /// The memory a merge needs while it runs, as near as its plan can say,
 /// for each file it makes: of the rows and of the indexes what a merge that
-/// reads them a part at a time holds ([`crate::merge::Streaming`]),
-/// whatever the size of the file.
+/// reads them a part at a time holds ([`crate::merge::Streaming`]): the
+/// same whatever the size of the file, until the file is so large that it
+/// is sent in larger parts ([`crate::merge::Streaming::sized`]).
 pub(crate) fn need_of(task: &Task) -> u64 {
     // A fold holds the file it is building and the row group it reads,
     // whatever its sources hold: see [`crate::fold`].
     if task.fold {
         return 2 << 30;
     }
-    let how = crate::merge::Streaming::default();
-    task.outputs.iter().map(|files| how.held_bytes() + how.index_held_bytes(files.iter().filter_map(|file| file.index.as_ref().map(|index| index.size)))).sum()
+    task.outputs
+        .iter()
+        .map(|files| {
+            let how = crate::merge::Streaming::default().sized_for(files.iter());
+            how.held_bytes() + how.index_held_bytes(files.iter().filter_map(|file| file.index.as_ref().map(|index| index.size)))
+        })
+        .sum()
 }
 
 /// The rows a merge puts together.

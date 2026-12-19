@@ -608,6 +608,63 @@ answers that changed has its entry below.
   merges are of the table at rest. A load sent with `--wait-merged` takes
   some 45 seconds longer than it did, on a server's defaults, and as much
   longer as the merges take.
+- **A merged file of more than 156.25 GiB is stored.** A merge that reads
+  its sources from the store sends the file it makes in parts of 16 MiB and
+  its index in parts of 8 MiB, and S3 and Google Cloud Storage take 10,000
+  parts of an upload: no merged file could be more than 156.25 GiB, nor its
+  index more than 78 GiB. A merge is chosen by its rows and not by its
+  bytes, so one whose file would be larger was begun all the same: it copied
+  until the store refused the 10,001st part (`InvalidArgument: Part number
+  must be an integer between 1 and 10000`), gave up what it had sent, and
+  was begun again as soon as the wait after a failure was over (half a
+  second, 30 s at the most), without end. The table lost nothing, every row
+  staying in the file it was in; its merges were never at rest, those files
+  were never merged, and each try read and sent 156 GiB for nothing. 1.0.0
+  sends in the same parts, by its source. Found on a table of 16.2 million
+  spans that carry what a model was asked and what it said, written with LZ4
+  for the long text by a writer under trial: a merge of three files of 11.6
+  million spans and 207.8 GiB (19 kB a span stored) copied for 35.6 minutes,
+  was refused and began again, four times over before its server was
+  stopped. The like merge in a table of the same spans as a server writes
+  them by default (zstd, 7.3 kB a span stored) was of 13.9 million spans and
+  made a file of 94.4 GiB, three fifths of the limit: that is measured too.
+  **Whom it could meet** is arithmetic from the rules, and no such merge was
+  run. A merge behind ingest takes commits of under 5 million rows until
+  they come to 10 million (`--merge-target-rows`), so comes to under 15
+  million rows, which pass the limit at 11.2 kB a row stored. A merge of
+  files of days long past, a server's or a compactor's, comes to 40 million
+  rows of one day and to as many as 60 million (`--merge-old-target-rows`,
+  `--old-target-rows`), which pass it at 4.2 kB a row and at 2.8 kB: of
+  those spans as written by default, 23 million of one day.
+
+  The parts are now as large as a merge's sources ask. They are the parts
+  they were while 10,000 of them hold twice the sources' stored bytes; past
+  that (sources of over 78.125 GiB, or indexes of over 39 GiB) each part is
+  a ten-thousandth of twice the sources' bytes, so that the file goes in
+  10,000 parts or fewer whatever it comes to up to twice its sources, and no
+  part is larger than the 524.3 MiB that hold the largest object a store
+  takes, 5 TiB, in 10,000. A merged file is its sources' row groups copied,
+  the same bytes, and the small ones written again, which can come to more:
+  should a file outgrow its parts all the same, the merge stops at the
+  10,000th of them, before the store refuses anything, and is made again
+  once in parts of 524.3 MiB, which nothing a store takes outgrows. Larger
+  parts are sent fewer at once, two at the least, so what a merge holds of
+  rows stays within the 160 MiB it was for sources of up to 117 GiB, and is
+  64 MiB and four parts past that: 310 MiB for sources of 300 GiB, 903 MiB
+  for 1 TiB, 2.1 GiB at the most. A merge of sources under 78.125 GiB is
+  sent as it was. Not mended by this: a merged file is still bounded by its
+  rows alone ("Not in it yet").
+
+  Measured, one run: the merge that had failed, made of the same three files
+  by a compactor with this change, sent its file of 207.8 GiB in 5,001 parts
+  of 42.56 MiB, two at once, in 45.6 minutes: 77.8 MiB/s and 4,237 spans a
+  second, where the tries that failed copied at 74.9 MiB/s in parts of 16
+  MiB, four at once. Its index of 30 MiB went in 4 parts of 8 MiB, as it
+  would have. The compactor's process held 700 MiB at the most, of which the
+  rows on their way are counted at 234 MiB; what the same merge holds in
+  parts of 16 MiB was not measured. The table had 16,165,160 spans before
+  the merge and after it, and a reader gave the same answer to a search of
+  every span's long text before and after, in 249 s both times.
 - **A token is held to its workspaces by what a question's plan reads, as
   well as by the names in its words.** Every table a plan reads, in a
   subquery as well, must be of a workspace the token may ask of, or the
