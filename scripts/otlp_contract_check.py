@@ -362,10 +362,17 @@ def contract(state_path, label, server, one):
     item("GET /readyz: 200", 200, send(server, "/readyz", b"", (), method="GET")[0])
     status, _, body = send(server, "/metrics", b"", (), method="GET")
     lines = body.decode().splitlines()
-    counted = {line.split()[0]: int(float(line.split()[1])) for line in lines if line.startswith("siglake_table_records_in{")}
-    item("GET /metrics: 200, with what each table has taken", (200, taken),
-         (status, {table: counted.get(f'siglake_table_records_in{{workspace="{label}",table="{table}"}}') for table in taken}))
+    # The server has tokens: what names a workspace or a table is for the one that may ask of every workspace.
+    names = [line for line in lines if not line.startswith("#") and ("workspace=" in line or "table=" in line)]
+    left_out = [line for line in lines if line.startswith("#") and "left out" in line]
+    item("GET /metrics: 200, with the server's own sums, nothing that names a workspace or a table, and one line that says so",
+         (200, 0, 1, True), (status, len(names), len(left_out), any(line.startswith("siglake_records_in ") for line in lines)))
     item("GET /metrics says which release the server is", True, any(line.startswith("siglake_build_info{version=") for line in lines))
+    status, _, body = send(server, "/metrics", b"", (every,), method="GET")
+    lines = body.decode().splitlines()
+    counted = {line.split()[0]: int(float(line.split()[1])) for line in lines if line.startswith("siglake_table_records_in{")}
+    item("GET /metrics with the token for every workspace: 200, with what each table has taken", (200, taken),
+         (status, {table: counted.get(f'siglake_table_records_in{{workspace="{label}",table="{table}"}}') for table in taken}))
     status, _, body = send(server, "/stats", b"", (), method="GET")
     item("GET /stats: 200, JSON", (200, True), (status, isinstance(json.loads(body or b"null"), dict)))
 

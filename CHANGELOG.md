@@ -2,6 +2,20 @@
 
 ## 1.0.1, not yet released
 
+- **With tokens, an ingest server's `/metrics` names workspaces and tables
+  only to a token for every workspace.** The series labelled by workspace
+  and table (`siglake_table_requests`, `_records_in`, `_bytes_in`,
+  `_wire_bytes_in`, `_repaired_text`, `_repaired_cut`, `_repaired_ids`)
+  and `siglake_workspace_refused_limit` were said to anyone who could
+  reach the port, tokens or not: who sends to one workspace could read
+  which others send, how much, and how often they are refused. On a
+  server started with tokens they are now for a token that may ask of
+  every workspace (`"ask": ["*"]`), which is the one a reader takes for
+  what it says of itself; a scrape without it is answered the server's
+  own sums and one comment line that says what is left out. **A scrape of
+  a server with tokens has to send that token to keep these series**
+  (`authorization` with `credentials_file` in the Prometheus job, as for
+  the readers). Without tokens nothing changes.
 - **One command for every role.** `siglake ingest` takes OTLP in (1.0.0's
   `siglake serve`), `siglake compact` compacts, and `siglake query` answers
   SQL (1.0.0's `siglake-query serve`), each with the arguments it had.

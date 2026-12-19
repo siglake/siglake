@@ -383,7 +383,7 @@ holds to the table and ends.
 |---|---|
 | `GET /healthz` | 200 while the process listens |
 | `GET /readyz` | 200 once the server can open a table: at once without a catalog, and with one once it has answered and the tables an earlier run left rows of in the log are open; 503 until then. It stays 200 when the catalog goes away later |
-| `GET /metrics` | for Prometheus, under `siglake_`; with `--tables-root` also `siglake_table_requests`, `siglake_table_records_in`, `siglake_table_bytes_in`, `siglake_table_wire_bytes_in` and the three `siglake_table_repaired_` counters for each table, labelled by workspace and table |
+| `GET /metrics` | for Prometheus, under `siglake_`; with `--tables-root` also `siglake_table_requests`, `siglake_table_records_in`, `siglake_table_bytes_in`, `siglake_table_wire_bytes_in` and the three `siglake_table_repaired_` counters for each table, labelled by workspace and table. With tokens, these and `siglake_workspace_refused_limit` are for a token that may ask of every workspace (`"ask": ["*"]`): a scrape without it is answered the server's own sums and a comment line that says what is left out ([Tokens](running.md#tokens)) |
 | `GET /stats` | the same counters as JSON |
 
 They are open with or without tokens.

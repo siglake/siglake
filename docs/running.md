@@ -374,7 +374,17 @@ and `/metrics` stay open, and so do the server's `/stats` and the reader's
 for a token that may ask of every workspace (`"ask": ["*"]`), and so are
 the three series of its `/metrics` that name tables, which a scrape
 without such a token is answered without
-([how Prometheus sends it](sql-endpoint.md#the-other-paths)).
+([how Prometheus sends it](sql-endpoint.md#the-other-paths)). A
+server's `/metrics` is held the same way: the series that carry a
+workspace's or a table's name (`siglake_table_requests`,
+`siglake_table_records_in`, `siglake_table_bytes_in`,
+`siglake_table_wire_bytes_in`, the three `siglake_table_repaired_`, and
+`siglake_workspace_refused_limit`) are for a token that may ask of every
+workspace, the one the reader takes for its operators, and a scrape
+without it is answered the server's own sums and one comment line that
+says what is left out. Prometheus sends it to the server as it does to
+the reader. A server's `/stats` and `/heap` and the compactor's pages
+name nothing, and stay open.
 
 **Apart from `/api/v1` a reader's port is for its operators, and is not
 to be reachable by those who hold tokens.** What `/metrics` and the other

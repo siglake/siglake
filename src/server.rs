@@ -322,6 +322,48 @@ fn taken_text(taken: &std::collections::BTreeMap<String, Arc<Taken>>, text: &mut
     }
 }
 
+/// What `/metrics` says in place of the series that carry a workspace's
+/// or a table's name, to a request that is not told them
+/// ([`metrics_text`]): a comment, which a scrape passes over.
+const NAMES_LEFT_OUT: &str = "# siglake_table_{requests,records_in,bytes_in,wire_bytes_in,repaired_text,repaired_cut,repaired_ids} and siglake_workspace_refused_limit are left out: they name workspaces and tables, and this server says them to a token for every workspace\n";
+
+/// Whether a request for `/metrics` is told the series that carry a
+/// workspace's or a table's name. On a server with tokens they are for a
+/// token that may ask of every workspace (`"ask": ["*"]`), which is the
+/// one a reader takes for what it says of itself, and whoever runs the
+/// two has it: who sends to one workspace is not told which others send
+/// here, how much, or how often they are refused. Without tokens anyone is
+/// told.
+fn told_of_every_workspace(tokens: Option<&Tokens>, authorization: Option<&[u8]>) -> bool {
+    match tokens {
+        None => true,
+        Some(tokens) => tokens.workspaces(authorization, Right::Ask).is_ok_and(|may_ask_of| may_ask_of.iter().any(|workspace| workspace == "*")),
+    }
+}
+
+/// What `/metrics` answers a request that bore `authorization`: the
+/// server's own sums, which name nothing, to anyone; and each table's
+/// counters and each workspace's refusals to who may be told of every
+/// workspace ([`told_of_every_workspace`]), with [`NAMES_LEFT_OUT`] in
+/// their place otherwise.
+fn metrics_text(shard: &Shard, authorization: Option<&[u8]>) -> String {
+    let mut text = crate::metrics::prometheus(&shard.metrics.snapshot());
+    if told_of_every_workspace(shard.tokens.as_deref(), authorization) {
+        if let Some(tables) = &shard.tables {
+            taken_text(&tables.taken.lock().expect("the tables' counters"), &mut text);
+        }
+        if let Some(limits) = &shard.limited {
+            limits.refused_text(&mut text);
+        }
+    } else {
+        text.push_str(NAMES_LEFT_OUT);
+    }
+    if let Some(seen) = &shard.seen {
+        seen.text(&mut text);
+    }
+    text
+}
+
 /// The request header that names the table a request's rows are for.
 pub const TABLE_HEADER: &str = "siglake-table";
 
@@ -2114,16 +2156,7 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>, sender: Arc<Sender>) 
                 respond(StatusCode::OK, "application/json", body)
             }
             (&Method::GET, "/metrics") => {
-                let mut text = crate::metrics::prometheus(&shard.metrics.snapshot());
-                if let Some(tables) = &shard.tables {
-                    taken_text(&tables.taken.lock().expect("the tables' counters"), &mut text);
-                }
-                if let Some(limits) = &shard.limited {
-                    limits.refused_text(&mut text);
-                }
-                if let Some(seen) = &shard.seen {
-                    seen.text(&mut text);
-                }
+                let text = metrics_text(&shard, req.headers().get(AUTHORIZATION).map(HeaderValue::as_bytes));
                 respond(StatusCode::OK, "text/plain; version=0.0.4", text)
             }
             (&Method::GET, "/heap") => respond(StatusCode::OK, "text/plain", crate::heap::sites(80)),
@@ -2855,6 +2888,61 @@ mod tests {
         drop(shard);
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn with_tokens_metrics_name_workspaces_and_tables_only_to_a_token_for_every_workspace() {
+        let dir = scratch("metrics-tokens");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tokens, limits) = (dir.join("tokens.json"), dir.join("limits.json"));
+        std::fs::write(
+            &tokens,
+            r#"{"tokens": [{"name": "acme", "token": "a-1", "send": ["acme"], "ask": ["acme"]}, {"name": "senders", "token": "s-1", "send": ["*"]}, {"name": "operators", "token": "o-1", "send": ["*"], "ask": ["*"]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(&limits, r#"{"workspaces": {"acme": {"rows_per_second": 100}}}"#).unwrap();
+        for with_tokens in [true, false] {
+            let root = format!("file://{}", dir.join(if with_tokens { "with" } else { "without" }).display());
+            let mut flags = vec!["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables", "--limits", limits.to_str().unwrap()];
+            if with_tokens {
+                flags.extend(["--tokens", tokens.to_str().unwrap()]);
+            }
+            let (_metrics, engine, tables, shard) = begun(&flags);
+            // A thousand rows taken for acme.logs, ten seconds' worth of what acme may send, and a request refused after them.
+            let mut headers = HeaderMap::new();
+            headers.insert(TABLE_HEADER, HeaderValue::from_static("acme.logs"));
+            let named = Named::of(&headers);
+            assert!(may_send(&shard, &named, Signal::Logs).is_ok());
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            assert!(rt.block_on(take(&shard, named.addressed(Signal::Logs), logs(1000), Encoding::Identity, logs(1000))).is_ok());
+            assert!(may_send(&shard, &named, Signal::Logs).is_err());
+            let said = |token: Option<&str>| metrics_text(&shard, token.map(|token| format!("Bearer {token}")).as_deref().map(str::as_bytes));
+            let names = |text: &str| text.contains("siglake_table_records_in{workspace=\"acme\",table=\"logs\"} 1000\n") && text.contains("siglake_workspace_refused_limit{workspace=\"acme\"} 1\n");
+            // The token whoever runs the server has: all of it, and no word of anything left out.
+            let whole = said(Some("o-1"));
+            assert!(names(&whole) && !whole.contains("left out"), "{whole}");
+            let others = [None, Some("a-1"), Some("s-1"), Some("nobody's")];
+            for token in others {
+                let text = said(token);
+                if !with_tokens {
+                    // A server without tokens says all of it to anyone.
+                    assert!(names(&text) && !text.contains("left out"), "{token:?}: {text}");
+                    continue;
+                }
+                // No token, one for a workspace, one that may send to all and ask of none, one the file does not have:
+                // nothing that names a workspace or a table, and one line that says so.
+                assert!(!text.contains("acme") && !text.contains("workspace=") && !text.contains("table="), "{token:?}: {text}");
+                let (comments, series): (Vec<&str>, Vec<&str>) = text.lines().partition(|line| line.starts_with('#'));
+                assert!(!series.iter().any(|line| line.starts_with("siglake_table_") || line.starts_with("siglake_workspace_")), "{token:?}: {text}");
+                assert_eq!(comments.iter().filter(|line| line.contains("left out")).count(), 1, "{token:?}: {text}");
+                // The server's own sums are there, as they are for anyone.
+                assert!(series.iter().any(|line| line.starts_with("siglake_records_in ")) && series.iter().any(|line| line.starts_with("siglake_requests_remembered ")) == whole.contains("siglake_requests_remembered "), "{token:?}: {text}");
+            }
+            drop(shard);
+            tables.unwrap().shutdown().unwrap();
+            engine.shutdown().unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
