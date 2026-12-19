@@ -19,13 +19,29 @@
 //! between.
 //!
 //! [`PacedJoins`] is the rule that sees to both, last of the rules a plan is
-//! made by. What a join hands on is counted as what comes into a plan is
-//! (`CooperativeExec` above it), and the rows a join probes with are handed
-//! to it by [`PacedExec`]: few enough at a time that it is back for more
-//! within [`AIM`], which is learnt from how long it was the last time, and
-//! with the thread given up once a turn has lasted [`TURN`]. Rows and their
-//! order are as they were; only where one batch ends and the next begins is
-//! not.
+//! made by. What a cross join hands on is counted as what comes into a plan
+//! is (`CooperativeExec` above it). The rows a join probes with are handed
+//! to it by [`PacedExec`], and what it hands on is taken by [`TurnExec`]:
+//! between them they know when the join comes to a stop, which is where it
+//! hands rows on or comes back for more, and at a stop the thread is given
+//! up once the turn has lasted [`TURN`]. The join is handed few enough rows
+//! at a time that it goes no longer than [`AIM`] without a stop, which is
+//! learnt from the longest it went the last time. Rows and their order are
+//! as they were; only where one batch ends and the next begins is not.
+//!
+//! So a join that hands rows on as it goes is handed whole batches: it
+//! stops with each batch it hands on. And one that hands nothing on is
+//! handed a row or a few, since with them it stops only when it comes back
+//! for more. That costs it: DataFusion's join by a condition alone sets
+//! each held row against a whole batch in one pass over the batch, but
+//! given fewer than an eleventh of a batch's rows (745 of 8192) it makes
+//! every pair as rows of its own first, at two and a half times the work a
+//! pair where every pair passes and seven and a half times where none does
+//! (measured, 100,000 rows a side). Before the stops were known from above the join,
+//! all the time a join was away with its rows was taken for time without a
+//! stop, and a join whose every pair passes was handed one row at a time:
+//! 11.4 s for what takes 4.6 s. Where a pass of 745 rows would be no long
+//! turn ([`PASS`], by what a row took), that many are handed and not fewer.
 //!
 //! The same rule counts what is handed on by an operator that holds rows
 //! and hands them on once it has them all: a sort, groups, a window. None
@@ -43,9 +59,10 @@
 //! probes. All of these are over rows held in memory, so what questions
 //! may hold bounds them, and a question in one is ended when the step is.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -65,7 +82,8 @@ use datafusion::physical_plan::windows::WindowAggExec;
 use datafusion::physical_plan::{ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, ReplaceChildrenOptions};
 use futures::{Stream, StreamExt};
 
-/// How long a join is to be away with the rows it was handed.
+/// How long a join is to go without a stop with the rows it was handed: a
+/// stop is where it hands rows on or comes back for more.
 pub const AIM: Duration = Duration::from_millis(1);
 
 /// How long a turn lasts before the thread is given up. Short: the threads
@@ -74,8 +92,54 @@ pub const AIM: Duration = Duration::from_millis(1);
 /// either while joins have every thread.
 pub const TURN: Duration = Duration::from_millis(1);
 
-/// The rule: the output counted of each join and of each operator that
-/// hands on rows it holds, and the rows a join probes with paced.
+/// How long a join may go with as many rows as it takes in one pass over
+/// them, where fewer would have it make every pair as rows of its own
+/// first: see the module.
+pub const PASS: Duration = Duration::from_millis(20);
+
+/// What the two ends of a join know between them of one of its partitions:
+/// the stream that hands it the rows it probes with ([`Paced`]) and the
+/// stream that takes what it hands on ([`Turned`]). One task asks both, so
+/// nothing waits for the other here.
+#[derive(Debug)]
+struct Pace {
+    /// When this turn began, as far as is known here.
+    turn: Instant,
+    /// The task has been away since either end was last asked: a turn begins.
+    away: bool,
+    /// When the join last came to a stop: it was handed rows, or it handed
+    /// rows on, or it asked for more.
+    stopped: Instant,
+    /// The longest it has gone without one since it was last handed rows.
+    longest: Duration,
+    /// There is a stream above the join that says when it hands rows on.
+    seen: bool,
+}
+
+impl Pace {
+    fn new(seen: bool) -> Pace {
+        let now = Instant::now();
+        Pace { turn: now, away: true, stopped: now, longest: Duration::ZERO, seen }
+    }
+
+    /// The join has come to a stop.
+    fn stop(&mut self, now: Instant) {
+        self.longest = self.longest.max(now.saturating_duration_since(self.stopped));
+        self.stopped = now;
+    }
+}
+
+/// The [`Pace`] of each partition of one join, for its two ends to find.
+#[derive(Debug, Default)]
+pub struct Paces(Mutex<HashMap<usize, Arc<Mutex<Pace>>>>);
+
+fn held<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The rule: the rows a join probes with paced and its turn ended by the
+/// clock where it hands rows on, and the output counted of a cross join
+/// and of each operator that hands on rows it holds.
 #[derive(Debug, Default)]
 pub struct PacedJoins;
 
@@ -84,7 +148,12 @@ impl PhysicalOptimizerRule for PacedJoins {
         "PacedJoins"
     }
 
-    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+    fn optimize(&self, plan: Arc<dyn ExecutionPlan>, config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
+        // A join by a condition alone sets each held row against the whole of a batch it was handed, in one
+        // pass over the batch, unless the batch has fewer rows than this (745 of 8192): then it makes every
+        // pair as rows of its own first, at two and a half to eight times the work a pair (DataFusion 56,
+        // `NestedLoopJoinStream::process_probe_batch`).
+        let whole_pass = config.execution.batch_size.get() / 11 + 1;
         plan.transform_up(|plan| {
             // The two that work through pairs without handing anything on. Each probes with its second input.
             let probes = plan.is::<NestedLoopJoinExec>() || plan.is::<HashJoinExec>();
@@ -96,15 +165,21 @@ impl PhysicalOptimizerRule for PacedJoins {
             let plan = match probes {
                 true => {
                     let mut inputs: Vec<Arc<dyn ExecutionPlan>> = plan.children().into_iter().cloned().collect();
-                    if inputs.len() == 2 && !inputs[1].is::<PacedExec>() {
-                        let probe = inputs[1].clone();
-                        inputs[1] = Arc::new(PacedExec::new(probe));
+                    // Paced already, by this rule: as it is.
+                    if inputs.len() != 2 || inputs[1].is::<PacedExec>() {
+                        return Ok(Transformed::no(plan));
                     }
-                    plan.replace_children(inputs, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?
+                    let paces = Arc::new(Paces::default());
+                    let floor = if plan.is::<NestedLoopJoinExec>() { whole_pass } else { 1 };
+                    let probe = inputs[1].clone();
+                    inputs[1] = Arc::new(PacedExec::new(probe, paces.clone(), floor));
+                    let plan = plan.replace_children(inputs, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?;
+                    Arc::new(TurnExec::new(plan, paces)) as Arc<dyn ExecutionPlan>
                 }
-                false => plan,
+                // What it hands on is counted as what comes into a plan is.
+                false => Arc::new(CooperativeExec::new(plan)),
             };
-            Ok(Transformed::yes(Arc::new(CooperativeExec::new(plan))))
+            Ok(Transformed::yes(plan))
         })
         .map(|plan| plan.data)
     }
@@ -119,12 +194,16 @@ impl PhysicalOptimizerRule for PacedJoins {
 pub struct PacedExec {
     input: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
+    /// Where the stream above the join says when it hands rows on.
+    paces: Arc<Paces>,
+    /// The fewest rows the join above takes in one pass over them.
+    floor: usize,
 }
 
 impl PacedExec {
-    pub fn new(input: Arc<dyn ExecutionPlan>) -> PacedExec {
+    pub fn new(input: Arc<dyn ExecutionPlan>, paces: Arc<Paces>, floor: usize) -> PacedExec {
         let properties = input.properties().clone();
-        PacedExec { input, properties }
+        PacedExec { input, properties, paces, floor }
     }
 }
 
@@ -157,13 +236,125 @@ impl ExecutionPlan for PacedExec {
 
     fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         match children.pop() {
-            Some(input) if children.is_empty() => Ok(Arc::new(PacedExec::new(input))),
+            Some(input) if children.is_empty() => Ok(Arc::new(PacedExec::new(input, self.paces.clone(), self.floor))),
             _ => Err(datafusion::error::DataFusionError::Internal("PacedExec has one input".to_string())),
         }
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
-        Ok(Box::pin(Paced::new(self.input.execute(partition, context)?)))
+        // The pace the stream above the join made for this partition, or one of this stream's own.
+        let pace = held(&self.paces.0).get(&partition).cloned().unwrap_or_else(|| Arc::new(Mutex::new(Pace::new(false))));
+        Ok(Box::pin(Paced::with(self.input.execute(partition, context)?, pace, self.floor)))
+    }
+}
+
+/// A join whose turn is ended by the clock where it hands rows on, and
+/// which says each time it does: see the module.
+#[derive(Debug)]
+pub struct TurnExec {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+    paces: Arc<Paces>,
+}
+
+impl TurnExec {
+    pub fn new(input: Arc<dyn ExecutionPlan>, paces: Arc<Paces>) -> TurnExec {
+        let properties = input.properties().clone();
+        TurnExec { input, properties, paces }
+    }
+}
+
+impl DisplayAs for TurnExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "TurnExec")
+    }
+}
+
+impl ExecutionPlan for TurnExec {
+    fn name(&self) -> &str {
+        "TurnExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        match children.pop() {
+            Some(input) if children.is_empty() => Ok(Arc::new(TurnExec::new(input, self.paces.clone()))),
+            _ => Err(datafusion::error::DataFusionError::Internal("TurnExec has one input".to_string())),
+        }
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        // Made before the join is asked for its stream, which asks for the stream of the rows it probes with.
+        let pace = Arc::new(Mutex::new(Pace::new(true)));
+        held(&self.paces.0).insert(partition, pace.clone());
+        Ok(Box::pin(Turned { input: self.input.execute(partition, context)?, pace, kept: None }))
+    }
+}
+
+/// The stream of a [`TurnExec`].
+struct Turned {
+    input: SendableRecordBatchStream,
+    pace: Arc<Mutex<Pace>>,
+    /// Rows the join handed on as its turn ended: handed on when the next begins.
+    kept: Option<RecordBatch>,
+}
+
+impl Stream for Turned {
+    type Item = Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let began = Instant::now();
+        {
+            let mut pace = held(&this.pace);
+            if std::mem::take(&mut pace.away) {
+                pace.turn = began;
+            }
+            // What takes the join's rows had the time since it was last here.
+            pace.stopped = began;
+        }
+        if let Some(batch) = this.kept.take() {
+            return Poll::Ready(Some(Ok(batch)));
+        }
+        let handed = this.input.poll_next_unpin(cx);
+        let now = Instant::now();
+        let mut pace = held(&this.pace);
+        pace.stop(now);
+        match handed {
+            Poll::Ready(Some(Ok(batch))) if now.duration_since(pace.turn) >= TURN => {
+                // The thread is given up: the task is asked again after the others that wait.
+                pace.away = true;
+                this.kept = Some(batch);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Pending => {
+                pace.away = true;
+                Poll::Pending
+            }
+            other => other,
+        }
+    }
+}
+
+impl RecordBatchStream for Turned {
+    fn schema(&self) -> SchemaRef {
+        self.input.schema()
     }
 }
 
@@ -180,16 +371,23 @@ pub(crate) struct Paced {
     /// When rows were last handed on and how many, until they are asked
     /// for again.
     handed: Option<(Instant, usize)>,
-    /// When this turn began, as far as is known here.
-    turn: Instant,
-    /// The task has been away since the stream was last asked: a turn begins.
-    away: bool,
+    /// The turn, and when the join last came to a stop.
+    pace: Arc<Mutex<Pace>>,
+    /// The fewest rows the join takes in one pass over them.
+    floor: usize,
+    /// How long the join went with one row, the last time it was learnt.
+    a_row: Option<Duration>,
 }
 
 impl Paced {
+    #[cfg(test)]
     pub(crate) fn new(input: SendableRecordBatchStream) -> Paced {
+        Paced::with(input, Arc::new(Mutex::new(Pace::new(false))), 1)
+    }
+
+    fn with(input: SendableRecordBatchStream, pace: Arc<Mutex<Pace>>, floor: usize) -> Paced {
         // A row at first: nothing is known of the join's other side yet.
-        Paced { input, left: None, rows: 1, most: 0, handed: None, turn: Instant::now(), away: true }
+        Paced { input, left: None, rows: 1, most: 0, handed: None, pace, floor, a_row: None }
     }
 
     /// How many rows are handed on next, when `rows` were to be, `handed`
@@ -223,6 +421,19 @@ impl Paced {
         };
         next.clamp(1, most.max(1))
     }
+
+    /// How many rows are handed on at once, when `rows` were learnt: those,
+    /// or `floor`, as many as the join takes in one pass over them, where
+    /// that is more and by what a row took the last time (`a_row`) would
+    /// take no longer than [`PASS`]. What a row took is of the join making
+    /// every pair as rows, which is the longer way: so this is on the side
+    /// of a short turn.
+    fn at_once(rows: usize, floor: usize, a_row: Option<Duration>) -> usize {
+        match a_row {
+            Some(a_row) if rows < floor && a_row.saturating_mul(floor as u32) <= PASS => floor,
+            _ => rows,
+        }
+    }
 }
 
 impl Stream for Paced {
@@ -231,16 +442,31 @@ impl Stream for Paced {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
         let now = Instant::now();
-        if let Some((at, handed)) = this.handed.take() {
-            this.rows = Paced::learnt(this.rows, handed, now.duration_since(at), this.most);
-        }
-        if std::mem::take(&mut this.away) {
-            this.turn = now;
-        } else if now.duration_since(this.turn) >= TURN {
-            // The thread is given up: the task is asked again after the others that wait.
-            this.away = true;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
+        {
+            let mut pace = held(&this.pace);
+            if let Some((at, handed)) = this.handed.take() {
+                // How long the join went without a stop with them: all the time it had them, unless a stream
+                // above it says when it handed rows on.
+                let took = match pace.seen {
+                    true => {
+                        pace.stop(now);
+                        pace.longest
+                    }
+                    false => now.duration_since(at),
+                };
+                this.rows = Paced::learnt(this.rows, handed, took, this.most);
+                if handed > 0 {
+                    this.a_row = Some(took / handed as u32);
+                }
+            }
+            if std::mem::take(&mut pace.away) {
+                pace.turn = now;
+            } else if now.duration_since(pace.turn) >= TURN {
+                // The thread is given up: the task is asked again after the others that wait.
+                pace.away = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
         }
         let batch = match this.left.take() {
             Some(batch) => batch,
@@ -251,19 +477,24 @@ impl Stream for Paced {
                 }
                 Poll::Ready(other) => return Poll::Ready(other),
                 Poll::Pending => {
-                    this.away = true;
+                    held(&this.pace).away = true;
                     return Poll::Pending;
                 }
             },
         };
-        let batch = match batch.num_rows() > this.rows {
+        let rows = Paced::at_once(this.rows, this.floor, this.a_row);
+        let batch = match batch.num_rows() > rows {
             true => {
-                this.left = Some(batch.slice(this.rows, batch.num_rows() - this.rows));
-                batch.slice(0, this.rows)
+                this.left = Some(batch.slice(rows, batch.num_rows() - rows));
+                batch.slice(0, rows)
             }
             false => batch,
         };
-        this.handed = Some((Instant::now(), batch.num_rows()));
+        let at = Instant::now();
+        this.handed = Some((at, batch.num_rows()));
+        let mut pace = held(&this.pace);
+        pace.stopped = at;
+        pace.longest = Duration::ZERO;
         Poll::Ready(Some(Ok(batch)))
     }
 }
@@ -404,6 +635,91 @@ mod tests {
         assert!(whole_and_slow <= 1, "{whole_and_slow} batches went by whole after the rows turned slow");
     }
 
+    /// Asks `paced` until it ends or has handed on `most` batches, the join's part played by `with`, which is
+    /// given each batch handed on: how many batches went by whole, of `each` rows, and how many rows in all.
+    fn handed_whole(paced: &mut Paced, each: usize, most: usize, mut with: impl FnMut(&RecordBatch)) -> (usize, usize) {
+        let nobody = futures::task::noop_waker();
+        let mut asked = Context::from_waker(&nobody);
+        let (mut whole, mut rows, mut handed) = (0, 0, 0);
+        while handed < most {
+            match Pin::new(&mut *paced).poll_next(&mut asked) {
+                Poll::Ready(Some(batch)) => {
+                    let batch = batch.unwrap();
+                    whole += usize::from(batch.num_rows() == each);
+                    rows += batch.num_rows();
+                    handed += 1;
+                    with(&batch);
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => {}
+            }
+        }
+        (whole, rows)
+    }
+
+    #[test]
+    fn a_join_that_stops_as_it_goes_is_handed_whole_batches_however_long_it_is_away() {
+        let batches = |n: i64| RecordBatchStreamAdapter::new(numbers(0, 1).schema(), futures::stream::iter((0..n).map(|batch| Ok(numbers(batch * 8192, 8192)))));
+        // A join that is away four milliseconds with whatever it is handed, and stops every fifth of one, as one
+        // does that hands rows on: the stream above it says each stop.
+        let pace = Arc::new(Mutex::new(Pace::new(true)));
+        let mut paced = Paced::with(Box::pin(batches(40)), pace.clone(), 1);
+        // In no more than 200 pieces: handed a few rows at a time it would be at it for minutes.
+        let (whole, rows) = handed_whole(&mut paced, 8192, 200, |_| {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_micros(200));
+                held(&pace).stop(Instant::now());
+            }
+        });
+        assert!(whole >= 20, "{whole} of 40 batches went by whole to a join that stops as it goes, and {rows} rows in 200 pieces at the most");
+        assert_eq!(rows, 40 * 8192);
+        // The same join with no word of its stops: all the time it is away is taken for time without one, and
+        // it is handed a few rows at a time. No batch of 8192 takes it less than half of AIM.
+        let mut paced = Paced::new(Box::pin(batches(3)));
+        let (whole, rows) = handed_whole(&mut paced, 8192, usize::MAX, |batch| std::thread::sleep(Duration::from_micros(500) * (1 + batch.num_rows() as u32 / 1024)));
+        assert_eq!((whole, rows), (0, 3 * 8192));
+    }
+
+    #[test]
+    fn rows_short_of_a_pass_are_made_up_to_one_where_that_is_no_long_turn() {
+        let floor = 745;
+        // A row took ten millionths of a second: 745 of them are 7.45 ms, and are handed and not 8.
+        assert_eq!(Paced::at_once(8, floor, Some(Duration::from_micros(10))), floor);
+        assert_eq!(Paced::at_once(1, floor, Some(PASS / floor as u32)), floor);
+        // A row took a tenth of a millisecond: 745 are too long a turn, and what was learnt stands.
+        assert_eq!(Paced::at_once(8, floor, Some(Duration::from_micros(100))), 8);
+        // Nothing is known of a row yet, or more than a pass was learnt, or the join has no such pass (a join by a column).
+        assert_eq!(Paced::at_once(1, floor, None), 1);
+        assert_eq!(Paced::at_once(4096, floor, Some(Duration::from_micros(10))), 4096);
+        assert_eq!(Paced::at_once(8, 1, Some(Duration::from_micros(10))), 8);
+    }
+
+    #[test]
+    fn a_join_that_hands_rows_on_gives_the_thread_up_by_the_clock_and_no_row_is_lost() {
+        let input = RecordBatchStreamAdapter::new(numbers(0, 1).schema(), futures::stream::iter((0..8).map(|batch| Ok(numbers(batch * 100, 100)))));
+        let mut turned = Turned { input: Box::pin(input), pace: Arc::new(Mutex::new(Pace::new(true))), kept: None };
+        let nobody = futures::task::noop_waker();
+        let mut asked = Context::from_waker(&nobody);
+        let (mut next, mut given_up) = (0i64, 0);
+        loop {
+            match Pin::new(&mut turned).poll_next(&mut asked) {
+                Poll::Ready(Some(batch)) => {
+                    for value in batch.unwrap().column(0).as_any().downcast_ref::<Int64Array>().unwrap().values() {
+                        assert_eq!(*value, next);
+                        next += 1;
+                    }
+                    // What takes the rows is as long with them as a turn lasts.
+                    std::thread::sleep(TURN);
+                }
+                Poll::Ready(None) => break,
+                Poll::Pending => given_up += 1,
+            }
+        }
+        assert_eq!(next, 800);
+        // Each batch that came with the turn over was kept until the next turn: every other one, about.
+        assert!((2..=8).contains(&given_up), "the thread was given up {given_up} times over 8 batches");
+    }
+
     fn engine() -> Engine {
         Engine::with_catalog(&[], &Options::default(), None).unwrap()
     }
@@ -419,8 +735,11 @@ mod tests {
             let plan = engine.explain(sql).await.unwrap();
             let lines: Vec<&str> = plan.lines().map(str::trim).collect();
             let at = lines.iter().position(|line| line.starts_with(join)).unwrap_or_else(|| panic!("no {join} in {plan}"));
-            assert!(lines[at - 1].starts_with("CooperativeExec"), "{plan}");
+            // A cross join's output is counted; the two that probe have their turn ended by the clock above them
+            // and the rows they probe with paced below.
+            assert!(lines[at - 1].starts_with(if join == "CrossJoinExec" { "CooperativeExec" } else { "TurnExec" }), "{plan}");
             assert_eq!(lines.iter().filter(|line| line.starts_with("PacedExec")).count(), usize::from(join != "CrossJoinExec"), "{plan}");
+            assert_eq!(lines.iter().filter(|line| line.starts_with("TurnExec")).count(), usize::from(join != "CrossJoinExec"), "{plan}");
             let answer = engine.run(sql).await.unwrap().to_json().unwrap();
             assert!(answer.contains(&format!(r#""n":{n}"#)), "{sql}: {answer}");
         }
@@ -513,7 +832,7 @@ mod tests {
                     assert_eq!(keeps, kept, "{sql}");
                     // The same plan but for what the rule puts in: the join's second input paced, and
                     // what holds rows counted.
-                    let without = |plan: &str| plan.lines().map(str::trim).filter(|line| !line.starts_with("PacedExec") && !line.starts_with("CooperativeExec")).map(str::to_string).collect::<Vec<_>>();
+                    let without = |plan: &str| plan.lines().map(str::trim).filter(|line| !line.starts_with("PacedExec") && !line.starts_with("TurnExec") && !line.starts_with("CooperativeExec")).map(str::to_string).collect::<Vec<_>>();
                     assert!(plan.contains(join) && plan.lines().filter(|line| line.trim().starts_with("PacedExec")).count() == 1 && !plain.contains("PacedExec"), "{sql}:\n{plan}\n{plain}");
                     assert_eq!(without(&plan), without(&plain), "{sql}");
                     assert!(rows.num_rows() > 0 && (!counted || rows.num_rows() == pairs), "{sql}: {} rows", rows.num_rows());
