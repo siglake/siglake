@@ -6,7 +6,7 @@
 # itself. Run ON a node with the test catalog (/data/pg/url). <label> is the
 # workspace (a namespace): lower-case letters, digits, _.
 #
-# `siglake make-workspace` makes the tables; SPANS spans (two million) are
+# `siglake create-workspace` makes the tables; SPANS spans (two million) are
 # made by gen-traces and sent by the load generator. Then
 # scripts/reader_limits_check.py, each part with a reader of its own:
 #
@@ -53,7 +53,7 @@ pg_ctl -D /data/pg/data status > /dev/null 2>&1 || bash scripts/pg_up.sh | tail 
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 mkdir -p "$R" /data/payloads "$W" "/data/wal-$L"
 [ -s "$PT" ] || "$S" gen-traces --out "$PT" --spans "$SPANS" --encoding zstd --summary "${PT%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
-"$S" make-workspace "$L" --tables-root "$T" | tr '\n' ' ' | cut -c1-400; echo
+"$S" create-workspace "$L" --tables-root "$T" | tr '\n' ' ' | cut -c1-400; echo
 "$S" ingest --listen 127.0.0.1:4334 --sink null --tables-root "$T" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > "$W/server.log" 2>&1 &
 SPID=$!
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4334/healthz && break; sleep 0.1; done
