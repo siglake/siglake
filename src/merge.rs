@@ -2423,6 +2423,29 @@ struct Again {
 /// writing again, to write as its copy: past it the row group has none.
 const COPY_HELD_MOST: u64 = 256 << 20;
 
+/// The most of them it keeps of a row group in which no value has been
+/// long so far: past it the row group has no copy, whatever comes after.
+/// Such a row group is not one of long values: for its rows to be due a
+/// copy still, three times as many bytes of long values would have to
+/// follow as it holds of short ones. And a table of short attributes whose
+/// files have the copy's column, since one file of long values was merged
+/// into them, would else hold every row group it writes again a second
+/// time, to the end of each. Measured on rows of thirty-two short
+/// attributes, 400 MiB of them to a row group: kept to this much, a merge
+/// had the memory of one that keeps nothing (0.29 GiB resident at the
+/// most); to 128 MiB, 0.41 GiB, and to 256 MiB, 0.57.
+const NO_LONG_HELD_MOST: u64 = 32 << 20;
+
+impl Again {
+    /// Whether the copy of the row group can be kept still when rows that
+    /// hold `held` are put to it. Once it cannot, nothing more is worked
+    /// out for the row group ([`Copies::read`]).
+    fn keeps(&self, held: &crate::batch::Held) -> bool {
+        let short = self.held.short_bytes + held.short_bytes;
+        short <= COPY_HELD_MOST && (self.held.long + held.long > 0 || short <= NO_LONG_HELD_MOST)
+    }
+}
+
 impl Copies {
     /// For a file with the leaf columns of `written`, which was given the
     /// copy's column for the asking (`with_copy`) or has what its sources
@@ -2479,43 +2502,46 @@ impl Copies {
         let open = self.open.get_or_insert_with(|| Again { rows: Vec::new(), copies: Some(Vec::new()), long_keys: Default::default(), held: Default::default() });
         open.rows.push(rows.num_rows());
         // A process told to make no copies makes none of the rows it
-        // writes again: they are counted, for the entries without a value
-        // that stand where their copy would.
+        // writes again. And once the copy of a row group cannot be kept,
+        // nothing more is worked out for it: its rows are counted, for the
+        // entries without a value that stand where their copy would.
         if !self.made {
             open.copies = None;
+        }
+        if open.copies.is_none() {
             return;
         }
+        let counted = rows.column_by_name(own).and_then(|map| map.as_map_opt()).and_then(|map| Some((map, crate::batch::Held::of(map)?)));
+        let Some((map, held)) = counted.filter(|(_, held)| open.keeps(held)) else {
+            open.copies = None;
+            return;
+        };
         if self.leaves.is_empty() {
             // The file has no column for a copy: what is kept is whether
             // the rows are due one, which mostly the lengths of their
             // values tell at once.
-            let counted = rows.column_by_name(own).and_then(|map| map.as_map_opt()).and_then(|map| Some((map, crate::batch::Held::of(map)?)));
-            open.copies = match (open.copies.take(), counted) {
-                (Some(none), Some((map, held))) => {
-                    if held.long > 0 {
-                        crate::batch::long_keys(map, &mut open.long_keys);
-                    }
-                    open.held.and(&held);
-                    Some(none)
-                }
-                _ => None,
-            };
+            if held.long > 0 {
+                crate::batch::long_keys(map, &mut open.long_keys);
+            }
+            open.held.and(&held);
             return;
         }
-        let made = schema.column_with_name(&crate::batch::short_name(own)).zip(rows.column_by_name(own).and_then(|map| map.as_map_opt())).and_then(|((_, field), map)| {
-            let held = crate::batch::Held::of(map)?;
-            let (copy, long_keys) = crate::batch::short_made(field, map, &held)?;
-            Some((copy, long_keys, held))
+        // Rows none of whose values is long have all of their map for a
+        // copy: it is held as it was read, and nothing is made of it.
+        let made = schema.column_with_name(&crate::batch::short_name(own)).and_then(|(_, field)| match held.long {
+            0 => crate::batch::short_whole(field, map).map(|copy| (copy, Vec::new())),
+            _ => crate::batch::short_made(field, map, &held),
         });
-        open.copies = match (open.copies.take(), made) {
-            (Some(mut copies), Some((copy, long_keys, held))) if open.held.short_bytes + held.short_bytes <= COPY_HELD_MOST => {
-                copies.push(Arc::new(copy));
+        match made {
+            Some((copy, long_keys)) => {
+                if let Some(copies) = open.copies.as_mut() {
+                    copies.push(Arc::new(copy));
+                }
                 open.long_keys.extend(long_keys);
                 open.held.and(&held);
-                Some(copies)
             }
-            _ => None,
-        };
+            None => open.copies = None,
+        }
     }
 
     /// The row group being written again ends. In a file with the copy's
@@ -5291,6 +5317,101 @@ mod tests {
         }
         // And this process, which was told nothing, makes them.
         assert_eq!(Copying::told(), Copying::Found);
+    }
+
+    /// A row group written again of which nothing has been long so far
+    /// is held for a copy up to a bound far under the one of a row group
+    /// of long values, and past either nothing more is worked out for it:
+    /// its rows are given no copy.
+    #[test]
+    fn a_row_group_without_a_long_value_is_not_held_for_a_copy_past_a_bound() {
+        use crate::batch::Held;
+        let rows = |long: usize, short_bytes: u64| Held { long, short_bytes, all_bytes: short_bytes + long as u64 * 1000 };
+        let open = |long: usize, short_bytes: u64| Again { rows: Vec::new(), copies: Some(Vec::new()), long_keys: Default::default(), held: rows(long, short_bytes) };
+        // Nothing long yet: held to the bound and no further.
+        assert!(open(0, 0).keeps(&rows(0, NO_LONG_HELD_MOST)) && !open(0, 1).keeps(&rows(0, NO_LONG_HELD_MOST)));
+        assert!(open(0, NO_LONG_HELD_MOST - 10).keeps(&rows(0, 10)) && !open(0, NO_LONG_HELD_MOST - 10).keeps(&rows(0, 11)));
+        // A long value, before or now: held to the bound of any copy.
+        assert!(open(1, NO_LONG_HELD_MOST).keeps(&rows(0, 1 << 20)) && open(0, NO_LONG_HELD_MOST - 10).keeps(&rows(1, 1 << 20)));
+        assert!(open(1, COPY_HELD_MOST - 10).keeps(&rows(0, 10)) && !open(1, COPY_HELD_MOST - 10).keeps(&rows(3, 11)));
+        const { assert!(NO_LONG_HELD_MOST * 4 <= COPY_HELD_MOST) };
+
+        // Of rows with nothing long, in a file that has the copy's column
+        // of one source: a row group under the bound has no copy, since
+        // nothing in it is long, and its rows have their map whole.
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let plain = |first: usize| with_own(&batch(first, 3000), |row| vec![("model", format!("m{}", row % 3)), ("tool", format!("t{}", row % 5)), ("path", format!("/orders/{}", (first + row) % 97))]);
+        let batches = [plain(0), long_batch(3000, 3000, "prompt"), plain(6000)];
+        let sources = [source_as(&batches[0], set, 1000, true), source_as(&batches[1], set, 3000, true), source_as(&batches[2], set, 1000, true)];
+        let (data, footer) = spliced_as(&sources, Together::by_rows(2000, 3000), Copying::Found).unwrap();
+        let merged = read_all(&data);
+        assert_eq!(entries_of(&merged, col::LOG_ATTRIBUTES), entries_of(&arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap(), col::LOG_ATTRIBUTES));
+        let said = crate::parquet_out::short_footer(&footer).unwrap().maps.remove(col::LOG_ATTRIBUTES).unwrap();
+        assert_eq!(said.row_groups.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, false]);
+        let kept = entries_of(&merged, SHORT);
+        assert!(kept[..3000].iter().chain(&kept[6000..]).all(|row| row.is_empty()) && kept[3000..6000].iter().all(|row| row.len() >= 2));
+
+        // Past the bound nothing more is held or counted of a row group
+        // with nothing long: its rows alone, for the entries without a
+        // value that stand where a copy would.
+        let long_rows = read_all(&sources[1].data);
+        assert!(long_rows.column_by_name(SHORT).is_some());
+        let wide = with_own(&long_rows, |row| ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate().map(|(k, key)| (*key, format!("{:0250}", row + k))).collect());
+        let each = Held::of(wide.column_by_name(col::LOG_ATTRIBUTES).unwrap().as_map()).unwrap();
+        assert_eq!((each.long, each.short_bytes), (0, 3000 * 8 * 251));
+        let fit = (NO_LONG_HELD_MOST / each.short_bytes) as usize;
+        let copies = |leaves: Vec<usize>, made: bool| Copies { own: Some(col::LOG_ATTRIBUTES), wants: leaves.is_empty() && made, leaves, sources: Vec::new(), long_keys: Vec::new(), row_groups: Vec::new(), open: None, made };
+        let mut short = copies(vec![0, 1], true);
+        for read in 1..=fit + 3 {
+            short.read(&wide);
+            let open = short.open.as_ref().unwrap();
+            assert_eq!((open.rows.len(), open.copies.as_ref().map(Vec::len), open.held.short_bytes), (read, (read <= fit).then_some(read), read.min(fit) as u64 * each.short_bytes));
+        }
+        // With a long value among the first rows it is held on.
+        let mut long = copies(vec![0, 1], true);
+        long.read(&long_rows);
+        for _ in 0..fit + 3 {
+            long.read(&wide);
+        }
+        assert_eq!(long.open.as_ref().unwrap().copies.as_ref().map(Vec::len), Some(fit + 4));
+        // A process told to make none holds none from the first.
+        let mut none = copies(vec![0, 1], false);
+        none.read(&long_rows);
+        none.read(&long_rows);
+        let open = none.open.as_ref().unwrap();
+        assert_eq!((open.rows.len(), open.copies.is_none(), open.held), (2, true, Held::default()));
+        // In a file without the copy's column the rows are counted the
+        // same way, so that no merge is made again for a row group that
+        // would be given no copy: one left at the bound does not stop
+        // it, whatever comes after, and one of long values does.
+        let (mut left, mut due) = (copies(Vec::new(), true), copies(Vec::new(), true));
+        for _ in 0..fit + 1 {
+            left.read(&wide);
+        }
+        left.read(&long_rows);
+        assert!(left.end(&wide.schema(), &mut Vec::new()).is_ok() && left.row_groups == [None]);
+        due.read(&long_rows);
+        assert!(due.end(&wide.schema(), &mut Vec::new()).is_err_and(|err| err.downcast_ref::<WantsCopy>().is_some()));
+
+        // The copy of rows with nothing long is their map as it was read,
+        // under the copy's names: what is made of it entry by entry.
+        let map = batches[0].column_by_name(col::LOG_ATTRIBUTES).unwrap().as_map();
+        let field = crate::batch::short_field(batches[0].schema().field_with_name(col::LOG_ATTRIBUTES).unwrap()).unwrap();
+        let held = Held::of(map).unwrap();
+        assert_eq!(held.long, 0);
+        let (whole, (made, long_keys)) = (crate::batch::short_whole(&field, map).unwrap(), crate::batch::short_made(&field, map, &held).unwrap());
+        assert!(long_keys.is_empty());
+        assert_eq!(arrow::array::Array::data_type(&whole), arrow::array::Array::data_type(&made));
+        assert_eq!(arrow::array::Array::to_data(&whole), arrow::array::Array::to_data(&made));
+        // And of a part of the rows, which begins past the first entry.
+        let part = map.slice(1000, 500);
+        let (whole, (made, _)) = (crate::batch::short_whole(&field, &part).unwrap(), crate::batch::short_made(&field, &part, &Held::of(&part).unwrap()).unwrap());
+        let entries = |copy: &arrow::array::MapArray| -> Vec<Vec<(String, String)>> {
+            let (keys, values) = (copy.keys().as_string::<i32>(), copy.values().as_string::<i32>());
+            copy.value_offsets().windows(2).map(|row| (row[0] as usize..row[1] as usize).map(|entry| (keys.value(entry).to_string(), values.value(entry).to_string())).collect()).collect()
+        };
+        assert_eq!(entries(&whole), entries(&made));
+        assert_eq!(entries(&whole).len(), 500);
     }
 
     /// Merges of old files under way at once: one, and one more for every

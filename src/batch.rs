@@ -606,6 +606,19 @@ pub(crate) fn short_copies_off(said: Option<&str>) -> bool {
     said.map(str::trim) == Some("off")
 }
 
+/// `map`, none of whose values is long, as a column of `field`, the
+/// copy's own: the copy of such rows is all of their map, and this is the
+/// map as it is held, under the copy's names, with nothing copied. None
+/// for a map that is not of plain strings.
+pub(crate) fn short_whole(field: &Field, map: &MapArray) -> Option<MapArray> {
+    use arrow::array::AsArray;
+    let (keys, values) = (map.keys().as_string_opt::<i32>()?, map.values().as_string_opt::<i32>()?);
+    let DataType::Map(entries, sorted) = field.data_type() else { return None };
+    let DataType::Struct(parts) = entries.data_type() else { return None };
+    let held = StructArray::try_new(parts.clone(), vec![Arc::new(keys.clone()) as ArrayRef, Arc::new(values.clone()) as ArrayRef], None).ok()?;
+    MapArray::try_new(entries.clone(), map.offsets().clone(), held, None, *sorted).ok()
+}
+
 /// Whether a value of `map` is long: None for a map that is not of plain
 /// strings. Mostly none is, and a writer asks it of every file it writes,
 /// so nothing but the lengths of the values is looked at, in one pass.
