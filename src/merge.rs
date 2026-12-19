@@ -1722,6 +1722,12 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     // The index, on a thread of its own while the rows go by: read from its
     // sources as their terms are walked, and sent as it is written.
     let indexed = indexes.is_some();
+    // Set when the rows are found due a copy the file has no column for
+    // ([`WantsCopy`]): the merge is to be made again, and its index, which
+    // is merged beside the rows, stops at what it writes next. Nothing
+    // else sets it, and a merge that is not made again is not stopped.
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let index_stopped = stopped.clone();
     let (index_tx, index_rx) = mpsc::channel::<Bytes>(1);
     let (of_store, runtime, index_upload_bytes, step, scratch) = (store.clone(), tokio::runtime::Handle::current(), how.index_upload_bytes, how.index_step_bytes, how.scratch);
     let indexing = tokio::task::spawn_blocking(move || -> Result<(Option<SentFile>, u64)> {
@@ -1729,7 +1735,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         let sent = match &indexes {
             Some(indexes) => {
                 let heads = indexes.iter().map(|(at, rows)| Head::of(at, *rows, &of_store, &runtime, step)).collect::<Result<Vec<_>>>()?;
-                Some(send_merged_index(&heads, shape, Box::new(Ending(PartSink::new(index_upload_bytes, index_tx))), scratch)?)
+                Some(send_merged_index(&heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx)), stopped: index_stopped }), scratch)?)
             }
             None => None,
         };
@@ -1763,7 +1769,11 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         let mut sink = PartSink::new(upload_bytes, part_tx);
         let footers: Vec<&ParquetMetaData> = footers.iter().collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let (metadata, again_rows) = splice_into(&mut sink, &footers, &paths, shape, together, copying, &mut window_of)?;
+        let spliced = splice_into(&mut sink, &footers, &paths, shape, together, copying, &mut window_of);
+        if matches!(&spliced, Err(err) if err.downcast_ref::<WantsCopy>().is_some()) {
+            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (metadata, again_rows) = spliced?;
         sink.finish()?;
         Ok((metadata, sink.written, again_rows))
     });
@@ -2370,18 +2380,16 @@ impl std::fmt::Display for WantsCopy {
 
 impl std::error::Error for WantsCopy {}
 
-/// Whether the sources' footers tell that rows to be written again are to
-/// have a copy of their short attributes: a row group among them whose
+/// Whether the sources' footers tell that rows to be written again may be
+/// due a copy of their short attributes: a row group among them whose
 /// map's values take [`TOLD_VALUE_BYTES`] bytes an entry or more as they
 /// are stored, before compression. A footer counts no lengths of a map's
 /// values, of which no statistics are kept, so this is a likelihood and no
-/// proof: values stored once in a dictionary take fewer bytes than their
-/// lengths, never more, and with so many bytes an entry the short entries
-/// are a quarter of the map only under keys far longer than keys are. A
-/// file given the copy's column for it whose rows turn out to be due none
-/// has the column without an entry, and is read as a file without one.
-/// Rows that are due a copy by less are found when they are read
-/// ([`WantsCopy`]).
+/// proof, and it is told readily: a file given the copy's column whose
+/// rows turn out to be due none has the column without an entry, two
+/// column chunks a row group that hold nothing, and is read as a file
+/// without one; a file not given it whose rows turn out to be due one is
+/// found when they are read ([`WantsCopy`]), and the merge is made again.
 fn copy_told(footers: &[&ParquetMetaData], shape: Shape, again: &[bool]) -> bool {
     let Some(own) = crate::batch::own_attributes(shape) else { return false };
     let mut i = 0;
@@ -2400,10 +2408,14 @@ fn copy_told(footers: &[&ParquetMetaData], shape: Shape, again: &[bool]) -> bool
     false
 }
 
-/// See [`copy_told`]: eight times the length from which a value is long,
-/// which leaves the short entries a quarter of the map only where the keys
-/// are longer than 340 bytes each.
-const TOLD_VALUE_BYTES: i64 = 8 * crate::batch::LONG_VALUE as i64;
+/// See [`copy_told`]: half the length from which a value is long, the
+/// least the values of a map can come to on average that has one long
+/// value and one entry beside it. Rows are due a copy under it only where
+/// each long value has several entries of a few bytes beside it, and are
+/// then found when they are read. Eight times the length, as it was, left
+/// a span of one prompt of 20 kB among 24 short attributes untold, at 820
+/// bytes a value, of which the short ones are a twentieth.
+const TOLD_VALUE_BYTES: i64 = crate::batch::LONG_VALUE as i64 / 2;
 
 /// The copy of a row group being written again, kept until the row group
 /// ends, when it is known whether its rows are to have one.
@@ -3443,6 +3455,36 @@ fn merge_terms<'a>(heads: &'a [Head<'a>], builder: &mut Seg3Builder, carried_byt
         builder.term(&term, count, &postings, held)?;
     }
     Ok(())
+}
+
+/// A writer that takes nothing more once `stopped` is set: what the index
+/// of a merge is written through, so that a merge whose rows stop it to be
+/// made again ([`WantsCopy`]) does not merge and send the rest of an index
+/// that is thrown away.
+struct Stopping<W> {
+    to: W,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<W: Write> Stopping<W> {
+    fn check(&self) -> std::io::Result<()> {
+        match self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(std::io::Error::other("the merge is being made again")),
+            false => Ok(()),
+        }
+    }
+}
+
+impl<W: Write> Write for Stopping<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.to.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.check()?;
+        self.to.flush()
+    }
 }
 
 /// A [`PartSink`] that hands on what is left when it is flushed: for a
@@ -5191,9 +5233,19 @@ mod tests {
     fn rows_of_files_without_a_copy_are_given_one_when_they_are_written_again() {
         let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
         let again = Together::by_rows(2000, 3000);
-        // Values of 420 bytes beside short ones, and of 9,000.
+        // One value of 300 bytes beside six of a letter or two, which no
+        // footer tells of, and values of 9,000 beside two short ones,
+        // which their footers tell of. So does the footer of spans of one
+        // prompt of 20 kB among 24 short attributes each.
         let longer = |first: usize| with_own(&batch(first, 3000), |row| vec![("model", format!("m{}", row % 3)), ("prompt", noise(first + row, 9000)), ("tool", format!("t{}", row % 5))]);
-        for (told, batches) in [(false, [long_batch(0, 3000, "prompt"), long_batch(3000, 3000, "prompt")]), (true, [longer(0), longer(3000)])] {
+        let prompted = with_own(&batch(0, 300), |row| {
+            let mut entries = vec![("gen_ai.prompt", noise(row, 20_000))];
+            entries.extend(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x"].map(|key| (key, format!("value-{}", row % 9))));
+            entries
+        });
+        let prompted = footer_of(&source_as(&prompted, set, 100, false).data, "").unwrap();
+        assert!(copy_told(&[&prompted], Shape::Otel, &[true; 3]) && !copy_told(&[&prompted], Shape::Otel, &[false; 3]));
+        for (told, batches) in [(false, [brief_batch(0, 3000), brief_batch(3000, 3000)]), (true, [longer(0), longer(3000)])] {
             let sources = [source_as(&batches[0], set, 1000, false), source_as(&batches[1], set, 1000, false)];
             let footers: Vec<ParquetMetaData> = sources.iter().map(|source| footer_of(&source.data, "").unwrap()).collect();
             let footers: Vec<&ParquetMetaData> = footers.iter().collect();
@@ -5412,6 +5464,23 @@ mod tests {
         };
         assert_eq!(entries(&whole), entries(&made));
         assert_eq!(entries(&whole).len(), 500);
+    }
+
+    /// The index of a merge is written through what stops it: nothing
+    /// more is taken once the merge is to be made again, and what was
+    /// taken before went where it was to go.
+    #[test]
+    fn the_index_of_a_merge_that_is_made_again_takes_nothing_more() {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut to = Stopping { to: Vec::new(), stopped: stopped.clone() };
+        to.write_all(b"PFA1").unwrap();
+        to.flush().unwrap();
+        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Not as a write that was interrupted, which is tried again.
+        let refused = to.write_all(b"more").unwrap_err();
+        assert!(refused.kind() != std::io::ErrorKind::Interrupted && refused.to_string().contains("made again"));
+        assert!(to.flush().is_err());
+        assert_eq!(to.to, b"PFA1");
     }
 
     /// Merges of old files under way at once: one, and one more for every
