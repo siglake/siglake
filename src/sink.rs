@@ -334,6 +334,11 @@ struct Name {
     /// The version the name was said to be left behind at, when a wait for
     /// it ran out: so that it is said once.
     said_left: Option<u64>,
+    /// Whoever holds the handle has found the name other than the handle
+    /// knows it ([`Store::look_again`]): the next go at it asks first what
+    /// is there. Kept here and not with what is known of the name, which
+    /// a go under way holds for as long as the store takes to answer.
+    look: bool,
 }
 
 /// What a handle knows of such a name.
@@ -699,6 +704,10 @@ impl Rewrites {
     /// within `answer` or by `until`. How the go ended is kept with what is
     /// known of the name: see [`Failing`].
     async fn send(&self, store: &Store, key: &StorePath, asked: &Asked, known: &mut Known, answer: Option<Duration>, until: Option<Moment>) -> object_store::Result<()> {
+        // Asked to look again since the last go: this one asks first what is there.
+        if self.names.lock().expect("the names written again").get_mut(key).is_some_and(|name| std::mem::take(&mut name.look)) {
+            known.look = true;
+        }
         let went = self.go(store, key, asked, known, answer, until).await;
         match &went {
             Ok(()) => known.failing = None,
@@ -1158,12 +1167,24 @@ impl Store {
     /// found it other than as the handle last wrote it, taken away or
     /// written over on no condition. The next write of it asks first what
     /// is there, and is sent where the handle's own word, that it wrote
-    /// this version, would have had nothing sent.
+    /// this version, would have had nothing sent. It waits for nothing: a
+    /// go at the name that is under way is not waited for, and the next
+    /// one looks.
     pub async fn look_again(&self, key: &StorePath) {
         if let Some(again) = &self.again {
-            let gate = again.names.lock().expect("the names written again").entry(key.clone()).or_default().gate.clone();
-            gate.lock().await.look = true;
+            again.names.lock().expect("the names written again").entry(key.clone()).or_default().look = true;
         }
+    }
+
+    /// The newest version of the table that a write of `key` by this
+    /// handle, put off, is still to be sent for or is being sent for now,
+    /// with a task there to send it: what the name is to hold when this
+    /// handle's own writes have gone. `None` where nothing of this
+    /// handle's is on its way to the name.
+    pub fn rewrite_on_its_way(&self, key: &StorePath) -> Option<u64> {
+        let names = self.again.as_ref()?.names.lock().expect("the names written again");
+        let name = names.get(key).filter(|name| name.writer)?;
+        name.waiting.as_ref().map(|owed| owed.asked.version.of).max(name.in_hand)
     }
 
     /// `version` of the table has no object under a name that every commit
@@ -1191,7 +1212,11 @@ impl Rewrites {
     /// a write of a name only so often.
     async fn ask(self: &Arc<Self>, store: &Store, key: &StorePath, asked: Asked) -> object_store::Result<()> {
         let again = self;
-        let gate = again.names.lock().expect("the names written again").entry(key.clone()).or_default().gate.clone();
+        let (gate, look) = {
+            let mut names = again.names.lock().expect("the names written again");
+            let name = names.entry(key.clone()).or_default();
+            (name.gate.clone(), name.look)
+        };
         if again.waits {
             // Waited for, on the same condition: the client sends again
             // what is refused for there being too many, and what another's
@@ -1210,7 +1235,7 @@ impl Rewrites {
             }
             return went;
         }
-        let free = gate.try_lock().ok().filter(|known| !known.look && known.last.is_none_or(|at| at.elapsed() >= REWRITES_APART));
+        let free = gate.try_lock().ok().filter(|known| !look && !known.look && known.last.is_none_or(|at| at.elapsed() >= REWRITES_APART));
         let Some(mut known) = free else {
             again.put_off(store, key, asked, false);
             return Ok(());
@@ -3118,6 +3143,33 @@ mod tests {
         });
         assert_eq!(runtime.block_on(held(&over, &key)), Some(3));
         assert!(store.again.as_ref().unwrap().names.lock().unwrap()[&key].waiting.is_none());
+    }
+
+    /// To have a name looked at again waits for nothing. A go at the name
+    /// may be under way, for as long as the store takes to answer, and
+    /// whoever asks is closing a table. The go after it does the looking.
+    #[tokio::test(start_paused = true)]
+    async fn to_have_a_name_looked_at_again_waits_for_no_go_at_it() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key) = (handle(&by), hint());
+        by.get_ms.store(1500, Relaxed);
+        write(&store, &key, 1).await.unwrap();
+        // The task has the name, and waits for the store to say what it holds.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let began = Moment::now();
+        store.look_again(&key).await;
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        settling(async {}).await;
+        assert_eq!(held(&over, &key).await, Some(1));
+        // Put back behind the handle, which would say it has written version 1.
+        by.get_ms.store(0, Relaxed);
+        over.put(&key, PutPayload::from(Bytes::from_static(b"0"))).await.unwrap();
+        apart().await;
+        write(&store, &key, 1).await.unwrap();
+        settling(async {}).await;
+        assert_eq!(held(&over, &key).await, Some(1));
     }
 
     #[test]

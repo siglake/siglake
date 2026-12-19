@@ -2501,6 +2501,12 @@ impl Table {
             self.publish().await;
             return Ok(true);
         }
+        // This handle's own write of this version, put off, is still to
+        // go: the name is judged when it has gone, which whoever closes
+        // the table waits for, and is not written a second time meanwhile.
+        if self.store.rewrite_on_its_way(&key).is_some_and(|version| version >= self.state.version) {
+            return Ok(false);
+        }
         let current = get(&self.store, &key).await?;
         let as_it_should_be = match &current {
             Some(bytes) if !no_list(bytes) => FileList::decode(bytes).ok().is_some_and(|list| readable(list.format) && list.version == self.state.version),
@@ -4248,6 +4254,34 @@ mod tests {
         assert!(opened.republish().await.unwrap());
         assert_eq!(read_hint(&store).await.unwrap(), Some(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A close that comes straight after a commit finds the list's name
+    /// as the commit before left it: this handle's own write of it was
+    /// put off, too soon after the last, and is still to go. The name is
+    /// not taken to be behind for that, nor written a second time.
+    #[test]
+    fn a_close_does_not_write_again_what_its_own_handle_is_still_to_send() {
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let over: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            let store = Store::putting_off(over.clone());
+            let plain = Store { again: None, ..store.clone() };
+            let key = current_list_key(&plain);
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            let says = || async { get(&plain, &key).await.unwrap().as_deref().and_then(list_version) };
+            assert_eq!(says().await, Some(1));
+            table.append(&[file(1)], None).await.unwrap();
+            assert_eq!(says().await, Some(1));
+            let before = crate::sink::rewrites_counted();
+            assert!(!table.republish().await.unwrap());
+            assert_eq!(crate::sink::rewrites_counted(), before);
+            crate::sink::rewrites_settled().await;
+            assert_eq!(says().await, Some(2));
+            assert!(!table.republish().await.unwrap());
+        });
     }
 
     /// Where a close writes the list's name again it writes the hint
