@@ -134,7 +134,7 @@ impl NewestFirst {
 /// comes before another by one of them does not come after it by the
 /// other, and what cannot hold the rows a sort by one keeps cannot hold
 /// those a sort by the other keeps.
-fn is_a_time(name: &str) -> bool {
+pub(crate) fn is_a_time(name: &str) -> bool {
     name == col::TIMESTAMP || name == col::TIMESTAMP_NS
 }
 

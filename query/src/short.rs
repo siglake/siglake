@@ -452,7 +452,7 @@ impl PageIndexProvider for Swapped {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use arrow::array::{AsArray, RecordBatch};
@@ -467,7 +467,7 @@ mod tests {
     use crate::{Engine, Options};
 
     /// Text of `len` letters that says nothing twice, as a long value is.
-    fn noise(seed: usize, len: usize) -> String {
+    pub(crate) fn noise(seed: usize, len: usize) -> String {
         let mut x = (seed as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut text = String::with_capacity(len + 16);
         while text.len() < len {
@@ -492,7 +492,7 @@ mod tests {
     /// otherwise given the map between them in the same request
     /// ([`crate::store::READ_BYTES`]), and nothing could be told from the
     /// bytes it read.
-    fn records(first: usize, rows: usize, long: &str) -> RecordBatch {
+    pub(crate) fn records(first: usize, rows: usize, long: &str) -> RecordBatch {
         const LONG: usize = 2_400;
         let mut b = LogBatchBuilder::new();
         for i in first..first + rows {
@@ -526,7 +526,7 @@ mod tests {
     }
 
     /// An empty table of logs under `dir`: where it is, and what writes it.
-    async fn made(dir: &std::path::Path, name: &str) -> (String, Store, Table) {
+    pub(crate) async fn made(dir: &std::path::Path, name: &str) -> (String, Store, Table) {
         made_of(dir, name, Shape::Otel).await
     }
 
@@ -552,7 +552,7 @@ mod tests {
     }
 
     /// The same, in the row groups and pages `how` says.
-    async fn put_as(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, shape: Shape, copies: bool, how: &ParquetOptions) {
+    pub(crate) async fn put_as(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, shape: Shape, copies: bool, how: &ParquetOptions) {
         let set: IndexSet = "time-buckets,group-counts,seg3,positions,fields,minutes".parse().unwrap();
         let built = siglake::index::build(rows, shape, &set, how.row_group_rows, &mut Scratch::default()).unwrap();
         let props = writer_properties(how, shape).unwrap();
@@ -594,7 +594,7 @@ mod tests {
 
     /// The rows that answer `sql` from a reader of `options` that has
     /// read nothing yet, and what it says answering took.
-    async fn asked_with(location: &str, name: &str, sql: &str, options: &Options) -> (String, serde_json::Value) {
+    pub(crate) async fn asked_with(location: &str, name: &str, sql: &str, options: &Options) -> (String, serde_json::Value) {
         let engine = Engine::with_catalog(&[(name.to_string(), location.to_string())], options, None).unwrap();
         // The table's own files first, which every question reads.
         engine.run(&format!("select count(*) from {name}")).await.unwrap();

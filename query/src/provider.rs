@@ -739,7 +739,14 @@ impl LogsTable {
             let meta = ObjectMeta { location: unit.file.key.clone(), last_modified: Default::default(), size: unit.file.size, e_tag: None, version: None };
             let mut plan = ParquetAccessPlan::new_none(unit.row_groups);
             plan.set(unit.row_group, unit.access);
-            groups[i % n_groups].push(PartitionedFile::new_from_meta(meta).with_extension(plan));
+            let file = PartitionedFile::new_from_meta(meta).with_extension(plan);
+            // With its times beside it where they are known: a sort that
+            // keeps a few rows by time has them read in that order
+            // ([`crate::soon`]).
+            groups[i % n_groups].push(match unit.times {
+                Some((first, last)) => file.with_extension(Times { first, last }),
+                None => file,
+            });
         }
         // What reading a row group holds is told from the columns read: the
         // ones wanted and the ones the predicate looks at.
@@ -1296,6 +1303,15 @@ impl Tally for MinuteTally {
         }
         Ok(())
     }
+}
+
+/// Between which times a row group's rows lie, both included, in the time
+/// column's own unit: beside each row group a scan is given, where its
+/// file's footer says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Times {
+    pub first: i64,
+    pub last: i64,
 }
 
 /// One row group of a data file, and what to read of it.
