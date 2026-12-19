@@ -20,7 +20,6 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::ScalarValue;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
@@ -31,8 +30,19 @@ use datafusion::error::Result;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, StandardWindowExpr, WindowAggExec};
+use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::file::metadata::page_index::PageIndexProvider;
 use parquet::file::metadata::{ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataBuilder};
@@ -52,31 +62,38 @@ fn copied(name: &str) -> bool {
     [Shape::Otel, Shape::Traces, Shape::Metrics].into_iter().filter_map(siglake::batch::own_attributes).any(|own| own == name)
 }
 
-/// Note in `uses` how `expr` reads each such map: by which keys, or `None`
-/// where it reads one in any other way.
-fn note(expr: &Arc<dyn PhysicalExpr>, uses: &mut BTreeMap<String, Option<BTreeSet<String>>>) {
+/// The map a file may keep a copy of that `expr` is, when it is one whole.
+fn map_of(expr: &Arc<dyn PhysicalExpr>) -> Option<String> {
+    expr.downcast_ref::<Column>().map(|column| column.name().to_string()).filter(|name| copied(name))
+}
+
+/// What `expr` takes by a key, when it does: of what, the key, and what
+/// else it is given. The value under a key is `map['key']`, and the
+/// function of the map, the three of typed values beside it, and the key.
+fn by_key(expr: &Arc<dyn PhysicalExpr>) -> Option<(&Arc<dyn PhysicalExpr>, String, &[Arc<dyn PhysicalExpr>])> {
     let key_of = |expr: &Arc<dyn PhysicalExpr>| match expr.downcast_ref::<Literal>()?.value() {
         ScalarValue::Utf8(Some(key)) | ScalarValue::LargeUtf8(Some(key)) | ScalarValue::Utf8View(Some(key)) => Some(key.clone()),
         _ => None,
     };
-    let map_of = |expr: &Arc<dyn PhysicalExpr>| expr.downcast_ref::<Column>().map(|column| column.name().to_string()).filter(|name| copied(name));
-    if let Some(call) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        // The value under a key: `map['key']`, and the function of the map,
-        // the three of typed values beside it, and the key.
-        let by_key = match (call.name(), call.args()) {
-            ("get_field", [map, key]) => map_of(map).zip(key_of(key)).map(|by| (by, &call.args()[..0])),
-            (crate::text::ATTRIBUTE, [map, beside @ .., key]) => map_of(map).zip(key_of(key)).map(|by| (by, beside)),
-            _ => None,
-        };
-        if let Some(((map, key), beside)) = by_key {
-            if let Some(keys) = uses.entry(map).or_insert_with(|| Some(BTreeSet::new())) {
-                keys.insert(key);
-            }
-            for other in beside {
-                note(other, uses);
-            }
-            return;
+    let call = expr.downcast_ref::<ScalarFunctionExpr>()?;
+    match (call.name(), call.args()) {
+        ("get_field", [of, key]) => Some((of, key_of(key)?, &call.args()[..0])),
+        (crate::text::ATTRIBUTE, [of, beside @ .., key]) => Some((of, key_of(key)?, beside)),
+        _ => None,
+    }
+}
+
+/// Note in `uses` how `expr` reads each such map: by which keys, or `None`
+/// where it reads one in any other way.
+fn note(expr: &Arc<dyn PhysicalExpr>, uses: &mut BTreeMap<String, Option<BTreeSet<String>>>) {
+    if let Some((map, key, beside)) = by_key(expr).and_then(|(of, key, beside)| Some((map_of(of)?, key, beside))) {
+        if let Some(keys) = uses.entry(map).or_insert_with(|| Some(BTreeSet::new())) {
+            keys.insert(key);
         }
+        for other in beside {
+            note(other, uses);
+        }
+        return;
     }
     if let Some(map) = map_of(expr) {
         uses.insert(map, None);
@@ -87,13 +104,175 @@ fn note(expr: &Arc<dyn PhysicalExpr>, uses: &mut BTreeMap<String, Option<BTreeSe
     }
 }
 
-/// What a scan of `source` reads by key alone, where it reads anything so.
-fn asked_of(source: &ParquetSource) -> Option<Asked> {
+/// How what is above a node of a plan reads one of the columns the node
+/// gives: not at all, by these keys alone, or in some other way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum Read {
+    #[default]
+    No,
+    Keys(BTreeSet<String>),
+    Whole,
+}
+
+impl Read {
+    /// Read as `other` says as well.
+    fn and(&mut self, other: &Read) {
+        *self = match (std::mem::take(self), other) {
+            (Read::No, other) => other.clone(),
+            (own, Read::No) => own,
+            (Read::Keys(mut own), Read::Keys(other)) => {
+                own.extend(other.iter().cloned());
+                Read::Keys(own)
+            }
+            _ => Read::Whole,
+        };
+    }
+}
+
+/// Note in `reads`, which are of the columns `expr` is worked out of, how
+/// it reads each: by a key, or in some other way.
+fn mark(expr: &Arc<dyn PhysicalExpr>, reads: &mut [Read]) {
+    if let Some((of, key, beside)) = by_key(expr) {
+        if let Some(read) = of.downcast_ref::<Column>().and_then(|column| reads.get_mut(column.index())) {
+            read.and(&Read::Keys(BTreeSet::from([key])));
+            for other in beside {
+                mark(other, reads);
+            }
+            return;
+        }
+    }
+    if let Some(column) = expr.downcast_ref::<Column>() {
+        if let Some(read) = reads.get_mut(column.index()) {
+            *read = Read::Whole;
+        }
+        return;
+    }
+    for child in expr.children() {
+        mark(child, reads);
+    }
+}
+
+/// How `node`, whose own columns are read as `read` says, reads the
+/// columns of each node below it. A scan hands a map on whole when what
+/// takes a value of it by a key is not the scan's to work out: DataFusion
+/// puts into the scan what a filter, a sort, a join or an aggregate takes
+/// of a map and leaves the argument of a window function where it is,
+/// since a window names its column after its expression (56.0.0,
+/// `extract_leaf_expressions.rs`). So the map is followed up the plan to
+/// whatever reads it, through the kinds of node that hand a column on as
+/// it is or say by what expressions they read it. None of any other kind:
+/// the columns below it are taken to be read whole.
+fn reads_below(node: &Arc<dyn ExecutionPlan>, read: &[Read]) -> Option<Vec<Vec<Read>>> {
+    let children = node.children();
+    let width = children.first()?.schema().fields().len();
+    // The node's columns are the one below's, in their order.
+    let handed = || (children.len() == 1 && read.len() == width).then(|| read.to_vec());
+    let one = |below: Vec<Read>| Some(vec![below]);
+    if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+        let mut below = vec![Read::No; width];
+        for (at, of) in projection.expr().iter().enumerate() {
+            match of.expr.downcast_ref::<Column>() {
+                Some(column) => below.get_mut(column.index())?.and(read.get(at)?),
+                None => mark(&of.expr, &mut below),
+            }
+        }
+        return one(below);
+    }
+    if let Some(filter) = node.downcast_ref::<FilterExec>() {
+        let mut below = match filter.projection() {
+            None => handed()?,
+            Some(kept) => {
+                let mut below = vec![Read::No; width];
+                for (at, &of) in kept.iter().enumerate() {
+                    below.get_mut(of)?.and(read.get(at)?);
+                }
+                below
+            }
+        };
+        mark(filter.predicate(), &mut below);
+        return one(below);
+    }
+    // A window's columns are those below it and then one a function.
+    let windows = node.downcast_ref::<BoundedWindowAggExec>().map(|window| window.window_expr()).or(node.downcast_ref::<WindowAggExec>().map(|window| window.window_expr()));
+    if let Some(windows) = windows {
+        // A window function reads what it says it is given, what it is
+        // partitioned by and what it is ordered by. An aggregate over a
+        // window may read by a filter besides, which is not to be had of
+        // it here: below a node with one, everything is read whole.
+        if windows.iter().any(|window| window.as_any().downcast_ref::<StandardWindowExpr>().is_none()) {
+            return None;
+        }
+        let mut below = read.get(..width)?.to_vec();
+        for window in windows {
+            for of in window.expressions().iter().chain(window.partition_by()).chain(window.order_by().iter().map(|by| &by.expr)) {
+                mark(of, &mut below);
+            }
+        }
+        return one(below);
+    }
+    if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+        // The last step of an aggregate made in two reads all of what the
+        // first worked out, and its expressions are of the first's rows.
+        if !matches!(aggregate.mode(), AggregateMode::Partial | AggregateMode::Single | AggregateMode::SinglePartitioned) {
+            return one(vec![Read::Whole; width]);
+        }
+        let mut below = vec![Read::No; width];
+        for of in aggregate.group_expr().input_exprs().iter().chain(aggregate.filter_expr().iter().flatten()) {
+            mark(of, &mut below);
+        }
+        for function in aggregate.aggr_expr() {
+            for of in function.expressions().iter().chain(function.order_bys().iter().map(|by| &by.expr)) {
+                mark(of, &mut below);
+            }
+        }
+        return one(below);
+    }
+    let sorted = node.downcast_ref::<SortExec>().map(|sort| sort.expr()).or(node.downcast_ref::<SortPreservingMergeExec>().map(|merge| merge.expr()));
+    if let Some(sorted) = sorted {
+        let mut below = handed()?;
+        for by in sorted.iter() {
+            mark(&by.expr, &mut below);
+        }
+        return one(below);
+    }
+    if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+        let mut below = handed()?;
+        if let Partitioning::Hash(by, _) = repartition.partitioning() {
+            for of in by {
+                mark(of, &mut below);
+            }
+        }
+        return one(below);
+    }
+    if node.downcast_ref::<CoalescePartitionsExec>().is_some() || node.downcast_ref::<CooperativeExec>().is_some() || node.downcast_ref::<GlobalLimitExec>().is_some() || node.downcast_ref::<LocalLimitExec>().is_some() {
+        return one(handed()?);
+    }
+    if node.downcast_ref::<UnionExec>().is_some() {
+        return children.iter().map(|child| (child.schema().fields().len() == read.len()).then(|| read.to_vec())).collect();
+    }
+    None
+}
+
+/// What a scan of `source` reads by key alone, where it reads anything so:
+/// what it works out itself, and what it hands on whole to be read as
+/// `read` says, column by column of the `given` it gives.
+fn asked_of(source: &ParquetSource, given: &arrow::datatypes::Schema, read: &[Read]) -> Option<Asked> {
     // With no list of what it gives, a scan gives every column whole.
     let projection = source.projection()?;
+    // How a column is read is known where the scan gives what the list
+    // says and nothing else.
+    let known = read.len() == given.fields().len() && projection.iter().map(|of| of.alias.as_str()).eq(given.fields().iter().map(|field| field.name().as_str()));
     let mut uses = BTreeMap::new();
-    for expr in projection.expr_iter() {
-        note(&expr, &mut uses);
+    for (at, expr) in projection.expr_iter().enumerate() {
+        match (map_of(&expr), read.get(at).filter(|_| known)) {
+            // Handed on whole, and read above by keys alone.
+            (Some(map), Some(Read::Keys(by))) => {
+                if let Some(keys) = uses.entry(map).or_insert_with(|| Some(BTreeSet::new())) {
+                    keys.extend(by.iter().cloned());
+                }
+            }
+            _ => note(&expr, &mut uses),
+        }
     }
     if let Some(predicate) = source.filter() {
         note(&predicate, &mut uses);
@@ -102,25 +281,46 @@ fn asked_of(source: &ParquetSource) -> Option<Asked> {
     (!maps.is_empty()).then_some(Asked { maps })
 }
 
+/// `node` with the scans under it told which maps of attributes they read
+/// by key alone, its own columns being read as `read` says.
+fn told(node: Arc<dyn ExecutionPlan>, read: &[Read]) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
+        let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() else { return Ok(node) };
+        let (Some(asked), Some(inner)) = (asked_of(source, &node.schema(), read), source.parquet_file_reader_factory().cloned()) else { return Ok(node) };
+        let source = source.clone().with_parquet_file_reader_factory(Arc::new(Telling { inner, asked: Arc::new(asked) }));
+        let config = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source)).build();
+        return Ok(Arc::new(scan.clone().with_data_source(Arc::new(config))));
+    }
+    let children: Vec<Arc<dyn ExecutionPlan>> = node.children().into_iter().cloned().collect();
+    if children.is_empty() {
+        return Ok(node);
+    }
+    let below = reads_below(&node, read).filter(|below| below.len() == children.len());
+    let mut with = Vec::with_capacity(children.len());
+    for (at, child) in children.iter().enumerate() {
+        let read = match &below {
+            Some(below) => below[at].clone(),
+            None => vec![Read::Whole; child.schema().fields().len()],
+        };
+        with.push(told(child.clone(), &read)?);
+    }
+    // The node itself where no scan under it was told anything.
+    datafusion::physical_plan::execution_plan::replace_children_if_necessary(node, with)
+}
+
 /// Tells the scans of a plan which maps of attributes they read by key
 /// alone ([`Asked`]). It runs after DataFusion's own rules, which put what
-/// a question takes of a map into the scan: `map['key']` is then the scan's
-/// to give, and the map is no column it hands on.
+/// a question takes of a map into the scan where they can: `map['key']` is
+/// then the scan's to give, and the map is no column it hands on. Where
+/// they cannot, the map is followed to what reads it ([`reads_below`]).
 #[derive(Debug, Default)]
 pub struct ByKey;
 
 impl PhysicalOptimizerRule for ByKey {
     fn optimize(&self, plan: Arc<dyn ExecutionPlan>, _config: &ConfigOptions) -> Result<Arc<dyn ExecutionPlan>> {
-        let told = plan.transform_up(|node| {
-            let Some(scan) = node.downcast_ref::<DataSourceExec>() else { return Ok(Transformed::no(node)) };
-            let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() else { return Ok(Transformed::no(node)) };
-            let (Some(asked), Some(inner)) = (asked_of(source), source.parquet_file_reader_factory().cloned()) else { return Ok(Transformed::no(node)) };
-            let source = source.clone().with_parquet_file_reader_factory(Arc::new(Telling { inner, asked: Arc::new(asked) }));
-            let config = FileScanConfigBuilder::from(config.clone()).with_source(Arc::new(source)).build();
-            let scan: Arc<dyn ExecutionPlan> = Arc::new(scan.clone().with_data_source(Arc::new(config)));
-            Ok(Transformed::yes(scan))
-        })?;
-        Ok(told.data)
+        // What a plan gives is read whole by whoever asked.
+        let whole = vec![Read::Whole; plan.schema().fields().len()];
+        told(plan, &whole)
     }
 
     fn name(&self) -> &str {
@@ -253,6 +453,8 @@ impl PageIndexProvider for Swapped {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use arrow::array::{AsArray, RecordBatch};
     use object_store::ObjectStoreExt;
     use siglake::batch::{col, LogBatchBuilder, Shape};
@@ -261,6 +463,7 @@ mod tests {
     use siglake::parquet_out::{encode_as, writer_properties, ParquetOptions};
     use siglake::sink::{SinkSpec, Store};
 
+    use super::Asked;
     use crate::{Engine, Options};
 
     /// Text of `len` letters that says nothing twice, as a long value is.
@@ -280,7 +483,15 @@ mod tests {
     /// Log records `first..first + rows`, a second apart, each with a long
     /// text among its attributes under `long`, beside two short values and
     /// one that is long in every fifth record.
+    ///
+    /// The long texts are long enough that a row group's map is more
+    /// than the reader asks the store for at once: a scan that reads a
+    /// column from the start of a row group and the copy at its end is
+    /// otherwise given the map between them in the same request
+    /// ([`crate::store::READ_BYTES`]), and nothing could be told from the
+    /// bytes it read.
     fn records(first: usize, rows: usize, long: &str) -> RecordBatch {
+        const LONG: usize = 2_400;
         let mut b = LogBatchBuilder::new();
         for i in first..first + rows {
             b.log_typed.end_row();
@@ -302,7 +513,7 @@ mod tests {
             b.scope_version.push(b"");
             b.scope_attrs.end_row();
             let sometimes = if i % 5 == 0 { noise(i, 300) } else { "s".to_string() };
-            for (key, value) in [("model", format!("m{}", i % 3)), (long, noise(i, 420)), ("tool", format!("t{}", i % 5)), ("sometimes", sometimes)] {
+            for (key, value) in [("model", format!("m{}", i % 3)), (long, noise(i, LONG)), ("tool", format!("t{}", i % 5)), ("sometimes", sometimes)] {
                 b.log_attrs.keys().push(key.as_bytes());
                 b.log_attrs.values().push(value.as_bytes());
             }
@@ -314,10 +525,15 @@ mod tests {
 
     /// An empty table of logs under `dir`: where it is, and what writes it.
     async fn made(dir: &std::path::Path, name: &str) -> (String, Store, Table) {
+        made_of(dir, name, Shape::Otel).await
+    }
+
+    /// The same, of spans or data points or log records.
+    async fn made_of(dir: &std::path::Path, name: &str, shape: Shape) -> (String, Store, Table) {
         let location = format!("file://{}", dir.join(name).display());
         let spec: SinkSpec = location.parse().unwrap();
         let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
-        let table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let table = Table::open_or_create(store.clone(), TableOptions { shape, ..TableOptions::default() }).await.unwrap();
         (location, store, table)
     }
 
@@ -325,9 +541,14 @@ mod tests {
     /// groups of a thousand: as a writer that keeps a copy of the short
     /// attributes writes it, or as one that keeps none.
     async fn put(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, copies: bool) {
+        put_of(store, table, name, rows, Shape::Otel, copies).await
+    }
+
+    /// The same, of spans or data points or log records.
+    async fn put_of(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, shape: Shape, copies: bool) {
         let set: IndexSet = "time-buckets,group-counts,seg3,positions,fields,minutes".parse().unwrap();
-        let built = siglake::index::build(rows, Shape::Otel, &set, 1000, &mut Scratch::default()).unwrap();
-        let props = writer_properties(&ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }, Shape::Otel).unwrap();
+        let built = siglake::index::build(rows, shape, &set, 1000, &mut Scratch::default()).unwrap();
+        let props = writer_properties(&ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }, shape).unwrap();
         let file = encode_as(rows, &props, 0, built.footer, copies).unwrap();
         assert_eq!(siglake::parquet_out::short_footer(&file.metadata).is_some(), copies);
         let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
@@ -341,7 +562,7 @@ mod tests {
             rows: rows.num_rows() as u64,
             min_ts_ns: *times.iter().min().unwrap(),
             max_ts_ns: *times.iter().max().unwrap(),
-            sorted: true,
+            sorted: shape == Shape::Otel,
             day: None,
             stats: Some(ColumnStats::from_footer(&file.metadata)),
             index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: siglake::index::index_tail(&sidecar) }),
@@ -353,19 +574,128 @@ mod tests {
     /// The rows that answer `sql` from a reader that has read nothing yet,
     /// and the bytes it read of the store for them.
     async fn asked(location: &str, sql: &str) -> (String, u64) {
-        let engine = Engine::with_catalog(&[("logs".to_string(), location.to_string())], &Options::default(), None).unwrap();
+        asked_of_table(location, "logs", Shape::Otel, sql).await
+    }
+
+    /// The same, of a table of spans or data points or log records.
+    async fn asked_of_table(location: &str, name: &str, shape: Shape, sql: &str) -> (String, u64) {
+        let named = |of: Shape| if shape == of { vec![name.to_string()] } else { Vec::new() };
+        let options = Options { traces_tables: named(Shape::Traces), metrics_tables: named(Shape::Metrics), ..Options::default() };
+        let engine = Engine::with_catalog(&[(name.to_string(), location.to_string())], &options, None).unwrap();
         // The table's own files first, which every question reads.
-        engine.run("select count(*) from logs").await.unwrap();
+        engine.run(&format!("select count(*) from {name}")).await.unwrap();
         let answer = engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
         // The rows of the reply, without what answering took.
         let reply: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
         (reply["rows"].to_string(), answer.stats["bytes"].as_u64().unwrap())
     }
 
+    /// A footer as scans by key read it is kept beside the footer it was
+    /// made of: the last two ways it was read so and no more, counted with
+    /// the footer's bytes, and let go with it.
+    #[tokio::test]
+    async fn the_ways_a_footer_is_read_by_key_are_two_at_most_and_counted() {
+        use crate::parquet_io::Footers;
+        let rows = records(0, 3000, "prompt");
+        let props = writer_properties(&ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }, Shape::Otel).unwrap();
+        // A file whose three row groups are said to be long under other
+        // keys each, as a merged file's are: what a footer says first of
+        // its copies is what is read of it.
+        let copy = siglake::batch::ShortCopy { long_keys: vec!["prompt".to_string(), "answer".to_string(), "sometimes".to_string()], row_groups: vec![Some(vec![0]), Some(vec![1]), Some(vec![0, 2])] };
+        let said = siglake::batch::ShortFooter { maps: [(col::LOG_ATTRIBUTES.to_string(), copy)].into() };
+        let file = encode_as(&rows, &props, 0, vec![(siglake::batch::SHORT_FOOTER_KEY.to_string(), said.json())], true).unwrap();
+        assert_eq!(siglake::parquet_out::short_footer(&file.metadata), Some(said));
+        let store = object_store::memory::InMemory::new();
+        let path = object_store::path::Path::from("data/a.parquet");
+        store.put(&path, file.bytes.clone().into()).await.unwrap();
+        let footers = Footers::new(1 << 10);
+        let whole = footers.get(&store, &path, file.bytes.len() as u64).await.unwrap();
+        let counted = || footers.asked().pop().map_or(0, |held| held.2);
+        let alone = counted();
+        assert_eq!(alone, whole.memory_size());
+        let asked = |keys: &[&str]| Asked { maps: [(col::LOG_ATTRIBUTES.to_string(), keys.iter().map(|key| key.to_string()).collect())].into() };
+
+        // By keys no row group is long under, every row group is read
+        // from its copy: the footer made for it is kept, and counted.
+        let all = footers.by_key(&path, whole.clone(), &asked(&["model"]));
+        assert!(!Arc::ptr_eq(&all, &whole));
+        let one = counted();
+        assert!(one > alone && one - alone <= alone, "a footer of {alone} bytes and {one} with one way it is read by key");
+        assert!(Arc::ptr_eq(&footers.by_key(&path, whole.clone(), &asked(&["model", "tool"])), &all));
+        assert_eq!(counted(), one);
+        // Another way, by a key one row group is long under: kept too.
+        let second = footers.by_key(&path, whole.clone(), &asked(&["answer"]));
+        let two = counted();
+        assert!(!Arc::ptr_eq(&second, &all) && two > one && two - alone <= 2 * alone);
+        assert!(Arc::ptr_eq(&footers.by_key(&path, whole.clone(), &asked(&["model"])), &all) && Arc::ptr_eq(&footers.by_key(&path, whole.clone(), &asked(&["answer"])), &second));
+        // A third takes the place of the one made first, and no more is
+        // held than two.
+        let third = footers.by_key(&path, whole.clone(), &asked(&["sometimes"]));
+        assert!(!Arc::ptr_eq(&third, &all) && !Arc::ptr_eq(&third, &second));
+        assert!(counted() - alone <= 2 * alone && counted() > one);
+        assert!(Arc::ptr_eq(&footers.by_key(&path, whole.clone(), &asked(&["sometimes"])), &third));
+        // By keys every row group is long under one of, nothing is read
+        // from a copy, and the footer is the file's own.
+        assert!(Arc::ptr_eq(&footers.by_key(&path, whole.clone(), &asked(&["prompt", "answer"])), &whole));
+        // Let go with the footer.
+        footers.hold_packed(|_| true);
+        assert_eq!(counted(), 0);
+    }
+
+    /// Spans and data points asked by a key of their own attributes are
+    /// read from the copy of the short ones, as log records are, and by a
+    /// key a value is long under from the map.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn spans_and_data_points_are_read_from_the_copy_of_their_own_attributes() {
+        let dir = std::env::temp_dir().join(format!("siglake-short-shapes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (shape, name, batch) in [(Shape::Traces, "spans", siglake::spangen::generated(3_000, 5)), (Shape::Metrics, "points", siglake::pointgen::generated(3_000, 3).0)] {
+            let own = siglake::batch::own_attributes(shape).unwrap();
+            // Each row with a long value among its own attributes.
+            let schema = batch.schema();
+            let (at, field) = schema.column_with_name(own).unwrap();
+            let arrow::datatypes::DataType::Map(entries, sorted) = field.data_type() else { unreachable!("a map") };
+            let arrow::datatypes::DataType::Struct(parts) = entries.data_type() else { unreachable!("of entries") };
+            let (mut keys, mut values, mut ends) = (arrow::array::StringBuilder::new(), arrow::array::StringBuilder::new(), vec![0i32]);
+            for row in 0..batch.num_rows() {
+                for (key, value) in [("model", format!("m{}", row % 3)), ("messages", noise(row, 2_400)), ("tool", format!("t{}", row % 5))] {
+                    keys.append_value(key);
+                    values.append_value(value);
+                }
+                ends.push(3 * (row as i32 + 1));
+            }
+            let held = arrow::array::StructArray::try_new(parts.clone(), vec![Arc::new(keys.finish()) as arrow::array::ArrayRef, Arc::new(values.finish()) as arrow::array::ArrayRef], None).unwrap();
+            let map = arrow::array::MapArray::try_new(entries.clone(), arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(ends)), held, None, *sorted).unwrap();
+            let mut columns = batch.columns().to_vec();
+            columns[at] = Arc::new(map);
+            let rows = RecordBatch::try_new(schema.clone(), columns).unwrap();
+
+            let (with_at, with_store, mut with) = made_of(&dir, &format!("{name}-with"), shape).await;
+            let (plain_at, plain_store, mut plain) = made_of(&dir, &format!("{name}-plain"), shape).await;
+            put_of(&with_store, &mut with, "f0", &rows, shape, true).await;
+            put_of(&plain_store, &mut plain, "f0", &rows, shape, false).await;
+            for (sql, from_copy) in [
+                (format!("select {own}['model'] as model, count(*) as n from {name} group by 1 order by 1"), true),
+                (format!("select count(*) as n from {name} where {own}['tool'] = 't3' and attribute({own}, 'model') = 'm1'"), true),
+                (format!("select model, count(*) as n from (select {own}['model'] as model, lead({own}['tool']) over (order by timestamp_ns) as next from {name}) where next = 't1' group by 1 order by 1"), true),
+                (format!("select sum(length({own}['messages'])) as characters, count(*) as n from {name}"), false),
+            ] {
+                let ((answer, bytes), (plain_answer, plain_bytes)) = (asked_of_table(&with_at, name, shape, &sql).await, asked_of_table(&plain_at, name, shape, &sql).await);
+                assert_eq!(answer, plain_answer, "{sql}");
+                assert!(answer.len() > 10 && plain_bytes > 100_000, "{sql}: {answer}, {plain_bytes} bytes");
+                match from_copy {
+                    true => assert!(bytes * 4 < plain_bytes, "{sql}: {bytes} bytes read with a copy, {plain_bytes} without"),
+                    false => assert!(bytes * 10 > plain_bytes * 9, "{sql}: {bytes} bytes read with a copy, {plain_bytes} without"),
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What is asked of the records' attributes, each with whether every
     /// file that has a copy answers it from the copy: by keys no value is
     /// long under, and in no other way.
-    const QUESTIONS: [(&str, bool); 12] = [
+    const QUESTIONS: [(&str, bool); 16] = [
         ("select log_attributes['model'] as model, count(*) as n from logs group by 1 order by 1", true),
         ("select count(*) as n from logs where log_attributes['tool'] = 't3'", true),
         ("select log_attributes['model'] as model, log_attributes['tool'] as tool, count(*) as n from logs where service_name = 'svc-1' group by 1, 2 order by 1, 2", true),
@@ -380,6 +710,19 @@ mod tests {
         // The map whole.
         ("select body, log_attributes from logs where log_attributes['model'] = 'm1' order by timestamp_ns limit 3", false),
         ("select cardinality(log_attributes) as entries, count(*) as n from logs group by 1 order by 1", false),
+        // What a window function is given, which the scan hands on as the
+        // map: by a key, by a key that is long in some rows, and the map
+        // read whole beside a window.
+        (
+            "select tool, count(*) as n, count(*) filter (where next_tool = tool) as again from (select log_attributes['tool'] as tool, lead(log_attributes['tool']) over (partition by trace_id order by timestamp_ns) as next_tool from logs where log_attributes['model'] = 'm1') group by 1 order by 1",
+            true,
+        ),
+        ("select model, count(*) as n from (select log_attributes['model'] as model, row_number() over (partition by log_attributes['tool'] order by timestamp_ns desc) as nth from logs) where nth <= 7 group by 1 order by 1", true),
+        ("select count(*) as n, count(before) as followed from (select lag(log_attributes['sometimes']) over (partition by service_name order by timestamp_ns) as before from logs) where before = 's'", false),
+        (
+            "select entries, count(*) as n from (select cardinality(log_attributes) as entries, row_number() over (partition by log_attributes['tool'] order by timestamp_ns) as nth from logs where log_attributes['model'] = 'm2') where nth <= 40 group by 1 order by 1",
+            false,
+        ),
     ];
 
     /// A table of files with a copy of the short attributes and files
@@ -408,7 +751,8 @@ mod tests {
             // Two files of three have a copy: read from it, a third of
             // the map is read and little more.
             match from_copy {
-                true => assert!(bytes * 2 < plain_bytes, "{sql}: {bytes} bytes read with copies, {plain_bytes} without"),
+                true if bytes * 2 >= plain_bytes => panic!("{sql}: {bytes} bytes read with copies, {plain_bytes} without, by the plan {}", asked(&mixed_at, &format!("explain {sql}")).await.0),
+                true => {}
                 false => assert!(bytes * 10 > plain_bytes * 9, "{sql}: {bytes} bytes read with copies, {plain_bytes} without"),
             }
             wanted.push(plain_answer);
