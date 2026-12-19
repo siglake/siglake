@@ -242,6 +242,13 @@ counters! {
     file_list_bytes,
     /// Merges behind ingest that are planned or running (gauge).
     merges_in_flight,
+    /// How long a server that merges waits, with no rows committed, before
+    /// it puts together what a table gone quiet has waiting
+    /// (--merge-quiet-secs), in milliseconds (gauge; zero where it never
+    /// does). Said for whoever waits for a table to be at rest, as `siglake
+    /// loadgen --wait-merged` does: nothing under way before this long
+    /// after the last commit is not yet a table at rest.
+    merge_quiet_ms,
     /// Bytes of committed files held in memory for their merges (gauge).
     merge_held_bytes,
     /// Merges whose files took their sources' place in the table, and the

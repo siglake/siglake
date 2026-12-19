@@ -134,7 +134,7 @@ pub struct EngineArgs {
     #[arg(long, default_value_t = 4)]
     pub io_threads: usize,
     /// Seconds between catalog commits.
-    #[arg(long, default_value_t = 5.0)]
+    #[arg(long, default_value_t = COMMIT_INTERVAL_SECS)]
     pub commit_interval_secs: f64,
     /// The table written. `otel`: logs, a column per OTLP field, attributes
     /// as maps. `traces`: a row per span. `metrics`: a row per data point.
@@ -282,7 +282,7 @@ pub struct EngineArgs {
     /// so a table at rest is not left with the small files of its last
     /// minutes. A file such a merge made is written again only once as many
     /// new rows wait beside it as it holds. Zero never does it.
-    #[arg(long, default_value_t = 30.0)]
+    #[arg(long, default_value_t = MERGE_QUIET_SECS)]
     pub merge_quiet_secs: f64,
     /// The table has a compactor (`siglake compact`): this server merges
     /// the commits it has just made, whose bytes it still holds, and
@@ -332,6 +332,13 @@ pub struct EngineArgs {
 
 /// What a file's index holds when `--index` is not given, before the
 /// attribute values of the table's shape ([`EngineArgs::index_set`]).
+/// The seconds between a server's commits, and those it waits before it
+/// merges what a table gone quiet has waiting, where it is told neither:
+/// what a sender that waits for a table at rest takes a server to have
+/// that does not say (`siglake loadgen --wait-merged`).
+pub const COMMIT_INTERVAL_SECS: f64 = 5.0;
+pub const MERGE_QUIET_SECS: f64 = 30.0;
+
 pub const DEFAULT_INDEX: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,any-script";
 
 impl EngineArgs {
@@ -533,6 +540,11 @@ impl Engine {
             (true, None) => Some(Threads::new(args.merge_threads, "merge")?),
             (false, _) => None,
         };
+        // Said in /stats: how long after the last commit the merges of a
+        // table gone quiet begin, for a sender that waits for them.
+        if merge_rt.is_some() {
+            metrics.merge_quiet_ms.store((args.merge_quiet_secs.max(0.0) * 1e3) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
 
         let (done_tx, done_rx) = flume::unbounded();
         let uploader = Arc::new(Uploader::new(
