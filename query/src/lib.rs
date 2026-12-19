@@ -1735,7 +1735,7 @@ impl Engine {
         self.fault();
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
-        let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
+        let plan = parquet_io::PLANNED_FOR.scope(Arc::default(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
         let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         Ok(text)
     }

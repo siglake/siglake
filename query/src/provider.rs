@@ -77,7 +77,7 @@ use siglake::sink::Store;
 
 use crate::index::{Bitmap, Indexes, Matched, Node};
 use crate::pack::{Overlays, PackAt, Packs, Tallied};
-use crate::parquet_io::{Factory, Footers};
+use crate::parquet_io::{Factory, Footers, Share};
 use crate::text::{Indexed, Text, ATTRIBUTE, FUNCTIONS};
 use crate::udf::literal_string;
 
@@ -320,7 +320,7 @@ impl LogsTable {
             return Ok(None);
         }
         let key_of = |path: &str| self.store.key(path);
-        let over = self.packs.prepare(self.store.store.as_ref(), &loaded.packs, key_of, loaded.indexed.positions, question, by, need_rows).await.map_err(df)?;
+        let over = self.packs.prepare(self.asking().as_ref(), &loaded.packs, key_of, loaded.indexed.positions, question, by, need_rows).await.map_err(df)?;
         Ok(over.map(Arc::new))
     }
 
@@ -343,7 +343,7 @@ impl LogsTable {
             return Ok(None);
         }
         let key_of = |path: &str| self.store.key(path);
-        let tallied = self.packs.tallied(self.store.store.as_ref(), &loaded.packs, key_of, question, by).await.map_err(df)?;
+        let tallied = self.packs.tallied(self.asking().as_ref(), &loaded.packs, key_of, question, by).await.map_err(df)?;
         Ok(tallied.map(Arc::new))
     }
 
@@ -622,7 +622,7 @@ impl LogsTable {
         let keys = Arc::new(keys);
         let indexed: Vec<(Path, (Path, u64))> = files.filter_map(|file| Some((file.key.clone(), file.index.clone()?))).collect();
         let found: Vec<Option<(Path, Bitmap)>> = in_order(futures::stream::iter(indexed.into_iter().map(|(data, (key, size))| {
-            let (indexes, store, keys) = (self.indexes.clone(), self.store.store.clone(), keys.clone());
+            let (indexes, store, keys) = (self.indexes.clone(), self.asking(), keys.clone());
             async move {
                 tokio::spawn(async move {
                     let mut rows: Option<Bitmap> = None;
@@ -650,7 +650,7 @@ impl LogsTable {
     async fn rows_by_attribute(&self, files: Vec<File>, attributes: Arc<Vec<(String, Vec<u8>)>>) -> Result<Vec<(File, Option<Bitmap>)>> {
         let lookups = self.options.lookups.max(1);
         in_order(futures::stream::iter(files.into_iter().map(|file| {
-            let (indexes, store, attributes) = (self.indexes.clone(), self.store.store.clone(), attributes.clone());
+            let (indexes, store, attributes) = (self.indexes.clone(), self.asking(), attributes.clone());
             async move {
                 let Some((key, size)) = file.index.clone() else { return Ok((file, None)) };
                 let rows = tokio::spawn(async move { indexes.attribute_rows(store.as_ref(), &key, size, &attributes).await })
@@ -691,7 +691,7 @@ impl LogsTable {
     async fn with_pages(&self, units: Vec<Unit>) -> Result<Vec<(Unit, Option<Pages>)>> {
         let mut out = Vec::with_capacity(units.len());
         for unit in units {
-            let footer = self.footers.get(self.store.store.as_ref(), &unit.file.key, unit.file.size).await.with_context(|| format!("read the footer of {}", unit.file.key)).map_err(df)?;
+            let footer = self.footers.get(self.asking().as_ref(), &unit.file.key, unit.file.size).await.with_context(|| format!("read the footer of {}", unit.file.key)).map_err(df)?;
             let pages = Pages::of(&footer, unit.row_group);
             out.push((unit, pages));
         }
@@ -714,7 +714,7 @@ impl LogsTable {
     async fn placed_units(&self, files: Vec<(File, Option<Bitmap>)>, placing: Option<(TimeRange, i64, bool)>, of: Option<Arc<crate::shared::Part>>) -> Result<(Vec<(Place, Unit)>, u64)> {
         let lookups = self.options.lookups.max(1);
         let per_file: Vec<(Vec<(Place, Unit)>, u64)> = in_order(futures::stream::iter(files.into_iter().map(|(file, chosen)| {
-            let (footers, store, of) = (self.footers.clone(), self.store.store.clone(), of.clone());
+            let (footers, store, of) = (self.footers.clone(), self.asking(), of.clone());
             async move {
                 tokio::spawn(async move {
                     let footer = footers.get(store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
@@ -766,6 +766,18 @@ impl LogsTable {
         Ok((per_file.into_iter().flat_map(|(units, _)| units).collect(), outside))
     }
 
+    /// The table's store, read for the question whose plan is being made
+    /// ([`Share::of_the_plan`]): each read says whose it is, and where the
+    /// store's reads are paced those of one question wait their turn among
+    /// the questions' ([`crate::store::Asking`]). As it is where no
+    /// question's plan is.
+    fn asking(&self) -> Arc<dyn object_store::ObjectStore> {
+        match Share::planned_for() {
+            Some(share) => Arc::new(crate::store::Asking::new(self.store.store.clone(), share)),
+            None => self.store.store.clone(),
+        }
+    }
+
     /// A Parquet scan of `units`: each a row group, with the rows of it the
     /// index chose. `known` is what is known of the rows it gives without
     /// reading them ([`known`]), for a scan of every row of its files. Any
@@ -798,7 +810,7 @@ impl LogsTable {
             }
             columns
         });
-        let factory = Arc::new(Factory::new(self.store.store.clone(), self.footers.clone()).waiting_for(self.options.room.clone(), columns));
+        let factory = Arc::new(Factory::new(self.asking(), self.footers.clone()).waiting_for(self.options.room.clone(), columns));
         let mut source = ParquetSource::new(self.schema.clone()).with_parquet_file_reader_factory(factory).with_pushdown_filters(true).with_enable_page_index(true);
         if let Some(bytes) = self.options.predicate_cache {
             let mut told = source.table_parquet_options().clone();
@@ -904,7 +916,7 @@ impl LogsTable {
         } else {
             let unit_ns = self.time_unit_ns().filter(|_| self.options.row_group_times);
             let pages: Vec<u64> = futures::future::try_join_all(wanted.iter().map(|(file, chosen, _)| async move {
-                let footer = self.footers.get(self.store.store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key)).map_err(df)?;
+                let footer = self.footers.get(self.asking().as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key)).map_err(df)?;
                 let column = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
                 let groups: Vec<(u64, Place)> = footer
                     .row_groups()
@@ -952,7 +964,7 @@ impl LogsTable {
         }
         let answers = in_order(
             futures::stream::iter(asks.into_iter().map(|(i, edge, node, need_rows)| {
-                let (indexes, store, index, name, own) = (self.indexes.clone(), self.store.store.clone(), asked[i].0.index.clone(), asked[i].0.key.clone(), own.clone());
+                let (indexes, store, index, name, own) = (self.indexes.clone(), self.asking(), asked[i].0.index.clone(), asked[i].0.key.clone(), own.clone());
                 async move {
                     let (key, size) = index.with_context(|| format!("{name} has no index file")).map_err(df)?;
                     let matched = looked_up(own, async move { indexes.ask(store.as_ref(), &key, size, &node, need_rows).await })
@@ -1150,7 +1162,7 @@ impl LogsTable {
         let count_inside = |files: Vec<File>, over: Option<Arc<Overlays>>, tallied: Option<Arc<Tallied>>| {
             let (question, this, own) = (&question, self, &own);
             in_order(futures::stream::iter(files.into_iter().map(move |file| {
-            let (question, indexes, store, columns, over, tallied, own) = (question.clone(), this.indexes.clone(), this.store.store.clone(), columns.to_vec(), over.clone(), tallied.clone(), own.clone());
+            let (question, indexes, store, columns, over, tallied, own) = (question.clone(), this.indexes.clone(), this.asking(), columns.to_vec(), over.clone(), tallied.clone(), own.clone());
             async move {
                 let Some((key, size)) = file.index.clone() else {
                     // Every row of a file without an index can still be read.
@@ -1173,7 +1185,7 @@ impl LogsTable {
         let ask_cut = |files: Vec<File>, over: Option<Arc<Overlays>>| {
             let (question, this, own) = (&question, self, &own);
             in_order(futures::stream::iter(files.into_iter().map(move |file| {
-            let (question, indexes, store, over, own) = (question.clone(), this.indexes.clone(), this.store.store.clone(), over.clone(), own.clone());
+            let (question, indexes, store, over, own) = (question.clone(), this.indexes.clone(), this.asking(), over.clone(), own.clone());
             async move {
                 if *question == Node::True {
                     let rows = file.rows;
@@ -2514,7 +2526,7 @@ impl LogsTable {
             Ok::<_, DataFusionError>((tallied, over))
         };
         let ask_with = |files: Vec<File>, need_rows: bool, over: Option<Arc<Overlays>>, tallied: Option<Arc<Tallied>>| {
-            let (question, indexes, store, own) = (question.clone(), self.indexes.clone(), self.store.store.clone(), crate::held::own_of(state.config()));
+            let (question, indexes, store, own) = (question.clone(), self.indexes.clone(), self.asking(), crate::held::own_of(state.config()));
             let lookups = self.options.lookups.max(1);
             if question.is_some() {
                 asked_files.fetch_add(files.len() as u64, Relaxed);
@@ -2523,7 +2535,7 @@ impl LogsTable {
             // for now, beside their indexes, and not after them.
             if self.options.footers_ahead && need_rows && !count_only && files.len() <= FOOTERS_AHEAD {
                 for file in &files {
-                    self.footers.ahead(self.store.store.clone(), file.key.clone(), file.size);
+                    self.footers.ahead(self.asking(), file.key.clone(), file.size);
                 }
             }
             async move {

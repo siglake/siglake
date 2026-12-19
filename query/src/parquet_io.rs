@@ -487,7 +487,13 @@ impl Share {
     /// which its scans are made in; a scan made for no question has one of
     /// its own.
     pub fn of_the_plan() -> Arc<Share> {
-        PLANNED_FOR.try_with(Arc::clone).unwrap_or_default()
+        Share::planned_for().unwrap_or_default()
+    }
+
+    /// The share of the question whose plan this task is making, where it
+    /// is making one.
+    pub fn planned_for() -> Option<Arc<Share>> {
+        PLANNED_FOR.try_with(Arc::clone).ok()
     }
 }
 
