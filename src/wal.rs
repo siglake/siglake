@@ -360,10 +360,11 @@ struct Unfinished {
     committed: HashSet<PathBuf>,
     /// Its rows committed and its writer done with it, and its file not
     /// known to be gone: it is being let go of, or its delete failed, or the
-    /// sync of its directory after it. Named as the others are, by every
-    /// commit: a file that stayed, or that a machine that stops may show
-    /// again, with no record naming it, would be read into the table a
-    /// second time.
+    /// sync of its directory after it; or it is not let go of yet, because
+    /// what its requests are remembered by could not be kept beside the log
+    /// ([`stays_named`]). Named as the others are, by every commit: a file
+    /// that stayed, or that a machine that stops may show again, with no
+    /// record naming it, would be read into the table a second time.
     left: HashSet<PathBuf>,
     /// Those of them whose delete failed, or the sync after it: the next
     /// call that lets files go takes them and tries again.
@@ -422,8 +423,21 @@ fn finished(path: &Path, metrics: &Metrics) {
         held.failed.insert(path.to_path_buf());
         return;
     }
+    // Where it had stayed for what its requests are remembered by.
+    held.left.remove(path);
     drop(held);
     metrics.wal_files_let_go_late.fetch_add(1, Relaxed);
+}
+
+/// The files of segments whose rows are in the table stay where they are,
+/// named by the commits that follow: what their requests are remembered by
+/// could not be kept beside the log ([`crate::seen::keep`]), and their
+/// frames are the one place left that a server which starts would know
+/// those requests from. A start does not read their rows again, and keeps
+/// what they remember itself before it deletes them ([`left`]). They are
+/// let go of once a commit has kept it.
+pub fn stays_named(paths: &[PathBuf]) {
+    unfinished().lock().expect("the segments not finished").left.extend(paths.iter().cloned());
 }
 
 /// Let go of the files of segments whose rows are in the table, for good:

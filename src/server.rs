@@ -3166,6 +3166,91 @@ mod tests {
     }
 
     #[test]
+    fn a_segment_whose_requests_could_not_be_remembered_beside_the_log_stays_in_it_until_they_are() {
+        let dir = scratch("unkept");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = ["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--remember-requests", "600"];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let name = HeaderValue::from_static("acme.logs");
+        let to = || Addressed { signal: Signal::Logs, table: Some(&name), workspace: None, untold: None, key: None };
+        let until = |what: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !what() && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            what()
+        };
+        let send = |shard: &Arc<Shard>, request: &Bytes| {
+            rt.block_on(async {
+                let took = take_sent(shard, to(), request.clone(), Encoding::Identity, request.clone()).await.map_err(|Refusal(status, _)| status);
+                shard.seal_now().await;
+                took
+            })
+        };
+        let log = wal.join("tables/acme.logs");
+        let (seen, aside) = (log.join("seen"), dir.join("seen-aside"));
+        let segments = || walkdir(&log).iter().filter(|file| file.extension().is_some_and(|e| e == "wal")).count();
+        let kept = || walkdir(&seen).iter().map(|file| std::fs::metadata(file).map_or(0, |file| file.len())).sum::<u64>() / 16;
+        // Nothing can be kept beside the log, whoever runs this: where the
+        // directory of what is kept would be there is a file.
+        let no_keeping = || {
+            std::fs::rename(&seen, &aside).unwrap();
+            std::fs::write(&seen, b"").unwrap();
+        };
+        let keeping = || {
+            std::fs::remove_file(&seen).unwrap();
+            std::fs::rename(&aside, &seen).unwrap();
+        };
+        let requests = [logs(3), logs(5), logs(7), logs(2), logs(4)];
+        let (metrics, engine, tables, shard) = begun(&flags);
+        let committed = |rows: u64| until(&|| metrics.rows_committed.load(Relaxed) == rows);
+        // A request committed where all is well: its segment is let go of,
+        // and what it is remembered by is kept beside the log.
+        assert_eq!(send(&shard, &requests[0]), Ok(Took::Now));
+        assert!(committed(3) && until(&|| segments() == 0));
+        assert_eq!(kept(), 1);
+        // Two commits whose requests cannot be remembered there: their
+        // segments stay in the log.
+        no_keeping();
+        assert_eq!(send(&shard, &requests[1]), Ok(Took::Now));
+        assert!(committed(8));
+        assert_eq!(segments(), 1);
+        assert_eq!(send(&shard, &requests[2]), Ok(Took::Now));
+        assert!(committed(15));
+        assert_eq!(segments(), 2);
+        // The first commit that can keeps what all three are remembered by,
+        // and the segments are let go of.
+        keeping();
+        assert_eq!(send(&shard, &requests[3]), Ok(Took::Now));
+        assert!(committed(17) && until(&|| segments() == 0));
+        assert_eq!(kept(), 4);
+        // Two commits more that cannot, and the server is killed as it
+        // stands. The second named the first's segment with its own: the
+        // server that starts reads neither into the table again, keeps
+        // what their requests are remembered by from the files before it
+        // deletes them, and knows each of them when it is sent again.
+        no_keeping();
+        assert_eq!(send(&shard, &requests[4]), Ok(Took::Now));
+        assert!(committed(21));
+        let sixth = logs(6);
+        assert_eq!(send(&shard, &sixth), Ok(Took::Now));
+        assert!(committed(27));
+        assert_eq!(segments(), 2);
+        std::mem::forget((shard, tables, engine));
+        keeping();
+        let (_metrics, engine, tables, shard) = begun(&flags);
+        for request in requests.iter().chain([&sixth]) {
+            assert_eq!(send(&shard, request), Ok(Took::Before));
+        }
+        assert_eq!((segments(), kept()), (0, 6));
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(27));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_request_whose_sender_goes_away_before_its_answer_is_counted_with_its_rows() {
         let dir = scratch("gone");
         let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));

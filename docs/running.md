@@ -543,7 +543,10 @@ What it costs:
   server taking 1,600 requests a second, which is that load, remembers up
   to 1.9 million after twenty minutes: about 100 MiB.
 - **Disk beside the log.** Sixteen bytes a request committed, for two to
-  three stretches: 15 MB a stretch at that rate.
+  three stretches: 15 MB a stretch at that rate. Where that file cannot
+  be written the server says so with each commit, and the segments of the
+  log whose requests it would hold stay in the log until it can: the log
+  then grows by what is committed.
 
 No more than `--remember-requests-most` requests of one stretch are
 remembered, 2,097,152 unless said, which is 200 MiB at the most for the

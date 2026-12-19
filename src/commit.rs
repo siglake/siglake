@@ -222,6 +222,10 @@ pub fn spawn_committer(
             merger.plan(table).await;
         }
         let mut pending: Vec<StoredFile> = Vec::new();
+        // The log segments of commits made whose requests could not be
+        // remembered beside the log, and what those are remembered by: kept
+        // and let go of by the first commit that can.
+        let mut unkept: (Vec<std::path::PathBuf>, Vec<crate::seen::Key>) = Default::default();
         let mut closed = false;
         // The look over the store that is under way, and when it began.
         let mut upkeep: Option<JoinHandle<()>> = None;
@@ -508,13 +512,26 @@ pub fn spawn_committer(
             // their requests are remembered by goes with the files, and is
             // kept beside the log first: a server that starts after this
             // knows them still ([`crate::seen`]).
-            let keys: Vec<crate::seen::Key> = batch.iter().flat_map(|file| file.tokens.take_keys()).collect();
-            if let Err(err) = crate::seen::keep(&logged, &keys) {
-                eprintln!("the keys of {} committed requests were not kept beside the log, and a server that starts now does not know them: {err:#}", keys.len());
-            }
-            let let_go: Vec<std::path::PathBuf> = batch.iter().flat_map(|file| file.tokens.committed()).collect();
+            let mut keys: Vec<crate::seen::Key> = batch.iter().flat_map(|file| file.tokens.take_keys()).collect();
+            let mut let_go: Vec<std::path::PathBuf> = batch.iter().flat_map(|file| file.tokens.committed()).collect();
             drop(batch);
-            crate::wal::let_go(&let_go);
+            // With those of the commits before whose keys could not be
+            // kept. Where they cannot be, the files are not let go of:
+            // their frames are then the one place a server that starts
+            // would know those requests from, and it keeps them itself
+            // before it deletes a file ([`crate::wal::left`]). They stay in
+            // the log, named by every commit after as by their own
+            // ([`crate::wal::stays_named`]), until a commit has kept them.
+            keys.append(&mut unkept.1);
+            let_go.append(&mut unkept.0);
+            match crate::seen::keep(if let_go.is_empty() { &logged } else { &let_go }, &keys) {
+                Ok(()) => crate::wal::let_go(&let_go),
+                Err(err) => {
+                    eprintln!("the keys of {} committed requests were not kept beside the log, and the {} segments that hold them stay in it until they are: {err:#}", keys.len(), let_go.len());
+                    crate::wal::stays_named(&let_go);
+                    unkept = (let_go, keys);
+                }
+            }
             metrics.commit_ns.fetch_add(commit_ns, Relaxed);
             metrics.commits.fetch_add(1, Relaxed);
             metrics.rows_committed.fetch_add(rows, Relaxed);

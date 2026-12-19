@@ -637,6 +637,17 @@
   again it was taken a second time. A start now syncs each file of its
   log before it replays any of it, and one that it cannot sync stops the
   start.
+- **A segment whose requests could not be remembered beside the log stays
+  in the log.** What a commit's requests are remembered by is written to
+  a file beside the log before the log's files are let go of. Where that
+  could not be written (a volume that returns an error, or is full) the
+  commit said so and let the files go all the same: their frames were the
+  one other place those requests were known from, and a server that
+  started next took them again when they were sent again. The files now
+  stay, named by every commit that follows so that no start reads their
+  rows again, and the keeping is tried again with each commit; a server
+  that starts keeps them from the files before it deletes them, as it
+  did.
 
 ## 1.0.0, 18 December 2026
 
