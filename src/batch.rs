@@ -581,14 +581,29 @@ pub fn short_copy(of: &Field, map: &MapArray) -> Option<(Field, MapArray, Vec<St
     Some((field, copy, long_keys))
 }
 
-/// Whether a writer gives a file a copy of its short attributes where the
-/// file is to have one. It does unless the process is told not to
-/// (`SIGLAKE_SHORT_ATTRIBUTES=off`): a file is then what a writer that
-/// makes none writes, whatever its records hold. Copies that files already
-/// have are read and merged all the same.
+/// Whether this process makes copies of short attributes and reads them.
+/// It does unless it is told not to (`SIGLAKE_SHORT_ATTRIBUTES=off`), and
+/// what that means is by what the process does:
+///
+/// - a writer gives a file no copy, whatever its records hold: the file is
+///   what a writer that makes none writes;
+/// - a merge gives a row group it writes again no copy, in a file that has
+///   the copy's column too, never gives a file the column, and copies as
+///   they are the row groups it copies, each with the copy it had
+///   ([`crate::merge`]);
+/// - a reader reads no copy: what is asked of a map is read from the map,
+///   whatever the file has beside it.
 pub fn short_copies_made() -> bool {
     static MADE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *MADE.get_or_init(|| std::env::var("SIGLAKE_SHORT_ATTRIBUTES").map_or(true, |said| said != "off"))
+    *MADE.get_or_init(|| !short_copies_off(std::env::var("SIGLAKE_SHORT_ATTRIBUTES").ok().as_deref()))
+}
+
+/// Whether what `SIGLAKE_SHORT_ATTRIBUTES` holds turns the copies off: the
+/// word `off` as it is written here, in small letters, and no other, as
+/// each switch of the environment takes one word. Unset, empty or anything
+/// else (`OFF`, `0`, `false`), they are on.
+pub(crate) fn short_copies_off(said: Option<&str>) -> bool {
+    said.map(str::trim) == Some("off")
 }
 
 /// Whether a value of `map` is long: None for a map that is not of plain

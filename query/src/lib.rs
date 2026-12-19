@@ -192,6 +192,11 @@ pub struct Options {
     /// packed: what is held of a footer is let go whole when memory is short
     /// and read from the store again.
     pub whole_footers: bool,
+    /// Read what is asked of a record's attributes by key from a file's
+    /// copy of the short ones, where the file has one ([`short`]). Without
+    /// it, as with `SIGLAKE_SHORT_ATTRIBUTES=off` in the reader's
+    /// environment, no copy is read and every map is read from the map.
+    pub short_copies: bool,
     /// Open index files by the first level of their directories (`true`) or
     /// by their whole directories (`false`). `None`: by the first level
     /// when the table's directories are together more than
@@ -212,7 +217,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, store_bytes_a_second: 1200 << 20, store_burst_bytes: 16 << 20 }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, store_burst_bytes: 16 << 20 }
     }
 }
 
@@ -961,10 +966,14 @@ impl Engine {
             let state = datafusion::execution::SessionStateBuilder::new()
                 .with_config(config)
                 .with_runtime_env(env.build_arc()?)
-                .with_default_features()
-                .with_physical_optimizer_rule(Arc::new(short::ByKey))
-                .with_physical_optimizer_rule(Arc::new(paced::PacedJoins))
-                .build();
+                .with_default_features();
+            // Not by a reader told to read no copies: no scan is then told
+            // what it reads by key, and every map is read from the map.
+            let state = match options.short_copies && siglake::batch::short_copies_made() {
+                true => state.with_physical_optimizer_rule(Arc::new(short::ByKey)),
+                false => state,
+            };
+            let state = state.with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
             SessionContext::new_with_state(state)
         };
         for function in udf::all() {

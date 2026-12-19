@@ -548,9 +548,14 @@ mod tests {
 
     /// The same, of spans or data points or log records.
     async fn put_of(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, shape: Shape, copies: bool) {
+        put_as(store, table, name, rows, shape, copies, &ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }).await
+    }
+
+    /// The same, in the row groups and pages `how` says.
+    async fn put_as(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, shape: Shape, copies: bool, how: &ParquetOptions) {
         let set: IndexSet = "time-buckets,group-counts,seg3,positions,fields,minutes".parse().unwrap();
-        let built = siglake::index::build(rows, shape, &set, 1000, &mut Scratch::default()).unwrap();
-        let props = writer_properties(&ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }, shape).unwrap();
+        let built = siglake::index::build(rows, shape, &set, how.row_group_rows, &mut Scratch::default()).unwrap();
+        let props = writer_properties(how, shape).unwrap();
         let file = encode_as(rows, &props, 0, built.footer, copies).unwrap();
         assert_eq!(siglake::parquet_out::short_footer(&file.metadata).is_some(), copies);
         let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
@@ -583,13 +588,25 @@ mod tests {
     async fn asked_of_table(location: &str, name: &str, shape: Shape, sql: &str) -> (String, u64) {
         let named = |of: Shape| if shape == of { vec![name.to_string()] } else { Vec::new() };
         let options = Options { traces_tables: named(Shape::Traces), metrics_tables: named(Shape::Metrics), ..Options::default() };
-        let engine = Engine::with_catalog(&[(name.to_string(), location.to_string())], &options, None).unwrap();
+        let (rows, stats) = asked_with(location, name, sql, &options).await;
+        (rows, stats["bytes"].as_u64().unwrap())
+    }
+
+    /// The rows that answer `sql` from a reader of `options` that has
+    /// read nothing yet, and what it says answering took.
+    async fn asked_with(location: &str, name: &str, sql: &str, options: &Options) -> (String, serde_json::Value) {
+        let engine = Engine::with_catalog(&[(name.to_string(), location.to_string())], options, None).unwrap();
         // The table's own files first, which every question reads.
         engine.run(&format!("select count(*) from {name}")).await.unwrap();
+        answered(&engine, sql).await
+    }
+
+    /// The rows of the reply to `sql`, without what answering took, and
+    /// what it took.
+    async fn answered(engine: &Engine, sql: &str) -> (String, serde_json::Value) {
         let answer = engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
-        // The rows of the reply, without what answering took.
         let reply: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
-        (reply["rows"].to_string(), answer.stats["bytes"].as_u64().unwrap())
+        (reply["rows"].to_string(), answer.stats)
     }
 
     /// A footer as scans by key read it is kept beside the footer it was
@@ -789,6 +806,40 @@ mod tests {
                 assert!(bytes * 4 < plain_bytes, "merged: {sql}: {bytes} bytes read with copies, {plain_bytes} without");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader told to read no copies (`SIGLAKE_SHORT_ATTRIBUTES=off` in
+    /// its environment, which is this option) reads what is asked by key
+    /// from the map, whatever the file has beside it: the answers are the
+    /// same, and it reads the bytes a table without a copy takes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_told_to_read_no_copies_reads_the_map() {
+        let dir = std::env::temp_dir().join(format!("siglake-short-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (with_at, with_store, mut with) = made(&dir, "with").await;
+        let (plain_at, plain_store, mut plain) = made(&dir, "plain").await;
+        for (n, rows) in [records(0, 3000, "prompt"), records(3000, 3000, "answer")].iter().enumerate() {
+            put(&with_store, &mut with, &format!("f{n}"), rows, true).await;
+            put(&plain_store, &mut plain, &format!("f{n}"), rows, false).await;
+        }
+        let (reads, reads_none) = (Options::default(), Options { short_copies: false, ..Options::default() });
+        assert!(reads.short_copies);
+        let mut by_key = 0;
+        for (sql, _) in QUESTIONS.into_iter().filter(|(_, from_copy)| *from_copy == Some(true)) {
+            let (answer, took) = asked_with(&with_at, "logs", sql, &reads).await;
+            let (none_answer, none_took) = asked_with(&with_at, "logs", sql, &reads_none).await;
+            let (plain_answer, plain_took) = asked_with(&plain_at, "logs", sql, &reads_none).await;
+            let [bytes, none_bytes, plain_bytes] = [&took, &none_took, &plain_took].map(|took| took["bytes"].as_u64().unwrap());
+            assert_eq!((&answer, &none_answer), (&plain_answer, &plain_answer), "{sql}");
+            // Every file has a copy: read from it, little of the map is
+            // read; told to read none, all of it, as of the table
+            // without.
+            assert!(bytes * 4 < plain_bytes, "{sql}: {bytes} bytes read with copies, {plain_bytes} without");
+            assert!(none_bytes * 10 > plain_bytes * 9, "{sql}: {none_bytes} bytes read by a reader told to read no copies, {plain_bytes} of a table without");
+            by_key += 1;
+        }
+        assert!(by_key >= 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

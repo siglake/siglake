@@ -1629,21 +1629,27 @@ async fn put_parts(store: &Store, key: &StorePath, mut parts: mpsc::Receiver<Byt
 /// of the rows and the sending of most of them within it), and the store is
 /// what was left to send after that.
 async fn merge_streamed(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming) -> Result<Merged> {
+    merge_streamed_told(store, sources, shape, column_stats, fetches, how, Copying::told()).await
+}
+
+/// [`merge_streamed`] by a process that makes copies of short attributes
+/// ([`Copying::Found`]) or was told to make none ([`Copying::None`]).
+async fn merge_streamed_told(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming, copying: Copying) -> Result<Merged> {
     // Rows written again may turn out to be due a copy of their short
     // attributes that the file has no column for ([`WantsCopy`]): the merge
     // is then made again, from its beginning, with the column.
-    if crate::batch::own_attributes(shape).is_none() || !crate::batch::short_copies_made() {
-        return merge_streamed_as(store, sources, shape, column_stats, fetches, how, false).await;
+    if crate::batch::own_attributes(shape).is_none() || copying != Copying::Found {
+        return merge_streamed_as(store, sources, shape, column_stats, fetches, how, copying).await;
     }
-    match merge_streamed_as(store, sources.clone(), shape, column_stats, fetches, how, false).await {
-        Err(err) if err.downcast_ref::<WantsCopy>().is_some() => merge_streamed_as(store, sources, shape, column_stats, fetches, how, true).await,
+    match merge_streamed_as(store, sources.clone(), shape, column_stats, fetches, how, Copying::Found).await {
+        Err(err) if err.downcast_ref::<WantsCopy>().is_some() => merge_streamed_as(store, sources, shape, column_stats, fetches, how, Copying::Given).await,
         merged => merged,
     }
 }
 
-/// [`merge_streamed`], the file with a column for the copy of the short
-/// attributes whether or not a source has one (`with_copy`).
-async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming, with_copy: bool) -> Result<Merged> {
+/// [`merge_streamed`], with what it does about the copy of the short
+/// attributes in the file it writes (`copying`).
+async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming, copying: Copying) -> Result<Merged> {
     let t = Instant::now();
     let fetches = fetches.max(1);
     // Futures that own what they use, behind one type: the caller's task
@@ -1757,7 +1763,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         let mut sink = PartSink::new(upload_bytes, part_tx);
         let footers: Vec<&ParquetMetaData> = footers.iter().collect();
         let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let (metadata, again_rows) = splice_into(&mut sink, &footers, &paths, shape, together, with_copy, &mut window_of)?;
+        let (metadata, again_rows) = splice_into(&mut sink, &footers, &paths, shape, together, copying, &mut window_of)?;
         sink.finish()?;
         Ok((metadata, sink.written, again_rows))
     });
@@ -2178,15 +2184,15 @@ fn splice(sources: &[Source], shape: Shape, together: Together) -> Result<(Bytes
     let whole: Vec<Arc<Window>> = sources.iter().map(|s| Arc::new(Window::whole(s.data.clone()))).collect();
     let paths: Vec<&str> = sources.iter().map(|s| s.file.path.as_str()).collect();
     let footers_of: Vec<&ParquetMetaData> = footers.iter().collect();
-    let spliced = |with_copy: bool| -> Result<(Vec<u8>, u64)> {
+    let spliced = |copying: Copying| -> Result<(Vec<u8>, u64)> {
         let mut out = Vec::with_capacity(sources.iter().map(|s| s.data.len()).sum());
-        let (_, again_rows) = splice_into(&mut out, &footers_of, &paths, shape, together, with_copy, &mut |source, _| Ok(whole[source].clone()))?;
+        let (_, again_rows) = splice_into(&mut out, &footers_of, &paths, shape, together, copying, &mut |source, _| Ok(whole[source].clone()))?;
         Ok((out, again_rows))
     };
     // Made again with a column for the copy of the short attributes when
     // rows written again turn out to be due one that no source has.
-    let (out, again_rows) = match spliced(false) {
-        Err(err) if err.downcast_ref::<WantsCopy>().is_some() => spliced(true)?,
+    let (out, again_rows) = match spliced(Copying::told()) {
+        Err(err) if err.downcast_ref::<WantsCopy>().is_some() => spliced(Copying::Given)?,
         spliced => spliced?,
     };
     let out = Bytes::from(out);
@@ -2308,6 +2314,41 @@ struct Copies {
     /// stops the merge ([`WantsCopy`]): in a file without the copy's
     /// column, written by a process that makes copies, the first time.
     wants: bool,
+    /// Whether a copy is made of the rows written again: not by a process
+    /// told to make none ([`Copying::None`]), whose row groups written
+    /// again have none in a file with the copy's column either.
+    made: bool,
+}
+
+/// What a merge does about the copy of the short attributes
+/// ([`crate::batch::ShortCopy`]) in the file it writes. Whatever it does,
+/// a row group it copies as it is keeps what its file had and said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Copying {
+    /// As a process told to make no copies does
+    /// (`SIGLAKE_SHORT_ATTRIBUTES=off`): the file has the copy's column
+    /// where a source has it and no other way, a row group written again
+    /// has no entry in it and is said to have no copy, and no rows stop
+    /// the merge for one.
+    None,
+    /// The file has the column where a source has it and where the
+    /// sources' footers tell that rows written again are due a copy
+    /// ([`copy_told`]). Rows found due one in a file without the column
+    /// stop the merge ([`WantsCopy`]).
+    Found,
+    /// The file has the column whatever its sources have: the second try
+    /// of a merge the first stopped.
+    Given,
+}
+
+impl Copying {
+    /// What the merges of this process begin with.
+    fn told() -> Copying {
+        match crate::batch::short_copies_made() {
+            true => Copying::Found,
+            false => Copying::None,
+        }
+    }
 }
 
 /// What a merge stops with when rows it has written again are to have a
@@ -2342,7 +2383,7 @@ impl std::error::Error for WantsCopy {}
 /// Rows that are due a copy by less are found when they are read
 /// ([`WantsCopy`]).
 fn copy_told(footers: &[&ParquetMetaData], shape: Shape, again: &[bool]) -> bool {
-    let Some(own) = crate::batch::own_attributes(shape).filter(|_| crate::batch::short_copies_made()) else { return false };
+    let Some(own) = crate::batch::own_attributes(shape) else { return false };
     let mut i = 0;
     for footer in footers {
         let columns = footer.file_metadata().schema_descr();
@@ -2385,14 +2426,14 @@ const COPY_HELD_MOST: u64 = 256 << 20;
 impl Copies {
     /// For a file with the leaf columns of `written`, which was given the
     /// copy's column for the asking (`with_copy`) or has what its sources
-    /// have.
-    fn of(footers: &[&ParquetMetaData], shape: Shape, written: &parquet::schema::types::SchemaDescriptor, with_copy: bool) -> Copies {
+    /// have, by a merge that does about copies what `copying` says.
+    fn of(footers: &[&ParquetMetaData], shape: Shape, written: &parquet::schema::types::SchemaDescriptor, copying: Copying, with_copy: bool) -> Copies {
         let own = crate::batch::own_attributes(shape);
         let sources = footers.iter().map(|footer| crate::parquet_out::short_footer(footer)?.maps.remove(own?)).collect();
         let short = own.map(crate::batch::short_name);
         let leaves: Vec<usize> = (0..written.num_columns()).filter(|&leaf| short.as_deref().is_some_and(|short| written.column(leaf).path().parts().first().is_some_and(|root| root == short))).collect();
-        let wants = !with_copy && own.is_some() && crate::batch::short_copies_made() && leaves.is_empty();
-        Copies { own, leaves, sources, long_keys: Vec::new(), row_groups: Vec::new(), open: None, wants }
+        let wants = copying == Copying::Found && !with_copy && own.is_some() && leaves.is_empty();
+        Copies { own, leaves, sources, long_keys: Vec::new(), row_groups: Vec::new(), open: None, wants, made: copying != Copying::None }
     }
 
     /// Whether `name` is the copy's column, which the rows of a row group
@@ -2437,6 +2478,13 @@ impl Copies {
         let schema = rows.schema();
         let open = self.open.get_or_insert_with(|| Again { rows: Vec::new(), copies: Some(Vec::new()), long_keys: Default::default(), held: Default::default() });
         open.rows.push(rows.num_rows());
+        // A process told to make no copies makes none of the rows it
+        // writes again: they are counted, for the entries without a value
+        // that stand where their copy would.
+        if !self.made {
+            open.copies = None;
+            return;
+        }
         if self.leaves.is_empty() {
             // The file has no column for a copy: what is kept is whether
             // the rows are due one, which mostly the lengths of their
@@ -2547,7 +2595,7 @@ fn write_none(column: &mut parquet::file::writer::SerializedColumnWriter<'_>, ro
 /// written again. The sources have the same columns, but for the maps of
 /// typed values each left out and the copy of the short attributes that
 /// some made ([`Joined`]).
-fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&str], shape: Shape, together: Together, with_copy: bool, part: &mut dyn FnMut(usize, usize) -> Result<Arc<Window>>) -> Result<(ParquetMetaData, u64)> {
+fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&str], shape: Shape, together: Together, copying: Copying, part: &mut dyn FnMut(usize, usize) -> Result<Arc<Window>>) -> Result<(ParquetMetaData, u64)> {
     let first = *footers.first().context("nothing to merge")?;
     // The row groups in their order, and which of them are written again:
     // a small one beside a small one. One alone would gain nothing.
@@ -2558,8 +2606,13 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
     let again: Vec<bool> = (0..rows.len()).map(|i| small(i) && ((i > 0 && small(i - 1)) || (i + 1 < rows.len() && small(i + 1)))).collect();
     // The file's columns: its sources', and one for the copy of the short
     // attributes where a source has one, where the rows written again were
-    // found to be due one (`with_copy`), and where the footers tell it.
-    let with_copy = with_copy || copy_told(footers, shape, &again);
+    // found to be due one ([`Copying::Given`]), and where the footers tell
+    // it: never for the asking of a process told to make no copies.
+    let with_copy = match copying {
+        Copying::None => false,
+        Copying::Found => copy_told(footers, shape, &again),
+        Copying::Given => true,
+    };
     let joined = Joined::of(footers, paths, shape, with_copy)?;
     // The rows written again that follow each row group with none copied
     // between, and their stored bytes.
@@ -2594,7 +2647,7 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
         Some(joined) => joined.root.clone(),
         None => first.file_metadata().schema_descr().root_schema_ptr(),
     };
-    let mut copies = Copies::of(footers, shape, &parquet::schema::types::SchemaDescriptor::new(root.clone()), with_copy);
+    let mut copies = Copies::of(footers, shape, &parquet::schema::types::SchemaDescriptor::new(root.clone()), copying, with_copy);
     let mut writer = SerializedFileWriter::new(out, root, Arc::new(properties))?;
     // What reading a source's rows and writing them again takes: made when
     // the first such row group comes.
@@ -4843,6 +4896,32 @@ mod tests {
         })
     }
 
+    /// Rows that are due a copy and that no footer tells of
+    /// ([`copy_told`]): each with one value just long among its
+    /// attributes, under `prompt`, beside six of a letter or two.
+    fn brief_batch(first: usize, rows: usize) -> RecordBatch {
+        with_own(&batch(first, rows), |row| {
+            let i = first + row;
+            let mut entries = vec![("model", format!("m{}", i % 3)), ("prompt", noise(i, 300)), ("tool", format!("t{}", i % 5))];
+            entries.extend(["a", "b", "c", "d"].map(|key| (key, format!("{}", i % 7))));
+            entries
+        })
+    }
+
+    /// The file a merge of `sources` writes that does about copies what
+    /// `copying` says, tried once, and its footer.
+    fn spliced_as(sources: &[Source], together: Together, copying: Copying) -> Result<(Bytes, ParquetMetaData)> {
+        let footers: Vec<ParquetMetaData> = sources.iter().map(|source| footer_of(&source.data, "").unwrap()).collect();
+        let footers: Vec<&ParquetMetaData> = footers.iter().collect();
+        let paths: Vec<&str> = sources.iter().map(|_| "a").collect();
+        let whole: Vec<Arc<Window>> = sources.iter().map(|source| Arc::new(Window::whole(source.data.clone()))).collect();
+        let mut out = Vec::new();
+        splice_into(&mut out, &footers, &paths, Shape::Otel, together, copying, &mut |source, _| Ok(whole[source].clone()))?;
+        let out = Bytes::from(out);
+        let footer = footer_of(&out, "")?;
+        Ok((out, footer))
+    }
+
     /// The entries of each row of the map `name` of `rows`.
     fn entries_of(rows: &RecordBatch, name: &str) -> Vec<Vec<(String, String)>> {
         let map = rows.column_by_name(name).unwrap().as_map();
@@ -5098,7 +5177,7 @@ mod tests {
             // Found as the rows are read, the merge stops and says so.
             let paths = ["a", "b"];
             let whole: Vec<Arc<Window>> = sources.iter().map(|source| Arc::new(Window::whole(source.data.clone()))).collect();
-            let first = splice_into(Vec::new(), &footers, &paths, Shape::Otel, again, false, &mut |source, _| Ok(whole[source].clone()));
+            let first = splice_into(Vec::new(), &footers, &paths, Shape::Otel, again, Copying::Found, &mut |source, _| Ok(whole[source].clone()));
             assert_eq!(first.as_ref().err().map(|err| err.downcast_ref::<WantsCopy>().is_some()), if told { None } else { Some(true) });
             // Copied, the row groups are as they were.
             let copied = build_as(&sources, Shape::Otel, Together::NONE).unwrap();
@@ -5114,6 +5193,13 @@ mod tests {
             let copy = crate::parquet_out::short_footer(&built.metadata).unwrap().maps.remove(col::LOG_ATTRIBUTES).unwrap();
             assert_eq!((built.metadata.num_row_groups(), copy.row_groups.len()), (2, 2));
             assert!((0..2).all(|g| copy.holds(g, ["model", "tool"]) && !copy.holds(g, ["prompt"])));
+            // A process told to make no copies makes the file a merge
+            // made before there were any: no column, and nothing said.
+            let (none, none_footer) = spliced_as(&sources, again, Copying::None).unwrap();
+            let merged = read_all(&none);
+            assert_eq!(entries_of(&merged, col::LOG_ATTRIBUTES), wanted);
+            assert!(merged.column_by_name(SHORT).is_none() && crate::parquet_out::short_footer(&none_footer).is_none());
+            assert_eq!(none_footer.file_metadata().schema_descr().root_schema(), footers[0].file_metadata().schema_descr().root_schema());
             let with = source_as(&arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap(), set, 3000, true);
             let (made, by_writer) = (footer_of(&built.data, "").unwrap(), footer_of(&with.data, "").unwrap());
             assert_eq!(made.file_metadata().schema_descr().root_schema(), by_writer.file_metadata().schema_descr().root_schema());
@@ -5123,6 +5209,88 @@ mod tests {
             let told_twice = crate::parquet_out::short_footer(&twice.metadata).unwrap().maps.remove(col::LOG_ATTRIBUTES).unwrap();
             assert_eq!(told_twice.row_groups.iter().filter(|said| said.is_some()).count(), twice.metadata.num_row_groups());
         }
+    }
+
+    /// A merge by a process told to make no copies
+    /// (`SIGLAKE_SHORT_ATTRIBUTES=off`) gives the rows it writes again
+    /// none, in a file that has the copy's column of its sources too: the
+    /// row group has no entry there and is said to have no copy. A row
+    /// group it copies is as it was, with the copy it had. And no rows
+    /// stop it for a copy they are due.
+    #[test]
+    fn a_merge_told_to_make_no_copies_gives_the_rows_it_writes_again_none() {
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let again = Together::by_rows(2000, 3000);
+        // Small row groups with a copy, one that is not small with its
+        // copy, and small ones without.
+        let batches = [long_batch(0, 3000, "prompt"), long_batch(3000, 3000, "prompt"), long_batch(6000, 3000, "prompt")];
+        let sources = [source_as(&batches[0], set, 1000, true), source_as(&batches[1], set, 3000, true), source_as(&batches[2], set, 1000, false)];
+        let wanted = entries_of(&arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap(), col::LOG_ATTRIBUTES);
+        let short: Vec<Vec<(String, String)>> = wanted.iter().map(|row| row.iter().filter(|(_, value)| value.len() <= crate::batch::LONG_VALUE).cloned().collect()).collect();
+        let copy_of = |footer: &ParquetMetaData| crate::parquet_out::short_footer(footer).and_then(|mut said| said.maps.remove(col::LOG_ATTRIBUTES));
+
+        // A process that makes copies gives each row group written again
+        // its own, and keeps the one copied.
+        let (made, made_footer) = spliced_as(&sources, again, Copying::Found).unwrap();
+        assert_eq!(made_footer.row_groups().iter().map(|group| group.num_rows()).collect::<Vec<_>>(), [3000, 3000, 3000]);
+        assert_eq!(entries_of(&read_all(&made), SHORT), short);
+        assert!(copy_of(&made_footer).unwrap().row_groups.iter().all(Option::is_some));
+
+        // Told to make none: the map is whole, the row groups written
+        // again have no entry in the copy's column, and the one copied
+        // has every one it had.
+        let (none, none_footer) = spliced_as(&sources, again, Copying::None).unwrap();
+        assert_eq!(none_footer.row_groups().iter().map(|group| group.num_rows()).collect::<Vec<_>>(), [3000, 3000, 3000]);
+        let merged = read_all(&none);
+        assert_eq!(entries_of(&merged, col::LOG_ATTRIBUTES), wanted);
+        let kept = entries_of(&merged, SHORT);
+        assert!(kept[..3000].iter().chain(&kept[6000..]).all(|row| row.is_empty()));
+        assert_eq!(kept[3000..6000], short[3000..6000]);
+        let said = copy_of(&none_footer).unwrap();
+        assert_eq!(said.row_groups.iter().map(Option::is_some).collect::<Vec<_>>(), [false, true, false]);
+        assert!(said.holds(1, ["model", "tool"]) && !said.holds(1, ["prompt"]) && !said.holds(0, ["model"]) && !said.holds(2, ["model"]));
+        // The copy that was copied is the bytes it was.
+        let copied = |footer: &ParquetMetaData, group: usize| -> Vec<(i64, i64)> {
+            footer.row_group(group).columns().iter().filter(|column| column.column_path().parts()[0] == SHORT).map(|column| (column.compressed_size(), column.num_values())).collect()
+        };
+        assert_eq!(copied(&none_footer, 1), copied(&footer_of(&sources[1].data, "").unwrap(), 0));
+        assert!(copied(&none_footer, 1).iter().all(|(_, values)| *values > 3000) && copied(&none_footer, 0).iter().all(|(_, values)| *values == 3000));
+        // It has the columns the file of a process that makes copies has.
+        assert_eq!(none_footer.file_metadata().schema_descr().root_schema(), made_footer.file_metadata().schema_descr().root_schema());
+
+        // Where it writes every row group again, the file has the column
+        // its sources have and says nothing of it: it is read as a file
+        // without one.
+        let (none, none_footer) = spliced_as(&[source_as(&batches[0], set, 1000, true), source_as(&batches[2], set, 1000, true)], again, Copying::None).unwrap();
+        let merged = read_all(&none);
+        assert!(entries_of(&merged, SHORT).iter().all(|row| row.is_empty()) && merged.num_rows() == 6000);
+        assert!(crate::parquet_out::short_footer(&none_footer).is_none());
+
+        // Rows due a copy that no source has a column for do not stop it,
+        // whether their footers tell of them or not, and what it writes
+        // has no such column.
+        let longer = |first: usize| with_own(&batch(first, 600), |row| vec![("model", format!("m{}", row % 3)), ("prompt", noise(first + row, 9000)), ("tool", format!("t{}", row % 5))]);
+        for (told, due) in [(false, [brief_batch(0, 600), brief_batch(600, 600)]), (true, [longer(0), longer(600)])] {
+            let sources = [source_as(&due[0], set, 200, false), source_as(&due[1], set, 200, false)];
+            let footers: Vec<ParquetMetaData> = sources.iter().map(|source| footer_of(&source.data, "").unwrap()).collect();
+            assert_eq!(copy_told(&footers.iter().collect::<Vec<_>>(), Shape::Otel, &[true; 6]), told);
+            // A process that makes copies is stopped by them, or told.
+            assert_eq!(spliced_as(&sources, again, Copying::Found).err().map(|err| err.downcast_ref::<WantsCopy>().is_some()), if told { None } else { Some(true) });
+            let (none, none_footer) = spliced_as(&sources, again, Copying::None).unwrap();
+            assert!(read_all(&none).column_by_name(SHORT).is_none() && crate::parquet_out::short_footer(&none_footer).is_none());
+            assert_eq!((none_footer.num_row_groups(), none_footer.file_metadata().num_rows()), (1, 1200));
+        }
+    }
+
+    /// Only the word `off` turns the copies off.
+    #[test]
+    fn copies_are_off_by_one_word() {
+        assert!(crate::batch::short_copies_off(Some("off")) && crate::batch::short_copies_off(Some(" off\n")));
+        for said in [None, Some(""), Some("OFF"), Some("Off"), Some("0"), Some("false"), Some("no"), Some("on"), Some("of f")] {
+            assert!(!crate::batch::short_copies_off(said), "{said:?}");
+        }
+        // And this process, which was told nothing, makes them.
+        assert_eq!(Copying::told(), Copying::Found);
     }
 
     /// Merges of old files under way at once: one, and one more for every
@@ -5335,7 +5503,9 @@ mod tests {
         let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
         let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
         let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
-        let mut sources = [source_as(&long_batch(0, 3000, "prompt"), set, 1000, false), source_as(&long_batch(3000, 3000, "prompt"), set, 1000, false)];
+        // Rows no footer tells of, so that it is their reading that finds
+        // them due a copy.
+        let mut sources = [source_as(&brief_batch(0, 3000), set, 1000, false), source_as(&brief_batch(3000, 3000), set, 1000, false)];
         for (i, source) in sources.iter_mut().enumerate() {
             let (data, index) = (format!("data/s{i}.parquet"), format!("index/s{i}.puffin"));
             store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
@@ -5347,9 +5517,20 @@ mod tests {
         let whole = build_as(&sources, Shape::Otel, Together::default()).unwrap();
         assert!(crate::parquet_out::short_footer(&whole.metadata).is_some() && whole.again_rows == 6000);
         let in_store: Vec<MergeSource> = sources.iter().map(|s| MergeSource { file: s.file.clone(), kept: None }).collect();
-        let first = merge_streamed_as(&store, in_store.clone(), Shape::Otel, true, 4, &Streaming::default(), false).await;
+        let first = merge_streamed_as(&store, in_store.clone(), Shape::Otel, true, 4, &Streaming::default(), Copying::Found).await;
         assert!(first.err().is_some_and(|err| err.downcast_ref::<WantsCopy>().is_some()));
         let files = || (std::fs::read_dir(dir.join("data")).unwrap().count(), std::fs::read_dir(dir.join("index")).unwrap().count());
+        assert_eq!(files(), (2, 2));
+        // A process told to make no copies is not stopped, and its file
+        // has none: the one a merge holding the sources whole makes so.
+        let none = merge_streamed_told(&store, in_store.clone(), Shape::Otel, true, 4, &Streaming::default(), Copying::None).await.unwrap();
+        let none_data = fetch(&store, &none.file.path).await.unwrap();
+        assert!(none_data == spliced_as(&sources, Together::default(), Copying::None).unwrap().0);
+        assert!(crate::parquet_out::short_footer(&footer_of(&none_data, "").unwrap()).is_none() && read_all(&none_data).column_by_name(SHORT).is_none());
+        assert_eq!((none.file.rows, none.again_rows, files()), (6000, 6000, (3, 3)));
+        for kept in [&none.file.path, &none.file.index.as_ref().unwrap().path] {
+            std::fs::remove_file(kept.strip_prefix("file://").unwrap()).unwrap();
+        }
         assert_eq!(files(), (2, 2));
         let merged = merge_files(&store, in_store, Shape::Otel, true, 4).await.unwrap();
         assert!(fetch(&store, &merged.file.path).await.unwrap() == whole.data);

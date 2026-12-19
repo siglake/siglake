@@ -459,6 +459,7 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         column_index: !common.no_column_index,
         index_runs: common.index_runs,
         whole_footers: common.whole_footers,
+        short_copies: true,
         index_first: match common.index_open.as_str() {
             "auto" => None,
             "whole" => Some(false),
