@@ -238,6 +238,35 @@
   client is untried**: the release's workflow builds it there on a Mac,
   and has not yet run; on a Linux machine every crate of it compiles for
   both of macOS's processors, and it cannot be linked there.
+- **A merge leaves row groups of few rows and many bytes as they are.**
+  1.0.0 put small row groups together by their rows alone: every row
+  group of fewer than 65,536 rows that followed another was read and
+  written again, as groups of 262,144 rows, whatever its bytes. Spans
+  that carry what a model was asked and what it said are 7 kB each stored
+  and 65 kB unpacked, and a server writes some 8,000 of them to a row
+  group of 57 MiB, so the first merge of a table of them wrote every span
+  again (116 and 126 s, 57 processor seconds and 3.7 GiB held, where
+  copying them takes 48 s, 5 and 0.3 GiB) into row groups of 1.8 GiB
+  stored and 16 GiB unpacked. A reader has a row group's
+  column from the store in one request and unpacks it on one thread: a
+  question that reads every span's attributes took 30 to 50 s of the two
+  row groups left of 518,900 such spans, with half a processor busy of
+  sixteen, where it had taken 4 s before the merge. A row group is
+  now small only when it is under 8 MiB stored as well, by what its
+  file's footer says, and small ones are put together until they are
+  262,144 rows or 32 MiB stored, whichever comes first; after a merge the
+  same question takes 4 s, as before it. A fold of late rows into their days built
+  each file of 262,144 rows whole in memory, 17 GiB of such spans, and is
+  now full at 512 MiB of rows as well, as a worker's batch is. Rows
+  stored at under 128 bytes each, as log lines are, are merged as they
+  were: 300 million lines of the hard test, loaded once and merged by
+  1.0.0 and by this, come to the same 28 files of 606 row groups, every
+  file byte for byte the same. A table that 1.0.0 has merged keeps the
+  row groups it was left with. **Not mended by this**: DuckDB reads a
+  table through its Iceberg metadata one data file to a thread, so its
+  read of every span of the merged table, one file of 3.5 GiB, takes 77
+  to 105 s whatever the file's row groups are, where it takes 6 s of the
+  file read by itself and 7 s of the 70 or so files before the merge.
 
 ## 1.0.0, 18 December 2026
 

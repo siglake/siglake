@@ -856,8 +856,8 @@ the bytes: spans that carry what a model was asked and what it said are
 went by rows alone, wrote every span again into row groups of 1.8 GiB. A
 reader has a row group's column from the store in one request and unpacks
 it on one thread, so a question that reads every span's attributes took 30
-to 42 s of the two row groups 1.0.0 left of 518,900 such spans, with half
-a processor busy of sixteen, and takes 4 s of the 68 a merge leaves now.
+to 50 s of the two row groups 1.0.0 left of 518,900 such spans, with half
+a processor busy of sixteen, and takes 4 s of the 70 a merge leaves now.
 
 The keys of an index (the rows of each trace, and of each attribute value
 too rare in a file to be a term of it) are merged the same way. Each
