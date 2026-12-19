@@ -13,6 +13,12 @@ manifest, `<manifest without .avro>.files.json.zst`. This reads those too
 and puts each manifest's files where a list that held them itself has them,
 so what is printed has every file under `manifests[].files`.
 
+A table with more files outside its gathered manifests than a list is
+written for has no list. In S3 and in a directory the name of the newest is
+then not there; in Google Cloud Storage it is there and holds no bytes,
+which is its way of saying so. That is no list of no files, and no failure
+to read: it is said (`NoList`).
+
 The location is an s3:// or gs:// URL or a local directory. As a module,
 `whole(location, version=None)` returns the document.
 """
@@ -27,17 +33,22 @@ def fetch(path):
     if path.startswith(("s3://", "gs://")):
         # Each store's own tool reads it. A store refuses a request now and
         # then: asked again twice before the object is said not to have
-        # been read.
+        # been read. An object of no bytes is read when the tool says it
+        # has read it: nothing is what it holds.
         tool = ["aws", "s3", "cp", "--only-show-errors", path, "-"] if path.startswith("s3://") else ["gcloud", "storage", "cat", path]
         for pause in (1, 4, None):
             got = subprocess.run(tool, capture_output=True)
-            if got.returncode == 0 and got.stdout:
+            if got.returncode == 0:
                 return got.stdout
             if pause is None:
                 raise OSError(f"{path} was not read: {got.stderr.decode()[:300]}")
             time.sleep(pause)
     with open(path, "rb") as f:
         return f.read()
+
+
+class NoList(ValueError):
+    """The version asked for has no file list: its name says so."""
 
 
 def unpacked(data):
@@ -47,7 +58,10 @@ def unpacked(data):
 def whole(location, version=None):
     location = location.rstrip("/")
     name = "current" if version is None else f"v{version}"
-    doc = unpacked(fetch(f"{location}/metadata/{name}.files.json.zst"))
+    data = fetch(f"{location}/metadata/{name}.files.json.zst")
+    if not data:
+        raise NoList(f"{location}: {name}.files.json.zst holds no bytes, which says that the version has no file list")
+    doc = unpacked(data)
     apart = [m for m in doc["manifests"] if m.get("apart")]
 
     def beside(manifest):
