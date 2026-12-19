@@ -843,6 +843,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A reader that reads no column index with a footer
+    /// (`--no-column-index`) leaves a scan to read a file's page indexes
+    /// again where a question bounds a plain column, and what the scan
+    /// reads then stands in the place of the footer's own as scans by key
+    /// read it ([`super::view`]). It reads them where that footer says
+    /// they are, which for a map read from its copy is where the copy's
+    /// are: the answers are the same, and the copy is what is read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_that_reads_the_page_indexes_again_reads_the_copy_s() {
+        let dir = std::env::temp_dir().join(format!("siglake-short-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (with_at, with_store, mut with) = made(&dir, "with").await;
+        let (plain_at, plain_store, mut plain) = made(&dir, "plain").await;
+        for (n, rows) in [records(0, 3000, "prompt"), records(3000, 3000, "answer")].iter().enumerate() {
+            put(&with_store, &mut with, &format!("f{n}"), rows, true).await;
+            put(&plain_store, &mut plain, &format!("f{n}"), rows, false).await;
+        }
+        let (reads, again) = (Options::default(), Options { column_index: false, ..Options::default() });
+        assert!(reads.column_index && again.short_copies);
+        // Asked by key, with a bound on a plain column that pages can be
+        // passed by for: a time, and a service.
+        let questions = [
+            "select log_attributes['tool'] as tool, count(*) as n from logs where timestamp_ns >= 1700000001000000000 and timestamp_ns < 1700000004500000000 group by 1 order by 1",
+            "select log_attributes['model'] as model, count(*) as n from logs where timestamp_ns >= 1700000002500000000 and log_attributes['tool'] = 't2' group by 1 order by 1",
+            "select count(*) as n from logs where service_name = 'svc-1' and log_attributes['model'] = 'm2' and timestamp_ns < 1700000005000000000",
+        ];
+        let mut read_again = 0;
+        for sql in questions {
+            let (answer, took) = asked_with(&with_at, "logs", sql, &reads).await;
+            let (again_answer, again_took) = asked_with(&with_at, "logs", sql, &again).await;
+            let (plain_answer, plain_took) = asked_with(&plain_at, "logs", sql, &again).await;
+            let [bytes, again_bytes, plain_bytes] = [&took, &again_took, &plain_took].map(|took| took["bytes"].as_u64().unwrap());
+            assert_eq!((&answer, &again_answer), (&plain_answer, &plain_answer), "{sql}");
+            // The copy is read, with the indexes read again or without:
+            // little of what a table without one takes.
+            assert!(again_bytes * 4 < plain_bytes, "{sql}: {again_bytes} bytes read with the page indexes read again, {plain_bytes} of a table without a copy");
+            read_again += usize::from(again_bytes > bytes);
+        }
+        // The scan did read page indexes again for some question: else
+        // this test asks nothing of that way, and is to be asked anew.
+        assert!(read_again > 0, "no question had its page indexes read again by the scan");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Text of `len` letters of sixty-four that says nothing twice: a
     /// long value that is stored in three quarters of its length, where
     /// [`noise`] is stored in half.
