@@ -237,6 +237,8 @@ pub struct ScanWork {
     /// the files' footers ([`Unit::bytes`]): known when a question is
     /// planned.
     pub bytes_to_read: AtomicU64,
+    /// The same with every row group that is read in part counted whole.
+    pub bytes_to_read_at_most: AtomicU64,
     /// Row groups with rows the filters chose that were left unread because
     /// their times stop short of the rows a query keeps.
     pub row_groups_out_of_reach: AtomicU64,
@@ -770,27 +772,28 @@ impl LogsTable {
         Ok((per_file.into_iter().flat_map(|(units, _)| units).collect(), outside))
     }
 
-    /// The table's store, read for the question whose plan is being made
-    /// ([`RoomShare::of_the_plan`]): each read says whose it is, and where the
-    /// store's reads are paced those of one question wait their turn among
-    /// the questions' ([`crate::store::Asking`]). As it is where no
-    /// question's plan is.
+    /// The table's store as the question whose plan is being made reads
+    /// it ([`crate::lanes::Question::planning`]): what its indexes and
+    /// footers take of the store while the plan is made is counted to it,
+    /// as its scans' reads are. The store as it is where no question's is.
     fn asking(&self) -> Arc<dyn object_store::ObjectStore> {
-        match RoomShare::planned_for() {
-            Some(share) => Arc::new(crate::store::Asking::new(self.store.store.clone(), share)),
+        match crate::lanes::Question::planning() {
+            Some(question) => Arc::new(crate::store::Asking::new(self.store.store.clone(), question)),
             None => self.store.store.clone(),
         }
     }
 
     /// Count `more` to what is planned to be read of this table: files,
-    /// row groups, rows and bytes. To the table's sums since the process
-    /// started, which every question's plans are in, and to the question
-    /// whose plan this task is making ([`RoomShare::plans`]): what a question
-    /// is told its plan was planned to read is its own count, with
-    /// nothing in it of a question planned beside it.
-    fn plans(&self, more: [u64; 4]) {
+    /// row groups, rows, bytes, and the bytes at the most. To the table's
+    /// sums since the process started, which every question's plans are
+    /// in, and to the question whose plan this task is making
+    /// ([`RoomShare::plans`]): what a question is told its plan was planned
+    /// to read is its own count, with nothing in it of a question planned
+    /// beside it, and a question is long or not by its own
+    /// ([`crate::lanes::Lanes::class`]).
+    fn plans(&self, more: [u64; 5]) {
         let work = &self.work;
-        for (sum, more) in [&work.files_to_read, &work.row_groups_to_read, &work.rows_to_read, &work.bytes_to_read].into_iter().zip(more) {
+        for (sum, more) in [&work.files_to_read, &work.row_groups_to_read, &work.rows_to_read, &work.bytes_to_read, &work.bytes_to_read_at_most].into_iter().zip(more) {
             sum.fetch_add(more, Relaxed);
         }
         if let Some(share) = RoomShare::planned_for() {
@@ -809,7 +812,11 @@ impl LogsTable {
     /// reading them ([`known`]), for a scan of every row of its files. Any
     /// other scan says how many rows it gives at the most ([`at_most`]).
     fn parquet(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>) -> Result<Arc<dyn ExecutionPlan>> {
-        let n_groups = self.options.partitions.clamp(1, units.len().max(1));
+        // The question the plan is made for, where it is one's: a long
+        // question may be given fewer streams than another.
+        let question = crate::lanes::Question::planning();
+        let streams = question.as_ref().and_then(|question| question.scan_streams()).unwrap_or(self.options.partitions);
+        let n_groups = streams.clamp(1, units.len().max(1));
         let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
         let said = known.unwrap_or_else(|| at_most(&self.schema, units.iter().map(|unit| unit.rows).sum()));
         // What reading a row group holds is told from the columns read: the
@@ -821,8 +828,10 @@ impl LogsTable {
             }
             columns
         });
-        // What the question is planned to read, said before a row is read.
-        self.plans([0, 0, 0, units.iter().map(|unit| unit.bytes(columns.as_ref())).sum::<u64>()]);
+        // What the question is planned to read, said before a row is read:
+        // the bytes as they are reckoned, and at the most.
+        let (bytes, most) = units.iter().map(|unit| unit.bytes(columns.as_ref())).fold((0u64, 0u64), |sum, each| (sum.0 + each.0, sum.1 + each.1));
+        self.plans([0, 0, 0, bytes, most]);
         // Dealt in turn, so the streams begin with the newest row groups and
         // a file's row groups are read side by side.
         for (i, unit) in units.into_iter().enumerate() {
@@ -1036,7 +1045,7 @@ impl LogsTable {
     /// with the wanted columns, the rows in range are kept, and it is dropped
     /// again. `column_filters` let the reader skip, and are not checked.
     async fn read_checked(&self, state: &dyn Session, files: Vec<(File, Option<Bitmap>)>, wanted: Vec<usize>, time_filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
-        self.plans([files.len() as u64, 0, 0, 0]);
+        self.plans([files.len() as u64, 0, 0, 0, 0]);
         let units = self.units(files).await?;
         self.read_units_checked(state, units, wanted, time_filters, column_filters)
     }
@@ -1045,7 +1054,7 @@ impl LogsTable {
     /// one of `filters` holds for, with the columns `wanted`: the filters
     /// are ones DataFusion was told are taken care of.
     fn read_units_holding(&self, state: &dyn Session, units: Vec<Unit>, wanted: Vec<usize>, filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
-        self.plans([0, units.len() as u64, units.iter().map(|unit| unit.rows).sum::<u64>(), 0]);
+        self.plans([0, units.len() as u64, units.iter().map(|unit| unit.rows).sum::<u64>(), 0, 0]);
         let table_schema = DFSchema::try_from(self.schema.clone())?;
         // What the filters look at is read with what is wanted.
         let mut read = wanted.clone();
@@ -1066,7 +1075,7 @@ impl LogsTable {
 
     /// [`LogsTable::read_checked`] of row groups already found.
     fn read_units_checked(&self, state: &dyn Session, units: Vec<Unit>, wanted: Vec<usize>, time_filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
-        self.plans([0, units.len() as u64, units.iter().map(|unit| unit.rows).sum::<u64>(), 0]);
+        self.plans([0, units.len() as u64, units.iter().map(|unit| unit.rows).sum::<u64>(), 0, 0]);
         let table_schema = DFSchema::try_from(self.schema.clone())?;
         if time_filters.is_empty() {
             return self.parquet(units, Some(wanted), physical(state, column_filters, &table_schema)?, None, None);
@@ -1448,14 +1457,17 @@ struct Unit {
 
 impl Unit {
     /// The bytes the chunks of `columns` take in this row group, every
-    /// column without a list, by what the file's footer says of them; and
-    /// of a row group an index chose some rows of, as much of that as the
-    /// rows to read are of its rows. That share is a reckoning and no
+    /// column without a list, by what the file's footer says of them: two
+    /// figures. The second is the chunks whole, the most that reading
+    /// them takes from the store. The first is the same but of a row
+    /// group an index chose some rows of, where it is as much of that as
+    /// the rows to read are of its rows. That share is a reckoning and no
     /// bound: the pages the chosen rows lie in are fetched whole, which
-    /// is more than it says where the rows are spread over the row group
-    /// and can be less where they lie together in small pages.
-    fn bytes(&self, columns: Option<&HashSet<String>>) -> u64 {
-        let Some(footer) = &self.footer else { return 0 };
+    /// is nearer the second where the rows are spread over the row group
+    /// and can be less than the first where they lie together in small
+    /// pages.
+    fn bytes(&self, columns: Option<&HashSet<String>>) -> (u64, u64) {
+        let Some(footer) = &self.footer else { return (0, 0) };
         let group = footer.row_group(self.row_group);
         let chunks: u64 = group
             .columns()
@@ -1464,8 +1476,8 @@ impl Unit {
             .map(|chunk| chunk.compressed_size().max(0) as u64)
             .sum();
         match group.num_rows() as u64 {
-            rows if rows > self.rows => (chunks as u128 * self.rows as u128 / rows as u128) as u64,
-            _ => chunks,
+            rows if rows > self.rows => ((chunks as u128 * self.rows as u128 / rows as u128) as u64, chunks),
+            _ => (chunks, chunks),
         }
     }
 }
@@ -2781,7 +2793,7 @@ impl LogsTable {
         } else {
             let files = with_rows(inside);
             if !files.is_empty() {
-                self.plans([files.len() as u64, 0, 0, 0]);
+                self.plans([files.len() as u64, 0, 0, 0, 0]);
                 let reading = Instant::now();
                 units = self.units_of(files, by_row_groups.clone()).await?;
                 self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
@@ -2796,7 +2808,7 @@ impl LogsTable {
         let cut = if filled { Vec::new() } else { with_rows(cut) };
         let mut checked: Vec<Unit> = Vec::new();
         if !cut.is_empty() {
-            self.plans([cut.len() as u64, 0, 0, 0]);
+            self.plans([cut.len() as u64, 0, 0, 0, 0]);
             let reading = Instant::now();
             let unit_ns = self.time_unit_ns().filter(|_| self.options.row_group_times);
             let (placed, outside) = self.placed_units(cut, unit_ns.map(|unit_ns| (time, unit_ns, count_only)), by_row_groups.clone()).await?;
@@ -2823,7 +2835,7 @@ impl LogsTable {
         // for is found by reading them.
         let mut keyed_units: Vec<Unit> = Vec::new();
         if !by_keys.is_empty() && !filled {
-            self.plans([by_keys.len() as u64, 0, 0, 0]);
+            self.plans([by_keys.len() as u64, 0, 0, 0, 0]);
             let reading = Instant::now();
             keyed_units = self.units_of(by_keys, by_row_groups.clone()).await?;
             self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
@@ -2866,7 +2878,7 @@ impl LogsTable {
                 filled = rows_in(&units) >= limit as u64;
             }
             if !units.is_empty() {
-                self.plans([0, units.len() as u64, rows_in(&units), 0]);
+                self.plans([0, units.len() as u64, rows_in(&units), 0, 0]);
                 // Every row of the table, with nothing asked of them: how
                 // many they are and between which times they lie is known
                 // from the list of the table's files.

@@ -170,7 +170,7 @@ impl Served {
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
             Unanswered::Memory(_) => self.out_of_memory.fetch_add(1, Relaxed),
-            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor => 0,
+            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor | Unanswered::Busy(_) => 0,
         };
     }
 }
@@ -377,6 +377,24 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
         let _ = writeln!(text, "siglake_query_scans_eased_row_groups {}", scans.eased.0);
         let _ = writeln!(text, "siglake_query_scans_eased_s {}", scans.eased.1);
     }
+    let lanes = engine.lanes();
+    if lanes.settings.on() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let counted = &lanes.counted;
+        for why in crate::lanes::Why::ALL {
+            let _ = writeln!(text, "siglake_query_long_questions{{by=\"{}\"}} {}", why.name(), counted.long_by[why as usize - 1].load(Relaxed));
+        }
+        let _ = writeln!(text, "siglake_query_long_questions_under_way {}", counted.long_under_way.load(Relaxed));
+        let _ = writeln!(text, "siglake_query_long_questions_most {}", lanes.settings.at_once);
+        let _ = writeln!(text, "siglake_query_long_questions_waited {}", counted.waited.load(Relaxed));
+        let _ = writeln!(text, "siglake_query_long_questions_waited_s {}", counted.waited_ns.load(Relaxed) as f64 / 1e9);
+        let _ = writeln!(text, "siglake_query_long_questions_refused {}", counted.refused.load(Relaxed));
+        let _ = writeln!(text, "siglake_query_long_questions_over {}", counted.over.load(Relaxed));
+        for (kind, name) in [(crate::lanes::SHORT, "short"), (crate::lanes::LONG, "long")] {
+            let _ = writeln!(text, "siglake_query_store_bytes_by{{kind=\"{name}\"}} {}", counted.bytes[kind].load(Relaxed));
+            let _ = writeln!(text, "siglake_query_store_paced_s_by{{kind=\"{name}\"}} {}", counted.pace_ns[kind].load(Relaxed) as f64 / 1e9);
+        }
+    }
     let _ = writeln!(text, "siglake_query_tables_read {}", u8::from(engine.tables_read()));
     if !tables {
         let _ = writeln!(text, "# {} are left out: they name tables, and this reader says them to a token for every workspace", NAMES_TABLES.join(", "));
@@ -462,6 +480,7 @@ fn told(why: &Unanswered) -> (StatusCode, &'static str) {
         Unanswered::Store(_) => (StatusCode::SERVICE_UNAVAILABLE, "store"),
         Unanswered::Away(_) => (StatusCode::SERVICE_UNAVAILABLE, "catalog"),
         Unanswered::NotFor => (StatusCode::FORBIDDEN, "token"),
+        Unanswered::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "long"),
     }
 }
 
@@ -482,6 +501,10 @@ fn not_answered(why: Unanswered) -> Response<Body> {
     let mut response = unanswered(status, kind, &why);
     if matches!(why, Unanswered::Away(_) | Unanswered::Store(_)) {
         response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
+    }
+    // A long question with no place: longer, for a long question ends later.
+    if matches!(why, Unanswered::Busy(_)) {
+        response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("5"));
     }
     response
 }

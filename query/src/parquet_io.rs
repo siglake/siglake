@@ -561,7 +561,7 @@ pub struct RoomShare {
     given: AtomicU64,
     /// What its plan's scans were planned to read, by table
     /// ([`RoomShare::plans`]).
-    planned: Mutex<Vec<(usize, [u64; 4])>>,
+    planned: Mutex<Vec<(usize, [u64; 5])>>,
 }
 
 tokio::task_local! {
@@ -584,13 +584,14 @@ impl RoomShare {
     }
 
     /// Count `more` to what the question's plan is planned to read of the
-    /// table told apart by `table`: files, row groups, rows and bytes.
-    pub fn plans(&self, table: usize, more: [u64; 4]) {
+    /// table told apart by `table`: files, row groups, rows, bytes, and
+    /// the bytes at the most.
+    pub fn plans(&self, table: usize, more: [u64; 5]) {
         let mut planned = self.planned.lock().expect("planned");
         let at = match planned.iter().position(|(of, _)| *of == table) {
             Some(at) => at,
             None => {
-                planned.push((table, [0; 4]));
+                planned.push((table, [0; 5]));
                 planned.len() - 1
             }
         };
@@ -600,11 +601,12 @@ impl RoomShare {
     }
 
     /// What the question's plan is planned to read of the table told
-    /// apart by `table`, or of every table: files, row groups, rows and
-    /// bytes. Nothing of any other question's plan is in it.
-    pub fn planned(&self, table: Option<usize>) -> [u64; 4] {
+    /// apart by `table`, or of every table: files, row groups, rows,
+    /// bytes, and the bytes at the most. Nothing of any other question's
+    /// plan is in it.
+    pub fn planned(&self, table: Option<usize>) -> [u64; 5] {
         let planned = self.planned.lock().expect("planned");
-        planned.iter().filter(|(of, _)| table.is_none_or(|table| *of == table)).fold([0; 4], |mut sum, (_, planned)| {
+        planned.iter().filter(|(of, _)| table.is_none_or(|table| *of == table)).fold([0; 5], |mut sum, (_, planned)| {
             for (sum, planned) in sum.iter_mut().zip(planned) {
                 *sum += planned;
             }

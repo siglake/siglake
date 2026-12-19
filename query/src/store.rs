@@ -487,6 +487,59 @@ pub struct Counted {
     gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
+/// A table's store as one question's scan reads it: each read says whose
+/// it is ([`crate::lanes::Question`]), and is counted to it, paced as its
+/// kind of question is, and nothing else of it is changed.
+#[derive(Debug)]
+pub struct Asking {
+    inner: Arc<dyn ObjectStore>,
+    question: Arc<crate::lanes::Question>,
+}
+
+impl Asking {
+    pub fn new(inner: Arc<dyn ObjectStore>, question: Arc<crate::lanes::Question>) -> Self {
+        Asking { inner, question }
+    }
+}
+
+impl fmt::Display for Asking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "asking({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Asking {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, mut options: GetOptions) -> Result<GetResult> {
+        options.extensions.insert(self.question.clone());
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 /// Sends ranged reads no faster than so many bytes a second, after a first
 /// burst.
 ///
@@ -722,65 +775,6 @@ impl Drop for Giving {
     }
 }
 
-/// A store whose reads say whose they are: `whose` is carried with each
-/// read ([`GetOptions::extensions`]), and where reads are paced those of
-/// one asker wait their turn among the askers' ([`Pace`]). Nothing else of
-/// a read is changed.
-#[derive(Debug)]
-pub struct Asking<W> {
-    inner: Arc<dyn ObjectStore>,
-    whose: Arc<W>,
-}
-
-/// Whose a read is, as [`Asking`] says it: told apart and no more.
-#[derive(Debug, Clone, Copy)]
-struct Whose(usize);
-
-impl<W: Send + Sync + 'static> Asking<W> {
-    pub fn new(inner: Arc<dyn ObjectStore>, whose: Arc<W>) -> Self {
-        Asking { inner, whose }
-    }
-}
-
-impl<W> fmt::Display for Asking<W> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "asking({})", self.inner)
-    }
-}
-
-#[async_trait]
-impl<W: fmt::Debug + Send + Sync + 'static> ObjectStore for Asking<W> {
-    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
-        self.inner.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(&self, location: &Path, mut options: GetOptions) -> Result<GetResult> {
-        // The asker lives as long as this does, so no other has its address.
-        options.extensions.insert(Whose(Arc::as_ptr(&self.whose) as usize));
-        self.inner.get_opts(location, options).await
-    }
-
-    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-
 impl Counted {
     pub fn new(inner: Arc<dyn ObjectStore>, reads: Arc<Reads>) -> Self {
         Counted { inner, reads, second_after: None, allowance: AtomicI64::new(ALLOWANCE_MAX), earns: READ_EARNS, most: ALLOWANCE_MAX, sooner: None, pace: None, gate: None }
@@ -938,15 +932,20 @@ impl ObjectStore for Counted {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.reads.gets.fetch_add(1, Relaxed);
         let ranged = options.range.is_some() && !options.head;
+        // Whose read it is, where a question's scan or its plan's making says so ([`Asking`]).
+        let question = options.extensions.get::<Arc<crate::lanes::Question>>().cloned();
+        let mut paced = Duration::ZERO;
         if let (Some(pace), true) = (&self.pace, ranged) {
             let bytes = match &options.range {
                 Some(GetRange::Bounded(range)) => range.end.saturating_sub(range.start),
                 Some(GetRange::Suffix(bytes)) => *bytes,
                 _ => 0,
             };
-            let whose = options.extensions.get::<Whose>().map_or(0, |whose| whose.0);
-            let waited = pace.turn(bytes, whose).await;
-            self.reads.pace_ns.fetch_add(waited.as_nanos() as u64, Relaxed);
+            // A question's reads wait their turn among the questions' ([`Pace`]);
+            // those that name none are one asker together.
+            let whose = question.as_ref().map_or(0, |question| Arc::as_ptr(question) as usize);
+            paced = pace.turn(bytes, whose).await;
+            self.reads.pace_ns.fetch_add(paced.as_nanos() as u64, Relaxed);
         }
         let _turn = match &self.gate {
             Some(gate) if ranged => gate.acquire().await.ok(),
@@ -958,6 +957,9 @@ impl ObjectStore for Counted {
             _ => self.headers(location, options).await?,
         };
         self.reads.bytes.fetch_add(result.range.end - result.range.start, Relaxed);
+        if let Some(question) = &question {
+            question.read(result.range.end - result.range.start, paced);
+        }
         Ok(result)
     }
 
@@ -1377,7 +1379,8 @@ mod tests {
         inner.put(&key, PutPayload::from(vec![7u8; 300 << 10])).await.unwrap();
         let reads = Arc::new(Reads::default());
         let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 20), 0));
-        let (one, other) = (Asking::new(counted.clone(), Arc::new("a question")), Asking::new(counted.clone(), Arc::new("another")));
+        let lanes = crate::lanes::Lanes::none();
+        let (one, other) = (Asking::new(counted.clone(), lanes.question()), Asking::new(counted.clone(), lanes.question()));
         // A fifth of a second of the pace is taken by a read of the one
         // question, and behind it wait a read of each and one of neither.
         assert_eq!(one.get_range(&key, 0..200 << 10).await.unwrap().len(), 200 << 10);
@@ -1387,6 +1390,30 @@ mod tests {
         // The pace was told whose each was: three askers' reads waited at
         // it at once, where reads that say nothing are one asker's.
         assert_eq!(reads.pace_questions_most.load(Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn a_read_is_counted_to_the_question_it_says_it_is_of() {
+        use crate::lanes::{Lanes, Settings, LONG, SHORT};
+        let (inner, key) = (InMemory::new(), Path::from("a"));
+        inner.put(&key, PutPayload::from_static(b"0123456789")).await.unwrap();
+        let reads = Arc::new(Reads::default());
+        let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 30), 1 << 20));
+        let lanes = Lanes::new(Settings { long_bytes: 6, ..Settings::default() }).unwrap();
+        let (one, other) = (lanes.question(), lanes.question());
+        let asking = Asking::new(counted.clone(), one.clone());
+        assert_eq!(&asking.get_range(&key, 0..4).await.unwrap()[..], b"0123");
+        assert_eq!((one.bytes_read(), one.is_long(), other.bytes_read()), (4, false, 0));
+        // Past what makes a question long, its reads are a long question's.
+        assert_eq!(&asking.get_range(&key, 4..8).await.unwrap()[..], b"4567");
+        assert!(one.is_long());
+        assert_eq!(&asking.get_range(&key, 8..10).await.unwrap()[..], b"89");
+        let by = &lanes.counted.bytes;
+        assert_eq!((by[SHORT].load(Relaxed), by[LONG].load(Relaxed), one.bytes_read()), (8, 2, 10));
+        // A read that names no question is counted to none, and the
+        // store's own count has them all.
+        assert_eq!(&counted.get_range(&key, 0..3).await.unwrap()[..], b"012");
+        assert_eq!((by[SHORT].load(Relaxed) + by[LONG].load(Relaxed), reads.bytes.load(Relaxed)), (10, 13));
     }
 
     #[tokio::test]

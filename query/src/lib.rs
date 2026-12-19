@@ -17,6 +17,7 @@ pub mod forms;
 pub mod held;
 pub mod index;
 pub mod kept;
+pub mod lanes;
 pub mod newest;
 pub mod pack;
 pub mod paced;
@@ -215,11 +216,14 @@ pub struct Options {
     /// that may be asked for at once after a quiet spell. 0: unpaced.
     pub store_bytes_a_second: u64,
     pub store_burst_bytes: u64,
+    /// How long questions are held apart from the others ([`lanes`]). As
+    /// it is by default, none is.
+    pub lanes: lanes::Settings,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, store_burst_bytes: 16 << 20 }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
     }
 }
 
@@ -357,12 +361,17 @@ pub enum Unanswered {
     /// Its plan reads a table of a workspace its asker may not ask of
     /// ([`Within::workspaces`]). Nothing was read for it.
     NotFor,
+    /// It is a long question, and as many of those were being answered as
+    /// may be at once for as long as one waits ([`lanes`]). Nothing was
+    /// read for it but what making its plan read, and it may be answered
+    /// when it is asked again.
+    Busy(anyhow::Error),
 }
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) => write!(f, "{why:#}"),
+            Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) | Unanswered::Busy(why) => write!(f, "{why:#}"),
             Unanswered::Time(limit) => write!(f, "the question was given up after {} ms, as long as it might take", limit.as_millis()),
             Unanswered::NotFor => f.write_str(NOT_FOR),
         }
@@ -606,13 +615,18 @@ impl Unanswered {
             Unanswered::Away(_) => Unanswered::Away(said()),
             Unanswered::Time(limit) => Unanswered::Time(*limit),
             Unanswered::NotFor => Unanswered::NotFor,
+            // As it was told: what it says of the places is told with it.
+            Unanswered::Busy(full) => Unanswered::Busy(match full.downcast_ref::<lanes::Full>() {
+                Some(full) => anyhow::Error::new(*full),
+                None => said(),
+            }),
         }
     }
 
     /// What went wrong, for a caller that does not tell the kinds apart.
     fn said(self) -> anyhow::Error {
         match self {
-            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) => err,
+            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) | Unanswered::Busy(err) => err,
             why @ (Unanswered::Time(_) | Unanswered::NotFor) => anyhow::anyhow!("{why}"),
         }
     }
@@ -654,9 +668,13 @@ struct Begun {
     /// What the question holds of the scans' room, whichever of its scans
     /// holds it, with what its plan was planned to read
     /// ([`parquet_io::RoomShare`]); and of that, what of each table its plan
-    /// scans, in their order: files, row groups, rows and bytes.
+    /// scans, in their order: files, row groups, rows, bytes, and the
+    /// bytes at the most.
     share: Arc<parquet_io::RoomShare>,
-    to_read: Vec<[u64; 4]>,
+    to_read: Vec<[u64; 5]>,
+    /// The question, as its scans and its reads of the store know it:
+    /// what was read for it, and whether it was a long one.
+    question: Option<Arc<lanes::Question>>,
 }
 
 /// What an answer's `stats` say in place of the figures left out of them
@@ -769,11 +787,10 @@ impl Rows {
     }
 }
 
-/// The batches of `plan`, and whether they were cut at `rows`.
-async fn gathered(plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, rows: Option<usize>) -> datafusion::error::Result<(Vec<RecordBatch>, bool)> {
-    use futures::StreamExt;
-    let Some(most) = rows else { return Ok((datafusion::physical_plan::collect(plan, context).await?, false)) };
-    let mut stream = datafusion::physical_plan::execute_stream(plan, context)?;
+/// The batches of `stream`, and whether they were cut at `rows`.
+async fn gathered(mut stream: datafusion::execution::SendableRecordBatchStream, rows: Option<usize>) -> datafusion::error::Result<(Vec<RecordBatch>, bool)> {
+    use futures::{StreamExt, TryStreamExt};
+    let Some(most) = rows else { return Ok((stream.try_collect().await?, false)) };
     let (mut batches, mut have) = (Vec::new(), 0usize);
     while let Some(batch) = stream.next().await {
         let batch = batch?;
@@ -880,6 +897,8 @@ pub struct Engine {
     /// The room the scans have for the row groups they are reading, where
     /// it is bounded.
     scan_room: Option<Arc<parquet_io::ScanRoom>>,
+    /// Its long questions and the others ([`lanes`]).
+    lanes: Arc<lanes::Lanes>,
     /// For a test of the plan's check by itself: a question's words are
     /// taken to name no workspace.
     #[cfg(test)]
@@ -1074,6 +1093,7 @@ impl Engine {
         let slices = (options.keep_data && options.storage_cache_bytes > 0).then(|| Arc::new(Slices::new(options.storage_cache_bytes, reads.clone())));
         crate::store::ranges_at_once(options.ranges_at_once);
         let scan_room = (options.scans_memory_bytes > 0).then(|| parquet_io::ScanRoom::watching(options.scans_memory_bytes, options.memory_high_bytes, siglake::metrics::rss_bytes));
+        let lanes = lanes::Lanes::new(options.lanes.clone())?;
         let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
         let registry = Arc::new(Registry::default());
         for (name, location) in tables {
@@ -1122,7 +1142,7 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Default::default(), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
+        Ok(Engine { lanes, scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Default::default(), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// Let go of what is held of index files and footers until it is within
@@ -1335,6 +1355,7 @@ impl Engine {
                     "rows_from_index": work.rows_from_index.load(Relaxed),
                     "rows_to_read": work.rows_to_read.load(Relaxed),
                     "bytes_to_read": work.bytes_to_read.load(Relaxed),
+                    "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
                     "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
                     "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
                     "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
@@ -1707,6 +1728,49 @@ impl Engine {
         })
     }
 
+    /// The reader's long questions and the others, with what is counted of
+    /// each.
+    pub fn lanes(&self) -> &lanes::Lanes {
+        &self.lanes
+    }
+
+    /// The plan of `frame`, made for `question`: what its scans are left
+    /// to read is counted to the question as the plan is made, and each
+    /// scan reads as the question's. Where that makes it a long question
+    /// ([`lanes`]), it has its place among the long ones first, which it
+    /// may wait for and may not get ([`Unanswered::Busy`]); and its plan is
+    /// made again for a long question's partitions, where those are fewer.
+    /// With the plan, what it is run with.
+    async fn planned_for(&self, frame: datafusion::dataframe::DataFrame, question: &Arc<lanes::Question>, mine: &held::Mine) -> Result<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, Arc<datafusion::execution::TaskContext>), Unanswered> {
+        let settings = &self.lanes.settings;
+        let again = (settings.on() && (settings.partitions > 0 || settings.scan_streams > 0)).then(|| frame.clone());
+        // What the plan's steps hold is counted to the question.
+        let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
+        question.planned_again();
+        let plan = lanes::QUESTION.scope(question.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
+        // A question that became long while its plan was made, by what the
+        // indexes read for it, keeps the plan it has.
+        let Some(why) = self.lanes.class(question, lanes::Shape::of(&plan)) else { return Ok((plan, task)) };
+        self.lanes.seat(question, why).await.map_err(|full| Unanswered::Busy(anyhow::Error::new(full)))?;
+        let Some(frame) = again else { return Ok((plan, task)) };
+        let (mut state, logical) = frame.into_parts();
+        if settings.partitions > 0 {
+            state.config_mut().options_mut().execution.target_partitions = settings.partitions;
+        }
+        question.planned_again();
+        let plan = lanes::QUESTION.scope(question.clone(), state.create_physical_plan(&logical)).await.map_err(Unanswered::of)?;
+        Ok((plan, Arc::new(datafusion::execution::TaskContext::from(&state).with_runtime(mine.env()))))
+    }
+
+    /// The rows of `plan`, which is `question`'s: read on the long
+    /// questions' threads where it is a long one and they have their own.
+    fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
+        match self.lanes.threads().filter(|_| question.is_long()) {
+            Some(threads) => Ok(lanes::Lanes::stream_on(threads, plan, context)),
+            None => datafusion::physical_plan::execute_stream(plan, context),
+        }
+    }
+
     /// Read the version and the list of files of each table `sql` names,
     /// unless that is done: a question is planned with what a table says
     /// its indexes hold. A table the question does not name is left alone,
@@ -1761,15 +1825,26 @@ impl Engine {
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
         // What the scans were planned to read, before any row is: the files,
         // row groups and rows the tables' lists, indexes and footers left,
-        // and the bytes the columns asked for take in them. Counted to
-        // this plan as its scans were made ([`parquet_io::RoomShare::plans`]):
-        // nothing of a question planned at the same instant is in it,
-        // whoever asked that one.
-        let share: Arc<parquet_io::RoomShare> = Arc::default();
-        let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
-        let [files, row_groups, rows, bytes] = share.planned(None);
+        // and the bytes the columns asked for take in them, as they are
+        // reckoned and at the most. Counted to this plan as its scans
+        // were made ([`parquet_io::RoomShare::plans`]): nothing of a question
+        // planned at the same instant is in it, whoever asked that one.
+        let question = self.lanes.question();
+        let plan = parquet_io::PLANNED_FOR.scope(question.share().clone(), lanes::QUESTION.scope(question.clone(), frame.create_physical_plan())).await.map_err(Unanswered::of)?;
+        let [files, row_groups, rows, bytes, most] = question.planned();
         let mut text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
-        text.push_str(&format!("planned: {files} files, {row_groups} row groups, {rows} rows, {bytes} bytes\n"));
+        text.push_str(&format!("planned: {files} files, {row_groups} row groups, {rows} rows, {bytes} to {most} bytes\n"));
+        // And which kind of question that makes it, where a reader holds
+        // its long questions apart: said, and no place is taken.
+        if self.lanes.settings.on() {
+            let shape = lanes::Shape::of(&plan);
+            let kind = match self.lanes.class(&question, shape) {
+                Some(why) => format!("long, by its {}", why.name()),
+                None if shape.few => "short: its scans stop at the few rows kept".to_string(),
+                None => "short".to_string(),
+            };
+            text.push_str(&format!("kind: {kind}\n"));
+        }
         Ok(text)
     }
 
@@ -1873,7 +1948,7 @@ impl Engine {
         self.trim_metadata();
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
-        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new() }
+        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new(), question: None }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a
@@ -1908,6 +1983,7 @@ impl Engine {
         begun.loaded = started.elapsed();
         // What this question holds of the scans' room, whichever of its scans holds it.
         let share = begun.share.clone();
+        let question = self.lanes.question_of(share.clone());
         let (columns, batches, truncated) = loop {
             // A plan made again is counted alone: what the one before it
             // was planned to read is not read.
@@ -1918,11 +1994,9 @@ impl Engine {
                 scanned = self.scanned(frame.logical_plan());
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
-                // What the plan's steps hold is counted to the question.
-                let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
-                let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
+                let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, mine)).await?;
                 let planned = started.elapsed();
-                let (batches, truncated) = gathered(plan, task, rows).await.map_err(Unanswered::of)?;
+                let (batches, truncated) = gathered(self.rows_of(plan, context, &question).map_err(Unanswered::of)?, rows).await.map_err(Unanswered::of)?;
                 Ok::<_, Unanswered>((columns, batches, truncated, framed, planned))
             }
             .await;
@@ -1957,6 +2031,7 @@ impl Engine {
             mine.back_before_again().await;
             *mine = self.mine();
         };
+        begun.question = Some(question);
         Ok(Answer { batches, columns, truncated, stats: self.stats(&begun) })
     }
 
@@ -1982,7 +2057,8 @@ impl Engine {
             begun.loaded = started.elapsed();
             // What this question holds of the scans' room, whichever of its scans holds it.
             let share = begun.share.clone();
-            let (columns, plan, task) = loop {
+            let question = self.lanes.question_of(share.clone());
+            let (columns, plan, context) = loop {
                 // As in [`Engine::answer`].
                 share.plans_again();
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
@@ -1990,8 +2066,7 @@ impl Engine {
                 begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
-                let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
-                let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
+                let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, &mine)).await?;
                 begun.planned = started.elapsed();
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
                 // The look for a later version of a table read for the
@@ -2003,7 +2078,7 @@ impl Engine {
                     moved |= table.settle().await.map_err(Unanswered::failed)?;
                 }
                 if !moved {
-                    break (columns, plan, task);
+                    break (columns, plan, context);
                 }
                 begun.again += 1;
                 // With a count of its own, once what the reading before
@@ -2011,7 +2086,8 @@ impl Engine {
                 mine.back_before_again().await;
                 mine = self.mine();
             };
-            let stream = datafusion::physical_plan::execute_stream(plan, task).map_err(Unanswered::of)?;
+            let stream = self.rows_of(plan, context, &question).map_err(Unanswered::of)?;
+            begun.question = Some(question);
             Ok((columns, stream, begun))
         };
         let begun = match until {
@@ -2036,7 +2112,7 @@ impl Engine {
 
     /// What answering a question took, from what was counted when it began.
     fn stats(&self, begun: &Begun) -> Value {
-        let Begun { before, started, loaded, framed, planned, again, scanned, whole, to_read, .. } = begun;
+        let Begun { before, started, loaded, framed, planned, again, scanned, whole, to_read, question, .. } = begun;
         let (loaded, framed, planned, again) = (*loaded, *framed, *planned, *again);
         let elapsed = started.elapsed();
         let after = self.totals();
@@ -2060,6 +2136,17 @@ impl Engine {
         stats.insert("logical_ms".into(), json!(framed.saturating_sub(loaded).as_secs_f64() * 1e3));
         if again > 0 {
             stats.insert("answered_again".into(), json!(again));
+        }
+        // What this question's own scans were planned to read and what
+        // was read of the store for it, which no other question's work is
+        // counted in; and whether it was a long one, and why.
+        if let Some(question) = question {
+            let ([files, row_groups, rows, bytes, most], shape) = (question.planned(), question.shape());
+            stats.insert("planned".into(), json!({"files": files, "row_groups": row_groups, "rows": rows, "bytes": bytes, "bytes_at_most": most, "keeps_few": shape.few, "grouped": shape.grouped}));
+            stats.insert("read_bytes".into(), json!(question.bytes_read()));
+            if let Some(why) = question.long_by() {
+                stats.insert("long_by".into(), json!(why.name()));
+            }
         }
         // Whether the files of every table the question scanned came from
         // its file list: of a question that scanned none there is nothing
@@ -2122,15 +2209,16 @@ impl Engine {
         // of it meanwhile. A reader of one table says its keys alone, as it
         // did, to an asker who may know that it is one. What the plan was
         // planned to read of a table (`files_to_read`, `row_groups_to_read`,
-        // `rows_to_read`, `bytes_to_read`) is the question's own count,
+        // `rows_to_read`, `bytes_to_read`, `bytes_to_read_at_most`) is the
+        // question's own count,
         // of the plan it was answered by: nothing of another question is
         // in those, and a question begun again is counted once. The other
         // keys are what was counted on the table while the question ran,
         // other questions' with it.
         let alone = *whole && self.tables().len() == 1;
-        for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 4]))) {
-            for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
-                let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read"].iter().position(|planned| *planned == key) {
+        for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
+            for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
+                let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
                     Some(nth) => json!(own[nth]),
                     None => delta(&["tables", name, key]),
                 };

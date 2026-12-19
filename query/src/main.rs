@@ -283,6 +283,51 @@ struct Common {
     /// spell, before the rate applies.
     #[arg(long, default_value_t = 16)]
     store_burst_mib: u64,
+    /// Mebibytes a question's scans may read, by its plan, past which it
+    /// is a long question; one that has read as much is a long one from
+    /// then on, whatever its plan said. The bytes are the most the scans
+    /// may read: a question whose scans all sit under a sort or a limit
+    /// that keeps a few rows is not long by them, for those scans stop
+    /// early. 0: no question is long by its bytes. With this, --long-rows
+    /// and --long-after-s all 0, as they are by default, no question is
+    /// held apart and the --long-… flags below do nothing.
+    #[arg(long, default_value_t = 0)]
+    long_mib: u64,
+    /// Rows a question's scans may hand a grouping, by its plan, past
+    /// which it is a long question. 0: none is long by its rows.
+    #[arg(long, default_value_t = 0)]
+    long_rows: u64,
+    /// Seconds a question may run before it is counted a long one, looked
+    /// at when it reads of the store. 0: none is long by its time.
+    #[arg(long, default_value_t = 0.0)]
+    long_after_s: f64,
+    /// Long questions answered at once: one more waits --long-wait-ms for
+    /// a place and is then told to come back (503, with Retry-After). A
+    /// question that becomes long while it runs is not stopped. 0: as
+    /// many as come.
+    #[arg(long, default_value_t = 0)]
+    long_questions: usize,
+    /// Milliseconds a long question waits for a place before it is told to
+    /// come back.
+    #[arg(long, default_value_t = 2000)]
+    long_wait_ms: u64,
+    /// Partitions a long question is planned for. 0: as many as any
+    /// question (--threads).
+    #[arg(long, default_value_t = 0)]
+    long_partitions: usize,
+    /// Streams a long question's scan reads its row groups in. 0: as many
+    /// as any question's (--scan-partitions).
+    #[arg(long, default_value_t = 0)]
+    long_scan_partitions: usize,
+    /// Threads of their own that long questions are answered on, so that
+    /// the reader's threads are left to the others. 0: the reader's.
+    #[arg(long, default_value_t = 0)]
+    long_threads: usize,
+    /// The niceness of those threads, 0 to 19: with as many of them as the
+    /// reader has threads and 19 here, a long question has every processor
+    /// no other question wants.
+    #[arg(long, default_value_t = 0)]
+    long_nice: i32,
 }
 
 #[derive(Subcommand)]
@@ -507,6 +552,17 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         metrics_tables: points.into_iter().map(|(name, _)| name).collect(),
         store_bytes_a_second: common.store_mib_per_s << 20,
         store_burst_bytes: common.store_burst_mib << 20,
+        lanes: siglake_query::lanes::Settings {
+            long_bytes: common.long_mib << 20,
+            long_rows: common.long_rows,
+            long_after: (common.long_after_s > 0.0).then(|| std::time::Duration::from_secs_f64(common.long_after_s)),
+            at_once: common.long_questions,
+            wait: std::time::Duration::from_millis(common.long_wait_ms),
+            partitions: common.long_partitions,
+            scan_streams: common.long_scan_partitions,
+            threads: common.long_threads,
+            nice: common.long_nice.clamp(0, 19),
+        },
     };
     Ok((Engine::new(&tables, &options)?, threads))
 }
