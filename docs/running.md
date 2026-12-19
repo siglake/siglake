@@ -527,6 +527,37 @@ does not parse changes nothing, and the server's log says so.
 requests refused, with a line for every workspace that is held to anything
 and has sent; `siglake_refused_limit` is all of them.
 
+### What a workspace may ask at once
+
+A reader given the same file (`siglake-query serve --limits <file>`, or
+`SIGLAKE_LIMITS`) takes one thing of it, `questions_at_once`: the most
+questions reading a workspace's tables that the reader answers at once.
+
+```json
+{"default": {"questions_at_once": 16},
+ "workspaces": {
+   "acme": {"questions_at_once": 4, "mib_per_second": 512},
+   "ours": {}
+ }}
+```
+
+A question is counted for every workspace whose tables its words name, and
+has a place in each of them or is not begun: one more than a workspace may
+have is answered 429, kind `busy`, with `Retry-After: 1`, and says which
+workspace is at its limit. It takes none of the places the reader has for
+all workspaces together (`--max-questions`), which is what the limit is
+for: a workspace that asks more than the reader can answer fills its own
+places and leaves the rest to the others. A question that reads no table
+is counted for none, and neither is a plan (`/api/v1/explain`).
+
+A server takes no notice of `questions_at_once` and a reader none of the
+rates, so one file serves both; the rules for a workspace the file names
+with nothing and for one it does not name are the same. The limit is each
+reader's own, as a rate is each server's. The file is read again within
+seconds of a change. `siglake_query_workspace_questions_under_way` and
+`siglake_query_workspace_questions_refused`, labelled by workspace, have a
+line for every workspace that has been held to a limit.
+
 ## Requests sent again
 
 **Exactly once is for one server.** What follows holds for a request sent
@@ -832,6 +863,7 @@ For `siglake query`:
 | `--mcp-origin` | none | An origin whose pages may ask at `/mcp`, as a browser names it; may be given more than once. A request that names another is refused (403), whatever its method, and one that names none, as an agent's client does, is answered. One of `http` or `https` written with its scheme's own port (`:80`, `:443`) is taken without it, as a browser sends it. What is no origin (one with a path, or without a scheme or a host, or with a port that is no number) is refused when the reader starts. |
 | `--mcp-max-rows` | 10,000 | The most rows a call at `/mcp` may ask for; it is answered 100 unless it says. |
 | `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
+| `--limits` | `SIGLAKE_LIMITS`, or none | The file of limits a server is given ([what a workspace may ask at once](#what-a-workspace-may-ask-at-once)): of it a reader takes `questions_at_once`. |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). A question that failed keeps its place while its reply waits for what it held to be given back and for the steps of its plan that are there still to end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |

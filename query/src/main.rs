@@ -436,6 +436,13 @@ enum Command {
         /// what JSON escapes. Told nothing, a call is answered 32,768.
         #[arg(long, default_value_t = 1 << 20, value_parser = clap::value_parser!(u64).range(1..))]
         mcp_max_bytes: u64,
+        /// The file of limits, as a server is given: of it a reader takes
+        /// `questions_at_once`, the most questions reading a workspace's
+        /// tables that it answers at once, and one more is told to come
+        /// back (429). Default: the file the environment's SIGLAKE_LIMITS
+        /// names, and without either no workspace is held to anything.
+        #[arg(long)]
+        limits: Option<std::path::PathBuf>,
     },
     /// Run one query and print its reply.
     Sql {
@@ -580,7 +587,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions, no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions, no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes, limits: held_to } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -589,6 +596,7 @@ fn main() -> Result<()> {
                 taken: siglake_query::server::TAKEN,
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
+            let held_to = siglake::limits::Limits::named(held_to.as_deref())?;
             if !no_program_read {
                 let (bytes, took) = siglake_query::program::read();
                 eprintln!("read {} MiB of the program in {:.0} ms", bytes >> 20, took.as_secs_f64() * 1e3);
@@ -630,7 +638,7 @@ fn main() -> Result<()> {
                 if follow_ms > 0 {
                     engine.follow(std::time::Duration::from_millis(follow_ms));
                 }
-                let endpoint = siglake_query::server::Endpoint::new(engine.clone(), tokens, ready_unread, limits);
+                let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
                 endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes, limits.time));
                 siglake_query::server::serve(endpoint, listen).await
             });

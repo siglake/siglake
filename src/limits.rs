@@ -46,6 +46,12 @@
 //! it has changed, as the tokens' file is: in Kubernetes, by changing the
 //! ConfigMap it is mounted from. A workspace whose limit changed starts
 //! with a burst's worth. A file that does not parse changes nothing.
+//!
+//! The same file says what a workspace may ask of a reader that is given
+//! it: `questions_at_once`, the most questions that read the workspace's
+//! tables which one reader answers at once ([`Limits::of`]). A server
+//! takes no notice of it and a reader none of the rates, so one file
+//! serves both. It is each reader's own, as a rate is each server's.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -76,6 +82,10 @@ pub struct Limit {
     /// How many seconds' worth may be sent at once after sending less.
     #[serde(default)]
     pub burst_seconds: Option<f64>,
+    /// The most questions reading the workspace's tables that a reader
+    /// answers at once. Nothing to a server.
+    #[serde(default)]
+    pub questions_at_once: Option<u64>,
 }
 
 impl Limit {
@@ -94,6 +104,7 @@ impl Limit {
                 ensure!(rate.is_finite() && rate > 0.0, "{what} of {of} is {rate}: it is a number above zero, or left out");
             }
         }
+        ensure!(self.questions_at_once != Some(0), "questions_at_once of {of} is 0: it is a whole number above zero, or left out");
         Ok(())
     }
 }
@@ -109,7 +120,7 @@ struct LimitsFile {
 
 fn parse(text: &str) -> Result<LimitsFile> {
     let file: LimitsFile =
-        serde_json::from_str(text).context("the limits are {\"default\": {\"mib_per_second\", \"rows_per_second\", \"burst_seconds\"}, \"workspaces\": {\"<name>\": {the same}}}")?;
+        serde_json::from_str(text).context("the limits are {\"default\": {\"mib_per_second\", \"rows_per_second\", \"burst_seconds\", \"questions_at_once\"}, \"workspaces\": {\"<name>\": {the same}}}")?;
     file.default.checked("the default")?;
     for (name, limit) in &file.workspaces {
         limit.checked(&format!("the workspace {name:?}"))?;
@@ -253,6 +264,15 @@ impl Limits {
         }
     }
 
+    /// What the file says of `workspace` now: its own limit, or the one of
+    /// the workspaces the file does not name. A reader asks it for each
+    /// question, of each workspace the question reads.
+    pub fn of(&self, workspace: &str) -> Limit {
+        self.look();
+        let held = self.held.lock().expect("the limits");
+        held.file.workspaces.get(workspace).copied().unwrap_or(held.file.default)
+    }
+
     /// Ask and count at once, as a server does for each request in turn.
     #[cfg(test)]
     fn take_at(&self, now: Instant, workspace: &str, rows: u64, bytes: u64) -> Result<(), Over> {
@@ -313,9 +333,13 @@ impl Limits {
 
 /// What a file holds, for the server's log.
 fn said(file: &LimitsFile) -> String {
-    let one = |limit: &Limit| match (limit.mib_per_second, limit.rows_per_second) {
-        (None, None) => "nothing".to_string(),
-        (mib, rows) => [mib.map(|mib| format!("{mib} MiB/s")), rows.map(|rows| format!("{rows} rows/s"))].into_iter().flatten().collect::<Vec<_>>().join(" and "),
+    let one = |limit: &Limit| match (limit.mib_per_second, limit.rows_per_second, limit.questions_at_once) {
+        (None, None, None) => "nothing".to_string(),
+        (mib, rows, questions) => [mib.map(|mib| format!("{mib} MiB/s")), rows.map(|rows| format!("{rows} rows/s")), questions.map(|questions| format!("{questions} questions at once"))]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" and "),
     };
     format!("{} workspaces named, the others held to {}", file.workspaces.len(), one(&file.default))
 }
@@ -440,11 +464,33 @@ mod tests {
     }
 
     #[test]
+    fn what_a_workspace_may_ask_at_once_is_a_readers_and_nothing_to_a_server() {
+        let path = file("asks", r#"{"default": {"questions_at_once": 8}, "workspaces": {"acme": {"questions_at_once": 2, "mib_per_second": 1}, "ours": {}}}"#);
+        let limits = Limits::open(&path).unwrap();
+        // A reader is told each workspace's own, and the default of one the file does not name.
+        assert_eq!((limits.of("acme").questions_at_once, limits.of("ours").questions_at_once, limits.of("another").questions_at_once), (Some(2), None, Some(8)));
+        // A server holds a workspace to its rates alone: one with none sends what it likes.
+        let now = Instant::now();
+        for _ in 0..3 {
+            limits.take_at(now, "another", 1_000_000, 64 * MIB).unwrap();
+        }
+        limits.take_at(now, "acme", 1, 2 * MIB).unwrap();
+        assert!(limits.take_at(now, "acme", 1, 1).is_err());
+        // Changed, a reader is told the new one the next time it asks.
+        std::fs::write(&path, r#"{"workspaces": {"acme": {"questions_at_once": 16}}}"#).unwrap();
+        limits.look_now();
+        assert_eq!((limits.of("acme").questions_at_once, limits.of("another").questions_at_once), (Some(16), None));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn what_is_wrong_in_the_file_is_said() {
         for (text, says) in [
             (r#"{"default": {"mib_per_second": 0}}"#, "mib_per_second of the default is 0"),
             (r#"{"workspaces": {"acme": {"rows_per_second": -5}}}"#, "rows_per_second of the workspace \"acme\" is -5"),
             (r#"{"workspaces": {"acme": {"burst_seconds": 0}}}"#, "burst_seconds of the workspace \"acme\" is 0"),
+            (r#"{"workspaces": {"acme": {"questions_at_once": 0}}}"#, "questions_at_once of the workspace \"acme\" is 0"),
+            (r#"{"default": {"questions_at_once": 2.5}}"#, "the limits are"),
             (r#"{"defaults": {}}"#, "the limits are"),
             (r#"{"workspaces": {"acme": {"mb_per_second": 5}}}"#, "the limits are"),
             ("not json", "the limits are"),

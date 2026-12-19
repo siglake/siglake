@@ -285,6 +285,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | time, to the last row | `--max-seconds`, `timeout_ms` | 300 s | 504, kind `time`; the reading for it ends |
 | rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
 | questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
+| questions of one workspace answered at once | `questions_at_once` in the file of limits (`--limits`) | no most | 429, kind `busy`, `Retry-After: 1` |
 | memory the questions under way hold together | `--questions-memory-mib` | half of the reader's memory beside what it keeps | 507, kind `memory` |
 | memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it |
 
@@ -547,6 +548,7 @@ change.
 | 404 | `table` | a table the question names is not there, whether it is asked of, described or explained. With tokens, a table of a workspace the token may not ask of is 403 whether it is there or not |
 | 404 | `request` | no such path |
 | 413 | `size` | the body is longer than it may be |
+| 429 | `busy` | as many questions that read a workspace's tables are under way as the file of limits gives that workspace at once (`questions_at_once`); ask again (`Retry-After: 1`) |
 | 503 | `busy` | as many questions are under way as may be; ask again (`Retry-After: 1`) |
 | 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
