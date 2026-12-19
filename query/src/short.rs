@@ -482,7 +482,9 @@ mod tests {
 
     /// Log records `first..first + rows`, a second apart, each with a long
     /// text among its attributes under `long`, beside two short values and
-    /// one that is long in every fifth record.
+    /// one that is long in every fifth record. No two of them have one
+    /// time, so what is asked of them in the order of their times is asked
+    /// in one order.
     ///
     /// The long texts are long enough that a row group's map is more
     /// than the reader asks the store for at once: a scan that reads a
@@ -645,6 +647,12 @@ mod tests {
     /// Spans and data points asked by a key of their own attributes are
     /// read from the copy of the short ones, as log records are, and by a
     /// key a value is long under from the map.
+    ///
+    /// The window is asked over the time and then over what each row has
+    /// alone: the data points of one scrape have one time, rows of one
+    /// time come to a sort in the order the threads read them, and what
+    /// follows a row by the time alone is another row from one run to the
+    /// next, of either table.
     #[tokio::test(flavor = "multi_thread")]
     async fn spans_and_data_points_are_read_from_the_copy_of_their_own_attributes() {
         let dir = std::env::temp_dir().join(format!("siglake-short-shapes-{}", std::process::id()));
@@ -658,11 +666,11 @@ mod tests {
             let arrow::datatypes::DataType::Struct(parts) = entries.data_type() else { unreachable!("of entries") };
             let (mut keys, mut values, mut ends) = (arrow::array::StringBuilder::new(), arrow::array::StringBuilder::new(), vec![0i32]);
             for row in 0..batch.num_rows() {
-                for (key, value) in [("model", format!("m{}", row % 3)), ("messages", noise(row, 2_400)), ("tool", format!("t{}", row % 5))] {
+                for (key, value) in [("model", format!("m{}", row % 3)), ("messages", noise(row, 2_400)), ("row", format!("{row:05}")), ("tool", format!("t{}", row % 5))] {
                     keys.append_value(key);
                     values.append_value(value);
                 }
-                ends.push(3 * (row as i32 + 1));
+                ends.push(4 * (row as i32 + 1));
             }
             let held = arrow::array::StructArray::try_new(parts.clone(), vec![Arc::new(keys.finish()) as arrow::array::ArrayRef, Arc::new(values.finish()) as arrow::array::ArrayRef], None).unwrap();
             let map = arrow::array::MapArray::try_new(entries.clone(), arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(ends)), held, None, *sorted).unwrap();
@@ -677,7 +685,7 @@ mod tests {
             for (sql, from_copy) in [
                 (format!("select {own}['model'] as model, count(*) as n from {name} group by 1 order by 1"), true),
                 (format!("select count(*) as n from {name} where {own}['tool'] = 't3' and attribute({own}, 'model') = 'm1'"), true),
-                (format!("select model, count(*) as n from (select {own}['model'] as model, lead({own}['tool']) over (order by timestamp_ns) as next from {name}) where next = 't1' group by 1 order by 1"), true),
+                (format!("select model, count(*) as n from (select {own}['model'] as model, lead({own}['tool']) over (order by timestamp_ns, {own}['row']) as next from {name}) where next = 't1' group by 1 order by 1"), true),
                 (format!("select sum(length({own}['messages'])) as characters, count(*) as n from {name}"), false),
             ] {
                 let ((answer, bytes), (plain_answer, plain_bytes)) = (asked_of_table(&with_at, name, shape, &sql).await, asked_of_table(&plain_at, name, shape, &sql).await);
