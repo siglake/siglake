@@ -86,13 +86,40 @@ struct Sizes {
     /// Rows of a file a fold writes, about: a day's are cut into as many.
     /// One such file is built at a time and held whole while it is.
     file_rows: usize,
+    /// The bytes of a file's rows as they are held in memory
+    /// ([`bytes_of`]) at which the file is full whatever its rows: what a
+    /// worker's batch is cut at (`--batch-mb`). A file is one row group and is held whole, and rows
+    /// that carry long values are that many bytes long before they are
+    /// `file_rows`: spans with what a model was asked and said are
+    /// 262,144 to 17 GiB.
+    file_bytes: usize,
     /// Rows read at a time of a source.
     read_rows: usize,
+    /// The bytes read at a time of a source, about, by what its footer
+    /// says its rows are unpacked: fewer rows at a time where they are
+    /// long.
+    read_bytes: usize,
 }
 
 impl Default for Sizes {
     fn default() -> Self {
-        Sizes { days_most: 128, file_rows: 1 << 18, read_rows: 1 << 15 }
+        Sizes { days_most: 128, file_rows: 1 << 18, file_bytes: 512 << 20, read_rows: 1 << 15, read_bytes: 64 << 20 }
+    }
+}
+
+/// The bytes of a batch's rows as they are in memory: of the rows
+/// themselves, whatever larger buffers they are slices of (what is read
+/// back from the scratch disk is slices of what was read at once).
+fn bytes_of(batch: &RecordBatch) -> usize {
+    batch.columns().iter().map(|column| column.to_data().get_slice_memory_size().unwrap_or(0)).sum()
+}
+
+impl Sizes {
+    /// The rows to read at a time of a row group of `rows` rows that are
+    /// `unpacked` bytes.
+    fn read_rows_of(&self, rows: i64, unpacked: i64) -> usize {
+        let row_bytes = (unpacked.max(0) as usize).checked_div(rows.max(0) as usize).unwrap_or(0).max(1);
+        self.read_rows.min((self.read_bytes / row_bytes).max(1))
     }
 }
 
@@ -178,7 +205,9 @@ fn put_by(mut from: mpsc::Receiver<Read>, shape: Shape, dir: Option<&Path>, size
     let mut days: BTreeMap<i64, Spill> = BTreeMap::new();
     let mut thin: Option<Spill> = None;
     while let Some(Read { reader, group, window, path }) = from.blocking_recv() {
-        let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window, reader).with_row_groups(vec![group]).with_batch_size(sizes.read_rows).build().with_context(|| format!("read row group {group} of {path}"))?;
+        let said = reader.metadata().row_group(group);
+        let read_rows = sizes.read_rows_of(said.num_rows(), said.total_byte_size());
+        let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window, reader).with_row_groups(vec![group]).with_batch_size(read_rows).build().with_context(|| format!("read row group {group} of {path}"))?;
         for batch in batches {
             let batch = batch.with_context(|| format!("read row group {group} of {path}"))?;
             if batch.num_rows() == 0 {
@@ -230,23 +259,25 @@ fn build(spills: Vec<(Option<i64>, Spill)>, shape: Shape, how: &Fold, properties
     for (day, spill) in spills {
         let mut left = spill.rows;
         let mut held: Vec<RecordBatch> = Vec::new();
-        let mut rows = 0usize;
+        let (mut rows, mut bytes) = (0usize, 0usize);
         let mut batches = spill.read()?.peekable();
         while let Some(batch) = batches.next() {
             let batch = batch?;
             rows += batch.num_rows();
+            bytes += bytes_of(&batch);
             left = left.saturating_sub(batch.num_rows());
             held.push(batch);
             // A file is full at its rows, unless what is left of the day
-            // would be a small one by itself.
-            let full = rows >= sizes.file_rows && left >= sizes.file_rows / 4;
+            // would be a small one by itself; and at its bytes whatever
+            // is left, which is then no small one for its few rows.
+            let full = (rows >= sizes.file_rows && left >= sizes.file_rows / 4) || bytes >= sizes.file_bytes;
             if !(full || batches.peek().is_none()) {
                 continue;
             }
             let started = Instant::now();
             let batch = concat_batches(&held[0].schema(), &held)?;
             held.clear();
-            rows = 0;
+            (rows, bytes) = (0, 0);
             let batch = in_order(&batch, shape, how.parquet.order)?;
             let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
             let (min_ts_ns, max_ts_ns) = ts.iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
@@ -695,7 +726,7 @@ mod tests {
         let (dir, store) = a_store();
         let how = how();
         let (sources, rows) = sources(&store, &how).await;
-        let sizes = Sizes { days_most: 1, file_rows: 1000, read_rows: 512 };
+        let sizes = Sizes { days_most: 1, file_rows: 1000, read_rows: 512, ..Sizes::default() };
         let files = fold_as(&store, sources, Shape::Otel, false, &how, sizes).await.unwrap();
         let lanes: Vec<Lane> = files.iter().map(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns)).collect();
         let of = |lane: Lane| files.iter().zip(&lanes).filter(|(_, of)| **of == lane).map(|(f, _)| f.file.rows).collect::<Vec<u64>>();
@@ -718,6 +749,54 @@ mod tests {
         found.sort();
         wanted.sort();
         assert_eq!(found, wanted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file of a fold is full at its bytes as well as at its rows: rows
+    /// that are long are cut into files of fewer, and read fewer at a
+    /// time, so that no file, which is one row group held whole, is the
+    /// bytes of 262,144 long rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_day_is_cut_into_files_at_their_bytes_as_well() {
+        let (dir, store) = a_store();
+        let how = how();
+        let by_rows = Sizes { days_most: 128, file_rows: 100_000, read_rows: 512, ..Sizes::default() };
+        // By rows alone each day is one file: 6,000, 4,000 and 100 rows.
+        let (sources_a, rows) = sources(&store, &how).await;
+        let whole = fold_as(&store, sources_a, Shape::Otel, false, &how, by_rows).await.unwrap();
+        let mut whole_rows: Vec<u64> = whole.iter().map(|f| f.file.rows).collect();
+        whole_rows.sort();
+        assert_eq!(whole_rows, [100, 4000, 6000]);
+        // A file full at what 2,000 of these rows are in memory: the
+        // first day is cut into three, where its rows would have made
+        // one, each of 2,000 rows and what was read with the last of
+        // them.
+        let row_bytes = bytes_of(&rows[0]) / rows[0].num_rows();
+        assert!(row_bytes > 100, "{row_bytes}");
+        let by_bytes = Sizes { file_bytes: 2000 * row_bytes, ..by_rows };
+        let (sources_b, _) = sources(&store, &how).await;
+        let files = fold_as(&store, sources_b, Shape::Otel, false, &how, by_bytes).await.unwrap();
+        let first: Vec<u64> = files.iter().filter(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns) == Lane::Day(DAY0)).map(|f| f.file.rows).collect();
+        assert_eq!(first.iter().sum::<u64>(), 6000);
+        assert!((2..=4).contains(&first.len()) && first.iter().all(|rows| *rows <= 3000), "{first:?}");
+        assert!(files.len() > whole.len());
+        // Every row is in them once.
+        let mut found = Vec::new();
+        for file in &files {
+            found.extend(bodies(&read(&stored(&store, &file.file.path).await)));
+        }
+        let mut wanted: Vec<String> = rows.iter().flat_map(bodies).collect();
+        found.sort();
+        wanted.sort();
+        assert_eq!(found, wanted);
+        // Long rows are read fewer at a time: rows of 64 KiB unpacked a
+        // thousand at a time where 32,768 short ones are read, and a row
+        // longer than what is read at a time by itself.
+        let sizes = Sizes::default();
+        assert_eq!(sizes.read_rows_of(262_144, 262_144 * 100), 1 << 15);
+        assert_eq!(sizes.read_rows_of(8192, 8192 * (64 << 10)), 1024);
+        assert_eq!(sizes.read_rows_of(10, 10 * (100 << 20)), 1);
+        assert_eq!(sizes.read_rows_of(0, 0), 1 << 15);
         std::fs::remove_dir_all(&dir).ok();
     }
 

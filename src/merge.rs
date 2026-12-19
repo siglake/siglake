@@ -1050,24 +1050,73 @@ pub fn set_held(ahead_bytes: Option<u64>, uploads: Option<usize>) {
 /// is the order the index numbers them in, so the index is merged as it
 /// would have been; the rows of such a group are no longer in the order
 /// of their columns, and the file does not say they are.
+///
+/// Few rows are not always few bytes. A span that carries what a model was
+/// asked and what it said is kilobytes stored where a log line is tens of
+/// bytes, and a few thousand of them are a row group as large as is good.
+/// A reader asks the store for a row group's column in one request and
+/// unpacks it on one thread, so what it does at once is in as many pieces
+/// as there are row groups, and each takes as long as its bytes. So a row
+/// group is small only when it is few rows and few stored bytes as well,
+/// by what its file's footer says of it, and small ones are put together
+/// until they are either the rows or the stored bytes of a full one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Together {
-    /// A row group of fewer rows than this is small. At 0 none is, and
-    /// every row group is copied.
+    /// A row group of fewer rows than this, and of fewer stored bytes than
+    /// `small_bytes`, is small. At 0 none is, and every row group is
+    /// copied.
     pub(crate) small_rows: usize,
-    /// Small row groups become groups of about this many rows.
+    /// See `small_rows`.
+    pub(crate) small_bytes: u64,
+    /// Small row groups become groups of about this many rows, or of about
+    /// `bytes` stored bytes where that is fewer rows.
     pub(crate) rows: usize,
+    /// See `rows`.
+    pub(crate) bytes: u64,
 }
 
 impl Together {
     /// Every row group copied as it is.
     #[cfg(test)]
-    pub(crate) const NONE: Together = Together { small_rows: 0, rows: 0 };
+    pub(crate) const NONE: Together = Together { small_rows: 0, small_bytes: 0, rows: 0, bytes: 0 };
+
+    /// By rows alone, whatever the bytes: `small_rows` a small one,
+    /// `rows` a full one.
+    #[cfg(test)]
+    pub(crate) const fn by_rows(small_rows: usize, rows: usize) -> Together {
+        Together { small_rows, small_bytes: u64::MAX, rows, bytes: u64::MAX }
+    }
 }
+
+/// The stored bytes a row is taken to be at the most where its row group
+/// is judged by its rows alone: about twice what a log line of the hard
+/// corpus is stored at. Row groups of longer rows come to the bytes below
+/// before they come to the rows.
+const ROW_BYTES: u64 = 128;
+
+/// The stored bytes under which a row group of few rows is small
+/// ([`Together`]): 8 MiB, what 65,536 rows of [`ROW_BYTES`] are. Of spans
+/// of 7 kB stored each, a table in row groups of 8 MiB and of 16 MiB
+/// answered a question that reads every span's attributes in 3.3 s and
+/// 3.4 s, and the same row groups put together into ones of 64 MiB in
+/// 5.1 s and 5.0 s, for ten times the merge's processor time: a row group
+/// that size is left as it is. One of 4 MiB answered in 3.5 s and took
+/// 13% more of the store than one of 57 MiB.
+const SMALL_GROUP_BYTES: u64 = (1 << 16) * ROW_BYTES;
+
+/// The stored bytes of a full row group that small ones are put together
+/// into ([`Together`]): 32 MiB, what 262,144 rows of [`ROW_BYTES`] are. A
+/// reader has a row group's column from the store in one request, at
+/// some 85 MiB/s, and unpacks it on one thread, so the largest row group
+/// of a table is time no other can take off a question: the question
+/// above took 4.0 s in the row groups of 57 MiB a server writes of such
+/// spans, 7.3 s in ones of 176 MiB, 12 s at 536 MiB, and 33 s in the two
+/// of 1.8 GiB that putting them together by their rows alone made.
+const GROUP_BYTES: u64 = (1 << 18) * ROW_BYTES;
 
 impl Default for Together {
     fn default() -> Self {
-        Together { small_rows: SMALL_GROUP_ROWS.load(std::sync::atomic::Ordering::Relaxed), rows: 1 << 18 }
+        Together { small_rows: SMALL_GROUP_ROWS.load(std::sync::atomic::Ordering::Relaxed), small_bytes: SMALL_GROUP_BYTES, rows: 1 << 18, bytes: GROUP_BYTES }
     }
 }
 
@@ -2215,13 +2264,15 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
     // The row groups in their order, and which of them are written again:
     // a small one beside a small one. One alone would gain nothing.
     let rows: Vec<usize> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.num_rows() as usize).collect();
-    let small = |i: usize| rows[i] < together.small_rows;
+    // Their stored bytes, as each footer has them.
+    let stored: Vec<u64> = footers.iter().flat_map(|f| f.row_groups()).map(|g| g.compressed_size().max(0) as u64).collect();
+    let small = |i: usize| rows[i] < together.small_rows && stored[i] < together.small_bytes;
     let again: Vec<bool> = (0..rows.len()).map(|i| small(i) && ((i > 0 && small(i - 1)) || (i + 1 < rows.len() && small(i + 1)))).collect();
     // The rows written again that follow each row group with none copied
-    // between.
-    let mut left = vec![0usize; rows.len()];
+    // between, and their stored bytes.
+    let mut left = vec![(0usize, 0u64); rows.len()];
     for i in (0..rows.len().saturating_sub(1)).rev() {
-        left[i] = if again[i + 1] { rows[i + 1] + left[i + 1] } else { 0 };
+        left[i] = if again[i + 1] { (rows[i + 1] + left[i + 1].0, stored[i + 1] + left[i + 1].1) } else { (0, 0) };
     }
 
     // Each row group that is copied stays sorted as its file was; the
@@ -2255,8 +2306,9 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
     // the first such row group comes.
     let mut readers: Vec<Option<ArrowReaderMetadata>> = vec![None; footers.len()];
     let mut encoders: Option<(ArrowRowGroupWriterFactory, arrow::datatypes::SchemaRef)> = None;
-    // The row group being put together: a writer a column, and its rows.
-    let mut open: Option<(Vec<ArrowColumnWriter>, usize)> = None;
+    // The row group being put together: a writer a column, its rows, and
+    // the stored bytes its sources' row groups had.
+    let mut open: Option<(Vec<ArrowColumnWriter>, usize, u64)> = None;
     let (mut i, mut again_rows) = (0usize, 0u64);
     for (s, footer) in footers.iter().enumerate() {
         let page_index = footer.page_index();
@@ -2273,9 +2325,9 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                 }
                 let (factory, schema) = encoders.as_ref().context("nothing to write rows again with")?;
                 if open.is_none() {
-                    open = Some((factory.create_column_writers(writer.flushed_row_groups().len())?, 0));
+                    open = Some((factory.create_column_writers(writer.flushed_row_groups().len())?, 0, 0));
                 }
-                let (columns, held) = open.as_mut().context("no row group to write rows to")?;
+                let (columns, held, held_bytes) = open.as_mut().context("no row group to write rows to")?;
                 let batches = ParquetRecordBatchReaderBuilder::new_with_metadata(window.view(), reader).with_row_groups(vec![g]).with_batch_size(8192).build()?;
                 for batch in batches {
                     let batch = batch.with_context(|| format!("read row group {g} of {}", paths[s]))?;
@@ -2290,11 +2342,16 @@ fn splice_into<W: Write + Send>(out: W, footers: &[&ParquetMetaData], paths: &[&
                     }
                 }
                 *held += rows[i];
+                *held_bytes += stored[i];
                 again_rows += rows[i] as u64;
                 // It ends where what follows is copied, and when it is
-                // full: unless what is left would itself be a small one.
-                if left[i] == 0 || (*held >= together.rows && left[i] >= together.small_rows) {
-                    let (columns, _) = open.take().context("no row group to end")?;
+                // full, by its rows or by its bytes: unless what is left
+                // would itself be a small one.
+                let full = *held >= together.rows || *held_bytes >= together.bytes;
+                let (left_rows, left_bytes) = left[i];
+                let left_is_small = left_rows < together.small_rows && left_bytes < together.small_bytes;
+                if left_rows == 0 || (full && !left_is_small) {
+                    let (columns, _, _) = open.take().context("no row group to end")?;
                     let mut row_group = writer.next_row_group()?;
                     for column in columns {
                         column.close()?.append_to_row_group(&mut row_group)?;
@@ -4397,7 +4454,7 @@ mod tests {
             let of: Vec<Source> = order.iter().map(|&s| Source { file: sources[s].file.clone(), data: sources[s].data.clone(), index: sources[s].index.clone() }).collect();
             let numbers = order.iter().any(|&s| s == 1 || s == 2);
             let truths = order.iter().any(|&s| s >= 2);
-            for together in [Together::NONE, Together { small_rows: 2000, rows: 3000 }] {
+            for together in [Together::NONE, Together::by_rows(2000, 3000)] {
                 let built = build_as(&of, Shape::Otel, together).unwrap();
                 let said = format!("sources {order:?}, small under {}", together.small_rows);
                 assert_eq!(built.again_rows, if together.small_rows == 0 { 0 } else { 3000 * order.len() as u64 }, "{said}");
@@ -4434,12 +4491,12 @@ mod tests {
         // With a row group under 2,000 rows small and 3,000 rows a full
         // one: the first source's five become two, the second source's is
         // copied, and the third's five become one.
-        let built = build_as(&sources, Shape::Otel, Together { small_rows: 2000, rows: 3000 }).unwrap();
+        let built = build_as(&sources, Shape::Otel, Together::by_rows(2000, 3000)).unwrap();
         let groups = |built: &Built| -> Vec<i64> { built.metadata.row_groups().iter().map(|g| g.num_rows()).collect() };
         assert_eq!((groups(&built), built.again_rows), (vec![3000, 2000, 4000, 2500], 7500));
         // With 4,000 a full one, what would be left of the first source
         // is a small group by itself, and goes with the rest.
-        let fuller = build_as(&sources, Shape::Otel, Together { small_rows: 2000, rows: 4000 }).unwrap();
+        let fuller = build_as(&sources, Shape::Otel, Together::by_rows(2000, 4000)).unwrap();
         assert_eq!((groups(&fuller), fuller.again_rows), (vec![5000, 4000, 2500], 7500));
 
         // The rows are the same rows in the same order, whichever way.
@@ -4473,9 +4530,109 @@ mod tests {
         // A small row group with none beside it is copied: writing it
         // again would gain nothing.
         let lone = [source_of_groups(&batches[1], set, 4000), source_of_groups(&batches[2], set, 2500), source_of_groups(&batches[1], set, 4000)];
-        let built = build_as(&lone, Shape::Otel, Together { small_rows: 3000, rows: 3000 }).unwrap();
+        let built = build_as(&lone, Shape::Otel, Together::by_rows(3000, 3000)).unwrap();
         assert_eq!((built.metadata.num_row_groups(), built.again_rows), (3, 0));
         assert!(built.data == build(&lone, Shape::Otel).unwrap().data);
+    }
+
+    /// Few rows that are many bytes are no small row group, and small
+    /// ones are put together up to the bytes of a full one as well as up
+    /// to its rows.
+    #[test]
+    fn a_row_group_is_small_by_its_bytes_as_well_and_full_by_them() {
+        let batches = [batch(0, 5000), batch(5000, 4000), batch(9000, 1500)];
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        // Five row groups of 1,000 rows, one of 4,000, three of 500.
+        let sources = [source_of_groups(&batches[0], set, 1000), source_of_groups(&batches[1], set, 4000), source_of_groups(&batches[2], set, 500)];
+        let stored = |source: &Source| -> Vec<u64> { footer_of(&source.data, "").unwrap().row_groups().iter().map(|g| g.compressed_size() as u64).collect() };
+        let (thousands, five_hundreds) = (stored(&sources[0]), stored(&sources[2]));
+        let (least, most) = (*thousands.iter().min().unwrap(), *thousands.iter().max().unwrap());
+        // What the bounds below are chosen by: a row group of 500 rows is
+        // fewer bytes than any of 1,000, and those of 1,000 are near
+        // enough alike.
+        assert!(five_hundreds.iter().all(|bytes| *bytes < least) && most < 2 * least - 1, "{thousands:?} {five_hundreds:?}");
+        assert!(five_hundreds.iter().sum::<u64>() < 2 * least - 1 && five_hundreds.iter().sum::<u64>() > least, "{thousands:?} {five_hundreds:?}");
+        let groups = |built: &Built| -> Vec<i64> { built.metadata.row_groups().iter().map(|g| g.num_rows()).collect() };
+        let copied = build(&sources, Shape::Otel).unwrap();
+        assert_eq!(groups(&copied), [1000, 1000, 1000, 1000, 1000, 4000, 500, 500, 500]);
+
+        // By rows alone every group under 2,000 rows is small, and they
+        // become as few as their rows allow, whatever their bytes: what a
+        // merge did when rows were all it looked at.
+        let by_rows = build_as(&sources, Shape::Otel, Together::by_rows(2000, 100_000)).unwrap();
+        assert_eq!((groups(&by_rows), by_rows.again_rows), (vec![5000, 4000, 1500], 6500));
+
+        // A row group of 1,000 rows is few rows; where it is as many bytes
+        // as a small one may not be, it is copied as it is, and only those
+        // of 500 rows are written again.
+        let few_rows_many_bytes = Together { small_rows: 2000, small_bytes: least, rows: 100_000, bytes: u64::MAX };
+        let built = build_as(&sources, Shape::Otel, few_rows_many_bytes).unwrap();
+        assert_eq!((groups(&built), built.again_rows), (vec![1000, 1000, 1000, 1000, 1000, 4000, 1500], 1500));
+        let sizes = |group: &parquet::file::metadata::RowGroupMetaData| -> Vec<i64> { group.columns().iter().map(|c| c.compressed_size()).collect() };
+        let first = footer_of(&sources[0].data, "").unwrap();
+        for g in 0..5 {
+            assert_eq!(sizes(built.metadata.row_group(g)), sizes(first.row_group(g)), "row group {g} is its source's");
+        }
+        // With every one of them so many bytes, nothing is written again
+        // and the file is the one that copies all.
+        let none_small = build_as(&sources, Shape::Otel, Together { small_rows: 2000, small_bytes: 1, rows: 100_000, bytes: u64::MAX }).unwrap();
+        assert_eq!(none_small.again_rows, 0);
+        assert!(none_small.data == copied.data);
+
+        // Small ones are put together until they are the bytes of a full
+        // one: here the bytes of two row groups of 1,000 rows, where the
+        // rows of a full one are never reached. The first source's five
+        // become one of two and, because one left by itself would be a
+        // small one, one of three; the third source's three are fewer
+        // bytes than a full one and become one.
+        let full_by_bytes = Together { small_rows: 2000, small_bytes: u64::MAX, rows: 100_000, bytes: 2 * least - 1 };
+        let built = build_as(&sources, Shape::Otel, full_by_bytes).unwrap();
+        assert_eq!((groups(&built), built.again_rows), (vec![2000, 3000, 4000, 1500], 6500));
+
+        // Both at once, as a merge has them: full at 1,000 rows or at the
+        // bytes of two row groups of 1,000, small under 2,000 rows and
+        // under the bytes of one of 1,000. Those of 1,000 rows are copied;
+        // those of 500 become one of 1,000 rows, full by its rows, and
+        // the one left is small and alone: it goes with them.
+        let both = Together { small_rows: 2000, small_bytes: least, rows: 1000, bytes: 2 * least - 1 };
+        let built = build_as(&sources, Shape::Otel, both).unwrap();
+        assert_eq!((groups(&built), built.again_rows), (vec![1000, 1000, 1000, 1000, 1000, 4000, 1500], 1500));
+        // And what is left is no small one when it is many bytes, though
+        // it is few rows: with a small one under the bytes of 500 rows'
+        // worth, nothing of the third source is small either.
+        let fewer = Together { small_rows: 2000, small_bytes: *five_hundreds.iter().min().unwrap(), rows: 1000, bytes: 2 * least - 1 };
+        assert_eq!(build_as(&sources, Shape::Otel, fewer).unwrap().again_rows, 0);
+
+        // Whichever way, the rows are the same rows in the same order, and
+        // the index, which numbers them, is the same index.
+        let rows_of = |data: &Bytes| -> RecordBatch {
+            let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(data.clone()).unwrap().with_batch_size(100_000).build().unwrap().map(|batch| batch.unwrap()).collect();
+            arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
+        };
+        let wanted = rows_of(&copied.data);
+        for together in [few_rows_many_bytes, full_by_bytes, both] {
+            let built = build_as(&sources, Shape::Otel, together).unwrap();
+            assert!(rows_of(&built.data) == wanted && built.index == copied.index, "{together:?}");
+        }
+    }
+
+    /// Rows of tens of bytes are merged as they were when a merge looked
+    /// at rows alone: the bytes of a small row group and of a full one are
+    /// far above what such row groups hold.
+    #[test]
+    fn short_rows_are_put_together_by_their_rows_as_before() {
+        let batches = [batch(0, 5000), batch(5000, 4000), batch(9000, 2500)];
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        let sources = [source_of_groups(&batches[0], set, 1000), source_of_groups(&batches[1], set, 4000), source_of_groups(&batches[2], set, 500)];
+        let now = Together::default();
+        assert_eq!((now.small_rows, now.rows, now.small_bytes, now.bytes), (1 << 16, 1 << 18, SMALL_GROUP_BYTES, GROUP_BYTES));
+        // A full one is more bytes than a small one may be, so that small
+        // ones put together are no longer small.
+        const { assert!(GROUP_BYTES >= 2 * SMALL_GROUP_BYTES) };
+        let built = build_as(&sources, Shape::Otel, now).unwrap();
+        let before = build_as(&sources, Shape::Otel, Together::by_rows(1 << 16, 1 << 18)).unwrap();
+        assert_eq!(built.again_rows, 11_500);
+        assert!(built.data == before.data && built.index == before.index);
     }
 
     #[test]

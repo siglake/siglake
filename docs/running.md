@@ -841,6 +841,24 @@ way. A source's index of 4 MiB or less is fetched whole; of a larger one a
 few steps of each section are at hand, and the sections of the merged
 index that wait their turn are put by under `--scratch-dir`.
 
+A merge copies its sources' row groups as they are. Only small ones that
+follow one another are read and written again, as larger ones in the order
+they had: a table fed slowly is otherwise left in the small row groups it
+was written in. A row group is small when it has fewer than 65,536 rows
+(`--merge-small-group-rows`) and is under 8 MiB stored, by what its file's
+footer says, and small ones are put together until they are 262,144 rows or
+32 MiB stored, whichever comes first: the bytes of as many rows of 128
+bytes each. Rows stored at less than that, as log lines are, come to the
+rows first and are merged as they always were. Rows that are long come to
+the bytes: spans that carry what a model was asked and what it said are
+7 kB each stored, a server writes some 8,000 of them to a row group of
+57 MiB, and a merge leaves such row groups as they are, where 1.0.0, which
+went by rows alone, wrote every span again into row groups of 1.8 GiB. A
+reader has a row group's column from the store in one request and unpacks
+it on one thread, so a question that reads every span's attributes took 30
+to 42 s of the two row groups 1.0.0 left of 518,900 such spans, with half
+a processor busy of sixteen, and takes 4 s of the 68 a merge leaves now.
+
 The keys of an index (the rows of each trace, and of each attribute value
 too rare in a file to be a term of it) are merged the same way. Each
 source's keys are walked in order with a bucket of each at hand, and the

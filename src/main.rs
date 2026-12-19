@@ -29,10 +29,11 @@ struct Cli {
     #[arg(long, global = true, value_name = "N")]
     merge_uploads: Option<usize>,
     /// A merge copies its sources' row groups as they are, but those of
-    /// fewer rows than this (65536) that follow one another it reads and
-    /// writes again as groups of about 262144, in the same order: a table
-    /// fed slowly is otherwise left in the small groups it was written in.
-    /// 0 copies every row group.
+    /// fewer rows than this (65536), and under 8 MiB stored, that follow
+    /// one another it reads and writes again as groups of about 262144
+    /// rows, or of 32 MiB stored where that is fewer rows, in the same
+    /// order: a table fed slowly is otherwise left in the small groups it
+    /// was written in. 0 copies every row group.
     #[arg(long, global = true, value_name = "ROWS")]
     merge_small_group_rows: Option<usize>,
     #[command(subcommand)]
