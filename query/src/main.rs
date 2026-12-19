@@ -34,7 +34,9 @@ struct Common {
     #[arg(long, default_value = "us-west-2")]
     region: String,
     /// Streams a scan reads its row groups in: the reads of the store in the
-    /// air at once.
+    /// air at once. A scan under a sort that keeps the latest or the
+    /// earliest few rows has no more than two a processor, since every
+    /// stream begins a row group before the sort can say it is not needed.
     #[arg(long, default_value_t = 128)]
     scan_partitions: usize,
     /// Index files asked at once.

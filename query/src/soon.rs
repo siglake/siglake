@@ -160,7 +160,8 @@ fn settled(scan: &DataSourceExec, key: Option<usize>, latest: bool) -> Option<Ar
         told = told.with_source(Arc::new(source.with_predicate(asked)));
     }
     if by_time {
-        told = told.with_file_groups(runs(in_order(files, latest), config.file_groups.len()));
+        let processors = std::thread::available_parallelism().map_or(8, |n| n.get());
+        told = told.with_file_groups(runs(in_order(files, latest), streams_for_a_few(config.file_groups.len(), processors)));
     }
     Some(Arc::new(scan.clone().with_data_source(Arc::new(told.build()))))
 }
@@ -225,6 +226,18 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
                 _ => false,
             }
         })
+}
+
+/// How many streams read a scan under a sort that keeps a few rows by the
+/// table's time, of the `streams` the scan has on a machine of `processors`.
+///
+/// Every stream begins a row group before the sort has said anything, and
+/// what they begin is read whole: with 128 streams and room for them all
+/// that was 195 row groups of long text for twenty rows that the first few
+/// held. Two streams a processor are as many as read a table at the rate
+/// the processors decode it, so such a scan has no more.
+fn streams_for_a_few(streams: usize, processors: usize) -> usize {
+    streams.min(2 * processors.max(1)).max(1)
 }
 
 /// `files`, each a row group, in the order a sort wants them that keeps the
@@ -386,6 +399,49 @@ mod tests {
                 assert!(bytes * 2 < every, "{sql}: {bytes} bytes read, {every} for every row");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_for_a_few_rows_has_two_streams_a_processor_at_the_most() {
+        assert_eq!(streams_for_a_few(128, 16), 32);
+        assert_eq!(streams_for_a_few(32, 16), 32);
+        // A scan with fewer streams keeps them, and one is the least.
+        assert_eq!(streams_for_a_few(3, 16), 3);
+        assert_eq!(streams_for_a_few(128, 1), 2);
+        assert_eq!((streams_for_a_few(128, 0), streams_for_a_few(0, 16)), (2, 1));
+    }
+
+    /// A file of eight row groups for each stream a scan for a few rows may
+    /// have, and a scan told to read it by as many streams as it has row
+    /// groups. Every stream begins a row group before the sort has said
+    /// anything: with a stream a row group the whole file was read for the
+    /// five latest rows, which the last row group holds. With two streams a
+    /// processor a quarter of it is begun.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_latest_rows_are_not_looked_for_by_a_stream_for_every_row_group() {
+        let processors = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let row_groups = 8 * streams_for_a_few(usize::MAX, processors);
+        let rows = 50 * row_groups;
+        let dir = std::env::temp_dir().join(format!("siglake-soon-streams-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, rows, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: row_groups, ..Options::default() };
+        let chosen = |row: &usize| noise(*row, 2_400).contains("abc");
+        let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        let holds = "log_attributes['prompt'] like '%abc%'";
+
+        let (_, every) = asked_with(&at, "logs", &format!("select count(*) as n from logs where {holds}"), &options).await;
+        let every = every["bytes"].as_u64().unwrap();
+        let latest: Vec<i64> = (0..rows).rev().filter(chosen).take(5).map(time).collect();
+        assert!(latest[4] > time(rows - 50), "the five latest are in the last row group");
+        let sql = format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc limit 5");
+        let (found, took) = asked_with(&at, "logs", &sql, &options).await;
+        let found: Vec<i64> = serde_json::from_str::<serde_json::Value>(&found).unwrap().as_array().unwrap().iter().map(|row| row["timestamp_ns"].as_i64().unwrap()).collect();
+        assert_eq!(found, latest);
+        let bytes = took["bytes"].as_u64().unwrap();
+        assert!(bytes * 2 < every, "{bytes} bytes read by {row_groups} streams told of, {every} for every row");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -32,6 +32,21 @@
   severity and scope of the rows that hold either of two words took 96 ms
   and takes 74, each with the same rows.
 
+- **The latest few rows are looked for by no more than two streams a
+  processor.** Under a sort that keeps a few rows by the table's time
+  (`order by timestamp desc limit 20`) a scan's row groups are dealt latest
+  first to its streams, and every stream begins one before the sort has
+  said what it no longer needs; what is begun is read whole. With the 128
+  streams a scan has (`--scan-partitions`) that was up to 128 row groups
+  begun for rows the first few held. Asked of 109 GiB of spans with long
+  text on a machine of sixteen processors, the twenty latest calls that
+  hold a word took 3.73 s and take 2.79 s (1.59 GiB read, and 1.52), and on
+  a reader whose scans have room for every stream at once 4.68 s and take
+  3.28 s (3.51 GiB read, and 1.68), with the same rows. The same question
+  for a word no call holds, which reads every row group, is no slower by
+  fewer streams (160 s, and 150; one asking each). Scans under no such
+  sort have the streams they had.
+
 ## 1.0.1, 20 December 2026
 
 What 1.0.0's notes planned for 1.0.1, and what was found and mended on the
