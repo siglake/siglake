@@ -10,7 +10,9 @@
 //!                     what tells how loaded a reader is, those ended and
 //!                     failed, how long they took, the store's requests,
 //!                     the process's processor seconds and memory, and each
-//!                     table's version, rows and files
+//!                     table's version, rows and files (with tokens, those
+//!                     three to a token for every workspace: they name the
+//!                     tables)
 //! GET  /held          what is held of the tables' files, and what it is made of
 //! GET  /heap          the places whose blocks hold the most, when started
 //!                     with SIGLAKE_HEAP_SITES; /heap/allocator is the
@@ -291,11 +293,11 @@ fn questions(served: &Served, text: &mut String) {
     let _ = writeln!(text, "siglake_query_question_seconds_count {ended}");
 }
 
-/// A reply's body: sent whole, or a part at a time as the rows are read.
 /// What a request of HTTP/1.0 for CSV or an Arrow stream is told (400, of
 /// the kind `request`).
 const NEEDS_HTTP_11: &str = "an answer as CSV or as an Arrow stream needs HTTP/1.1 or later: over HTTP/1.0 a reply sent in parts ends only where its connection does, and one that was cut short could not be told from a whole one. Ask over HTTP/1.1 (a proxy that speaks HTTP/1.0 upstream is to be set to 1.1), or for application/x-ndjson, which says its end in its last line, for application/vnd.apache.parquet, which has its footer, or for application/json";
 
+/// A reply's body: sent whole, or a part at a time as the rows are read.
 type Body = UnsyncBoxBody<Bytes, Cut>;
 
 /// Why a reply ends short: its answer could not be finished after the

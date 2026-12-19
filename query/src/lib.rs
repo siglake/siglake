@@ -1337,7 +1337,9 @@ impl Engine {
     /// The tables a question may name, in the order of their names: those
     /// the reader was started with, which are of the default workspace and
     /// named alone, and with a catalog every table it keeps, named
-    /// `namespace.table`. Given `of`, only those of the workspaces it
+    /// `namespace.table`, but for one of the default workspace that a
+    /// table the reader was started with has the name of: the name finds
+    /// the reader's own. Given `of`, only those of the workspaces it
     /// names, which is what an asker's token is for. The catalog is asked
     /// each time, so a table made a moment ago is among them, and no table
     /// is read for it.
@@ -1374,7 +1376,8 @@ impl Engine {
 
     /// The workspaces whose tables a question names: the namespace of each
     /// table named as `namespace.table`, and the default workspace for one
-    /// named alone, which is a table the reader was started with. What a
+    /// named alone, which is a table the reader was started with or, with
+    /// a catalog, one the catalog keeps in that workspace. What a
     /// token has to be for, for the question to be asked with it. Rows a
     /// function makes (`from generate_series(1, 10)`) are of no workspace,
     /// as a question that names no table is of none: see

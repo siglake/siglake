@@ -457,6 +457,14 @@ impl LogsTable {
         }
     }
 
+    /// For a test: the look for a later version of this table is one that
+    /// failed, as a look does whose store is away, and nothing has been
+    /// told of it yet.
+    #[cfg(test)]
+    pub(crate) fn look_failed(&self, why: &'static str) {
+        *self.unsettled.lock().expect("the look for a later version") = Some(Unsettled::Looking(tokio::spawn(async move { Err(anyhow::anyhow!(why)) })));
+    }
+
     /// Whether the table had moved on from the version it was first read
     /// at. A first read takes the file list the table's writer keeps under
     /// a fixed name, one round of requests, and that list can be a commit
@@ -471,14 +479,6 @@ impl LogsTable {
     /// next question, which waits for the same look or reads the version
     /// the look found: a table is not left a commit behind because the
     /// question that would have settled it was ended.
-    /// For a test: the look for a later version of this table is one that
-    /// failed, as a look does whose store is away, and nothing has been
-    /// told of it yet.
-    #[cfg(test)]
-    pub(crate) fn look_failed(&self, why: &'static str) {
-        *self.unsettled.lock().expect("the look for a later version") = Some(Unsettled::Looking(tokio::spawn(async move { Err(anyhow::anyhow!(why)) })));
-    }
-
     pub async fn settle(&self) -> anyhow::Result<bool> {
         let held = self.unsettled.lock().expect("the look for a later version").take();
         if held.is_none() {

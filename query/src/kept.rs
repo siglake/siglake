@@ -1,13 +1,17 @@
 //! The tables a reader has, and the ones it finds in a catalog.
 //!
-//! A reader is started with the tables it is told. With a catalog
-//! (`SIGLAKE_CATALOG`) a question may also name any table the catalog keeps,
-//! as `namespace.table`: the reader asks the catalog where the table is the
-//! first time a question names it, tells its shape from its metadata, and
-//! from then on has it as it has the tables it was started with, followed
-//! for newer versions and counted with them. So a table a server made when
-//! a request first named it can be asked without a reader being started
-//! again, and a reader need not be told a workspace's tables one by one.
+//! A reader is started with the tables it is told: they are of the default
+//! workspace, and a question names one alone or as `default.<table>`. With
+//! a catalog (`SIGLAKE_CATALOG`) a question may also name any table the
+//! catalog keeps, as `namespace.table`, and one of the catalog's default
+//! workspace by its name alone where the reader was started with none of
+//! that name: the reader asks the catalog where the table is the first time
+//! a question names it, tells its shape from its metadata, and from then on
+//! has it as it has the tables it was started with, followed for newer
+//! versions and counted with them. So a table a server made when a request
+//! first named it can be asked without a reader being started again, and a
+//! reader need not be told a workspace's tables one by one. A name a
+//! question only calls for rows (`range(1, 5)`) is not looked for.
 //!
 //! Nothing here says who may ask which table: a reader answers for every
 //! table of the catalog it is given. What is kept here is which workspace
@@ -84,13 +88,14 @@ struct Finder {
     registry: Arc<Registry>,
 }
 
-/// A reader's tables with the catalog's namespaces beside them: the schema
-/// a question names is one the reader has already (where the tables it was
-/// started with are), or else a namespace of the catalog.
 /// How many names of namespaces are remembered before those under which
 /// no table was found are let go of ([`Namespaces`]).
 const UNFOUND: usize = 256;
 
+/// A reader's tables with the catalog's namespaces beside them: the schema
+/// a question names is the default workspace's, where the tables the
+/// reader was started with are and the catalog's of that workspace behind
+/// them ([`Both`]), or else another namespace of the catalog.
 pub(crate) struct Namespaces {
     own: Arc<dyn CatalogProvider>,
     finder: Arc<Finder>,
