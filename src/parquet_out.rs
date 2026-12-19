@@ -789,6 +789,46 @@ mod tests {
         services_of(&timestamps.iter().map(|&ts| ("svc", ts)).collect::<Vec<_>>())
     }
 
+    /// A file of spans or of data points whose own attributes are mostly
+    /// long values has a copy of the short ones, as a file of log records
+    /// has: of the record's own map and no other, after every column of
+    /// the table, and the table is told nothing of it. With nothing long
+    /// the file is the one a writer that makes no copies writes.
+    #[test]
+    fn spans_and_data_points_have_a_copy_of_their_own_short_attributes() {
+        let read = |bytes: &Bytes| -> RecordBatch {
+            let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(bytes.clone()).unwrap().with_batch_size(1 << 20).build().unwrap().map(|batch| batch.unwrap()).collect();
+            arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap()
+        };
+        for (shape, batch) in [(Shape::Traces, crate::spangen::generated(3_000, 5)), (Shape::Metrics, crate::pointgen::generated(3_000, 3).0)] {
+            let own = crate::batch::own_attributes(shape).unwrap();
+            let short = crate::batch::short_name(own);
+            let props = writer_properties(&ParquetOptions { row_group_rows: 1000, ..ParquetOptions::default() }, shape).unwrap();
+            let (plain, never) = (encode_as(&batch, &props, 0, Vec::new(), true).unwrap(), encode_as(&batch, &props, 0, Vec::new(), false).unwrap());
+            assert!(plain.bytes == never.bytes && short_footer(&plain.metadata).is_none(), "{shape:?}");
+
+            let long = crate::batch::with_entries(&batch, own, |row| vec![("model", format!("m{}", row % 3)), ("messages", crate::batch::noise(row, 900)), ("tool", format!("t{}", row % 5))]);
+            let (file, without) = (encode_as(&long, &props, 0, Vec::new(), true).unwrap(), encode_as(&long, &props, 0, Vec::new(), false).unwrap());
+            let groups = file.metadata.num_row_groups();
+            assert!(groups >= 3, "{shape:?}: {groups} row groups");
+            let said = short_footer(&file.metadata).unwrap();
+            assert_eq!(said.maps.keys().map(String::as_str).collect::<Vec<_>>(), [own], "{shape:?}");
+            assert_eq!((&said.maps[own].long_keys, &said.maps[own].row_groups), (&vec!["messages".to_string()], &vec![Some(vec![0]); groups]), "{shape:?}");
+            assert!(said.maps[own].holds(0, ["model", "tool"]) && !said.maps[own].holds(0, ["messages"]));
+            // The copy is the last column, and holds the short entries of
+            // each row; every other column is as a file without it has it.
+            let back = read(&file.bytes);
+            assert_eq!(back.schema().fields().last().unwrap().name(), &short, "{shape:?}");
+            let (all, kept) = crate::batch::entries_of(&back, own);
+            assert!(all.iter().all(|row| row.len() == 3) && kept.iter().all(|row| row.len() == 2), "{shape:?}");
+            assert_eq!(crate::batch::entries_of(&back, &short).0, kept, "{shape:?}");
+            let table: Vec<usize> = (0..back.num_columns() - 1).collect();
+            assert!(back.project(&table).unwrap() == read(&without.bytes), "{shape:?}: the columns of the table");
+            assert!(short_footer(&without.metadata).is_none());
+            assert!(crate::iceberg::ColumnStats::from_footer(&file.metadata).sizes.iter().all(|(id, _)| *id < crate::batch::SHORT_FIELD_IDS), "{shape:?}");
+        }
+    }
+
     fn services_of(rows: &[(&str, i64)]) -> RecordBatch {
         let rows: Vec<(&str, i32, i64)> = rows.iter().map(|&(service, ts)| (service, 9, ts)).collect();
         severities_of(&rows)

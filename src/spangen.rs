@@ -646,9 +646,10 @@ pub fn run_span_gen(args: SpanGenArgs) -> Result<()> {
 }
 
 /// Spans as the generator makes them, decoded as the table holds them: for
-/// the tests of what is done with a batch of spans.
-#[cfg(test)]
-pub(crate) fn generated(spans: u64, seed: u64) -> arrow::array::RecordBatch {
+/// the tests of what is done with a batch of spans, here and in the
+/// reader.
+#[doc(hidden)]
+pub fn generated(spans: u64, seed: u64) -> arrow::array::RecordBatch {
     let args = SpanGenArgs {
         out: PathBuf::new(),
         spans,

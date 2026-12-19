@@ -718,6 +718,51 @@ mod tests {
         }
     }
 
+    /// Late spans and data points whose own attributes are mostly long
+    /// values are folded with the copy of the short ones: their file has
+    /// one, its rows are put by without it, and each day's file is given
+    /// its own, as a worker gives a file one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_rows_are_folded_with_the_copy_of_their_short_attributes() {
+        for (shape, batch) in [(Shape::Traces, crate::spangen::generated(3_000, 5)), (Shape::Metrics, crate::pointgen::generated(3_000, 3).0)] {
+            let own = crate::batch::own_attributes(shape).unwrap();
+            let short = crate::batch::short_name(own);
+            // Row `i` moved on by `i % 3` days, with a long value of its own.
+            let schema = batch.schema();
+            let at = schema.index_of(col::TIMESTAMP_NS).unwrap();
+            let moved: Vec<i64> = batch.column(at).as_primitive::<Int64Type>().values().iter().enumerate().map(|(i, t)| t + (i % 3) as i64 * DAY_NS).collect();
+            let mut columns = batch.columns().to_vec();
+            columns[at] = Arc::new(arrow::array::Int64Array::from(moved));
+            let batch = crate::batch::with_entries(&RecordBatch::try_new(schema, columns).unwrap(), own, |row| vec![("model", format!("m{}", row % 3)), ("messages", crate::batch::noise(row, 900)), ("tool", format!("t{}", row % 5))]);
+
+            let (dir, store) = a_store();
+            let index: IndexSet = crate::engine::DEFAULT_INDEX.parse().unwrap();
+            let how = Fold { index, parquet: ParquetOptions { order: RowOrder::ServiceSeverityBody, ..ParquetOptions::default() }, day_rows: 0 };
+            let (file, back, (data, _)) = stored_file_of(&store, &how, shape, "late-ab12-00-000000", &batch).await;
+            let said = |data: &Bytes| crate::parquet_out::short_footer(&footer_of(data, "a file").unwrap()).and_then(|mut said| said.maps.remove(own));
+            assert!(said(&data).is_some_and(|copy| copy.row_groups.iter().all(Option::is_some)) && back.column_by_name(&short).is_some(), "{shape:?}: the file of late rows");
+            let first = file.min_ts_ns.div_euclid(DAY_NS);
+            let source = MergeSource { file: LiveFile { path: file.path, rows: file.rows, size: file.size, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: false, day: None, index: file.index }, kept: None };
+            let files = fold_files(&store, vec![source], shape, true, &how).await.unwrap();
+            assert_eq!(files.iter().map(|f| lane(&f.file.path, f.file.min_ts_ns, f.file.max_ts_ns)).collect::<Vec<_>>(), [Lane::Day(first), Lane::Day(first + 1), Lane::Day(first + 2)], "{shape:?}");
+            for (file, day) in files.iter().zip(first..) {
+                let data = stored(&store, &file.file.path).await;
+                let copy = said(&data).unwrap_or_else(|| panic!("{shape:?}: day {day} has no copy"));
+                assert!(copy.row_groups.iter().all(Option::is_some) && copy.long_keys == ["messages"], "{shape:?}: day {day}: {copy:?}");
+                // The rows of the day, whole, and beside them the copy of
+                // each: what the file of late rows had of them.
+                let rows = read(&data);
+                assert!(rows == in_order(&of_day(&back, day), shape, how.parquet.order).unwrap(), "{shape:?}: the rows of day {day} are others, or in another order");
+                let (all, kept) = crate::batch::entries_of(&rows, own);
+                assert!(all.iter().all(|row| row.len() == 3), "{shape:?}");
+                assert_eq!(crate::batch::entries_of(&rows, &short).0, kept, "{shape:?}: day {day}");
+                // And the table is told nothing of the copy.
+                assert!(file.file.stats.as_ref().is_some_and(|stats| stats.sizes.iter().all(|(id, _)| *id < crate::batch::SHORT_FIELD_IDS)), "{shape:?}");
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     /// A day of more rows than a file's is cut into several, none of them
     /// a small one at the end, and the days past those a fold gives files
     /// go together into files named for thin days.

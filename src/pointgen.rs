@@ -720,7 +720,6 @@ pub fn run_point_gen(args: PointGenArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
 fn test_args(points: u64, seed: u64) -> PointGenArgs {
     PointGenArgs {
         out: PathBuf::new(),
@@ -739,9 +738,9 @@ fn test_args(points: u64, seed: u64) -> PointGenArgs {
 
 /// Data points as the generator makes them, decoded as the table holds
 /// them, with what the generator counted: for the tests of what is done
-/// with a batch of points.
-#[cfg(test)]
-pub(crate) fn generated(points: u64, seed: u64) -> (arrow::array::RecordBatch, Summary) {
+/// with a batch of points, here and in the reader.
+#[doc(hidden)]
+pub fn generated(points: u64, seed: u64) -> (arrow::array::RecordBatch, Summary) {
     let args = test_args(points, seed);
     let mut generator = Generator::new(&args);
     let (mut decoder, mut builder) = (crate::points::PointDecoder::new(), crate::points::PointBatchBuilder::new());
