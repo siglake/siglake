@@ -859,7 +859,6 @@ pub fn run_file_list(args: FileListArgs) -> Result<()> {
         let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
         let files: usize = table.list_files().await?.iter().map(|files| files.len()).sum();
         let bytes = table.put_file_list().await?;
-        crate::sink::rewrites_settled().await;
         Ok(json!({
             "table": store.url,
             "version": table.version(),

@@ -958,12 +958,25 @@ pub async fn rewrites_settled() {
     }
 }
 
+/// For tests: how many waits for the writes put off found some to wait
+/// for, and how many ran out with some still to be sent.
+#[cfg(test)]
+pub(crate) static WAITS: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
 /// Until no task counted in `tasks` is left, ten seconds at the most:
 /// whether none is.
 async fn settled(tasks: &AtomicU64) -> bool {
+    #[cfg(test)]
+    if tasks.load(Relaxed) > 0 {
+        WAITS.0.fetch_add(1, Relaxed);
+    }
     let until = Moment::now() + REWRITES_SETTLE;
     while tasks.load(Relaxed) > 0 && Moment::now() < until {
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    #[cfg(test)]
+    if tasks.load(Relaxed) > 0 {
+        WAITS.1.fetch_add(1, Relaxed);
     }
     tasks.load(Relaxed) == 0
 }
@@ -1317,7 +1330,8 @@ impl Rewrites {
 /// this one is no directory but a place in one in-memory store of the test
 /// process, where the names every commit writes again are written as in
 /// Google Cloud Storage. Under a name that begins `slow-`, the store takes
-/// 300 ms to say what such a name holds.
+/// 300 ms to say what such a name holds; under one that begins `never-`,
+/// it takes no write of such a name.
 #[cfg(test)]
 pub(crate) const MEMORY_FOR_TESTS: &str = "/siglake-memory-for-tests";
 
@@ -1327,14 +1341,13 @@ impl Store {
         static OVER: std::sync::OnceLock<Arc<dyn ObjectStore>> = std::sync::OnceLock::new();
         let over = OVER.get_or_init(|| Arc::new(object_store::memory::InMemory::new())).clone();
         let under = under.trim_matches('/').to_string();
-        let by: Arc<dyn ObjectStore> = match under.starts_with("slow-") {
-            true => {
-                let slow = tests::told(&over);
-                slow.get_ms.store(300, Relaxed);
-                slow
-            }
-            false => over.clone(),
-        };
+        let by = tests::told(&over);
+        if under.starts_with("slow-") {
+            by.get_ms.store(300, Relaxed);
+        }
+        if under.starts_with("never-") {
+            by.never.store(true, Relaxed);
+        }
         Store { store: over, url: format!("memory:///{under}"), prefix: under, pointer: None, again: Some(Rewrites::new(by).shared()) }
     }
 }
@@ -1790,7 +1803,7 @@ mod tests {
         deletes: AtomicU64,
         next: Mutex<std::collections::VecDeque<Next>>,
         /// Every write is refused for there being too many.
-        never: std::sync::atomic::AtomicBool,
+        pub(super) never: std::sync::atomic::AtomicBool,
         /// How many milliseconds a read takes.
         pub(super) get_ms: AtomicU64,
         /// How many of the next reads fail.

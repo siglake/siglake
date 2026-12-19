@@ -537,7 +537,6 @@ pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
         json["expire_commit"] = expired.map(|outcome| outcome.version).into();
         json["file_list_rewritten"] = republished.into();
         json["versions_left"] = iceberg::versions(&store).await?.len().into();
-        crate::sink::rewrites_settled().await;
         json["seconds"] = ((started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0).into();
         if let Err(err) = outcome {
             json["error"] = format!("{err:#}").into();
@@ -1019,5 +1018,52 @@ mod tests {
         assert_eq!(orphan("metadata/readme.json", 5), None);
         assert_eq!(orphan("data/notes.txt", 5), None);
         assert_eq!(orphan("elsewhere/x.parquet", 5), None);
+    }
+
+    #[derive(clap::Parser)]
+    struct AskedToKeepUp {
+        #[command(flatten)]
+        args: UpkeepArgs,
+    }
+
+    #[derive(clap::Parser)]
+    struct AskedForAList {
+        #[command(flatten)]
+        args: crate::merge::FileListArgs,
+    }
+
+    /// A table of one version at `location`, a place in the tests' store
+    /// in memory, made by a handle that writes its names as any object:
+    /// and that handle.
+    fn made(rt: &tokio::runtime::Runtime, location: &str) -> Store {
+        let plain = Store { again: None, ..Store::open(&location.parse().unwrap(), "us-west-2").unwrap().unwrap() };
+        rt.block_on(Table::open_or_create(plain.clone(), TableOptions::default())).unwrap();
+        plain
+    }
+
+    /// `upkeep` and `file-list` wait once for the names their commits
+    /// write again, for as long as a program about to end waits and no
+    /// longer: here over a store that takes no write of such a name,
+    /// where every wait runs out.
+    #[test]
+    fn upkeep_and_file_list_wait_once_for_the_names() {
+        use clap::Parser;
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let location = format!("file://{}/never-waited-{}", crate::sink::MEMORY_FOR_TESTS, std::process::id());
+        let plain = made(&rt, &location);
+        let ran_out = || crate::sink::WAITS.1.load(Relaxed);
+        // The list's name gone: each program finds it so, and has it to write.
+        let gone = || {
+            let _ = rt.block_on(plain.store.delete(&plain.key(iceberg::CURRENT_LIST)));
+        };
+        gone();
+        let before = ran_out();
+        crate::merge::run_file_list(AskedForAList::parse_from(["file-list", "--table", &location]).args).unwrap();
+        assert_eq!(ran_out() - before, 1);
+        gone();
+        let before = ran_out();
+        run_upkeep(AskedToKeepUp::parse_from(["upkeep", "--table", &location]).args).unwrap();
+        assert_eq!(ran_out() - before, 1);
     }
 }
