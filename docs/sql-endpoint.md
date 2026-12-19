@@ -281,6 +281,18 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   processors a join of 200,000 rows with 2 million by a pattern that no
   pair meets gave them back within 0.05 s of either; 1.0.0 told it that
   its 2 s were over after 36 s, and ran it to its end without its asker.
+  A join by a condition alone that hands no rows on pays for its turns:
+  it is handed a row or a few at a time, and DataFusion sets few rows
+  against the held ones at more work a pair than it does a batch of
+  them. Measured on the 16 processors, 100,000 numbers against 100,000
+  (`a join b on a.value + b.value < 0`, a count over 10 billion pairs of
+  which none passes): 8.2 s, where 1.0.0 took 1.1 s with every processor
+  until it was done, another asker's small question beside it waiting
+  the 1.1 s that is now answered within 0.1 s. The same join with every
+  pair passing (`> 1`, and a sum over them) hands rows on, is handed
+  whole batches, and takes 4.5 s where it took 4.6 s, with the other
+  asker answered within 0.06 s where it waited 4.4 s. A join by equal
+  columns is as it was: 0.25 s for 50 million rows against 5 million.
   A step over rows the question holds in memory is no turn, and is
   finished first: the first rows of an order asked for with a large
   `LIMIT` or `OFFSET` (3.4 s for 10 million rows, on one processor),

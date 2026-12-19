@@ -289,7 +289,15 @@
   through pairs of which none passes, which DataFusion's joins do not by
   themselves: no sooner than one row of the side it probes with has been
   set against all that is held of the other, which is the least a join
-  can be handed. And what a sort, groups and a window hand on is counted as
+  can be handed. A join by a condition alone of which no pair passes is
+  slower for it, being handed a row or a few at a time: 100,000 numbers
+  against 100,000 took 1.1 s with every processor until it was done, and
+  takes 8.2 s, with another asker's small question beside it answered
+  within 0.1 s where it waited the 1.1 s. The same join with every pair
+  passing takes 4.5 s where it took 4.6 s (the other asker waited 4.4 s
+  and is answered within 0.06 s), and a join by equal columns is as it
+  was. And
+  what a sort, groups and a window hand on is counted as
   what is read from a table is: a window over 120 million rows in order
   ran 11 s past its time, and gives its processors back within 0.25 s.
   **What is finished first** is a step over rows held in memory that is
