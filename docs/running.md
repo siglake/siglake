@@ -1753,13 +1753,53 @@ default) is on its commits: two servers must not share one.
 
 ## Moving from 1.0.0
 
-Move the compactors, and whatever runs `siglake merge`, to 1.0.1 before
-the servers or together with them. Readers may be moved before or after.
-(A server's log does not go back: "Requests sent again".)
+- **Move the compactors, and whatever runs `siglake merge`, to 1.0.1 before
+  the servers or together with them.** Readers may be moved before or after.
+  A compactor left at 1.0.0 beside 1.0.1 servers either merges nothing of a
+  table or takes its copies of short attributes away for good, by what the
+  files happen to hold; no order loses a row or gives a wrong answer.
+- **A compactor beside servers that merge their own commits (`--take old`,
+  the default) may show no merge at first.** Its merges are of files whose
+  newest row is a day behind the table's newest (`--old-after-secs`), of
+  late rows, and of what a server that has left did not merge, as in 1.0.0:
+  of a table that has none of these it has nothing to do, in either release.
+- **1.0.0's names are still taken**, each with the arguments it had:
+  `siglake serve` for `siglake ingest`, `siglake-query serve` for what
+  `siglake query` becomes, `make-table` and `make-workspace` for
+  `create-table` and `create-workspace`. Nothing that starts a program by an
+  old name has to change.
+- **An overlay of 1.0.0's that sets the query container's `args` whole, and
+  not its `command`, begins them with `query` where it began them with
+  `serve`.** The manifests under `deploy/k8s` start every role by `siglake`,
+  to which `serve` is ingest.
+- **A log written by 1.0.1 is not read by 1.0.0**; 1.0.1 reads the log of
+  1.0.0. Before going back to 1.0.0 on the same `--wal-dir`, stop the server
+  in order, which writes its log out.
+- **A scrape of a server with tokens sends a token for every workspace**
+  (`"ask": ["*"]`) to keep the series that name workspaces and tables;
+  without it the scrape is answered the server's own sums. So of a reader
+  with tokens: the three series that name its tables, and `/stats`, `/held`,
+  `/heap` and `/heap/allocator`.
+- **A table written by 1.0.0 stays as it is**, and is read as it is. Its
+  rows gain the copy of short attributes only where a merge writes their row
+  group again, and a table 1.0.0 has merged keeps the row groups it was left
+  with.
+- **Some answers are not 1.0.0's.** A request of more than 1,048,576 rows is
+  refused (413, over gRPC `RESOURCE_EXHAUSTED`) unless `--max-request-rows`
+  says another number. A table that is not there is 404 with the kind
+  `table`, where it was 400 with the kind `question`. `public` is a
+  workspace's name like any other, and a reader is not started with a table
+  named `public.x`. A connection of HTTP/2 to a reader may have 100 requests
+  under way where it had 200.
 
-The order is for the copy of short attributes that a 1.0.1 server writes
-into files of long values ([sql-endpoint.md](sql-endpoint.md), "Long
-values"), of which 1.0.0 knows nothing. No order loses a row or gives a
+Of these, the log is under "Requests sent again", the tokens and what a
+scrape sends under "Tokens", the manifests under "Kubernetes" and the names
+under "The programs"; each answer that changed has its entry in the
+[changelog](../CHANGELOG.md).
+
+The order of the first is for the copy of short attributes that a 1.0.1
+server writes into files of long values ([sql-endpoint.md](sql-endpoint.md),
+"Long values"), of which 1.0.0 knows nothing. No order loses a row or gives a
 wrong answer; the wrong one loses what the copy is for. What 1.0.0's
 programs did with such files, as released, on 518,900 spans of agent
 runs:

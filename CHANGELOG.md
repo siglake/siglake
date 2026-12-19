@@ -2,179 +2,385 @@
 
 ## 1.0.1, not yet released
 
-- **`siglake loadgen` says when it is told to send again, and gives up in
-  the end.** A request answered 429 or 503 (over gRPC `UNAVAILABLE`, or
-  `RESOURCE_EXHAUSTED` with a `RetryInfo`) is sent again until the server
-  takes it. 1.0.0's sender did that without end, past `--seconds` too, and
-  said nothing of it: sent to a server that never took the request it ran
-  until it was killed, and wrote no record. Each kind of such answer is
-  now said once, with the wait the server asked for where it named one,
-  and counted in the record (`send_again`, beside `retries`). Once a
-  load's time is up, and throughout a load without `--seconds`, a request
-  that has been sent again for two minutes is given up
-  (`--send-again-secs`; 0 is without end, as it was): it is counted
-  (`given_up`, and among `unanswered`), no other request is started, and
-  the command fails after it has written its record. While a load's time
-  runs no request is given up, and a server that takes the request within
-  the two minutes loses nothing, as before. The sender waits as it did
-  before it sends a request again, 20 ms to a second, and not for as long
-  as the server asks (`Retry-After`).
-- **`siglake loadgen --wait-merged` waits for the merges.** A server
-  begins the merges of a table gone quiet thirty seconds after its last
-  commit (`--merge-quiet-secs`). 1.0.0's sender returned as soon as it saw
-  no merge under way, which after a load is the moment of the commit,
-  before those merges had begun; and when merges were under way for
-  fifteen minutes it stopped waiting, said so in one line, and ended as a
-  command that succeeded. Whoever stopped the server when the sender
-  returned was left a table that had not been merged. The sender now
-  returns once the server's `/stats` has shown no merge under way and none
-  waiting, with no rows committed for longer than the server's quiet wait
-  and no merge ended for two commit intervals and five seconds; a server
-  says its quiet wait in `/stats` (`merge_quiet_ms`, and
-  `siglake_merge_quiet_ms` in `/metrics`), and one that does not is taken
-  to have the default. It waits an hour at the most where it waited
-  fifteen minutes (`--wait-merged-secs`), and `--wait-committed` ten
-  minutes as before (`--wait-committed-secs`). A wait that runs out is
-  said on standard error and in the record (`settled` or `committed` is
-  false), and the command fails; 1.0.0 ended as a success after either.
-  `--wait-merged` without `--wait-committed`, which waited for nothing,
-  waits for the commit first, and a sender asked to wait whose server does
-  not answer `/stats` says so before it sends anything. In the record
-  `merged_seconds` is what it was, the merges that were due while the load
-  ran; `settled_seconds`, `settle_wait_seconds` and `merges_while_waiting`
-  are new, and the record's counts of the server's merges are of the table
-  at rest. A load sent with `--wait-merged` takes some 45 seconds longer
-  than it did, on a server's defaults, and as much longer as the merges
-  take.
-- **`siglake loadgen` says what the server refuses, and fails.** Over gRPC
-  1.0.0's sender took `RESOURCE_EXHAUSTED`, which is what a server answers
-  a message over its limit (`--max-grpc-message-mb`), for "send again": it
-  sent the same messages again and again without end, counted no error,
-  printed `sent 0 rows/s ... errors 0` every second and wrote no record,
-  while the server counted each refusal (`rejected`). Over HTTP it counted
-  the refusal (413), said the first of all, and ended as a command that
-  succeeded. A refused request is now counted (`errors`, and `refused`
-  with each status and the server's words in `refusals`), said once for
-  each kind of answer, and not sent again, over gRPC as over HTTP. A
-  sender that has a whole round of its file refused with nothing taken
-  between, or a thousand requests of a longer file, stops there. A load
-  in which a request was refused or never answered, or a connection was
-  lost, ends as a command that failed, after its record is written.
-  `RESOURCE_EXHAUSTED` is sent again only where the answer holds a
-  `RetryInfo`, as OTLP has it. The server is as it was: it tells the
-  sender why in the answer and counts the refusal, and writes no line of
-  its log for a refusal of any kind.
-- **With tokens, an ingest server's `/metrics` names workspaces and tables
-  only to a token for every workspace.** The series labelled by workspace
-  and table (`siglake_table_requests`, `_records_in`, `_bytes_in`,
-  `_wire_bytes_in`, `_repaired_text`, `_repaired_cut`, `_repaired_ids`)
-  and `siglake_workspace_refused_limit` were said to anyone who could
-  reach the port, tokens or not: who sends to one workspace could read
-  which others send, how much, and how often they are refused. On a
-  server started with tokens they are now for a token that may ask of
-  every workspace (`"ask": ["*"]`), which is the one a reader takes for
-  what it says of itself; a scrape without it is answered the server's
-  own sums and one comment line that says what is left out. **A scrape of
-  a server with tokens has to send that token to keep these series**
-  (`authorization` with `credentials_file` in the Prometheus job, as for
-  the readers). Without tokens nothing changes.
+What 1.0.0's notes planned for 1.0.1, and what was found and mended on the
+way to it. There is a command-line client and an MCP server, an answer as an
+Arrow stream, as CSV or as a Parquet file, a limit on what a workspace may
+send, a sender told what was mended in its records, a request sent again
+taken once by the server that took it, and Google Cloud Storage as a store.
+Every role is started by the one command, `siglake`. It is built as 1.0.0
+is, for Linux on arm64 and on x86-64, and the client alone for macOS as
+well.
+
+### Moving from 1.0.0
+
+- **Move the compactors, and whatever runs `siglake merge`, to 1.0.1 before
+  the servers or together with them.** Readers may be moved before or after.
+  A compactor left at 1.0.0 beside 1.0.1 servers either merges nothing of a
+  table or takes its copies of short attributes away for good, by what the
+  files happen to hold; no order loses a row or gives a wrong answer.
+- **A compactor beside servers that merge their own commits (`--take old`,
+  the default) may show no merge at first.** Its merges are of files whose
+  newest row is a day behind the table's newest (`--old-after-secs`), of
+  late rows, and of what a server that has left did not merge, as in 1.0.0:
+  of a table that has none of these it has nothing to do, in either release.
+- **1.0.0's names are still taken**, each with the arguments it had:
+  `siglake serve` for `siglake ingest`, `siglake-query serve` for what
+  `siglake query` becomes, `make-table` and `make-workspace` for
+  `create-table` and `create-workspace`. Nothing that starts a program by an
+  old name has to change.
+- **An overlay of 1.0.0's that sets the query container's `args` whole, and
+  not its `command`, begins them with `query` where it began them with
+  `serve`.** The manifests under `deploy/k8s` start every role by `siglake`,
+  to which `serve` is ingest.
+- **A log written by 1.0.1 is not read by 1.0.0**; 1.0.1 reads the log of
+  1.0.0. Before going back to 1.0.0 on the same `--wal-dir`, stop the server
+  in order, which writes its log out.
+- **A scrape of a server with tokens sends a token for every workspace**
+  (`"ask": ["*"]`) to keep the series that name workspaces and tables;
+  without it the scrape is answered the server's own sums. So of a reader
+  with tokens: the three series that name its tables, and `/stats`, `/held`,
+  `/heap` and `/heap/allocator`.
+- **A table written by 1.0.0 stays as it is**, and is read as it is. Its
+  rows gain the copy of short attributes only where a merge writes their row
+  group again, and a table 1.0.0 has merged keeps the row groups it was left
+  with.
+- **Some answers are not 1.0.0's.** A request of more than 1,048,576 rows is
+  refused (413, over gRPC `RESOURCE_EXHAUSTED`) unless `--max-request-rows`
+  says another number. A table that is not there is 404 with the kind
+  `table`, where it was 400 with the kind `question`. `public` is a
+  workspace's name like any other, and a reader is not started with a table
+  named `public.x`. A connection of HTTP/2 to a reader may have 100 requests
+  under way where it had 200.
+
+What 1.0.0's programs did with the files of a 1.0.1 server, as it was run,
+is under "Moving from 1.0.0" in [running.md](docs/running.md); each of the
+answers that changed has its entry below.
+
+### New
+
+- **A command-line client and an MCP server**, commands of `siglake` itself
+  ([docs/cli.md](docs/cli.md), [docs/mcp.md](docs/mcp.md)). `siglake sql`,
+  `tables`, `describe`, `explain` and `status` ask a reader: the answer on
+  standard output and nothing else there, a table on a terminal and CSV
+  elsewhere, and the reader's JSON, lines of JSON, CSV, Arrow stream and
+  Parquet file passed on as they arrive. Passing on two million spans (2.0
+  GB as CSV) the client held under 5 MiB, and 11 MiB drawing them as a
+  table; a small answer takes under 2 ms from start to exit. **An answer
+  that was cut says so** on standard error, **a reply that ended short is a
+  failure** and leaves no file, and **each kind of failure has an exit code
+  of its own** and is one line of JSON where standard error is not a
+  terminal. A token is the environment's, a file's or standard input's and
+  never an argument's; profiles keep addresses and tokens in a file readable
+  by its owner alone. Where something on the way drops HTTP trailers the
+  client says what it then cannot know, and `siglake status` says whether
+  they arrive. `siglake mcp` is a Model Context Protocol server on standard
+  input and output: four tools that only read (the tables, a table's
+  columns, a question in SQL, a question's plan) with limits on rows, bytes
+  and time that a call may raise up to a most set where the server is
+  started, a guide to the tables and the SQL as a resource, and failures as
+  a tool's own result with their kind, in revision 2026-07-28 and the four
+  before it. No request waits without end, what the client holds of a reply
+  is bounded, and nothing of a reader's words or of a row that a terminal
+  would act on is shown there as itself. A reader says its release to
+  `siglake status` at `/api/v1/version`, and a reader of 1.0.0 at
+  `/metrics`; a table that is not there is exit 18 with a kind of its own,
+  from `describe` of any reader and from a question that names one where the
+  reader says so itself. **The commands are in two programs**, both built
+  from the crate `client/`. The full `siglake`, in the image and the
+  tarball, has them beside the roles: they take none of a server's flags and
+  end with the client's exit codes. They add 2.4 MB to it (34.0 MB to 36.4
+  MB as a release strips it), and it takes OTLP in within 1% of the rate it
+  did without them (3.79 against 3.83 million rows a second, the means of
+  three loads of 300 million log records each, turn about, where one
+  program's own loads differ by more than that). The client alone, for a
+  person's own machine and an agent's, is the same commands and none of a
+  server's, attached to a release as
+  `siglake-client-<version>-<system>-<arch>.tar.gz` with its sha256: for
+  Linux on arm64 and x86-64, linked with musl, one file of 3.8 MB and 4.4 MB
+  that needs nothing else, and for macOS on arm64 and x86-64.
+  `scripts/cli_check.sh` fails when one of its checks is not true: 395 of
+  them with the full program as the client and 372 with the client alone,
+  every form read back by pyarrow and Python's `csv`, each kind of failure,
+  the profiles file, and the server asked by the official Python SDK's
+  client and the MCP inspector's command line. **On macOS the client is
+  built and asked its version, and no more**: the repository's checks at
+  every push and the release's workflow build it on a Mac, for both of
+  macOS's processors, and ask the one that Mac runs its version and a
+  server's command. The crate's tests are not run there, some of them
+  reading `/proc`, and `scripts/cli_check.sh` was run on Linux.
+- **`GET /api/v1/version`** says the release and its commit as JSON, to a
+  client that does not read `/metrics`.
+- **An answer as an Arrow stream, as CSV or as a Parquet file**, asked for
+  with `Accept` (`application/vnd.apache.arrow.stream`, `text/csv`,
+  `application/vnd.apache.parquet`) and sent as its rows are read, as lines
+  of JSON are: the reader holds a batch of it, and for a Parquet file 16
+  MiB. Of a table of ten billion rows, an answer of 3.8 million rows is 464
+  MB as an Arrow stream and sent in 0.12 s, where it is 717 MB as lines of
+  JSON in 0.47 s; 487 MB as CSV in 0.48 s; 56 MB as a Parquet file in 0.73
+  s. pyarrow and Python's `csv` read each back to the same rows
+  (`scripts/sql_contract_check.sh`). CSV tells a value that is not there
+  (nothing at all) from text that is empty (`""`). **What goes wrong after
+  the first rows were sent ends the reply short** in these three forms,
+  which have no place to say it: an answer is whole only if its reply ended
+  as HTTP ends a body, which curl and every HTTP client tell. How many rows
+  there were and whether the question's own `max_rows` cut them is said in
+  HTTP trailers to an asker that takes them, and in a Parquet file's own
+  metadata. **A request of HTTP/1.0 is not answered as CSV or as an Arrow
+  stream** (400, of the kind `request`): a reply sent in parts ends there
+  only where its connection does, so one cut short after its first rows
+  would end as a whole one does. It is answered a line of JSON at a time, as
+  a Parquet file, or whole. A proxy that speaks HTTP/1.0 upstream is to be
+  set to 1.1.
 - **One command for every role.** `siglake ingest` takes OTLP in (1.0.0's
   `siglake serve`), `siglake compact` compacts, and `siglake query` answers
-  SQL (1.0.0's `siglake-query serve`), each with the arguments it had.
-  The reader is still a program of its own, `siglake-query`, and the image
-  and a release's tarball still hold the two files: `siglake query
-  <arguments>` becomes `siglake-query serve <arguments>` in the same
-  process, so `siglake query --help` is the reader's own help and what
-  started it signals the reader itself. It looks for the reader's program
-  beside itself and nowhere else, not along `PATH`: keep the two in one
-  directory, as the image and the tarball have them. Nothing that starts
-  a reader by its program's name has to change, and `siglake serve` is
-  still taken as `siglake ingest` in this release. The manifests under
-  `deploy/k8s` start every role by the one command, and their objects,
-  ports, settings and metrics keep their names. `siglake --help` lists the
-  three roles, then the commands that ask a reader (the client, below),
-  then the commands for tables and the catalog; the tools that make and
-  send test data are in the program still and are not listed. `siglake
-  query --version` is the reader's own version. Two programs and not one, because they are built to end
-  differently: a reader's question that panics fails alone, and ingest
-  built so took 1.5% fewer rows a second for 1.6% more processor time.
+  SQL (1.0.0's `siglake-query serve`), each with the arguments it had. The
+  reader is still a program of its own, `siglake-query`, and the image and a
+  release's tarball still hold the two files: `siglake query <arguments>`
+  becomes `siglake-query serve <arguments>` in the same process, so `siglake
+  query --help` is the reader's own help and what started it signals the
+  reader itself. It looks for the reader's program beside itself and nowhere
+  else, not along `PATH`: keep the two in one directory, as the image and
+  the tarball have them. Nothing that starts a reader by its program's name
+  has to change, and `siglake serve` is still taken as `siglake ingest` in
+  this release. The manifests under `deploy/k8s` start every role by the one
+  command, and their objects, ports, settings and metrics keep their names.
+  `siglake --help` lists the three roles, then the commands that ask a
+  reader (the client, above), then the commands for tables and the catalog;
+  the tools that make and send test data are in the program still and are
+  not listed. `siglake query --version` is the reader's own version. Two
+  programs and not one, because they are built to end differently: a
+  reader's question that panics fails alone, and ingest built so took 1.5%
+  fewer rows a second for 1.6% more processor time.
 - **`siglake create-table` and `siglake create-workspace`.** They are what
   1.0.0 called `siglake make-table` and `siglake make-workspace`, with the
   arguments they had and the same answers. The names of 1.0.0 are still
   taken in this release, and are in no help.
-- **A question about a short attribute no longer reads the long ones
-  beside it.** A map of attributes is one column of a data file, so the
-  name of the model a span called was read by reading the conversation the
-  span carries. Where long values (over 256 bytes) are most of what a
-  record's own attributes hold, a file now keeps the entries with short
-  values a second time, in a column of its own that is no column of the
-  table, and a question that reads the map by keys alone reads that.
-  On 518,900 spans of agent runs with 33 billion characters of text in
-  their attributes, the twelve of twenty questions that read attributes by
-  key, one of them through a window function, read 344 MiB of the store
-  between them and took 2.9 s, each asked of a reader just started, where
-  of files without the copy they read 40 GiB and took 46 s (and 42 GiB
-  and 368 s of the one file 1.0.0's merges made of such spans); all twenty
-  had the right answers every way. The table is 0.3 to 0.6% larger. A file
-  has the copy only where it pays
-  (some value long, the short entries at most a quarter of the map's
+- **What a workspace may send a second**: a server given a file of limits
+  (`--limits`, or `SIGLAKE_LIMITS`) holds each workspace to what the file
+  says of it, in MiB of decompressed protobuf, in rows, or both, with as
+  many seconds' worth at once as the file says after sending less. A request
+  is taken while its workspace has anything left and what it takes beyond
+  that is owed; while a workspace owes, its requests are answered 429 with
+  `Retry-After` (over gRPC, `UNAVAILABLE`), before they are decompressed or
+  counted. A workspace held to 200,000 rows a second and sent to as fast as
+  it was answered was taken at that to within 0.4%, one held to 40 MiB a
+  second to within 0.3%, and a workspace held to nothing was taken beside
+  them at a million rows a second without a refusal. The file is read again
+  when it changes, and a limit doubled under a load was followed in four
+  seconds. `siglake_workspace_refused_limit` counts the refusals for each
+  workspace. The limit is each server's own: one limit across several
+  servers is not there yet. In Kubernetes, `deploy/k8s/components/limits`.
+  `scripts/limits_check.sh` asks all of it of a server.
+- **A sender is told what was mended in its records**, in OTLP's partial
+  success. A request is acknowledged before its records are read, so what is
+  mended in it (text that is not UTF-8, a field cut short, an id of the
+  wrong length) is told with the answer to the sender's next request on the
+  same connection for the same table: 200 with a partial success that
+  rejects nothing and a message that says what was mended, as protobuf, as
+  JSON, and in the response message over gRPC, once. The OpenTelemetry
+  Collector (contrib 0.167.0), sending a file's line that was not UTF-8,
+  wrote it to its log as a warning with `dropped_log_records: 0`
+  (`scripts/senders_check.sh`). `siglake_partial_success` counts the answers
+  that told. No record is read before its request is acknowledged for it:
+  the decoder says what it mended in each request, and the answer to the
+  next looks once. A request is still taken whole or not at all.
+- **What is mended inside records is counted for each table.** A server of
+  several tables says of each what it says of itself:
+  `siglake_table_repaired_text`, `siglake_table_repaired_cut` and
+  `siglake_table_repaired_ids`, labelled by workspace and table, so that
+  whoever sends malformed records can be found by the table they send to.
+- **A request sent again to the server that took it is taken once.** This is
+  delivery exactly once for one server, and not across several: each
+  remembers only what it took itself. A sender that had no answer sends its
+  request again, and the server that had taken the first had its rows twice.
+  A server now remembers what it takes, by a hash of the request's bytes
+  once decompressed, its table and its `Idempotency-Key` header if it has
+  one, for ten minutes at the least (`--remember-requests`; 0 for none) and
+  through a stop or a kill: the write-ahead log keeps sixteen bytes beside
+  each request, and those of committed requests are kept beside the log. A
+  request it took before is answered 200 with a partial success that says
+  so, and `siglake_sent_twice` counts it. A server killed six times under
+  senders that sent again whatever was not answered held the 480,831,264
+  rows acknowledged and none more, where one that remembered nothing held
+  72,000 more than it had acknowledged (`scripts/once_check.sh`); the
+  OpenTelemetry Collector (contrib 0.167.0), seven of whose answers were
+  taken away on their way, sent each request again as the same bytes and was
+  told each time (`scripts/senders_check.sh`). It costs about 1% of the
+  ingest rate. **Each server remembers what it took itself**: a request sent
+  again to another server of several is taken there. Two requests meant to
+  be two that are the same bytes need an `Idempotency-Key` each; the load
+  generator gives its requests one. **A log written by 1.0.1 is not read by
+  1.0.0**: stop a server in order before going back.
+- **Google Cloud Storage as a store.** A location that begins `gs://` is
+  taken wherever one that begins `s3://` is: by the server, the compactor,
+  the upkeep, the catalog and the reader. Its credentials are found as the
+  store's client finds them: a service account's key, application default
+  credentials, or the machine's own service account, which is the one that
+  was run. On one machine in the bucket's region, with every table in the
+  bucket: the SQL endpoint's contract on 1,000 million rows, the OTLP
+  endpoints' (all 83 items), a table's own retention with a compactor beside
+  the server, and two writers of one table with no catalog, where every
+  version was one writer's. 100 million rows of the hard corpus were
+  acknowledged at 3.5 to 3.7 million rows a second and 1,000 million at 3.1
+  million, on 16 of Google's Axion processors. The store takes about one
+  write a second to a name, so the two names every commit writes again are
+  not waited for there and are sent no oftener than it takes them, each on
+  the condition that the name still holds what the writer last saw there,
+  and each saying on the object which version of which table it is: the
+  store refuses a write that would come over another's, and the writer then
+  asks for the name's head, reads no bytes of it and leaves a later version
+  of its table. So among siglake's own programs neither name goes from a
+  version to an earlier one whichever of two writers' writes lands last; a
+  table made anew where another stood begins them again. A version with no
+  file list, of a table with more than 200,000 files outside its gathered
+  manifests, has the list's name written with no bytes and the word on the
+  object that it holds nothing, where S3 and a directory have the name
+  deleted: the store takes a name away on no condition, and a delete could
+  take a later list with it. Readers take that for no list, never for a
+  table of no files, and none older than 1.0.1 meets it by `gs://`, which is
+  new in this release; a 1.0.0 program that reaches the bucket by its
+  S3-compatible endpoint says in a line that the list cannot be read and
+  goes by the hint. Both names were read ten times a second through nine
+  runs of two writers, and neither went back. A name that takes no write for
+  a minute is said to be behind and counted, a program that ends waits once,
+  ten seconds at the most, for what it has put off and says what it leaves,
+  and `/stats` and `/metrics` count all of it (`rewrites_*`). In S3 and in a
+  directory the two names are written as in 1.0.0, where nothing puts two
+  writers' writes of them in order. Deletes go one object a request. Not
+  run: credentials from a key file, and anything in GKE. See "Google Cloud
+  Storage" in docs/running.md.
+- **Requests made wrong on purpose, by the hundred thousand**
+  (`src/malformed.rs`). A request with every field of its kind is cut at
+  every length, has every byte changed a dozen ways and is changed sixty
+  thousand ways drawn from a fixed seed, for logs, spans and data points, as
+  protobuf and as JSON, every value of the JSON another value besides: what
+  the door acknowledges is decoded to as many rows as it counted, every
+  column of them valid, and nothing stops the decoder. A value nested
+  300,000 deep is a row; as JSON it is refused.
+- **The Collector's OTel-Arrow exporter is among the senders checked**
+  (`scripts/senders_check.sh`): told there is no Arrow here, it sends OTLP
+  over gRPC by itself, and its rows are the other exporters' rows.
+
+### Changed
+
+- **A question about a short attribute no longer reads the long ones beside
+  it.** A map of attributes is one column of a data file, so the name of the
+  model a span called was read by reading the conversation the span carries.
+  Where long values (over 256 bytes) are most of what a record's own
+  attributes hold, a file now keeps the entries with short values a second
+  time, in a column of its own that is no column of the table, and a
+  question that reads the map by keys alone reads that. On 518,900 spans of
+  agent runs with 33 billion characters of text in their attributes, the
+  twelve of twenty questions that read attributes by key, one of them
+  through a window function, read 344 MiB of the store between them and took
+  2.9 s, each asked of a reader just started, where of files without the
+  copy they read 40 GiB and took 46 s (and 42 GiB and 368 s of the one file
+  1.0.0's merges made of such spans); all twenty had the right answers every
+  way. The table is 0.3 to 0.6% larger. A file has the copy only where it
+  pays (some value long, the short entries at most a quarter of the map's
   bytes, the long values under at most 64 keys); a table whose attributes
   are short is written as it was (of the hard corpus, the 45 files both
   wrote of the same records are the same bytes) and loads as fast (300
   million rows six times each way: 3.92 and 3.95 million rows a second
   acknowledged at the median, and the loads of each further apart than
-  that). A merge gives the copy to every row group it writes again,
-  whatever files its rows came from, and a row group it copies as it is
-  keeps what it had: rows written by 1.0.0 gain the copy where a merge
-  writes their row group again, and are read from the map where it does
-  not. Row groups of long values are seldom small enough to be written
-  again: of the spans above as written without the copy and then merged,
-  one row group of 71 gained it (996 rows of 518,900). A merge whose
-  file has the column measures the rows it writes again for a copy and
-  keeps their short entries until the row group is whole, 32 MiB of them
-  where nothing in it is long: 1 to 3% of a merge's time on two tables
-  of short attributes, and no memory that shows
-  ([running.md](docs/running.md), "What a compactor holds").
-  `SIGLAKE_SHORT_ATTRIBUTES=off` (that word and no other) is the way
-  back, by the program it is set for: a server writes no copy, a
-  compactor or `merge` gives the rows it writes again none and copies the
-  rest as they are, and a reader reads none, which needs no file written
-  again.
-  The column and the footer entry that describes it are Siglake's own and
-  may change ([sql-endpoint.md](docs/sql-endpoint.md), "Long values");
-  engines that read the table through Iceberg do not see them (DuckDB
-  1.4.5 and Spark 3.5.6 with Iceberg 1.9.2 read such a table of spans:
-  the same rows and attributes, and no such column). **Move compactors
-  and whatever runs `siglake merge` to 1.0.1 before the servers, or with
-  them.** 1.0.0 knows nothing of the copy. Its compactor and `merge`
-  refuse a merge whose files do not all have the same columns ("has a
-  column the table has not") and leave the rows unmerged: files with the
-  copy beside files without, and files that all have it where one is
-  without a map of typed values the others have. Where every file of a
-  merge has the same columns 1.0.0 merges them without a word and writes
-  the rows again without the footer's entry: they are read from the map
-  from then on, and do not get the copy back. No row is lost and no
-  answer is wrong either way: all twenty questions were right of each
-  such table by the readers of both releases, a 1.0.0 reader reads
-  1.0.1's files from the map, and DuckDB and Spark read what 1.0.0 had
-  merged as they read the rest. What was run is under "Moving from
-  1.0.0" in [running.md](docs/running.md).
-- **OTLP as JSON is rewritten as protobuf at twice the rate.** One
-  processor takes 339 MiB of JSON a second where it took 164: a message is
-  written in place after room left for its length, a key is found by a
-  name made at compile time, and the body's UTF-8 is checked once.
+  that). A merge gives the copy to every row group it writes again, whatever
+  files its rows came from, and a row group it copies as it is keeps what it
+  had: rows written by 1.0.0 gain the copy where a merge writes their row
+  group again, and are read from the map where it does not. Row groups of
+  long values are seldom small enough to be written again: of the spans
+  above as written without the copy and then merged, one row group of 71
+  gained it (996 rows of 518,900). A merge whose file has the column
+  measures the rows it writes again for a copy and keeps their short entries
+  until the row group is whole, 32 MiB of them where nothing in it is long:
+  1 to 3% of a merge's time on two tables of short attributes, and no memory
+  that shows ([running.md](docs/running.md), "What a compactor holds").
+  `SIGLAKE_SHORT_ATTRIBUTES=off` (that word and no other) is the way back,
+  by the program it is set for: a server writes no copy, a compactor or
+  `merge` gives the rows it writes again none and copies the rest as they
+  are, and a reader reads none, which needs no file written again. The
+  column and the footer entry that describes it are Siglake's own and may
+  change ([sql-endpoint.md](docs/sql-endpoint.md), "Long values"); engines
+  that read the table through Iceberg do not see them (DuckDB 1.4.5 and
+  Spark 3.5.6 with Iceberg 1.9.2 read such a table of spans: the same rows
+  and attributes, and no such column). **Move compactors and whatever runs
+  `siglake merge` to 1.0.1 before the servers, or with them.** 1.0.0 knows
+  nothing of the copy. Its compactor and `merge` refuse a merge whose files
+  do not all have the same columns ("has a column the table has not") and
+  leave the rows unmerged: files with the copy beside files without, and
+  files that all have it where one is without a map of typed values the
+  others have. Where every file of a merge has the same columns 1.0.0 merges
+  them without a word and writes the rows again without the footer's entry:
+  they are read from the map from then on, and do not get the copy back. No
+  row is lost and no answer is wrong either way: all twenty questions were
+  right of each such table by the readers of both releases, a 1.0.0 reader
+  reads 1.0.1's files from the map, and DuckDB and Spark read what 1.0.0 had
+  merged as they read the rest. What was run is under "Moving from 1.0.0" in
+  [running.md](docs/running.md).
+- **A merge leaves row groups of few rows and many bytes as they are.**
+  1.0.0 put small row groups together by their rows alone: every row group
+  of fewer than 65,536 rows that followed another was read and written
+  again, as groups of 262,144 rows, whatever its bytes. Spans that carry
+  what a model was asked and what it said are 7 kB each stored and 65 kB
+  unpacked, and a server writes some 8,000 of them to a row group of 57 MiB,
+  so the first merge of a table of them wrote every span again (116 and 126
+  s, 57 processor seconds and 3.7 GiB held, where copying them takes 48 s, 5
+  and 0.3 GiB) into row groups of 1.8 GiB stored and 16 GiB unpacked. A
+  reader has a row group's column from the store in one request and unpacks
+  it on one thread: a question that reads every span's attributes took 30 to
+  50 s of the two row groups left of 518,900 such spans, with half a
+  processor busy of sixteen, where it had taken 4 s before the merge. A row
+  group is now small only when it is under 8 MiB stored as well, by what its
+  file's footer says, and small ones are put together until they are 262,144
+  rows or 32 MiB stored, whichever comes first; after a merge the same
+  question takes 4 s, as before it. A fold of late rows into their days
+  built each file of 262,144 rows whole in memory, 17 GiB of such spans, and
+  is now full at 512 MiB of rows as well, as a worker's batch is. Rows
+  stored at under 128 bytes each, as log lines are, are merged as they were:
+  300 million lines of the hard test, loaded once and merged by 1.0.0 and by
+  this, come to the same 28 files of 606 row groups, every file byte for
+  byte the same. A table that 1.0.0 has merged keeps the row groups it was
+  left with. **Not mended by this**: a merged table of such spans is one
+  data file, and as measured here DuckDB 1.4.5's `iceberg_scan` of every
+  span of it, one file of 3.5 GiB, took 77 to 105 s whatever the file's row
+  groups were, where its `read_parquet` of the same file took 6 s and its
+  `iceberg_scan` of the 70 or so files before the merge 7 s. A bound on a
+  merged file's bytes would be the mend, and is not in this release.
+- **The latest rows a filter chooses are found without reading every row
+  group.** The twenty latest spans whose conversation holds a word are a
+  sort that keeps twenty rows, over a filter that reads each row to choose
+  it, over a scan. Once the sort holds twenty rows it tells the scan the
+  time of the last of them: a row group that ends before that time is not
+  read, and of an earlier row only what the sort goes by is. Two things kept
+  that from happening before nearly every row group had been read. A filter
+  that keeps few rows gathered them until its input was over, so the sort
+  held nothing and had no time to tell; under a sort that keeps a few rows,
+  a filter now hands on what it keeps of each batch at once. And the scan's
+  row groups were not read in the order of their times; under a sort that
+  goes first by the table's time they now are, the latest first or the
+  earliest. On 16 million spans of agent runs in 1,899 row groups, such a
+  question took 3 s and read 1.5 GiB of the store, asked of a reader just
+  started, where it took 97 s and read 103 GiB. Other questions that keep
+  the first few rows of a sort over a filter read less too. The row groups a
+  scan has begun by then are still read whole, and the sort has a time to
+  tell only once one stream of the scan has handed it as many rows as it
+  keeps: a filter that keeps fewer than that of each stream's share of a
+  table still reads every row group.
+- **OTLP as JSON is rewritten as protobuf at twice the rate.** One processor
+  takes 339 MiB of JSON a second where it took 164: a message is written in
+  place after room left for its length, a key is found by a name made at
+  compile time, and the body's UTF-8 is checked once.
 - **A request sent as JSON is kept compressed in the write-ahead log.** It
   was kept as the protobuf it was rewritten to, uncompressed, and a server
   taking JSON at its full rate wrote some 900 MB a second to its log: the
   log's disk held the load before the processors did. Compressed with zstd
-  by the thread that takes the request, the log of the hard corpus's load
-  is written at an eighth of that. On a machine with a local NVMe disk the hard corpus's log records
-  sent as JSON are taken at 1.59 million rows a second where they were at
-  1.10 million, and spans at 3.5 million where 3.0 million; data points,
-  which the disk did not hold, at 3.7 to 3.8 million where 3.9 million,
-  for the compressing. On a slower volume the log held more and the gain
-  is larger. `siglake_wire_bytes_in` counts a JSON request's body as it
-  arrived, where it counted the protobuf's length.
+  by the thread that takes the request, the log of the hard corpus's load is
+  written at an eighth of that. On a machine with a local NVMe disk the hard
+  corpus's log records sent as JSON are taken at 1.59 million rows a second
+  where they were at 1.10 million, and spans at 3.5 million where 3.0
+  million; data points, which the disk did not hold, at 3.7 to 3.8 million
+  where 3.9 million, for the compressing. On a slower volume the log held
+  more and the gain is larger. `siglake_wire_bytes_in` counts a JSON
+  request's body as it arrived, where it counted the protobuf's length.
 - **Protobuf that its sender does not compress is kept compressed in the
   write-ahead log too**, over HTTP and over gRPC. It was written as it
   arrived, at some 900 MB a second whatever was sent, and the log's disk
@@ -188,466 +394,319 @@
   `--max-request-rows` says another; one of more is refused whole (413, over
   gRPC `RESOURCE_EXHAUSTED`). A row takes a server memory whatever it says,
   144 bytes as a log record, 192 as a span and 270 as a data point, where a
-  record that says nothing is two bytes of a request: 256 MiB of them
-  arrive as 25 kB under zstd and were 18 to 34 GiB of memory to a server
-  that had acknowledged them, again each time it read its log back. A
-  shard's segment goes to the workers at as many rows too, whatever its
-  bytes. Found by the tests below.
-- **What a workspace may send a second**: a server given a file of limits
-  (`--limits`, or `SIGLAKE_LIMITS`) holds each workspace to what the file
-  says of it, in MiB of decompressed protobuf, in rows, or both, with as
-  many seconds' worth at once as the file says after sending less. A
-  request is taken while its workspace has anything left and what it takes
-  beyond that is owed; while a workspace owes, its requests are answered
-  429 with `Retry-After` (over gRPC, `UNAVAILABLE`), before they are
-  decompressed or counted. A workspace held to 200,000 rows a second and
-  sent to as fast as it was answered was taken at that to within 0.4%, one
-  held to 40 MiB a second to within 0.3%, and a workspace held to nothing
-  was taken beside them at a million rows a second without a refusal. The
-  file is read again when it changes, and a limit doubled under a load was
-  followed in four seconds. `siglake_workspace_refused_limit` counts the
-  refusals for each workspace. The limit is each server's own: one limit
-  across several servers is not there yet. In Kubernetes,
-  `deploy/k8s/components/limits`. `scripts/limits_check.sh` asks all of it
-  of a server.
-- **A sender is told what was mended in its records**, in OTLP's partial
-  success. A request is acknowledged before its records are read, so what
-  is mended in it (text that is not UTF-8, a field cut short, an id of the
-  wrong length) is told with the answer to the sender's next request on the
-  same connection for the same table: 200 with a partial success that
-  rejects nothing and a message that says what was mended, as protobuf, as
-  JSON, and in the response message over gRPC, once. The OpenTelemetry
-  Collector (contrib 0.167.0), sending a file's line that was not UTF-8,
-  wrote it to its log as a warning with `dropped_log_records: 0`
-  (`scripts/senders_check.sh`). `siglake_partial_success` counts the
-  answers that told. No record is read before its request is acknowledged
-  for it: the decoder says what it mended in each request, and the answer
-  to the next looks once.
-  A request is still taken whole or not at all.
-- **Requests made wrong on purpose, by the hundred thousand**
-  (`src/malformed.rs`). A request with every field of its kind is cut at
-  every length, has every byte changed a dozen ways and is changed sixty
-  thousand ways drawn from a fixed seed, for logs, spans and data points,
-  as protobuf and as JSON, every value of the JSON another value besides:
-  what the door acknowledges is decoded to as many rows as it counted,
-  every column of them valid, and nothing stops the decoder. A value nested
-  300,000 deep is a row; as JSON it is refused.
-- **The Collector's OTel-Arrow exporter is among the senders checked**
-  (`scripts/senders_check.sh`): told there is no Arrow here, it sends OTLP
-  over gRPC by itself, and its rows are the other exporters' rows.
-- **What is mended inside records is counted for each table.** A server of
-  several tables says of each what it says of itself:
-  `siglake_table_repaired_text`, `siglake_table_repaired_cut` and
-  `siglake_table_repaired_ids`, labelled by workspace and table, so that
-  whoever sends malformed records can be found by the table they send to.
-- **A request sent again to the server that took it is taken once.** This
-  is delivery exactly once for one server, and not across several: each
-  remembers only what it took itself. A sender that had no answer sends
-  its request again, and the server that had taken the first had its
-  rows twice. A server now remembers what it
-  takes, by a hash of the request's bytes once decompressed, its table and
-  its `Idempotency-Key` header if it has one, for ten minutes at the least
-  (`--remember-requests`; 0 for none) and through a stop or a kill: the
-  write-ahead log keeps sixteen bytes beside each request, and those of
-  committed requests are kept beside the log. A request it took before is
-  answered 200 with a partial success that says so, and
-  `siglake_sent_twice` counts it. A server killed six times under senders
-  that sent again whatever was not answered held the 480,831,264 rows
-  acknowledged and none more, where one that remembered nothing held
-  72,000 more than it had acknowledged (`scripts/once_check.sh`); the
-  OpenTelemetry Collector (contrib 0.167.0), seven of whose answers were
-  taken away on their way, sent each request again as the same bytes and
-  was told each time (`scripts/senders_check.sh`). It costs about 1% of the
-  ingest rate. **Each server remembers what it took itself**: a request
-  sent again to another server of several is taken there. Two requests
-  meant to be two that are the same bytes need an `Idempotency-Key` each;
-  the load generator gives its requests one. **A log written by 1.0.1 is
-  not read by 1.0.0**: stop a server in order before going back.
-- **Google Cloud Storage as a store.** A location that begins `gs://` is
-  taken wherever one that begins `s3://` is: by the server, the compactor,
-  the upkeep, the catalog and the reader. Its credentials are found as the
-  store's client finds them: a service account's key, application default
-  credentials, or the machine's own service account, which is the one
-  that was run. On one machine in the bucket's region, with every table in
-  the bucket: the SQL endpoint's contract on 1,000 million rows, the OTLP
-  endpoints' (all 83 items), a table's own retention with a compactor
-  beside the server,
-  and two writers of one table with no catalog, where every version was
-  one writer's. 100 million rows of the hard corpus were acknowledged at
-  3.5 to 3.7 million rows a second and 1,000 million at 3.1 million, on
-  16 of Google's Axion processors. The store takes about one write a
-  second to a name, so the two names every commit writes again are not
-  waited for there and are sent no oftener than it takes them, each on
-  the condition that the name still holds what the writer last saw
-  there, and each saying on the object which version of which table it
-  is: the store refuses a write that would come over another's, and the
-  writer then asks for the name's head, reads no bytes of it and leaves
-  a later version of its table. So among siglake's own programs neither
-  name goes from a version to an earlier one whichever of two writers'
-  writes lands last; a table made anew where another stood begins them
-  again. A version with no file list, of a table with more than
-  200,000 files outside its gathered manifests, has the list's name
-  written with no bytes and the word on the object
-  that it holds nothing, where S3 and a directory have the name
-  deleted: the store takes a name away on no condition, and a delete
-  could take a later list with it. Readers take that for no list, never
-  for a table of no files, and none older than 1.0.1 meets it by
-  `gs://`, which is new in this release; a 1.0.0 program that reaches
-  the bucket by its S3-compatible endpoint says in a line that the
-  list cannot be read and goes by the hint. Both names
-  were read ten times a second through nine runs of two writers, and
-  neither went back. A name that takes no write for a minute is said to
-  be behind and counted, a program that ends waits once, ten seconds
-  at the most, for what it has put off and says what it leaves, and
-  `/stats` and
-  `/metrics` count all of it (`rewrites_*`). In S3 and in a
-  directory the two names are written as in 1.0.0, where nothing puts
-  two writers' writes of them in order. Deletes go one object a
-  request. Not run: credentials from a key file, and anything in GKE.
-  See "Google Cloud Storage" in docs/running.md.
-- **An answer as an Arrow stream, as CSV or as a Parquet file**, asked for
-  with `Accept` (`application/vnd.apache.arrow.stream`, `text/csv`,
-  `application/vnd.apache.parquet`) and sent as its rows are read, as
-  lines of JSON are: the reader holds a batch of it, and for a Parquet
-  file 16 MiB. Of a table of ten billion rows, an answer of 3.8 million
-  rows is 464 MB as an Arrow stream and sent in 0.12 s, where it is 717 MB
-  as lines of JSON in 0.47 s; 487 MB as CSV in 0.48 s; 56 MB as a Parquet
-  file in 0.73 s. pyarrow and Python's `csv` read each back to the same
-  rows (`scripts/sql_contract_check.sh`). CSV tells a value that is not
-  there (nothing at all) from text that is empty (`""`). **What goes wrong
-  after the first rows were sent ends the reply short** in these three
-  forms, which have no place to say it: an answer is whole only if its
-  reply ended as HTTP ends a body, which curl and every HTTP client tell.
-  How many rows there were and whether the question's own `max_rows` cut
-  them is said in HTTP trailers to an asker that takes them, and in a
-  Parquet file's own metadata.
-- **A command-line client and an MCP server**, commands of `siglake`
-  itself ([docs/cli.md](docs/cli.md),
-  [docs/mcp.md](docs/mcp.md)). `siglake sql`, `tables`, `describe`,
-  `explain` and `status` ask a reader: the answer on standard output and
-  nothing else there, a table on a terminal and CSV elsewhere, and the
-  reader's JSON, lines of JSON, CSV, Arrow stream and Parquet file passed
-  on as they arrive. Passing on two million spans (2.0 GB as CSV) the
-  client held under 5 MiB, and 11 MiB drawing them as a table; a small
-  answer takes under 2 ms from start to exit. **An answer that was cut says so**
-  on standard error, **a reply that ended short is a failure** and leaves
-  no file, and **each kind of failure has an exit code of its own** and is
-  one line of JSON where standard error is not a terminal. A token is the
-  environment's, a file's or standard input's and never an argument's;
-  profiles keep addresses and tokens in a file readable by its owner alone.
-  Where something on the way drops HTTP trailers the client says what it
-  then cannot know, and `siglake status` says whether they arrive.
-  `siglake mcp` is a Model Context Protocol server on standard input and
-  output: four tools that only read (the tables, a table's columns, a
-  question in SQL, a question's plan) with limits on rows, bytes and time
-  that a call may raise up to a most set where the server is started, a
-  guide to the tables and the SQL as a resource, and failures as a tool's
-  own result with their kind, in revision 2026-07-28 and the four before
-  it. No request waits without end, what the client holds of a reply is
-  bounded, and nothing of a reader's words or of a row that a terminal
-  would act on is shown there as itself. A reader says its release to
-  `siglake status` at `/api/v1/version`, and a reader of 1.0.0 at
-  `/metrics`; a table that is not there is exit 18 with a kind of its own,
-  from `describe` of any reader and from a question that names one where
-  the reader says so itself.
-  **The commands are in two programs**, both built from the crate
-  `client/`. The full `siglake`, in the image and the tarball, has them
-  beside the roles: they take none of a server's flags and end with the
-  client's exit codes. They add 2.4 MB to it (34.0 MB to 36.4 MB as a
-  release strips it), and it takes OTLP in within 1% of the rate it did
-  without them (3.79 against 3.83 million rows a second, the means of
-  three loads of 300 million log records each, turn about, where one
-  program's own loads differ by more than that). The client
-  alone, for a person's own machine and an agent's, is the same commands
-  and none of a server's, attached to a release as
-  `siglake-client-<version>-<system>-<arch>.tar.gz` with its sha256: for
-  Linux on arm64 and x86-64, linked with musl, one file of 3.8 MB and
-  4.4 MB that needs nothing else, and for macOS on arm64 and x86-64.
-  `scripts/cli_check.sh` fails when one of its checks is not true: 395
-  of them with the full program as the client and 372 with the client
-  alone, every form read back by pyarrow and Python's `csv`, each kind of
-  failure, the profiles file, and the server asked by the official Python
-  SDK's client and the MCP inspector's command line. **On macOS the
-  client is untried**: the release's workflow builds it there on a Mac,
-  and has not yet run; on a Linux machine every crate of it compiles for
-  both of macOS's processors, and it cannot be linked there.
-- **A merge leaves row groups of few rows and many bytes as they are.**
-  1.0.0 put small row groups together by their rows alone: every row
-  group of fewer than 65,536 rows that followed another was read and
-  written again, as groups of 262,144 rows, whatever its bytes. Spans
-  that carry what a model was asked and what it said are 7 kB each stored
-  and 65 kB unpacked, and a server writes some 8,000 of them to a row
-  group of 57 MiB, so the first merge of a table of them wrote every span
-  again (116 and 126 s, 57 processor seconds and 3.7 GiB held, where
-  copying them takes 48 s, 5 and 0.3 GiB) into row groups of 1.8 GiB
-  stored and 16 GiB unpacked. A reader has a row group's
-  column from the store in one request and unpacks it on one thread: a
-  question that reads every span's attributes took 30 to 50 s of the two
-  row groups left of 518,900 such spans, with half a processor busy of
-  sixteen, where it had taken 4 s before the merge. A row group is
-  now small only when it is under 8 MiB stored as well, by what its
-  file's footer says, and small ones are put together until they are
-  262,144 rows or 32 MiB stored, whichever comes first; after a merge the
-  same question takes 4 s, as before it. A fold of late rows into their days built
-  each file of 262,144 rows whole in memory, 17 GiB of such spans, and is
-  now full at 512 MiB of rows as well, as a worker's batch is. Rows
-  stored at under 128 bytes each, as log lines are, are merged as they
-  were: 300 million lines of the hard test, loaded once and merged by
-  1.0.0 and by this, come to the same 28 files of 606 row groups, every
-  file byte for byte the same. A table that 1.0.0 has merged keeps the
-  row groups it was left with. **Not mended by this**: a merged table
-  of such spans is one data file, and as measured here DuckDB 1.4.5's
-  `iceberg_scan` of every span of it, one file of 3.5 GiB, took 77 to
-  105 s whatever the file's row groups were, where its `read_parquet` of
-  the same file took 6 s and its `iceberg_scan` of the 70 or so files
-  before the merge 7 s. A bound on a merged file's bytes would be the
-  mend, and is not in this release.
-- **The latest rows a filter chooses are found without reading every row
-  group.** The twenty latest spans whose conversation holds a word are a
-  sort that keeps twenty rows, over a filter that reads each row to choose
-  it, over a scan. Once the sort holds twenty rows it tells the scan the
-  time of the last of them: a row group that ends before that time is not
-  read, and of an earlier row only what the sort goes by is. Two things
-  kept that from happening before nearly every row group had been read. A
-  filter that keeps few rows gathered them until its input was over, so
-  the sort held nothing and had no time to tell; under a sort that keeps a
-  few rows, a filter now hands on what it keeps of each batch at once. And
-  the scan's row groups were not read in the order of their times; under a
-  sort that goes first by the table's time they now are, the latest first
-  or the earliest. On 16 million spans of agent runs in 1,899 row groups,
-  such a question took 3 s and read 1.5 GiB of the store, asked of a
-  reader just started, where it took 97 s and read 103 GiB. Other
-  questions that keep the first few rows of a sort over a filter read less
-  too. The row groups a scan has begun by then are still read whole, and
-  the sort has a time to tell only once one stream of the scan has handed
-  it as many rows as it keeps: a filter that keeps fewer than that of each
-  stream's share of a table still reads every row group.
+  record that says nothing is two bytes of a request: 256 MiB of them arrive
+  as 25 kB under zstd and were 18 to 34 GiB of memory to a server that had
+  acknowledged them, again each time it read its log back. A shard's segment
+  goes to the workers at as many rows too, whatever its bytes. Found by the
+  requests made wrong on purpose (under New).
+- **With tokens, an ingest server's `/metrics` names workspaces and tables
+  only to a token for every workspace.** The series labelled by workspace
+  and table (`siglake_table_requests`, `_records_in`, `_bytes_in`,
+  `_wire_bytes_in`, `_repaired_text`, `_repaired_cut`, `_repaired_ids`) and
+  `siglake_workspace_refused_limit` were said to anyone who could reach the
+  port, tokens or not: who sends to one workspace could read which others
+  send, how much, and how often they are refused. On a server started with
+  tokens they are now for a token that may ask of every workspace (`"ask":
+  ["*"]`), which is the one a reader takes for what it says of itself; a
+  scrape without it is answered the server's own sums and one comment line
+  that says what is left out. **A scrape of a server with tokens has to send
+  that token to keep these series** (`authorization` with `credentials_file`
+  in the Prometheus job, as for the readers). Without tokens nothing
+  changes.
+- **What a reader says of itself at length is for a token for every
+  workspace**, on a reader that has tokens: `/stats`, `/held`, `/heap` and
+  `/heap/allocator` name every workspace's tables, and are 401 or 403 as a
+  question is without `"ask": ["*"]`. `/readyz`, `/metrics` and
+  `/api/v1/version` stay open, and without tokens all of them are. Of
+  `/metrics`, the three series that name each table
+  (`siglake_query_table_version`, `_rows`, `_files`) are said to such a
+  token alone on a reader that has tokens: a scrape without one is answered
+  as before, without them, and a comment line says so. `/held` and the two
+  of the heap are worked out on a thread of their own, one at a time, so
+  that two askers of them do not have both of the threads that take
+  requests.
+- **A table that is not there has a kind of its own**: 404 with the kind
+  `table`, where it was 400 with the kind `question`. A statement that would
+  change something is 400 with the kind `question`, asked or explained,
+  whether the table it names is there or not.
+- **A reader is not started with a table named `<workspace>.<table>`**:
+  `--table public.x=...` was taken by 1.0.0 for a table `x`, `public` being
+  what DataFusion calls the schema its own tables were in, and any other
+  name with a dot failed with DataFusion's words. With `public` a
+  workspace's name like any other, a name with a dot is refused at start
+  with a sentence that says why: a table the reader is started with is named
+  by one word, and a workspace's tables are the catalog's.
+
+### Fixed
+
+- **Five mends to the write-ahead log**, the earliest first. Each closes a
+  way for a request's rows to come into the table a second time.
+  - **A segment committed before its file was made is not read again at the
+    next start.** A segment's rows go to the table from memory, and the
+    thread that writes the log can be held in its syncs for as long as the
+    log's disk takes. Where that was longer than a segment's way to its
+    commit (a volume that stalls for seconds, under a server of many
+    tables), the commit found no file to delete; the thread made the file
+    and wrote the segment to it when the disk came back, and nothing deleted
+    it then: the next start read it into the table a second time. 1.0.0 did
+    so too. Such a file is now its writer's to delete once it has written
+    it, and until then every commit goes on naming the segment as one that
+    is not to be read. A commit now waits for the log (the next of these),
+    so none comes before its file is made; `siglake_wal_files_let_go_late`
+    counts the files whose commit came while their writer still had them,
+    which the writer then deletes: none while the log's disk keeps up.
+  - **Nothing is committed that the log does not hold.** A segment's rows go
+    to the table from memory, and where the log's disk stalled for longer
+    than a segment takes to its commit, rows were committed whose requests
+    the log had not yet written and whose senders had not been answered. A
+    server killed then had the rows in its table and neither the request in
+    its log nor what the request is remembered by, and took the request a
+    second time when its sender sent it again: it was in the table twice,
+    with requests remembered as without. 1.0.0 did so too. A commit now
+    waits until the log holds the last request of the rows it commits,
+    synced where the log syncs: where the disk is well that is long past,
+    and where it stalls the commits wait with it.
+    `siglake_commits_waited_for_log` counts those that waited.
+  - **A segment whose file could not be deleted is named until it is.** A
+    commit names the segments whose rows it puts in the table, so that a
+    start does not read their files, and the commits after it name them no
+    longer, the files being deleted. Where a delete failed, or the sync of
+    the directory after it (a volume that returns an error, or has gone
+    read-only), the file stayed, or could be shown again by a machine that
+    stopped, with no commit naming it: the next start read its rows into the
+    table a second time. 1.0.0 did so too. Such a file is now named by every
+    commit that follows until it is known to be gone, and its delete is
+    tried again with each; a start that cannot make its own deletes last
+    stops.
+  - **What a start reads back of the log is synced before it is replayed.**
+    A server killed between writing a request to its log and syncing it
+    leaves the request in the file as memory holds it, not yet on the disk,
+    and its sender unanswered. The next start read it and committed its
+    rows; had the machine then lost power before what the request is
+    remembered by was kept, the request was on the disk nowhere, and sent
+    again it was taken a second time. A start now syncs each file of its log
+    before it replays any of it, and one that it cannot sync stops the
+    start.
+  - **A segment whose requests could not be remembered beside the log stays
+    in the log.** What a commit's requests are remembered by is written to a
+    file beside the log before the log's files are let go of. Where that
+    could not be written (a volume that returns an error, or is full) the
+    commit said so and let the files go all the same: their frames were the
+    one other place those requests were known from, and a server that
+    started next took them again when they were sent again. The files now
+    stay, named by every commit that follows so that no start reads their
+    rows again, and the keeping is tried again with each commit; a server
+    that starts keeps them from the files before it deletes them, as it did.
+- **`siglake loadgen` says what the server refuses, and fails.** Over gRPC
+  1.0.0's sender took `RESOURCE_EXHAUSTED`, which is what a server answers a
+  message over its limit (`--max-grpc-message-mb`), for "send again": it
+  sent the same messages again and again without end, counted no error,
+  printed `sent 0 rows/s ... errors 0` every second and wrote no record,
+  while the server counted each refusal (`rejected`). Over HTTP it counted
+  the refusal (413), said the first of all, and ended as a command that
+  succeeded. A refused request is now counted (`errors`, and `refused` with
+  each status and the server's words in `refusals`), said once for each kind
+  of answer, and not sent again, over gRPC as over HTTP. A sender that has a
+  whole round of its file refused with nothing taken between, or a thousand
+  requests of a longer file, stops there. A load in which a request was
+  refused or never answered, or a connection was lost, ends as a command
+  that failed, after its record is written. `RESOURCE_EXHAUSTED` is sent
+  again only where the answer holds a `RetryInfo`, as OTLP has it. The
+  server is as it was: it tells the sender why in the answer and counts the
+  refusal, and writes no line of its log for a refusal of any kind.
+- **`siglake loadgen` says when it is told to send again, and gives up in
+  the end.** A request answered 429 or 503 (over gRPC `UNAVAILABLE`, or
+  `RESOURCE_EXHAUSTED` with a `RetryInfo`) is sent again until the server
+  takes it. 1.0.0's sender did that without end, past `--seconds` too, and
+  said nothing of it: sent to a server that never took the request it ran
+  until it was killed, and wrote no record. Each kind of such answer is now
+  said once, with the wait the server asked for where it named one, and
+  counted in the record (`send_again`, beside `retries`). Once a load's time
+  is up, and throughout a load without `--seconds`, a request that has been
+  sent again for two minutes is given up (`--send-again-secs`; 0 is without
+  end, as it was): it is counted (`given_up`, and among `unanswered`), no
+  other request is started, and the command fails after it has written its
+  record. While a load's time runs no request is given up, and a server that
+  takes the request within the two minutes loses nothing, as before. The
+  sender waits as it did before it sends a request again, 20 ms to a second,
+  and not for as long as the server asks (`Retry-After`).
+- **`siglake loadgen --wait-merged` waits for the merges.** A server begins
+  the merges of a table gone quiet thirty seconds after its last commit
+  (`--merge-quiet-secs`). 1.0.0's sender returned as soon as it saw no merge
+  under way, which after a load is the moment of the commit, before those
+  merges had begun; and when merges were under way for fifteen minutes it
+  stopped waiting, said so in one line, and ended as a command that
+  succeeded. Whoever stopped the server when the sender returned was left a
+  table that had not been merged. The sender now returns once the server's
+  `/stats` has shown no merge under way and none waiting, with no rows
+  committed for longer than the server's quiet wait and no merge ended for
+  two commit intervals and five seconds; a server says its quiet wait in
+  `/stats` (`merge_quiet_ms`, and `siglake_merge_quiet_ms` in `/metrics`),
+  and one that does not is taken to have the default. It waits an hour at
+  the most where it waited fifteen minutes (`--wait-merged-secs`), and
+  `--wait-committed` ten minutes as before (`--wait-committed-secs`). A wait
+  that runs out is said on standard error and in the record (`settled` or
+  `committed` is false), and the command fails; 1.0.0 ended as a success
+  after either. `--wait-merged` without `--wait-committed`, which waited for
+  nothing, waits for the commit first, and a sender asked to wait whose
+  server does not answer `/stats` says so before it sends anything. In the
+  record `merged_seconds` is what it was, the merges that were due while the
+  load ran; `settled_seconds`, `settle_wait_seconds` and
+  `merges_while_waiting` are new, and the record's counts of the server's
+  merges are of the table at rest. A load sent with `--wait-merged` takes
+  some 45 seconds longer than it did, on a server's defaults, and as much
+  longer as the merges take.
+- **A token is held to its workspaces by what a question's plan reads, as
+  well as by the names in its words.** Every table a plan reads, in a
+  subquery as well, must be of a workspace the token may ask of, or the
+  question is 403 with the kind `token`: asked, explained or described.
+  1.0.0 read only the words, and in 1.0.0 `public.logs` named the `logs` a
+  reader was started with, which is the default workspace's, by DataFusion's
+  own name for where a session's tables are: a token for a workspace named
+  `public` was answered it, and nobody could ask of a workspace of that
+  name. **`public` is now a workspace's name like any other**, and the
+  reader's own tables are in a schema named as their workspace is: a table
+  of the default workspace is the same one named alone and as
+  `default.<table>`, the one the reader was started with if it has one of
+  that name and else the catalog's (in 1.0.0 `default.logs` was only ever
+  the catalog's, and a table of the default workspace that the reader was
+  not started with could not be named alone).
+- **An answer's `stats` say nothing of a table the question did not read.**
+  They are what the reader counted while the question ran, and in 1.0.0 that
+  was said of every table the reader had read and with the reader's own
+  sums, to whoever asked: a token for one workspace, asking anything that
+  took a while, was told the names of other workspaces' tables and what
+  other askers read of them meanwhile. The figures of tables are now those
+  of the tables the question's plan read, and `file_list` is of those, and
+  is left out of a question that scanned no table, where 1.0.0 said `true`.
+  A reader of one table says that table's counts by their names alone
+  (`files_asked`), as 1.0.0 did, to an asker who may be told of every
+  workspace; to one whose token is for some workspaces it now says them with
+  the table's name before them (`logs.files_asked`), as a reader of several
+  tables does. The reader's own sums (`gets`, `bytes`, the waits, `reads`,
+  the counts of slow requests, `kept_*`, `longest_*`) are left out for a
+  token that is not for every workspace, whose `stats` have `left_out` to
+  say so; a token for every workspace, and a reader without tokens, are told
+  them as before. The figures are still counted by the reader and not by the
+  question.
+- **A question waits for, and is failed by, only the tables it reads.** A
+  table first read from its list of files is looked at once more for a later
+  version, and every question waited for that look and was told if it
+  failed, of whichever table it was: a question of one workspace could wait
+  for a table of another, and be told of its store. A question now settles
+  the tables its plan reads.
+- **A question given up for memory is told so in the reader's words, of its
+  own and of every question's only if it may be**: what it asked for, for
+  which of its steps, and that the reader's questions may hold no more
+  together. The most they may hold and what they hold now, which count every
+  asker's questions, follow for a token for every workspace and on a reader
+  without tokens, and are left out for a token for some workspaces. 1.0.0
+  passed on DataFusion's own words, which list the operators that hold the
+  most and the expressions each works on, whoever's questions they are of.
+  That list is in the reader's log.
+- **A fault of the reader's own is told in the reader's words.** A task that
+  ended without its result, as one that panicked does, was told to the asker
+  as it describes itself, the panic's own text with it; that text is now in
+  the reader's log, and the asker is told that the reader failed (500, of
+  the kind `failed`).
+- **What the reader keeps of files is kept by store and path.** The ranges
+  kept in memory (`--storage-cache-mb`) were known by an object's path
+  alone, so two tables in two buckets with an object at the one path would
+  have been answered each other's bytes. **The names of workspaces asked of
+  and not there are not remembered for ever**: no more than 256 of them
+  beside those that have tables. **A call of `range(...)` or
+  `generate_series(...)`** no longer reads a table of that name that the
+  reader was started with.
 - **A reader stays answerable under a question that has every processor.**
-  Health, metrics, and the taking and refusing of questions are done by
-  two threads of their own, on which no question runs. On 16 processors
-  `/readyz` and `/metrics` answer in 0.015 s at the slowest under a sum
-  over a cross join, where `/metrics` took 5 s, and under a join by
-  nothing but a pattern, where `/readyz` was not answered for as long as
-  the join ran. In Kubernetes a reader that does not answer `/readyz` is
-  taken out: one asker's question took a reader from everyone.
-- **A question is ended when its time is over and when its asker has
-  gone, before its first row as after it.** The time is told no later
-  than a tenth of a second after it is over, by the threads that take
-  requests if the question's own have not said it: a join by a pattern
-  given 2 s was told after 36 s, and is told after 2.03 s. A question
-  whose asker closed the connection before its first row ran to its end
-  (7.7 s of a sum that takes 8 s, and the join for as long as it ran);
-  it is ended and its processors given back within 0.05 s. For that a
-  join gives its processor up each thousandth of a second while it works
-  through pairs of which none passes, which DataFusion's joins do not by
-  themselves: no sooner than one row of the side it probes with has been
-  set against all that is held of the other, which is the least a join
-  can be handed. A join by a condition alone of which no pair passes is
-  slower for it, being handed a row or a few at a time: 100,000 numbers
-  against 100,000 took 1.1 s with every processor until it was done, and
-  takes 8.2 s, with another asker's small question beside it answered
-  within 0.1 s where it waited the 1.1 s. The same join with every pair
-  passing takes 4.5 s where it took 4.6 s (the other asker waited 4.4 s
-  and is answered within 0.06 s), and a join by equal columns is as it
-  was. And
-  what a sort, groups and a window hand on is counted as
-  what is read from a table is: a window over 120 million rows in order
-  ran 11 s past its time, and gives its processors back within 0.25 s.
-  **What is finished first** is a step over rows held in memory that is
+  Health, metrics, and the taking and refusing of questions are done by two
+  threads of their own, on which no question runs. On 16 processors
+  `/readyz` and `/metrics` answer in 0.015 s at the slowest under a sum over
+  a cross join, where `/metrics` took 5 s, and under a join by nothing but a
+  pattern, where `/readyz` was not answered for as long as the join ran. In
+  Kubernetes a reader that does not answer `/readyz` is taken out: one
+  asker's question took a reader from everyone.
+- **A question is ended when its time is over and when its asker has gone,
+  before its first row as after it.** The time is told no later than a tenth
+  of a second after it is over, by the threads that take requests if the
+  question's own have not said it: a join by a pattern given 2 s was told
+  after 36 s, and is told after 2.03 s. A question whose asker closed the
+  connection before its first row ran to its end (7.7 s of a sum that takes
+  8 s, and the join for as long as it ran); it is ended and its processors
+  given back within 0.05 s. For that a join gives its processor up each
+  thousandth of a second while it works through pairs of which none passes,
+  which DataFusion's joins do not by themselves: no sooner than one row of
+  the side it probes with has been set against all that is held of the
+  other, which is the least a join can be handed. A join by a condition
+  alone of which no pair passes is slower for it, being handed a row or a
+  few at a time: 100,000 numbers against 100,000 took 1.1 s with every
+  processor until it was done, and takes 8.2 s, with another asker's small
+  question beside it answered within 0.1 s where it waited the 1.1 s. The
+  same join with every pair passing takes 4.5 s where it took 4.6 s (the
+  other asker waited 4.4 s and is answered within 0.06 s), and a join by
+  equal columns is as it was. And what a sort, groups and a window hand on
+  is counted as what is read from a table is: a window over 120 million rows
+  in order ran 11 s past its time, and gives its processors back within 0.25
+  s. **What is finished first** is a step over rows held in memory that is
   not made of batches: the first rows of an order asked for with a large
-  `LIMIT` or `OFFSET` (3.4 s for 10 million rows), groups made into
-  columns (3 s for 200 million groups), the table a join probes (0.25 s
-  for 150 million rows). Its time is told when it is over all the same
+  `LIMIT` or `OFFSET` (3.4 s for 10 million rows), groups made into columns
+  (3 s for 200 million groups), the table a join probes (0.25 s for 150
+  million rows). Its time is told when it is over all the same
   (`scripts/reader_limits_check.sh`).
 - **An asker that reads nothing of an answer does not keep its question.**
   An answer sent as its rows are read waits for its asker, and its
   question's time is now watched whether the asker takes anything or not:
   when it is over the question's place among those answered at once, its
-  memory and its reads are given back, and 30 s after that what the
-  reader holds of the reply is let go of and the connection closed: one
-  of HTTP/1 then, and one of HTTP/2, which may carry other questions,
-  when every request under way on it is such a reply or more than 16
-  are. A connection of HTTP/2 is now asked every 20 s whether its peer
-  is there and closed if no answer comes within 20 s more, and may have
-  100 requests under way where it had 200. How a question ended is said
-  once and counted as it was
-  said: an answer sent whole is written out within its time and counted
-  as given only if it is the reply, and an answer whose rows were all
-  read in time ends with its count of rows however late its asker takes
-  the last of it.
+  memory and its reads are given back, and 30 s after that what the reader
+  holds of the reply is let go of and the connection closed: one of HTTP/1
+  then, and one of HTTP/2, which may carry other questions, when every
+  request under way on it is such a reply or more than 16 are. A connection
+  of HTTP/2 is now asked every 20 s whether its peer is there and closed if
+  no answer comes within 20 s more, and may have 100 requests under way
+  where it had 200. How a question ended is said once and counted as it was
+  said: an answer sent whole is written out within its time and counted as
+  given only if it is the reply, and an answer whose rows were all read in
+  time ends with its count of rows however late its asker takes the last of
+  it.
 - **A reply is whole only if the reader said so.** An answer sent as its
   rows are read ended as a whole answer does whenever its reading ended,
   however that came about: one that ended by a fault of the reader's own,
-  after its first rows were sent, left CSV, an Arrow stream or lines of
-  JSON that looked whole and were not. The reading now says when the
-  answer's last bytes are sent, and a reply without that ends short in
-  CSV, Arrow and Parquet, which a client sees as a transfer that failed
-  (`siglake sql` ends with `incomplete`, exit 13, and leaves no file),
-  and with a last line of the kind `failed` in lines of JSON.
-- **An answer's `stats` say nothing of a table the question did not
-  read.** They are what the reader counted while the question ran, and in
-  1.0.0 that was said of every table the reader had read and with the
-  reader's own sums, to whoever asked: a token for one workspace, asking
-  anything that took a while, was told the names of other workspaces'
-  tables and what other askers read of them meanwhile. The figures of
-  tables are now those of the tables the question's plan read, and
-  `file_list` is of those, and is left out of a question that scanned no
-  table, where 1.0.0 said `true`. A reader of one table says that table's
-  counts by their names alone (`files_asked`), as 1.0.0 did, to an asker
-  who may be told of every workspace; to one whose token is for some
-  workspaces it now says them with the table's name before them
-  (`logs.files_asked`), as a reader of several tables does. The reader's own sums (`gets`, `bytes`, the
-  waits, `reads`, the counts of slow requests, `kept_*`, `longest_*`) are
-  left out for a token that is not for every workspace, whose `stats`
-  have `left_out` to say so; a token for every workspace, and a reader
-  without tokens, are told them as before. The figures are still counted
-  by the reader and not by the question.
-- **A question waits for, and is failed by, only the tables it reads.**
-  A table first read from its list of files is looked at once more for a
-  later version, and every question waited for that look and was told if
-  it failed, of whichever table it was: a question of one workspace
-  could wait for a table of another, and be told of its store. A
-  question now settles the tables its plan reads.
-- **A reader is not started with a table named `<workspace>.<table>`**:
-  `--table public.x=...` was taken by 1.0.0 for a table `x`, `public`
-  being what DataFusion calls the schema its own tables were in, and any
-  other name with a dot failed with DataFusion's words. With `public` a
-  workspace's name like any other, a name with a dot is refused at start
-  with a sentence that says why: a table the reader is started with is
-  named by one word, and a workspace's tables are the catalog's.
-- **A question given up for memory is told of its own, and of every
-  question's only if it may be**: what it asked for, for which of its
-  steps, and that the reader's questions may hold no more together. The
-  most they may hold and what they hold now, which count every asker's
-  questions, follow for a token for every workspace and on a reader
-  without tokens, and are left out for a token for some workspaces.
-- **A question given up for memory is told so in the reader's words**:
-  how much the questions may hold together, how much they hold, and what
-  this one asked for. 1.0.0 passed on DataFusion's own, which list the
-  operators that hold the most and the expressions each works on,
-  whoever's questions they are of. That list is in the reader's log.
-- **A request of HTTP/1.0 is not answered as CSV or as an Arrow stream**
-  (400, of the kind `request`): a reply sent in parts ends there only
-  where its connection does, so one cut short after its first rows ended
-  as a whole one does, and 1.0.0 sent it. It is answered a line of JSON
-  at a time, as a Parquet file, or whole. A proxy that speaks HTTP/1.0
-  upstream is to be set to 1.1.
-- **A fault of the reader's own is told in the reader's words.** A task
-  that ended without its result, as one that panicked does, was told to
-  the asker as it describes itself, the panic's own text with it; that
-  text is now in the reader's log, and the asker is told that the reader
-  failed (500, of the kind `failed`).
-- **What the reader keeps of files is kept by store and path.** The
-  ranges kept in memory (`--storage-cache-mb`) were known by an object's
-  path alone, so two tables in two buckets with an object at the one
-  path would have been answered each other's bytes. **The names of
-  workspaces asked of and not there are not remembered for ever**: no
-  more than 256 of them beside those that have tables. **A call of
-  `range(...)` or `generate_series(...)`** no longer reads a table of
-  that name that the reader was started with.
-- **A token is held to its workspaces by what a question's plan reads, as
-  well as by the names in its words.** Every table a plan reads, in a
-  subquery as well, must be of a workspace the token may ask of, or the
-  question is 403 with the kind `token`: asked, explained or described.
-  1.0.0 read only the words, and in 1.0.0 `public.logs` named the `logs`
-  a reader was started with, which is the default workspace's, by
-  DataFusion's own name for where a session's tables are: a token for a
-  workspace named `public` was answered it, and nobody could ask of a
-  workspace of that name. **`public` is now a workspace's name like any
-  other**, and the reader's own tables are in a schema named as their
-  workspace is: a table of the default workspace is the same one named
-  alone and as `default.<table>`, the one the reader was started with if
-  it has one of that name and else the catalog's (in 1.0.0 `default.logs`
-  was only ever the catalog's, and a table of the default workspace that
-  the reader was not started with could not be named alone).
-- **What a reader says of itself at length is for a token for every
-  workspace**, on a reader that has tokens: `/stats`, `/held`, `/heap`
-  and `/heap/allocator` name every workspace's tables, and are 401 or 403
-  as a question is without `"ask": ["*"]`. `/readyz`, `/metrics` and
-  `/api/v1/version` stay open, and without tokens all of them are. Of
-  `/metrics`, the three series that name each table
-  (`siglake_query_table_version`, `_rows`, `_files`) are said to such a
-  token alone on a reader that has tokens: a scrape without one is
-  answered as before, without them, and a comment line says so.
-  `/held` and the two of the heap are worked out on a thread of their
-  own, one at a time: two askers of them had both of the threads that
-  take requests.
-- **`EXPLAIN` is of a question that reads rows**: `EXPLAIN` of `SHOW`,
-  of `DESCRIBE` or of another `EXPLAIN` is 400 with the kind `question`.
-  1.0.0 planned them, and so explained a `SHOW` that it refuses when
-  asked.
-- **A statement that would change something is refused alike** asked or
-  explained: 400 with the kind `question`, where the plan of one that
-  named a table that is not there was 404. **A table first read a commit
-  behind** is brought to the newest by the question after it even when
-  the first was ended while it waited to hear of a later version.
-- **A table that is not there has a kind of its own**: 404 with the kind
-  `table`, where it was 400 with the kind `question`. **A token that may
-  only send is refused every question** (403), where it was answered one
-  that names no table (`select 1`). **A question of rows SQL makes
-  itself** (`generate_series`) is answered for any token that may ask,
-  where it was refused unless the token might ask of the workspace
-  `default`: a name is taken for such rows only where it is called, as
-  one word without quotes, in every place the question has it.
-  **`GET /api/v1/version`** says the release and its commit
-  as JSON, to a client that does not read `/metrics`.
-- **A segment committed before its file was made is not read again at the
-  next start.** A segment's rows go to the table from memory, and the
-  thread that writes the log can be held in its syncs for as long as the
-  log's disk takes. Where that was longer than a segment's way to its
-  commit (a volume that stalls for seconds, under a server of many
-  tables), the commit found no file to delete; the thread made the file
-  and wrote the segment to it when the disk came back, and nothing
-  deleted it then: the next start read it into the table a second time.
-  1.0.0 did so too. Such a file is now its writer's to delete once it has
-  written it, and until then every commit goes on naming the segment as
-  one that is not to be read. A commit now waits for the log (below), so
-  none comes before its file is made; `siglake_wal_files_let_go_late`
-  counts the files whose commit came while their writer still had them,
-  which the writer then deletes: none while the log's disk keeps up.
-- **Nothing is committed that the log does not hold.** A segment's rows go
-  to the table from memory, and where the log's disk stalled for longer
-  than a segment takes to its commit, rows were committed whose requests
-  the log had not yet written and whose senders had not been answered. A
-  server killed then had the rows in its table and neither the request in
-  its log nor what the request is remembered by, and took the request a
-  second time when its sender sent it again: it was in the table twice,
-  with requests remembered as without. 1.0.0 did so too. A commit now
-  waits until the log holds the last request of the rows it commits,
-  synced where the log syncs: where the disk is well that is long past,
-  and where it stalls the commits wait with it.
-  `siglake_commits_waited_for_log` counts those that waited.
-- **A segment whose file could not be deleted is named until it is.** A
-  commit names the segments whose rows it puts in the table, so that a
-  start does not read their files, and the commits after it name them no
-  longer, the files being deleted. Where a delete failed, or the sync of
-  the directory after it (a volume that returns an error, or has gone
-  read-only), the file stayed, or could be shown again by a machine that
-  stopped, with no commit naming it: the next start read its rows into
-  the table a second time. 1.0.0 did so too. Such a file is now named by
-  every commit that follows until it is known to be gone, and its delete
-  is tried again with each; a start that cannot make its own deletes last
-  stops.
-- **What a start reads back of the log is synced before it is replayed.**
-  A server killed between writing a request to its log and syncing it
-  leaves the request in the file as memory holds it, not yet on the disk,
-  and its sender unanswered. The next start read it and committed its
-  rows; had the machine then lost power before what the request is
-  remembered by was kept, the request was on the disk nowhere, and sent
-  again it was taken a second time. A start now syncs each file of its
-  log before it replays any of it, and one that it cannot sync stops the
-  start.
-- **A segment whose requests could not be remembered beside the log stays
-  in the log.** What a commit's requests are remembered by is written to
-  a file beside the log before the log's files are let go of. Where that
-  could not be written (a volume that returns an error, or is full) the
-  commit said so and let the files go all the same: their frames were the
-  one other place those requests were known from, and a server that
-  started next took them again when they were sent again. The files now
-  stay, named by every commit that follows so that no start reads their
-  rows again, and the keeping is tried again with each commit; a server
-  that starts keeps them from the files before it deletes them, as it
-  did.
+  after its first rows were sent, left CSV, an Arrow stream or lines of JSON
+  that looked whole and were not. The reading now says when the answer's
+  last bytes are sent, and a reply without that ends short in CSV, Arrow and
+  Parquet, which a client sees as a transfer that failed (`siglake sql` ends
+  with `incomplete`, exit 13, and leaves no file), and with a last line of
+  the kind `failed` in lines of JSON.
+- **`EXPLAIN` is of a question that reads rows**: `EXPLAIN` of `SHOW`, of
+  `DESCRIBE` or of another `EXPLAIN` is 400 with the kind `question`. 1.0.0
+  planned them, and so explained a `SHOW` that it refuses when asked.
+- **A token that may only send is refused every question** (403), where it
+  was answered one that names no table (`select 1`). **A question of rows
+  SQL makes itself** (`generate_series`) is answered for any token that may
+  ask, where it was refused unless the token might ask of the workspace
+  `default`: a name is taken for such rows only where it is called, as one
+  word without quotes, in every place the question has it. **A table first
+  read a commit behind** is brought to the newest by the question after it
+  even when the first was ended while it waited to hear of a later version.
+
+### Not in it yet
+
+- **One limit across several servers.** What a workspace may send is each
+  server's own limit.
+- **One memory of requests across several servers.** Delivery exactly once
+  is for one server: a request sent again to another server of several is
+  taken there.
+- **A part of a request refused.** A request is taken whole or not at all,
+  and a partial success rejects nothing.
+- **OTLP's Arrow protocol.** A sender of it is told there is none here and
+  sends OTLP over gRPC.
+- **The MCP server over HTTP.** `siglake mcp` is on standard input and
+  output.
+- **A bound on a merged file's bytes**, for a table of long values merged
+  into one data file ("A merge leaves row groups of few rows and many bytes
+  as they are", under Changed).
+- **On Google Cloud Storage**, not run: credentials from a key file, and
+  anything in GKE.
+- **On macOS**, the client's tests and `scripts/cli_check.sh`.
 
 ## 1.0.0, 18 December 2026
 
