@@ -657,22 +657,80 @@ mod tests {
         (whole, rows)
     }
 
+    /// A join that is away four milliseconds or more with whatever it is handed, and of which a stop is said
+    /// for every fifth of a millisecond of that, as of one that hands rows on with a stream above it to say
+    /// so: `batches` of 8192 rows asked through until they end, or 200 pieces have been handed on (a few rows
+    /// at a time it would be at it for minutes).
+    ///
+    /// The join's part is one sleep, and then its stops said by their instants, a fifth of a millisecond
+    /// apart from when it was handed the rows until now. It is not twenty sleeps of a fifth of a millisecond
+    /// with a stop said after each: how long such a sleep lasts is the machine's to say, beside other work
+    /// several milliseconds at times, and then it is the machine that went long without a stop and the pieces
+    /// are cut for it. A sleep that lasts longer than four milliseconds is only a join longer away.
+    ///
+    /// What is left to the clock is the moment between the last stop and `Paced` looking at it. So each piece
+    /// is judged by when the next rows were here, which is no sooner than `Paced` looked: where that was
+    /// within half of [`AIM`] of the last stop, as many rows are to be handed next as a short time earns
+    /// ([`Paced::learnt`]) however long the join was away, and that is held here of every such piece. Where it
+    /// was later the piece is counted as one the clock ran late with, and nothing is held of it.
+    ///
+    /// The batches that went by whole, the rows, the pieces, and the pieces judged with the clock on time.
+    fn stopping_as_it_goes(batches: i64) -> (usize, usize, usize, usize) {
+        let each = 8192;
+        let input = RecordBatchStreamAdapter::new(numbers(0, 1).schema(), futures::stream::iter((0..batches).map(|batch| Ok(numbers(batch * 8192, 8192)))));
+        let pace = Arc::new(Mutex::new(Pace::new(true)));
+        let mut paced = Paced::with(Box::pin(input), pace.clone(), 1);
+        let nobody = futures::task::noop_waker();
+        let mut asked = Context::from_waker(&nobody);
+        let (mut whole, mut rows, mut pieces, mut on_time) = (0, 0, 0, 0);
+        // Of the piece the join has: its rows, how many were to be handed, when it was handed them, and the
+        // last of its stops.
+        let mut last: Option<(usize, usize, Instant, Instant)> = None;
+        while pieces < 200 {
+            let batch = match Pin::new(&mut paced).poll_next(&mut asked) {
+                Poll::Ready(Some(batch)) => batch.unwrap(),
+                Poll::Ready(None) => break,
+                Poll::Pending => continue,
+            };
+            let here = Instant::now();
+            if let Some((handed, were, began, stopped)) = last.take() {
+                let away = here.duration_since(began);
+                assert!(away >= Duration::from_millis(4), "the join was away {away:?}");
+                if here.duration_since(stopped) < AIM / 2 {
+                    on_time += 1;
+                    let earned = Paced::learnt(were, handed, Duration::ZERO, each);
+                    assert_eq!(paced.rows, earned, "rows to hand on after {handed} of {were}, with which the join was away {away:?} and stopped as it went");
+                }
+            }
+            whole += usize::from(batch.num_rows() == each);
+            rows += batch.num_rows();
+            pieces += 1;
+            let began = held(&pace).stopped;
+            std::thread::sleep(Duration::from_millis(4));
+            let stopped = Instant::now();
+            let mut stop = began + Duration::from_micros(200);
+            while stop < stopped {
+                held(&pace).stop(stop);
+                stop += Duration::from_micros(200);
+            }
+            held(&pace).stop(stopped);
+            last = Some((batch.num_rows(), paced.rows, began, stopped));
+        }
+        (whole, rows, pieces, on_time)
+    }
+
     #[test]
     fn a_join_that_stops_as_it_goes_is_handed_whole_batches_however_long_it_is_away() {
         let batches = |n: i64| RecordBatchStreamAdapter::new(numbers(0, 1).schema(), futures::stream::iter((0..n).map(|batch| Ok(numbers(batch * 8192, 8192)))));
-        // A join that is away four milliseconds with whatever it is handed, and stops every fifth of one, as one
-        // does that hands rows on: the stream above it says each stop.
-        let pace = Arc::new(Mutex::new(Pace::new(true)));
-        let mut paced = Paced::with(Box::pin(batches(40)), pace.clone(), 1);
-        // In no more than 200 pieces: handed a few rows at a time it would be at it for minutes.
-        let (whole, rows) = handed_whole(&mut paced, 8192, 200, |_| {
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_micros(200));
-                held(&pace).stop(Instant::now());
-            }
-        });
-        assert!(whole >= 20, "{whole} of 40 batches went by whole to a join that stops as it goes, and {rows} rows in 200 pieces at the most");
-        assert_eq!(rows, 40 * 8192);
+        // Each piece the clock was on time with is held to the rule where it is handed on, and some piece
+        // was: with none there is nothing here to say that the join was handed what it had earned.
+        let (whole, rows, pieces, on_time) = stopping_as_it_goes(40);
+        assert!(on_time > 0, "the clock ran late with each of {pieces} pieces");
+        // And with the clock on time throughout, what the rule comes to: the rows double from one to a batch
+        // within the first batch, which is thirteen pieces and its last row, and the other 39 go by whole.
+        if on_time + 1 == pieces {
+            assert_eq!((whole, rows, pieces), (39, 40 * 8192, 53));
+        }
         // The same join with no word of its stops: all the time it is away is taken for time without one, and
         // it is handed a few rows at a time. No batch of 8192 takes it less than half of AIM.
         let mut paced = Paced::new(Box::pin(batches(3)));
