@@ -168,7 +168,7 @@ impl std::error::Error for Left {}
 /// How long no merge begins after one that failed, and after several in a
 /// row the most it becomes.
 const AFTER_FAILURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
-const AFTER_FAILURES_MOST: Duration = Duration::from_secs(30);
+pub(crate) const AFTER_FAILURES_MOST: Duration = Duration::from_secs(30);
 
 impl Merger {
     pub(crate) fn new(mut cfg: MergeConfig, store: Store, shape: Shape, column_stats: bool, metrics: Arc<Metrics>, writer: Option<String>) -> Merger {

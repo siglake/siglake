@@ -574,6 +574,42 @@ release has since 1.0.1. Release 1.0.0, whose figures these are, started
 it as `siglake-query serve`: its benchmark is run again with the scripts
 of its own tag.
 
+**The sender** is `siglake loadgen`, in the same program
+(`siglake loadgen --help`). It sends a payload file's requests over as
+many connections as it is told, one request at a time on each, and writes
+one line of JSON for the load (`--out`). Two of its arguments say when it
+returns:
+
+- `--wait-committed`: when the server's `/stats` says every acknowledged
+  row is committed (`committed_seconds`), waited for ten minutes at the
+  most (`--wait-committed-secs`).
+- `--wait-merged`: then, when the server's merges have left the table at
+  rest (`settled_seconds`). A server begins the merges of a table gone
+  quiet thirty seconds after its last commit (`--merge-quiet-secs`), so no
+  merge under way at the commit says nothing yet. The sender returns once
+  `/stats` has shown no merge under way and none waiting
+  (`merges_in_flight`, `old_merges_in_flight`, `old_rows_waiting`,
+  `merge_rows_under_way`), with no rows committed for longer than the
+  server's quiet wait, which it says in `/stats` (`merge_quiet_ms`), and
+  no merge ended for two commit intervals and five seconds. It waits an
+  hour at the most (`--wait-merged-secs`). A server stopped when the
+  sender returns leaves a merged table. `merged_seconds` in the record is
+  the earlier moment at which the merges due while the load ran were
+  done, which for a short load is the commit; `settle_wait_seconds` is how
+  long the sender waited after the commit, and `merges_while_waiting` the
+  merges that ended meanwhile. The merges of a compactor beside the
+  server are not looked at.
+
+A wait that runs out is said on standard error and in the record
+(`committed` or `settled` is false), and the command fails. So does a load
+in which the server refused a request, a request was never answered, or a
+connection was lost: a refused request is counted (`errors`, and `refused`
+with each status and the server's words in `refusals`), said once for each
+kind of answer, and not sent again, over HTTP and over gRPC alike, and a
+sender that has a whole round of its file refused with nothing taken
+between stops there. The record is written in every case. `scripts/e2e.sh`
+prints the sender's exit status and goes on to stop the server either way.
+
 It expects the payload files under `/data/payloads`. Hippodrome's is the
 public Hippodrome parquet turned into OTLP requests once (`siglake prep`).
 The hard corpus is made by the siglake 0.5 benchmark's generator

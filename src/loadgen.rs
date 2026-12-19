@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,7 +18,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 use crate::bench::{append_result, compress};
@@ -116,13 +116,33 @@ pub struct LoadgenArgs {
     #[arg(long, default_value = "none")]
     pub encoding: Encoding,
     /// After sending, wait until the server reports every acknowledged row
-    /// committed, and report that time too.
+    /// committed, and report that time too. Waited for no longer than
+    /// --wait-committed-secs: past that the sender says so, writes its
+    /// record with `committed` false and ends as a command that failed.
     #[arg(long)]
     pub wait_committed: bool,
-    /// Then wait until the server has no merge planned or running, and
-    /// report that time too. For a server started with --merge.
+    /// Then wait until the server's merges have left the table at rest,
+    /// and report that time too: by the server's `/stats` no merge is under
+    /// way and none waits, no rows have been committed for longer than the
+    /// server waits before it puts together what a table gone quiet has
+    /// waiting (its --merge-quiet-secs, which it says in `/stats`), and no
+    /// merge has ended for a few of its commit intervals. So the merges a
+    /// server begins some time after its last commit are waited for, and a
+    /// server stopped when the sender returns leaves a merged table. The
+    /// commit is waited for first, with --wait-committed or without.
+    /// Waited for no longer than --wait-merged-secs: past that the sender
+    /// says so, writes its record with `settled` false and ends as a
+    /// command that failed. For a server that merges (--merge, its
+    /// default): what a compactor beside it has to do is not looked at.
     #[arg(long)]
     pub wait_merged: bool,
+    /// Seconds --wait-committed waits at the most.
+    #[arg(long, default_value_t = 600.0)]
+    pub wait_committed_secs: f64,
+    /// Seconds --wait-merged waits at the most, from the commit: the
+    /// merges of a table of billions of rows take a good part of an hour.
+    #[arg(long, default_value_t = 3600.0)]
+    pub wait_merged_secs: f64,
     /// Send a request that failed on the way again, on a new connection,
     /// until it is accepted: what a collector does with a request that was
     /// not acknowledged. For a server that is stopped and started under
@@ -172,7 +192,62 @@ struct Counters {
     resent: AtomicU64,
     timed_out: AtomicU64,
     unanswered: AtomicU64,
+    /// Requests the server refused, which are among the errors too; those
+    /// refused one after another, over all the connections, since a request
+    /// was last taken; and connections that ended on an error.
+    refused: AtomicU64,
+    refused_run: AtomicU64,
+    lost: AtomicU64,
 }
+
+/// What a server has refused requests with: each status and the server's
+/// words with it once, and how many requests were answered so.
+#[derive(Default)]
+struct Refusals(Mutex<Vec<Refusal>>);
+
+#[derive(Debug, Clone, Serialize)]
+struct Refusal {
+    said: String,
+    requests: u64,
+}
+
+/// The kinds of refusal that are told apart: a server whose words differ
+/// from one request to the next has the rest counted together.
+const REFUSAL_KINDS: usize = 16;
+const OTHER_REFUSALS: &str = "refusals of other kinds";
+
+impl Refusals {
+    /// Count a refusal, and say whether it is the first of its kind: that
+    /// one is said, and no other.
+    fn count(&self, why: &str) -> bool {
+        let mut kinds = self.0.lock().expect("the refusals");
+        let why = match kinds.len() >= REFUSAL_KINDS && !kinds.iter().any(|kind| kind.said == why) {
+            true => OTHER_REFUSALS,
+            false => why,
+        };
+        match kinds.iter_mut().find(|kind| kind.said == why) {
+            Some(kind) => {
+                kind.requests += 1;
+                false
+            }
+            None => {
+                kinds.push(Refusal { said: why.to_string(), requests: 1 });
+                true
+            }
+        }
+    }
+
+    fn kinds(&self) -> Vec<Refusal> {
+        self.0.lock().expect("the refusals").clone()
+    }
+}
+
+/// How many requests refused one after another, none taken between, end a
+/// sender: as many as one round of its payload file holds, and of a file of
+/// more requests than this, or of rows converted as they are sent, this
+/// many. A server that refuses all of them takes none however long it is
+/// sent them.
+const REFUSED_RUN: usize = 1000;
 
 #[derive(Debug, Serialize)]
 struct LoadResult {
@@ -210,6 +285,18 @@ struct LoadResult {
     /// where the server stayed away longer past the load's time than the
     /// sender goes on asking.
     unanswered: u64,
+    /// Requests the server refused, which are not sent again; they are
+    /// among `errors` too. And what it refused them with: each status and
+    /// the server's words once, with the requests answered so.
+    refused: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    refusals: Vec<Refusal>,
+    /// The sender stopped because the server refused request after request
+    /// and took none between ([`REFUSED_RUN`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    all_refused: bool,
+    /// Connections that ended on an error.
+    lost_connections: u64,
     /// First request sent to last acknowledgement received.
     send_seconds: f64,
     rows_per_s: f64,
@@ -217,10 +304,30 @@ struct LoadResult {
     /// First request sent to every acknowledged row committed.
     committed_seconds: Option<f64>,
     committed_rows_per_s: Option<f64>,
-    /// First request sent to the last merge those commits made due put in
-    /// the table.
+    /// Where the commit was waited for: whether every acknowledged row was
+    /// committed in the time allowed.
+    committed: Option<bool>,
+    /// First request sent to the server's being seen, after the commit,
+    /// with no merge of the rows just written under way: the merges that
+    /// were due while the load ran. Not the merges of a table gone quiet,
+    /// which begin later: see `settled_seconds`.
     merged_seconds: Option<f64>,
     merged_rows_per_s: Option<f64>,
+    /// With --wait-merged, where any row was taken: whether the server's
+    /// merges left the table at rest in the time allowed. A table that was
+    /// not settled is one whose files may still change.
+    settled: Option<bool>,
+    /// First request sent to the table at rest: the last merge of any kind
+    /// in the table, or the commit where none ran after it. Where the
+    /// server merged what the quiet table had waiting, its wait before it
+    /// does that is in this time.
+    settled_seconds: Option<f64>,
+    settled_rows_per_s: Option<f64>,
+    /// How long the sender waited after the commit to know that, the time
+    /// the rest had to last included; and the merges the server put in the
+    /// table meanwhile, of rows just written, of old files and folds.
+    settle_wait_seconds: Option<f64>,
+    merges_while_waiting: Option<u64>,
     latency_ms_p50: f64,
     latency_ms_p90: f64,
     latency_ms_p99: f64,
@@ -258,8 +365,10 @@ struct LoadResult {
     /// Bytes of those lists, each of which names every file.
     server_file_list_bytes: Option<u64>,
     server_rss_gb: Option<f64>,
-    /// Server CPU from the first request to the last merge in the table.
+    /// Server CPU from the first request to `merged_seconds`, and to
+    /// `settled_seconds`.
     server_cpu_s_merged: Option<f64>,
+    server_cpu_s_settled: Option<f64>,
     /// Merges behind ingest: how many, the snapshots that put them in the
     /// table, the files made and the files they were made of, how many of
     /// those were still in memory, rows and bytes, and failures.
@@ -427,7 +536,7 @@ async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&
             Ok(match status {
                 StatusCode::OK => Outcome::Accepted,
                 StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => Outcome::Busy,
-                other => Outcome::Refused(format!("{other}: {}", String::from_utf8_lossy(&body))),
+                other => Outcome::Refused(refusal(&other.to_string(), &String::from_utf8_lossy(&body))),
             })
         }
         Conn::Http2(sender) => {
@@ -446,31 +555,302 @@ async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&
                 req = req.header("grpc-encoding", enc);
             }
             let resp = sender.send_request(req.body(Full::new(body.freeze()))?).await?;
-            let headers = resp.headers().clone();
+            let (http, headers) = (resp.status(), resp.headers().clone());
             let collected = resp.into_body().collect().await?;
-            let status = collected
-                .trailers()
-                .and_then(|t| t.get("grpc-status"))
-                .or_else(|| headers.get("grpc-status"))
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            Ok(match status.as_deref() {
+            // The status and the server's words are in the trailers, or in
+            // the headers of an answer that is nothing else.
+            let said = |name: &str| collected.trailers().and_then(|trailers| trailers.get(name)).or_else(|| headers.get(name));
+            let words = said("grpc-message").map(|words| percent_decoded(words.as_bytes())).unwrap_or_default();
+            Ok(match said("grpc-status").and_then(|status| status.to_str().ok()) {
                 Some("0") => Outcome::Accepted,
-                Some("14") | Some("8") => Outcome::Busy,
-                other => Outcome::Refused(format!("grpc-status {other:?}")),
+                // UNAVAILABLE is what a server answers that has no room
+                // for now. RESOURCE_EXHAUSTED is a refusal, as of a message
+                // over the server's limit, unless the answer says the
+                // request may be sent again, which OTLP has it say with a
+                // RetryInfo.
+                Some("14") => Outcome::Busy,
+                Some("8") if said("grpc-status-details-bin").is_some_and(|details| says_retry(details.as_bytes())) => Outcome::Busy,
+                Some(code) => Outcome::Refused(refusal(&format!("gRPC status {code}{}", grpc_name(code)), &words)),
+                None => Outcome::Refused(refusal(&format!("no gRPC status, HTTP {http}"), &words)),
             })
         }
     }
 }
 
-async fn fetch_stats(target: &str) -> Result<Snapshot> {
+/// What a refusal is said and counted as: the status and the server's
+/// words, on one line and no longer than one.
+fn refusal(status: &str, words: &str) -> String {
+    let words: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
+    match words.is_empty() {
+        true => status.to_string(),
+        false => format!("{status}: {words}"),
+    }
+}
+
+/// The name of a gRPC status code, with a space before it.
+fn grpc_name(code: &str) -> &'static str {
+    match code {
+        "1" => " CANCELLED",
+        "2" => " UNKNOWN",
+        "3" => " INVALID_ARGUMENT",
+        "4" => " DEADLINE_EXCEEDED",
+        "5" => " NOT_FOUND",
+        "6" => " ALREADY_EXISTS",
+        "7" => " PERMISSION_DENIED",
+        "8" => " RESOURCE_EXHAUSTED",
+        "9" => " FAILED_PRECONDITION",
+        "10" => " ABORTED",
+        "11" => " OUT_OF_RANGE",
+        "12" => " UNIMPLEMENTED",
+        "13" => " INTERNAL",
+        "14" => " UNAVAILABLE",
+        "15" => " DATA_LOSS",
+        "16" => " UNAUTHENTICATED",
+        _ => "",
+    }
+}
+
+/// A `grpc-message` as it was before it was written into a header: the
+/// bytes a header may not hold are sent as `%` and two hexadecimal digits.
+fn percent_decoded(said: &[u8]) -> String {
+    let hex = |at: usize| said.get(at).and_then(|byte| (*byte as char).to_digit(16)).map(|digit| digit as u8);
+    let (mut bytes, mut at) = (Vec::with_capacity(said.len()), 0);
+    while at < said.len() {
+        match (said[at], hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                bytes.push(high << 4 | low);
+                at += 3;
+            }
+            (byte, ..) => {
+                bytes.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Whether the details of a gRPC status (`grpc-status-details-bin`, which
+/// is base64) hold a `RetryInfo`: with it a server that answers
+/// RESOURCE_EXHAUSTED says the request may be sent again.
+fn says_retry(details: &[u8]) -> bool {
+    let mut bytes = Vec::with_capacity(details.len());
+    let (mut held, mut bits) = (0u32, 0u32);
+    for &letter in details {
+        let six = match letter {
+            b'A'..=b'Z' => letter - b'A',
+            b'a'..=b'z' => letter - b'a' + 26,
+            b'0'..=b'9' => letter - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => continue,
+        };
+        held = (held << 6 | u32::from(six)) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((held >> bits) as u8);
+        }
+    }
+    const NAME: &[u8] = b"google.rpc.RetryInfo";
+    bytes.windows(NAME.len()).any(|window| window == NAME)
+}
+
+async fn fetch_body(target: &str) -> Result<Bytes> {
     let stream = TcpStream::connect(target).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(conn);
     let req = Request::get("/stats").header(HOST, target).body(Empty::<Bytes>::new())?;
     let resp = sender.send_request(req).await?;
-    let body = resp.into_body().collect().await?.to_bytes();
-    Ok(serde_json::from_slice(&body)?)
+    Ok(resp.into_body().collect().await?.to_bytes())
+}
+
+async fn fetch_stats(target: &str) -> Result<Snapshot> {
+    Ok(serde_json::from_slice(&fetch_body(target).await?)?)
+}
+
+/// What a server's `/stats` may say besides its counts: how long it waits
+/// before it merges what a table gone quiet has waiting. A server before
+/// 1.0.1 does not say it.
+#[derive(Deserialize)]
+struct Says {
+    merge_quiet_ms: Option<u64>,
+}
+
+/// A look at the server while it is waited for: its statistics and its
+/// wait before it merges a quiet table, where it says that. Nothing when
+/// it has not answered in ten seconds.
+async fn look(target: &str) -> Option<(Snapshot, Option<u64>)> {
+    let body = tokio::time::timeout(Duration::from_secs(10), fetch_body(target)).await.ok()?.ok()?;
+    let says: Says = serde_json::from_slice(&body).ok()?;
+    Some((serde_json::from_slice(&body).ok()?, says.merge_quiet_ms))
+}
+
+/// How often a wait looks at the server, how often it says what it waits
+/// for, and how long a server may leave `/stats` unanswered before the
+/// wait for its merges is given up.
+const POLL: Duration = Duration::from_millis(100);
+const TOLD_EVERY: Duration = Duration::from_secs(10);
+const AWAY_MOST: Duration = Duration::from_secs(60);
+
+/// What a look at a server's statistics says of its merges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Merges {
+    /// Merges under way, of rows just written and of old files, and the
+    /// rows of merges that are due and have not begun or wait for a place,
+    /// and of those under way.
+    under_way: u64,
+    waiting_rows: u64,
+    rows_under_way: u64,
+    /// Rows committed, merges whose files are in the table (those of old
+    /// files and folds among them), and merges that failed.
+    rows: u64,
+    ended: u64,
+    failed: u64,
+}
+
+impl Merges {
+    fn of(stats: &Snapshot) -> Self {
+        Merges {
+            under_way: stats.merges_in_flight + stats.old_merges_in_flight,
+            waiting_rows: stats.old_rows_waiting,
+            rows_under_way: stats.merge_rows_under_way,
+            rows: stats.rows_committed,
+            ended: stats.merges + stats.old_merges + stats.folds,
+            failed: stats.merge_failures,
+        }
+    }
+
+    /// Whether the server says it has merges to do.
+    fn owed(&self) -> bool {
+        self.under_way > 0 || self.waiting_rows > 0 || self.rows_under_way > 0
+    }
+}
+
+/// What is added to a server's own waits for the time a look and a plan
+/// take.
+const REST_MARGIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
+
+/// How long a server's committed rows must have been as many as they are,
+/// and how long it must have had no merge under way or waiting and none
+/// ended, before its table is taken to be at rest.
+///
+/// A server looks at its table once between two commits (`pace_ms`, its
+/// commit interval or longer, as it says). With no rows committed for its
+/// quiet wait (`quiet_ms`, where it says it; its default where it does not,
+/// and zero where it never does this) it begins at such a look the merges
+/// of what the policy had wait for more; and at the look after a merge has
+/// ended, the merges that one left to do. So nothing under way is rest
+/// only once the quiet wait and two such looks have passed since the last
+/// commit, and two looks since the last merge ended. A merge that failed
+/// is begun again after half a minute at the most
+/// ([`crate::merger::AFTER_FAILURES_MOST`]): once one has, the rest has to
+/// last that much longer.
+fn holds(quiet_ms: Option<u64>, pace_ms: u64, failed: bool) -> (Duration, Duration) {
+    let pace = match pace_ms {
+        0 => Duration::from_secs_f64(crate::engine::COMMIT_INTERVAL_SECS),
+        ms => Duration::from_millis(ms),
+    };
+    let looks = 2 * pace + REST_MARGIN;
+    let quiet = quiet_ms.map_or(Duration::from_secs_f64(crate::engine::MERGE_QUIET_SECS), Duration::from_millis);
+    (quiet + looks, if failed { looks + crate::merger::AFTER_FAILURES_MOST } else { looks })
+}
+
+/// How a wait for a server's merges went.
+struct Settle {
+    /// Whether the table was at rest in the time allowed, and why not
+    /// where it was not.
+    done: bool,
+    why: Option<String>,
+    /// When the server was first seen with no merge of rows just written
+    /// under way, in seconds of the load, and that look.
+    merged: Option<(f64, Snapshot)>,
+    /// When the rest that lasted began, and that look: the last merge was
+    /// in the table then.
+    rest: Option<(f64, Snapshot)>,
+    /// The last look, how long the wait was, and the merges ended in it.
+    last: Option<Snapshot>,
+    waited: f64,
+    merges: Option<u64>,
+}
+
+/// Wait for a server's merges to leave its table at rest, `limit` at the
+/// most: see [`holds`]. `look` asks the server; `started` is when the load
+/// began, which the times told are counted from.
+fn settle(mut look: impl FnMut() -> Option<(Snapshot, Option<u64>)>, started: Instant, limit: Duration) -> Settle {
+    let from = Instant::now();
+    let (mut merged, mut last): (Option<(f64, Snapshot)>, Option<Snapshot>) = (None, None);
+    // What the first look said; the rows committed, and since when they
+    // have been that many; the rest under way: what the server said when
+    // it began, when that was, and the look.
+    let mut began: Option<Merges> = None;
+    let mut rows: Option<(u64, Instant)> = None;
+    let mut rest: Option<(Merges, Instant, f64, Snapshot)> = None;
+    // Since when the server has not answered, and when this last said what
+    // it waits for.
+    let mut away: Option<Instant> = None;
+    let mut told = Instant::now();
+    let why = loop {
+        let at = started.elapsed().as_secs_f64();
+        match look() {
+            Some((stats, quiet_ms)) => {
+                away = None;
+                let now = Merges::of(&stats);
+                let first = *began.get_or_insert(now);
+                if merged.is_none() && stats.merges_in_flight == 0 {
+                    merged = Some((at, stats.clone()));
+                }
+                if rows.map(|(rows, _)| rows) != Some(now.rows) {
+                    rows = Some((now.rows, Instant::now()));
+                }
+                if now.owed() {
+                    rest = None;
+                } else if rest.as_ref().map(|(said, ..)| *said) != Some(now) {
+                    rest = Some((now, Instant::now(), at, stats.clone()));
+                }
+                let (quiet, lasts) = holds(quiet_ms, stats.commit_pace_ms, now.failed > first.failed);
+                let rested = matches!((&rows, &rest), (Some((_, rows_at)), Some((_, rest_at, ..))) if rows_at.elapsed() >= quiet && rest_at.elapsed() >= lasts);
+                if told.elapsed() >= TOLD_EVERY {
+                    eprintln!(
+                        "[{at:>5.0}s] waiting for the merges: {} under way, {} rows of merges waiting, {} ended since the commit; at rest with none for {:.0} s and no rows committed for {:.0} s",
+                        now.under_way,
+                        now.waiting_rows,
+                        now.ended.saturating_sub(first.ended),
+                        lasts.as_secs_f64(),
+                        quiet.as_secs_f64(),
+                    );
+                    told = Instant::now();
+                }
+                last = Some(stats);
+                if rested {
+                    break None;
+                }
+            }
+            None => {
+                // What it would say is not known: no rest is counted.
+                rest = None;
+                if away.get_or_insert_with(Instant::now).elapsed() >= AWAY_MOST {
+                    break Some(format!("the server has not answered /stats for {} s: its merges are not waited for", AWAY_MOST.as_secs()));
+                }
+            }
+        }
+        if from.elapsed() >= limit {
+            let said = match (&last, &began) {
+                (Some(stats), Some(first)) => {
+                    let now = Merges::of(stats);
+                    format!("{} merges under way, {} rows of merges waiting, {} merges ended since the commit", now.under_way, now.waiting_rows, now.ended.saturating_sub(first.ended))
+                }
+                _ => "the server did not answer /stats".to_string(),
+            };
+            break Some(format!("the server's merges had not left the table at rest {} s after the commit (--wait-merged-secs): {said}", limit.as_secs_f64()));
+        }
+        std::thread::sleep(POLL);
+    };
+    let merges = match (&began, &last) {
+        (Some(first), Some(stats)) => Some(Merges::of(stats).ended.saturating_sub(first.ended)),
+        _ => None,
+    };
+    Settle { done: why.is_none(), why, merged, rest: rest.map(|(_, _, at, stats)| (at, stats)), last, waited: from.elapsed().as_secs_f64(), merges }
 }
 
 fn percentile(sorted: &[u32], p: f64) -> f64 {
@@ -494,6 +874,8 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
     let stored;
     let form;
     let mode;
+    // How many requests refused one after another end the sender.
+    let refused_run;
 
     if let Some(path) = &args.payloads {
         let file = Arc::new(PayloadFile::open_any(path)?);
@@ -530,6 +912,7 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
             }
             None => (0, 1),
         };
+        refused_run = (part..file.len()).step_by(parts).count().clamp(1, REFUSED_RUN) as u64;
         producers.push(std::thread::spawn(move || -> Result<()> {
             let mut sent = 0u64;
             'outer: loop {
@@ -561,6 +944,7 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         encoding = args.encoding;
         form = Form::Protobuf;
         mode = "convert";
+        refused_run = REFUSED_RUN as u64;
         let next = Arc::new(AtomicUsize::new(args.first_row_group));
         let budget = Arc::new(AtomicU64::new(0));
         for _ in 0..args.converters.max(1) {
@@ -605,7 +989,14 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(args.client_threads.max(1)).enable_all().build()?;
     let target = args.target.clone();
-    let before = rt.block_on(fetch_stats(&target)).ok();
+    // The waits go by the server's own counts: where it does not say them
+    // nothing is sent that could not be waited for.
+    let wait_committed = args.wait_committed || args.wait_merged;
+    let before = match rt.block_on(fetch_stats(&target)) {
+        Ok(before) => Some(before),
+        Err(err) if wait_committed => bail!("{target} did not answer /stats, which --wait-committed and --wait-merged go by: {err:#}"),
+        Err(_) => None,
+    };
     let cpu_before = cpu_seconds();
     let started = Instant::now();
 
@@ -615,8 +1006,16 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         let (counters, progress_stop) = (counters.clone(), progress_stop.clone());
         std::thread::spawn(move || {
             let (mut last_rows, mut last_bytes, mut last) = (0u64, 0u64, Instant::now());
-            while !progress_stop.load(Relaxed) {
-                std::thread::sleep(Duration::from_secs(1));
+            loop {
+                // A second, or until the sending is over: the thread is
+                // woken then, so that the sender does not end a second late.
+                let tick = Instant::now();
+                while tick.elapsed() < Duration::from_secs(1) && !progress_stop.load(Relaxed) {
+                    std::thread::park_timeout(Duration::from_secs(1).saturating_sub(tick.elapsed()));
+                }
+                if progress_stop.load(Relaxed) {
+                    break;
+                }
                 let (rows, bytes) = (counters.rows.load(Relaxed), counters.raw_bytes.load(Relaxed));
                 let dt = last.elapsed().as_secs_f64();
                 eprintln!(
@@ -645,10 +1044,14 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
     // What this sender's requests are named by, each with its number, where
     // they are named: no two senders', and no two requests of this one.
     let names = (!args.unnamed_requests).then(|| (uuid::Uuid::now_v7().simple().to_string(), Arc::new(AtomicU64::new(0))));
+    // What the server refused requests with, and whether it refused so
+    // many in a row that the sender stopped.
+    let (refusals, all_refused) = (Arc::new(Refusals::default()), Arc::new(AtomicBool::new(false)));
     let mut latencies: Vec<u32> = rt.block_on(async {
         let mut tasks = Vec::new();
         for n in 0..args.connections {
             let (rx, counters, target, stop, names) = (rx.clone(), counters.clone(), target.clone(), stop.clone(), names.clone());
+            let (refusals, all_refused) = (refusals.clone(), all_refused.clone());
             // The table or the workspace this connection's requests name,
             // and the token they bear.
             let named: Option<(&'static str, String)> = match (args.tables.is_empty(), args.workspaces.is_empty()) {
@@ -666,6 +1069,11 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                 let mut lat: Vec<u32> = Vec::new();
                 let mut conn = connect(&target, grpc).await?;
                 while let Ok(frame) = rx.recv_async().await {
+                    // The server takes none of them: what was made ready
+                    // to be sent is not sent.
+                    if all_refused.load(Relaxed) {
+                        continue;
+                    }
                     if let Some((rate, given)) = &pace {
                         let due = given.fetch_add(frame.rows as u64, Relaxed) as f64 / rate;
                         let now = started.elapsed().as_secs_f64();
@@ -728,6 +1136,9 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                                 counters.requests.fetch_add(1, Relaxed);
                                 counters.raw_bytes.fetch_add(frame.raw_len as u64, Relaxed);
                                 counters.wire_bytes.fetch_add(frame.body.len() as u64, Relaxed);
+                                if counters.refused_run.load(Relaxed) != 0 {
+                                    counters.refused_run.store(0, Relaxed);
+                                }
                                 break;
                             }
                             Ok(Outcome::Busy) => {
@@ -735,9 +1146,20 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                                 attempt += 1;
                                 tokio::time::sleep(Duration::from_millis(20 * u64::from(attempt.min(50)))).await;
                             }
+                            // Refused for good: it is counted, said the
+                            // first time the server answers so, and not
+                            // sent again.
                             Ok(Outcome::Refused(why)) => {
-                                if counters.errors.fetch_add(1, Relaxed) == 0 {
-                                    eprintln!("request refused: {why}");
+                                counters.errors.fetch_add(1, Relaxed);
+                                counters.refused.fetch_add(1, Relaxed);
+                                if refusals.count(&why) {
+                                    eprintln!("request refused: {why} (said this once; each request refused is counted)");
+                                }
+                                // Every request for as long as a round of
+                                // the file: the server takes none of them.
+                                if counters.refused_run.fetch_add(1, Relaxed) + 1 >= refused_run && !all_refused.swap(true, Relaxed) {
+                                    eprintln!("the server has refused {refused_run} requests one after another and taken none between: no more are sent");
+                                    stop.store(true, Relaxed);
                                 }
                                 break;
                             }
@@ -787,8 +1209,14 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         for task in tasks {
             match task.await {
                 Ok(Ok(lat)) => all.extend(lat),
-                Ok(Err(err)) => eprintln!("connection ended: {err:#}"),
-                Err(err) => eprintln!("connection task failed: {err}"),
+                Ok(Err(err)) => {
+                    counters.lost.fetch_add(1, Relaxed);
+                    eprintln!("connection ended: {err:#}");
+                }
+                Err(err) => {
+                    counters.lost.fetch_add(1, Relaxed);
+                    eprintln!("connection task failed: {err}");
+                }
             }
         }
         all
@@ -800,53 +1228,61 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
     for p in producers {
         p.join().map_err(|_| anyhow!("producer thread panicked"))??;
     }
+    // The line a second is of the sending, which is over: the waits say
+    // what they wait for.
+    progress_stop.store(true, Relaxed);
+    progress.thread().unpark();
     let rows = counters.rows.load(Relaxed);
 
     // Wait for the table to hold everything that was acknowledged.
     let mut committed_seconds = None;
+    let mut not_committed = None;
     let mut after = None;
     if let Some(before) = &before {
         let target_rows = before.rows_committed + rows;
-        let deadline = Instant::now() + Duration::from_secs(600);
+        let (from, limit) = (Instant::now(), Duration::try_from_secs_f64(args.wait_committed_secs.max(0.0)).unwrap_or(Duration::MAX));
+        let mut told = Instant::now();
         loop {
-            let snap = rt.block_on(fetch_stats(&target)).ok();
-            let done = snap.as_ref().is_some_and(|s| s.rows_committed >= target_rows);
-            after = snap.or(after);
-            if !args.wait_committed {
+            let stats = rt.block_on(look(&target)).map(|(stats, _)| stats);
+            let done = stats.as_ref().is_some_and(|s| s.rows_committed >= target_rows);
+            after = stats.or(after);
+            if !wait_committed {
                 break;
             }
             if done {
                 committed_seconds = Some(started.elapsed().as_secs_f64());
                 break;
             }
-            if Instant::now() > deadline {
-                eprintln!("gave up waiting for {target_rows} committed rows");
+            let has = match &after {
+                Some(stats) => format!("has committed {} of them", stats.rows_committed.saturating_sub(before.rows_committed)),
+                None => "has not answered /stats".to_string(),
+            };
+            if from.elapsed() >= limit {
+                not_committed = Some(format!("the {rows} rows acknowledged were not all committed {} s after the last of them (--wait-committed-secs): the server {has}", limit.as_secs_f64()));
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            if told.elapsed() >= TOLD_EVERY {
+                eprintln!("[{:>5.0}s] waiting for the commit of {rows} rows: the server {has}", started.elapsed().as_secs_f64());
+                told = Instant::now();
+            }
+            std::thread::sleep(POLL);
         }
     }
-    // And for the merges those commits made due.
-    let mut merged_seconds = None;
-    let mut settled: Option<Snapshot> = None;
-    if args.wait_merged && committed_seconds.is_some() {
-        let deadline = Instant::now() + Duration::from_secs(900);
-        loop {
-            let snap = rt.block_on(fetch_stats(&target)).ok();
-            let done = snap.as_ref().is_some_and(|s| s.merges_in_flight == 0);
-            settled = snap.or(settled);
-            if done {
-                merged_seconds = Some(started.elapsed().as_secs_f64());
-                break;
-            }
-            if Instant::now() > deadline {
-                eprintln!("gave up waiting for the merges to end");
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+    // And for the server's merges to have left the table at rest. Not
+    // where the commit was not seen, which leaves nothing to count from,
+    // and not where no row was taken, which leaves nothing to merge.
+    let wait_merged = args.wait_merged && rows > 0;
+    let settle = (wait_merged && committed_seconds.is_some()).then(|| {
+        eprintln!("[{:>5.0}s] committed: waiting for the server's merges to leave the table at rest", started.elapsed().as_secs_f64());
+        let settle = settle(|| rt.block_on(look(&target)), started, Duration::try_from_secs_f64(args.wait_merged_secs.max(0.0)).unwrap_or(Duration::MAX));
+        if settle.done {
+            eprintln!("[{:>5.0}s] the table is at rest: {} merges ended since the commit", started.elapsed().as_secs_f64(), settle.merges.unwrap_or(0));
         }
-    }
-    progress_stop.store(true, Relaxed);
+        settle
+    });
+    let settled = settle.as_ref().is_some_and(|settle| settle.done);
+    let merged = settle.as_ref().and_then(|settle| settle.merged.as_ref());
+    let rest = settle.as_ref().filter(|settle| settle.done).and_then(|settle| settle.rest.as_ref());
     let _ = progress.join();
 
     latencies.sort_unstable();
@@ -860,8 +1296,14 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         _ => None,
     };
     let total_seconds = committed_seconds.unwrap_or(send_seconds);
-    // The merges' figures are of the last look at the server.
-    let last = settled.as_ref().or(after.as_ref());
+    // The merges' figures are of the last look at the server: with
+    // --wait-merged, of the table at rest.
+    let last = settle.as_ref().and_then(|settle| settle.last.as_ref()).or(after.as_ref());
+    let cpu_until = |until: Option<&(f64, Snapshot)>| match (&before, until) {
+        (Some(a), Some((_, b))) => Some((b.cpu_user_s + b.cpu_sys_s) - (a.cpu_user_s + a.cpu_sys_s)),
+        _ => None,
+    };
+    let (refused, unanswered, lost) = (counters.refused.load(Relaxed), counters.unanswered.load(Relaxed), counters.lost.load(Relaxed));
     let merges = |f: fn(&Snapshot) -> u64| match (&before, last) {
         (Some(a), Some(b)) => Some(f(b).saturating_sub(f(a))),
         _ => None,
@@ -886,14 +1328,24 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         reconnects: counters.reconnects.load(Relaxed),
         resent: counters.resent.load(Relaxed),
         timed_out: counters.timed_out.load(Relaxed),
-        unanswered: counters.unanswered.load(Relaxed),
+        unanswered,
+        refused,
+        refusals: refusals.kinds(),
+        all_refused: all_refused.load(Relaxed),
+        lost_connections: lost,
         send_seconds,
         rows_per_s: rows as f64 / send_seconds,
         otlp_mb_per_s: counters.raw_bytes.load(Relaxed) as f64 / 1e6 / send_seconds,
         committed_seconds,
         committed_rows_per_s: committed_seconds.map(|s| rows as f64 / s),
-        merged_seconds,
-        merged_rows_per_s: merged_seconds.map(|s| rows as f64 / s),
+        committed: wait_committed.then_some(committed_seconds.is_some()),
+        merged_seconds: merged.map(|(at, _)| *at),
+        merged_rows_per_s: merged.map(|(at, _)| rows as f64 / at),
+        settled: wait_merged.then_some(settled),
+        settled_seconds: rest.map(|(at, _)| *at),
+        settled_rows_per_s: rest.map(|(at, _)| rows as f64 / at),
+        settle_wait_seconds: settle.as_ref().map(|settle| settle.waited),
+        merges_while_waiting: settle.as_ref().and_then(|settle| settle.merges),
         latency_ms_p50: percentile(&latencies, 0.50),
         latency_ms_p90: percentile(&latencies, 0.90),
         latency_ms_p99: percentile(&latencies, 0.99),
@@ -920,10 +1372,8 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         server_file_list_seconds: delta(|s| s.file_list_ns).map(|ns| ns as f64 / 1e9),
         server_file_list_bytes: delta(|s| s.file_list_bytes),
         server_rss_gb: after.as_ref().map(|s| s.rss_bytes as f64 / 1e9),
-        server_cpu_s_merged: match (&before, &settled) {
-            (Some(a), Some(b)) => Some((b.cpu_user_s + b.cpu_sys_s) - (a.cpu_user_s + a.cpu_sys_s)),
-            _ => None,
-        },
+        server_cpu_s_merged: cpu_until(merged),
+        server_cpu_s_settled: cpu_until(rest),
         server_merges: merges(|s| s.merges),
         server_merge_commits: merges(|s| s.merge_commits),
         server_merged_files: merges(|s| s.merged_files),
@@ -952,7 +1402,32 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         server_retention_files: merges(|s| s.retention_files),
         server_retention_rows: merges(|s| s.retention_rows),
     };
-    append_result(&args.out, &result)
+    append_result(&args.out, &result)?;
+    // The record is written whatever happened, and says it. A load that
+    // did not go as it was asked to ends as a command that failed.
+    let mut failed: Vec<String> = Vec::new();
+    if refused > 0 {
+        let kinds: Vec<String> = result.refusals.iter().map(|kind| format!("{} of them: {}", kind.requests, kind.said)).collect();
+        failed.push(format!("the server refused {refused} requests ({})", kinds.join("; ")));
+    }
+    if result.all_refused {
+        failed.push(format!("it refused {refused_run} one after another and took none between, so the sender stopped"));
+    }
+    if unanswered > 0 {
+        failed.push(format!("{unanswered} requests were sent and never answered"));
+    }
+    if lost > 0 {
+        failed.push(format!("{lost} of the {} connections ended on an error", args.connections));
+    }
+    failed.extend(not_committed);
+    failed.extend(settle.and_then(|settle| settle.why));
+    if wait_merged && committed_seconds.is_none() {
+        failed.push("the merges were not waited for".to_string());
+    }
+    if !failed.is_empty() {
+        bail!("the load did not go as asked ({rows} rows acknowledged; its record is written and says the same):\n  {}", failed.join("\n  "));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -977,5 +1452,268 @@ mod tests {
         assert_eq!(until, Some(first));
         std::thread::sleep(Duration::from_millis(60));
         assert!(gives_up(&stop, true, &mut until, owed_for));
+    }
+
+    use clap::Parser;
+    use hyper::body::Incoming;
+    use hyper::Response;
+
+    /// What the server of a test does.
+    #[derive(Clone, Copy)]
+    struct Plan {
+        /// A request of more bytes than this is refused, as one over a
+        /// server's limit is.
+        limit: usize,
+        /// Whether the rows it takes are said to be committed.
+        commits: bool,
+        /// How long after rows were last taken it begins a merge, which is
+        /// what it says in /stats as its wait; and how long that merge
+        /// takes, which is for ever with `None`.
+        quiet: Duration,
+        merge: Option<Duration>,
+    }
+
+    const TAKES_ALL: Plan = Plan { limit: usize::MAX, commits: true, quiet: Duration::from_millis(600), merge: Some(Duration::from_millis(400)) };
+
+    /// The rows of each request of a test's payload file.
+    const ROWS: u32 = 10;
+
+    struct Fake {
+        plan: Plan,
+        rows: AtomicU64,
+        refused: AtomicU64,
+        taken_at: Mutex<Option<Instant>>,
+    }
+
+    impl Fake {
+        /// What a server says in /stats whose only merge is the one it
+        /// begins once its table has been quiet for as long as it waits.
+        fn stats(&self) -> Snapshot {
+            let mut stats = Snapshot { commit_pace_ms: 50, merge_quiet_ms: self.plan.quiet.as_millis() as u64, rejected: self.refused.load(Relaxed), ..Default::default() };
+            if self.plan.commits {
+                stats.rows_committed = self.rows.load(Relaxed);
+            }
+            let quiet_for = self.taken_at.lock().unwrap().map(|at| at.elapsed());
+            if let Some(quiet_for) = quiet_for.filter(|quiet_for| *quiet_for >= self.plan.quiet) {
+                match self.plan.merge {
+                    Some(takes) if quiet_for >= self.plan.quiet + takes => stats.merges = 1,
+                    _ => stats.merges_in_flight = 1,
+                }
+            }
+            stats
+        }
+
+        /// A request is taken or refused as a server takes and refuses,
+        /// over HTTP and over gRPC, in the server's own words.
+        async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Result<Response<crate::server::RespBody>, std::convert::Infallible> {
+            if req.method() == hyper::Method::GET {
+                return Ok(Response::new(Full::new(Bytes::from(serde_json::to_vec(&self.stats()).unwrap())).boxed()));
+            }
+            let grpc = req.headers().get(CONTENT_TYPE).is_some_and(|said| said == "application/grpc");
+            let body = req.into_body().collect().await.map(|body| body.to_bytes()).unwrap_or_default();
+            // A gRPC message has five bytes before it.
+            let over = body.len().saturating_sub(if grpc { 5 } else { 0 }) > self.plan.limit;
+            if over {
+                self.refused.fetch_add(1, Relaxed);
+            } else {
+                self.rows.fetch_add(u64::from(ROWS), Relaxed);
+                *self.taken_at.lock().unwrap() = Some(Instant::now());
+            }
+            let (status, why) = (StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            Ok(match (grpc, over) {
+                (true, true) => crate::server::grpc_response(crate::server::grpc_status(status), why),
+                (true, false) => crate::server::grpc_response(0, ""),
+                (false, true) => crate::server::refused(status, why),
+                (false, false) => Response::new(Full::new(Bytes::new()).boxed()),
+            })
+        }
+    }
+
+    /// A server of the test, and where it listens.
+    fn fake(plan: Plan) -> (String, Arc<Fake>) {
+        let fake = Arc::new(Fake { plan, rows: AtomicU64::new(0), refused: AtomicU64::new(0), taken_at: Mutex::new(None) });
+        let (at, told) = std::sync::mpsc::channel();
+        let served = fake.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                at.send(listener.local_addr().unwrap().to_string()).unwrap();
+                while let Ok((stream, _)) = listener.accept().await {
+                    let served = served.clone();
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(move |req| served.clone().answer(req));
+                        let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), service).await;
+                    });
+                }
+            });
+        });
+        (told.recv().unwrap(), fake)
+    }
+
+    #[derive(clap::Parser)]
+    struct Line {
+        #[command(flatten)]
+        args: LoadgenArgs,
+    }
+
+    /// The sender run as its command line runs it, over two connections,
+    /// with a payload file of requests of these many bytes: how it ended,
+    /// its record, and how long it took. One that has not ended in half a
+    /// minute has failed.
+    fn sent(target: &str, sizes: &[usize], line: &[&str]) -> (Result<()>, serde_json::Value, Duration) {
+        let dir = std::env::temp_dir().join(format!("siglake-loadgen-{}", uuid::Uuid::now_v7().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (payloads, out) = (dir.join("requests.otlp"), dir.join("record.jsonl"));
+        let mut writer = crate::payload_file::PayloadWriter::create(&payloads, Encoding::Identity).unwrap();
+        for size in sizes {
+            writer.write(&vec![7u8; *size], ROWS, *size as u32).unwrap();
+        }
+        writer.finish().unwrap();
+        let mut words: Vec<String> = ["loadgen", "--connections", "2", "--client-threads", "1", "--target", target].iter().map(|word| word.to_string()).collect();
+        words.extend(["--payloads".to_string(), payloads.display().to_string(), "--out".to_string(), out.display().to_string()]);
+        words.extend(line.iter().map(|word| word.to_string()));
+        let args = Line::parse_from(words).args;
+        let (ended, end) = std::sync::mpsc::channel();
+        let began = Instant::now();
+        std::thread::spawn(move || ended.send(run_loadgen(args)));
+        let how = end.recv_timeout(Duration::from_secs(30)).expect("the sender had not ended in half a minute");
+        let took = began.elapsed();
+        let record = std::fs::read_to_string(&out).ok().and_then(|text| text.lines().last().map(|line| serde_json::from_str(line).unwrap())).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        (how, record, took)
+    }
+
+    /// A server begins the merges of a table gone quiet some time after its
+    /// last commit. A sender that waits for the merges returns after them,
+    /// not at the commit, where no merge is under way yet.
+    #[test]
+    fn the_wait_for_the_merges_outlasts_a_merge_that_begins_after_the_commit() {
+        let (target, fake) = fake(TAKES_ALL);
+        let (how, record, took) = sent(&target, &[64; 8], &["--wait-committed", "--wait-merged"]);
+        how.expect("a load whose table came to rest");
+        let (quiet, merge) = (TAKES_ALL.quiet.as_secs_f64(), TAKES_ALL.merge.unwrap().as_secs_f64());
+        assert!(took.as_secs_f64() >= quiet + merge, "returned after {took:?}, before the merge had ended");
+        assert_eq!((fake.stats().merges, fake.stats().merges_in_flight), (1, 0));
+        let seconds = |name: &str| record[name].as_f64().unwrap_or_else(|| panic!("{name} in {record}"));
+        assert_eq!((record["rows"].as_u64(), record["committed"].as_bool(), record["settled"].as_bool(), record["merges_while_waiting"].as_u64()), (Some(80), Some(true), Some(true), Some(1)));
+        // The table was at rest when the merge was in it, which is the
+        // server's wait and the merge after the commit; the sender knew it
+        // a little later. What 1.0.0 called merged is the commit.
+        assert!(seconds("settled_seconds") >= seconds("committed_seconds") + quiet + merge - 0.2, "{record}");
+        assert!(seconds("settle_wait_seconds") >= quiet + merge && seconds("merged_seconds") < seconds("committed_seconds") + quiet, "{record}");
+        assert_eq!(record["server_merges"].as_u64(), Some(1));
+        // With --wait-merged alone the commit is waited for all the same.
+        let (how, record, took) = sent(&target, &[64; 8], &["--wait-merged"]);
+        how.expect("a load whose table came to rest");
+        assert!(took.as_secs_f64() >= quiet + merge && record["committed_seconds"].is_f64(), "{took:?} {record}");
+    }
+
+    /// A wait that runs out says so: in the record, and by how the command
+    /// ends.
+    #[test]
+    fn a_wait_that_runs_out_fails_and_the_record_says_which() {
+        // A merge that never ends.
+        let (target, _) = fake(Plan { quiet: Duration::from_millis(100), merge: None, ..TAKES_ALL });
+        let (how, record, took) = sent(&target, &[64; 8], &["--wait-committed", "--wait-merged", "--wait-merged-secs", "1.5"]);
+        let why = format!("{:#}", how.expect_err("a table that did not come to rest"));
+        assert!(why.contains("had not left the table at rest 1.5 s after the commit") && why.contains("1 merges under way"), "{why}");
+        assert!(took >= Duration::from_millis(1500) && took < Duration::from_secs(10), "{took:?}");
+        assert_eq!((record["rows"].as_u64(), record["committed"].as_bool(), record["settled"].as_bool()), (Some(80), Some(true), Some(false)));
+        assert!(record["settled_seconds"].is_null() && record["settle_wait_seconds"].as_f64().unwrap() >= 1.5, "{record}");
+        // Rows that are never committed.
+        let (target, _) = fake(Plan { commits: false, ..TAKES_ALL });
+        let (how, record, took) = sent(&target, &[64; 8], &["--wait-committed", "--wait-merged", "--wait-committed-secs", "0.5"]);
+        let why = format!("{:#}", how.expect_err("rows that were not committed"));
+        assert!(why.contains("were not all committed 0.5 s after the last of them") && why.contains("has committed 0 of them") && why.contains("the merges were not waited for"), "{why}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!((record["rows"].as_u64(), record["committed"].as_bool(), record["settled"].as_bool()), (Some(80), Some(false), Some(false)));
+        assert!(record["committed_seconds"].is_null() && record["settle_wait_seconds"].is_null(), "{record}");
+    }
+
+    /// A request the server refuses is counted, said with the server's
+    /// status and words, and not sent again: over gRPC as over HTTP.
+    #[test]
+    fn a_request_the_server_refuses_is_counted_and_said_and_not_sent_again() {
+        for (how_sent, said) in [(Some("--grpc"), "gRPC status 8 RESOURCE_EXHAUSTED: request body too large"), (None, "413 Payload Too Large: request body too large")] {
+            let (target, fake) = fake(Plan { limit: 100, ..TAKES_ALL });
+            let line: Vec<&str> = how_sent.into_iter().collect();
+            let (how, record, _) = sent(&target, &[50, 300, 300, 50, 300, 300], &line);
+            let why = format!("{:#}", how.expect_err("a load with requests refused"));
+            assert!(why.contains(&format!("the server refused 4 requests (4 of them: {said})")), "{why}");
+            assert_eq!(fake.refused.load(Relaxed), 4, "each refused request is sent once");
+            assert_eq!((record["rows"].as_u64(), record["requests"].as_u64(), record["errors"].as_u64(), record["refused"].as_u64()), (Some(20), Some(2), Some(4), Some(4)), "{record}");
+            assert_eq!(record["refusals"], serde_json::json!([{"said": said, "requests": 4}]));
+            assert!(record.get("all_refused").is_none(), "{record}");
+        }
+    }
+
+    /// A sender whose every request is refused ends, and does not send for
+    /// as long as it was told to.
+    #[test]
+    fn a_sender_whose_every_request_is_refused_ends() {
+        for how_sent in [Some("--grpc"), None] {
+            let (target, fake) = fake(Plan { limit: 100, ..TAKES_ALL });
+            let line: Vec<&str> = how_sent.into_iter().chain(["--seconds", "20", "--wait-committed", "--wait-merged"]).collect();
+            let (how, record, took) = sent(&target, &[300; 8], &line);
+            let why = format!("{:#}", how.expect_err("a load of which nothing was taken"));
+            assert!(why.contains("it refused 8 one after another and took none between, so the sender stopped"), "{why}");
+            assert!(took < Duration::from_secs(10), "{took:?}");
+            // Eight in a row, and at the most one more that each connection had on its way.
+            assert!((8..=10).contains(&fake.refused.load(Relaxed)), "{} refused", fake.refused.load(Relaxed));
+            assert_eq!((record["rows"].as_u64(), record["all_refused"].as_bool(), record["refused"].as_u64() >= Some(8)), (Some(0), Some(true), true), "{record}");
+            // Nothing was taken: there are no merges to wait for.
+            assert!(record["settled"].is_null() && record["settle_wait_seconds"].is_null() && took < TAKES_ALL.quiet, "{took:?} {record}");
+        }
+    }
+
+    #[test]
+    fn the_kinds_of_refusal_are_said_once_each_and_not_without_end() {
+        let refusals = Refusals::default();
+        assert!(refusals.count("413 Payload Too Large: request body too large"));
+        assert!(!refusals.count("413 Payload Too Large: request body too large"));
+        assert!(refusals.count("400 Bad Request: the body is not an export request"));
+        for kind in 0..40 {
+            refusals.count(&format!("400 Bad Request: wrong at {kind}"));
+        }
+        let kinds = refusals.kinds();
+        assert_eq!((kinds.len(), kinds[0].requests, kinds.last().unwrap().said.as_str(), kinds.iter().map(|kind| kind.requests).sum::<u64>()), (REFUSAL_KINDS + 1, 2, OTHER_REFUSALS, 43));
+        // One line, of a length: a body may be a page.
+        assert_eq!(refusal("400 Bad Request", " not\n an export  request "), "400 Bad Request: not an export request");
+        assert_eq!(refusal("gRPC status 16 UNAUTHENTICATED", ""), "gRPC status 16 UNAUTHENTICATED");
+        assert_eq!(refusal("400 Bad Request", &"x".repeat(900)).len(), "400 Bad Request: ".len() + 200);
+        assert_eq!(percent_decoded(b"request body too large"), "request body too large");
+        assert_eq!(percent_decoded(b"50%25 of it%0Aleft%"), "50% of it\nleft%");
+    }
+
+    /// RESOURCE_EXHAUSTED is sent again only where the server says it may be.
+    #[test]
+    fn only_a_retry_info_says_that_a_request_may_be_sent_again() {
+        // A google.rpc.Status with one detail: a RetryInfo, and a QuotaFailure.
+        assert!(says_retry(b"CAgSBGZ1bGwaLgoodHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLlJldHJ5SW5mbxICCAE="));
+        assert!(!says_retry(b"CAgSBGZ1bGwaLwopdHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLlF1b3RhRmFpbHVyZRICCAE"));
+        assert!(!says_retry(b""));
+    }
+
+    /// How long a rest has to last goes by the server's own waits.
+    #[test]
+    fn a_table_is_at_rest_once_the_servers_own_waits_have_passed() {
+        let (secs, margin) = (Duration::from_secs, REST_MARGIN);
+        // A server on its defaults, as it says them: thirty seconds quiet, a look every five.
+        assert_eq!(holds(Some(30_000), 5000, false), (secs(40) + margin, secs(10) + margin));
+        // One that does not say its quiet wait is taken to have the default, and one that says zero has none.
+        assert_eq!(holds(None, 0, false), (secs(40) + margin, secs(10) + margin));
+        assert_eq!(holds(Some(0), 5000, false), (secs(10) + margin, secs(10) + margin));
+        assert_eq!(holds(Some(120_000), 1000, false).0, secs(122) + margin);
+        // After a merge that failed, as long as the server may wait before it begins another.
+        assert_eq!(holds(Some(30_000), 5000, true).1, secs(10) + margin + crate::merger::AFTER_FAILURES_MOST);
+        // And what says that merges are owed.
+        let owed = |change: fn(&mut Snapshot)| {
+            let mut stats = Snapshot::default();
+            change(&mut stats);
+            Merges::of(&stats).owed()
+        };
+        assert!(!owed(|_| ()) && !owed(|stats| stats.merges = 3));
+        assert!(owed(|stats| stats.merges_in_flight = 1) && owed(|stats| stats.old_merges_in_flight = 1) && owed(|stats| stats.old_rows_waiting = 1) && owed(|stats| stats.merge_rows_under_way = 1));
     }
 }

@@ -2,6 +2,51 @@
 
 ## 1.0.1, not yet released
 
+- **`siglake loadgen --wait-merged` waits for the merges.** A server
+  begins the merges of a table gone quiet thirty seconds after its last
+  commit (`--merge-quiet-secs`). 1.0.0's sender returned as soon as it saw
+  no merge under way, which after a load is the moment of the commit,
+  before those merges had begun; and when merges were under way for
+  fifteen minutes it stopped waiting, said so in one line, and ended as a
+  command that succeeded. Whoever stopped the server when the sender
+  returned was left a table that had not been merged. The sender now
+  returns once the server's `/stats` has shown no merge under way and none
+  waiting, with no rows committed for longer than the server's quiet wait
+  and no merge ended for two commit intervals and five seconds; a server
+  says its quiet wait in `/stats` (`merge_quiet_ms`, and
+  `siglake_merge_quiet_ms` in `/metrics`), and one that does not is taken
+  to have the default. It waits an hour at the most where it waited
+  fifteen minutes (`--wait-merged-secs`), and `--wait-committed` ten
+  minutes as before (`--wait-committed-secs`). A wait that runs out is
+  said on standard error and in the record (`settled` or `committed` is
+  false), and the command fails; 1.0.0 ended as a success after either.
+  `--wait-merged` without `--wait-committed`, which waited for nothing,
+  waits for the commit first, and a sender asked to wait whose server does
+  not answer `/stats` says so before it sends anything. In the record
+  `merged_seconds` is what it was, the merges that were due while the load
+  ran; `settled_seconds`, `settle_wait_seconds` and `merges_while_waiting`
+  are new, and the record's counts of the server's merges are of the table
+  at rest. A load sent with `--wait-merged` takes some 45 seconds longer
+  than it did, on a server's defaults, and as much longer as the merges
+  take.
+- **`siglake loadgen` says what the server refuses, and fails.** Over gRPC
+  1.0.0's sender took `RESOURCE_EXHAUSTED`, which is what a server answers
+  a message over its limit (`--max-grpc-message-mb`), for "send again": it
+  sent the same messages again and again without end, counted no error,
+  printed `sent 0 rows/s ... errors 0` every second and wrote no record,
+  while the server counted each refusal (`rejected`). Over HTTP it counted
+  the refusal (413), said the first of all, and ended as a command that
+  succeeded. A refused request is now counted (`errors`, and `refused`
+  with each status and the server's words in `refusals`), said once for
+  each kind of answer, and not sent again, over gRPC as over HTTP. A
+  sender that has a whole round of its file refused with nothing taken
+  between, or a thousand requests of a longer file, stops there. A load
+  in which a request was refused or never answered, or a connection was
+  lost, ends as a command that failed, after its record is written.
+  `RESOURCE_EXHAUSTED` is sent again only where the answer holds a
+  `RetryInfo`, as OTLP has it. The server is as it was: it tells the
+  sender why in the answer and counts the refusal, and writes no line of
+  its log for a refusal of any kind.
 - **With tokens, an ingest server's `/metrics` names workspaces and tables
   only to a token for every workspace.** The series labelled by workspace
   and table (`siglake_table_requests`, `_records_in`, `_bytes_in`,

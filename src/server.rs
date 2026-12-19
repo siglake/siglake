@@ -1736,7 +1736,7 @@ impl Lane {
     }
 }
 
-type RespBody = BoxBody<Bytes, Infallible>;
+pub(crate) type RespBody = BoxBody<Bytes, Infallible>;
 
 fn respond(status: StatusCode, content_type: &'static str, body: impl Into<Bytes>) -> Response<RespBody> {
     let mut resp = Response::new(Full::new(body.into()).boxed());
@@ -1767,7 +1767,7 @@ fn for_now(status: StatusCode) -> bool {
 }
 
 /// What a request that is not taken is answered over HTTP.
-fn refused(status: StatusCode, why: &'static str) -> Response<RespBody> {
+pub(crate) fn refused(status: StatusCode, why: &'static str) -> Response<RespBody> {
     let mut resp = text(status, why);
     if for_now(status) {
         resp.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
@@ -1804,7 +1804,7 @@ fn is_json(content_type: &str) -> bool {
 /// UNAVAILABLE, whichever of the two it is over HTTP: that is the status
 /// OTLP has a sender try again on, where RESOURCE_EXHAUSTED is tried again
 /// only when the answer says that it may be.
-fn grpc_status(status: StatusCode) -> u32 {
+pub(crate) fn grpc_status(status: StatusCode) -> u32 {
     match status {
         StatusCode::SERVICE_UNAVAILABLE | StatusCode::TOO_MANY_REQUESTS => 14, // UNAVAILABLE
         StatusCode::PAYLOAD_TOO_LARGE => 8,                                    // RESOURCE_EXHAUSTED
@@ -2067,7 +2067,7 @@ async fn ingest_http(req: Request<Incoming>, shard: &Shard, sender: &Sender, sig
     Ok(respond(StatusCode::OK, "application/x-protobuf", said))
 }
 
-fn grpc_response(status: u32, message: &'static str) -> Response<RespBody> {
+pub(crate) fn grpc_response(status: u32, message: &'static str) -> Response<RespBody> {
     grpc_answer(status, message, &[])
 }
 

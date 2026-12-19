@@ -316,7 +316,9 @@ once: see "Requests sent again".
 
 Over gRPC the same are `INVALID_ARGUMENT`, `UNAUTHENTICATED`,
 `PERMISSION_DENIED`, `NOT_FOUND`, `RESOURCE_EXHAUSTED`, `UNIMPLEMENTED` and,
-for 429 and 503 alike, `UNAVAILABLE`. A server whose memory for requests is all taken lets the
+for 429 and 503 alike, `UNAVAILABLE`. A request that is refused is told
+why in the answer and counted (`siglake_rejected`); the server writes no
+line of its log for it, whatever the reason. A server whose memory for requests is all taken lets the
 request wait, for four seconds at the most (`--max-wait-secs`): a busy
 server has room again in well under one.
 
@@ -803,6 +805,15 @@ does not take a reader out for one asker's question.
   the places a process's tables share. A number that stays above nothing
   says there are too few compactors. `siglake_folds`, `siglake_fold_rows` and
   `siglake_fold_files` count late rows folded into their days.
+  `siglake_merges_in_flight` and `siglake_old_merges_in_flight` are the
+  merges under way. A server's table is at rest, its files no longer
+  changing, when those and `siglake_old_rows_waiting` are nothing and
+  stay so: a server begins the merges of what a quiet table has waiting
+  only once it has had no rows to commit for `--merge-quiet-secs` (30;
+  `siglake_merge_quiet_ms` says what a server has), at the next of its
+  looks at the table, which come a commit interval apart, and after a
+  merge has ended it looks once more. Whoever stops a server to read the
+  table it leaves waits for that, not for the last commit.
 - **Query**: `siglake_query_questions_under_way`, and beside it
   `siglake_query_questions_out_of_time`, `_out_of_memory`, `_refused` and
   `_failed`, `siglake_query_questions_memory_bytes`, and the histogram
