@@ -651,9 +651,12 @@ answers that changed has its entry below.
   parts are sent fewer at once, two at the least, so what a merge holds of
   rows stays within the 160 MiB it was for sources of up to 117 GiB, and is
   64 MiB and four parts past that: 310 MiB for sources of 300 GiB, 903 MiB
-  for 1 TiB, 2.1 GiB at the most. A merge of sources under 78.125 GiB is
-  sent as it was. Not mended by this: a merged file is still bounded by its
-  rows alone ("Not in it yet").
+  for 1 TiB, 2.1 GiB at the most. What a merge was counted to hold left out
+  a part: the one its sender had taken from the writer while there was no
+  room to send it, 16 MiB then. A part is now taken once there is room, and
+  a merge holds what is said here. A merge of sources under 78.125 GiB is
+  sent in the parts it was. Not mended by this: a merged file is still
+  bounded by its rows alone ("Not in it yet").
 
   Measured, one run: the merge that had failed, made of the same three files
   by a compactor with this change, sent its file of 207.8 GiB in 5,001 parts

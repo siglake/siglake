@@ -1706,14 +1706,20 @@ impl Write for PartSink {
 
 /// Send the parts of an object to the store as they come, `uploads` at
 /// once. The object is not there until what this returns is finished.
+///
+/// A part is taken from where it waits only once there is room to send
+/// it. Taken before, it was a part held here beside the one waiting, the
+/// one being filled and those on their way: one more than a merge is
+/// counted to hold ([`Streaming::held_bytes`]).
 async fn put_parts(store: &Store, key: &StorePath, mut parts: mpsc::Receiver<Bytes>, part_bytes: usize, uploads: usize) -> Result<WriteMultipart> {
     let upload = store.store.put_multipart(key).await?;
     let mut writer = WriteMultipart::new_with_chunk_size(upload, part_bytes);
-    while let Some(part) = parts.recv().await {
+    loop {
         if let Err(err) = writer.wait_for_capacity(uploads).await {
             let _ = writer.abort().await;
             return Err(err.into());
         }
+        let Some(part) = parts.recv().await else { break };
         writer.put(part);
     }
     Ok(writer)
@@ -5998,12 +6004,14 @@ mod tests {
         inner: Arc<dyn object_store::ObjectStore>,
         ended: Arc<std::sync::Mutex<Vec<(String, u64, usize, bool)>>>,
         refused: Arc<std::sync::atomic::AtomicU64>,
+        /// While this says false no part lands: each stays on its way.
+        open: Arc<tokio::sync::watch::Sender<bool>>,
     }
 
     impl Parted {
         /// `store` with its objects behind such a store, and that store.
         fn over(store: &Store) -> (Store, Arc<Parted>) {
-            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default() });
+            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0) });
             (Store { store: parted.clone(), ..store.clone() }, parted)
         }
 
@@ -6035,7 +6043,7 @@ mod tests {
 
         async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             let upload = self.inner.put_multipart_opts(location, opts).await?;
-            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone() }))
+            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone() }))
         }
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
@@ -6067,6 +6075,7 @@ mod tests {
         largest: usize,
         ended: Arc<std::sync::Mutex<Vec<(String, u64, usize, bool)>>>,
         refused: Arc<std::sync::atomic::AtomicU64>,
+        open: Arc<tokio::sync::watch::Sender<bool>>,
     }
 
     #[async_trait::async_trait]
@@ -6079,7 +6088,11 @@ mod tests {
             }
             self.parts += 1;
             self.largest = self.largest.max(data.content_length());
-            self.upload.put_part(data)
+            let (part, mut open) = (self.upload.put_part(data), self.open.subscribe());
+            Box::pin(async move {
+                let _ = open.wait_for(|open| *open).await;
+                part.await
+            })
         }
 
         async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
@@ -6298,6 +6311,52 @@ mod tests {
             for kept in [&merged.file.path, &index.path] {
                 std::fs::remove_file(kept.strip_prefix("file://").unwrap()).unwrap();
             }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What a merge holds of the parts of an upload is what it is counted
+    /// to hold ([`Streaming::held_bytes`]): the part being filled, the one
+    /// waiting, and those on their way. With a store that lets no part
+    /// land, the writer fills that many and no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_holds_the_parts_it_is_counted_to_hold() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let dir = std::env::temp_dir().join(format!("siglake-merge-held-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let (store, parted) = Parted::over(&Store::open(&spec, "us-west-2").unwrap().unwrap());
+        for uploads in [1usize, 2, 4] {
+            parted.open.send_replace(false);
+            let (part_bytes, all) = (1000usize, 12u64);
+            let (to, parts) = mpsc::channel::<Bytes>(1);
+            // The parts the writer has filled: handed on, or being handed.
+            let filled = Arc::new(AtomicU64::new(0));
+            let of_writer = filled.clone();
+            let writer = std::thread::spawn(move || -> std::io::Result<()> {
+                let mut sink = PartSink::new(part_bytes, to, Default::default());
+                for _ in 0..all {
+                    of_writer.fetch_add(1, Relaxed);
+                    sink.write_all(&vec![7u8; part_bytes])?;
+                }
+                sink.finish()
+            });
+            let key = store.key(&format!("data/held-{uploads}.bin"));
+            let held = async {
+                // Until the writer can go no further, and a while more.
+                let began = Instant::now();
+                while filled.load(Relaxed) < uploads as u64 + 2 && began.elapsed() < std::time::Duration::from_secs(20) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let held = filled.load(Relaxed);
+                parted.open.send_replace(true);
+                held
+            };
+            let (sent, held) = tokio::join!(put_parts(&store, &key, parts, part_bytes, uploads), held);
+            assert_eq!(held, uploads as u64 + 2, "{uploads} parts at once");
+            sent.unwrap().finish().await.unwrap();
+            writer.join().unwrap().unwrap();
+            assert_eq!(parted.ended().0, [(all, part_bytes, true)]);
         }
         std::fs::remove_dir_all(&dir).ok();
     }
