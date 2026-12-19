@@ -2426,7 +2426,14 @@ impl Table {
         let held: usize = self.state.manifests.iter().zip(&groups).filter(|(m, _)| !is_gathered(&m.path)).map(|(_, files)| files.len()).sum();
         if held > self.list_max {
             // No list of this version: none of an earlier one may stand in its name, which is made to say so.
-            let _ = self.store.unwrite(&current_list_key(&self.store), Version { of: self.state.version, table: self.uuid(), read: list_version, has: table_has }).await;
+            let said = self.store.unwrite(&current_list_key(&self.store), Version { of: self.state.version, table: self.uuid(), read: list_version, has: table_has }).await;
+            // Where the name is deleted, there or not, nothing is said of
+            // it, as in 1.0.0. Where it is written, a failure is said as
+            // a list's is: that of a write which was waited for
+            // (`SIGLAKE_GCS_REWRITES=wait`) too, which was only counted.
+            if let (Err(err), true) = (said, self.store.again.is_some()) {
+                eprintln!("the name of the file list was not made to say that version {} has none: {err:#}", self.state.version);
+            }
             return Ok(0);
         }
         let store = &self.store;

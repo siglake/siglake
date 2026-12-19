@@ -152,17 +152,21 @@
   a later version of its table. So among siglake's own programs neither
   name goes from a version to an earlier one whichever of two writers'
   writes lands last; a table made anew where another stood begins them
-  again. A version with no file list, of a table past 200,000 files,
-  has the list's name written with no bytes and the word on the object
+  again. A version with no file list, of a table with more than
+  200,000 files outside its gathered manifests, has the list's name
+  written with no bytes and the word on the object
   that it holds nothing, where S3 and a directory have the name
   deleted: the store takes a name away on no condition, and a delete
   could take a later list with it. Readers take that for no list, never
-  for a table of no files, and none older than 1.0.1 can meet it,
-  `gs://` being new in this release. Both names
+  for a table of no files, and none older than 1.0.1 meets it by
+  `gs://`, which is new in this release; a 1.0.0 program that reaches
+  the bucket by its S3-compatible endpoint says in a line that the
+  list cannot be read and goes by the hint. Both names
   were read ten times a second through nine runs of two writers, and
   neither went back. A name that takes no write for a minute is said to
-  be behind and counted, a program that ends waits ten seconds for
-  what it has put off and says what it leaves, and `/stats` and
+  be behind and counted, a program that ends waits once, ten seconds
+  at the most, for what it has put off and says what it leaves, and
+  `/stats` and
   `/metrics` count all of it (`rewrites_*`). In S3 and in a
   directory the two names are written as in 1.0.0, where nothing puts
   two writers' writes of them in order. Deletes go one object a

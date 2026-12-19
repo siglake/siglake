@@ -454,8 +454,9 @@ const REWRITE_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 
 /// For how long a write that the store did not take is sent again, at the
 /// pace, counted from the first go at the name that failed with none that
 /// succeeded since: then it is given up, and the name is behind until a
-/// later commit's write is taken. That is said and counted then, and again
-/// after each such time for as long as it lasts. A later write asked for
+/// later commit's write is taken. That is said and counted when a go at the
+/// name has just failed or a write that failed is given up, and no sooner
+/// after the last saying than such a time again. A later write asked for
 /// meanwhile is sent once, at the pace, and does not begin the time again.
 const REWRITE_OWED_FOR: Duration = Duration::from_secs(if cfg!(test) { 12 } else { 60 });
 

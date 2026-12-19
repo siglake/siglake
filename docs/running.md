@@ -1348,15 +1348,19 @@ What the store does otherwise than S3, and what is done about it:
   seconds, whichever is more: so a write is owed for seventy seconds at
   the most.
 
-  A program about to end waits for the writes it has put off, ten
-  seconds at the most, and a server that closes a table waits so for
-  that table's. A compactor that leaves one table for the next does
-  not wait: what it has put off goes on being sent while it works, and
-  it waits for all of it when it ends. What is still owed then is said
-  on standard error, the name and the version, and counted
-  (`rewrites_left`). The
-  programs that commit and end wait so too, `make-table`,
-  `make-workspace` and `retention` among them. A program that is killed
+  A program about to end waits for the writes it has put off, once and
+  ten seconds at the most, and a server that closes a table waits so
+  for that table's. Before it waits, a close asks the store what the
+  list's name holds, unless a write of its own of the newest version
+  is still on its way there; it waits for no write in asking, and what
+  it then writes again is put off with the rest and waited for in the
+  one wait. A compactor that leaves one table for the next does not
+  wait: what it has put off goes on being sent while it works, and it
+  waits for all of it when it ends. What is still owed then is said on
+  standard error, the name and the version, and counted
+  (`rewrites_left`). The programs that commit and end wait so too,
+  once each: `upkeep`, `file-list`, `make-table`, `make-workspace` and
+  `retention` among them. A program that is killed
   waits for nothing, and its names are behind until the next commit.
   `/stats` and `/metrics` have these counts, a process's own since its
   start: `rewrites_put_off`, `rewrites_sent_again`,
@@ -1393,8 +1397,10 @@ What the store does otherwise than S3, and what is done about it:
   the names again at its own first version.
 
   **A version with no file list** is one of a table that has come to
-  hold more than 200,000 files, for which none is written. In S3 and in
-  a directory the list's name is then deleted. Here it is not: the
+  hold more than 200,000 files outside its gathered manifests, for
+  which none is written: the files of a gathered manifest are listed
+  beside it and do not count. In S3 and in a directory the list's name
+  is then deleted. Here it is not: the
   store takes a name away on no condition, so a delete could take a
   later version's list with it, and a name that is not there says
   nothing of the version it is not there as of, to keep an earlier
@@ -1405,12 +1411,18 @@ What the store does otherwise than S3, and what is done about it:
   table). No bytes, because nothing that reads a list can make one of
   them. siglake's readers take a list of no bytes as they take a name
   that is not there, and read the table by its hint or its catalog:
-  never as a table of no files. No reader older than 1.0.1 meets one,
-  `gs://` being new in 1.0.1. A later version that has a list again
-  writes it over that. A table that is closed, and `upkeep`, see that
-  the name holds the newest version's list or says there is none, and
-  where they find otherwise ask what is there before they write it
-  again. (Deletes were tried for pace, and the store refused none: of
+  never as a table of no files. No reader older than 1.0.1 meets one
+  by `gs://`, which is new in 1.0.1. A 1.0.0 program that reaches the
+  bucket by the store's S3-compatible endpoint can: by its source,
+  which was read for this and not run so, it cannot make a list of no
+  bytes, says in a line on standard error that the file list under
+  the name cannot be read, and reads the table from its hint, as it
+  does wherever the list there cannot be read. A later version that
+  has a list again writes it over that. A table that is closed, and
+  `upkeep`, see that the name holds the newest version's list or says
+  there is none, and where they find otherwise ask what is there
+  before they write it again, and the hint with it. (Deletes were
+  tried for pace, and the store refused none: of
   one absent name 60 in 0.7 seconds; of one name made and deleted turn
   about 30 in 2.2 seconds, 21 of them of a name that was there, the
   store having refused the other 9 writes; and 12 sent at once after
@@ -1494,9 +1506,13 @@ What the store does otherwise than S3, and what is done about it:
     catalog the hint, said the version it had made.
 
   **In S3 and in a directory** the two names are written as any object
-  is, as 1.0.0 writes them, and nothing puts two writers' writes of a
-  name in order: one of an earlier version that lands after one of a
-  later leaves the name at the earlier until a commit writes it again.
+  is, as 1.0.0 writes them, and a close and `upkeep` see to them as
+  1.0.0 does: where the list's name does not hold the newest version's
+  list they write it and the hint again, which for a table with more
+  files than a list is written for, whose name is not there, is every
+  time. Nothing puts two writers' writes of a name in order: one of an
+  earlier version that lands after one of a later leaves the name at
+  the earlier until a commit, a close or `upkeep` writes it again.
   siglake's own readers and writers look past what the names say, as
   above. A program that takes the hint's word for the newest version
   reads the version it names: a whole version of the table, and an
