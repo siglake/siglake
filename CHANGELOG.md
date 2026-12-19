@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.2, not yet released
+
+### Changed
+
+- **A count by two columns that the index answers takes a fifth to a quarter
+  less time.** Rows of one value of the second column come in runs that
+  share a value of the first. The step for each row was a call, and each
+  run's end a look-up in the table of pairs; a row is now a comparison and
+  an addition, a run that ends is set down in a small table of the first
+  column's values, and the pairs are looked up once for each value of the
+  second column. On ten billion rows of logs in 357 files, asked of a reader
+  just started and asked again, the count by severity and service took 5.8
+  and 6.0 s and takes 4.5 and 4.6 s (63 processor-seconds to 43), the same
+  count within ten days 1.4 and 1.0 s and takes 1.0 and 0.8 s, and the same
+  count behind a filter 3.6 and 3.5 s and takes 3.4 and 3.3 s, each with
+  the same rows. Nothing more is read or held.
+
 ## 1.0.1, 20 December 2026
 
 What 1.0.0's notes planned for 1.0.1, and what was found and mended on the

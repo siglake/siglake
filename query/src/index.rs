@@ -1642,14 +1642,24 @@ impl Indexes {
                     rows_read += u64::from(entry.rows);
                 }
                 let mut pairs: HashMap<(u16, u32), u64> = HashMap::new();
+                // Of one term of the second column: its rows by the value of
+                // the first they hold, and the values met. A row that holds
+                // none has the last place.
+                let mut by_first = vec![0u64; value_names[0].len() + 1];
+                let mut met: Vec<u16> = Vec::new();
                 for (id, g, b, entry) in &value_terms[1] {
-                    // Rows come in runs of one value of the first column.
+                    // Rows come in runs of one value of the first column. A
+                    // row costs a comparison and a step of the count: a run
+                    // is set down when it ends, out of line, and the pairs
+                    // are looked up once a term and not once a run. (Looked
+                    // up at each run's end, the step was a call a row and
+                    // half of the time a count by two columns took.)
                     let (mut last, mut run) = (NONE, 0u64);
-                    let mut count = |row: u32| {
+                    let count = |row: u32| {
                         let of_first = first[row as usize];
                         if of_first != last {
                             if run > 0 {
-                                *pairs.entry((last, *id)).or_default() += run;
+                                run_ended(&mut by_first, &mut met, last, run);
                             }
                             (last, run) = (of_first, 0);
                         }
@@ -1657,11 +1667,15 @@ impl Indexes {
                     };
                     let rows = fetch.rows(&groups[*g], *g, *b, entry)?;
                     match &chosen {
-                        Some(chosen) => rows.for_each_in(&chosen.words, &mut count)?,
-                        None => rows.for_each(&mut count)?,
+                        Some(chosen) => rows.for_each_in(&chosen.words, count)?,
+                        None => rows.for_each(count)?,
                     }
                     if run > 0 {
-                        *pairs.entry((last, *id)).or_default() += run;
+                        run_ended(&mut by_first, &mut met, last, run);
+                    }
+                    for of_first in met.drain(..) {
+                        let at = usize::from(of_first).min(by_first.len() - 1);
+                        *pairs.entry((of_first, *id)).or_default() += std::mem::take(&mut by_first[at]);
                     }
                     rows_read += u64::from(entry.rows);
                 }
@@ -1694,6 +1708,19 @@ impl Indexes {
         });
         Ok((chosen.map_or(Matched::Count(u64::from(n_rows)), Matched::Rows), counts))
     }
+}
+
+/// Set down a run of `run` rows, one at least, that hold the value
+/// `of_first` of a first column: `by_first` counts the rows of each value,
+/// with a last place for the rows that hold none, and `met` lists the values
+/// counted since it was emptied.
+#[inline(never)]
+fn run_ended(by_first: &mut [u64], met: &mut Vec<u16>, of_first: u16, run: u64) {
+    let at = usize::from(of_first).min(by_first.len() - 1);
+    if by_first[at] == 0 {
+        met.push(of_first);
+    }
+    by_first[at] += run;
 }
 
 /// One word of a phrase in one row group: its entry, what its rows are read
@@ -1944,6 +1971,26 @@ impl Fetch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_that_ends_is_set_down_by_the_first_columns_value() {
+        // Three values of a first column, and the last place for rows that
+        // hold none of them.
+        const NONE: u16 = u16::MAX;
+        let (mut by_first, mut met) = (vec![0u64; 4], Vec::new());
+        for (of_first, run) in [(2, 5), (0, 1), (2, 7), (NONE, 3), (0, 4), (NONE, 1)] {
+            run_ended(&mut by_first, &mut met, of_first, run);
+        }
+        // Each value met is listed once, in the order met, with its rows
+        // of every run; a value with no run is not listed.
+        assert_eq!(met, [2, 0, NONE]);
+        assert_eq!(by_first, [5, 0, 12, 4]);
+        // Taken as the count takes them, a term's rows are all accounted
+        // for and the places are left empty for the next term.
+        let taken: Vec<(u16, u64)> = met.drain(..).map(|of_first| (of_first, std::mem::take(&mut by_first[usize::from(of_first).min(3)]))).collect();
+        assert_eq!(taken, [(2, 12), (0, 5), (NONE, 4)]);
+        assert_eq!(by_first, [0, 0, 0, 0]);
+    }
 
     #[test]
     fn bitmaps_combine_and_list_their_runs() {
