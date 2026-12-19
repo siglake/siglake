@@ -2487,13 +2487,28 @@ impl Table {
     /// before there was such a list has none. Says whether it wrote.
     pub async fn republish(&mut self) -> Result<bool> {
         let key = current_list_key(&self.store);
+        if self.store.again.is_none() {
+            // In S3 and in a directory, as it has been done since 1.0.0:
+            // the same requests, the same answer, and what the writing
+            // cannot do said and not passed on. A table with more files
+            // than a list is written for has no such name there, and has
+            // its hint written again each time, which another writer's
+            // may have come after.
+            let current = get(&self.store, &key).await?;
+            if current.and_then(|bytes| FileList::decode(&bytes).ok()).is_some_and(|list| readable(list.format) && list.version == self.state.version) {
+                return Ok(false);
+            }
+            self.publish().await;
+            return Ok(true);
+        }
         let current = get(&self.store, &key).await?;
         let as_it_should_be = match &current {
             Some(bytes) if !no_list(bytes) => FileList::decode(bytes).ok().is_some_and(|list| readable(list.format) && list.version == self.state.version),
-            // It says there is none, or is not there where a version with
-            // none has its name taken away: so it should be, if this
-            // version has none.
-            _ => (current.is_some() || self.store.again.is_none()) && self.list_holds().await? > self.list_max,
+            // It says there is none: so it should, if this version has
+            // none. Where the files cannot be counted the name is written
+            // again, which counts them itself and says what fails.
+            Some(_) => self.list_holds().await.is_ok_and(|held| held > self.list_max),
+            None => false,
         };
         if as_it_should_be {
             return Ok(false);
@@ -4180,6 +4195,77 @@ mod tests {
             crate::sink::rewrites_settled().await;
             let (read, by_hint) = read_snapshot_first(&plain, shape).await.unwrap().unwrap();
             assert_eq!((read.version, read.files.len(), read.listed, by_hint), (6, 5, true, false));
+        });
+    }
+
+    /// In S3 and in a directory a close does with the list's name what
+    /// 1.0.0 does. A table with more files than a list is written for
+    /// has no such name there: the close finds none, writes the hint
+    /// again, which another writer's may have come after, and says that
+    /// it wrote. And a manifest that cannot be read does not fail it:
+    /// what the writing could not do is said, and the close goes on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_close_in_a_directory_does_with_the_names_as_it_did_in_the_first_release() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        assert!(store.again.is_none());
+        let key = current_list_key(&store);
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.lists_up_to(1);
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        assert!(get(&store, &key).await.unwrap().is_none());
+        assert_eq!(read_hint(&store).await.unwrap(), Some(2));
+        // Another writer's hint came after this one's, of the version before.
+        write_hint(&store, 1, None).await;
+        assert_eq!(read_hint(&store).await.unwrap(), Some(1));
+        assert!(table.republish().await.unwrap());
+        assert_eq!(read_hint(&store).await.unwrap(), Some(2));
+        assert!(get(&store, &key).await.unwrap().is_none());
+        // The same of a table whose manifest cannot be read.
+        let mut opened = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        opened.lists_up_to(1);
+        let manifest = opened.manifests()[0].path.clone();
+        let at = match manifest.strip_prefix("file://") {
+            Some(path) => std::path::PathBuf::from(path),
+            None => dir.join(&manifest),
+        };
+        std::fs::remove_file(&at).unwrap();
+        write_hint(&store, 1, None).await;
+        assert!(opened.republish().await.unwrap());
+        assert_eq!(read_hint(&store).await.unwrap(), Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where the list's name is written as Google Cloud Storage's is, and
+    /// says that its version has no list, a close counts the table's
+    /// files to know whether that is so. Where they cannot be counted
+    /// the name is written again and the close goes on: it does not fail.
+    #[test]
+    fn a_close_that_cannot_count_the_files_writes_the_names_again() {
+        use futures_util::TryStreamExt;
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let over: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            let store = Store::putting_off(over.clone());
+            let plain = Store { again: None, ..store.clone() };
+            let key = current_list_key(&plain);
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            table.lists_up_to(0);
+            table.append(&[file(1)], None).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            assert!(get(&plain, &key).await.unwrap().is_some_and(|bytes| no_list(&bytes)));
+            assert!(!table.republish().await.unwrap());
+            let mut opened = Table::open(Store::putting_off(over.clone()), TableOptions::default()).await.unwrap().unwrap();
+            opened.lists_up_to(0);
+            let manifest = opened.manifests()[0].path.clone();
+            let every: Vec<object_store::path::Path> = over.list(None).map_ok(|object| object.location).try_collect().await.unwrap();
+            let at = every.iter().find(|at| manifest.ends_with(at.as_ref())).expect("the manifest's object");
+            over.delete(at).await.unwrap();
+            assert!(opened.republish().await.unwrap());
+            crate::sink::rewrites_settled().await;
+            assert!(get(&plain, &key).await.unwrap().is_some_and(|bytes| no_list(&bytes)));
+            assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
         });
     }
 
