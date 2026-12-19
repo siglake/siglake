@@ -344,6 +344,16 @@ fn told(why: &Unanswered) -> (StatusCode, &'static str) {
 
 /// What a question without an answer is sent: one the catalog was away for
 /// or the store failed is told when to ask again, as one too many is.
+/// The reply when the task a request's work was given to ended without
+/// its result, as one that panicked does: what it says of itself is the
+/// panic's own words, which go to the reader's log, and the asker is told
+/// in the reader's ([`crate::TASK_ENDED`]), as of a part of a question's
+/// work that ended so.
+fn task_ended(err: impl std::fmt::Display) -> Response<Body> {
+    eprintln!("a request's work ended without its result, by a fault of the reader's own: {err}");
+    unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", crate::TASK_ENDED)
+}
+
 fn not_answered(why: Unanswered) -> Response<Body> {
     let (status, kind) = told(&why);
     let mut response = unanswered(status, kind, &why);
@@ -981,7 +991,7 @@ where
                 _ => None,
             };
             match endpoint.begin(async move { engine.listed(of.as_deref()).await }).await {
-                Err(err) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
+                Err(err) => task_ended(err),
                 Ok(Ok(tables)) => {
                     let tables: Vec<_> = tables.iter().map(|table| json!({"name": table.name, "workspace": table.workspace, "table": table.table})).collect();
                     reply(StatusCode::OK, "application/json", json!({"tables": tables}).to_string())
@@ -1064,7 +1074,7 @@ where
                         }
                         not_answered(why)
                     }
-                    Ok(Err(err)) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
+                    Ok(Err(err)) => task_ended(err),
                     Err(_) => unanswered(StatusCode::GATEWAY_TIMEOUT, "time", "the plan was given up, as long as it might take"),
                 });
             }
@@ -1124,7 +1134,7 @@ where
                     served.count(&why);
                     not_answered(why)
                 }
-                Err(err) => unanswered(StatusCode::INTERNAL_SERVER_ERROR, "failed", err),
+                Err(err) => task_ended(err),
             }
         }
         _ => unanswered(StatusCode::NOT_FOUND, "request", "not found"),
@@ -2268,6 +2278,27 @@ mod tests {
         let metrics = over_the_wire(at, get("/metrics"));
         assert!(metrics.contains("siglake_query_questions_out_of_time 1\n") && metrics.contains("siglake_query_questions 2\n") && metrics.contains("siglake_query_questions_failed 1\n"), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fault_in_a_requests_own_work_is_told_in_the_readers_words() {
+        let endpoint = endpoint(Limits::default());
+        let question = r#"{"query": "select 7 as seven"}"#;
+        endpoint.engine.faults.store(true, Relaxed);
+        // The tables there are, a plan, and an answer given whole: each is work of a task of its own.
+        let asked = [
+            ("/api/v1/tables", sent(&endpoint, Request::get("/api/v1/tables"), "").await),
+            ("/api/v1/explain", sent(&endpoint, Request::post("/api/v1/explain"), question).await),
+            ("/api/v1/sql", sent(&endpoint, Request::post("/api/v1/sql"), question).await),
+        ];
+        for (path, (status, reply)) in asked {
+            let said: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{path}: {reply}"));
+            assert_eq!((status, said["kind"].as_str(), said["error"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, Some("failed"), Some(crate::TASK_ENDED)), "{path}: {reply}");
+            assert!(!reply.contains("made for a test") && !reply.contains("/the/readers"), "{path}: {reply}");
+        }
+        // And the reader answers on.
+        endpoint.engine.faults.store(false, Relaxed);
+        assert_eq!(sent(&endpoint, Request::post("/api/v1/sql"), question).await.0, StatusCode::OK);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -794,6 +794,10 @@ pub struct Engine {
     /// of no workspace its asker may not ask of.
     #[cfg(test)]
     pub(crate) plan_unread: std::sync::atomic::AtomicBool,
+    /// For a test of what is told of a fault of the reader's own: what is
+    /// asked of the reader panics as its work begins.
+    #[cfg(test)]
+    pub(crate) faults: std::sync::atomic::AtomicBool,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -997,7 +1001,7 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default() })
+        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default() })
     }
 
     /// Let go of what is held of index files and footers until it is within
@@ -1308,6 +1312,8 @@ impl Engine {
     /// each time, so a table made a moment ago is among them, and no table
     /// is read for it.
     pub async fn listed(&self, of: Option<&[String]>) -> std::result::Result<Vec<Listed>, Unanswered> {
+        #[cfg(test)]
+        self.fault();
         let may = |workspace: &str| of.is_none_or(|of| of.iter().any(|named| named == workspace));
         let mut listed = Vec::new();
         if may(siglake::server::DEFAULT_WORKSPACE) {
@@ -1593,6 +1599,8 @@ impl Engine {
     /// a workspace not among them is refused as the question would be
     /// ([`Within::workspaces`]).
     pub async fn explained(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
+        #[cfg(test)]
+        self.fault();
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
         let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
@@ -1605,8 +1613,17 @@ impl Engine {
         self.run_within(sql, Within::default()).await.map_err(Unanswered::said)
     }
 
+    #[cfg(test)]
+    fn fault(&self) {
+        if self.faults.load(std::sync::atomic::Ordering::Relaxed) {
+            panic!("a fault made for a test, with words of its own: /the/readers/own/path");
+        }
+    }
+
     /// The answer to `sql` within what a question may take, or why there is none.
     pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
+        #[cfg(test)]
+        self.fault();
         match within.time {
             // Letting the question go ends the reading for it; what it has
             // asked of a file's index by then is answered and kept or let go.
