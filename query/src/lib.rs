@@ -1873,6 +1873,8 @@ impl Engine {
         let started = begun.started;
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         begun.loaded = started.elapsed();
+        // What this question holds of the scans' room, whichever of its scans holds it.
+        let share: Arc<parquet_io::Share> = Arc::default();
         let (columns, batches, truncated) = loop {
             let mut scanned = Vec::new();
             let answer = async {
@@ -1882,7 +1884,7 @@ impl Engine {
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 // What the plan's steps hold is counted to the question.
                 let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
-                let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
+                let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
                 let planned = started.elapsed();
                 let (batches, truncated) = gathered(plan, task, rows).await.map_err(Unanswered::of)?;
                 Ok::<_, Unanswered>((columns, batches, truncated, framed, planned))
@@ -1941,6 +1943,8 @@ impl Engine {
             let started = begun.started;
             self.load_named(sql).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
+            // What this question holds of the scans' room, whichever of its scans holds it.
+            let share: Arc<parquet_io::Share> = Arc::default();
             let (columns, plan, task) = loop {
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
@@ -1948,7 +1952,7 @@ impl Engine {
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
                 let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
-                let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
+                let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
                 begun.planned = started.elapsed();
                 // The look for a later version of a table read for the
                 // first time is waited for before any row is given: a row

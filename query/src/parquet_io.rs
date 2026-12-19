@@ -380,10 +380,31 @@ const ROW_LEAST: u64 = 8;
 /// about a column of a table of 500 million rows held 2 GiB, and
 /// forty-eight such questions at once ended a reader that had 8 GiB. So a
 /// row group is read when there is room for what reading it holds
-/// ([`held_reading`]) and waits its turn until then, first come first read.
+/// ([`held_reading`]) and waits its turn until then.
 /// Nothing is given up for want of room: a question with many row groups to
 /// read reads fewer of them at once while others are reading, and the time
 /// it waits is its own.
+///
+/// Whose turn it is goes by question ([`Share`]): of the row groups that
+/// wait, the next to be read is one of the question that holds the least
+/// room, and of that question's the one that came first. So a question's
+/// row group waits behind one row group of another question at the most,
+/// and not behind all that the other has waiting: a search of long text
+/// that reads two thousand row groups by a hundred streams has a hundred
+/// waiting at any time, and in one line a question about one row group
+/// waited for them all, six seconds on a machine of sixteen processors
+/// where it takes a tenth of one alone. The row group whose turn it is
+/// waits for the room it needs and none passes it meanwhile, so one that
+/// needs much is not kept waiting by many that need little. A question
+/// alone is read as it came, as before, and the questions that read at
+/// once hold as much of the room as one another.
+///
+/// A question that holds much is passed by every question that holds less,
+/// and questions enough that each hold little could pass it for ever. So a
+/// question whose row group has waited [`PASSED_OVER`] with none of its
+/// row groups given room meanwhile has the next turn whatever it holds,
+/// the one passed over the longest first: it is given a row group in each
+/// such while at the least.
 ///
 /// A stream reads one row group at a time and takes room once for each, so
 /// none waits for room while it holds some. The scans' streams are in no
@@ -401,7 +422,7 @@ const ROW_LEAST: u64 = 8;
 /// its room, so that those that waited for room are held to it as well.
 #[derive(Debug)]
 pub struct ScanRoom {
-    gate: Arc<tokio::sync::Semaphore>,
+    line: Mutex<Line>,
     /// In pieces.
     most: u32,
     held: AtomicU64,
@@ -430,13 +451,136 @@ pub struct ScanRoom {
 struct Taken {
     room: Arc<ScanRoom>,
     pieces: u32,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    share: Arc<Share>,
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
         self.room.held.fetch_sub(u64::from(self.pieces), Relaxed);
         self.room.reading.fetch_sub(1, Relaxed);
+        self.room.line.lock().expect("room").give_back(self.pieces, &self.share);
+    }
+}
+
+/// How long a question with a row group waiting may be given no room
+/// before the next turn is its own, whatever it holds ([`ScanRoom`]).
+const PASSED_OVER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What one question holds of the room, by which the row groups that wait
+/// take their turns ([`ScanRoom`]). Every scan of a question's plan has the
+/// question's ([`Share::of_the_plan`]).
+#[derive(Debug, Default)]
+pub struct Share {
+    /// In pieces. Changed with the room's line held.
+    held: AtomicU64,
+    /// When it was last given room, in the room's time ([`Line::now`]).
+    given: AtomicU64,
+}
+
+tokio::task_local! {
+    /// The share of the question whose plan this task is making.
+    pub static PLANNED_FOR: Arc<Share>;
+}
+
+impl Share {
+    /// The share of the question whose plan is being made by this task,
+    /// which its scans are made in; a scan made for no question has one of
+    /// its own.
+    pub fn of_the_plan() -> Arc<Share> {
+        PLANNED_FOR.try_with(Arc::clone).unwrap_or_default()
+    }
+}
+
+/// The room that is free and the row groups that wait for some.
+#[derive(Debug)]
+struct Line {
+    /// In pieces.
+    free: u32,
+    /// As they came, each with the number it came with.
+    waiting: Vec<Waits>,
+    came: u64,
+    /// What the room's time is counted from.
+    began: Instant,
+}
+
+#[derive(Debug)]
+struct Waits {
+    came: u64,
+    /// When, in the room's time.
+    since: u64,
+    pieces: u32,
+    share: Arc<Share>,
+    go: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Line {
+    /// The room's time: milliseconds since it was made, and never 0.
+    fn now(&self) -> u64 {
+        self.began.elapsed().as_millis() as u64 + 1
+    }
+
+    /// Give room to those whose turn it is, while there is room for them:
+    /// first one of a question passed over too long ([`PASSED_OVER`]), the
+    /// longest first; then the one whose question holds the least, and of
+    /// a question's the one that came first. One that does not fit waits,
+    /// and none passes it.
+    fn turns(&mut self) {
+        loop {
+            let now = self.now();
+            let turn = |waits: &Waits| {
+                // Since it was last given room, or since this one came.
+                let passed_since = waits.share.given.load(Relaxed).max(waits.since);
+                match now.saturating_sub(passed_since) > PASSED_OVER.as_millis() as u64 {
+                    true => (0, passed_since, waits.came),
+                    false => (1, waits.share.held.load(Relaxed), waits.came),
+                }
+            };
+            let Some(at) = (0..self.waiting.len()).min_by_key(|&at| turn(&self.waiting[at])) else { return };
+            if self.waiting[at].pieces > self.free {
+                return;
+            }
+            let next = self.waiting.remove(at);
+            self.free -= next.pieces;
+            next.share.held.fetch_add(u64::from(next.pieces), Relaxed);
+            next.share.given.store(now, Relaxed);
+            // One that has stopped waiting gives it back ([`Waiting`]).
+            let _ = next.go.send(());
+        }
+    }
+
+    fn give_back(&mut self, pieces: u32, share: &Share) {
+        self.free += pieces;
+        share.held.fetch_sub(u64::from(pieces), Relaxed);
+        self.turns();
+    }
+}
+
+/// A row group in the room's line, or with room it has not yet been given
+/// to read with: one that stops waiting leaves the line, or gives back
+/// what it was given meanwhile.
+struct Waiting<'a> {
+    room: &'a ScanRoom,
+    came: u64,
+    pieces: u32,
+    share: &'a Arc<Share>,
+    /// The room is the row group's own ([`Taken`]).
+    taken: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.taken {
+            return;
+        }
+        let mut line = self.room.line.lock().expect("room");
+        match line.waiting.iter().position(|waits| waits.came == self.came) {
+            // It may have been the one none might pass.
+            Some(at) => {
+                line.waiting.remove(at);
+                line.turns();
+            }
+            None => line.give_back(self.pieces, self.share),
+        }
     }
 }
 
@@ -452,7 +596,7 @@ impl ScanRoom {
     pub fn watching(bytes: usize, high: u64, memory: fn() -> u64) -> Arc<ScanRoom> {
         let most = (bytes as u64 / ROOM_PIECE).clamp(1, u64::from(u32::MAX)) as u32;
         Arc::new(ScanRoom {
-            gate: Arc::new(tokio::sync::Semaphore::new(most as usize)),
+            line: Mutex::new(Line { free: most, waiting: Vec::new(), came: 0, began: Instant::now() }),
             most,
             held: AtomicU64::new(0),
             held_most: AtomicU64::new(0),
@@ -516,27 +660,37 @@ impl ScanRoom {
         self.held_most.load(Relaxed) * ROOM_PIECE
     }
 
-    /// Wait for room for `bytes` and take it. What needs more than all the
-    /// room there is takes all of it, and is read alone.
-    async fn take(self: &Arc<Self>, bytes: u64) -> Taken {
+    /// Wait for room for `bytes` and take it, for a row group of the
+    /// question whose share of the room `share` is. What needs more than
+    /// all the room there is takes all of it, and is read alone.
+    async fn take(self: &Arc<Self>, bytes: u64, share: &Arc<Share>) -> Taken {
         let pieces = bytes.div_ceil(ROOM_PIECE).clamp(1, u64::from(self.most)) as u32;
-        let permit = match self.gate.clone().try_acquire_many_owned(pieces) {
-            Ok(permit) => permit,
-            Err(_) => {
-                let began = Instant::now();
-                self.waits.fetch_add(1, Relaxed);
-                let permit = self.gate.clone().acquire_many_owned(pieces).await.expect("the room is never closed");
-                self.wait_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-                permit
-            }
+        // It joins the line, and has its room at once if its turn is now.
+        let (came, mut go) = {
+            let mut line = self.line.lock().expect("room");
+            let (came, since, (go, told)) = (line.came, line.now(), tokio::sync::oneshot::channel());
+            line.came += 1;
+            line.waiting.push(Waits { came, since, pieces, share: share.clone(), go });
+            line.turns();
+            (came, told)
         };
+        let mut waiting = Waiting { room: self, came, pieces, share, taken: false };
+        if go.try_recv().is_err() {
+            let began = Instant::now();
+            self.waits.fetch_add(1, Relaxed);
+            // It is told when it has its room, and its place in the line
+            // is not let go of before that.
+            let _ = (&mut go).await;
+            self.wait_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        }
         // Nothing waits between the row group being counted among those
         // read and `Taken`, which takes it out of the count again: one
         // that stops waiting here is in no count.
         self.eased().await;
         let held = self.held.fetch_add(u64::from(pieces), Relaxed) + u64::from(pieces);
         self.held_most.fetch_max(held, Relaxed);
-        Taken { room: self.clone(), pieces, _permit: permit }
+        waiting.taken = true;
+        Taken { room: self.clone(), pieces, share: share.clone() }
     }
 }
 
@@ -577,17 +731,21 @@ pub struct Factory {
     footers: Arc<Footers>,
     room: Option<Arc<ScanRoom>>,
     columns: Option<Arc<HashSet<String>>>,
+    /// What the question the scan is of holds of the room.
+    share: Arc<Share>,
 }
 
 impl Factory {
     pub fn new(store: Arc<dyn ObjectStore>, footers: Arc<Footers>) -> Self {
-        Factory { store, footers, room: None, columns: None }
+        Factory { store, footers, room: None, columns: None, share: Arc::default() }
     }
 
     /// The same, reading a row group when `room` has room for what reading
-    /// `columns` of it holds: every column when there is no list.
+    /// `columns` of it holds: every column when there is no list. Its row
+    /// groups take their turns as those of the question whose plan is
+    /// being made ([`Share::of_the_plan`]).
     pub fn waiting_for(self, room: Option<Arc<ScanRoom>>, columns: Option<HashSet<String>>) -> Self {
-        Factory { room, columns: columns.map(Arc::new), ..self }
+        Factory { room, columns: columns.map(Arc::new), share: Share::of_the_plan(), ..self }
     }
 }
 
@@ -601,6 +759,7 @@ impl ParquetFileReaderFactory for Factory {
     ) -> datafusion::error::Result<Box<dyn AsyncFileReader + Send>> {
         let admission = self.room.as_ref().map(|room| Admission {
             room: room.clone(),
+            share: self.share.clone(),
             columns: self.columns.clone(),
             reads: file.extension::<ParquetAccessPlan>().map(|plan| {
                 let read = plan.inner().iter().enumerate().filter_map(|(row_group, access)| match access {
@@ -634,6 +793,7 @@ struct Reader {
 /// let go.
 struct Admission {
     room: Arc<ScanRoom>,
+    share: Arc<Share>,
     columns: Option<Arc<HashSet<String>>>,
     /// The row groups it reads, each with how many of its rows where they
     /// are chosen. `None`: all of them, whole.
@@ -658,7 +818,7 @@ impl Reader {
             Some(reads) => reads.iter().map(|&(row_group, chosen)| held_reading(&footer, row_group, chosen, columns)).max(),
             None => (0..footer.num_row_groups()).map(|row_group| held_reading(&footer, row_group, None, columns)).max(),
         };
-        admission.taken = Some(admission.room.take(most.unwrap_or(0)).await);
+        admission.taken = Some(admission.room.take(most.unwrap_or(0), &admission.share).await);
         Ok(())
     }
 
@@ -865,23 +1025,158 @@ mod tests {
         assert!(whole.asked().is_empty());
     }
 
+    /// The room a row group that waited is given: one left waiting fails
+    /// its test and does not hold it up.
+    async fn in_turn(waiting: tokio::task::JoinHandle<Taken>) -> Taken {
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await.expect("room for the row group whose turn it is").unwrap()
+    }
+
+    /// Told by its waits: how many row groups have begun to wait.
+    async fn waits(room: &ScanRoom, many: u64) {
+        while room.waits.load(Relaxed) < many {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_row_groups_that_wait_for_room_take_turns_by_question() {
+        let a_while = std::time::Duration::from_millis(20);
+        let room = ScanRoom::of(64 << 10);
+        let (long, short): (Arc<Share>, Arc<Share>) = Default::default();
+        let waiting = |bytes: u64, share: &Arc<Share>| {
+            let (room, share) = (room.clone(), share.clone());
+            tokio::spawn(async move { room.take(bytes, &share).await })
+        };
+        // A question with many row groups to read holds what there is room
+        // for, and three more of its row groups wait.
+        let first = room.take(40 << 10, &long).await;
+        let more = [waiting(40 << 10, &long), waiting(40 << 10, &long), waiting(40 << 10, &long)];
+        waits(&room, 3).await;
+        // Another question's row group, which there is room for, is read
+        // at once: it does not stand behind the three.
+        let one = tokio::time::timeout(a_while, room.take(16 << 10, &short)).await.expect("a turn for the question that holds nothing");
+        assert_eq!((room.held(), room.waits.load(Relaxed)), (56 << 10, 3));
+        // Its next has the next turn, for it still holds the less, and
+        // waits for room: 8 KiB are free.
+        let next = waiting(16 << 10, &short);
+        waits(&room, 4).await;
+        // The first question's row group ends. It holds nothing now, so
+        // the turn is its own, and its row groups go as they came.
+        drop(first);
+        let [second, third, fourth] = more;
+        let second = in_turn(second).await;
+        tokio::time::sleep(a_while).await;
+        assert!(!next.is_finished() && !third.is_finished());
+        assert_eq!(room.held(), 56 << 10);
+        // The other's ends, and the turn is the other's again.
+        drop(one);
+        let next = in_turn(next).await;
+        drop(second);
+        let third = in_turn(third).await;
+        tokio::time::sleep(a_while).await;
+        assert!(!fourth.is_finished());
+        drop((next, third));
+        drop(in_turn(fourth).await);
+        assert_eq!((room.held(), room.held_most()), (0, 56 << 10));
+        assert_eq!((long.held.load(Relaxed), short.held.load(Relaxed), room.line.lock().unwrap().free), (0, 0, 16));
+    }
+
+    #[tokio::test]
+    async fn a_question_passed_over_too_long_has_the_next_turn_whatever_it_holds() {
+        let room = ScanRoom::of(64 << 10);
+        let long: Arc<Share> = Arc::default();
+        let waiting = |bytes: u64, share: &Arc<Share>| {
+            let (room, share) = (room.clone(), share.clone());
+            tokio::spawn(async move { room.take(bytes, &share).await })
+        };
+        // A question that holds most of the room waits for more, and other
+        // questions come one after another, each holding nothing.
+        let held = [room.take(24 << 10, &long).await, room.take(24 << 10, &long).await];
+        let before = room.take(8 << 10, &Arc::default()).await;
+        let passed = waiting(16 << 10, &long);
+        waits(&room, 1).await;
+        let first = waiting(16 << 10, &Arc::default());
+        waits(&room, 2).await;
+        // Room for one row group: the turn is that of the question that holds nothing.
+        drop(before);
+        let first = in_turn(first).await;
+        assert!(!passed.is_finished());
+        // And it would be the next such question's, were the one that
+        // holds much not passed over for as long as a question may be.
+        tokio::time::sleep(PASSED_OVER + std::time::Duration::from_millis(50)).await;
+        let second = waiting(16 << 10, &Arc::default());
+        waits(&room, 3).await;
+        drop(first);
+        let passed = in_turn(passed).await;
+        assert!(!second.is_finished());
+        assert_eq!((long.held.load(Relaxed), room.line.lock().unwrap().free), (16, 0));
+        // Given room, it is passed again by those that hold less.
+        let again = waiting(16 << 10, &long);
+        waits(&room, 4).await;
+        drop(passed);
+        let second = in_turn(second).await;
+        assert!(!again.is_finished());
+        drop((held, second));
+        drop(in_turn(again).await);
+        assert_eq!(room.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_row_group_that_stops_waiting_leaves_the_line_to_the_next() {
+        let room = ScanRoom::of(64 << 10);
+        let (one, other): (Arc<Share>, Arc<Share>) = Default::default();
+        let held = room.take(40 << 10, &other).await;
+        // The one whose turn it is needs more than is free, and one of the
+        // question that holds more waits behind it.
+        let first = tokio::spawn({
+            let (room, one) = (room.clone(), one.clone());
+            async move { room.take(40 << 10, &one).await }
+        });
+        waits(&room, 1).await;
+        let behind = tokio::spawn({
+            let (room, other) = (room.clone(), other.clone());
+            async move { room.take(16 << 10, &other).await }
+        });
+        waits(&room, 2).await;
+        assert!(!behind.is_finished());
+        // The first is let go of, as a question that is given up is: the
+        // one behind it is read.
+        first.abort();
+        let behind = in_turn(behind).await;
+        assert_eq!((room.held(), one.held.load(Relaxed)), (56 << 10, 0));
+        // One given its room and let go of before it knew gives it back.
+        drop((held, behind));
+        let all = room.take(64 << 10, &one).await;
+        let given = tokio::spawn({
+            let (room, other) = (room.clone(), other.clone());
+            async move { room.take(64 << 10, &other).await }
+        });
+        waits(&room, 3).await;
+        drop(all);
+        assert_eq!(other.held.load(Relaxed), 16);
+        given.abort();
+        assert!(given.await.is_err());
+        let line = room.line.lock().unwrap();
+        assert_eq!((line.free, line.waiting.len(), other.held.load(Relaxed), room.held()), (16, 0, 0, 0));
+    }
+
     #[tokio::test]
     async fn room_for_a_row_group_is_waited_for_and_given_back() {
         let room = ScanRoom::of(64 << 10);
         assert_eq!((room.most(), room.held(), room.held_most()), (64 << 10, 0, 0));
-        let first = room.take(40 << 10).await;
+        let first = room.take(40 << 10, &Arc::default()).await;
         assert_eq!((room.held(), room.waits.load(Relaxed)), (40 << 10, 0));
         // No room for as much again while the first is held: it waits, and
         // one that stops waiting has taken nothing.
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), room.take(40 << 10)).await.is_err());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), room.take(40 << 10, &Arc::default())).await.is_err());
         assert_eq!((room.held(), room.waits.load(Relaxed)), (40 << 10, 1));
         // What fits beside it does not wait.
-        let beside = room.take(20 << 10).await;
+        let beside = room.take(20 << 10, &Arc::default()).await;
         assert_eq!((room.held(), room.waits.load(Relaxed)), (60 << 10, 1));
         // One that waits is given the room when it is given back.
         let waiting = tokio::spawn({
             let room = room.clone();
-            async move { room.take(40 << 10).await }
+            async move { room.take(40 << 10, &Arc::default()).await }
         });
         while room.waits.load(Relaxed) < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -894,10 +1189,10 @@ mod tests {
         assert_eq!(room.held(), 0);
         // What needs more than all the room takes all of it, and what
         // needs none takes a piece.
-        let all = room.take(1 << 30).await;
+        let all = room.take(1 << 30, &Arc::default()).await;
         assert_eq!(room.held(), room.most());
         drop(all);
-        let least = room.take(0).await;
+        let least = room.take(0, &Arc::default()).await;
         assert_eq!(room.held(), ROOM_PIECE);
         drop(least);
         assert_eq!((room.held(), room.held_most()), (0, 64 << 10));
@@ -914,16 +1209,16 @@ mod tests {
         assert_eq!(room.high(), 1000);
         // Past the mark with nothing being read: one goes on.
         HELD.store(2000, Relaxed);
-        let first = room.take(4 << 10).await;
+        let first = room.take(4 << 10, &Arc::default()).await;
         assert_eq!((room.held(), room.eased.load(Relaxed)), (4 << 10, 0));
         // A second waits, though there is room, and one that stops waiting
         // has taken nothing.
-        assert!(tokio::time::timeout(a_while, room.take(4 << 10)).await.is_err());
+        assert!(tokio::time::timeout(a_while, room.take(4 << 10, &Arc::default())).await.is_err());
         assert_eq!((room.held(), room.eased.load(Relaxed), room.waits.load(Relaxed)), (4 << 10, 1, 0));
         // It goes on when the process holds less,
         let waiting = tokio::spawn({
             let room = room.clone();
-            async move { room.take(4 << 10).await }
+            async move { room.take(4 << 10, &Arc::default()).await }
         });
         tokio::time::sleep(a_while).await;
         assert!(!waiting.is_finished());
@@ -936,7 +1231,7 @@ mod tests {
         tokio::time::sleep(crate::held::Memory::EVERY * 2).await;
         let waiting = tokio::spawn({
             let room = room.clone();
-            async move { room.take(4 << 10).await }
+            async move { room.take(4 << 10, &Arc::default()).await }
         });
         tokio::time::sleep(a_while).await;
         assert!(!waiting.is_finished());
@@ -947,7 +1242,7 @@ mod tests {
         drop(third);
         // With no mark, what the process holds is not asked.
         let unwatched = ScanRoom::of(64 << 10);
-        let (one, other) = (unwatched.take(4 << 10).await, unwatched.take(4 << 10).await);
+        let (one, other) = (unwatched.take(4 << 10, &Arc::default()).await, unwatched.take(4 << 10, &Arc::default()).await);
         assert_eq!((unwatched.held(), unwatched.eased.load(Relaxed)), (8 << 10, 0));
         drop((one, other));
     }
@@ -997,7 +1292,7 @@ mod tests {
             location: path.clone(),
             size: bytes.len() as u64,
             footers: footers.clone(),
-            admission: Some(Admission { room: room.clone(), columns: None, reads: Some(vec![(row_group, None)]), taken: None }),
+            admission: Some(Admission { room: room.clone(), share: Arc::default(), columns: None, reads: Some(vec![(row_group, None)]), taken: None }),
             asked: None,
         };
         let mut first = reader(0);
@@ -1018,7 +1313,7 @@ mod tests {
         assert_eq!(room.held(), 0);
         // A reader with no room to wait for reads at once.
         let mut free = Reader { store: store.clone(), location: path.clone(), size: bytes.len() as u64, footers: footers.clone(), admission: None, asked: None };
-        let held = room.take(1).await;
+        let held = room.take(1, &Arc::default()).await;
         assert_eq!(free.get_bytes(4..40).await.unwrap(), fetched[0]);
         drop(held);
     }
