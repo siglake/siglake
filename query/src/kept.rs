@@ -629,6 +629,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_that_cannot_be_asked_for_is_not_listed_beside_the_one_its_name_finds() {
+        let dir = scratch("listed-once");
+        let catalog = Catalog::memory();
+        // The catalog's default workspace has a `logs` of spans and an `other`; the reader is started with a `logs` of its own.
+        made(Some(&catalog), &dir, "default.logs", siglake::batch::Shape::Traces).await;
+        made(Some(&catalog), &dir, "default.other", siglake::batch::Shape::Otel).await;
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        let own = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), own)], &Options::default(), Some(catalog)).unwrap();
+        let names = |listed: Vec<crate::Listed>| listed.into_iter().map(|table| table.name).collect::<Vec<_>>();
+        assert_eq!(names(engine.listed(None).await.unwrap()), ["acme.logs", "default.other", "logs"]);
+        assert_eq!(names(engine.listed(Some(&["default".to_string()])).await.unwrap()), ["default.other", "logs"]);
+        assert_eq!(names(engine.listed(Some(&["acme".to_string()])).await.unwrap()), ["acme.logs"]);
+        // Each name listed is one a question may ask by, and `default.logs` is the reader's own: of logs, and not of spans.
+        engine.run("select severity_text from default.logs").await.unwrap();
+        engine.run("select severity_text from logs").await.unwrap();
+        engine.run("select count(*) from default.other").await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_refusal_of_memory_says_what_all_questions_hold_only_to_who_may_be_told_of_all() {
         // Questions may hold 2 MiB together: the held side of a join of two million numbers is more. On one
         // thread, so that the join's is the step refused: groups, a sort and rows passed between threads try

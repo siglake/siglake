@@ -1349,7 +1349,12 @@ impl Engine {
                     kept
                 }
             };
-            listed.extend(kept.into_iter().map(|table| Listed { name: table.to_string(), workspace: table.namespace, table: table.table }));
+            // A table the reader was started with is the one its name
+            // finds, alone or as `default.<name>`: the catalog's table of
+            // that name in the default workspace cannot be asked for here,
+            // and is not listed beside it.
+            let hidden = |table: &siglake::catalog::TableName| table.namespace == siglake::server::DEFAULT_WORKSPACE && self.started_with.contains(&table.table);
+            listed.extend(kept.into_iter().filter(|table| !hidden(table)).map(|table| Listed { name: table.to_string(), workspace: table.namespace, table: table.table }));
         }
         listed.sort_by(|a, b| a.name.cmp(&b.name));
         listed.dedup();
