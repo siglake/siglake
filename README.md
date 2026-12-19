@@ -21,7 +21,8 @@ ingest, compaction and query run and scale apart:
 The tables are plain Iceberg, with no Siglake process needed to read them:
 pyiceberg opens one by its name through the same catalog, DuckDB by
 `iceberg_scan` of its metadata file, and both are what the checks here count
-rows with.
+rows with. Spark 3.5.6 with Iceberg's runtime 1.9.2 opened a table of spans
+by its path and counted its rows and their attributes as DuckDB did.
 
 ## How fast
 

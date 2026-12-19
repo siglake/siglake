@@ -486,6 +486,68 @@ and earlier) is read as it is: its numbers and booleans are text in the map
 of the set's name, the three maps beside it are null, and `attribute()`
 reads it like any other.
 
+**Long values.** A map is one column of a data file, its values one after
+another: to read the name of the model a span called is to read the
+conversation the span carries beside it. So where long values are most of
+what a record's own attributes hold (`span_attributes`, `log_attributes`,
+`point_attributes`), a file keeps the entries with short values a second
+time, and a question that reads the map by keys alone, as
+`span_attributes['gen_ai.request.model']` or
+`attribute(span_attributes, 'gen_ai.request.model')` do, in what it
+selects, filters, groups, sorts or gives a window function such as
+`lead`, reads the short entries and nothing of the long values. A question
+that reads the map whole, or by a key that has a long value in the rows it
+reads, or by a key inside an aggregate over a window, reads the map as
+before, and the answers are the same either way. On a table of 518,900
+spans of agent runs with 33 billion characters of text in their
+attributes, the twelve of twenty questions that read attributes by key
+read 344 MiB of the store between them and took 2.9 s, each asked of a
+reader just started; of the same spans in files without the copy they
+read 40 GiB and took 46 s. The four that look for words in the text read
+the same either way.
+
+What a file holds for this is Siglake's own and may change in any
+release; no table's schema, manifest or column statistic says anything of
+it:
+
+- one more column, after the table's, named as the map with `_short`
+  (`span_attributes_short`): a map of strings holding, for each row, the
+  entries of the map whose values are no longer than 256 bytes. Its field
+  ids are those of the map plus 1,000,000,000, which no table has.
+- one entry in the file's footer, `siglake.short_attributes`: for each
+  row group, the keys under which it has a value longer than that, which
+  are the keys not answered from the copy there, or that the row group has
+  no copy.
+
+A file has the copy when some value of the map is longer than 256 bytes,
+the entries with shorter values are, keys and values together, at most a
+quarter of the map's bytes, and the long values are under at most 64 keys.
+Where that is not so, a file is written exactly as it was before: a table
+whose attributes are short has no file with the column, and its files are
+byte for byte what they were without this. The map itself is always
+stored whole. A merge copies most row groups as they are and writes the
+small ones again, put together. One it copies keeps what it had, a copy or
+none; to all the rows of one it writes again it applies the same rule,
+whatever files they came from. So rows that 1.0.0 wrote gain a copy where
+a merge writes their row group again, and are read from the map where it
+does not, which of long values is nearly all of them: a row group of long
+values is seldom a small one, and of the spans above as written without
+the copy and then merged, one row group of 71 gained it. A merged file
+may have the column and say nothing of it in its
+footer, where no row group of it has a copy: it is read as a file without
+one.
+`SIGLAKE_SHORT_ATTRIBUTES=off` in the environment of a server or a
+compactor has it make no copies; those that files already have are still
+merged and read.
+
+An engine that reads the table through Iceberg reads the table's columns
+by their ids and passes over this one. DuckDB 1.4.5 by `iceberg_scan`, and
+Spark 3.5.6 with Iceberg's runtime 1.9.2 given the table's path, read a
+table of spans that has it so: the table's 35 columns and none more, the
+same rows, attribute entries and characters as each other, and the same
+counts by `span_attributes['gen_ai.request.model']`. A data file read by
+itself as Parquet shows the column.
+
 ## Which tables there are
 
 `GET /api/v1/tables` lists the tables a question may name, in the order of

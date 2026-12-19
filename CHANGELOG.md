@@ -102,6 +102,43 @@
   1.0.0 called `siglake make-table` and `siglake make-workspace`, with the
   arguments they had and the same answers. The names of 1.0.0 are still
   taken in this release, and are in no help.
+- **A question about a short attribute no longer reads the long ones
+  beside it.** A map of attributes is one column of a data file, so the
+  name of the model a span called was read by reading the conversation the
+  span carries. Where long values (over 256 bytes) are most of what a
+  record's own attributes hold, a file now keeps the entries with short
+  values a second time, in a column of its own that is no column of the
+  table, and a question that reads the map by keys alone reads that.
+  On 518,900 spans of agent runs with 33 billion characters of text in
+  their attributes, the twelve of twenty questions that read attributes by
+  key, one of them through a window function, read 344 MiB of the store
+  between them and took 2.9 s, each asked of a reader just started, where
+  of files without the copy they read 40 GiB and took 46 s (and 42 GiB
+  and 368 s of the one file 1.0.0's merges made of such spans); all twenty
+  had the right answers every way. The table is 0.3 to 0.6% larger. A file
+  has the copy only where it pays
+  (some value long, the short entries at most a quarter of the map's
+  bytes, the long values under at most 64 keys); a table whose attributes
+  are short is written as it was (of the hard corpus, the 45 files both
+  wrote of the same records are the same bytes) and loads as fast (300
+  million rows six times each way: 3.92 and 3.95 million rows a second
+  acknowledged at the median, and the loads of each further apart than
+  that). A merge gives the copy to every row group it writes again,
+  whatever files its rows came from, and a row group it copies as it is
+  keeps what it had: rows written by 1.0.0 gain the copy where a merge
+  writes their row group again, and are read from the map where it does
+  not. Row groups of long values are seldom small enough to be written
+  again: of the spans above as written without the copy and then merged,
+  one row group of 71 gained it (996 rows of 518,900).
+  `SIGLAKE_SHORT_ATTRIBUTES=off` makes a server or a compactor write none.
+  The column and the footer entry that describes it are Siglake's own and
+  may change ([sql-endpoint.md](docs/sql-endpoint.md), "Long values");
+  engines that read the table through Iceberg do not see them (DuckDB
+  1.4.5 and Spark 3.5.6 with Iceberg 1.9.2 read such a table of spans:
+  the same rows and attributes, and no such column). **1.0.0's compactor
+  and `merge` refuse a file that has the copy** ("has a column the table
+  has not") and leave its rows unmerged: move compactors to 1.0.1 before,
+  or with, the servers.
 - **OTLP as JSON is rewritten as protobuf at twice the rate.** One
   processor takes 339 MiB of JSON a second where it took 164: a message is
   written in place after room left for its length, a key is found by a
