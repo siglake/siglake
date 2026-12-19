@@ -608,6 +608,15 @@
   every commit that follows until it is known to be gone, and its delete
   is tried again with each; a start that cannot make its own deletes last
   stops.
+- **What a start reads back of the log is synced before it is replayed.**
+  A server killed between writing a request to its log and syncing it
+  leaves the request in the file as memory holds it, not yet on the disk,
+  and its sender unanswered. The next start read it and committed its
+  rows; had the machine then lost power before what the request is
+  remembered by was kept, the request was on the disk nowhere, and sent
+  again it was taken a second time. A start now syncs each file of its
+  log before it replays any of it, and one that it cannot sync stops the
+  start.
 
 ## 1.0.0, 18 December 2026
 

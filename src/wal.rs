@@ -724,8 +724,8 @@ fn frames(data: &[u8]) -> impl Iterator<Item = Frame> + '_ {
 /// ([`record`]): its file is deleted and is not among them, once the keys
 /// its requests are remembered by are kept beside the log
 /// ([`crate::seen::keep`]), which the server that stopped had not done or
-/// the file would be gone. Returns the files to replay ([`read_segment`])
-/// and how many were let go so.
+/// the file would be gone. Returns the files to replay ([`read_segment`]),
+/// each synced, and how many were let go so.
 pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<PathBuf>, usize)> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if !wal_dir.exists() {
@@ -767,6 +767,17 @@ pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<Pat
     // one that a machine that stops showed again.
     if let Some(dir) = sync_dirs(&gone).into_iter().next() {
         bail!("sync {} after the files of committed segments were deleted from it", dir.display());
+    }
+    // What is replayed is committed, and nothing is committed that the log
+    // does not hold: a file whose writer was killed before its sync is read
+    // back from memory, and is synced here, with the directory that names
+    // it, before any of it is replayed. One that cannot be synced stops the
+    // start, as one that cannot be read does.
+    for path in &paths {
+        File::open(path).and_then(|file| file.sync_data()).with_context(|| format!("sync {}", path.display()))?;
+    }
+    if let Some(dir) = sync_dirs(&paths).into_iter().next() {
+        bail!("sync {} before its segments are replayed", dir.display());
     }
     Ok((paths, gone.len()))
 }
@@ -902,6 +913,29 @@ mod tests {
         let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("seen")).unwrap().map(|entry| entry.unwrap().path()).collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read(&kept[0]).unwrap(), vec![7; 16]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn what_a_start_reads_back_is_synced_before_it_is_replayed() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-synced-{}", uuid::Uuid::now_v7().simple()));
+        let shard = dir.join("shard-00");
+        std::fs::create_dir_all(&shard).unwrap();
+        // A segment's file as a server that was killed leaves it.
+        std::fs::write(shard.join("0000000000002-00000001.wal"), b"a frame, or the start of one").unwrap();
+        let (replay, gone) = left(&dir, &HashSet::new()).unwrap();
+        assert_eq!((replay.len(), gone), (1, 0));
+        // Each file is synced, and one that cannot be stops the start: a
+        // name that leads to what takes no sync, whoever runs this. Asked
+        // on Linux, which refuses a sync of the null device: what another
+        // system says to one is not known here.
+        #[cfg(target_os = "linux")]
+        {
+            let not_synced = shard.join("0000000000002-00000002.wal");
+            std::os::unix::fs::symlink("/dev/null", &not_synced).unwrap();
+            let err = format!("{:#}", left(&dir, &HashSet::new()).unwrap_err());
+            assert!(err.contains(&format!("sync {}", not_synced.display())), "{err}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
