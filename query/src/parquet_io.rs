@@ -1128,6 +1128,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_row_group_that_needs_all_the_room_has_it_though_others_keep_coming() {
+        let a_while = std::time::Duration::from_millis(20);
+        let room = ScanRoom::of(64 << 10);
+        let long: Arc<Share> = Arc::default();
+        let waiting = |bytes: u64, share: &Arc<Share>| {
+            let (room, share) = (room.clone(), share.clone());
+            tokio::spawn(async move { room.take(bytes, &share).await })
+        };
+        // A question holds some of the room and so does another, and a row
+        // group of the first needs more than all the room there is.
+        let (own, other) = (room.take(16 << 10, &long).await, room.take(16 << 10, &Arc::default()).await);
+        let all = waiting(1 << 30, &long);
+        waits(&room, 1).await;
+        // A question that holds nothing comes: there is room for it, and
+        // the turn is its own.
+        let came = tokio::time::timeout(a_while, room.take(16 << 10, &Arc::default())).await.expect("a turn for the question that holds nothing");
+        // Passed over for as long as a question may be, the one that needs
+        // all the room has the next turn, and what comes then waits behind
+        // it though there is room for it.
+        tokio::time::sleep(PASSED_OVER + std::time::Duration::from_millis(50)).await;
+        let behind = waiting(16 << 10, &Arc::default());
+        waits(&room, 2).await;
+        tokio::time::sleep(a_while).await;
+        assert!(!behind.is_finished() && !all.is_finished());
+        assert_eq!(room.line.lock().unwrap().free, 4);
+        // So what is held is given back with nothing new begun, and it has
+        // all the room when the last of it is.
+        drop((other, came));
+        tokio::time::sleep(a_while).await;
+        assert!(!all.is_finished() && !behind.is_finished());
+        drop(own);
+        let all = in_turn(all).await;
+        assert_eq!((room.held(), room.line.lock().unwrap().free), (room.most(), 0));
+        assert!(!behind.is_finished());
+        // Then the one behind it.
+        drop(all);
+        drop(in_turn(behind).await);
+        let line = room.line.lock().unwrap();
+        assert_eq!((room.held(), line.free, line.waiting.len(), long.held.load(Relaxed)), (0, 16, 0, 0));
+    }
+
+    #[tokio::test]
     async fn a_row_group_that_stops_waiting_leaves_the_line_to_the_next() {
         let room = ScanRoom::of(64 << 10);
         let (one, other): (Arc<Share>, Arc<Share>) = Default::default();
