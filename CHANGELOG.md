@@ -262,11 +262,13 @@
   were: 300 million lines of the hard test, loaded once and merged by
   1.0.0 and by this, come to the same 28 files of 606 row groups, every
   file byte for byte the same. A table that 1.0.0 has merged keeps the
-  row groups it was left with. **Not mended by this**: DuckDB reads a
-  table through its Iceberg metadata one data file to a thread, so its
-  read of every span of the merged table, one file of 3.5 GiB, takes 77
-  to 105 s whatever the file's row groups are, where it takes 6 s of the
-  file read by itself and 7 s of the 70 or so files before the merge.
+  row groups it was left with. **Not mended by this**: a merged table
+  of such spans is one data file, and as measured here DuckDB 1.4.5's
+  `iceberg_scan` of every span of it, one file of 3.5 GiB, took 77 to
+  105 s whatever the file's row groups were, where its `read_parquet` of
+  the same file took 6 s and its `iceberg_scan` of the 70 or so files
+  before the merge 7 s. A bound on a merged file's bytes would be the
+  mend, and is not in this release.
 
 ## 1.0.0, 18 December 2026
 

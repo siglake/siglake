@@ -88,10 +88,10 @@ struct Sizes {
     file_rows: usize,
     /// The bytes of a file's rows as they are held in memory
     /// ([`bytes_of`]) at which the file is full whatever its rows: what a
-    /// worker's batch is cut at (`--batch-mb`). A file is one row group and is held whole, and rows
-    /// that carry long values are that many bytes long before they are
-    /// `file_rows`: spans with what a model was asked and said are
-    /// 262,144 to 17 GiB.
+    /// worker's batch is cut at (`--batch-mb`). A file is one row group
+    /// and is held whole, and rows that carry long values are that many
+    /// bytes long before they are `file_rows`: of spans with what a model
+    /// was asked and said, 262,144 are 17 GiB.
     file_bytes: usize,
     /// Rows read at a time of a source.
     read_rows: usize,
