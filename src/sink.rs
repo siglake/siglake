@@ -1253,16 +1253,13 @@ impl Rewrites {
             again.put_off(store, key, asked, false);
             return Ok(());
         };
-        // This handle's own last writing is of this version or a later one: done with, unsent.
-        if known.holds(&asked) {
-            COUNTED.skipped.fetch_add(1, Relaxed);
-            return Ok(());
-        }
-        // Sent now: what waited and is no newer goes with it. Where a newer
+        // What waited and is no newer goes with this one. Where a newer
         // one waits, that is what the name is to hold, and this is not
         // sent before it: the newer is its task's to send, and a task is
         // made for it where it has none, the runtime of its own having
-        // ended under it.
+        // ended under it. That is looked for first, before this handle's
+        // word that the name holds what is asked: the one that waits is
+        // newer than that too.
         let newer_waits = match again.names.lock().expect("the names written again").get_mut(key) {
             Some(name) if name.waiting.as_ref().is_some_and(|waiting| waiting.asked.version.of > asked.version.of) => true,
             Some(name) => {
@@ -1274,6 +1271,11 @@ impl Rewrites {
         if newer_waits {
             drop(known);
             again.put_off(store, key, asked, false);
+            return Ok(());
+        }
+        // This handle's own last writing is of this version or a later one: done with, unsent.
+        if known.holds(&asked) {
+            COUNTED.skipped.fetch_add(1, Relaxed);
             return Ok(());
         }
         let mode = match &known.there {
@@ -3183,6 +3185,30 @@ mod tests {
         write(&store, &key, 1).await.unwrap();
         settling(async {}).await;
         assert_eq!(held(&over, &key).await, Some(1));
+    }
+
+    /// The same where the version asked for after is one this handle has
+    /// written already, and would send nothing for.
+    #[test]
+    fn what_waits_with_no_task_is_sent_when_a_version_already_written_is_asked() {
+        let _one = one_at_a_time().blocking_lock();
+        let over = memory();
+        let (store, key) = (handle(&told(&over)), hint());
+        let ended = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        ended.block_on(async {
+            write(&store, &key, 1).await.unwrap();
+            rewrites_settled().await;
+            write(&store, &key, 3).await.unwrap();
+        });
+        drop(ended);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            write(&store, &key, 1).await.unwrap();
+            rewrites_settled().await;
+        });
+        assert_eq!(runtime.block_on(held(&over, &key)), Some(3));
+        assert!(store.again.as_ref().unwrap().names.lock().unwrap()[&key].waiting.is_none());
     }
 
     #[test]
