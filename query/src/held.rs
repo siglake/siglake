@@ -159,6 +159,29 @@ pub(crate) fn of_its_own(said: &str) -> &str {
 /// here, when the words it came with list who holds the most.
 pub(crate) const NO_MORE: &str = "the questions under way hold as much memory together as they may: this one asked for more";
 
+/// A refusal of memory for the reader's log, in the pool's own words: one
+/// a second at most, with how many went unsaid since. A step that is
+/// refused more may do with what it has, as one that writes its rows to
+/// disk does, and ask again and again: a refusal is not a question given
+/// up, and that is said where it is ([`crate::Unanswered`]).
+fn logged(refused: &DataFusionError) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static UNSAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    match due(&LAST, now) {
+        true => eprintln!("memory was refused a step of a question ({} more refusals went unsaid before this one): {refused}", UNSAID.swap(0, Relaxed)),
+        false => {
+            UNSAID.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Whether what is said once a second at most is due at `now`, in seconds:
+/// it then counts as said.
+fn due(last: &std::sync::atomic::AtomicU64, now: u64) -> bool {
+    last.swap(now, Relaxed) != now
+}
+
 /// Whether `said` lists the operators that hold the most memory, as
 /// DataFusion's pool does of a refusal: other askers' among them.
 pub(crate) fn names_others(said: &str) -> bool {
@@ -266,7 +289,7 @@ impl MemoryPool for Watched {
             // of ("top memory consumers"): those are for the reader's log.
             // The asker is told in the reader's words, of what its own
             // question asked for.
-            eprintln!("a question is given up for memory: {refused}");
+            logged(&refused);
             return Err(DataFusionError::ResourcesExhausted(no_more(self.limit(), self.inner.reserved(), additional, reservation.consumer().name(), reservation.size())));
         }
         self.seen();
@@ -358,6 +381,15 @@ mod tests {
         theirs.try_grow(3 << 20).expect("within the most");
         let listed = MemoryConsumer::new("ExternalSorter[2]").register(&plain).try_grow(2 << 20).expect_err("more than the most was given").to_string();
         assert!(names_others(&listed) && listed.contains("payroll"), "{listed}");
+    }
+
+    #[test]
+    fn refusals_are_logged_once_a_second_at_most() {
+        let last = std::sync::atomic::AtomicU64::new(0);
+        assert!(due(&last, 1_800_000_000));
+        assert!(!due(&last, 1_800_000_000) && !due(&last, 1_800_000_000));
+        assert!(due(&last, 1_800_000_001));
+        assert!(!due(&last, 1_800_000_001));
     }
 
     #[test]
