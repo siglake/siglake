@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.1, not yet released
+## 1.0.1, 20 December 2026
 
 What 1.0.0's notes planned for 1.0.1, and what was found and mended on the
 way to it. There is a command-line client and an MCP server, an answer as an
