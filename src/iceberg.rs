@@ -2516,7 +2516,10 @@ impl Table {
         // What is there is not what this handle last wrote there, or it
         // would be this version's: the handle asks what is there before it
         // writes, and does not take its own word that it has written it.
+        // Nor for the hint, which is written with it: whatever came over
+        // the one name behind this handle may have come over the other.
         self.store.look_again(&key).await;
+        self.store.look_again(&hint_key(&self.store)).await;
         self.publish().await;
         Ok(true)
     }
@@ -3525,8 +3528,14 @@ pub async fn raise_hint(store: &Store, version: u64) -> Result<()> {
     }
     match read_hint(store).await? {
         Some(hinted) if hinted >= version => {}
-        // Whose the hint is, is not known here: the keeper has the store and a version.
-        _ => write_hint(store, version, None).await,
+        // Whose the hint is, is not known here: the keeper has the store
+        // and a version. What was read is not what a handle that has
+        // written the hint of that version would say the name holds: it
+        // asks what is there before it writes.
+        _ => {
+            store.look_again(&hint_key(store)).await;
+            write_hint(store, version, None).await
+        }
     }
     Ok(())
 }
@@ -3677,8 +3686,13 @@ async fn write_hint(store: &Store, version: u64, table: Option<uuid::Uuid>) {
     if store.pointer.is_some() {
         return;
     }
-    let key = store.key("metadata/version-hint.text");
+    let key = hint_key(store);
     let _ = store.rewrite(&key, Bytes::from(version.to_string().into_bytes()), Version { of: version, table, read: hint_version, has: table_has }).await;
+}
+
+/// The hint's name.
+fn hint_key(store: &Store) -> StorePath {
+    store.key("metadata/version-hint.text")
 }
 
 /// The version a hint is of.
@@ -4234,6 +4248,40 @@ mod tests {
         assert!(opened.republish().await.unwrap());
         assert_eq!(read_hint(&store).await.unwrap(), Some(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where a close writes the list's name again it writes the hint
+    /// too, and neither on this handle's word that it has written the
+    /// version: here both were put back to the first version's behind
+    /// the handle, as a program that writes on no condition leaves them.
+    /// And the keeper, raising a hint it has read as gone, asks what is
+    /// there likewise.
+    #[test]
+    fn a_hint_put_back_or_taken_away_behind_the_handle_is_really_written_again() {
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let over: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        runtime.block_on(async {
+            let store = Store::putting_off(over.clone());
+            let plain = Store { again: None, ..store.clone() };
+            let (list, hint) = (current_list_key(&plain), hint_key(&plain));
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            table.append(&[file(1)], None).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
+            let earlier = get(&plain, &file_list_key(&plain, 1)).await.unwrap().unwrap();
+            over.put(&list, PutPayload::from(earlier)).await.unwrap();
+            over.put(&hint, PutPayload::from(Bytes::from_static(b"1"))).await.unwrap();
+            assert!(table.republish().await.unwrap());
+            crate::sink::rewrites_settled().await;
+            assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
+            assert_eq!(get(&plain, &list).await.unwrap().as_deref().and_then(list_version), Some(2));
+            // Taken away, and raised by the keeper with the same handle.
+            over.delete(&hint).await.unwrap();
+            raise_hint(&store, 2).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
+        });
     }
 
     /// Where the list's name is written as Google Cloud Storage's is, and
