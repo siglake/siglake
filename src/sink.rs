@@ -673,11 +673,18 @@ impl Rewrites {
         COUNTED.gets.fetch_add(1, Relaxed);
         match self.by.get(key).await {
             Ok(got) => {
-                // The writing these bytes are of: it may be a later one than the head was of.
+                // The writing these bytes are of: it may be a later one
+                // than the head was of, and one that says its version on
+                // the object where the earlier did not. What it says
+                // there is gone by first, and its bytes only where it
+                // says nothing: a writing of no bytes, which says that
+                // its version has no list, has no version in its bytes.
                 let version = UpdateVersion { e_tag: got.meta.e_tag.clone(), version: got.meta.version.clone() };
+                let says = |what: &'static str| got.attributes.get(&Attribute::Metadata(what.into())).map(|said| said.as_ref().to_string());
+                let (rank, table) = (says(SAYS_VERSION).and_then(|version| version.parse().ok()), says(SAYS_TABLE).and_then(|table| table.parse().ok()));
                 let bytes = got.bytes().await?;
                 COUNTED.get_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                Ok(Some(Seen { version, rank: in_bytes(&bytes), table: None }))
+                Ok(Some(Seen { version, rank: rank.or_else(|| in_bytes(&bytes)), table }))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(err) => Err(err),
@@ -1767,6 +1774,9 @@ mod tests {
         /// program's writing of that version has landed before whatever
         /// is sent next.
         rivals: Mutex<std::collections::VecDeque<u64>>,
+        /// Those writings say that their version has no list, and are of
+        /// this table.
+        rivals_have_none: Mutex<Option<uuid::Uuid>>,
     }
 
     impl std::fmt::Display for Told {
@@ -1819,8 +1829,12 @@ mod tests {
             let read = self.inner.get_opts(location, options).await;
             let rival = self.rivals.lock().unwrap().pop_front();
             if let Some(version) = rival {
-                let says = put_options(PutMode::Overwrite, &Version { of: version, table: None, read: number, has }, false);
-                self.inner.put_opts(location, PutPayload::from(Bytes::from(version.to_string())), says).await?;
+                let none = *self.rivals_have_none.lock().unwrap();
+                let (body, says) = match none {
+                    Some(table) => (Bytes::new(), put_options(PutMode::Overwrite, &Version { of: version, table: Some(table), read: number, has }, true)),
+                    None => (Bytes::from(version.to_string()), put_options(PutMode::Overwrite, &Version { of: version, table: None, read: number, has }, false)),
+                };
+                self.inner.put_opts(location, PutPayload::from(body), says).await?;
             }
             read
         }
@@ -1850,7 +1864,7 @@ mod tests {
     }
 
     pub(super) fn told(over: &Arc<dyn ObjectStore>) -> Arc<Told> {
-        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0), get_fails: AtomicU64::new(0), rivals: Mutex::new(Default::default()) })
+        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0), get_fails: AtomicU64::new(0), rivals: Mutex::new(Default::default()), rivals_have_none: Mutex::new(None) })
     }
 
     /// A handle on the table in the store under `by` that writes such
@@ -2772,6 +2786,28 @@ mod tests {
     /// `version` of `table` has no list: the name is asked to say so.
     async fn no_list(store: &Store, key: &StorePath, version: u64, table: uuid::Uuid) {
         store.unwrite(key, of_table(version, table)).await.unwrap();
+    }
+
+    /// A list from before a program said its version on the object is
+    /// under the name. A writer of version 5 asks what is there: the head
+    /// says no version, and before the bytes are read another writer's
+    /// word that version 6 has no list lands. The bytes read are that
+    /// writing's, none, with no version in them: what the object they
+    /// came with says of itself is gone by, and version 5 is not written
+    /// over it.
+    #[tokio::test(start_paused = true)]
+    async fn a_writing_that_lands_between_the_head_and_the_bytes_is_gone_by_what_it_says() {
+        let _one = one_at_a_time().lock().await;
+        let over = memory();
+        let by = told(&over);
+        let (store, key, table) = (handle(&by), hint(), uuid::Uuid::now_v7());
+        over.put(&key, PutPayload::from(Bytes::from_static(b"4"))).await.unwrap();
+        *by.rivals_have_none.lock().unwrap() = Some(table);
+        by.rivals.lock().unwrap().push_back(6);
+        list(&store, &key, 5, table).await;
+        settling(async {}).await;
+        assert_eq!(stands(&over, &key).await, Some((6, true)));
+        assert_eq!(by.bodies.load(Relaxed), 1);
     }
 
     /// One writer's list of version 10 was refused, another's being there,
