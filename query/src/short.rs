@@ -842,4 +842,241 @@ mod tests {
         assert!(by_key >= 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Text of `len` letters of sixty-four that says nothing twice: a
+    /// long value that is stored in three quarters of its length, where
+    /// [`noise`] is stored in half.
+    fn dense(seed: usize, len: usize) -> String {
+        const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut x = (seed as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut text = String::with_capacity(len + 10);
+        while text.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            text.extend((0..10).map(|at| LETTERS[(x >> (6 * at)) as usize & 63] as char));
+        }
+        text.truncate(len);
+        text
+    }
+
+    /// When the first of the records of [`varied`] is.
+    const FIRST_NS: i64 = 1_700_000_000_000_000_000;
+
+    /// Log records `first..first + rows`, a second apart, so that what is
+    /// asked of them in the order of their times is asked in one order,
+    /// with what attributes can be: each has a long text under `prompt`
+    /// and a short value all its own under `seq`; every seventh is
+    /// without `tool`; under `note` every eleventh has no value at all
+    /// and the next an empty one; of thirteen one has `twice` twice and
+    /// one once; under `detail` every third has a long value where
+    /// `detail_long` says so, and all a short one else; and every fourth
+    /// has a whole number under `code`, which is in no map of strings.
+    /// The text of each names a lot it shares with every fortieth record
+    /// and a run it shares with the hundred about it.
+    fn varied(first: usize, rows: usize, detail_long: bool) -> RecordBatch {
+        use arrow::array::{ArrayBuilder, StringBuilder};
+        let mut b = LogBatchBuilder::new();
+        let (mut keys, mut values, mut ends) = (StringBuilder::new(), StringBuilder::new(), vec![0i32]);
+        for i in first..first + rows {
+            if i % 4 == 2 {
+                b.log_typed.ints.push(b"code", 200 + (i % 3) as i64);
+            }
+            b.log_typed.end_row();
+            b.push_timestamp(FIRST_NS + i as i64 * 1_000_000_000);
+            b.observed_ns.push(0);
+            b.trace_id.push(&[(i % 250) as u8 + 1; 16]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(b"INFO");
+            b.sev_num.push(9);
+            b.service.push(format!("svc-{}", i % 3).as_bytes());
+            b.body.push(format!("call {i:06} answered lot{:02} run{:03}", i % 40, i / 100).as_bytes());
+            b.res_schema_url.push(b"");
+            b.res_attrs.keys().push(b"host.name");
+            b.res_attrs.values().push(format!("host-{}", i % 4).as_bytes());
+            b.res_attrs.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(b"");
+            b.scope_version.push(b"");
+            b.scope_attrs.end_row();
+            b.log_attrs.end_row();
+            b.event_name.push(b"");
+            let mut entries: Vec<(&str, Option<String>)> = vec![("model", Some(format!("m{}", i % 3))), ("prompt", Some(dense(i, 2_400)))];
+            if i % 7 != 3 {
+                entries.push(("tool", Some(format!("t{}", i % 5))));
+            }
+            entries.push(("note", match i % 11 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("n{}", i % 4)),
+            }));
+            match i % 13 {
+                5 => entries.extend([("twice", Some("first".to_string())), ("twice", Some("second".to_string()))]),
+                6 => entries.push(("twice", Some("once".to_string()))),
+                _ => {}
+            }
+            entries.push(("detail", Some(if detail_long && i % 3 == 0 { dense(i + 7, 300) } else { format!("d{}", i % 2) })));
+            entries.push(("seq", Some(format!("{i:06}"))));
+            for (key, value) in entries {
+                keys.append_value(key);
+                values.append_option(value);
+            }
+            ends.push(keys.len() as i32);
+        }
+        // The records' own attributes, which a server's records have no
+        // entry without a value among.
+        let batch = b.finish().0;
+        let schema = batch.schema();
+        let (at, field) = schema.column_with_name(col::LOG_ATTRIBUTES).unwrap();
+        let arrow::datatypes::DataType::Map(entries, sorted) = field.data_type() else { unreachable!("a map") };
+        let arrow::datatypes::DataType::Struct(parts) = entries.data_type() else { unreachable!("of entries") };
+        let held = arrow::array::StructArray::try_new(parts.clone(), vec![Arc::new(keys.finish()) as arrow::array::ArrayRef, Arc::new(values.finish()) as arrow::array::ArrayRef], None).unwrap();
+        let map = arrow::array::MapArray::try_new(entries.clone(), arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(ends)), held, None, *sorted).unwrap();
+        let mut columns = batch.columns().to_vec();
+        columns[at] = Arc::new(map);
+        RecordBatch::try_new(schema.clone(), columns).unwrap()
+    }
+
+    /// A file as a merge leaves it by the rule it has when nothing is
+    /// said to it, of row groups it copied as they were, one with a copy
+    /// of the short attributes and one without, and of small ones it
+    /// wrote again as one, from a file with a copy and a file without:
+    /// every question has the answer the same rows have in files with no
+    /// copy at all. They are asked by keys of every kind (no value, an
+    /// empty one, a key twice, a key some rows are without, one that is
+    /// long in one row group only, one that is in a map of whole numbers
+    /// alone), of the rows an index chooses, which are parts of pages,
+    /// of a range of time, of the first rows of an order, and of two
+    /// readings of the table joined; by a reader that holds footers
+    /// narrowed, as readers do, and again each time from what it has
+    /// packed of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_a_merge_copied_and_wrote_again_answers_as_files_with_no_copy() {
+        let dir = std::env::temp_dir().join(format!("siglake-short-merged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (merged_at, merged_store, mut merged) = made(&dir, "merged").await;
+        let (plain_at, plain_store, mut plain) = made(&dir, "plain").await;
+        // Two files of one row group each, of more than the 8 MiB under
+        // which a row group is a small one, in pages of 500 rows and of
+        // 250 for the maps; the first has `detail` long. And two files of
+        // row groups of a thousand rows.
+        let batches = [varied(0, 6000, true), varied(6000, 6000, false), varied(12000, 3000, false), varied(15000, 3000, false)];
+        let paged = |row_group_rows: usize| ParquetOptions { row_group_rows, page_rows: 500, map_page_rows: 250, ..ParquetOptions::default() };
+        for (n, (rows, (group_rows, copies))) in batches.iter().zip([(6000, true), (6000, false), (1000, true), (1000, false)]).enumerate() {
+            put_as(&merged_store, &mut merged, &format!("f{n}"), rows, Shape::Otel, copies, &paged(group_rows)).await;
+            put_as(&plain_store, &mut plain, &format!("f{n}"), rows, Shape::Otel, false, &paged(group_rows)).await;
+        }
+        #[derive(clap::Parser)]
+        struct Merge {
+            #[command(flatten)]
+            args: siglake::merge::MergeArgs,
+        }
+        let args = <Merge as clap::Parser>::parse_from(["merge", "--table", &merged_at]).args;
+        let report = siglake::merge::merge_table(merged_store.clone(), &args).await.unwrap();
+        assert_eq!((report["files_before"].as_u64(), report["files"].as_u64(), report["rows"].as_u64(), report["rows_written_again"].as_u64()), (Some(4), Some(1), Some(18_000), Some(6000)), "{report}");
+        // The file it made: three row groups, the first as it was with
+        // its copy, the second as it was without, the third written
+        // again with a copy of all its rows; and the first alone has a
+        // long value under `detail`.
+        let made_files: Vec<std::path::PathBuf> = std::fs::read_dir(dir.join("merged").join("data")).unwrap().map(|entry| entry.unwrap().path()).filter(|path| !path.file_name().unwrap().to_str().unwrap().starts_with('f')).collect();
+        assert_eq!(made_files.len(), 1, "{made_files:?}");
+        let footer = parquet::file::metadata::ParquetMetaDataReader::new().with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional).parse_and_finish(&bytes::Bytes::from(std::fs::read(&made_files[0]).unwrap())).unwrap();
+        assert_eq!(footer.row_groups().iter().map(|group| group.num_rows()).collect::<Vec<_>>(), [6000, 6000, 6000]);
+        let copy = siglake::parquet_out::short_footer(&footer).unwrap().maps.remove(col::LOG_ATTRIBUTES).unwrap();
+        assert_eq!(copy.row_groups.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true]);
+        assert!(copy.holds(0, ["model", "tool", "note", "twice", "seq"]) && !copy.holds(0, ["detail"]) && !copy.holds(0, ["prompt"]) && copy.holds(2, ["detail", "model"]) && !copy.holds(2, ["prompt"]));
+        // The copy of a row group it copied is in the pages it was, which
+        // the rows an index chooses are parts of.
+        let short_name = siglake::batch::short_name(col::LOG_ATTRIBUTES);
+        let leaf = (0..footer.row_group(0).num_columns()).find(|&leaf| footer.row_group(0).column(leaf).column_path().parts()[0] == short_name).unwrap();
+        let pages = footer.page_index().unwrap().page_locations(0, leaf).map_or(0, |pages| pages.len());
+        assert!(pages >= 8, "the copy of the first row group is in {pages} pages");
+
+        let at = |row: i64| FIRST_NS + row * 1_000_000_000;
+        // Each with whether most of what it reads of the attributes is
+        // in a copy (two row groups of three have one), which is not said
+        // of the first rows of an order, of which a scan reads more in
+        // one run than in another; and whether an index chooses its rows.
+        let questions: Vec<(String, bool, bool)> = vec![
+            ("select log_attributes['model'] as model, count(*) as n, count(log_attributes['tool']) as tools from logs group by 1 order by 1".into(), true, false),
+            // No value, an empty one, and no such key.
+            ("select log_attributes['note'] is null as none, log_attributes['note'] = '' as empty, count(*) as n from logs group by 1, 2 order by 1, 2".into(), true, false),
+            ("select log_attributes['note'] as note, count(*) as n, min(log_attributes['seq']) as first from logs group by 1 order by 1".into(), true, false),
+            ("select count(*) filter (where log_attributes['tool'] is null) as without, count(*) filter (where log_attributes['tool'] = 't2') as t2, count(log_attributes['none']) as none from logs".into(), true, false),
+            // A key twice in one map.
+            ("select log_attributes['twice'] as twice, count(*) as n, max(log_attributes['seq']) as last from logs group by 1 order by 1".into(), true, false),
+            ("select timestamp_ns, log_attributes['twice'] as twice, attribute(log_attributes, 'twice') as said from logs where log_attributes['twice'] is not null order by timestamp_ns limit 12".into(), false, false),
+            // A key that is long in one row group only: of that one the
+            // map is read, and of the others their copy where they have one.
+            ("select log_attributes['detail'] as detail, count(*) as n from logs where length(log_attributes['detail']) < 10 group by 1 order by 1".into(), false, false),
+            ("select sum(length(log_attributes['detail'])) as characters, count(*) as n, count(*) filter (where log_attributes['model'] = 'm2') as m2 from logs".into(), false, false),
+            // A key in a map of whole numbers alone, and beside one of strings.
+            ("select attribute(log_attributes, 'code') as code, count(*) as n from logs group by 1 order by 1".into(), true, false),
+            ("select attribute(log_attributes, 'model') as model, attribute(log_attributes, 'code') as code, count(*) as n from logs where attribute(log_attributes, 'tool') = 't1' group by 1, 2 order by 1, 2".into(), true, false),
+            // The rows an index chooses: one in forty, and runs of a hundred.
+            ("select timestamp_ns, log_attributes['model'] as model, log_attributes['tool'] as tool, log_attributes['note'] as note, log_attributes['seq'] as seq from logs where word_terms(body, 'lot07') order by timestamp_ns".into(), true, true),
+            ("select log_attributes['tool'] as tool, count(*) as n, min(log_attributes['seq']) as first, max(log_attributes['seq']) as last from logs where word_any(body, 'run012 run047 run059 run113 run150 run171') group by 1 order by 1".into(), true, true),
+            ("select timestamp_ns, log_attributes['seq'] as seq, log_attributes['twice'] as twice from logs where word_terms(body, 'run047') and log_attributes['model'] = 'm1' order by timestamp_ns".into(), false, true),
+            ("select timestamp_ns, body, log_attributes['seq'] as seq, length(log_attributes['prompt']) as prompt from logs where word_terms(body, '011377')".into(), false, true),
+            // A range of time: across the row groups, and within one that
+            // has a copy and one that has none.
+            (format!("select log_attributes['model'] as model, count(*) as n, min(log_attributes['seq']) as first, max(log_attributes['seq']) as last from logs where timestamp_ns >= {} and timestamp_ns < {} group by 1 order by 1", at(2500), at(13_400)), true, false),
+            (format!("select timestamp_ns, log_attributes['tool'] as tool, log_attributes['seq'] as seq from logs where timestamp_ns >= {} and timestamp_ns <= {} order by timestamp_ns", at(3210), at(3260)), false, false),
+            (format!("select timestamp_ns, log_attributes['tool'] as tool, log_attributes['seq'] as seq from logs where timestamp_ns >= {} and timestamp_ns <= {} order by timestamp_ns", at(7111), at(7143)), false, false),
+            (format!("select log_attributes['note'] as note, count(*) as n from logs where timestamp_ns > {} and log_attributes['tool'] = 't3' group by 1 order by 1", at(14_750)), false, false),
+            // The first rows of an order, and some rows of no order.
+            ("select timestamp_ns, log_attributes['tool'] as tool, log_attributes['note'] as note from logs where log_attributes['model'] = 'm1' order by timestamp_ns desc limit 7".into(), false, false),
+            ("select timestamp_ns, log_attributes['seq'] as seq from logs order by timestamp_ns limit 9 offset 5995".into(), false, false),
+            ("select log_attributes['seq'] as seq, log_attributes['model'] as model from logs where log_attributes['tool'] = 't4' order by 1 desc limit 6".into(), false, false),
+            ("select count(*) as n, count(model) as models, count(seq) as seqs from (select log_attributes['model'] as model, log_attributes['seq'] as seq from logs limit 250)".into(), false, false),
+            // Two readings of the table joined: by the time, and by a value.
+            ("select a.log_attributes['model'] as model, b.log_attributes['tool'] as tool, count(*) as n from logs a join logs b on b.timestamp_ns = a.timestamp_ns + 1000000000 where a.log_attributes['note'] = 'n2' group by 1, 2 order by 1, 2".into(), false, false),
+            ("select count(*) as n, min(a.log_attributes['seq']) as first, max(b.log_attributes['model']) as model from logs a join logs b on a.log_attributes['seq'] = b.log_attributes['seq'] where b.log_attributes['tool'] = 't4'".into(), false, false),
+            // What follows a record in the order of the times, which is
+            // one order.
+            ("select tool, count(*) as n from (select log_attributes['tool'] as tool, lag(log_attributes['model']) over (order by timestamp_ns) as before from logs) where before = 'm0' group by 1 order by 1".into(), true, false),
+            // The map whole beside a key.
+            ("select timestamp_ns, log_attributes from logs where log_attributes['twice'] = 'first' order by timestamp_ns limit 4".into(), false, false),
+            ("select cardinality(log_attributes) as entries, count(*) as n from logs group by 1 order by 1".into(), false, false),
+        ];
+        let options = Options::default();
+        assert!(!options.whole_footers && options.short_copies);
+        let from_index = |took: &serde_json::Value| took.get("rows_from_index").or(took.get("logs.rows_from_index")).and_then(|rows| rows.as_u64()).unwrap_or(0);
+        let mut wanted = Vec::new();
+        for (sql, from_copy, by_index) in &questions {
+            let ((answer, took), (plain_answer, plain_took)) = (asked_with(&merged_at, "logs", sql, &options).await, asked_with(&plain_at, "logs", sql, &options).await);
+            assert_eq!(answer, plain_answer, "{sql}");
+            assert!(answer.len() > 10, "{sql}: {answer}");
+            let (bytes, plain_bytes) = (took["bytes"].as_u64().unwrap(), plain_took["bytes"].as_u64().unwrap());
+            if *from_copy {
+                assert!(bytes * 2 < plain_bytes, "{sql}: {bytes} bytes read of the merged file, {plain_bytes} of files without a copy");
+            }
+            if *by_index {
+                assert!((1..18_000).contains(&from_index(&took)) && from_index(&plain_took) == from_index(&took), "{sql}: {took} and {plain_took}");
+            }
+            wanted.push(plain_answer);
+        }
+
+        // By one reader, which before each question lets go of every
+        // footer but what it has packed of it: the footer the question
+        // reads is made of that, and what it says of the copies with it.
+        let engine = Engine::with_catalog(&[("logs".to_string(), merged_at.clone())], &options, None).unwrap();
+        answered(&engine, &questions[0].0).await;
+        for ((sql, _, _), wanted) in questions.iter().zip(&wanted) {
+            for (_, table) in engine.tables() {
+                let waited = std::time::Instant::now();
+                while table.footers.packed().0 == 0 {
+                    assert!(waited.elapsed() < std::time::Duration::from_secs(30), "no footer was packed");
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                table.footers.hold_packed(|_| true);
+                assert_eq!((table.footers.held(), table.footers.packed().0), (0, 1));
+            }
+            let (answer, _) = answered(&engine, sql).await;
+            assert_eq!(&answer, wanted, "from a footer that was packed: {sql}");
+            assert!(engine.tables().iter().all(|(_, table)| table.footers.held() == 1), "{sql}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
