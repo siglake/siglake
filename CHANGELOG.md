@@ -327,7 +327,11 @@
   tables and what other askers read of them meanwhile. The figures of
   tables are now those of the tables the question's plan read, and
   `file_list` is of those, and is left out of a question that scanned no
-  table, where 1.0.0 said `true`. The reader's own sums (`gets`, `bytes`, the
+  table, where 1.0.0 said `true`. A reader of one table says that table's
+  counts by their names alone (`files_asked`), as 1.0.0 did, to an asker
+  who may be told of every workspace; to one whose token is for some
+  workspaces it now says them with the table's name before them
+  (`logs.files_asked`), as a reader of several tables does. The reader's own sums (`gets`, `bytes`, the
   waits, `reads`, the counts of slow requests, `kept_*`, `longest_*`) are
   left out for a token that is not for every workspace, whose `stats`
   have `left_out` to say so; a token for every workspace, and a reader
