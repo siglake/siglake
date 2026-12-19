@@ -1041,6 +1041,14 @@ impl Desk {
             }
         });
         self.under_way().insert(key, task);
+        // The request is begun before the next is taken in. One thread
+        // takes requests in and answers them, and a task that has not had
+        // its turn counts as in hand for as long as requests keep coming:
+        // without this a host that writes many at once, each answered
+        // here in no time, is told that seventy-two are under way when
+        // none has been let begin. What is in hand when the next comes
+        // is what waits for the reader, or for the host to read.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -1421,6 +1429,36 @@ mod tests {
         let none = super::told("{\"tables\":", &[], &tail_of("count", 0, None, None));
         assert_eq!(none.text, "{\"tables\":[],\"count\":0,\"truncated\":false}");
         assert_eq!(none.text, none.structured);
+    }
+
+    /// A host writes five hundred requests at once and waits for no
+    /// answer, and each needs nothing of the reader. Every one is
+    /// answered: each is begun when it is taken in, and has ended before
+    /// the seventy-third comes, so that none is told the server has as
+    /// many under way as it takes. There is room here for every answer:
+    /// nothing waits for a host to read.
+    #[test]
+    fn requests_that_come_all_at_once_are_each_begun_when_taken_in() {
+        const REQUESTS: usize = 500;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (out, mut written) = tokio::sync::mpsc::channel::<String>(REQUESTS);
+            let mut desk = Desk { server: Arc::new(server()), under_way: Arc::default(), tasks: tokio::task::JoinSet::new() };
+            for id in 0..REQUESTS {
+                let message = json!({"jsonrpc": "2.0", "id": id, "method": "resources/read", "params": {"uri": GUIDE_URI}});
+                desk.take(message, None, Answers::Line(out.clone())).await;
+            }
+            while desk.tasks.join_next().await.is_some() {}
+            drop(out);
+            let mut answered = std::collections::HashSet::new();
+            while let Some(line) = written.recv().await {
+                let answer: Value = serde_json::from_str(&line).unwrap();
+                assert!(answer.get("error").is_none(), "{} of {REQUESTS} were answered before this: {answer}", answered.len());
+                assert!(answer["result"]["contents"][0]["text"].as_str().is_some_and(|text| text.len() > 2000), "{answer}");
+                assert!(answered.insert(answer["id"].as_u64().unwrap()), "{} is answered once", answer["id"]);
+            }
+            assert_eq!(answered.len(), REQUESTS);
+        });
     }
 
     #[test]
