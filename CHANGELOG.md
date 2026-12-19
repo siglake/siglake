@@ -357,9 +357,16 @@ answers that changed has its entry below.
   a filter now hands on what it keeps of each batch at once. And the scan's
   row groups were not read in the order of their times; under a sort that
   goes first by the table's time they now are, the latest first or the
-  earliest. On 16 million spans of agent runs in 1,899 row groups, such a
-  question took 3 s and read 1.5 GiB of the store, asked of a reader just
-  started, where it took 97 s and read 103 GiB. Other questions that keep
+  earliest. A third thing would have kept it from happening where the
+  question gives a range of `timestamp_ns` as well, to a time within a
+  microsecond: a scan asks nothing of the rows of a row group whose
+  statistics pass all it is asked, and it was asked the range, so the row
+  groups wholly inside the range were read whole if their scan had begun
+  them before the sort had a time to tell. The scan of such row groups is
+  not asked a range that their own times answer. On 16 million spans of
+  agent runs in 1,899 row groups, such a question took 3 s and read
+  1.5 GiB of the store, asked of a reader just started, where it took 97 s
+  and read 103 GiB. Other questions that keep
   the first few rows of a sort over a filter read less too. The row groups a
   scan has begun by then are still read whole, and the sort has a time to
   tell only once one stream of the scan has handed it as many rows as it

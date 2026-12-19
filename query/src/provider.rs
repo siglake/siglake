@@ -744,7 +744,7 @@ impl LogsTable {
             // keeps a few rows by time has them read in that order
             // ([`crate::soon`]).
             groups[i % n_groups].push(match unit.times {
-                Some((first, last)) => file.with_extension(Times { first, last }),
+                Some((first, last)) => file.with_extension(Times { first, last, unit_ns: self.time_unit_ns() }),
                 None => file,
             });
         }
@@ -1306,12 +1306,14 @@ impl Tally for MinuteTally {
 }
 
 /// Between which times a row group's rows lie, both included, in the time
-/// column's own unit: beside each row group a scan is given, where its
-/// file's footer says.
+/// column's own unit, and the nanoseconds to that unit where the column is
+/// one of times: beside each row group a scan is given, where its file's
+/// footer says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Times {
     pub first: i64,
     pub last: i64,
+    pub unit_ns: Option<i64>,
 }
 
 /// One row group of a data file, and what to read of it.

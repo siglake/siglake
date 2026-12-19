@@ -28,18 +28,36 @@
 //!   order, the latest first or the earliest. The scan's streams each take
 //!   the next of them when they are free.
 //!
-//! Neither changes what a query answers: every row group is still the
-//! scan's to read, and the sort is handed every row the filter keeps.
+//! A third thing undid both where the question bounds the time as well,
+//! as the last hour's twenty do. A scan that finds, from a row group's
+//! statistics, that every row of it passes what the scan is asked reads
+//! the row group without asking its rows anything. What a scan under such
+//! a sort is asked is the bound and the sort's word, and when the scan's
+//! streams begin their first row groups the sort has said nothing yet:
+//! those row groups were then read whole, whatever the sort told before
+//! their turn came. So a scan under such a sort is not given a comparison
+//! of time that the times of every row group it reads already answer. What
+//! is left is the sort's word, asked of each row as it stands when the row
+//! is read.
+//!
+//! None of this changes what a query answers: every row group is still the
+//! scan's to read, the sort is handed every row the filter keeps, and a
+//! comparison a scan is not given is one that every row it reads passes.
 
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::Schema;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion::common::ScalarValue;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, FileSource, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_expr::utils::{conjunction, split_conjunction};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -93,7 +111,7 @@ impl PhysicalOptimizerRule for KeptSoon {
 /// rows that are last by it.
 fn soon(node: Arc<dyn ExecutionPlan>, key: Option<usize>, latest: bool) -> Result<Arc<dyn ExecutionPlan>> {
     if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
-        return Ok(in_order_of_time(scan, key, latest).unwrap_or(node));
+        return Ok(settled(scan, key, latest).unwrap_or(node));
     }
     // Where the key is among the columns of what is under the node, and
     // the node as it is to be.
@@ -123,21 +141,90 @@ fn soon(node: Arc<dyn ExecutionPlan>, key: Option<usize>, latest: bool) -> Resul
     replace_children_if_necessary(node, under)
 }
 
-/// `scan` with its row groups in the order of their times, when it is a
-/// scan of a table's row groups and the column `key` of what it gives is
-/// the table's time, read as the table has it.
-fn in_order_of_time(scan: &DataSourceExec, key: Option<usize>, latest: bool) -> Option<Arc<dyn ExecutionPlan>> {
+/// `scan` as a sort that keeps a few rows wants it, when it is a scan of a
+/// table's row groups: without the comparisons of time that the times of
+/// its row groups answer, and, where the column `key` of what it gives is
+/// the table's time, read as the table has it, with its row groups in the
+/// order of their times.
+fn settled(scan: &DataSourceExec, key: Option<usize>, latest: bool) -> Option<Arc<dyn ExecutionPlan>> {
     let (config, source) = scan.downcast_to_file_source::<ParquetSource>()?;
-    let given = source.projection()?.iter().nth(key?)?;
-    given.expr.downcast_ref::<Column>().filter(|column| crate::newest::is_a_time(column.name()))?;
     let files: Vec<PartitionedFile> = config.file_groups.iter().flat_map(FileGroup::iter).cloned().collect();
+    let asked = unanswered(source, config.file_schema(), &files);
     // A table's scan is given each row group with its times beside it.
-    if !files.iter().any(|file| file.extension::<Times>().is_some()) {
+    let by_time = by_time(source, key).is_some() && files.iter().any(|file| file.extension::<Times>().is_some());
+    if asked.is_none() && !by_time {
         return None;
     }
-    let groups = runs(in_order(files, latest), config.file_groups.len());
-    let config = FileScanConfigBuilder::from(config.clone()).with_file_groups(groups).build();
-    Some(Arc::new(scan.clone().with_data_source(Arc::new(config))))
+    let mut told = FileScanConfigBuilder::from(config.clone());
+    if let Some(asked) = asked {
+        told = told.with_source(Arc::new(source.with_predicate(asked)));
+    }
+    if by_time {
+        told = told.with_file_groups(runs(in_order(files, latest), config.file_groups.len()));
+    }
+    Some(Arc::new(scan.clone().with_data_source(Arc::new(told.build()))))
+}
+
+/// Whether the column `key` of what the scan gives is the table's time,
+/// read as the table has it.
+fn by_time(source: &ParquetSource, key: Option<usize>) -> Option<()> {
+    let given = source.projection()?.iter().nth(key?)?;
+    given.expr.downcast_ref::<Column>().filter(|column| crate::newest::is_a_time(column.name())).map(|_| ())
+}
+
+/// What the scan asks of its rows, less the comparisons of time that the
+/// times of every row group in `files` answer. None where there is no such
+/// comparison, and where nothing else is asked.
+fn unanswered(source: &ParquetSource, schema: &Schema, files: &[PartitionedFile]) -> Option<Arc<dyn PhysicalExpr>> {
+    let asked = source.filter()?;
+    let parts = split_conjunction(&asked);
+    let all = parts.len();
+    let left: Vec<Arc<dyn PhysicalExpr>> = parts.into_iter().filter(|part| !answered(part, schema, files)).cloned().collect();
+    (left.len() < all && !left.is_empty()).then(|| conjunction(left))
+}
+
+/// Whether every row of every row group in `files` passes `comparison`,
+/// as their times alone tell: a comparison of the table's time or of
+/// `timestamp_ns` with a time, which the first and the last time of each
+/// row group pass. A row's `timestamp_ns` is within a unit of its time in
+/// the table's time column, on either side of it, and the comparison is
+/// answered only if it holds wherever in that unit the row is. Of a column
+/// that may be without a value nothing is answered: a row without one
+/// passes no comparison.
+fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[PartitionedFile]) -> bool {
+    let Some(binary) = comparison.downcast_ref::<BinaryExpr>() else { return false };
+    let (column, op, value) = match (binary.left().downcast_ref::<Column>(), binary.right().downcast_ref::<Literal>(), binary.left().downcast_ref::<Literal>(), binary.right().downcast_ref::<Column>()) {
+        (Some(column), Some(value), _, _) => (column, Some(*binary.op()), value),
+        (_, _, Some(value), Some(column)) => (column, binary.op().swap(), value),
+        _ => return false,
+    };
+    if !crate::newest::is_a_time(column.name()) || schema.field_with_name(column.name()).map_or(true, |field| field.is_nullable()) {
+        return false;
+    }
+    // The time asked of in nanoseconds, and whether the column is the finer one.
+    let finer = column.name() == "timestamp_ns";
+    let asked = match value.value() {
+        ScalarValue::Int64(Some(at)) if finer => i128::from(*at),
+        ScalarValue::TimestampSecond(Some(at), _) if !finer => i128::from(*at) * 1_000_000_000,
+        ScalarValue::TimestampMillisecond(Some(at), _) if !finer => i128::from(*at) * 1_000_000,
+        ScalarValue::TimestampMicrosecond(Some(at), _) if !finer => i128::from(*at) * 1_000,
+        ScalarValue::TimestampNanosecond(Some(at), _) if !finer => i128::from(*at),
+        _ => return false,
+    };
+    !files.is_empty()
+        && files.iter().all(|file| {
+            let Some(times) = file.extension::<Times>() else { return false };
+            let Some(unit) = times.unit_ns.map(i128::from) else { return false };
+            let within = if finer { unit - 1 } else { 0 };
+            let (first, last) = (i128::from(times.first) * unit - within, i128::from(times.last) * unit + within);
+            match op {
+                Some(Operator::GtEq) => first >= asked,
+                Some(Operator::Gt) => first > asked,
+                Some(Operator::LtEq) => last <= asked,
+                Some(Operator::Lt) => last < asked,
+                _ => false,
+            }
+        })
 }
 
 /// `files`, each a row group, in the order a sort wants them that keeps the
@@ -170,11 +257,8 @@ mod tests {
     use super::*;
     use arrow::array::{Int64Array, RecordBatch};
     use arrow::compute::SortOptions;
-    use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::common::ScalarValue;
+    use arrow::datatypes::{DataType, Field, TimeUnit};
     use datafusion::execution::TaskContext;
-    use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::prelude::SessionContext;
     use siglake::batch::Shape;
@@ -245,7 +329,7 @@ mod tests {
     fn row_group(name: &str, times: Option<(i64, i64)>) -> PartitionedFile {
         let file = PartitionedFile::new(name.to_string(), 1);
         match times {
-            Some((first, last)) => file.with_extension(Times { first, last }),
+            Some((first, last)) => file.with_extension(Times { first, last, unit_ns: Some(1_000) }),
             None => file,
         }
     }
@@ -301,6 +385,116 @@ mod tests {
                 let bytes = took["bytes"].as_u64().unwrap();
                 assert!(bytes * 2 < every, "{sql}: {bytes} bytes read, {every} for every row");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A comparison of time is answered by the times of row groups that lie
+    /// wholly on its side, and by no others; and what a scan asks is then
+    /// left without it.
+    #[test]
+    fn a_comparison_the_times_of_every_row_group_answer_is_not_asked() {
+        let schema = Schema::new(vec![
+            Field::new("timestamp", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+            Field::new("timestamp_ns", DataType::Int64, false),
+            Field::new("observed_timestamp_ns", DataType::Int64, true),
+        ]);
+        let of = |name: &str, op: Operator, value: ScalarValue| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(Arc::new(Column::new(name, schema.index_of(name).unwrap())), op, Arc::new(Literal::new(value))))
+        };
+        let ns = |at: i64| ScalarValue::Int64(Some(at));
+        // Microseconds 2,000 to 3,999: nanoseconds 2,000,000 to 3,999,999, or 999 to either side of those.
+        let files = vec![row_group("a", Some((2_000, 2_999))), row_group("b", Some((3_000, 3_999)))];
+        for (op, value, said) in [
+            (Operator::GtEq, 1_999_001, true),
+            (Operator::GtEq, 1_999_002, false),
+            (Operator::Gt, 1_999_000, true),
+            (Operator::Gt, 1_999_001, false),
+            (Operator::Lt, 4_000_000, true),
+            (Operator::Lt, 3_999_999, false),
+            (Operator::LtEq, 3_999_999, true),
+            (Operator::LtEq, 3_999_998, false),
+            (Operator::Eq, 3_000_000, false),
+        ] {
+            assert_eq!(answered(&of("timestamp_ns", op, ns(value)), &schema, &files), said, "{op} {value}");
+        }
+        // The time the other way about, and the table's own time, which is to the unit.
+        let about: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(Arc::new(Literal::new(ns(4_000_000))), Operator::Gt, Arc::new(Column::new("timestamp_ns", 1))));
+        assert!(answered(&about, &schema, &files));
+        assert!(answered(&of("timestamp", Operator::GtEq, ScalarValue::TimestampMicrosecond(Some(2_000), None)), &schema, &files));
+        assert!(!answered(&of("timestamp", Operator::GtEq, ScalarValue::TimestampMicrosecond(Some(2_001), None)), &schema, &files));
+        assert!(!answered(&of("timestamp", Operator::GtEq, ns(2_000)), &schema, &files));
+        // Not of a column that may be without a value, of row groups whose times are not known, or of none.
+        assert!(!answered(&of("observed_timestamp_ns", Operator::GtEq, ns(0)), &schema, &files));
+        assert!(!answered(&of("timestamp_ns", Operator::GtEq, ns(0)), &schema, &[row_group("a", Some((2_000, 2_999))), row_group("c", None)]));
+        assert!(!answered(&of("timestamp_ns", Operator::GtEq, ns(0)), &schema, &[]));
+
+        let (from, other) = (of("timestamp_ns", Operator::GtEq, ns(1_000_000)), of("observed_timestamp_ns", Operator::Gt, ns(7)));
+        let asking = |parts: Vec<Arc<dyn PhysicalExpr>>| ParquetSource::new(Arc::new(schema.clone())).with_predicate(conjunction(parts));
+        let left = unanswered(&asking(vec![from.clone(), other.clone(), from.clone()]), &schema, &files).expect("a comparison answered");
+        assert_eq!(left.to_string(), other.to_string());
+        assert!(unanswered(&asking(vec![other.clone()]), &schema, &files).is_none());
+        assert!(unanswered(&asking(vec![from.clone()]), &schema, &files).is_none());
+        assert!(unanswered(&ParquetSource::new(Arc::new(schema.clone())), &schema, &files).is_none());
+    }
+
+    /// The scans of the plan an `EXPLAIN` gave, a line each.
+    fn scans(explained: &str) -> Vec<String> {
+        let rows: serde_json::Value = serde_json::from_str(explained).unwrap();
+        let said = rows.as_array().unwrap().iter().flat_map(|row| row.as_object().unwrap().values().filter_map(|said| said.as_str()));
+        said.flat_map(str::lines).filter(|line| line.contains("DataSourceExec")).map(str::to_string).collect()
+    }
+
+    /// The latest rows a filter chooses, and the earliest, within a range of
+    /// `timestamp_ns` that ends inside row groups: the answer is the rows in
+    /// the range, and of the two scans of the plan, the one of the row groups
+    /// the range cuts through is asked the range and the one of the row
+    /// groups inside it is not. A bound within a microsecond is still asked
+    /// of the row group that begins in that microsecond.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn within_a_range_of_time_the_row_groups_inside_it_are_asked_the_sorts_word_alone() {
+        const ROWS: usize = 6_000;
+        let dir = std::env::temp_dir().join(format!("siglake-soon-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: 3, ..Options::default() };
+        let chosen = |row: &usize| noise(*row, 2_400).contains("abc");
+        let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        let holds = "log_attributes['prompt'] like '%abc%'";
+        let times = |rows: &str| -> Vec<i64> { serde_json::from_str::<serde_json::Value>(rows).unwrap().as_array().unwrap().iter().map(|row| row["timestamp_ns"].as_i64().unwrap()).collect() };
+
+        // From within the sixth row group of twelve, and from there to within the eleventh: times that are
+        // within a microsecond, which the table's own time, kept to the microsecond, does not say exactly.
+        let (from, to) = (time(2_750) + 500, time(5_250) + 500);
+        for (range, within) in [(format!("timestamp_ns >= {from}"), 2_751..ROWS), (format!("timestamp_ns >= {from} and timestamp_ns < {to}"), 2_751..5_251)] {
+            for order in ["desc", "asc"] {
+                let sql = format!("select timestamp_ns from logs where {holds} and {range} order by timestamp_ns {order} limit 5");
+                let mut wanted: Vec<i64> = within.clone().filter(chosen).map(time).collect();
+                if order == "desc" {
+                    wanted.reverse();
+                }
+                wanted.truncate(5);
+                assert_eq!(wanted.len(), 5);
+                let (rows, _) = asked_with(&at, "logs", &sql, &options).await;
+                assert_eq!(times(&rows), wanted, "{sql}");
+                let (plan, _) = asked_with(&at, "logs", &format!("explain {sql}"), &options).await;
+                let read = scans(&plan);
+                assert_eq!(read.len(), 2, "{plan}");
+                assert_eq!(read.iter().filter(|scan| scan.contains(&from.to_string())).count(), 1, "{plan}");
+                if range.contains('<') {
+                    assert_eq!(read.iter().filter(|scan| scan.contains(&to.to_string())).count(), 1, "{plan}");
+                }
+            }
+        }
+
+        let within = time(3_000) + 500;
+        for sql in [
+            format!("select timestamp_ns from logs where timestamp_ns >= {within} order by timestamp_ns asc limit 5"),
+            format!("select timestamp_ns from logs where length(body) >= 0 and timestamp_ns >= {within} order by timestamp_ns asc limit 5"),
+        ] {
+            let (rows, _) = asked_with(&at, "logs", &sql, &options).await;
+            assert_eq!(times(&rows), (3_001..3_006).map(time).collect::<Vec<i64>>(), "{sql}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
