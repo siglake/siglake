@@ -46,6 +46,10 @@ pub struct Segment {
     pub logged: u64,
     /// Bounds the payload bytes held in memory; dropped once decoded.
     pub permit: Option<OwnedSemaphorePermit>,
+    /// Its last frame in the log, where its writer may not have come to it
+    /// yet: what a commit of its rows waits for ([`crate::wal::Synced`]).
+    /// None for a segment read back from the log, and without a log.
+    pub synced: Option<crate::wal::Synced>,
 }
 
 /// What remains of a segment after decoding: the claim on its WAL file.
@@ -56,6 +60,8 @@ pub struct SegmentToken {
     logged: u64,
     /// What the requests in it are remembered by.
     keys: Vec<crate::seen::Key>,
+    /// Its last frame in the log ([`Segment::synced`]).
+    synced: Option<crate::wal::Synced>,
 }
 
 /// Let go of the WAL files behind rows that go no further: a stage that
@@ -99,6 +105,13 @@ impl BatchTokens {
     /// beside the log before the log lets go of them.
     pub fn take_keys(&self) -> Vec<crate::seen::Key> {
         self.tokens.lock().expect("no holder panics").iter_mut().flat_map(|token| std::mem::take(&mut token.keys)).collect()
+    }
+
+    /// The last frames of the segments behind the batch's rows: the commit
+    /// that puts the rows in the table waits until the log holds them
+    /// ([`crate::wal::Synced`]).
+    pub fn frames(&self) -> Vec<crate::wal::Synced> {
+        self.tokens.lock().expect("no holder panics").iter().filter_map(|token| token.synced.clone()).collect()
     }
 
     /// One of the batch's files is in the table. With the last of them the
@@ -775,7 +788,7 @@ impl Worker {
                     oldest.get_or_insert(segment.created);
                     // Dropping the segment frees the payloads and its permit;
                     // only the claim on the WAL file lives on.
-                    tokens.push(SegmentToken { wal_path: segment.wal_path, logged: segment.logged, keys: segment.keys });
+                    tokens.push(SegmentToken { wal_path: segment.wal_path, logged: segment.logged, keys: segment.keys, synced: segment.synced });
                 }
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => closed = true,

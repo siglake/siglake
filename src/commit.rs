@@ -393,6 +393,24 @@ pub fn spawn_committer(
                 }
                 continue;
             }
+            // Write-ahead: nothing goes to the table before the log holds
+            // the last frame of every request whose rows these files are,
+            // synced where the log syncs. Where the log's disk is well that
+            // is long past. Where it stalls the commit waits with it, and
+            // whatever a server killed meanwhile has in its table, it has
+            // in its log too ([`crate::wal::Synced`]).
+            let behind: Vec<crate::wal::Synced> = batch.iter().flat_map(|file| file.tokens.frames()).filter(|frame| !frame.is()).collect();
+            if !behind.is_empty() {
+                metrics.commits_waited_for_log.fetch_add(1, Relaxed);
+                for frame in behind {
+                    if let Err(err) = frame.wait().await {
+                        // The log has failed, and the server ends with it:
+                        // these rows stay out of the table.
+                        eprintln!("commit not made: {err:#}");
+                        std::process::abort();
+                    }
+                }
+            }
             let started = Instant::now();
             (rows_at, settled) = (started, false);
             // The write-ahead log segments behind these files.

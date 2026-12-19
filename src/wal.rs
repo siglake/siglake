@@ -177,7 +177,7 @@ impl WalThread {
     /// Hold the thread at this place among its messages until what is
     /// returned is dropped or sent to: a disk that stalls.
     #[cfg(test)]
-    fn hold(&self) -> flume::Sender<()> {
+    pub(crate) fn hold(&self) -> flume::Sender<()> {
         let (tx, rx) = flume::bounded(1);
         let _ = self.0.tx.send(Msg::Hold(rx));
         tx
@@ -233,6 +233,47 @@ impl WalWriter {
         }
         let mut durable = self.thread.0.durable.clone();
         durable.wait_for(|&d| d >= seq).await.map(|_| ()).map_err(|_| anyhow::anyhow!("wal writer stopped"))
+    }
+
+    /// What a commit of the rows of the requests up to the append numbered
+    /// `seq` waits for ([`Synced`]).
+    pub fn synced(&self, seq: u64) -> Synced {
+        Synced { written: self.thread.0.durable.clone(), seq }
+    }
+}
+
+/// The last frame of a segment, as its number among those its writer was
+/// sent, with what that writer says it has written of them: synced, where
+/// the log syncs.
+///
+/// Write-ahead means ahead of the table: no commit puts a segment's rows in
+/// the table before the log holds the last frame of them. A segment's rows
+/// go to the workers from memory, and where the log's disk stalls they can
+/// be stored before the writer has come to their frames. A server killed
+/// with such rows committed would have neither the frame nor what its
+/// request is remembered by (that is kept beside the log after the commit,
+/// and read from the frame by a start), and would take the request a
+/// second time when its sender, who was never answered, sent it again. The
+/// commit waits instead ([`Synced::wait`]): where the disk is well the
+/// frame is long in the log by then.
+#[derive(Clone, Debug)]
+pub struct Synced {
+    written: watch::Receiver<u64>,
+    seq: u64,
+}
+
+impl Synced {
+    /// Whether the log holds the frame already.
+    pub fn is(&self) -> bool {
+        *self.written.borrow() >= self.seq
+    }
+
+    /// Resolve once the log holds the frame. An error when the writer has
+    /// ended without it, which it does only when it has failed: the server
+    /// ends with it.
+    pub async fn wait(mut self) -> Result<()> {
+        let seq = self.seq;
+        self.written.wait_for(|&written| written >= seq).await.map(|_| ()).map_err(|_| anyhow::anyhow!("the log's writer ended before it had written a frame it was sent"))
     }
 }
 
@@ -687,7 +728,7 @@ pub fn read_segment(path: &Path, shape: crate::batch::Shape) -> Result<Option<Se
         std::fs::remove_file(path).ok();
         return Ok(None);
     }
-    Ok(Some(Segment { payloads, from: Vec::new(), keys, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None }))
+    Ok(Some(Segment { payloads, from: Vec::new(), keys, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None, synced: None }))
 }
 
 /// Every segment an earlier run left under `wal_dir`, read at once.

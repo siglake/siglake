@@ -583,6 +583,18 @@
   written it, and until then every commit goes on naming the segment as
   one that is not to be read. `siglake_wal_files_let_go_late` counts
   them: none while the log's disk keeps up.
+- **Nothing is committed that the log does not hold.** A segment's rows go
+  to the table from memory, and where the log's disk stalled for longer
+  than a segment takes to its commit, rows were committed whose requests
+  the log had not yet written and whose senders had not been answered. A
+  server killed then had the rows in its table and neither the request in
+  its log nor what the request is remembered by, and took the request a
+  second time when its sender sent it again: it was in the table twice,
+  with requests remembered as without. 1.0.0 did so too. A commit now
+  waits until the log holds the last request of the rows it commits,
+  synced where the log syncs: where the disk is well that is long past,
+  and where it stalls the commits wait with it.
+  `siglake_commits_waited_for_log` counts those that waited.
 
 ## 1.0.0, 18 December 2026
 

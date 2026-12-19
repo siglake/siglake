@@ -150,6 +150,10 @@ counters! {
     upload_retries,
     /// Catalog commits.
     commits,
+    /// Commits that found a request of their rows not yet in the
+    /// write-ahead log, and waited for it: the log's disk was behind the
+    /// store ([`crate::wal::Synced`]).
+    commits_waited_for_log,
     /// Catalog commit attempts that lost the race and retried.
     commit_conflicts,
     /// The wait between this server's commits as it stands, which grows on a

@@ -824,11 +824,12 @@ does not take a reader out for one asker's question.
   `siglake_uncommitted_log_bytes` is how much of the log is behind rows
   stored and not yet committed, of `siglake_uncommitted_log_limit_bytes` it
   may be: a few commits' worth while all is well, and rising for as long as
-  commits cannot be made. `siglake_wal_files_let_go_late` counts the
-  segments whose rows were committed before the log's writer had made or
-  finished their files, which the writer then lets go of itself: none
-  while the log's disk keeps up, some where it stalls for longer than a
-  commit takes.
+  commits cannot be made. `siglake_commits_waited_for_log` counts the
+  commits that waited for the log to hold the last request of their rows
+  (nothing is committed that the log does not hold), and
+  `siglake_wal_files_let_go_late` the segments whose rows were committed
+  while the log's writer had their files open still, which it then lets
+  go of itself: none of either while the log's disk keeps up.
   `siglake_refused_full` counts the requests told
   to send again because the server had no room for them in time: none
   while all is well. `siglake_request_wait_max_ns` is the longest a request

@@ -321,6 +321,7 @@ pub fn run_bench(args: BenchArgs) -> Result<()> {
                             wal_path: None,
                             logged: 0,
                             permit: None,
+                            synced: None,
                         };
                         while segment.bytes < segment_bytes {
                             let payload = payloads.frame(i % payloads.len()).body;

@@ -242,6 +242,9 @@ struct OpenSegment {
     wal_path: Option<PathBuf>,
     /// The bytes it has in the write-ahead log.
     logged: u64,
+    /// The number its log's writer gave the last of its frames
+    /// ([`crate::wal::Synced`]).
+    last_frame: Option<u64>,
     /// The memory this segment has taken of the server's, a permit a MiB,
     /// and how many bytes that is.
     permit: OwnedSemaphorePermit,
@@ -1628,6 +1631,7 @@ impl Shard {
                         records: 0,
                         created: Instant::now(),
                         wal_path: lane.wal.as_ref().map(|w| w.open_segment(id)),
+                        last_frame: None,
                         logged: 0,
                         permit,
                         room: first as usize * PERMIT_BYTES,
@@ -1662,6 +1666,7 @@ impl Shard {
                 seg.logged += (crate::wal::FRAME_HEADER + wire.len() + key.map_or(0, |key| key.len())) as u64;
                 w.append(seg.id, wire, encoding, key)
             });
+            seg.last_frame = wal_seq.or(seg.last_frame);
             // Remembered as taken from here, with what the answer to the
             // same request sent again waits for: the sync this one waits for.
             if let Some(claim) = claim {
@@ -1712,7 +1717,9 @@ impl Lane {
         if let Some(wal) = &self.wal {
             wal.close_segment(seg.id);
         }
-        self.sender.send(Segment { payloads: seg.payloads, from: seg.from, keys: seg.keys, bytes: seg.bytes, records: seg.records, created: seg.created, wal_path: seg.wal_path, logged: seg.logged, permit: Some(seg.permit) });
+        // What the commit of its rows waits for: the last of its frames.
+        let synced = self.wal.as_ref().zip(seg.last_frame).map(|(wal, seq)| wal.synced(seq));
+        self.sender.send(Segment { payloads: seg.payloads, from: seg.from, keys: seg.keys, bytes: seg.bytes, records: seg.records, created: seg.created, wal_path: seg.wal_path, logged: seg.logged, permit: Some(seg.permit), synced });
     }
 
     async fn seal(&self, st: &mut ShardState) {
@@ -1720,6 +1727,8 @@ impl Lane {
         if let Some(wal) = &self.wal {
             wal.close_segment(seg.id);
         }
+        // What the commit of its rows waits for: the last of its frames.
+        let synced = self.wal.as_ref().zip(seg.last_frame).map(|(wal, seq)| wal.synced(seq));
         self.sender
             .send_async(Segment {
                 payloads: seg.payloads,
@@ -1731,6 +1740,7 @@ impl Lane {
                 wal_path: seg.wal_path,
                 logged: seg.logged,
                 permit: Some(seg.permit),
+                synced,
             })
             .await;
     }
@@ -3090,6 +3100,72 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_committed_before_the_log_holds_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("ahead");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = ["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap(), "--remember-requests", "600"];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let name = HeaderValue::from_static("acme.logs");
+        let to = || Addressed { signal: Signal::Logs, table: Some(&name), workspace: None, untold: None, key: None };
+        let until = |what: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !what() && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            what()
+        };
+        let (first, second) = (logs(3), logs(5));
+        let (metrics, engine, tables, shard) = begun(&flags);
+        // A request answered and committed: its table is made, and what it
+        // is remembered by is kept beside the log.
+        assert_eq!(rt.block_on(take_sent(&shard, to(), first.clone(), Encoding::Identity, first.clone())).map_err(|Refusal(status, _)| status), Ok(Took::Now));
+        rt.block_on(shard.seal_now());
+        assert!(until(&|| metrics.rows_committed.load(Relaxed) == 3));
+        // The log's disk stalls: its writer is held where it stands. And
+        // nothing more is kept beside the log, as on a disk that takes no
+        // write: what a commit would keep there of its requests is not kept.
+        let held = tables.as_ref().unwrap().wal_threads[0].hold();
+        let seen = wal.join("tables/acme.logs/seen");
+        let kept: Vec<PathBuf> = std::fs::read_dir(&seen).unwrap().map(|file| file.unwrap().path()).collect();
+        let allow = |of_the_directory: u32, of_its_files: u32| {
+            for file in &kept {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(of_its_files)).unwrap();
+            }
+            std::fs::set_permissions(&seen, std::fs::Permissions::from_mode(of_the_directory)).unwrap();
+        };
+        allow(0o555, 0o444);
+        // A second request is taken meanwhile and is not answered: its
+        // answer waits for its frame. Its segment goes to the workers, and
+        // its rows to the store.
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::ZERO, take_sent(&shard, to(), second.clone(), Encoding::Identity, second.clone())).await;
+            shard.seal_now().await;
+        });
+        // The commit of those rows waits for the frame: nothing of them is
+        // in the table.
+        assert!(until(&|| metrics.commits_waited_for_log.load(Relaxed) == 1));
+        assert_eq!((metrics.commits.load(Relaxed), metrics.rows_committed.load(Relaxed)), (1, 3));
+        // The server is killed as it stands, and its writer never comes to
+        // the frame. (Nothing of it is dropped: that would let the writer
+        // on, as a kill does not.)
+        std::mem::forget((held, shard, tables, engine));
+        allow(0o755, 0o644);
+        // The server that starts finds the request neither in the table,
+        // nor in the log, nor among those remembered. It takes it when its
+        // sender sends it again, and the table has it once.
+        let (metrics, engine, tables, shard) = begun(&flags);
+        assert_eq!(rt.block_on(take_sent(&shard, to(), second.clone(), Encoding::Identity, second.clone())).map_err(|Refusal(status, _)| status), Ok(Took::Now));
+        rt.block_on(shard.seal_now());
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(metrics.records_in.load(Relaxed), 5);
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(8));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_request_whose_sender_goes_away_before_its_answer_is_counted_with_its_rows() {
         let dir = scratch("gone");
         let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
@@ -3153,7 +3229,7 @@ mod tests {
         let memory = Arc::new(Semaphore::new(8));
         let open = |id: u64, rows: usize| {
             let payload = logs(rows);
-            Some(OpenSegment { id, bytes: payload.len(), payloads: vec![payload], from: vec![None], keys: Vec::new(), records: rows as u64, created: Instant::now(), wal_path: None, logged: 0, permit: memory.clone().try_acquire_many_owned(1).unwrap(), room: PERMIT_BYTES })
+            Some(OpenSegment { id, bytes: payload.len(), payloads: vec![payload], from: vec![None], keys: Vec::new(), records: rows as u64, created: Instant::now(), wal_path: None, logged: 0, last_frame: None, permit: memory.clone().try_acquire_many_owned(1).unwrap(), room: PERMIT_BYTES })
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
