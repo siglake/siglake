@@ -581,8 +581,10 @@
   deleted it then: the next start read it into the table a second time.
   1.0.0 did so too. Such a file is now its writer's to delete once it has
   written it, and until then every commit goes on naming the segment as
-  one that is not to be read. `siglake_wal_files_let_go_late` counts
-  them: none while the log's disk keeps up.
+  one that is not to be read. A commit now waits for the log (below), so
+  none comes before its file is made; `siglake_wal_files_let_go_late`
+  counts the files whose commit came while their writer still had them,
+  which the writer then deletes: none while the log's disk keeps up.
 - **Nothing is committed that the log does not hold.** A segment's rows go
   to the table from memory, and where the log's disk stalled for longer
   than a segment takes to its commit, rows were committed whose requests
@@ -595,6 +597,17 @@
   synced where the log syncs: where the disk is well that is long past,
   and where it stalls the commits wait with it.
   `siglake_commits_waited_for_log` counts those that waited.
+- **A segment whose file could not be deleted is named until it is.** A
+  commit names the segments whose rows it puts in the table, so that a
+  start does not read their files, and the commits after it name them no
+  longer, the files being deleted. Where a delete failed, or the sync of
+  the directory after it (a volume that returns an error, or has gone
+  read-only), the file stayed, or could be shown again by a machine that
+  stopped, with no commit naming it: the next start read its rows into
+  the table a second time. 1.0.0 did so too. Such a file is now named by
+  every commit that follows until it is known to be gone, and its delete
+  is tried again with each; a start that cannot make its own deletes last
+  stops.
 
 ## 1.0.0, 18 December 2026
 

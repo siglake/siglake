@@ -358,6 +358,16 @@ struct Unfinished {
     writing: HashSet<PathBuf>,
     /// The same, its rows committed meanwhile.
     committed: HashSet<PathBuf>,
+    /// Its rows committed and its writer done with it, and its file not
+    /// known to be gone: it is being let go of, or its delete failed, or the
+    /// sync of its directory after it. Named as the others are, by every
+    /// commit: a file that stayed, or that a machine that stops may show
+    /// again, with no record naming it, would be read into the table a
+    /// second time.
+    left: HashSet<PathBuf>,
+    /// Those of them whose delete failed, or the sync after it: the next
+    /// call that lets files go takes them and tries again.
+    failed: HashSet<PathBuf>,
 }
 
 fn unfinished() -> &'static std::sync::Mutex<Unfinished> {
@@ -382,20 +392,20 @@ fn not_held(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// The segments whose rows are committed and whose files their writers have
-/// still to let go of ([`Unfinished`]), in the logs the segment files `of`
-/// are of: what a commit's record names beside its own segments
-/// ([`record`]).
+/// still to let go of, or are not known to be gone ([`Unfinished`]), in
+/// the logs the segment files `of` are of: what a commit's record names
+/// beside its own segments ([`record`]).
 pub fn committed_and_held(of: &[PathBuf]) -> Vec<PathBuf> {
     let log = |path: &Path| path.parent().and_then(Path::parent).map(Path::to_path_buf);
     let logs: HashSet<PathBuf> = of.iter().filter_map(|path| log(path)).collect();
     let held = unfinished().lock().expect("the segments not finished");
-    held.committed.iter().filter(|path| log(path).is_some_and(|log| logs.contains(&log))).cloned().collect()
+    held.committed.iter().chain(held.left.iter()).filter(|path| log(path).is_some_and(|log| logs.contains(&log))).cloned().collect()
 }
 
 /// The writer has written all it will of the segment file at `path`, and
 /// holds it open no longer. If the segment's rows were committed meanwhile
-/// the file is let go of here, for good, and only then is it no longer
-/// named by the commits that follow.
+/// the file is let go of here, for good, and only once it is known to be
+/// gone is it no longer named by the commits that follow.
 fn finished(path: &Path, metrics: &Metrics) {
     {
         let mut held = unfinished().lock().expect("the segments not finished");
@@ -403,8 +413,16 @@ fn finished(path: &Path, metrics: &Metrics) {
             return;
         }
     }
-    gone_for_good(&[path.to_path_buf()]);
-    unfinished().lock().expect("the segments not finished").committed.remove(path);
+    let gone = gone_for_good(&[path.to_path_buf()]).is_empty();
+    let mut held = unfinished().lock().expect("the segments not finished");
+    held.committed.remove(path);
+    if !gone {
+        // Named still, and tried again with the next commit's files.
+        held.left.insert(path.to_path_buf());
+        held.failed.insert(path.to_path_buf());
+        return;
+    }
+    drop(held);
     metrics.wal_files_let_go_late.fetch_add(1, Relaxed);
 }
 
@@ -416,18 +434,53 @@ fn finished(path: &Path, metrics: &Metrics) {
 /// A file whose writer has not finished with it is not touched here: its
 /// writer lets it go when it has, and until then the commits that follow
 /// name its segment ([`Unfinished`]).
+///
+/// A file is named from here until it is known to be gone. One that could
+/// not be deleted, here or by its writer, or whose directory could not be
+/// synced after it, stays named, and is tried again with every call.
 pub fn let_go(paths: &[PathBuf]) {
-    gone_for_good(&not_held(paths));
-}
-
-/// Delete these segment files, and sync their directories.
-fn gone_for_good(paths: &[PathBuf]) {
-    for path in paths {
-        if let Err(err) = std::fs::remove_file(path) {
-            eprintln!("remove wal segment {}: {err}", path.display());
+    let trying: Vec<PathBuf> = {
+        let mut trying = not_held(paths);
+        let mut held = unfinished().lock().expect("the segments not finished");
+        held.left.extend(trying.iter().cloned());
+        // With these, those that could not be let go of before: this call
+        // takes them, so that one call at a time tries each.
+        trying.extend(held.failed.drain());
+        trying
+    };
+    if trying.is_empty() {
+        return;
+    }
+    let not_gone: HashSet<PathBuf> = gone_for_good(&trying).into_iter().collect();
+    let mut held = unfinished().lock().expect("the segments not finished");
+    for path in trying {
+        if not_gone.contains(&path) {
+            held.failed.insert(path);
+        } else {
+            held.left.remove(&path);
         }
     }
-    sync_dirs(paths);
+}
+
+/// Delete these segment files, and sync their directories. Returns those
+/// not known to be gone: a file whose delete failed (one that was not there
+/// is gone), or whose directory could not be synced after it, so that a
+/// machine that stops may show the file again.
+fn gone_for_good(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let (mut gone, mut left) = (Vec::with_capacity(paths.len()), Vec::new());
+    for path in paths {
+        match std::fs::remove_file(path) {
+            Ok(()) => gone.push(path.clone()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => gone.push(path.clone()),
+            Err(err) => {
+                eprintln!("remove wal segment {}: {err}", path.display());
+                left.push(path.clone());
+            }
+        }
+    }
+    let unsynced = sync_dirs(&gone);
+    left.extend(gone.into_iter().filter(|path| path.parent().is_some_and(|dir| unsynced.contains(dir))));
+    left
 }
 
 fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalSync, shard: usize, metrics: &Metrics) -> Result<()> {
@@ -615,13 +668,22 @@ pub fn recorded(record: &str) -> HashSet<SegmentName> {
 /// Make the removal of these segment files last: their directories are
 /// synced. Until then a machine that stops may show them again when it
 /// starts, and by then a later commit's record no longer names them.
-fn sync_dirs(paths: &[PathBuf]) {
+/// Returns the directories that could not be synced. One that is not there
+/// has no file to show.
+fn sync_dirs(paths: &[PathBuf]) -> HashSet<PathBuf> {
     let dirs: HashSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
+    let mut unsynced = HashSet::new();
     for dir in dirs {
-        if let Err(err) = File::open(dir).and_then(|dir| dir.sync_all()) {
-            eprintln!("sync {}: {err}", dir.display());
+        match File::open(dir).and_then(|dir| dir.sync_all()) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!("sync {}: {err}", dir.display());
+                unsynced.insert(dir.to_path_buf());
+            }
         }
     }
+    unsynced
 }
 
 /// One whole frame of a segment file.
@@ -701,7 +763,11 @@ pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<Pat
     for path in &gone {
         std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
     }
-    sync_dirs(&gone);
+    // Deleted for good, or the start stops: nothing of this run would name
+    // one that a machine that stops showed again.
+    if let Some(dir) = sync_dirs(&gone).into_iter().next() {
+        bail!("sync {} after the files of committed segments were deleted from it", dir.display());
+    }
     Ok((paths, gone.len()))
 }
 
@@ -836,6 +902,53 @@ mod tests {
         let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("seen")).unwrap().map(|entry| entry.unwrap().path()).collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read(&kept[0]).unwrap(), vec![7; 16]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_segment_whose_file_cannot_be_deleted_is_named_until_the_file_is_gone() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-named-{}", uuid::Uuid::now_v7().simple()));
+        let shard = dir.join("shard-00");
+        // What cannot be deleted as a file, whoever runs this: a directory.
+        let path = shard.join("0000000000002-00000005.wal");
+        std::fs::create_dir_all(&path).unwrap();
+        let later = shard.join("0000000000002-00000006.wal");
+        let named = || recorded(&record(1, [later.clone()].into_iter().chain(committed_and_held(&[later.clone()])))).contains(&(0, 2, 5));
+        // A file that stayed is tried again by whichever call lets files
+        // go next, and the other tests of this process make such calls
+        // too: one of them may have this test's file in hand, and say it
+        // is gone a moment after this test looked. So once the file is
+        // gone this test lets go until it is seen to be.
+        let named_no_longer = || {
+            let began = Instant::now();
+            while named() && began.elapsed() < std::time::Duration::from_secs(30) {
+                let_go(&[]);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            !named()
+        };
+        // The commit's own side: the rows are in the table and the delete
+        // fails. The next commit's record names the segment, and so does
+        // every one after it, while the delete is tried again.
+        let_go(&[path.clone()]);
+        assert!(path.exists() && named());
+        let_go(&[]);
+        assert!(path.exists() && named());
+        // Once it is gone it is named no longer.
+        std::fs::remove_dir(&path).unwrap();
+        assert!(named_no_longer());
+        // The writer's side: a file its commit overtook, which its writer
+        // cannot delete when it has done with it. It is not counted as let
+        // go of, and is named until a later commit finds it gone.
+        std::fs::create_dir_all(&path).unwrap();
+        unfinished().lock().unwrap().writing.insert(path.clone());
+        let_go(&[path.clone()]);
+        let metrics = Metrics::default();
+        finished(&path, &metrics);
+        assert!(path.exists() && named());
+        assert_eq!(metrics.wal_files_let_go_late.load(Relaxed), 0);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(named_no_longer());
         std::fs::remove_dir_all(&dir).ok();
     }
 
