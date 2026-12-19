@@ -4315,6 +4315,14 @@ mod tests {
             table.append(&[file(1)], None).await.unwrap();
             crate::sink::rewrites_settled().await;
             assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
+            // Taken away, and raised by the keeper with the same handle,
+            // which has met no other writing the name and would say it
+            // holds what this handle wrote.
+            over.delete(&hint).await.unwrap();
+            raise_hint(&store, 2).await.unwrap();
+            crate::sink::rewrites_settled().await;
+            assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
+            // Both put back, and the table closed.
             let earlier = get(&plain, &file_list_key(&plain, 1)).await.unwrap().unwrap();
             over.put(&list, PutPayload::from(earlier)).await.unwrap();
             over.put(&hint, PutPayload::from(Bytes::from_static(b"1"))).await.unwrap();
@@ -4322,11 +4330,6 @@ mod tests {
             crate::sink::rewrites_settled().await;
             assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
             assert_eq!(get(&plain, &list).await.unwrap().as_deref().and_then(list_version), Some(2));
-            // Taken away, and raised by the keeper with the same handle.
-            over.delete(&hint).await.unwrap();
-            raise_hint(&store, 2).await.unwrap();
-            crate::sink::rewrites_settled().await;
-            assert_eq!(read_hint(&plain).await.unwrap(), Some(2));
         });
     }
 
