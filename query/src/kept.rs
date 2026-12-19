@@ -629,6 +629,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_of_what_is_no_question_is_refused_before_any_table_is_looked_for() {
+        let dir = scratch("plan-of");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog)).unwrap();
+        let other = || Within { workspaces: Some(vec!["other".to_string()].into()), ..Within::default() };
+        // By the plan alone, a token's words having been its first check at
+        // the endpoint: of a table that is there and of one that is not the
+        // refusal is the same, and neither is looked for.
+        for sql in ["explain describe acme.logs", "explain describe acme.nothere", "explain show tables", "explain explain select count(*) from acme.logs"] {
+            for within in [other(), Within::default()] {
+                let why = engine.run_within(sql, within).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+                assert!(matches!(why, Unanswered::Question(_)) && why.to_string().contains(crate::PLAN_OF_A_QUERY), "{sql}: {why}");
+            }
+            let why = engine.explained(sql, None).await.err().unwrap_or_else(|| panic!("{sql} was planned"));
+            assert!(matches!(why, Unanswered::Question(_)) && why.to_string().contains(crate::PLAN_OF_A_QUERY), "{sql}: {why}");
+        }
+        assert!(engine.tables().is_empty(), "a table was found for a statement that is refused whatever it names");
+        // EXPLAIN of a question is answered in each form it has, and a
+        // token is held to what the question reads.
+        for sql in ["explain select count(*) from acme.logs", "explain analyze select count(*) from acme.logs", "explain verbose select count(*) from acme.logs", "explain format tree select count(*) from acme.logs"] {
+            engine.run_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            let why = engine.run_within(sql, other()).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
+            assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_name_only_called_for_rows_is_not_asked_of_the_catalog() {
         let acme = || Within { workspaces: Some(vec!["acme".to_string()].into()), ..Within::default() };
         let calls = ["select count(*) as n from generate_series(1, 3)", "select count(*) as n from range(1, 4) a, generate_series(1, 2) b", "explain select * from range(1, 4)"];

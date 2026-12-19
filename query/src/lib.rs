@@ -1462,6 +1462,16 @@ impl Engine {
     /// [`Engine::asked`], with the names the statement only calls for rows
     /// known to this task.
     async fn framed(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        // A plan is of a question that reads rows. EXPLAIN of anything
+        // else (of SHOW, which is off when it is asked itself, of
+        // DESCRIBE, of another EXPLAIN) is refused as the asker's, and
+        // before a plan is made of it: that needs no more than the
+        // statement, and the plan of `EXPLAIN DESCRIBE <table>` has no scan
+        // of the table for a token to be held to, though making it looks
+        // for the table, reads it, and says whether it is there.
+        if self.asks_what(sql) == Some(Asks::PlanOfAnother) {
+            return Err(datafusion::error::DataFusionError::Plan(PLAN_OF_A_QUERY.to_string()));
+        }
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let frame = self.ctx.sql_with_options(sql, reads).await?;
         #[cfg(test)]
@@ -1470,12 +1480,6 @@ impl Engine {
             if !self.reads_within(sql, frame.logical_plan(), may).await? {
                 return Err(datafusion::error::DataFusionError::External(Box::new(NotFor)));
             }
-        }
-        // A plan is of a question that reads rows. EXPLAIN of anything
-        // else (of SHOW, which is off when it is asked itself, of
-        // DESCRIBE, of another EXPLAIN) is refused as the asker's.
-        if self.asks_what(sql) == Some(Asks::PlanOfAnother) {
-            return Err(datafusion::error::DataFusionError::Plan(PLAN_OF_A_QUERY.to_string()));
         }
         // DESCRIBE, of a table or of a question, says a column's type as
         // a question meets it. Nothing else of SHOW's kind is answered:
