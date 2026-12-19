@@ -618,3 +618,15 @@ they have held since the reader started).
 - A workspace a request's unqualified table names are read in.
 - Limits a token or a workspace: every question takes from the same reader.
 - A most for one question's memory, apart from all of them together.
+- A number for a metric's series. A series is a metric's name with every
+  attribute of its resource and of its point, and a question that counts
+  or lists every series of a long span (`select distinct metric_name,
+  resource_attributes, point_attributes, ...`) holds each of them whole
+  while it is asked. Measured on a billion points of 1.6 million series
+  over seven days, by a reader of 16 processors whose questions may hold
+  30 GiB together, which is its own choice on a machine of 64 GiB: the
+  seven days are refused after 18 s, 507 with the kind `memory`; one day
+  of them is answered in 21 s, one hour in 1.5 s, and the series of one
+  metric over the seven days in 2.8 s. So such a question is given a
+  metric's name or a shorter range. A column that numbers each series is
+  planned with the metrics query language.
