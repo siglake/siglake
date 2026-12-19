@@ -666,6 +666,14 @@ impl ScanRoom {
         self.held_most.load(Relaxed) * ROOM_PIECE
     }
 
+    /// The bytes of the room that no row group has been given, and how
+    /// many row groups wait for some now: with nothing read, all of it
+    /// and none.
+    pub fn free_and_waiting(&self) -> (u64, usize) {
+        let line = self.line.lock().expect("room");
+        (u64::from(line.free) * ROOM_PIECE, line.waiting.len())
+    }
+
     /// Wait for room for `bytes` and take it, for a row group of the
     /// question whose share of the room `share` is. What needs more than
     /// all the room there is takes all of it, and is read alone.

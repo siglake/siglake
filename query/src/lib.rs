@@ -834,6 +834,10 @@ pub struct ScansHeld {
     /// How many row groups waited for room, and for how many seconds
     /// together.
     pub waited: (u64, f64),
+    /// The bytes no row group has been given, and the row groups that wait
+    /// for some now.
+    pub free: u64,
+    pub waiting: usize,
     /// The bytes of memory the reader holds past which no row group is
     /// started while another is read (0: no such mark), how many waited
     /// for it to hold less, and for how many seconds together.
@@ -1673,7 +1677,10 @@ impl Engine {
     pub fn scans_memory(&self) -> Option<ScansHeld> {
         let room = self.scan_room.as_ref()?;
         let seconds = |ns: &std::sync::atomic::AtomicU64| ns.load(Relaxed) as f64 / 1e9;
+        let (free, waiting) = room.free_and_waiting();
         Some(ScansHeld {
+            free,
+            waiting,
             held: room.held(),
             most: room.most(),
             peak: room.held_most(),

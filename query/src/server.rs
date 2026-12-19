@@ -369,6 +369,8 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
         let _ = writeln!(text, "siglake_query_scans_memory_bytes {}", scans.held);
         let _ = writeln!(text, "siglake_query_scans_memory_limit_bytes {}", scans.most);
         let _ = writeln!(text, "siglake_query_scans_memory_peak_bytes {}", scans.peak);
+        let _ = writeln!(text, "siglake_query_scans_memory_free_bytes {}", scans.free);
+        let _ = writeln!(text, "siglake_query_scans_waiting_row_groups {}", scans.waiting);
         let _ = writeln!(text, "siglake_query_scans_waited_row_groups {}", scans.waited.0);
         let _ = writeln!(text, "siglake_query_scans_waited_s {}", scans.waited.1);
         let _ = writeln!(text, "siglake_query_memory_high_bytes {}", scans.high);
