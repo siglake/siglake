@@ -27,8 +27,11 @@ prototype's repository, before the code moved here.
 - **A disk for each ingest server's write-ahead log** (`--wal-dir`). A
   request is acknowledged once it is synced there, so the disk's sync rate
   bounds the ingest rate. Measured on local NVMe and on EBS gp3 at 8,000 IOPS
-  and 350 MiB/s, which is what the Kubernetes manifests ask for. The log is
-  small: it holds what is not yet committed to the table. What is written
+  and 350 MiB/s, which is what the Kubernetes manifests ask for: the network
+  volume carries what NVMe carries but for small requests from few
+  connections ([Sending](#sending), "Small requests, and a log on a network
+  volume"). The log is small: it holds what is not yet committed to the
+  table. What is written
   to it is compressed, by the sender or else by the server: 150 to 270 MB/s
   at five to six and a half million spans or data points a second and at
   two and a half to three million log records.
@@ -328,6 +331,45 @@ spread again when servers are added or replaced behind something that
 spreads connections and not requests. Told to stop (SIGTERM), a server takes
 no more connections, answers what is under way, writes what its log holds to
 the table and ends.
+
+### Small requests, and a log on a network volume
+
+A request waits for the sync of its bytes in the log, and requests that
+arrive together share one sync. On a local NVMe disk a sync costs so little
+that the size of a request hardly shows. On a network volume each sync of
+small appends is about two writes of the volume's IOPS, and a few
+connections that send small requests one after another are held to that:
+the server's processors stand idle while it waits for the volume. Measured
+with 302 million data points of the hard metric corpus (90 GiB of
+protobuf), the sender on the server's machine: an m9gd.4xlarge with the log
+on its NVMe disk, beside an m9g.4xlarge with the log on gp3 at 8,000 IOPS
+and 350 MiB/s, which is what the Kubernetes manifests ask for. Data points a
+second acknowledged, with MiB/s of protobuf, the middle of three turns:
+
+| data points a request | connections | NVMe | gp3 | gp3 of NVMe |
+|---|---|---|---|---|
+| 437 at the mean, 223 at the median | 16 | 7.45 million (2,279) | 1.64 million (502) | 22% |
+| | 64 | 7.87 million (2,408) | 3.27 million (999) | 42% |
+| | 256 | 7.92 million (2,423) | 7.70 million (2,356) | 97% |
+| 2,188 | 16 | 8.12 million (2,482) | 7.92 million (2,422) | 98% |
+| | 64 | 8.21 million (2,511) | 8.10 million (2,477) | 99% |
+| 8,313 | 16 | 8.29 million (2,534) | 8.08 million (2,470) | 97% |
+| | 64 | 8.29 million (2,534) | 8.18 million (2,502) | 99% |
+
+Log records, 1,982 a request from 16 connections: 4.24 million a second
+(3,314 MiB/s) on NVMe and 4.15 million (3,245 MiB/s) on gp3.
+
+So with the log on a network volume, send a few thousand records, spans or
+data points a request, or send from many connections: either carries what
+NVMe carries. A sender that passes each small request on as it came in does
+neither. The OpenTelemetry Collector's exporters batch only where they are
+told to (`batch` under `sending_queue`, off unless set; 8,192 items or more
+a batch where it is). More IOPS alone do not make up for small requests: the
+same 437 points a request from 16 connections were 2.06 million a second at
+10,000 IOPS and 2.56 million at 24,000, where the time of one write bounds
+it. And the volume's MiB/s is not what binds here: the log writes 247 to
+282 MiB/s at these rates, which the 125 MiB/s a gp3 volume comes with would
+not carry and the manifests' 350 does.
 
 ## Asking
 
