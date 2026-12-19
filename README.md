@@ -287,7 +287,9 @@ and each step under [For agents](#for-agents).
 ## Releases
 
 A release is a tag `v<version>` on a commit whose packages say that version
-(`scripts/set_version.py`) and whose changelog has its entry. The tag starts
+(`scripts/set_version.py`, which also writes a release's version into this
+page and its day into the changelog) and whose changelog has its entry. The
+tag starts
 `.github/workflows/publish.yml`, which builds the image for arm64 and for
 x86-64, each on a machine of its own kind, and pushes them to
 `ghcr.io/siglake/siglake:<version>`: one name, and a machine pulls its own.
