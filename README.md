@@ -208,7 +208,8 @@ limits on rows, bytes and time ([docs/mcp.md](docs/mcp.md)).
 
    | status | `kind` | do |
    |---|---|---|
-   | 400 | `question` | fix the SQL: the message names the table or column |
+   | 400 | `question` | fix the SQL: the message names the column or the function |
+   | 404 | `table` | no table of that name: the message names it, and step 1 lists those there |
    | 401, 403 | `token` | the token is missing or not for that workspace |
    | 503 | `busy`, `catalog`, `store` | ask again after `Retry-After` |
    | 504 | `time` | narrow the time range or the columns |
@@ -241,13 +242,13 @@ Measured and supported today:
   remembers its own, so a request sent again to another may be there twice.
 - Rows leave a table by retention only. There is no delete by query yet.
 
-Not in 1.0, from 0.x: the MCP server and the command-line client, which
-come back in 1.0.1, a live tail, planned for 1.0.2, and further out the
+Not in 1.0, from 0.x: a live tail, planned for 1.0.2, and further out the
 events table and the SigNoz integration, reading the write-ahead log from
 outside, Elasticsearch bulk ingest, the Jaeger API, managed indexes, SQL
 jobs and the audit table, OIDC, bulk import of Parquet, the operator and
-the Helm chart. [CHANGELOG.md](CHANGELOG.md) keeps the list of what is
-planned and for which release.
+the Helm chart. The MCP server and the command-line client are back from
+1.0.1. [CHANGELOG.md](CHANGELOG.md) keeps the list of what is planned and
+for which release.
 
 ## Building
 

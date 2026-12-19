@@ -59,8 +59,8 @@ pub struct LoadgenArgs {
     /// a server that was given tokens.
     #[arg(long)]
     pub token: Option<String>,
-    /// Move the times of every request to now before it is sent
-    /// ([`crate::retime`]): its latest time becomes the moment of sending
+    /// Move the times of every request to now before it is sent: its
+    /// latest time becomes the moment of sending
     /// and the others keep their distance from it. For a load of hours,
     /// whose rows would otherwise carry the payload file's span of time
     /// over and over. It costs the sender a decompression and a

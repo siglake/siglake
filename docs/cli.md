@@ -66,16 +66,15 @@ is not true, and its result names every part it did not run for want of
 the tool that part runs with (the MCP inspector, Claude Code, another
 build of the client): with the full program and with the amd64 build each of
 them ran, and the run of the client alone by itself named no other build. The crate's own
-tests are 99, a reader made of bytes in the shape of each release and one
+tests are 100, a reader made of bytes in the shape of each release and one
 behind TLS among what they ask.
 
-**On macOS the client is untried.** The release's workflow builds it there,
-on a Mac of GitHub's, for both processors
-(`.github/workflows/publish.yml`; `ci.yml` at every push), and neither
-has run yet. On a Linux machine every crate of it compiles for
-`aarch64-apple-darwin` and `x86_64-apple-darwin`, and the program cannot
-be linked there, for want of Apple's own libraries: so nothing of it has
-run on a Mac.
+**On macOS the client is built and asked its version, and no more.** The
+repository's checks at every push and the release's workflow build it
+there, on a Mac of GitHub's, for both processors
+(`.github/workflows/ci.yml`, `publish.yml`), and ask the one that Mac runs
+its version and a server's command. The crate's tests are not run there,
+some of them reading `/proc`, and what this page says was checked on Linux.
 
 ## Where it asks
 
@@ -123,11 +122,11 @@ address on this machine (`localhost`, `127.0.0.1`, `[::1]`).
 
 ```
 endpoint  https://ask.example.com  (profile work)
-reader    1.0.0
+reader    1.0.1
 ready     yes
 asking    allowed with a token, of 3 tables
 trailers  arrive: the count of an answer's rows, and whether it was cut, in every form
-client    1.0.0
+client    1.0.1
 ```
 
 `--json` gives the same as one object. The exit code is 0 only when the
@@ -367,7 +366,9 @@ CSV has no end of its own.
 A pipe whose reader went away (`siglake sql ... | head`) ends the client
 quietly, exit 0.
 
-A client that is stopped closes its connection. The reader ends a question
-whose answer it is sending as soon as that happens; one that has not sent a
-row yet it runs until the question's time is up, so `--timeout` is what
-bounds a question nobody waits for.
+A client that is stopped closes its connection, and a reader from 1.0.1
+ends the question when that happens, before its first row as after it
+([docs/sql-endpoint.md](sql-endpoint.md) says how soon). A reader of 1.0.0
+ends one whose answer it is sending; one that has not sent a row yet it
+runs until the question's time is up, so of such a reader `--timeout` is
+what bounds a question nobody waits for.

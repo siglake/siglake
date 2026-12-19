@@ -122,14 +122,14 @@ pub struct ServeArgs {
     /// until its file is committed, and is lost if the server stops first.
     #[arg(long)]
     pub no_wal: bool,
-    /// The file of tokens ([`crate::tokens`]): with it a request is taken
+    /// The file of tokens: with it a request is taken
     /// only if it bears one of them (`Authorization: Bearer <token>`) that
     /// may send to the workspace the request is for. Default: the file the
     /// environment's SIGLAKE_TOKENS names, and without either every request
     /// is taken.
     #[arg(long)]
     pub tokens: Option<PathBuf>,
-    /// The file of limits ([`crate::limits`]): what each workspace may send
+    /// The file of limits: what each workspace may send
     /// this server a second, in MiB and in rows. A request of a workspace
     /// that has sent what it may is answered 429 and sent again. Default:
     /// the file the environment's SIGLAKE_LIMITS names, and without either
@@ -138,7 +138,7 @@ pub struct ServeArgs {
     pub limits: Option<PathBuf>,
     /// Seconds for which a request that was taken is remembered at the
     /// least, and twice as long at the most, so that the same request sent
-    /// again is not taken twice ([`crate::seen`]): it is answered as taken,
+    /// again is not taken twice: it is answered as taken,
     /// with a partial success that says it was taken before. Two requests
     /// are the same when they are for the same table and their bytes,
     /// decompressed, are the same; a sender that means to send the same

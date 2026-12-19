@@ -101,8 +101,8 @@ pub struct EngineArgs {
     /// The default is what the read path answers from: rows per time
     /// bucket and per value of the counted columns, every word with where
     /// it stands, the values of the service, severity and scope columns,
-    /// each row's minute, and in a table of spans the rows of each trace
-    /// ([`DEFAULT_INDEX`]), and attribute values by the table's shape. Logs
+    /// each row's minute, and in a table of spans the rows of each trace,
+    /// and attribute values by the table's shape. Logs
     /// and spans have those of the resource and of the scope
     /// (`resource-attributes`): what a pod, a host or a deployment is
     /// asked for by. A table of metric data points has those of every
