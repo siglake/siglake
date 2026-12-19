@@ -702,34 +702,38 @@ mod tests {
 
     /// What is asked of the records' attributes, each with whether every
     /// file that has a copy answers it from the copy: by keys no value is
-    /// long under, and in no other way.
-    const QUESTIONS: [(&str, bool); 16] = [
-        ("select log_attributes['model'] as model, count(*) as n from logs group by 1 order by 1", true),
-        ("select count(*) as n from logs where log_attributes['tool'] = 't3'", true),
-        ("select log_attributes['model'] as model, log_attributes['tool'] as tool, count(*) as n from logs where service_name = 'svc-1' group by 1, 2 order by 1, 2", true),
-        ("select attribute(log_attributes, 'model') as model, count(*) as n from logs group by 1 order by 1", true),
-        ("select count(*) as n from logs where attribute(log_attributes, 'tool') = 't1' and log_attributes['model'] = 'm2'", true),
-        ("select timestamp_ns, log_attributes['tool'] as tool from logs where log_attributes['model'] = 'm0' order by timestamp_ns desc limit 5", true),
-        ("select log_attributes['none'] as none, count(*) as n from logs group by 1", true),
+    /// long under, and in no other way. And for some, nothing of what is
+    /// read: the answers alone are compared.
+    const QUESTIONS: [(&str, Option<bool>); 16] = [
+        ("select log_attributes['model'] as model, count(*) as n from logs group by 1 order by 1", Some(true)),
+        ("select count(*) as n from logs where log_attributes['tool'] = 't3'", Some(true)),
+        ("select log_attributes['model'] as model, log_attributes['tool'] as tool, count(*) as n from logs where service_name = 'svc-1' group by 1, 2 order by 1, 2", Some(true)),
+        ("select attribute(log_attributes, 'model') as model, count(*) as n from logs group by 1 order by 1", Some(true)),
+        ("select count(*) as n from logs where attribute(log_attributes, 'tool') = 't1' and log_attributes['model'] = 'm2'", Some(true)),
+        // The first rows of an order. A scan is let off what it has not
+        // read yet once they are found, sooner in one run than in
+        // another, so what is read for such a question is not compared.
+        ("select timestamp_ns, log_attributes['tool'] as tool from logs where log_attributes['model'] = 'm0' order by timestamp_ns desc limit 5", None),
+        ("select log_attributes['none'] as none, count(*) as n from logs group by 1", Some(true)),
         // Under a key that is long in some rows, and under the long ones.
-        ("select log_attributes['model'] as model, count(*) as n from logs where log_attributes['sometimes'] = 's' group by 1 order by 1", false),
-        ("select sum(length(log_attributes['prompt'])) as prompts, count(log_attributes['answer']) as answers, count(*) as n from logs", false),
-        ("select log_attributes['model'] as model, max(length(coalesce(log_attributes['prompt'], log_attributes['answer']))) as longest from logs group by 1 order by 1", false),
+        ("select log_attributes['model'] as model, count(*) as n from logs where log_attributes['sometimes'] = 's' group by 1 order by 1", Some(false)),
+        ("select sum(length(log_attributes['prompt'])) as prompts, count(log_attributes['answer']) as answers, count(*) as n from logs", Some(false)),
+        ("select log_attributes['model'] as model, max(length(coalesce(log_attributes['prompt'], log_attributes['answer']))) as longest from logs group by 1 order by 1", Some(false)),
         // The map whole.
-        ("select body, log_attributes from logs where log_attributes['model'] = 'm1' order by timestamp_ns limit 3", false),
-        ("select cardinality(log_attributes) as entries, count(*) as n from logs group by 1 order by 1", false),
+        ("select body, log_attributes from logs where log_attributes['model'] = 'm1' order by timestamp_ns limit 3", None),
+        ("select cardinality(log_attributes) as entries, count(*) as n from logs group by 1 order by 1", Some(false)),
         // What a window function is given, which the scan hands on as the
         // map: by a key, by a key that is long in some rows, and the map
         // read whole beside a window.
         (
             "select tool, count(*) as n, count(*) filter (where next_tool = tool) as again from (select log_attributes['tool'] as tool, lead(log_attributes['tool']) over (partition by trace_id order by timestamp_ns) as next_tool from logs where log_attributes['model'] = 'm1') group by 1 order by 1",
-            true,
+            Some(true),
         ),
-        ("select model, count(*) as n from (select log_attributes['model'] as model, row_number() over (partition by log_attributes['tool'] order by timestamp_ns desc) as nth from logs) where nth <= 7 group by 1 order by 1", true),
-        ("select count(*) as n, count(before) as followed from (select lag(log_attributes['sometimes']) over (partition by service_name order by timestamp_ns) as before from logs) where before = 's'", false),
+        ("select model, count(*) as n from (select log_attributes['model'] as model, row_number() over (partition by log_attributes['tool'] order by timestamp_ns desc) as nth from logs) where nth <= 7 group by 1 order by 1", Some(true)),
+        ("select count(*) as n, count(before) as followed from (select lag(log_attributes['sometimes']) over (partition by service_name order by timestamp_ns) as before from logs) where before = 's'", Some(false)),
         (
             "select entries, count(*) as n from (select cardinality(log_attributes) as entries, row_number() over (partition by log_attributes['tool'] order by timestamp_ns) as nth from logs where log_attributes['model'] = 'm2') where nth <= 40 group by 1 order by 1",
-            false,
+            Some(false),
         ),
     ];
 
@@ -759,9 +763,9 @@ mod tests {
             // Two files of three have a copy: read from it, a third of
             // the map is read and little more.
             match from_copy {
-                true if bytes * 2 >= plain_bytes => panic!("{sql}: {bytes} bytes read with copies, {plain_bytes} without, by the plan {}", asked(&mixed_at, &format!("explain {sql}")).await.0),
-                true => {}
-                false => assert!(bytes * 10 > plain_bytes * 9, "{sql}: {bytes} bytes read with copies, {plain_bytes} without"),
+                Some(true) if bytes * 2 >= plain_bytes => panic!("{sql}: {bytes} bytes read with copies, {plain_bytes} without, by the plan {}", asked(&mixed_at, &format!("explain {sql}")).await.0),
+                Some(true) | None => {}
+                Some(false) => assert!(bytes * 10 > plain_bytes * 9, "{sql}: {bytes} bytes read with copies, {plain_bytes} without"),
             }
             wanted.push(plain_answer);
         }
@@ -781,7 +785,7 @@ mod tests {
             assert_eq!(&answer, wanted, "merged: {sql}");
             // Its small row groups were written again as one, and the
             // copy with them, of every row: of the older writer's too.
-            if from_copy {
+            if from_copy == Some(true) {
                 assert!(bytes * 4 < plain_bytes, "merged: {sql}: {bytes} bytes read with copies, {plain_bytes} without");
             }
         }
