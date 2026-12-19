@@ -862,6 +862,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_is_kept_of_a_pack_is_of_its_store_as_well_as_of_its_path() {
+        use object_store::local::LocalFileSystem;
+        let dir = std::env::temp_dir().join(format!("siglake-pack-stores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let key = Path::from("t/index/some.ktp");
+        let mut stores = Vec::new();
+        for (name, byte) in [("acme", b'a'), ("other", b'o')] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let store = LocalFileSystem::new_with_prefix(dir.join(name)).unwrap();
+            store.put(&key, PutPayload::from(vec![byte; 4096])).await.unwrap();
+            stores.push((store, byte));
+        }
+        // Two tables' packs keep their ranges in the one place: a pack at the one path in each store is two packs.
+        let kept = Arc::new(Slices::new(1 << 20, Default::default()));
+        let packs = Packs::new().keeping_slices(Some(kept));
+        for turn in 0..2 {
+            for (store, byte) in &stores {
+                let read = packs.read(store, &key, &[0..1024, 2000..2100]).await.unwrap();
+                assert!(read.len() == 2 && read.iter().flatten().all(|got| got == byte), "turn {turn}: {store} was answered another store's bytes");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_long_stretch_is_read_in_pieces_and_near_ones_together() {
         let store = InMemory::new();
         let key = Path::from("index/some.ktp");

@@ -305,6 +305,17 @@ pub(crate) mod tests {
         assert_eq!(Unanswered::of(away()).to_string(), "External error: w.logs: connect to the catalog: refused");
         let refused = anyhow::Error::new(siglake::catalog::Away::said("refused")).context("w.logs");
         assert!(matches!(Unanswered::failed(refused), Unanswered::Away(_)));
+        // A refusal of memory in DataFusion's own words, which list who holds the most, other askers' steps and what
+        // each works on among them: one that did not come by the reader's pool is told in fixed words.
+        let listed = "Additional allocation failed for ExternalSorter[2] with top memory consumers (across reservations) as:\n  GroupedHashAggregateStream[0] (max(payroll.salary))#3(can spill: true) consumed 3.0 MB, peak 3.0 MB.\nError: Failed to allocate additional 2.0 MB";
+        for refused in [DataFusionError::ResourcesExhausted(listed.to_string()), DataFusionError::Context("sorting".into(), Box::new(DataFusionError::ResourcesExhausted(listed.to_string())))] {
+            let why = Unanswered::of(refused);
+            assert!(matches!(why, Unanswered::Memory(_)), "{why}");
+            assert_eq!(why.to_string(), crate::held::NO_MORE);
+        }
+        // One in the reader's own words is told as it is.
+        let own = Unanswered::of(DataFusionError::ResourcesExhausted("2 more bytes of memory were asked for ExternalSorter[2]".into()));
+        assert!(matches!(own, Unanswered::Memory(_)) && own.to_string().contains("asked for ExternalSorter[2]"), "{own}");
         assert!(matches!(Unanswered::failed(anyhow::anyhow!("the store")), Unanswered::Failed(_)));
     }
 
@@ -599,6 +610,15 @@ pub(crate) mod tests {
             let both = meanwhile("select count(*) from acme.logs a join other.logs b on a.body = b.body", whole).await;
             assert_eq!((&both["acme.logs.files_asked"], &both["other.logs.files_asked"], &both["other.logs.rows_to_read"]), (&serde_json::json!(3), &serde_json::json!(7), &serde_json::json!(70)), "{both}");
         }
+        // An answer given whole has its stats made by another way than one given as its rows come: the same
+        // of it. Nothing is counted of a table meanwhile here, and what says that its plan's tables are known
+        // is the file list, which is said of the tables scanned and left out when there are none.
+        let whole = engine.run_within("select body from acme.logs", within(&["acme"])).await.unwrap().stats;
+        assert!(whole["file_list"].is_boolean() && !whole.to_string().contains("other"), "{whole}");
+        assert!(readers_own.iter().all(|key| whole.get(*key).is_none()), "{whole}");
+        assert_eq!(whole["left_out"], crate::STATS_LEFT_OUT, "{whole}");
+        let whole = engine.run("select count(*) from acme.logs a join other.logs b on a.body = b.body").await.unwrap().stats;
+        assert!(whole["file_list"].is_boolean() && whole.get("gets").is_some() && whole.get("left_out").is_none(), "{whole}");
         // A reader of one table says that table's figures by their names alone, as it did.
         let logs = made(None, &dir, "plain.logs", siglake::batch::Shape::Otel).await;
         let one = Engine::with_catalog(&[("logs".to_string(), logs)], &Options::default(), None).unwrap();
