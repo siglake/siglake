@@ -402,6 +402,26 @@
   the same file took 6 s and its `iceberg_scan` of the 70 or so files
   before the merge 7 s. A bound on a merged file's bytes would be the
   mend, and is not in this release.
+- **The latest rows a filter chooses are found without reading every row
+  group.** The twenty latest spans whose conversation holds a word are a
+  sort that keeps twenty rows, over a filter that reads each row to choose
+  it, over a scan. Once the sort holds twenty rows it tells the scan the
+  time of the last of them: a row group that ends before that time is not
+  read, and of an earlier row only what the sort goes by is. Two things
+  kept that from happening before nearly every row group had been read. A
+  filter that keeps few rows gathered them until its input was over, so
+  the sort held nothing and had no time to tell; under a sort that keeps a
+  few rows, a filter now hands on what it keeps of each batch at once. And
+  the scan's row groups were not read in the order of their times; under a
+  sort that goes first by the table's time they now are, the latest first
+  or the earliest. On 16 million spans of agent runs in 1,899 row groups,
+  such a question took 3 s and read 1.5 GiB of the store, asked of a
+  reader just started, where it took 97 s and read 103 GiB. Other
+  questions that keep the first few rows of a sort over a filter read less
+  too. The row groups a scan has begun by then are still read whole, and
+  the sort has a time to tell only once one stream of the scan has handed
+  it as many rows as it keeps: a filter that keeps fewer than that of each
+  stream's share of a table still reads every row group.
 - **A reader stays answerable under a question that has every processor.**
   Health, metrics, and the taking and refusing of questions are done by
   two threads of their own, on which no question runs. On 16 processors
