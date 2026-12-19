@@ -372,6 +372,51 @@ answers that changed has its entry below.
   tell only once one stream of the scan has handed it as many rows as it
   keeps: a filter that keeps fewer than that of each stream's share of a
   table still reads every row group.
+- **A join holds the side with fewer rows to read, whichever way round it is
+  written.** A join holds one of its sides whole and is handed the rows of
+  the other. DataFusion puts the smaller side where it is held, and holds it
+  in one place only when it is small, but only for sides that say how many
+  rows they have. A scan said so only when it gave every row of a table
+  that was asked nothing. Asked a range of time, a comparison or a word, it
+  said nothing, and a join was left as it was written: a table crossed with
+  fifteen rows of values and written with the table first, as a count in
+  each bucket of a histogram is, had the table's rows gathered into one
+  stream and held, and the fifteen rows set against them on one processor.
+  Such a scan now says how many rows it gives at the most: the rows of the
+  row groups it is to read, or of those the rows an index chose. It is said
+  as a figure that is not exact, with nothing of bytes or of any column, so
+  no count and no least or greatest value is answered from it, and no limit
+  is dropped for it. On ten billion metric points, on one m8gd.4xlarge (16
+  processors, 64 GiB), the requests of a day in each of fifteen buckets, by
+  route, from the histograms of one deployment took 2.6 s asked of a reader
+  just started and 2.1 s asked again, where they took 57 s and 56 s; a
+  quantile by route from the same rows, with window functions and two more
+  joins, took 4.5 s and 4.1 s, where it took 113 s. The rows are the same.
+  The reader held 10.3 GiB at the most over each, where it held 7.7 and
+  8.8 GiB: the table's rows now come to the join on every stream of the
+  scan. A join of two tables by a column holds the side that says fewer
+  rows, in one place where they are reckoned fewer than 131,072 and dealt
+  out by the column where they are not; it held the side written first. Of
+  25.7 million rows joined to 2,120 and written first, the reader held
+  3.6 GiB at the most where it held 8.8 GiB, and of the same rows joined to
+  2.4 million, 3.7 GiB where it held 6.4 GiB, in the same time (7 s and
+  3.3 s: reading the rows is what takes it). The side held is the one reckoned
+  smaller, which is not always the smaller: what a scan says is before any
+  comparison DataFusion makes above it, and DataFusion reckons that a fifth
+  of the rows pass a comparison of text or of what a function gives (of a
+  pattern, as few as a twentieth) and that every row passes one of
+  numbers. A side of 8.6 million rows, every one of which passes a
+  comparison so reckoned at a fifth, joined to 2.4 million is the side
+  held, whichever is written first; the reader held 3.9 GiB where, with
+  the smaller side written first, it held 2.9 GiB. What a join
+  holds counts with what questions may hold together
+  (`--questions-memory-mib`), as it did. Of sixteen other questions asked
+  of the same points, two have other plans: a table crossed with 64 values,
+  quick already (0.25 s), is quicker (0.18 s), and a join of two averages
+  by pod holds one of them in one place, in the time it took (0.3 s). The
+  other fourteen, and 41 questions asked of the hard corpus's ten billion
+  log records, have the plans and the times they had, and every one that
+  was answered has the same rows.
 - **OTLP as JSON is rewritten as protobuf at twice the rate.** One processor
   takes 339 MiB of JSON a second where it took 164: a message is written in
   place after room left for its length, a key is found by a name made at

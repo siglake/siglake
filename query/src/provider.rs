@@ -729,10 +729,12 @@ impl LogsTable {
 
     /// A Parquet scan of `units`: each a row group, with the rows of it the
     /// index chose. `known` is what is known of the rows it gives without
-    /// reading them ([`known`]), for a scan of every row of its files.
+    /// reading them ([`known`]), for a scan of every row of its files. Any
+    /// other scan says how many rows it gives at the most ([`at_most`]).
     fn parquet(&self, units: Vec<Unit>, projection: Option<Vec<usize>>, predicate: Option<Arc<dyn PhysicalExpr>>, limit: Option<usize>, known: Option<Statistics>) -> Result<Arc<dyn ExecutionPlan>> {
         let n_groups = self.options.partitions.clamp(1, units.len().max(1));
         let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
+        let said = known.unwrap_or_else(|| at_most(&self.schema, units.iter().map(|unit| unit.rows).sum()));
         // Dealt in turn, so the streams begin with the newest row groups and
         // a file's row groups are read side by side.
         for (i, unit) in units.into_iter().enumerate() {
@@ -767,15 +769,37 @@ impl LogsTable {
         if let Some(predicate) = predicate {
             source = source.with_predicate(predicate);
         }
-        let mut config = FileScanConfigBuilder::new(self.url.clone(), Arc::new(source))
+        let config = FileScanConfigBuilder::new(self.url.clone(), Arc::new(source))
             .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
             .with_projection_indices(projection)?
-            .with_limit(limit);
-        if let Some(known) = known {
-            config = config.with_statistics(known);
-        }
+            .with_limit(limit)
+            .with_statistics(said);
         Ok(DataSourceExec::from_data_source(config.build()))
     }
+}
+
+/// What is known of the rows a scan gives when something is asked of them,
+/// or an index chose them, or they are not every row of their files: that
+/// they are `rows` at the most, the rows it is to read of its row groups. A
+/// comparison the scan is given may still refuse some of them and a limit
+/// may end it sooner, so the figure is said as one that is not exact, and
+/// nothing is said of the rows' bytes or of any column. No count is answered
+/// from it: DataFusion answers one from an exact figure alone ([`known`]).
+///
+/// It is said for the joins. DataFusion puts the smaller side of a join
+/// where the join holds it whole (`JoinSelection`), and holds a side whole
+/// in one place only when it is small, but only for sides that say how many
+/// rows they have. A scan that said nothing left a join as it was written:
+/// a table crossed with fifteen rows of values, written with the table
+/// first, had the table's rows gathered into one stream and held, and the
+/// fifteen rows set against them on one thread. Bytes are not said: what
+/// is known is the rows' size in the file, which is not their size held.
+/// DataFusion goes by rows where a side says no bytes, and reckons bytes
+/// from the rows itself where every column read is of a fixed width.
+fn at_most(schema: &Schema, rows: u64) -> Statistics {
+    let mut said = Statistics::new_unknown(schema);
+    said.num_rows = Precision::Inexact(rows as usize);
+    said
 }
 
 /// What is known of `rows` rows without reading one of them, when they are
@@ -3426,5 +3450,352 @@ mod tests {
         assert!(!range.overlaps(&file(2000, 5000)));
         assert!(!range.overlaps(&file(0, 999)));
         assert_eq!(TimeRange::ALL.and(range), range);
+    }
+
+    /// What the tests of the joins' sides read: `few`, 600 log records in
+    /// one file of six row groups, and `many`, 6,000 in one file of twelve.
+    /// A record's body is its own and no other's, and the records of `few`
+    /// are records 3,000 to 3,599 of `many` again.
+    mod sides {
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
+        use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+        use datafusion::prelude::SessionContext;
+        use siglake::parquet_out::ParquetOptions;
+
+        use super::super::*;
+        use crate::short::tests::{made, put_as, records};
+        use crate::{Engine, Options, Unanswered, Within};
+
+        const FEW: std::ops::Range<usize> = 3_000..3_600;
+        const MANY: usize = 6_000;
+
+        /// When record `row` is of.
+        fn time(row: usize) -> i64 {
+            1_700_000_000_000_000_000 + row as i64 * 1_000_000_000
+        }
+
+        /// A reader of the two tables, made under `dir`, that has read their
+        /// lists of files, with `options` but for the processors it plans for.
+        async fn reader(dir: &std::path::Path, options: Options) -> Engine {
+            let _ = std::fs::remove_dir_all(dir);
+            let (few, store, mut table) = made(dir, "few").await;
+            put_as(&store, &mut table, "few0", &records(FEW.start, FEW.len(), "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 100, ..ParquetOptions::default() }).await;
+            let (many, store, mut table) = made(dir, "many").await;
+            put_as(&store, &mut table, "many0", &records(0, MANY, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+            let engine = Engine::with_catalog(&[("few".to_string(), few), ("many".to_string(), many)], &Options { target_partitions: 4, ..options }, None).unwrap();
+            for table in ["few", "many"] {
+                engine.run(&format!("select count(*) from {table}")).await.unwrap();
+            }
+            engine
+        }
+
+        async fn planned(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+            ctx.sql(sql).await.unwrap_or_else(|err| panic!("{sql}: {err}")).create_physical_plan().await.unwrap_or_else(|err| panic!("{sql}: {err}"))
+        }
+
+        fn words(plan: &Arc<dyn ExecutionPlan>) -> String {
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string()
+        }
+
+        /// The join nearest the top of `plan`: what it says of itself, the
+        /// side it holds whole and the side it is handed rows of.
+        fn join(plan: &Arc<dyn ExecutionPlan>) -> Option<(String, Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
+            if plan.is::<HashJoinExec>() || plan.is::<CrossJoinExec>() || plan.is::<NestedLoopJoinExec>() {
+                let sides = plan.children();
+                return Some((datafusion::physical_plan::displayable(plan.as_ref()).one_line().to_string(), sides[0].clone(), sides[1].clone()));
+            }
+            plan.children().into_iter().find_map(join)
+        }
+
+        /// The scans of data files under `plan`, the first of them first.
+        fn scans(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
+            let files = plan.downcast_ref::<DataSourceExec>().is_some_and(|scan| scan.downcast_to_file_source::<ParquetSource>().is_some());
+            match files {
+                true => vec![plan.clone()],
+                false => plan.children().into_iter().flat_map(scans).collect(),
+            }
+        }
+
+        /// Which of the two tables `plan` reads: the names of their files.
+        fn reads(plan: &Arc<dyn ExecutionPlan>) -> Vec<&'static str> {
+            let mut read = Vec::new();
+            for scan in scans(plan) {
+                let (config, _) = scan.downcast_ref::<DataSourceExec>().unwrap().downcast_to_file_source::<ParquetSource>().unwrap();
+                for file in config.file_groups.iter().flat_map(FileGroup::iter) {
+                    let table = ["few0", "many0"].into_iter().find(|name| file.object_meta.location.as_ref().contains(*name)).expect("a file of one of the two");
+                    if !read.contains(&table) {
+                        read.push(table);
+                    }
+                }
+            }
+            read
+        }
+
+        /// How many rows `plan` says it gives, as DataFusion's rules are told.
+        fn said(plan: &Arc<dyn ExecutionPlan>) -> Precision<usize> {
+            StatisticsContext::new().compute_arc(plan, &StatisticsArgs::new()).unwrap().num_rows
+        }
+
+        /// The rows that answer `sql`, in an order of their own.
+        async fn rows(engine: &Engine, sql: &str) -> Vec<String> {
+            let answer = engine.run(sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
+            let reply: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
+            let mut rows: Vec<String> = reply["rows"].as_array().unwrap().iter().map(|row| row.to_string()).collect();
+            rows.sort();
+            rows
+        }
+
+        /// The one number that answers `sql`.
+        async fn number(engine: &Engine, sql: &str) -> i64 {
+            let rows = rows(engine, sql).await;
+            assert_eq!(rows.len(), 1, "{sql}");
+            let row: serde_json::Value = serde_json::from_str(&rows[0]).unwrap();
+            row.as_object().unwrap().values().next().unwrap().as_i64().unwrap_or_else(|| panic!("{sql}: {row}"))
+        }
+
+        #[test]
+        fn a_scan_that_is_asked_something_says_its_rows_at_the_most_and_no_more() {
+            use arrow::datatypes::Field;
+            let schema = Schema::new(vec![Field::new(col::TIMESTAMP_NS, DataType::Int64, false), Field::new("body", DataType::Utf8, true)]);
+            let told = at_most(&schema, 42);
+            assert_eq!((told.num_rows, told.total_byte_size), (Precision::Inexact(42), Precision::Absent));
+            assert_eq!(told.column_statistics.len(), 2);
+            for column in &told.column_statistics {
+                assert_eq!((&column.min_value, &column.max_value, &column.null_count, &column.distinct_count), (&Precision::Absent, &Precision::Absent, &Precision::Absent, &Precision::Absent));
+            }
+            assert_eq!(at_most(&schema, 0).num_rows, Precision::Inexact(0));
+        }
+
+        /// A table crossed with a few rows of values has the values held and
+        /// the table's rows handed to the join on the scan's own streams,
+        /// whichever is written first; and the rows are the same.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_table_crossed_with_a_few_values_is_not_the_side_held() {
+            let dir = std::env::temp_dir().join(format!("siglake-sides-cross-{}", std::process::id()));
+            let engine = reader(&dir, Options::default()).await;
+            let values = "(values (1, 0.5), (2, 1.0), (3, 2.5)) as v(i, hi)";
+            let (from, chosen) = (time(2_750), "f.log_attributes['tool'] = 't1'");
+            // The table asked: a range of time that cuts a row group, which is two scans put together;
+            // a comparison left to the scan; comparisons DataFusion makes above a scan of every row
+            // (such a scan said how many rows it has before this, and its table was not held then
+            // either); and the shape of a quantile from histograms' buckets, which groups what the
+            // join hands on.
+            let asked = [
+                ("f.body, v.hi".to_string(), "many", format!("f.timestamp_ns >= {from}"), String::new(), (MANY - 2_750) * 3),
+                ("f.body, v.i".to_string(), "many", "f.service_name = 'svc-1'".to_string(), String::new(), MANY / 3 * 3),
+                ("f.body, v.i".to_string(), "few", "length(f.body) >= 0".to_string(), String::new(), FEW.len() * 3),
+                ("f.body, v.i".to_string(), "many", chosen.to_string(), String::new(), MANY / 5 * 3),
+                ("f.service_name, v.i, count(*), max(f.timestamp_ns) filter (where v.hi > 0.75)".to_string(), "many", format!("f.timestamp_ns >= {from} and {chosen}"), " group by f.service_name, v.i".to_string(), 9),
+            ];
+            for (columns, table, holds, groups, answer) in asked {
+                let ways = [format!("select {columns} from {table} f cross join {values} where {holds}{groups}"), format!("select {columns} from {values} cross join {table} f where {holds}{groups}")];
+                for sql in &ways {
+                    let plan = planned(&engine.ctx, sql).await;
+                    let (kind, held, handed) = join(&plan).unwrap_or_else(|| panic!("no join in {}", words(&plan)));
+                    assert!(kind.starts_with("CrossJoinExec"), "{sql}:\n{}", words(&plan));
+                    assert!(reads(&held).is_empty() && reads(&handed) == [&format!("{table}0")[..]], "{sql}:\n{}", words(&plan));
+                }
+                let (first, second) = (rows(&engine, &ways[0]).await, rows(&engine, &ways[1]).await);
+                assert_eq!(first.len(), answer, "{}", ways[0]);
+                assert!(first == second, "{} and {} differ", ways[0], ways[1]);
+            }
+            // A table that has no row in the range is no scan, and the join has no rows.
+            let none = format!("select f.body, v.i from many f cross join {values} where f.timestamp_ns > {}", time(MANY));
+            assert!(scans(&planned(&engine.ctx, &none).await).is_empty() && rows(&engine, &none).await.is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// Of two tables joined by a column, the one with fewer rows to read
+        /// is the side the join holds, whichever is written first: held in
+        /// one place where it is small, and dealt out by the column, as the
+        /// other side then is, where neither is. The fewer rows are the
+        /// scans' own figures: `many` read from a time that leaves it one
+        /// row group is the side held, and `few` is not. A side that is two
+        /// scans, of the row groups a range cuts and of those inside it,
+        /// says the sum of the two.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn of_two_tables_joined_the_one_with_fewer_rows_to_read_is_held() {
+            let dir = std::env::temp_dir().join(format!("siglake-sides-hash-{}", std::process::id()));
+            let engine = reader(&dir, Options::default()).await;
+            // The same reader with no side small enough to be held in one place.
+            let dealing = {
+                let state = engine.ctx.state();
+                let mut config = state.config().clone().with_create_default_catalog_and_schema(false);
+                config.options_mut().optimizer.hash_join_single_partition_threshold = 0;
+                config.options_mut().optimizer.hash_join_single_partition_threshold_rows = 0;
+                SessionContext::new_with_state(SessionStateBuilder::new_from_existing(state).with_config(config).build())
+            };
+            let few = format!("f.timestamp_ns >= {}", time(FEW.start));
+            // (what `many` is asked, the side held, the rows of the join by the body)
+            // The third is two scans of `many` put together, a row group the range cuts and a row group
+            // inside it, each of fewer rows than `few` and the two of more: it is their sum a join goes by.
+            let cut_and_whole = format!("m.timestamp_ns >= {} and m.timestamp_ns < {}", time(2_750), time(3_500));
+            let asked = [
+                (format!("m.timestamp_ns >= {}", time(2_750)), "few0", FEW.len()),
+                (format!("m.timestamp_ns >= {}", time(5_750)), "many0", 0),
+                (cut_and_whole.clone(), "few0", 500),
+            ];
+            for (many, held_side, answer) in asked {
+                let handed_side = if held_side == "few0" { "many0" } else { "few0" };
+                let ways = [
+                    format!("select f.body as a, m.service_name as b from few f join many m on f.body = m.body where {few} and {many}"),
+                    format!("select f.body as a, m.service_name as b from many m join few f on f.body = m.body where {few} and {many}"),
+                ];
+                for sql in &ways {
+                    for (ctx, mode) in [(&engine.ctx, "mode=CollectLeft"), (&dealing, "mode=Partitioned")] {
+                        let plan = planned(ctx, sql).await;
+                        let (kind, held, handed) = join(&plan).unwrap_or_else(|| panic!("no join in {}", words(&plan)));
+                        assert!(kind.starts_with("HashJoinExec") && kind.contains(mode), "{sql}: {mode}:\n{}", words(&plan));
+                        assert!(reads(&held) == [held_side] && reads(&handed) == [handed_side], "{sql}: {mode}:\n{}", words(&plan));
+                        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+                        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), answer, "{sql}: {mode}");
+                    }
+                }
+                let (first, second) = (rows(&engine, &ways[0]).await, rows(&engine, &ways[1]).await);
+                assert!(first.len() == answer && first == second, "{} and {} differ", ways[0], ways[1]);
+            }
+            // By a condition alone, the same: 600 rows are held and not 3,250.
+            let later = format!("m.timestamp_ns > f.timestamp_ns + {}", 2_398 * 1_000_000_000i64);
+            let many = format!("m.timestamp_ns >= {}", time(2_750));
+            for sql in [format!("select count(*) from few f join many m on {later} where {few} and {many}"), format!("select count(*) from many m join few f on {later} where {few} and {many}")] {
+                let plan = planned(&engine.ctx, &sql).await;
+                let (kind, held, handed) = join(&plan).unwrap_or_else(|| panic!("no join in {}", words(&plan)));
+                assert!(kind.starts_with("NestedLoopJoinExec") && reads(&held) == ["few0"] && reads(&handed) == ["many0"], "{sql}:\n{}", words(&plan));
+                assert_eq!(number(&engine, &sql).await, 180_900, "{sql}");
+            }
+            // What the two sides say. `few` from its first time on is every row group of it, one scan.
+            // `many` from within its sixth row group is two scans put together: the six row groups
+            // inside the range, and the one the range cuts. What a join is told of the side is the
+            // two figures added.
+            let one = planned(&engine.ctx, &format!("select f.body from few f where {few}")).await;
+            let two = planned(&engine.ctx, &format!("select m.body from many m where {many}")).await;
+            let mut told: Vec<Precision<usize>> = scans(&two).iter().map(said).collect();
+            told.sort_by_key(|rows| *rows.get_value().unwrap());
+            let three = planned(&engine.ctx, &format!("select m.body from many m where {cut_and_whole}")).await;
+            let seen = (scans(&one).iter().map(said).collect::<Vec<_>>(), told, said(&two), scans(&three).iter().map(said).collect::<Vec<_>>(), said(&three));
+            let most = Precision::Inexact;
+            assert_eq!(seen, (vec![most(FEW.len())], vec![most(500), most(3_000)], most(3_500), vec![most(500), most(500)], most(1_000)), "{}\n{}\n{}", words(&one), words(&two), words(&three));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// No count is answered from what a scan says it gives at the most:
+        /// each is the count of the rows, with something asked of them, under
+        /// a limit and past an offset, and of what a join hands on. And a
+        /// scan says an exact figure only where it gives every row of its
+        /// table, the table asked nothing.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_count_is_of_the_rows_and_not_of_what_a_scan_says_at_the_most() {
+            let dir = std::env::temp_dir().join(format!("siglake-sides-count-{}", std::process::id()));
+            let engine = reader(&dir, Options::default()).await;
+            let (from, fifth) = (time(2_750), "length(log_attributes['sometimes']) > 1");
+            // Of every row with nothing asked: answered as it was.
+            assert_eq!(number(&engine, "select count(*) from many").await, MANY as i64);
+            let counts = [
+                (format!("select count(*) from many where timestamp_ns >= {from}"), MANY - 2_750),
+                (format!("select count(*) from many where {fifth}"), MANY / 5),
+                (format!("select count(*) from many where not ({fifth})"), MANY / 5 * 4),
+                ("select count(*) from many where length(body) > 1000".to_string(), 0),
+                ("select count(*) from many where log_attributes['tool'] = 't1'".to_string(), MANY / 5),
+                // Under a limit and past an offset: where DataFusion reckons fewer rows pass than do,
+                // and where it reckons more.
+                (format!("select count(*) from (select body from many where not ({fifth}) limit 100 offset 1300)"), 100),
+                (format!("select count(*) from (select body from many where not ({fifth}) offset 4790)"), 10),
+                (format!("select count(*) from (select body from many where {fifth} limit 100 offset 1195)"), 5),
+                (format!("select count(*) from (select body from many where {fifth} offset 1200)"), 0),
+                (format!("select count(*) from (select body from many where timestamp_ns >= {from} limit 7)"), 7),
+                (format!("select count(*) from (select body from many where timestamp_ns >= {from} offset 3245)"), 5),
+                ("select count(*) from (select body from many limit 7 offset 5998)".to_string(), 2),
+                // Of joins, and of two scans put together.
+                (format!("select count(*) from few f join many m on f.body = m.body where f.timestamp_ns >= {} and m.timestamp_ns >= {from}", time(FEW.start)), FEW.len()),
+                (format!("select count(*) from few f cross join (values (1), (2), (3)) as v(i) where f.timestamp_ns >= {}", time(FEW.start + 100)), 1_500),
+                (format!("select count(*) from (select body from few where timestamp_ns >= {} union all select body from many where {fifth})", time(FEW.start)), FEW.len() + MANY / 5),
+            ];
+            for (sql, answer) in &counts {
+                assert_eq!(number(&engine, sql).await, *answer as i64, "{sql}");
+                // A scan says an exact figure only where it gives every row of its table: one that
+                // the table is asked nothing of, whatever a filter above it then asks.
+                let plan = planned(&engine.ctx, sql).await;
+                for scan in scans(&plan) {
+                    let whole = if reads(&scan) == ["few0"] { FEW.len() } else { MANY };
+                    assert!(matches!(said(&scan), Precision::Inexact(rows) if rows <= whole) || said(&scan) == Precision::Exact(whole), "{sql}: {:?} of\n{}", said(&scan), words(&plan));
+                }
+            }
+            // The least and the greatest time with a count, where the scan says neither.
+            let sql = format!("select count(*) as n, min(timestamp_ns) as first, max(timestamp_ns) as last from many where timestamp_ns >= {from}");
+            let row: serde_json::Value = serde_json::from_str(&rows(&engine, &sql).await[0]).unwrap();
+            assert_eq!((row["n"].as_i64(), row["first"].as_i64(), row["last"].as_i64()), (Some(3_250), Some(from), Some(time(MANY - 1))), "{sql}");
+            // A scan of every row with nothing asked says how many they are, as it did.
+            let plan = planned(&engine.ctx, "select body from many").await;
+            assert_eq!(scans(&plan).iter().map(said).collect::<Vec<_>>(), [Precision::Exact(MANY)], "{}", words(&plan));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// What a scan says it gives at the most is the rows it is to read:
+        /// the rows an index chose where one did, the row groups' rows
+        /// where a comparison is left to the scan, and the rows a limit
+        /// leaves where any rows will do. It is never fewer than the rows
+        /// that come.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn what_a_scan_says_is_the_rows_it_is_to_read() {
+            let dir = std::env::temp_dir().join(format!("siglake-sides-rows-{}", std::process::id()));
+            let engine = reader(&dir, Options::default()).await;
+            // (the question, the rows that come, what its scans say they give, the least first)
+            let exact = Precision::Exact;
+            let most = Precision::Inexact;
+            let asked = [
+                // Every row of the table, whatever a filter above the scan asks: exact, as it was.
+                ("select body from many where length(log_attributes['sometimes']) > 1".to_string(), MANY / 5, vec![exact(MANY)]),
+                // A comparison the scan is left to make: every row group's rows.
+                ("select body from many where service_name = 'svc-1'".to_string(), MANY / 3, vec![most(MANY)]),
+                // A time range that cuts a row group: the row groups inside it, and the one it cuts.
+                (format!("select body from many where timestamp_ns >= {} and length(body) >= 0", time(2_750)), MANY - 2_750, vec![most(500), most(3_000)]),
+                // Rows an index chose: those rows.
+                ("select body from many where word_terms(body, '000042')".to_string(), 1, vec![most(1)]),
+                // Under a limit, where any rows will do: the rows the limit leaves to read.
+                ("select body from many limit 5".to_string(), 5, vec![most(5)]),
+                (format!("select body from many where timestamp_ns >= {} limit 5", time(3_000)), 5, vec![most(5)]),
+                // No row group to read: no scan.
+                (format!("select body from many where timestamp_ns >= {}", time(MANY)), 0, vec![]),
+            ];
+            let mut seen = Vec::new();
+            let mut expected = Vec::new();
+            for (sql, come, say) in asked {
+                let plan = planned(&engine.ctx, &sql).await;
+                let mut told: Vec<Precision<usize>> = scans(&plan).iter().map(said).collect();
+                told.sort_by_key(|rows| *rows.get_value().unwrap());
+                let answer = engine.run(&sql).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
+                let reply: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
+                let came = reply["rows"].as_array().unwrap().len();
+                // Never fewer than the rows that come, and what the reader says it read for the answer.
+                let all: usize = told.iter().map(|rows| *rows.get_value().unwrap()).sum();
+                let read: u64 = answer.stats.as_object().unwrap().iter().filter(|(key, _)| key.ends_with("rows_to_read")).filter_map(|(_, rows)| rows.as_u64()).sum();
+                seen.push((sql.clone(), came, told, came <= all, read));
+                expected.push((sql, come, say, true, all as u64));
+            }
+            assert_eq!(seen, expected);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A side a join holds whole is counted with what the question
+        /// holds: a join that would hold more than questions may is given
+        /// up for memory. A table crossed with a few values is no longer
+        /// held, so a question that holds the values is answered by a
+        /// reader that could not have held the table's rows.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_side_held_whole_is_counted_with_what_questions_hold() {
+            let dir = std::env::temp_dir().join(format!("siglake-sides-held-{}", std::process::id()));
+            // 600 rows of `few` with their long text are a megabyte and a half.
+            let engine = reader(&dir, Options { questions_memory_bytes: 1 << 20, ..Options::default() }).await;
+            let few = format!("f.timestamp_ns >= {}", time(FEW.start));
+            let crossed = format!("select f.log_attributes['prompt'] as p, v.i from few f cross join (values (1), (2)) as v(i) where {few}");
+            assert_eq!(rows(&engine, &crossed).await.len(), FEW.len() * 2);
+            let joined = format!("select f.log_attributes['prompt'] as p, m.service_name from few f join many m on f.body = m.body where {few} and m.timestamp_ns >= {}", time(2_750));
+            let plan = planned(&engine.ctx, &joined).await;
+            let (kind, held, _) = join(&plan).unwrap();
+            assert!(kind.contains("mode=CollectLeft") && reads(&held) == ["few0"], "{}", words(&plan));
+            assert!(matches!(engine.run_within(&joined, Within::default()).await, Err(Unanswered::Memory(_))), "{joined}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
