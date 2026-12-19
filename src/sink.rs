@@ -958,6 +958,16 @@ pub async fn rewrites_settled() {
     }
 }
 
+/// For a test of what is made of these counts: each of the seven a server
+/// says, raised by an amount of its own.
+#[cfg(test)]
+pub(crate) fn count_more(more: [u64; 7]) {
+    let counts = [&COUNTED.put_off, &COUNTED.sent_again, &COUNTED.refused_for_anothers, &COUNTED.refused_for_too_many, &COUNTED.late, &COUNTED.given_up, &COUNTED.left];
+    for (count, more) in counts.into_iter().zip(more) {
+        count.fetch_add(more, Relaxed);
+    }
+}
+
 /// For tests: how many waits for the writes put off found some to wait
 /// for, and how many ran out with some still to be sent.
 #[cfg(test)]
@@ -1333,7 +1343,10 @@ impl Rewrites {
 /// process, where the names every commit writes again are written as in
 /// Google Cloud Storage. Under a name that begins `slow-`, the store takes
 /// 300 ms to say what such a name holds; under one that begins `never-`,
-/// it takes no write of such a name.
+/// it takes no write of such a name; and under one that begins `held-` it
+/// does not say what such a name holds before a wait for the writes put
+/// off has begun, so that a write put off has certainly not gone when
+/// whoever put it off comes to wait for it, and goes as soon as it does.
 #[cfg(test)]
 pub(crate) const MEMORY_FOR_TESTS: &str = "/siglake-memory-for-tests";
 
@@ -1349,6 +1362,9 @@ impl Store {
         }
         if under.starts_with("never-") {
             by.never.store(true, Relaxed);
+        }
+        if under.starts_with("held-") {
+            by.held_from.store(WAITS.0.load(Relaxed), Relaxed);
         }
         Store { store: over, url: format!("memory:///{under}"), prefix: under, pointer: None, again: Some(Rewrites::new(by).shared()) }
     }
@@ -1817,6 +1833,9 @@ mod tests {
         /// Those writings say that their version has no list, and are of
         /// this table.
         rivals_have_none: Mutex<Option<uuid::Uuid>>,
+        /// A read waits until more waits for the writes put off have begun
+        /// than this many ([`WAITS`]): none, where it is the most there can be.
+        pub(super) held_from: AtomicU64,
     }
 
     impl std::fmt::Display for Told {
@@ -1863,6 +1882,10 @@ mod tests {
                 0 => {}
                 ms => tokio::time::sleep(Duration::from_millis(ms)).await,
             }
+            let from = self.held_from.load(Relaxed);
+            while from != u64::MAX && WAITS.0.load(Relaxed) <= from {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             if self.get_fails.try_update(Relaxed, Relaxed, |fails| fails.checked_sub(1)).is_ok() {
                 return Err(object_store::Error::Generic { store: "told", source: "Server returned non-2xx status code: 503 Service Unavailable".into() });
             }
@@ -1904,7 +1927,7 @@ mod tests {
     }
 
     pub(super) fn told(over: &Arc<dyn ObjectStore>) -> Arc<Told> {
-        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0), get_fails: AtomicU64::new(0), rivals: Mutex::new(Default::default()), rivals_have_none: Mutex::new(None) })
+        Arc::new(Told { inner: over.clone(), puts: AtomicU64::new(0), gets: AtomicU64::new(0), bodies: AtomicU64::new(0), deletes: AtomicU64::new(0), next: Mutex::new(Default::default()), never: Default::default(), get_ms: AtomicU64::new(0), get_fails: AtomicU64::new(0), rivals: Mutex::new(Default::default()), rivals_have_none: Mutex::new(None), held_from: AtomicU64::new(u64::MAX) })
     }
 
     /// A handle on the table in the store under `by` that writes such
@@ -2739,6 +2762,32 @@ mod tests {
         // And one that is not there.
         refuses("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
         assert!(rewrites.read(&name, number).await.unwrap().is_none());
+        // A version with no list: the name is written with no bytes and
+        // the word that it holds nothing, on the same condition.
+        let none = Version { of: 4, table: Some(uuid::Uuid::from_u128(7)), read: number, has };
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"abe\"\r\nx-goog-generation: 15\r\n\r\n");
+        let taken = UpdateVersion::from(client.put_opts(&name, PutPayload::from(Bytes::new()), put_options(over("13"), &none, true)).await.unwrap());
+        assert_eq!(taken.version.as_deref(), Some("15"));
+        {
+            let sent = requests.lock().unwrap();
+            let request = sent.last().unwrap();
+            assert!(request.starts_with("put /bucket/table%2fmetadata%2fversion%2dhint%2etext "), "{request}");
+            for said in ["content-length: 0\r\n", "x-goog-if-generation-match: 13\r\n", "x-goog-meta-siglake-version: 4\r\n", "x-goog-meta-siglake-holds: nothing\r\n", "x-goog-meta-siglake-table: 00000000-0000-0000-0000-000000000007\r\n"] {
+                assert!(request.contains(said), "{said:?} is not in {request}");
+            }
+        }
+        // Its head says which version has none: there are no bytes to ask for, and none are.
+        let asked = requests.lock().unwrap().len();
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"abe\"\r\nlast-modified: Fri, 18 Dec 2026 21:00:00 GMT\r\nx-goog-generation: 15\r\nx-goog-meta-siglake-version: 4\r\nx-goog-meta-siglake-holds: nothing\r\nx-goog-meta-siglake-table: 00000000-0000-0000-0000-000000000007\r\n\r\n");
+        let seen = rewrites.read(&name, number).await.unwrap().unwrap();
+        assert_eq!((seen.version.version.as_deref(), seen.rank, seen.table), (Some("15"), Some(4), Some(uuid::Uuid::from_u128(7))));
+        assert_eq!(requests.lock().unwrap().len(), asked + 1);
+        // A head that says no version, and bytes that come with a later
+        // writing, which says its own: that is what is gone by.
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 2\r\netag: \"abd\"\r\nlast-modified: Fri, 18 Dec 2026 21:00:00 GMT\r\nx-goog-generation: 14\r\n\r\n");
+        refuses("HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"abf\"\r\nlast-modified: Fri, 18 Dec 2026 21:00:00 GMT\r\nx-goog-generation: 16\r\nx-goog-meta-siglake-version: 6\r\nx-goog-meta-siglake-holds: nothing\r\nx-goog-meta-siglake-table: 00000000-0000-0000-0000-000000000007\r\n\r\n");
+        let seen = rewrites.read(&name, number).await.unwrap().unwrap();
+        assert_eq!((seen.version.version.as_deref(), seen.rank, seen.table), (Some("16"), Some(6), Some(uuid::Uuid::from_u128(7))));
         // Taken away, there or not.
         refuses("HTTP/1.1 204 No Content\r\n\r\n");
         client.delete(&name).await.unwrap();

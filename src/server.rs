@@ -2717,23 +2717,33 @@ mod tests {
 
     /// A server's table that is closed has written the names its commits
     /// write again before its close is done: here those of its first
-    /// version, closed at once, with the store taking 300 ms to say what
-    /// the names hold before they can be written. And the server's own
-    /// figures count what became of such writes.
+    /// version, closed at once, in a store that does not say what a name
+    /// holds, for it to be written, before the close has come to wait
+    /// for its writes. And the server's own figures say each count of
+    /// what became of such writes as it is.
     #[test]
     fn a_table_that_is_closed_has_its_names_written_and_the_figures_count_them() {
         let _one = crate::sink::one_at_a_time().blocking_lock();
-        let sink = format!("file://{}/slow-closed-{}", crate::sink::MEMORY_FOR_TESTS, std::process::id());
+        let sink = format!("file://{}/held-closed-{}", crate::sink::MEMORY_FOR_TESTS, std::process::id());
         let before = crate::sink::rewrites_counted();
         let (metrics, engine, _tables, shard) = begun(&["--sink", &sink, "--no-wal"]);
         drop(shard);
         engine.shutdown().unwrap();
         assert_eq!(hint_at(&sink), Some(1));
-        let (counted, figures) = (crate::sink::rewrites_counted(), metrics.snapshot());
-        assert_eq!(counted.left, before.left);
-        assert!(counted.put_off > before.put_off);
-        assert_eq!((figures.rewrites_put_off, figures.rewrites_left, figures.rewrites_given_up), (counted.put_off, counted.left, counted.given_up));
-        assert!(crate::metrics::prometheus(&figures).contains(&format!("siglake_rewrites_put_off {}\n", counted.put_off)));
+        let closed = crate::sink::rewrites_counted();
+        assert!(closed.put_off > before.put_off);
+        assert_eq!((closed.left, closed.given_up), (before.left, before.given_up));
+        // Each count raised by an amount of its own: the figures say each as it is.
+        let seven = |counted: &crate::sink::RewriteCounts| [counted.put_off, counted.sent_again, counted.refused_for_anothers, counted.refused_for_too_many, counted.late, counted.given_up, counted.left];
+        crate::sink::count_more([1, 2, 3, 4, 5, 6, 7]);
+        let (counted, figures) = (seven(&crate::sink::rewrites_counted()), metrics.snapshot());
+        let said = [figures.rewrites_put_off, figures.rewrites_sent_again, figures.rewrites_refused_for_anothers, figures.rewrites_refused_for_too_many, figures.rewrites_late, figures.rewrites_given_up, figures.rewrites_left];
+        assert_eq!(said, counted);
+        assert_eq!(std::array::from_fn::<u64, 7, _>(|n| counted[n] - seven(&closed)[n]), [1, 2, 3, 4, 5, 6, 7]);
+        let text = crate::metrics::prometheus(&figures);
+        for (name, count) in ["put_off", "sent_again", "refused_for_anothers", "refused_for_too_many", "late", "given_up", "left"].into_iter().zip(counted) {
+            assert!(text.contains(&format!("siglake_rewrites_{name} {count}\n")), "{name}");
+        }
     }
 
     #[test]

@@ -1066,4 +1066,27 @@ mod tests {
         run_upkeep(AskedToKeepUp::parse_from(["upkeep", "--table", &location]).args).unwrap();
         assert_eq!(ran_out() - before, 1);
     }
+
+    /// `upkeep` and `file-list` have written the names their commits
+    /// write again when they end: here the list's name, which each finds
+    /// gone, in a store that does not say what a name holds, for it to be
+    /// written, before whoever put the write off has come to wait for it.
+    #[test]
+    fn upkeep_and_file_list_end_with_the_names_written() {
+        use clap::Parser;
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let location = format!("file://{}/held-ended-{}", crate::sink::MEMORY_FOR_TESTS, std::process::id());
+        let plain = made(&rt, &location);
+        let key = plain.key(iceberg::CURRENT_LIST);
+        let there = || rt.block_on(async { plain.store.get(&key).await.is_ok() });
+        let left = crate::sink::rewrites_counted().left;
+        rt.block_on(plain.store.delete(&key)).unwrap();
+        crate::merge::run_file_list(AskedForAList::parse_from(["file-list", "--table", &location]).args).unwrap();
+        assert!(there());
+        rt.block_on(plain.store.delete(&key)).unwrap();
+        run_upkeep(AskedToKeepUp::parse_from(["upkeep", "--table", &location]).args).unwrap();
+        assert!(there());
+        assert_eq!(crate::sink::rewrites_counted().left, left);
+    }
 }

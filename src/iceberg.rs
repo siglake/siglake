@@ -1104,7 +1104,11 @@ pub async fn read_snapshot_first(store: &Store, shape: Shape) -> Result<Option<(
     let current_key = current_list_key(store);
     let (current, hinted) = tokio::join!(get(store, &current_key), read_hint(store));
     let hinted = hinted?;
-    // A name that says its version has no list is as one that is not there.
+    // A name that says its version has no list is as one that is not
+    // there. What keeps no bytes from being read as a list is that they
+    // decode as none, here as in every release: this check only spares
+    // the line below, said of a list that cannot be read, which this is
+    // not.
     if let Some(bytes) = current?.filter(|bytes| !no_list(bytes)) {
         match FileList::decode(&bytes) {
             Ok(list) if readable(list.format) && hinted.is_none_or(|hinted| hinted <= list.version) => {
@@ -1197,6 +1201,7 @@ async fn read_snapshot_cataloged(store: &Store, pointer: &crate::catalog::Pointe
     };
     let Some(at) = at? else { return Ok(None) };
     if lists {
+        // No bytes say that the version has no list, and decode as none: the check says so, and the decoding is what holds.
         let this_version = |bytes: &Bytes| Some(bytes).filter(|bytes| !no_list(bytes)).and_then(|bytes| FileList::decode(bytes).ok()).filter(|list| readable(list.format) && list.version == at.version);
         // A failure to read the list under the fixed name is not the table's.
         let list = match first.ok().flatten().as_ref().and_then(this_version) {
