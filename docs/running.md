@@ -1359,8 +1359,8 @@ What the store does otherwise than S3, and what is done about it:
   waits for all of it when it ends. What is still owed then is said on
   standard error, the name and the version, and counted
   (`rewrites_left`). The programs that commit and end wait so too,
-  once each: `upkeep`, `file-list`, `make-table`, `make-workspace` and
-  `retention` among them. A program that is killed
+  once each: `upkeep`, `file-list`, `create-table`, `create-workspace`
+  and `retention` among them. A program that is killed
   waits for nothing, and its names are behind until the next commit.
   `/stats` and `/metrics` have these counts, a process's own since its
   start: `rewrites_put_off`, `rewrites_sent_again`,
