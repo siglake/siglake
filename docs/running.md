@@ -1554,8 +1554,8 @@ What the store does otherwise than S3, and what is done about it:
     manifests: in 47 and 44 requests, and 0.2 to 0.5 s over two askings
     of each. Over one left with its list it took 2 requests and under
     0.1 s.
-  - `make-table` and `retention`, each a program that makes one version
-    and ends, seven times one after another with a catalog and with
+  - `create-table` and `retention`, each a program that makes one
+    version and ends, seven times one after another with a catalog and with
     none: each ended in 0.2 to 0.5 seconds and had no word on standard
     error for the names, and after each the file list, and with no
     catalog the hint, said the version it had made.
