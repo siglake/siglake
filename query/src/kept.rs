@@ -629,6 +629,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_does_not_start_with_a_table_named_as_a_workspaces() {
+        let dir = scratch("dotted");
+        let own = made(None, &dir, "plain.x", siglake::batch::Shape::Otel).await;
+        for name in ["public.x", "default.x", "acme.x", "datafusion.default.x"] {
+            for catalog in [None, Some(Catalog::memory())] {
+                let why = Engine::with_catalog(&[(name.to_string(), own.clone())], &Options::default(), catalog).err().unwrap_or_else(|| panic!("started with {name}"));
+                assert!(format!("{why:#}").contains(crate::DOTTED) && format!("{why:#}").contains(name), "{name}: {why:#}");
+            }
+        }
+        // Named by one word it is the default workspace's, asked for alone or with the workspace's name.
+        let engine = Engine::with_catalog(&[("x".to_string(), own)], &Options::default(), Some(Catalog::memory())).unwrap();
+        assert!(count(&engine, "x").await.unwrap().contains(r#""n":0"#));
+        assert!(count(&engine, "default.x").await.unwrap().contains(r#""n":0"#));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_table_that_cannot_be_asked_for_is_not_listed_beside_the_one_its_name_finds() {
         let dir = scratch("listed-once");
         let catalog = Catalog::memory();

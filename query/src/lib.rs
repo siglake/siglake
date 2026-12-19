@@ -266,6 +266,9 @@ impl Within {
     }
 }
 
+/// Why a reader does not start with a table named `<workspace>.<table>`.
+pub const DOTTED: &str = "a table the reader is started with is named by one word and is of the default workspace; the tables of a workspace are the catalog's, and are asked for as <workspace>.<table> without the reader being told of them";
+
 /// What a question may take, and of which workspaces it may read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Within {
@@ -983,6 +986,14 @@ impl Engine {
         let maker = Arc::new(Maker { options: options.clone(), reads: reads.clone(), slices: slices.clone(), store_options, env: ctx.runtime_env(), room: scan_room.clone(), made: Default::default() });
         let registry = Arc::new(Registry::default());
         for (name, location) in tables {
+            // A table the reader is started with is of the default
+            // workspace and named by one word. A name with a dot in it
+            // would be read as a workspace's and a table's: 1.0.0 took
+            // `public.x` for `x`, `public` being what its own tables'
+            // schema was called, and failed to start on any other. Now
+            // that `public` is a workspace's name like any other, none is
+            // taken: a workspace's tables are the catalog's.
+            anyhow::ensure!(!name.contains('.'), "{}: {name}", DOTTED);
             // A table is told by where it is, or by the name a catalog
             // keeps it under: the catalog then says where it is.
             let store = match location.contains("://") {
