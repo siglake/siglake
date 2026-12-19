@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use clap::Args;
 use http_body_util::{BodyExt, Empty, Full};
-use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST};
+use hyper::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST, RETRY_AFTER};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,21 @@ pub struct LoadgenArgs {
     /// then, and what was given up is counted (`unanswered`).
     #[arg(long)]
     pub retry_failed: bool,
+    /// Seconds a request the server will not take for now (429, 503; over
+    /// gRPC UNAVAILABLE, or RESOURCE_EXHAUSTED with a RetryInfo) is sent
+    /// again for at the most, counted from when it was first sent. While
+    /// a load's time runs (--seconds) no request is given up: this holds
+    /// once that time is up, and throughout a load without one. A request
+    /// given up is counted (`given_up`, and among `unanswered`), no other
+    /// is started, and the command fails; a server that takes the request
+    /// within this time loses nothing. Each kind of such answer is said
+    /// once and counted (`send_again`). The request is sent again after
+    /// 20 ms, a little later each time and after a second at the most,
+    /// whatever wait the server asks for (`Retry-After`, the delay of a
+    /// RetryInfo): that wait is said and recorded, and not kept to. 0:
+    /// without end.
+    #[arg(long, default_value_t = 120.0)]
+    pub send_again_secs: f64,
     /// Give no request a name. Without this every request bears an
     /// `Idempotency-Key` of its own, the same each time that request is
     /// sent again: a payload file is sent over and over, and a server that
@@ -192,6 +207,9 @@ struct Counters {
     resent: AtomicU64,
     timed_out: AtomicU64,
     unanswered: AtomicU64,
+    /// Requests given up after the server would not take them for longer
+    /// than a request is sent again, which are among the unanswered too.
+    given_up: AtomicU64,
     /// Requests the server refused, which are among the errors too; those
     /// refused one after another, over all the connections, since a request
     /// was last taken; and connections that ended on an error.
@@ -242,6 +260,53 @@ impl Refusals {
     }
 }
 
+/// What a server has answered requests it would not take for now, which
+/// are sent again: each status and the server's words with it once, how
+/// many answers said so, and the longest wait one of them asked for.
+#[derive(Default)]
+struct SendAgains(Mutex<Vec<SendAgain>>);
+
+#[derive(Debug, Clone, Serialize)]
+struct SendAgain {
+    said: String,
+    answers: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_asked_s: Option<f64>,
+}
+
+const OTHER_SEND_AGAINS: &str = "answers of other kinds";
+
+impl SendAgains {
+    /// Count such an answer, and say whether it is the first of its kind:
+    /// that one is said, and no other.
+    fn count(&self, why: &str, asked: Option<Duration>) -> bool {
+        let mut kinds = self.0.lock().expect("the answers");
+        let why = match kinds.len() >= REFUSAL_KINDS && !kinds.iter().any(|kind| kind.said == why) {
+            true => OTHER_SEND_AGAINS,
+            false => why,
+        };
+        let asked = asked.map(|asked| asked.as_secs_f64());
+        match kinds.iter_mut().find(|kind| kind.said == why) {
+            Some(kind) => {
+                kind.answers += 1;
+                kind.wait_asked_s = match (kind.wait_asked_s, asked) {
+                    (Some(most), Some(asked)) => Some(most.max(asked)),
+                    (most, asked) => most.or(asked),
+                };
+                false
+            }
+            None => {
+                kinds.push(SendAgain { said: why.to_string(), answers: 1, wait_asked_s: asked });
+                true
+            }
+        }
+    }
+
+    fn kinds(&self) -> Vec<SendAgain> {
+        self.0.lock().expect("the answers").clone()
+    }
+}
+
 /// How many requests refused one after another, none taken between, end a
 /// sender: as many as one round of its payload file holds, and of a file of
 /// more requests than this, or of rows converted as they are sent, this
@@ -270,7 +335,15 @@ struct LoadResult {
     otlp_bytes: u64,
     wire_bytes: u64,
     errors: u64,
+    /// Times a request was sent again: once for each answer that the
+    /// server would not take it for now (`send_again`), and with
+    /// --retry-failed once for each request that failed on the way.
     retries: u64,
+    /// What the server answered the requests it would not take for now:
+    /// each status and the server's words once, with the answers that said
+    /// so and the longest wait one of them asked for, in seconds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    send_again: Vec<SendAgain>,
     /// Connections opened again because the server had ended the one
     /// before, as it does when a connection reaches its age.
     reconnects: u64,
@@ -283,8 +356,11 @@ struct LoadResult {
     /// until they were: the server may hold their rows, and nothing here
     /// counts them as acknowledged. With --retry-failed there is one only
     /// where the server stayed away longer past the load's time than the
-    /// sender goes on asking.
+    /// sender goes on asking. Among them are the requests given up after
+    /// the server would not take them for longer than --send-again-secs
+    /// (`given_up`).
     unanswered: u64,
+    given_up: u64,
     /// Requests the server refused, which are not sent again; they are
     /// among `errors` too. And what it refused them with: each status and
     /// the server's words once, with the requests answered so.
@@ -514,7 +590,12 @@ fn retimed(signal: crate::batch::Signal, encoding: Encoding, frame: Frame, withi
 /// The outcome of one request, as far as retrying goes.
 enum Outcome {
     Accepted,
-    Busy,
+    /// Not taken for now, and to be sent again: the status and the
+    /// server's words, and the wait it asked for where it named one.
+    Busy {
+        why: String,
+        asked: Option<Duration>,
+    },
     Refused(String),
 }
 
@@ -531,11 +612,16 @@ async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&
                 req = req.header(CONTENT_ENCODING, enc);
             }
             let resp = sender.send_request(req.body(Full::new(frame.body.clone()))?).await?;
-            let status = resp.status();
+            let (status, wait) = (resp.status(), resp.headers().get(RETRY_AFTER).cloned());
             let body = resp.into_body().collect().await?.to_bytes();
             Ok(match status {
                 StatusCode::OK => Outcome::Accepted,
-                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => Outcome::Busy,
+                // What a server answers that will not take the request for
+                // now, with the seconds it asks its sender to wait.
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => Outcome::Busy {
+                    why: refusal(&status.to_string(), &String::from_utf8_lossy(&body)),
+                    asked: wait.and_then(|wait| wait.to_str().ok()?.trim().parse::<f64>().ok()).and_then(|secs| Duration::try_from_secs_f64(secs).ok()),
+                },
                 other => Outcome::Refused(refusal(&other.to_string(), &String::from_utf8_lossy(&body))),
             })
         }
@@ -561,6 +647,9 @@ async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&
             // the headers of an answer that is nothing else.
             let said = |name: &str| collected.trailers().and_then(|trailers| trailers.get(name)).or_else(|| headers.get(name));
             let words = said("grpc-message").map(|words| percent_decoded(words.as_bytes())).unwrap_or_default();
+            // The RetryInfo among the details of the status, where there
+            // is one, and the wait it asks for.
+            let retry = || said("grpc-status-details-bin").and_then(|details| retry_info(details.as_bytes()));
             Ok(match said("grpc-status").and_then(|status| status.to_str().ok()) {
                 Some("0") => Outcome::Accepted,
                 // UNAVAILABLE is what a server answers that has no room
@@ -568,8 +657,8 @@ async fn send(conn: &mut Conn, target: &str, routes: (&str, &str), headers: &[(&
                 // over the server's limit, unless the answer says the
                 // request may be sent again, which OTLP has it say with a
                 // RetryInfo.
-                Some("14") => Outcome::Busy,
-                Some("8") if said("grpc-status-details-bin").is_some_and(|details| says_retry(details.as_bytes())) => Outcome::Busy,
+                Some("14") => Outcome::Busy { why: refusal("gRPC status 14 UNAVAILABLE", &words), asked: retry().flatten() },
+                Some("8") if retry().is_some() => Outcome::Busy { why: refusal("gRPC status 8 RESOURCE_EXHAUSTED", &words), asked: retry().flatten() },
                 Some(code) => Outcome::Refused(refusal(&format!("gRPC status {code}{}", grpc_name(code)), &words)),
                 None => Outcome::Refused(refusal(&format!("no gRPC status, HTTP {http}"), &words)),
             })
@@ -630,10 +719,76 @@ fn percent_decoded(said: &[u8]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// A field of a protobuf message: a number, or bytes.
+#[derive(Clone, Copy)]
+enum Field<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+}
+
+/// The fields of a protobuf message with their numbers, as far as it can
+/// be read; those of a fixed width are passed over.
+fn fields(mut rest: &[u8]) -> Vec<(u64, Field<'_>)> {
+    fn varint(rest: &mut &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let read: &[u8] = *rest;
+            let (byte, more) = read.split_first()?;
+            *rest = more;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    fn taken<'a>(rest: &mut &'a [u8], len: u64) -> Option<&'a [u8]> {
+        let read: &'a [u8] = *rest;
+        let len = usize::try_from(len).ok().filter(|len| *len <= read.len())?;
+        let (taken, more) = read.split_at(len);
+        *rest = more;
+        Some(taken)
+    }
+    let mut found = Vec::new();
+    while let Some(key) = varint(&mut rest) {
+        match key & 7 {
+            0 => match varint(&mut rest) {
+                Some(value) => found.push((key >> 3, Field::Number(value))),
+                None => break,
+            },
+            2 => match varint(&mut rest).and_then(|len| taken(&mut rest, len)) {
+                Some(bytes) => found.push((key >> 3, Field::Bytes(bytes))),
+                None => break,
+            },
+            1 if taken(&mut rest, 8).is_some() => {}
+            5 if taken(&mut rest, 4).is_some() => {}
+            _ => break,
+        }
+    }
+    found
+}
+
+/// The first field of a number that is bytes, and the first that is a
+/// number.
+fn bytes_at<'a>(fields: &[(u64, Field<'a>)], wanted: u64) -> Option<&'a [u8]> {
+    fields.iter().find_map(|(number, field)| match field {
+        Field::Bytes(bytes) if *number == wanted => Some(*bytes),
+        _ => None,
+    })
+}
+
+fn number_at(fields: &[(u64, Field<'_>)], wanted: u64) -> Option<u64> {
+    fields.iter().find_map(|(number, field)| match field {
+        Field::Number(value) if *number == wanted => Some(*value),
+        _ => None,
+    })
+}
+
 /// Whether the details of a gRPC status (`grpc-status-details-bin`, which
-/// is base64) hold a `RetryInfo`: with it a server that answers
-/// RESOURCE_EXHAUSTED says the request may be sent again.
-fn says_retry(details: &[u8]) -> bool {
+/// is base64) hold a `RetryInfo`, and the wait it asks for where it names
+/// one: with a RetryInfo a server that answers RESOURCE_EXHAUSTED says the
+/// request may be sent again.
+fn retry_info(details: &[u8]) -> Option<Option<Duration>> {
     let mut bytes = Vec::with_capacity(details.len());
     let (mut held, mut bits) = (0u32, 0u32);
     for &letter in details {
@@ -652,8 +807,24 @@ fn says_retry(details: &[u8]) -> bool {
             bytes.push((held >> bits) as u8);
         }
     }
-    const NAME: &[u8] = b"google.rpc.RetryInfo";
-    bytes.windows(NAME.len()).any(|window| window == NAME)
+    // The details of a google.rpc.Status (3) are each the name of a type
+    // (1) and a message of that type (2). A RetryInfo is a wait (1), which
+    // is seconds (1) and nanoseconds (2).
+    fields(&bytes).into_iter().find_map(|(number, field)| {
+        let detail = match field {
+            Field::Bytes(detail) if number == 3 => fields(detail),
+            _ => return None,
+        };
+        if !bytes_at(&detail, 1).is_some_and(|name| name.ends_with(b"google.rpc.RetryInfo")) {
+            return None;
+        }
+        Some(bytes_at(&detail, 2).and_then(|info| bytes_at(&fields(info), 1)).map(|wait| {
+            let wait = fields(wait);
+            // Seconds below zero are no wait.
+            let secs = number_at(&wait, 1).filter(|secs| *secs <= i64::MAX as u64).unwrap_or(0);
+            Duration::new(secs, number_at(&wait, 2).unwrap_or(0).min(999_999_999) as u32)
+        }))
+    })
 }
 
 async fn fetch_body(target: &str) -> Result<Bytes> {
@@ -1047,11 +1218,18 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
     // What the server refused requests with, and whether it refused so
     // many in a row that the sender stopped.
     let (refusals, all_refused) = (Arc::new(Refusals::default()), Arc::new(AtomicBool::new(false)));
+    // What the server answered requests it would not take for now, and
+    // whether one was given up; how long one is sent again before it is,
+    // which is not while a load's time runs: that ends the sending itself.
+    let (send_agains, gave_up) = (Arc::new(SendAgains::default()), Arc::new(AtomicBool::new(false)));
+    let send_again_for = (args.send_again_secs > 0.0).then(|| Duration::try_from_secs_f64(args.send_again_secs).unwrap_or(Duration::MAX));
+    let timed = args.seconds.is_some();
     let mut latencies: Vec<u32> = rt.block_on(async {
         let mut tasks = Vec::new();
         for n in 0..args.connections {
             let (rx, counters, target, stop, names) = (rx.clone(), counters.clone(), target.clone(), stop.clone(), names.clone());
             let (refusals, all_refused) = (refusals.clone(), all_refused.clone());
+            let (send_agains, gave_up) = (send_agains.clone(), gave_up.clone());
             // The table or the workspace this connection's requests name,
             // and the token they bear.
             let named: Option<(&'static str, String)> = match (args.tables.is_empty(), args.workspaces.is_empty()) {
@@ -1069,9 +1247,10 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                 let mut lat: Vec<u32> = Vec::new();
                 let mut conn = connect(&target, grpc).await?;
                 while let Ok(frame) = rx.recv_async().await {
-                    // The server takes none of them: what was made ready
-                    // to be sent is not sent.
-                    if all_refused.load(Relaxed) {
+                    // The server takes none of them, or a request has
+                    // been given up: what was made ready to be sent is not
+                    // sent.
+                    if all_refused.load(Relaxed) || gave_up.load(Relaxed) {
                         continue;
                     }
                     if let Some((rate, given)) = &pace {
@@ -1091,6 +1270,9 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                     let name = names.as_ref().map(|(sender, next)| format!("{sender}-{}", next.fetch_add(1, Relaxed)));
                     let name = name.as_deref();
                     let (mut attempt, mut sent_again) = (0u32, false);
+                    // When the request was sent that the server first
+                    // would not take for now.
+                    let mut not_taken_since: Option<Instant> = None;
                     // Sent, with no answer to it: the server may have taken
                     // it. And, past the load's time, until when a sender
                     // that sends again goes on asking for that answer.
@@ -1141,8 +1323,30 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
                                 }
                                 break;
                             }
-                            Ok(Outcome::Busy) => {
+                            // Not taken for now: the same request
+                            // again, after a wait of the sender's own.
+                            // Each kind of such answer is said once.
+                            Ok(Outcome::Busy { why, asked }) => {
                                 counters.retries.fetch_add(1, Relaxed);
+                                if send_agains.count(&why, asked) {
+                                    let asked = asked.map(|asked| format!(", and asks for a wait of {} s", asked.as_secs_f64())).unwrap_or_default();
+                                    eprintln!("request not taken for now: {why}{asked} (said this once; each such answer is counted, and the request sent again)");
+                                }
+                                // Not without end, where the load's time
+                                // does not end the sending.
+                                let since = *not_taken_since.get_or_insert(t);
+                                if send_again_for.is_some_and(|most| (!timed || stop.load(Relaxed)) && since.elapsed() >= most) {
+                                    counters.unanswered.fetch_add(1, Relaxed);
+                                    counters.given_up.fetch_add(1, Relaxed);
+                                    if !gave_up.swap(true, Relaxed) {
+                                        eprintln!(
+                                            "a request has been sent again for {:.1} s and the server has not taken it: it is given up (--send-again-secs), and no other is started",
+                                            since.elapsed().as_secs_f64()
+                                        );
+                                        stop.store(true, Relaxed);
+                                    }
+                                    return Ok(lat);
+                                }
                                 attempt += 1;
                                 tokio::time::sleep(Duration::from_millis(20 * u64::from(attempt.min(50)))).await;
                             }
@@ -1304,6 +1508,7 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         _ => None,
     };
     let (refused, unanswered, lost) = (counters.refused.load(Relaxed), counters.unanswered.load(Relaxed), counters.lost.load(Relaxed));
+    let given_up = counters.given_up.load(Relaxed);
     let merges = |f: fn(&Snapshot) -> u64| match (&before, last) {
         (Some(a), Some(b)) => Some(f(b).saturating_sub(f(a))),
         _ => None,
@@ -1325,10 +1530,12 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
         wire_bytes: counters.wire_bytes.load(Relaxed),
         errors: counters.errors.load(Relaxed),
         retries: counters.retries.load(Relaxed),
+        send_again: send_agains.kinds(),
         reconnects: counters.reconnects.load(Relaxed),
         resent: counters.resent.load(Relaxed),
         timed_out: counters.timed_out.load(Relaxed),
         unanswered,
+        given_up,
         refused,
         refusals: refusals.kinds(),
         all_refused: all_refused.load(Relaxed),
@@ -1413,8 +1620,12 @@ pub fn run_loadgen(args: LoadgenArgs) -> Result<()> {
     if result.all_refused {
         failed.push(format!("it refused {refused_run} one after another and took none between, so the sender stopped"));
     }
-    if unanswered > 0 {
-        failed.push(format!("{unanswered} requests were sent and never answered"));
+    if given_up > 0 {
+        let kinds: Vec<String> = result.send_again.iter().map(|kind| format!("{} answers: {}", kind.answers, kind.said)).collect();
+        failed.push(format!("{given_up} requests were given up: the server would not take them for longer than --send-again-secs, {} s ({})", args.send_again_secs, kinds.join("; ")));
+    }
+    if unanswered > given_up {
+        failed.push(format!("{} requests were sent and never answered", unanswered - given_up));
     }
     if lost > 0 {
         failed.push(format!("{lost} of the {} connections ended on an error", args.connections));
@@ -1471,9 +1682,12 @@ mod tests {
         /// takes, which is for ever with `None`.
         quiet: Duration,
         merge: Option<Duration>,
+        /// For how long after its first request it takes none for now, and
+        /// answers each as a server does that is to be sent it again.
+        sends_again: Duration,
     }
 
-    const TAKES_ALL: Plan = Plan { limit: usize::MAX, commits: true, quiet: Duration::from_millis(600), merge: Some(Duration::from_millis(400)) };
+    const TAKES_ALL: Plan = Plan { limit: usize::MAX, commits: true, quiet: Duration::from_millis(600), merge: Some(Duration::from_millis(400)), sends_again: Duration::ZERO };
 
     /// The rows of each request of a test's payload file.
     const ROWS: u32 = 10;
@@ -1483,6 +1697,10 @@ mod tests {
         rows: AtomicU64,
         refused: AtomicU64,
         taken_at: Mutex<Option<Instant>>,
+        /// The answers that a request is to be sent again, and when the
+        /// first request came.
+        told: AtomicU64,
+        asked_at: std::sync::OnceLock<Instant>,
     }
 
     impl Fake {
@@ -1511,6 +1729,14 @@ mod tests {
             }
             let grpc = req.headers().get(CONTENT_TYPE).is_some_and(|said| said == "application/grpc");
             let body = req.into_body().collect().await.map(|body| body.to_bytes()).unwrap_or_default();
+            if self.asked_at.get_or_init(Instant::now).elapsed() < self.plan.sends_again {
+                self.told.fetch_add(1, Relaxed);
+                let (status, why) = (StatusCode::TOO_MANY_REQUESTS, "no room for now: send again");
+                return Ok(match grpc {
+                    true => crate::server::grpc_response(crate::server::grpc_status(status), why),
+                    false => crate::server::refused(status, why),
+                });
+            }
             // A gRPC message has five bytes before it.
             let over = body.len().saturating_sub(if grpc { 5 } else { 0 }) > self.plan.limit;
             if over {
@@ -1531,7 +1757,7 @@ mod tests {
 
     /// A server of the test, and where it listens.
     fn fake(plan: Plan) -> (String, Arc<Fake>) {
-        let fake = Arc::new(Fake { plan, rows: AtomicU64::new(0), refused: AtomicU64::new(0), taken_at: Mutex::new(None) });
+        let fake = Arc::new(Fake { plan, rows: AtomicU64::new(0), refused: AtomicU64::new(0), taken_at: Mutex::new(None), told: AtomicU64::new(0), asked_at: std::sync::OnceLock::new() });
         let (at, told) = std::sync::mpsc::channel();
         let served = fake.clone();
         std::thread::spawn(move || {
@@ -1686,13 +1912,82 @@ mod tests {
         assert_eq!(percent_decoded(b"50%25 of it%0Aleft%"), "50% of it\nleft%");
     }
 
-    /// RESOURCE_EXHAUSTED is sent again only where the server says it may be.
+    /// A request the server will not take for now is sent again until it
+    /// is taken: nothing is lost, and what the server said is in the record
+    /// once, with every such answer counted.
+    #[test]
+    fn a_request_not_taken_for_now_is_sent_again_until_it_is_taken() {
+        for (how_sent, said, wait) in [(None, "429 Too Many Requests: no room for now: send again", Some(1.0)), (Some("--grpc"), "gRPC status 14 UNAVAILABLE: no room for now: send again", None)] {
+            let (target, fake) = fake(Plan { sends_again: Duration::from_millis(300), ..TAKES_ALL });
+            let line: Vec<&str> = how_sent.into_iter().chain(["--send-again-secs", "20"]).collect();
+            let (how, record, _) = sent(&target, &[64; 6], &line);
+            how.expect("a load of which everything was taken in the end");
+            let told = fake.told.load(Relaxed);
+            assert!(told >= 2, "{told} answers that a request be sent again");
+            assert_eq!((fake.rows.load(Relaxed), record["rows"].as_u64(), record["requests"].as_u64()), (60, Some(60), Some(6)), "{record}");
+            assert_eq!((record["retries"].as_u64(), record["errors"].as_u64(), record["unanswered"].as_u64(), record["given_up"].as_u64()), (Some(told), Some(0), Some(0), Some(0)), "{record}");
+            // One kind of answer, which is what is said once.
+            let mut kind = serde_json::json!({"said": said, "answers": told});
+            if let Some(wait) = wait {
+                kind["wait_asked_s"] = serde_json::json!(wait);
+            }
+            assert_eq!(record["send_again"], serde_json::json!([kind]));
+        }
+        // The requests a sender has in hand when its load's time is up are
+        // sent again until they are taken.
+        let (target, fake) = fake(Plan { sends_again: Duration::from_millis(600), ..TAKES_ALL });
+        let (how, record, took) = sent(&target, &[64; 6], &["--seconds", "0.2", "--send-again-secs", "20"]);
+        how.expect("a load whose last requests were taken after its time");
+        assert!(took >= Duration::from_millis(600), "{took:?}");
+        assert!(record["rows"].as_u64() >= Some(20) && record["rows"].as_u64() == Some(fake.rows.load(Relaxed)), "{record}");
+        assert_eq!((record["unanswered"].as_u64(), record["given_up"].as_u64()), (Some(0), Some(0)), "{record}");
+        // A kind is said the first time, and the longest wait asked for is kept.
+        let kinds = SendAgains::default();
+        assert!(kinds.count("503 Service Unavailable: stopping", Some(Duration::from_secs(1))));
+        assert!(!kinds.count("503 Service Unavailable: stopping", Some(Duration::from_secs(7))) && !kinds.count("503 Service Unavailable: stopping", None));
+        assert!(kinds.count("429 Too Many Requests: no room", None));
+        let kinds = kinds.kinds();
+        assert_eq!((kinds[0].answers, kinds[0].wait_asked_s, kinds[1].answers, kinds[1].wait_asked_s), (3, Some(7.0), 1, None));
+    }
+
+    /// A request the server never takes is not sent again without end: in
+    /// a load without a time, and past the time of one that has it, the
+    /// request is given up after --send-again-secs and the load has failed.
+    #[test]
+    fn a_request_never_taken_is_given_up_and_the_load_fails() {
+        for how_sent in [None, Some("--grpc")] {
+            let (target, fake) = fake(Plan { sends_again: Duration::MAX, ..TAKES_ALL });
+            let line: Vec<&str> = how_sent.into_iter().chain(["--send-again-secs", "0.4"]).collect();
+            let (how, record, took) = sent(&target, &[64; 6], &line);
+            let why = format!("{:#}", how.expect_err("a load of which nothing was taken"));
+            assert!(why.contains("2 requests were given up") && why.contains("--send-again-secs, 0.4 s") && !why.contains("never answered"), "{why}");
+            assert!(took >= Duration::from_millis(400) && took < Duration::from_secs(10), "{took:?}");
+            // One request of each connection, and none started after them.
+            let told = fake.told.load(Relaxed);
+            assert_eq!((fake.rows.load(Relaxed), record["rows"].as_u64(), record["retries"].as_u64()), (0, Some(0), Some(told)), "{record}");
+            assert_eq!((record["given_up"].as_u64(), record["unanswered"].as_u64(), record["send_again"][0]["answers"].as_u64()), (Some(2), Some(2), Some(told)), "{record}");
+        }
+        // While a load's time runs no request is given up, however short
+        // the limit; when it is up, the ones in hand are.
+        let (target, _) = fake(Plan { sends_again: Duration::MAX, ..TAKES_ALL });
+        let (how, record, took) = sent(&target, &[64; 6], &["--seconds", "0.8", "--send-again-secs", "0.1"]);
+        let why = format!("{:#}", how.expect_err("a load of which nothing was taken"));
+        assert!(why.contains("2 requests were given up"), "{why}");
+        assert!(took >= Duration::from_millis(800) && took < Duration::from_secs(10), "{took:?}");
+        assert_eq!((record["rows"].as_u64(), record["given_up"].as_u64(), record["unanswered"].as_u64()), (Some(0), Some(2), Some(2)), "{record}");
+    }
+
+    /// RESOURCE_EXHAUSTED is sent again only where the server says it may
+    /// be, and a RetryInfo that names a wait is read for it.
     #[test]
     fn only_a_retry_info_says_that_a_request_may_be_sent_again() {
         // A google.rpc.Status with one detail: a RetryInfo, and a QuotaFailure.
-        assert!(says_retry(b"CAgSBGZ1bGwaLgoodHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLlJldHJ5SW5mbxICCAE="));
-        assert!(!says_retry(b"CAgSBGZ1bGwaLwopdHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLlF1b3RhRmFpbHVyZRICCAE"));
-        assert!(!says_retry(b""));
+        assert_eq!(retry_info(b"CAgSBGZ1bGwaLgoodHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLlJldHJ5SW5mbxICCAE="), Some(None));
+        assert_eq!(retry_info(b"CAgSBGZ1bGwaLwopdHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLlF1b3RhRmFpbHVyZRICCAE"), None);
+        assert_eq!(retry_info(b""), None);
+        // A RetryInfo that asks for three and a half seconds, and one that names no wait.
+        assert_eq!(retry_info(b"CAgSBGZ1bGwaNgoodHlwZS5nb29nbGVhcGlzLmNvbS9nb29nbGUucnBjLlJldHJ5SW5mbxIKCggIAxCAyrXuAQ=="), Some(Some(Duration::from_millis(3500))));
+        assert_eq!(retry_info(b"CA4SBWxhdGVyGiwKKHR5cGUuZ29vZ2xlYXBpcy5jb20vZ29vZ2xlLnJwYy5SZXRyeUluZm8SAA=="), Some(None));
     }
 
     /// How long a rest has to last goes by the server's own waits.

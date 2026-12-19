@@ -598,7 +598,12 @@ returns:
   done, which for a short load is the commit; `settle_wait_seconds` is how
   long the sender waited after the commit, and `merges_while_waiting` the
   merges that ended meanwhile. The merges of a compactor beside the
-  server are not looked at.
+  server are not looked at. What `/stats` counts is the whole server, every
+  table and every sender: while another sender's rows go on being
+  committed, or merges of another table go on, there is no rest to see,
+  the wait runs to its end (`--wait-merged-secs`), which is said, and the
+  load ends as one that did not settle (`settled` is false and the command
+  fails). A load that is waited for is the only one its server is sent.
 
 A wait that runs out is said on standard error and in the record
 (`committed` or `settled` is false), and the command fails. So does a load
@@ -609,6 +614,22 @@ kind of answer, and not sent again, over HTTP and over gRPC alike, and a
 sender that has a whole round of its file refused with nothing taken
 between stops there. The record is written in every case. `scripts/e2e.sh`
 prints the sender's exit status and goes on to stop the server either way.
+
+A request the server will not take for now is sent again: one answered
+429 or 503, over gRPC `UNAVAILABLE`, or `RESOURCE_EXHAUSTED` with a
+`RetryInfo`. The sender waits 20 ms before it sends the request again, a
+little longer each time and a second at the most; the wait the server
+asks for (`Retry-After`, the delay of a `RetryInfo`) is said and recorded,
+and not kept to. Each kind of such answer is said once and counted:
+`retries` counts the answers, and `send_again` holds each status and the
+server's words with the answers that said so and the longest wait one of
+them asked for. While a load's time runs (`--seconds`) no request is given
+up. Once it is up, and throughout a load without one, a request that has
+been sent again for two minutes (`--send-again-secs`; 0 is without end) is
+given up: it is counted (`given_up`, and among `unanswered`), no other
+request is started, and the command fails after its record is written. A
+server that is away for a while, or a workspace held to what it may send,
+that takes the request within that time loses nothing.
 
 It expects the payload files under `/data/payloads`. Hippodrome's is the
 public Hippodrome parquet turned into OTLP requests once (`siglake prep`).

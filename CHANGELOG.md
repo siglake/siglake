@@ -2,6 +2,23 @@
 
 ## 1.0.1, not yet released
 
+- **`siglake loadgen` says when it is told to send again, and gives up in
+  the end.** A request answered 429 or 503 (over gRPC `UNAVAILABLE`, or
+  `RESOURCE_EXHAUSTED` with a `RetryInfo`) is sent again until the server
+  takes it. 1.0.0's sender did that without end, past `--seconds` too, and
+  said nothing of it: sent to a server that never took the request it ran
+  until it was killed, and wrote no record. Each kind of such answer is
+  now said once, with the wait the server asked for where it named one,
+  and counted in the record (`send_again`, beside `retries`). Once a
+  load's time is up, and throughout a load without `--seconds`, a request
+  that has been sent again for two minutes is given up
+  (`--send-again-secs`; 0 is without end, as it was): it is counted
+  (`given_up`, and among `unanswered`), no other request is started, and
+  the command fails after it has written its record. While a load's time
+  runs no request is given up, and a server that takes the request within
+  the two minutes loses nothing, as before. The sender waits as it did
+  before it sends a request again, 20 ms to a second, and not for as long
+  as the server asks (`Retry-After`).
 - **`siglake loadgen --wait-merged` waits for the merges.** A server
   begins the merges of a table gone quiet thirty seconds after its last
   commit (`--merge-quiet-secs`). 1.0.0's sender returned as soon as it saw
