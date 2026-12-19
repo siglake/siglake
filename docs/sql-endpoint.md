@@ -535,10 +535,31 @@ values is seldom a small one, and of the spans above as written without
 the copy and then merged, one row group of 71 gained it. A merged file
 may have the column and say nothing of it in its
 footer, where no row group of it has a copy: it is read as a file without
-one.
-`SIGLAKE_SHORT_ATTRIBUTES=off` in the environment of a server or a
-compactor has it make no copies; those that files already have are still
-merged and read.
+one. What a merge keeps in memory to do this, and what it takes, is
+under "What a compactor holds" in [running.md](running.md).
+
+`SIGLAKE_SHORT_ATTRIBUTES=off` in a program's environment is the way
+back, and what it does is by what the program is:
+
+- a server (`siglake ingest`) writes no copy, whatever its records hold,
+  and the merges it does itself are as a compactor's;
+- a compactor, and `siglake merge`, give a row group they write again no
+  copy, whatever its rows had in the files they came from, and give no
+  file the column. A row group they copy is copied as it is, with the
+  copy it had;
+- a reader (`siglake query`) reads no copy: what is asked of a map is
+  read from the map, as of a file without one, with the same answers. It
+  is the one to set first if a copy is ever found to answer wrongly: no
+  file has to be written again for it, and a reader started without it
+  reads the copies again.
+
+Only the word `off` does it, in small letters: any other (`OFF`, `0`,
+`false`), an empty one or none leaves the copies on. A program reads it
+once, as it starts.
+
+Programs of 1.0.0 know nothing of the copy. What they do with files that
+have it, and the order to move a deployment in for that, is under "Moving
+from 1.0.0" in [running.md](running.md).
 
 An engine that reads the table through Iceberg reads the table's columns
 by their ids and passes over this one. DuckDB 1.4.5 by `iceberg_scan`, and

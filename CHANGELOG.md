@@ -129,16 +129,36 @@
   writes their row group again, and are read from the map where it does
   not. Row groups of long values are seldom small enough to be written
   again: of the spans above as written without the copy and then merged,
-  one row group of 71 gained it (996 rows of 518,900).
-  `SIGLAKE_SHORT_ATTRIBUTES=off` makes a server or a compactor write none.
+  one row group of 71 gained it (996 rows of 518,900). A merge whose
+  file has the column measures the rows it writes again for a copy and
+  keeps their short entries until the row group is whole, 32 MiB of them
+  where nothing in it is long: 1 to 3% of a merge's time on two tables
+  of short attributes, and no memory that shows
+  ([running.md](docs/running.md), "What a compactor holds").
+  `SIGLAKE_SHORT_ATTRIBUTES=off` (that word and no other) is the way
+  back, by the program it is set for: a server writes no copy, a
+  compactor or `merge` gives the rows it writes again none and copies the
+  rest as they are, and a reader reads none, which needs no file written
+  again.
   The column and the footer entry that describes it are Siglake's own and
   may change ([sql-endpoint.md](docs/sql-endpoint.md), "Long values");
   engines that read the table through Iceberg do not see them (DuckDB
   1.4.5 and Spark 3.5.6 with Iceberg 1.9.2 read such a table of spans:
-  the same rows and attributes, and no such column). **1.0.0's compactor
-  and `merge` refuse a file that has the copy** ("has a column the table
-  has not") and leave its rows unmerged: move compactors to 1.0.1 before,
-  or with, the servers.
+  the same rows and attributes, and no such column). **Move compactors
+  and whatever runs `siglake merge` to 1.0.1 before the servers, or with
+  them.** 1.0.0 knows nothing of the copy. Its compactor and `merge`
+  refuse a merge whose files do not all have the same columns ("has a
+  column the table has not") and leave the rows unmerged: files with the
+  copy beside files without, and files that all have it where one is
+  without a map of typed values the others have. Where every file of a
+  merge has the same columns 1.0.0 merges them without a word and writes
+  the rows again without the footer's entry: they are read from the map
+  from then on, and do not get the copy back. No row is lost and no
+  answer is wrong either way: all twenty questions were right of each
+  such table by the readers of both releases, a 1.0.0 reader reads
+  1.0.1's files from the map, and DuckDB and Spark read what 1.0.0 had
+  merged as they read the rest. What was run is under "Moving from
+  1.0.0" in [running.md](docs/running.md).
 - **OTLP as JSON is rewritten as protobuf at twice the rate.** One
   processor takes 339 MiB of JSON a second where it took 164: a message is
   written in place after room left for its length, a key is found by a

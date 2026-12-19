@@ -906,6 +906,43 @@ it on one thread, so a question that reads every span's attributes took 30
 to 50 s of the two row groups 1.0.0 left of 518,900 such spans, with half
 a processor busy of sixteen, and takes 4 s of the 70 a merge leaves now.
 
+Where a file keeps a copy of its records' short attributes
+([sql-endpoint.md](sql-endpoint.md), "Long values"), the rows a merge
+writes again are measured for theirs. Whether a row group is due a copy
+is known when it is whole, so the short entries of its rows are kept
+until then: at most 256 MiB of keys and values, and at most 32 MiB while
+no value in the row group has been long, past which the row group has no
+copy and nothing more is kept or measured for it. A merged file has the
+copy's column once one of its sources had, so a table of short attributes
+one file of which once held long values is merged so from then on. What
+that takes, one merge at a time of files on this machine's disk, each
+twice:
+
+| records | their files | seconds | processor seconds | resident, most |
+|---|---|---|---|---|
+| 12.4 million of thirty-two short attributes each, 1.6 kB of keys and values a record | none has the column | 21.2 and 21.2 | 22.0 and 22.0 | 0.27 and 0.27 GiB |
+| | one more, of long values, has it | 21.4 and 21.4 | 22.3 and 22.3 | 0.29 and 0.28 GiB |
+| 15.4 million of the hard corpus | none has the column | 22.5 and 22.5 | 34.9 and 34.8 | 1.98 and 1.97 GiB |
+| | one more, of long values, has it | 23.2 and 23.2 | 35.6 and 35.6 | 1.96 and 2.05 GiB |
+
+The first are 400 MiB of attributes to a merged row group: kept to
+128 MiB where nothing is long, the same merge had 0.41 GiB resident, and
+to 256 MiB, 0.57. A compactor told `SIGLAKE_SHORT_ATTRIBUTES=off` measures
+nothing, and took what the files without the column took.
+
+A merge of files none of which has the column asks their footers whether
+the rows it writes again may be due a copy: a row group among them whose
+map takes 128 bytes a value or more as it is stored. Then the merged file
+has the column from the start. Rows due a copy that show less, their long
+values stored small, are found when the first row group of them is
+whole, and the merge is begun again with the column, its uploads so far
+given up: of 518,900 spans in row groups of 400 a merge begun again took
+50.9 s where one the footers told took 50.8, read 0.2 GiB of 3.6 a second
+time and left no upload behind in the store. At the worst, where such
+rows are the last a merge comes to, it does its work twice. A file given
+the column for rows that are due no copy after all has it empty, under
+0.05% more bytes, and its rows are measured at each merge from then on.
+
 The keys of an index (the rows of each trace, and of each attribute value
 too rare in a file to be a term of it) are merged the same way. Each
 source's keys are walked in order with a bucket of each at hand, and the
@@ -1662,3 +1699,55 @@ again").
 
 A server's name among a table's writers (`--writer`, the host's name by
 default) is on its commits: two servers must not share one.
+
+## Moving from 1.0.0
+
+Move the compactors, and whatever runs `siglake merge`, to 1.0.1 before
+the servers or together with them. Readers may be moved before or after.
+(A server's log does not go back: "Requests sent again".)
+
+The order is for the copy of short attributes that a 1.0.1 server writes
+into files of long values ([sql-endpoint.md](sql-endpoint.md), "Long
+values"), of which 1.0.0 knows nothing. No order loses a row or gives a
+wrong answer; the wrong one loses what the copy is for. What 1.0.0's
+programs did with such files, as released, on 518,900 spans of agent
+runs:
+
+- **Its reader reads them**, from the map as it reads any file. The
+  twenty questions had the right answers of the files a 1.0.1 server
+  wrote: 52.7 GiB read in 67 s, where 1.0.1's reader read 12.5 GiB in
+  18 s.
+- **Its compactor and `merge` refuse a merge whose files do not all have
+  the same columns**: "has a column the table has not". `merge` ends
+  there with nothing committed, and the rows stay in the files they were
+  written in. That is so of files with the copy beside files without (a
+  1.0.0 and a 1.0.1 server writing one table: 79 files, 39 with), and of
+  files that all have it when one is without a map of typed values the
+  others have, as a file of few rows can be (a 1.0.1 server of sixteen
+  workers: 74 files, one of 30 rows with no `span_attributes_bool`). A
+  1.0.1 `merge` put both tables together afterwards.
+- **Where every file of a merge has the same columns it merges them and
+  says nothing** (a 1.0.1 server of one worker: 61 files into 3). The
+  rows are written again with the copy's column as one more column and
+  without the entry in the footer that says what it is, so every reader
+  reads them from the map from then on, and they do not get the copy
+  back: 1.0.0 wrote the 61 files' rows as three row groups of 340 MiB to
+  1.8 GiB, and a merge writes again only row groups under 8 MiB. A 1.0.1
+  `merge` of the three files copied their row groups as they were. The
+  column's bytes stay in the file unread (0.4% of it), and the manifest
+  entries 1.0.0 wrote hold sizes and counts under two field ids that are
+  no column's (1,000,000,026 and 1,000,000,027), and bounds under the
+  first.
+
+All twenty questions had the right answers of each of these tables,
+after 1.0.0's merge or its refusal and after a 1.0.1 merge, by 1.0.1's
+reader each time and by 1.0.0's each time it was asked. DuckDB
+1.4.5 by `iceberg_scan` and Spark 3.5.6 with Iceberg's runtime 1.9.2 read
+of the table 1.0.0 had merged, before the 1.0.1 merge of it and after,
+the rows and attributes they read of a table 1.0.1 alone wrote: the
+table's 35 columns and none more, the figures under the two ids passed
+over.
+
+So a compactor left at 1.0.0 beside 1.0.1 servers either merges nothing
+of a table or takes its copies away for good, by what the files happen to
+hold.
