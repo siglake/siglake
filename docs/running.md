@@ -1318,10 +1318,15 @@ What the store does otherwise than S3, and what is done about it:
   hint to the newest. So neither holds a commit. A table that a program
   has open sends one request for such a name at a time, and after a
   write of it that the store took, refused for there being too many, or
-  did not answer, sends none for that name for 1.2 seconds. That is each
-  open table's own pace: two programs, or one program with a table open
-  twice, each keep it by themselves, and the store refuses what is too
-  many between them. A write asked for sooner is put off, as one is that
+  did not answer, sends none for that name for 1.2 seconds. One thing
+  goes beside that: a write sent at once that the store has not
+  answered in half a second is left to land or not, and may still be on
+  its way when the task, 1.2 seconds on, asks what the name holds and
+  writes it. The condition each carries keeps the two in order:
+  whichever lands second is refused where it would come over the
+  other. That is each open table's own pace: two programs, or one
+  program with a table open twice, each keep it by themselves, and the
+  store refuses what is too many between them. A write asked for sooner is put off, as one is that
   the store did not take or did not answer within half a second: a task
   sends what the name is to hold, the newest asked, when the name's time
   has come, with nobody waiting, and sends it again at that pace while
@@ -1329,21 +1334,27 @@ What the store does otherwise than S3, and what is done about it:
 
   A name that has taken no write for a minute, counted from the first
   that failed since it last took one, is behind the table. The program
-  says so on standard error, with the store's own words for the last
-  failure, once for every minute that lasts, and counts each saying
+  says so on standard error, with the store's own words for the
+  failure, when a write of the name has just failed or is given up, no
+  oftener than once a minute, and counts each saying
   (`rewrites_given_up`). Commits that come meanwhile do not begin the
   minute again. Past the minute the newest writing asked is still sent,
   once, at the pace; with no newer one asked since the last was sent,
   the task stops, and the name is behind until the next commit writes
-  it. One request is given ten seconds for its answer, and one go at a
+  it. That commit's write is sent before anything is said of the name,
+  however long after, and where the store takes it nothing is said.
+  One request is given ten seconds for its answer, and one go at a
   name, which is a request or a few, what is left of the minute or ten
   seconds, whichever is more: so a write is owed for seventy seconds at
   the most.
 
   A program about to end waits for the writes it has put off, ten
-  seconds at the most, and a server or a compactor that closes a table
-  waits so for that table's. What is still owed then is said on standard
-  error, the name and the version, and counted (`rewrites_left`). The
+  seconds at the most, and a server that closes a table waits so for
+  that table's. A compactor that leaves one table for the next does
+  not wait: what it has put off goes on being sent while it works, and
+  it waits for all of it when it ends. What is still owed then is said
+  on standard error, the name and the version, and counted
+  (`rewrites_left`). The
   programs that commit and end wait so too, `make-table`,
   `make-workspace` and `retention` among them. A program that is killed
   waits for nothing, and its names are behind until the next commit.
@@ -1377,22 +1388,34 @@ What the store does otherwise than S3, and what is done about it:
 
   So among siglake's own programs a name does not go from a version of
   the table to an earlier one, whichever write lands last; and one
-  program asked for an earlier version after a later sends nothing. Two
-  things are outside that. A table made anew where another stood begins
-  the names again at its own first version. And the store takes a name
-  away on no condition, which happens to one name: the file list of a
-  table that has come to hold more than 200,000 files, for which none is
-  written. That goes the way a write does and has its version: a write
-  of an earlier version that waits is dropped for it, the name is read
-  first and a later list is left, and a program that knows the name to
-  be gone sends nothing at the commits after. But a later list that
-  lands between that read and the delete goes with it, and the name has
-  nothing until a commit writes it, which a reader takes as it takes a
-  name that is behind. The store did not refuse a delete for pace: of
+  program asked for an earlier version after a later sends nothing. One
+  thing is outside that: a table made anew where another stood begins
+  the names again at its own first version.
+
+  **A version with no file list** is one of a table that has come to
+  hold more than 200,000 files, for which none is written. In S3 and in
+  a directory the list's name is then deleted. Here it is not: the
+  store takes a name away on no condition, so a delete could take a
+  later version's list with it, and a name that is not there says
+  nothing of the version it is not there as of, to keep an earlier
+  version's list from being made under it. The name is written
+  instead, as any version's list is and on the same condition, with no
+  bytes and the word on the object that it holds nothing
+  (`x-goog-meta-siglake-holds: nothing`, beside the version and the
+  table). No bytes, because nothing that reads a list can make one of
+  them. siglake's readers take a list of no bytes as they take a name
+  that is not there, and read the table by its hint or its catalog:
+  never as a table of no files. No reader older than 1.0.1 meets one,
+  `gs://` being new in 1.0.1. A later version that has a list again
+  writes it over that. A table that is closed, and `upkeep`, see that
+  the name holds the newest version's list or says there is none, and
+  where they find otherwise ask what is there before they write it
+  again. (Deletes were tried for pace, and the store refused none: of
   one absent name 60 in 0.7 seconds; of one name made and deleted turn
   about 30 in 2.2 seconds, 21 of them of a name that was there, the
   store having refused the other 9 writes; and 12 sent at once after
-  writes 1.3 seconds apart.
+  writes 1.3 seconds apart. It is for their having no condition that
+  they are not used, not for their pace.)
 
   A table's only writer sends one request for each write the store
   takes, as it would with no condition; beside those, one for the head
@@ -1440,6 +1463,30 @@ What the store does otherwise than S3, and what is done about it:
     0.66 s at the ninth in ten and 0.96 to 1.01 s at the 99th in a
     hundred. A name was at the most 2 versions and 0.4 to 1.3 seconds
     behind, and never went back.
+  - Versions with no file list, eight runs of 51 to 100 versions, six
+    of two writers and two of one, the commit benchmark's tables told
+    to write a list for no more than so many files (it reads
+    `SIGLAKE_BENCH_FILE_LIST_MAX`, which nothing else does): 0, 4, 10
+    and 25, which a table passes at its first commit, and 70, 110 and
+    130, about which the tables' files rose and fell. The list's name
+    was asked ten times a second what it says of itself. Of the 4,120
+    readings in which it was there it held nothing in 3,268 and a list
+    in 852, none with no bytes that did not say so and none that said
+    so with bytes; it never went from a version to an earlier one; in
+    the three runs about the bound it was seen to turn from a list to
+    nothing 25 times and from nothing to a list 23 times; and after
+    each run it said the newest version, with no bytes and
+    `siglake-holds=nothing` where the table held more files than the
+    bound, and with the list where it did not. With two writers and no
+    version after the first with a list, a commit took 0.21 to 0.22 s
+    at the middle and 0.36 to 0.41 s at the 99th in a hundred, and a
+    first read of the table, by its hint, 0.10 to 0.14 s.
+    `siglake-query`, asked for a count over two such tables as they
+    were left, the name holding nothing, counted every row of their 152
+    and 176 files, as many as their writers said they wrote, by the
+    manifests: in 47 and 44 requests, and 0.2 to 0.5 s over two askings
+    of each. Over one left with its list it took 2 requests and under
+    0.1 s.
   - `make-table` and `retention`, each a program that makes one version
     and ends, seven times one after another with a catalog and with
     none: each ended in 0.2 to 0.5 seconds and had no word on standard

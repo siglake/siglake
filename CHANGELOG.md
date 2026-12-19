@@ -152,8 +152,13 @@
   a later version of its table. So among siglake's own programs neither
   name goes from a version to an earlier one whichever of two writers'
   writes lands last; a table made anew where another stood begins them
-  again, and a file list that is taken away, past 200,000 files, can
-  take a later one with it and leave the name with nothing. Both names
+  again. A version with no file list, of a table past 200,000 files,
+  has the list's name written with no bytes and the word on the object
+  that it holds nothing, where S3 and a directory have the name
+  deleted: the store takes a name away on no condition, and a delete
+  could take a later list with it. Readers take that for no list, never
+  for a table of no files, and none older than 1.0.1 can meet it,
+  `gs://` being new in this release. Both names
   were read ten times a second through nine runs of two writers, and
   neither went back. A name that takes no write for a minute is said to
   be behind and counted, a program that ends waits ten seconds for
