@@ -171,6 +171,16 @@ impl SchemaProvider for Both {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>, DataFusionError> {
+        // A name the statement only calls for rows (`range(1, 5)`) is no
+        // table's, though the planner asks for it as for one, and asks
+        // here: a name alone is of the default workspace. So the catalog
+        // is not asked for it. It would be asked by every question that
+        // calls `generate_series`, would fail the question when it is
+        // away, and a table it has of the name would be found and read
+        // for an asker who named none.
+        if crate::only_called(name) {
+            return Ok(None);
+        }
         match self.own.table(name).await? {
             Some(table) => Ok(Some(table)),
             None => self.kept.table(name).await,
@@ -614,6 +624,40 @@ pub(crate) mod tests {
         assert!(remembered.iter().any(|name| name == "acme"), "{remembered:?}");
         assert_eq!(engine.tables().into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["acme.logs"]);
         engine.run("select count(*) from acme.logs").await.unwrap();
+        assert_eq!(engine.tables().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_only_called_for_rows_is_not_asked_of_the_catalog() {
+        let acme = || Within { workspaces: Some(vec!["acme".to_string()].into()), ..Within::default() };
+        let calls = ["select count(*) as n from generate_series(1, 3)", "select count(*) as n from range(1, 4) a, generate_series(1, 2) b", "explain select * from range(1, 4)"];
+        // A catalog that is away: whatever is asked of it fails, and a
+        // question that names no table asks it nothing.
+        let away = Catalog::postgres("postgres://nobody@127.0.0.1:1/none");
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(away)).unwrap();
+        for sql in calls {
+            for within in [acme(), Within::default()] {
+                let asked = engine.run_within(sql, within).await;
+                assert!(asked.is_ok(), "{sql}: {:?}", asked.err().map(|why| why.to_string()));
+            }
+            engine.explained(sql, acme().workspaces.as_deref()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+        }
+        // A catalog that has a table of a function's name in the default
+        // workspace: a call of the function finds and reads nothing of it,
+        // for a token that is not for that workspace or for one that is.
+        let dir = scratch("only-called");
+        let catalog = Catalog::memory();
+        made(Some(&catalog), &dir, "default.range", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(catalog)).unwrap();
+        for sql in calls {
+            engine.run_within(sql, acme()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            engine.run_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+        }
+        assert!(engine.tables().is_empty(), "{:?}", engine.tables().into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+        // Named as a table, it is the catalog's table, beside a call or alone.
+        assert!(count(&engine, "range").await.unwrap().contains(r#""n":0"#));
+        engine.run("select count(*) from \"range\" a, range(1, 3) b").await.unwrap();
         assert_eq!(engine.tables().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

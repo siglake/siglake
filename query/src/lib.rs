@@ -372,6 +372,29 @@ impl std::error::Error for Unanswered {}
 /// no such name. This reads the question's words: what its plan reads is
 /// checked again once the plan is made, see [`Engine::asked`].
 fn called_for_rows(statement: &datafusion::sql::parser::Statement, normalize: bool, functions: &dyn Fn(&str) -> bool) -> datafusion::error::Result<std::collections::HashSet<datafusion::common::TableReference>> {
+    let (relations, calls) = relations_and_calls(statement, normalize, functions)?;
+    Ok(calls.into_iter().filter(|(name, calls)| relations.get(name) == Some(calls)).map(|(name, _)| name).collect())
+}
+
+/// The names of [`called_for_rows`] by which the statement names no table
+/// in any other way either: in `from range(1) a, "datafusion"."default"."range" b`
+/// the name alone is only called, and the table of the default workspace
+/// is named in full beside it. `catalog` and `schema` are what a name alone
+/// is taken to be of. These are the names a schema is asked for that no
+/// table need be found for: see [`only_called`].
+fn only_called_for_rows(statement: &datafusion::sql::parser::Statement, normalize: bool, functions: &dyn Fn(&str) -> bool, catalog: &str, schema: &str) -> std::collections::HashSet<String> {
+    use datafusion::common::TableReference;
+    let Ok((relations, calls)) = relations_and_calls(statement, normalize, functions) else { return Default::default() };
+    let the_same = |named: &TableReference, called: &TableReference| named != called && named.table() == called.table() && named.schema().is_none_or(|of| of == schema) && named.catalog().is_none_or(|of| of == catalog);
+    let only = |called: &TableReference, calls: usize| relations.get(called) == Some(&calls) && !relations.keys().any(|named| the_same(named, called));
+    calls.iter().filter(|(called, calls)| only(called, **calls)).map(|(called, _)| called.table().to_string()).collect()
+}
+
+/// How often each name stands in a statement where a relation is named,
+/// and how often of those it is a call of a function there is: what
+/// [`called_for_rows`] goes by.
+#[allow(clippy::type_complexity)]
+fn relations_and_calls(statement: &datafusion::sql::parser::Statement, normalize: bool, functions: &dyn Fn(&str) -> bool) -> datafusion::error::Result<(std::collections::HashMap<datafusion::common::TableReference, usize>, std::collections::HashMap<datafusion::common::TableReference, usize>)> {
     use datafusion::common::TableReference;
     use datafusion::sql::parser::Statement;
     use datafusion::sql::planner::object_name_to_table_reference;
@@ -439,7 +462,23 @@ fn called_for_rows(statement: &datafusion::sql::parser::Statement, normalize: bo
         return Err(err);
     }
     let Named { relations, calls, .. } = named;
-    Ok(calls.into_iter().filter(|(name, calls)| relations.get(name) == Some(calls)).map(|(name, _)| name).collect())
+    Ok((relations, calls))
+}
+
+tokio::task_local! {
+    /// The names the statement being planned only calls for rows
+    /// ([`called_for_rows`]). The planner asks a schema for every name a
+    /// statement has where a relation is named, a function's among them,
+    /// before it knows which is which: a schema that would go to the
+    /// catalog for a name says at once that it has no such table when the
+    /// name is one of these ([`kept`]).
+    static ONLY_CALLED: std::collections::HashSet<String>;
+}
+
+/// Whether the statement being planned by this task only calls `name` for
+/// rows, and so names no table by it.
+pub(crate) fn only_called(name: &str) -> bool {
+    ONLY_CALLED.try_with(|called| called.contains(name)).unwrap_or(false)
 }
 
 /// Whether `cause` is the store's: what its client says when a request
@@ -1406,6 +1445,23 @@ impl Engine {
     /// the plan decides what is read, and not the words it was made of.
     /// Nothing has been read of a table's rows or indexes by then.
     async fn asked(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
+        // While it is planned, the names it only calls for rows are known
+        // to the schemas the planner asks for them.
+        let state = self.ctx.state();
+        let called = match state.sql_to_statement(sql, &state.config_options().sql_parser.dialect) {
+            Ok(statement) => {
+                let functions = |name: &str| state.table_functions().contains_key(name);
+                let options = state.config_options();
+                only_called_for_rows(&statement, options.sql_parser.enable_ident_normalization, &functions, &options.catalog.default_catalog, &options.catalog.default_schema)
+            }
+            Err(_) => Default::default(),
+        };
+        ONLY_CALLED.scope(called, self.framed(sql, may)).await
+    }
+
+    /// [`Engine::asked`], with the names the statement only calls for rows
+    /// known to this task.
+    async fn framed(&self, sql: &str, may: Option<&[String]>) -> datafusion::error::Result<datafusion::dataframe::DataFrame> {
         let reads = datafusion::execution::context::SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
         let frame = self.ctx.sql_with_options(sql, reads).await?;
         #[cfg(test)]
