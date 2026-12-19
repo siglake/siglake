@@ -302,10 +302,14 @@
   An answer sent as its rows are read waits for its asker, and its
   question's time is now watched whether the asker takes anything or not:
   when it is over the question's place among those answered at once, its
-  memory and its reads are given back, and 30 s after that the connection
-  is closed if it is one of HTTP/1; one of HTTP/2 may carry other
-  questions and is left open, with what was made of the reply waiting in
-  its stream. How a question ended is said once and counted as it was
+  memory and its reads are given back, and 30 s after that what the
+  reader holds of the reply is let go of and the connection closed: one
+  of HTTP/1 then, and one of HTTP/2, which may carry other questions,
+  when every request under way on it is such a reply or more than 16
+  are. A connection of HTTP/2 is now asked every 20 s whether its peer
+  is there and closed if no answer comes within 20 s more, and may have
+  100 requests under way where it had 200. How a question ended is said
+  once and counted as it was
   said: an answer sent whole is written out within its time and counted
   as given only if it is the reply, and an answer whose rows were all
   read in time ends with its count of rows however late its asker takes

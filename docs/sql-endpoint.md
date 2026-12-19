@@ -179,9 +179,12 @@ line.
 - *What went wrong after the first rows were sent.* **The reply ends
   short.** The status went before the rows, and there is no place for an
   error in an Arrow stream, in CSV or in a Parquet file, so the reader
-  closes the connection without the end HTTP gives a body. A client of
-  HTTP/1.1 or later tells that from a reply that is whole: curl exits
-  with 18, and Python's `http.client` raises `IncompleteRead`. Over
+  ends the reply without the end HTTP gives a body: over HTTP/1.1 it
+  closes the connection, and over HTTP/2 it resets the reply's stream
+  and the connection stays for what else is asked on it. A client of
+  HTTP/1.1 or later tells that from a reply that is whole: over
+  HTTP/1.1 curl exits with 18, and Python's `http.client` raises
+  `IncompleteRead`. Over
   HTTP/1.0 a reply sent in parts has no end but the connection's, and
   nothing could tell: a request of HTTP/1.0 for CSV or for an Arrow
   stream is refused (400, of the kind `request`), and is answered a line
@@ -249,15 +252,21 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   connection to take anything: its place among the questions answered at
   once, its memory and its reads are given back then. What was made waits
   for the asker 30 s longer, with `time` as its last line in lines of
-  JSON, and then the reader closes the connection, if it is one of
-  HTTP/1. A connection of HTTP/2 may carry other questions, another
-  asker's among them where a proxy stands between, and is left open: the
-  stream of such a reply keeps the two parts made for it and what HTTP/2
-  had taken for the asker's window, until the asker takes it, resets the
-  stream or goes, and taken at last it ends short (or with `time` as its
-  last line) as any reply does that is not the whole answer. A question
-  given no time (`--max-seconds 0`) has no such end: it waits for as long
-  as its asker keeps the connection open.
+  JSON. Then the reader lets go of what it holds of the reply, and
+  closes the connection if it is one of HTTP/1. A connection of HTTP/2
+  may carry other questions, another asker's among them where a proxy
+  stands between, and HTTP/2 as the reader has it gives no way to end
+  one stream whose asker gives it no room: the stream stays, with what
+  had been sent for the asker's window, and a reply taken up after the
+  30 s ends short. The connection is closed when every request under
+  way on it is such a reply, and when more than 16 of them are,
+  whatever else it carries. A question given no time
+  (`--max-seconds 0`) has no such end: it waits for as long as its
+  asker keeps the connection open.
+- **A connection of HTTP/2** may have 100 requests under way, and is
+  asked every 20 s whether its peer is there, also when nothing is asked
+  on it: a peer that does not answer within 20 s more has its connection
+  closed, with what was under way on it.
 - **An asker who closes the connection** ends the question, in whichever
   form its answer is and whether or not a row of it has been sent.
 - **A question that is ended**, by its time or by its asker, gives its

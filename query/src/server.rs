@@ -70,14 +70,18 @@
 //! that take requests ([`watched`]). The place it had among the questions
 //! there may be at once, the memory it held and its scans are given back
 //! then. What was made for the asker and why the answer ends wait for it
-//! [`Limits::taken`] longer, and then the connection is closed if it is
-//! one of HTTP/1, which carries nothing else meanwhile. One of HTTP/2 may
-//! carry other questions, and is left: the stream of such a reply holds
-//! the two parts made for it and what HTTP/2 had already taken of the
-//! reply for the asker's window, until the asker takes it, resets the
-//! stream or goes; taken at last, it ends short as any reply does whose
-//! answer was not whole. A question given no time has no such end: it
-//! waits for its asker as long as the connection is open.
+//! [`Limits::taken`] longer, and then the reader lets go of what it holds
+//! of the reply. A connection of HTTP/1 is closed, which carries nothing
+//! else meanwhile. One of HTTP/2 may carry other questions, and nothing
+//! the reader has ends one stream of it whose asker gives it no room: the
+//! stream stays, with what HTTP/2 had already taken of the reply for the
+//! asker's window, and the connection is closed when every request on it
+//! is such a one, or more of them are than [`MOST_UNTAKEN`]. Taken up
+//! before that, the reply ends short as any does whose answer was not
+//! whole. A connection of HTTP/2 is also asked whether its peer is there
+//! ([`PING_EVERY`]), and closed when it is not. A question given no time
+//! has no such end: it waits for its asker as long as the connection is
+//! open.
 //!
 //! Told to end (SIGTERM), the server takes no more connections, sends the
 //! answers that are under way, and ends: a reader holds nothing that is not
@@ -87,7 +91,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -97,7 +101,7 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::server::graceful::GracefulShutdown;
 use serde_json::json;
@@ -119,10 +123,11 @@ const LEAVE: Duration = Duration::from_secs(30);
 pub const LATE: Duration = Duration::from_millis(100);
 
 /// How long what is left of a reply sent in parts waits for its asker once
-/// its question's time is over, before the connection is closed if it is
-/// one of HTTP/1 ([`Limits::taken`]); one of HTTP/2 is left open, as the
-/// module's own words say. Nothing of the question is held meanwhile: the
-/// parts made and not taken, three at the most.
+/// its question's time is over, before it is let go of and the connection
+/// closed ([`Limits::taken`]): one of HTTP/1 then, and one of HTTP/2 when
+/// it carries nothing but such replies, as the module's own words say.
+/// Nothing of the question is held meanwhile: the parts made and not
+/// taken, three at the most.
 pub const TAKEN: Duration = Duration::from_secs(30);
 
 /// What the endpoint has been asked.
@@ -558,8 +563,138 @@ type Part = (Result<Frame<Bytes>, Cut>, bool);
 /// The connection a request came on, to be told to close: it is let go of
 /// then with whatever of a reply was not taken. Given to each request by
 /// what serves its connection ([`take`]).
-#[derive(Clone)]
-struct Closing(Arc<tokio::sync::Notify>);
+///
+/// One of HTTP/1 carries one request at a time, and is closed for a reply
+/// that is overdue and not taken. One of HTTP/2 carries many, and nothing
+/// the reader has ends one stream of it whose asker takes nothing: hyper
+/// asks a reply for its next part only when the peer has given the stream
+/// room, and gives a service no other hold on the stream. So the requests
+/// on a connection are counted, and those of them whose replies are
+/// overdue and untaken: see [`Carries::closed_for_the_untaken`].
+#[derive(Clone, Default)]
+struct Closing(Arc<Connection>);
+
+#[derive(Default)]
+struct Connection {
+    close: tokio::sync::Notify,
+    carries: Mutex<Carries>,
+}
+
+/// What a connection carries now.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Carries {
+    /// The requests taken on it whose replies have not been sent to their
+    /// end or let go of.
+    in_flight: usize,
+    /// Those of them whose replies are overdue and untaken ([`watched`]).
+    untaken: usize,
+}
+
+/// How many replies on one connection of HTTP/2 may be overdue and untaken
+/// with the connection kept for what else it carries. Each holds a stream
+/// of the [`STREAMS`] a connection may have, and what HTTP/2 itself keeps
+/// of a stream, until its asker takes it up or the connection ends.
+const MOST_UNTAKEN: usize = 16;
+
+/// HTTP/2: how many requests one connection may have under way. What the
+/// standard advises a server not to go below (RFC 9113, 6.5.2), and half of
+/// what hyper allows unasked: a reader's questions at once are bounded by
+/// what it may answer at once, and each stream may hold up to 400 KiB of a
+/// reply that its peer has room for and the network has not taken (hyper's
+/// own bound on what it writes ahead for a stream, kept as it is).
+const STREAMS: u32 = 100;
+
+/// HTTP/2: how often a connection is asked whether its peer is there, also
+/// when nothing is asked on it, and how long the answer may take before
+/// the connection is closed. A peer that is gone without a word, as one is
+/// whose machine or network went away, is noticed by nothing else.
+const PING_EVERY: Duration = Duration::from_secs(20);
+const PING_WITHIN: Duration = Duration::from_secs(20);
+
+impl Carries {
+    /// Whether the connection is to be closed for the replies on it that
+    /// are overdue and untaken: when it carries nothing else, as one of
+    /// HTTP/1 is closed for its one, and when there are more of them than
+    /// [`MOST_UNTAKEN`], whatever else it carries.
+    fn closed_for_the_untaken(&self) -> bool {
+        self.untaken > 0 && (self.untaken >= self.in_flight || self.untaken > MOST_UNTAKEN)
+    }
+}
+
+impl Closing {
+    fn close(&self) {
+        self.0.close.notify_one();
+    }
+
+    /// What the connection carries, changed by `change`, and the
+    /// connection told to close if it is to be for that.
+    fn carries(&self, change: impl FnOnce(&mut Carries)) {
+        let mut carries = self.0.carries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        change(&mut carries);
+        if carries.closed_for_the_untaken() {
+            self.close();
+        }
+    }
+
+    /// A request taken on the connection: in flight until what is returned
+    /// is let go of.
+    fn request(&self) -> InFlight {
+        self.carries(|carries| carries.in_flight += 1);
+        InFlight(self.clone())
+    }
+}
+
+/// A request in flight on its connection.
+struct InFlight(Closing);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.carries(|carries| carries.in_flight -= 1);
+    }
+}
+
+/// A reply's body as its connection carries it: the request is in flight
+/// until this is let go of, which is when the reply has been sent to its
+/// end or its asker has gone. The body is let go of first, and a reply
+/// counted as untaken is no longer counted by then ([`Parts`]).
+struct Carried {
+    body: Body,
+    _in_flight: InFlight,
+}
+
+impl hyper::body::Body for Carried {
+    type Data = Bytes;
+    type Error = Cut;
+
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Bytes>, Cut>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// What the reader holds of a reply sent in parts for its asker to take.
+/// The reply has it ([`Parts`]), and the watch on its question's time,
+/// which lets go of it when the reply is overdue ([`watched`]).
+#[derive(Default)]
+struct Kept {
+    /// The parts made and not taken: none once they are let go of.
+    taken: Option<tokio::sync::mpsc::Receiver<Part>>,
+    /// Whether the reply is counted among its connection's untaken ones.
+    untaken: bool,
+    /// Whether the reply itself has been let go of.
+    ended: bool,
+}
+
+fn kept(of: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
+    of.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// The parts of an answer sent as its rows are read, as they are made.
 ///
@@ -568,7 +703,10 @@ struct Closing(Arc<tokio::sync::Notify>);
 /// So nothing that has to happen at a time is left to it. That a question's
 /// time is over is seen to by a task of its own, [`watched`].
 struct Parts {
-    taken: tokio::sync::mpsc::Receiver<Part>,
+    kept: Arc<Mutex<Kept>>,
+    /// The connection the reply is on, where it may carry other requests
+    /// and counts its untaken replies.
+    on: Option<Closing>,
     /// The reading: ended when the reply is let go of, as it is when its
     /// asker has gone.
     _work: Work<()>,
@@ -629,7 +767,14 @@ impl futures::Stream for Parts {
         if this.ended {
             return Poll::Ready(None);
         }
-        match this.taken.poll_recv(cx) {
+        let mut kept = kept(&this.kept);
+        let Some(taken) = kept.taken.as_mut() else {
+            // Let go of as overdue, with the parts not taken: the reply
+            // ends short, whatever was among them.
+            this.ended = true;
+            return Poll::Ready(Some(Err(Cut)));
+        };
+        match taken.poll_recv(cx) {
             Poll::Ready(Some((part, last))) => {
                 this.ended = last || part.is_err();
                 Poll::Ready(Some(part))
@@ -651,6 +796,12 @@ impl Drop for Parts {
         if let Some(watch) = &self.watch {
             watch.abort();
         }
+        let mut kept = kept(&self.kept);
+        kept.ended = true;
+        kept.taken = None;
+        if let (true, Some(on)) = (std::mem::take(&mut kept.untaken), &self.on) {
+            on.carries(|carries| carries.untaken -= 1);
+        }
     }
 }
 
@@ -668,8 +819,12 @@ struct Watch {
     /// Where the reading puts the parts, without keeping the reply open by
     /// having it.
     parts: tokio::sync::mpsc::WeakSender<Part>,
+    /// What the reader holds of the reply, let go of when it is overdue.
+    kept: Arc<Mutex<Kept>>,
     reading: tokio::task::AbortHandle,
-    closing: Option<Closing>,
+    /// The connection the request came on, and whether it may carry other
+    /// requests, as one of HTTP/2 may.
+    closing: Option<(Closing, bool)>,
     taken: Duration,
     /// Set when the watch ends the question: for what the reply says if
     /// what is said here is not taken in time ([`End`]).
@@ -687,13 +842,17 @@ struct Watch {
 /// ended here: counted, the reading let go of with the place, the memory
 /// and the scans it held, and why put after the parts already made, for an
 /// asker that takes them. [`Limits::taken`] after that, a reply that has
-/// not been taken to its end has its connection closed, whoever ended the
-/// question, where there is a `closing` to tell: a request that came over
-/// HTTP/1 has one, and one over HTTP/2 has none, since its connection may
-/// carry other questions. By then nothing of the question is held but the
-/// parts not taken.
+/// not been taken to its end is overdue, whoever ended the question. By
+/// then nothing of the question is held but the parts not taken, and those
+/// are let go of, with a reading that waits for one of them to be taken.
+/// A connection of HTTP/1 is closed. One of HTTP/2 may carry other
+/// requests: the reply is counted among its untaken ones, and the
+/// connection closed when it carries nothing else or too many of them
+/// ([`Carries::closed_for_the_untaken`]). Until then the stream stays, with
+/// what HTTP/2 itself keeps of it: its asker, if it takes the reply up
+/// after all, finds it ended short.
 async fn watched(watch: Watch) {
-    let Watch { due: (at, limit), said_so, served, form, parts, reading, closing, taken, timed } = watch;
+    let Watch { due: (at, limit), said_so, served, form, parts, kept: held, reading, closing, taken, timed } = watch;
     tokio::time::sleep_until(at).await;
     // The reply is held open before anything is said. A reading that finds
     // the end said lets go of the reply at once, as does one that is ended
@@ -715,8 +874,18 @@ async fn watched(watch: Watch) {
     drop(parts);
     let Some(closed_at) = at.checked_add(taken) else { return };
     tokio::time::sleep_until(closed_at).await;
-    if let Some(Closing(closing)) = closing {
-        closing.notify_one();
+    // Overdue: this watch is ended with a reply that is taken to its end
+    // or let go of, and is still here.
+    reading.abort();
+    let mut kept = kept(&held);
+    kept.taken = None;
+    match closing {
+        Some((closing, false)) => closing.close(),
+        Some((closing, true)) if !kept.ended && !kept.untaken => {
+            kept.untaken = true;
+            closing.carries(|carries| carries.untaken += 1);
+        }
+        _ => {}
     }
 }
 
@@ -731,12 +900,13 @@ const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 /// is the last line, and an answer is whole only if its last line counts
 /// its rows. The other forms have no place for it: the reply ends short,
 /// and an answer is whole only if its reply ended as HTTP ends a body.
-async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool, closing: Option<Closing>) -> Response<Body> {
+async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool, closing: Option<(Closing, bool)>) -> Response<Body> {
     let (engine, served) = (endpoint.engine.clone(), endpoint.served.clone());
     let (head, begun) = tokio::sync::oneshot::channel::<Result<(), Unanswered>>();
     // The parts wait in the reader for the asker to take them: no more
     // than two of them, and the reading waits with them.
     let (parts, taken) = tokio::sync::mpsc::channel::<Part>(2);
+    let kept = Arc::new(Mutex::new(Kept { taken: Some(taken), ..Kept::default() }));
     let for_the_watch = parts.downgrade();
     let counted = served.clone();
     // When the threads that take requests say that the time is over, if
@@ -858,8 +1028,9 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             // From here on the time is watched by a task of its own: see [`watched`].
             let timed = Arc::new(AtomicBool::new(false));
             let end = End { form, whole, timed: timed.clone(), limit: due.map(|(_, limit)| limit), said_so: said_so.clone(), served: served.clone() };
-            let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, reading: work.0.abort_handle(), closing, taken: endpoint.limits.taken, timed })));
-            response.body(StreamBody::new(Parts { taken, _work: work, watch, ended: false, end }).boxed_unsync()).expect("a response")
+            let on = closing.as_ref().filter(|(_, carries_others)| *carries_others).map(|(closing, _)| closing.clone());
+            let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, kept: kept.clone(), reading: work.0.abort_handle(), closing, taken: endpoint.limits.taken, timed })));
+            response.body(StreamBody::new(Parts { kept, on, _work: work, watch, ended: false, end }).boxed_unsync()).expect("a response")
         }
         Ok(Err(why)) => {
             served.count(&why);
@@ -959,9 +1130,9 @@ where
     // A connection of HTTP/1 carries one reply at a time, and is closed
     // under one whose asker takes nothing ([`watched`]). One of HTTP/2 may
     // carry other questions beside it, another asker's among them where
-    // something stands between askers and the reader: it is left open, and
-    // what is left of such a reply is its stream's.
-    let closing = request.extensions().get::<Closing>().filter(|_| request.version() < hyper::Version::HTTP_2).cloned();
+    // something stands between askers and the reader: it is closed when it
+    // carries nothing but such replies, or too many of them.
+    let closing = request.extensions().get::<Closing>().cloned().map(|closing| (closing, request.version() >= hyper::Version::HTTP_2));
     let version = request.version();
     if request.method() == Method::GET && OF_ITSELF.contains(&path.as_str()) {
         if let Err(refused) = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())) {
@@ -1214,18 +1385,20 @@ async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::
         tokio::spawn(async move {
             // A request is given the means to have its connection closed:
             // see [`watched`].
-            let closing = Closing(Arc::new(tokio::sync::Notify::new()));
+            let closing = Closing::default();
             let told = closing.clone();
             let service = service_fn(move |mut request: Request<Incoming>| {
                 request.extensions_mut().insert(told.clone());
-                handle(endpoint.clone(), request)
+                let (endpoint, in_flight) = (endpoint.clone(), told.request());
+                async move { handle(endpoint, request).await.map(|response| response.map(|body| Carried { body, _in_flight: in_flight })) }
             });
-            let builder = Builder::new(TokioExecutor::new());
+            let mut builder = Builder::new(TokioExecutor::new());
+            builder.http2().timer(TokioTimer::new()).keep_alive_interval(Some(PING_EVERY)).keep_alive_timeout(PING_WITHIN).max_concurrent_streams(STREAMS);
             tokio::select! {
                 _ = watcher.watch(builder.serve_connection(TokioIo::new(stream), service)) => {}
                 // Let go of as it is, with what of a reply its asker did
                 // not take: the connection is closed.
-                _ = closing.0.notified() => {}
+                _ = closing.0.close.notified() => {}
             }
         });
     }
@@ -2182,6 +2355,7 @@ mod tests {
                     served: Arc::new(Served::default()),
                     form,
                     parts: parts.downgrade(),
+                    kept: Arc::default(),
                     reading: tokio::spawn(std::future::pending::<()>()).abort_handle(),
                     closing: None,
                     taken: Duration::from_secs(5),
@@ -2252,34 +2426,118 @@ mod tests {
     }
 
     #[test]
-    fn over_http2_an_asker_that_takes_nothing_keeps_the_connection_its_other_questions_are_on() {
-        let (limit, taken) = (Duration::from_millis(600), Duration::from_millis(300));
-        let (at, questions) = served_on(2, Limits { at_once: Some(1), time: Some(limit), taken, ..Limits::default() });
+    fn over_http2_an_asker_that_takes_nothing_keeps_the_connection_while_it_carries_anything_else() {
+        let (limit, taken) = (Duration::from_millis(1000), Duration::from_millis(400));
+        let (at, questions) = served_on(2, Limits { at_once: Some(2), time: Some(limit), taken, ..Limits::default() });
         let asker = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         asker.block_on(async {
             let stream = tokio::net::TcpStream::connect(at).await.unwrap();
             let (mut ask, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).initial_stream_window_size(65_535).handshake(TokioIo::new(stream)).await.unwrap();
-            let connection = tokio::spawn(connection);
+            let mut connection = tokio::spawn(connection);
             let post = |accept: &str, sql: &str| Request::post(format!("http://{at}/api/v1/sql")).header("accept", accept).body(Full::new(Bytes::from(json!({"query": sql}).to_string()))).unwrap();
+            let long = "select value, value * 3 as thrice from generate_series(1, 1000000000000)";
             // An answer of many times what a stream holds unread, asked for and not read.
             let began = Instant::now();
-            let unread = ask.send_request(post("text/csv", "select value, value * 3 as thrice from generate_series(1, 1000000000000)")).await.unwrap();
+            let unread = ask.send_request(post("text/csv", long)).await.unwrap();
             assert_eq!((unread.status(), unread.version()), (StatusCode::OK, hyper::Version::HTTP_2));
-            // Its time is over, and then as long again as a connection of HTTP/1 is given before it is closed.
-            tokio::time::sleep((limit + LATE + taken + Duration::from_millis(500)).saturating_sub(began.elapsed())).await;
-            assert!(!connection.is_finished(), "the connection was closed under whatever else is asked on it");
-            // The place it had was given back at its time, and another question on the same connection is answered.
+            // The same on the same connection, asked later and taken as it comes: its time is over later.
+            tokio::time::sleep(Duration::from_millis(800).saturating_sub(began.elapsed())).await;
+            let mut read = ask.send_request(post("text/csv", long)).await.unwrap().into_body();
+            let reading = tokio::spawn(async move {
+                let mut bytes = 0usize;
+                loop {
+                    match read.frame().await {
+                        Some(Ok(part)) => bytes += part.data_ref().map_or(0, |data| data.len()),
+                        Some(Err(_)) => return (bytes, false),
+                        None => return (bytes, true),
+                    }
+                }
+            });
+            // The first one's time is over, and it has waited as long again as what is left of a reply may. The
+            // connection carries the second, and is kept: a third question on it is answered.
+            tokio::time::sleep((limit + LATE + taken + Duration::from_millis(150)).saturating_sub(began.elapsed())).await;
+            assert!(!connection.is_finished(), "the connection was closed under what else is asked on it");
             let other = ask.send_request(post("application/json", "select 8 as eight")).await.expect("the connection is there");
             assert_eq!(other.status(), StatusCode::OK);
             let reply = other.into_body().collect().await.unwrap().to_bytes();
             assert!(String::from_utf8_lossy(&reply).contains(r#""eight":8"#), "{reply:?}");
-            // Taken at last, the reply left unread ends short, and not as a whole answer's does.
+            // The second ends short when its own time is over, and was taken to there. Now the connection
+            // carries nothing but a reply that is overdue and untaken, and is closed as one of HTTP/1 is.
+            let (bytes, whole) = reading.await.unwrap();
+            assert!(bytes > 0 && !whole, "{bytes} bytes of a reply that ended as a whole answer's does: {whole}");
+            let closed = tokio::time::timeout(Duration::from_secs(3), &mut connection).await;
+            assert!(closed.is_ok(), "the connection was kept for a reply overdue and untaken, with nothing else on it");
+            // What was left unread ends short, and not as a whole answer's does.
             assert!(unread.into_body().collect().await.is_err(), "the reply ended as a whole answer's does");
-            assert!(!connection.is_finished());
         });
         let metrics = over_the_wire(at, get("/metrics"));
-        assert!(metrics.contains("siglake_query_questions_out_of_time 1\n") && metrics.contains("siglake_query_questions 2\n") && metrics.contains("siglake_query_questions_failed 1\n"), "{metrics}");
+        assert!(metrics.contains("siglake_query_questions_out_of_time 2\n") && metrics.contains("siglake_query_questions 3\n") && metrics.contains("siglake_query_questions_failed 2\n"), "{metrics}");
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_connection_is_closed_for_untaken_replies_when_it_carries_nothing_else_or_too_many_of_them() {
+        let closed = |in_flight, untaken| Carries { in_flight, untaken }.closed_for_the_untaken();
+        // Not for what is taken, however much of it, and not one that carries nothing.
+        assert!(!closed(0, 0) && !closed(1, 0) && !closed(100, 0));
+        // Its one request, as a connection of HTTP/1 has, and every one of several.
+        assert!(closed(1, 1) && closed(3, 3));
+        // Kept for what else it carries,
+        assert!(!closed(2, 1) && !closed(100, MOST_UNTAKEN));
+        // but not with more untaken than a connection may have.
+        assert!(closed(100, MOST_UNTAKEN + 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_overdue_and_untaken_is_let_go_of_and_counted_on_a_connection_that_carries_others() {
+        let closing = Closing::default();
+        let told = |closing: &Closing| {
+            let closing = closing.clone();
+            async move { tokio::time::timeout(Duration::from_millis(50), closing.0.close.notified()).await.is_ok() }
+        };
+        let (one, other) = (closing.request(), closing.request());
+        // Two parts made and not taken, and a reading that waits to put a third: its question ended in time.
+        let (parts, taken) = tokio::sync::mpsc::channel::<Part>(2);
+        for _ in 0..2 {
+            parts.send((Ok(Frame::data(Bytes::from_static(b"a part"))), false)).await.unwrap();
+        }
+        let held = Arc::new(Mutex::new(Kept { taken: Some(taken), ..Kept::default() }));
+        let waiting = parts.clone();
+        let reading = tokio::spawn(async move { waiting.send((Ok(Frame::data(Bytes::from_static(b"a third"))), false)).await.is_ok() });
+        let limit = Duration::from_millis(20);
+        let said_so = Arc::new(AtomicBool::new(true));
+        let watch = Watch {
+            due: (tokio::time::Instant::now() + limit, limit),
+            said_so: said_so.clone(),
+            served: Arc::new(Served::default()),
+            form: Form::Csv,
+            parts: parts.downgrade(),
+            kept: held.clone(),
+            reading: reading.abort_handle(),
+            closing: Some((closing.clone(), true)),
+            taken: Duration::from_millis(40),
+            timed: Arc::default(),
+        };
+        tokio::spawn(watched(watch)).await.unwrap();
+        // Let go of: the parts, and the reading with the one it waited to put. Nothing more can be put.
+        assert!(kept(&held).taken.is_none() && parts.is_closed());
+        assert!(reading.await.is_err_and(|ended| ended.is_cancelled()));
+        // Counted on its connection, which carries another request and is kept for it,
+        assert_eq!(*closing.0.carries.lock().unwrap(), Carries { in_flight: 2, untaken: 1 });
+        assert!(!told(&closing).await);
+        // and is closed when it carries nothing else.
+        drop(other);
+        assert!(told(&closing).await);
+        // Taken up after all, the reply ends short; and let go of, it is counted no longer.
+        let end = End { form: Form::Csv, whole: Arc::default(), timed: Arc::default(), limit: Some(limit), said_so, served: Arc::new(Served::default()) };
+        let mut reply = Parts { kept: held, on: Some(closing.clone()), _work: Work(tokio::spawn(async {})), watch: None, ended: false, end };
+        assert!(matches!(futures::StreamExt::next(&mut reply).await, Some(Err(Cut))));
+        assert!(futures::StreamExt::next(&mut reply).await.is_none());
+        drop(reply);
+        assert_eq!(*closing.0.carries.lock().unwrap(), Carries { in_flight: 1, untaken: 0 });
+        drop(one);
+        assert_eq!(*closing.0.carries.lock().unwrap(), Carries::default());
+        assert!(!told(&closing).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]
