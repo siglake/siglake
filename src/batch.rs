@@ -633,6 +633,12 @@ impl Held {
         let rows = map.value_offsets();
         let (first, last) = (rows[0] as usize, rows[rows.len() - 1] as usize);
         let (key_ends, value_ends) = (keys.value_offsets(), values.value_offsets());
+        // Mostly no value is long, and then where the entries begin and
+        // end says what they hold.
+        if !any_long(map)? {
+            let all_bytes = (key_ends[last] - key_ends[first]) as u64 + (value_ends[last] - value_ends[first]) as u64;
+            return Some(Held { long: 0, short_bytes: all_bytes, all_bytes });
+        }
         let length = |ends: &[i32], entry: usize| (ends[entry + 1] - ends[entry]) as usize;
         let mut held = Held::default();
         for entry in first..last {
@@ -658,6 +664,72 @@ impl Held {
         self.short_bytes += other.short_bytes;
         self.all_bytes += other.all_bytes;
     }
+}
+
+/// The keys under which a value of `map` is long, put to `keys` until
+/// they are more than [`LONG_KEYS_MOST`]: what [`short_made`] finds, for
+/// whoever is not making the copy.
+pub fn long_keys(map: &MapArray, keys: &mut std::collections::BTreeSet<String>) {
+    use arrow::array::AsArray;
+    let (Some(names), Some(values)) = (map.keys().as_string_opt::<i32>(), map.values().as_string_opt::<i32>()) else { return };
+    let rows = map.value_offsets();
+    let value_ends = values.value_offsets();
+    for entry in rows[0] as usize..rows[rows.len() - 1] as usize {
+        if (value_ends[entry + 1] - value_ends[entry]) as usize > LONG_VALUE && keys.len() <= LONG_KEYS_MOST && !keys.contains(names.value(entry)) {
+            keys.insert(names.value(entry).to_string());
+        }
+    }
+}
+
+/// `batch` with the entries `of` gives each of its rows as the map of
+/// strings `name`, for the tests of what is done with long attributes.
+#[cfg(test)]
+pub(crate) fn with_entries(batch: &RecordBatch, name: &str, of: impl Fn(usize) -> Vec<(&'static str, String)>) -> RecordBatch {
+    use arrow::array::{ArrayBuilder, StringBuilder};
+    let schema = batch.schema();
+    let (at, field) = schema.column_with_name(name).expect("the map");
+    let DataType::Map(entries, sorted) = field.data_type() else { unreachable!("a map") };
+    let DataType::Struct(parts) = entries.data_type() else { unreachable!("of entries") };
+    let (mut keys, mut values, mut ends) = (StringBuilder::new(), StringBuilder::new(), vec![0i32]);
+    for row in 0..batch.num_rows() {
+        for (key, value) in of(row) {
+            keys.append_value(key);
+            values.append_value(value);
+        }
+        ends.push(keys.len() as i32);
+    }
+    let held = StructArray::try_new(parts.clone(), vec![Arc::new(keys.finish()) as ArrayRef, Arc::new(values.finish()) as ArrayRef], None).unwrap();
+    let map = MapArray::try_new(entries.clone(), OffsetBuffer::new(ScalarBuffer::from(ends)), held, None, *sorted).unwrap();
+    let mut columns = batch.columns().to_vec();
+    columns[at] = Arc::new(map);
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+/// Text of `len` letters that says nothing twice, as a long value is.
+#[cfg(test)]
+pub(crate) fn noise(seed: usize, len: usize) -> String {
+    let mut x = (seed as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut text = String::with_capacity(len + 16);
+    while text.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        text.push_str(&format!("{x:016x}"));
+    }
+    text.truncate(len);
+    text
+}
+
+/// The entries of each row of the map of strings `name` of `rows`, and
+/// those of them that are not long.
+#[cfg(test)]
+pub(crate) fn entries_of(rows: &RecordBatch, name: &str) -> (Vec<Vec<(String, String)>>, Vec<Vec<(String, String)>>) {
+    use arrow::array::AsArray;
+    let map = rows.column_by_name(name).expect("the map").as_map();
+    let (keys, values) = (map.keys().as_string::<i32>(), map.values().as_string::<i32>());
+    let all: Vec<Vec<(String, String)>> = map.value_offsets().windows(2).map(|row| (row[0] as usize..row[1] as usize).map(|entry| (keys.value(entry).to_string(), values.value(entry).to_string())).collect()).collect();
+    let short = all.iter().map(|row| row.iter().filter(|(_, value)| value.len() <= LONG_VALUE).cloned().collect()).collect();
+    (all, short)
 }
 
 /// The short entries of `map`, which holds `held`, as a column of `field`,
