@@ -326,7 +326,8 @@
   anything that took a while, was told the names of other workspaces'
   tables and what other askers read of them meanwhile. The figures of
   tables are now those of the tables the question's plan read, and
-  `file_list` is of those. The reader's own sums (`gets`, `bytes`, the
+  `file_list` is of those, and is left out of a question that scanned no
+  table, where 1.0.0 said `true`. The reader's own sums (`gets`, `bytes`, the
   waits, `reads`, the counts of slow requests, `kept_*`, `longest_*`) are
   left out for a token that is not for every workspace, whose `stats`
   have `left_out` to say so; a token for every workspace, and a reader

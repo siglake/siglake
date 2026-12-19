@@ -578,7 +578,7 @@ pub(crate) mod tests {
             assert!(!said.keys().any(|key| key.contains("other")) && !stats.to_string().contains("other"), "{sql}: {stats}");
             assert!(readers_own.iter().all(|key| !said.contains_key(*key)) && !said.keys().any(|key| key.starts_with("longest_")), "{sql}: {stats}");
             assert_eq!(stats["left_out"], crate::STATS_LEFT_OUT, "{sql}: {stats}");
-            assert!(said.contains_key("elapsed_ms") && said.contains_key("plan_ms") && stats["file_list"].is_boolean(), "{sql}: {stats}");
+            assert!(said.contains_key("elapsed_ms") && said.contains_key("plan_ms") && stats["file_list"].is_boolean() == sql.contains("acme.logs"), "{sql}: {stats}");
             match sql.contains("acme.logs") {
                 true => assert_eq!(stats["acme.logs.files_asked"], 3, "{sql}: {stats}"),
                 false => assert!(!said.keys().any(|key| key.contains("acme")), "{sql}: {stats}"),
@@ -625,6 +625,20 @@ pub(crate) mod tests {
         assert_eq!(engine.tables().into_iter().map(|(name, _)| name).collect::<Vec<_>>(), ["acme.logs"]);
         engine.run("select count(*) from acme.logs").await.unwrap();
         assert_eq!(engine.tables().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_that_scans_no_table_says_nothing_of_a_file_list() {
+        let dir = scratch("no-list");
+        let mine = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[("mine".to_string(), mine)], &Options::default(), None).unwrap();
+        for sql in ["select 7 as seven", "select count(*) from generate_series(1, 3)"] {
+            let stats = engine.run(sql).await.unwrap().stats;
+            assert!(stats.get("file_list").is_none() && stats.get("elapsed_ms").is_some(), "{sql}: {stats}");
+        }
+        let stats = engine.run("select count(*) from mine").await.unwrap().stats;
+        assert!(stats["file_list"].is_boolean(), "{stats}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

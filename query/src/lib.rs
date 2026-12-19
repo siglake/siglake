@@ -1786,8 +1786,11 @@ impl Engine {
             stats.insert("answered_again".into(), json!(again));
         }
         // Whether the files of every table the question scanned came from
-        // its file list.
-        stats.insert("file_list".into(), json!(self.tables().iter().filter(|(name, _)| scanned.contains(name)).all(|(_, table)| table.listed() == Some(true))));
+        // its file list: of a question that scanned none there is nothing
+        // to say, and the key is left out.
+        if !scanned.is_empty() {
+            stats.insert("file_list".into(), json!(self.tables().iter().filter(|(name, _)| scanned.contains(name)).all(|(_, table)| table.listed() == Some(true))));
+        }
         // What the whole reader asked of the store meanwhile, and its slowest
         // lookups: these count every asker's questions, of whatever
         // workspace, and are said to an asker who may be told of them all.
