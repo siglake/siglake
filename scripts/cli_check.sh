@@ -4,7 +4,7 @@
 # started here over a workspace made by the rig's own tools.
 #   scripts/cli_check.sh <label>
 # <label> is the workspace (a namespace): lower-case letters, digits, _.
-# `siglake make-workspace` makes the three tables; spans and data points are
+# `siglake create-workspace` makes the three tables; spans and data points are
 # made by gen-traces and gen-metrics and sent by the load generator, and log
 # records are sent as OTLP's JSON by scripts/cli_check.py, a few of them made
 # to be awkward (a comma, a quote, the end of a line, other scripts, no
@@ -51,8 +51,8 @@ mkdir -p $R /data/payloads "$W" "/data/wal-$L"
 [ -s "$PT" ] || "$S" gen-traces --out "$PT" --spans "$SPANS" --encoding zstd --summary "${PT%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
 [ -s "$PM" ] || "$S" gen-metrics --out "$PM" --points "$POINTS" --encoding zstd --summary "${PM%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
 pkill -x siglake-query 2>/dev/null; pkill -f "[c]li_check.py" 2>/dev/null; sleep 0.5
-"$S" make-workspace "$L" --tables-root "$T" | tr '\n' ' ' | cut -c1-600; echo
-"$S" make-workspace "${L}o" --tables-root "$T" > /dev/null
+"$S" create-workspace "$L" --tables-root "$T" | tr '\n' ' ' | cut -c1-600; echo
+"$S" create-workspace "${L}o" --tables-root "$T" > /dev/null
 "$S" serve --listen 127.0.0.1:4331 --sink null --tables-root "$T" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > "$W/server.log" 2>&1 &
 SPID=$!
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4331/healthz && break; sleep 0.1; done

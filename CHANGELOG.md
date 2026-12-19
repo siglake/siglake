@@ -22,6 +22,10 @@
   query --version` is the reader's own version. Two programs and not one, because they are built to end
   differently: a reader's question that panics fails alone, and ingest
   built so took 1.5% fewer rows a second for 1.6% more processor time.
+- **`siglake create-table` and `siglake create-workspace`.** They are what
+  1.0.0 called `siglake make-table` and `siglake make-workspace`, with the
+  arguments they had and the same answers. The names of 1.0.0 are still
+  taken in this release, and are in no help.
 - **OTLP as JSON is rewritten as protobuf at twice the rate.** One
   processor takes 339 MiB of JSON a second where it took 164: a message is
   written in place after room left for its length, a key is found by a

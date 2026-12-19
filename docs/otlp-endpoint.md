@@ -31,8 +31,8 @@ Two request headers, the same over HTTP and gRPC:
 
 A name is of lower-case letters, digits and `_`, begins with a letter and is
 at most 64 long. A table takes its own kind alone: log records sent to a
-table of spans are refused. A table has to be there (`siglake make-table`,
-`siglake make-workspace`) unless the server was started with `--new-tables`,
+table of spans are refused. A table has to be there (`siglake create-table`,
+`siglake create-workspace`) unless the server was started with `--new-tables`,
 which has a request make the table it names.
 
 ## The body

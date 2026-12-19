@@ -85,8 +85,8 @@ siglake sql | tables | describe | explain | status    ask a reader, from a termi
 siglake mcp                                           the same for an agent's host, as an MCP server
 siglake profile set|list|use|remove                   readers' addresses and tokens, kept for later
 
-siglake make-workspace <name> --tables-root <root>    a workspace's three tables
-siglake make-table [namespace.]name --tables-root <root>
+siglake create-workspace <name> --tables-root <root>    a workspace's three tables
+siglake create-table [namespace.]name --tables-root <root>
 siglake retention [namespace.]name --tables-root <root> [--retention-secs N | --forever | --as-told]
 siglake catalog list|namespaces|where|register|forget
 ```
@@ -123,8 +123,8 @@ A workspace is a namespace of the catalog with a table of each kind: `logs`,
 export SIGLAKE_CATALOG=postgres://user:password@host/database
 ROOT=s3://my-bucket/tables
 
-siglake make-workspace acme --tables-root $ROOT                      # acme.logs, acme.traces, acme.metrics
-siglake make-table acme.audit --tables-root $ROOT --retention-secs 31536000   # one more table of logs
+siglake create-workspace acme --tables-root $ROOT                      # acme.logs, acme.traces, acme.metrics
+siglake create-table acme.audit --tables-root $ROOT --retention-secs 31536000   # one more table of logs
 
 siglake ingest --sink null --tables-root $ROOT --compactor \
     --wal-dir /var/lib/siglake/wal --scratch-dir /var/lib/siglake/scratch
@@ -304,7 +304,7 @@ once: see "Requests sent again".
 | 200 | taken, and synced to the log; or taken before and not taken again, which the answer's partial success says |
 | 400 | the body is not an export request or does not decompress, a header's name is not a name, or the table named holds another kind |
 | 401, 403 | with tokens: no token, or one that may not send to the workspace |
-| 404 | no table of that name (make it, or start the server with `--new-tables`) |
+| 404 | no table of that name (create it, or start the server with `--new-tables`) |
 | 413 | a body over 10 MiB as it arrives (`--max-body-mb`) or 256 MiB decompressed (`--max-decompressed-mb`); a gRPC message over 20 MiB (`--max-grpc-message-mb`); more than 1,048,576 rows in one request (`--max-request-rows`) |
 | 415 | neither protobuf nor JSON, or a content encoding that is not gzip, zstd or none |
 | 429 | send again: the server is well and has had no room for the request for four seconds (`--max-wait-secs`), or the request's workspace has sent what it may (`--limits`) |

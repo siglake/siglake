@@ -3,7 +3,7 @@
 # records, spans and metric data points at once.
 #   scripts/soak_kinds.sh <label> <minutes>
 # <label> is the workspace (a namespace: lower-case letters, digits, _),
-# whose three tables `siglake make-workspace` makes first. With the catalog
+# whose three tables `siglake create-workspace` makes first. With the catalog
 # whose URL is in /data/pg/url, and each a process of its own: one server as
 # it is by default, which leaves the old merges to others; two compactors of
 # the workspace that share its tables; a reader that is told no table. For
@@ -48,7 +48,7 @@ mkdir -p $R /data/scratch /data/payloads "/data/wal-$L"
 [ -s "$PM" ] || "$S" gen-metrics --out "$PM" --points "$POINTS" --encoding zstd --summary "${PM%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
 cp -f "$S" "$C"
 rm -f "$R"/soak."$L".* "/data/scratch/$L.stop"
-echo "made: $("$S" make-workspace "$L" --tables-root "$T" | tr '\n' ' ' | cut -c1-600)"
+echo "made: $("$S" create-workspace "$L" --tables-root "$T" | tr '\n' ' ' | cut -c1-600)"
 echo "$L $T" >> $R/q-tables.txt
 last() { tail -n 1 "$1" 2>/dev/null | python3 -c "import sys, json; print(json.loads(sys.stdin.read() or '{}').get('$2', 0))" 2>/dev/null || echo 0; }
 

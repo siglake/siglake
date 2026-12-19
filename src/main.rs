@@ -69,12 +69,14 @@ enum Command {
     Client(siglake_client::Command),
 
     // What is done to tables and to the catalog.
-    /// Make a workspace's tables of logs, traces and metrics under that root.
-    #[command(display_order = 20)]
-    MakeWorkspace(siglake::server::MakeWorkspaceArgs),
-    /// Make a table under the root that servers of several tables write, ahead of any request for it.
-    #[command(display_order = 21)]
-    MakeTable(siglake::server::MakeTableArgs),
+    // 1.0.0 named these two `make-workspace` and `make-table`: those names
+    // are still taken, and are in no help.
+    /// Create a workspace's tables of logs, traces and metrics under that root.
+    #[command(display_order = 20, alias = "make-workspace")]
+    CreateWorkspace(siglake::server::MakeWorkspaceArgs),
+    /// Create a table under the root that servers of several tables write, ahead of any request for it.
+    #[command(display_order = 21, alias = "make-table")]
+    CreateTable(siglake::server::MakeTableArgs),
     /// Say how long a table keeps its rows, or write down how long it is to.
     #[command(display_order = 22)]
     Retention(siglake::server::RetentionArgs),
@@ -290,8 +292,8 @@ fn served() -> Result<ExitCode> {
         // Told something of this program's own before `query`: the reader is given the rest all the same,
         // in a process that has made this program's room for descriptors by then.
         Command::Query { arguments } => Err(become_reader(arguments)),
-        Command::MakeWorkspace(args) => siglake::server::run_make_workspace(args),
-        Command::MakeTable(args) => siglake::server::run_make_table(args),
+        Command::CreateWorkspace(args) => siglake::server::run_make_workspace(args),
+        Command::CreateTable(args) => siglake::server::run_make_table(args),
         Command::Retention(args) => siglake::server::run_retention(args),
         Command::Catalog(args) => siglake::catalog::run_catalog(args),
         Command::Merge(args) => siglake::merge::run_merge(args),
@@ -358,6 +360,23 @@ mod tests {
     }
 
     #[test]
+    fn a_table_and_a_workspace_are_created_and_the_names_of_1_0_0_are_still_taken() {
+        let help = command().render_help().to_string();
+        for (now, before, named) in [("create-table", "make-table", "acme.logs"), ("create-workspace", "make-workspace", "acme")] {
+            for word in [now, before] {
+                let cli = told(&[word, named, "--tables-root", "file:///tmp/t"]).unwrap_or_else(|why| panic!("{word}: {why}"));
+                match (now, cli.command) {
+                    ("create-table", Command::CreateTable(_)) | ("create-workspace", Command::CreateWorkspace(_)) => {}
+                    _ => panic!("{word} was read as another command"),
+                }
+            }
+            // The name of 1.0.0 is in no help, and the command's own help is under its name of now.
+            assert!(help.contains(now) && !help.contains(before), "{help}");
+            assert!(help_of(now).contains("--tables-root") && !help_of(now).contains(before), "{now}");
+        }
+    }
+
+    #[test]
     fn help_lists_the_roles_first_and_no_tool() {
         let help = command().render_help().to_string();
         let listed: Vec<&str> = help
@@ -369,7 +388,7 @@ mod tests {
             .collect();
         assert_eq!(
             listed,
-            ["ingest", "compact", "query", "sql", "tables", "describe", "explain", "status", "mcp", "profile", "make-workspace", "make-table", "retention", "catalog", "merge", "upkeep", "pack", "file-list", "help"],
+            ["ingest", "compact", "query", "sql", "tables", "describe", "explain", "status", "mcp", "profile", "create-workspace", "create-table", "retention", "catalog", "merge", "upkeep", "pack", "file-list", "help"],
             "{help}"
         );
         // The tools that make payloads and measure are there, and not listed.

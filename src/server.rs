@@ -216,7 +216,7 @@ pub struct ServeArgs {
     /// table of the kind has by default (this server's --index if its own
     /// table is of the kind). Without this a request makes none: such a one
     /// is answered 404, and tables are made ahead of time with `siglake
-    /// make-table` or `siglake make-workspace`, where a table's own settings
+    /// create-table` or `siglake create-workspace`, where a table's own settings
     /// are said. Nothing bounds how many tables requests can make, since a
     /// table no request names is closed: for a small cluster whose
     /// senders are its own.
@@ -908,7 +908,7 @@ impl Tables {
                     if !self.make {
                         match self.known(name, &key).await {
                             Ok(true) => {}
-                            Ok(false) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: make it with siglake make-table, or start the server with --new-tables")),
+                            Ok(false) => return Err(Refusal(StatusCode::NOT_FOUND, "no table of that name: create it with siglake create-table, or start the server with --new-tables")),
                             Err(err) => {
                                 eprintln!("whether there is a table {key} could not be asked: {err:#}");
                                 return Err(UNOPENED);

@@ -99,7 +99,7 @@ export SIGLAKE_CATALOG=postgres://user:password@host/database
 ROOT=s3://my-bucket/tables
 
 # A workspace is three tables: acme.logs, acme.traces, acme.metrics.
-siglake make-workspace acme --tables-root $ROOT
+siglake create-workspace acme --tables-root $ROOT
 
 siglake ingest --sink null --tables-root $ROOT --compactor --wal-dir /var/lib/siglake/wal &
 siglake compact --all-namespaces --listen 0.0.0.0:9090 &

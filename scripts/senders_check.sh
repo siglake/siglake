@@ -48,7 +48,7 @@ done
 mkdir -p "$D/wal" "$D/scratch"
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 ROOT="file://$D/tables"
-for w in p j z g a d e h t l; do "$S" make-workspace "$L$w" --tables-root "$ROOT" > /dev/null || { echo "workspace $L$w could not be made"; exit 1; }; done
+for w in p j z g a d e h t l; do "$S" create-workspace "$L$w" --tables-root "$ROOT" > /dev/null || { echo "workspace $L$w could not be made"; exit 1; }; done
 "$S" ingest --listen "0.0.0.0:$PORT" --sink null --tables-root "$ROOT" --max-tables 32 --wal-dir "$D/wal" --scratch-dir "$D/scratch" > "$D/server.log" 2>&1 &
 PS=$!
 "$S" query --listen "$ASK" --follow-ms 500 > "$D/reader.log" 2>&1 &

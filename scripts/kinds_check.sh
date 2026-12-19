@@ -5,7 +5,7 @@
 # three at the end.
 #   scripts/kinds_check.sh <label>
 # <label> is the workspace (a namespace): lower-case letters, digits, _.
-# `siglake make-workspace` makes the three tables. Three load generators send
+# `siglake create-workspace` makes the three tables. Three load generators send
 # at once, each naming the workspace alone (the header siglake-workspace), so
 # that the endpoint is what says which table. Requests of one kind that name
 # a table of another are sent before and after, and each is to be answered
@@ -29,7 +29,7 @@ mkdir -p $R /data/scratch /data/payloads "/data/wal-$L"
 [ -s "$PM" ] || "$S" gen-metrics --out "$PM" --points "$POINTS" --encoding zstd --summary "${PM%.zstd.otlp}.json" 2>&1 | tail -n 1 | cut -c1-300
 pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5
 cp -f "$S" "$C"
-MADE="$("$S" make-workspace "$L" --tables-root "$T" | tr '\n' ' ')"
+MADE="$("$S" create-workspace "$L" --tables-root "$T" | tr '\n' ' ')"
 echo "made: $MADE"
 rm -f $R/kinds.$L.*
 "$S" ingest --listen 127.0.0.1:4321 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch \

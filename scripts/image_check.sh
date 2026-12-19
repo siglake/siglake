@@ -35,7 +35,7 @@ rm -f "$R"/image."$L".*
 
 "${ONCE[@]}" "$IMG" gen-traces --out "$PT" --spans "$ROWS" --encoding zstd --summary "${PT%.zstd.otlp}.json" > /dev/null 2>&1
 "${ONCE[@]}" "$IMG" gen-metrics --out "$PM" --points "$ROWS" --encoding zstd --summary "${PM%.zstd.otlp}.json" > /dev/null 2>&1
-MADE="$("${ONCE[@]}" "$IMG" make-workspace "$L" --tables-root "$T" | tr '\n' ' ')"
+MADE="$("${ONCE[@]}" "$IMG" create-workspace "$L" --tables-root "$T" | tr '\n' ' ')"
 "${D[@]}" -d --name "$L-compact" "$IMG" compact --namespace "$L" --name "compact-$L" --find-secs 2 --scratch-dir /data/scratch --listen 127.0.0.1:9473 > /dev/null
 "${D[@]}" -d --name "$L-ingest" "$IMG" ingest --listen 127.0.0.1:4323 --sink null --tables-root "$T" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch > /dev/null
 for _ in $(seq 300); do curl -sf -o /dev/null http://127.0.0.1:4323/healthz && break; sleep 0.1; done

@@ -30,9 +30,9 @@ mkdir -p $R /data/scratch "/data/wal-$L"
 pkill -x siglake 2>/dev/null; pkill -x siglake-compact 2>/dev/null; sleep 0.5
 cp -f "$S" "$C"
 rm -f $R/settings.$L.*
-MADE="$("$S" make-workspace "$L" --tables-root "$T" --retention-secs 3600 | tr '\n' ' ')"
-"$S" make-table "$L.keep" --tables-root "$T" > /dev/null
-"$S" make-table "$L.told" --tables-root "$T" > /dev/null
+MADE="$("$S" create-workspace "$L" --tables-root "$T" --retention-secs 3600 | tr '\n' ' ')"
+"$S" create-table "$L.keep" --tables-root "$T" > /dev/null
+"$S" create-table "$L.told" --tables-root "$T" > /dev/null
 KEEP="$("$S" retention "$L.keep" --tables-root "$T" --forever)"
 TOLD="$("$S" retention "$L.told" --tables-root "$T")"
 echo "$L $T" >> $R/q-tables.txt

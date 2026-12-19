@@ -248,7 +248,7 @@ if CATALOG:
     W = label
     root = f"file://{D}/tables"
     environment = dict(os.environ)
-    made = subprocess.run([SERVER, "make-workspace", W, "--tables-root", root], capture_output=True, text=True, env=environment)
+    made = subprocess.run([SERVER, "create-workspace", W, "--tables-root", root], capture_output=True, text=True, env=environment)
     expect("a workspace is made", made.returncode == 0, made.stderr[-400:])
     try:
         start([SERVER, "ingest", "--sink", "null", "--tables-root", root, "--compactor", "--wal-dir", f"{D}/wal2"], "serve2.log", True)

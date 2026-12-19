@@ -42,8 +42,8 @@ cat > "$F" <<JSON
   {"name": "all", "token": "all-$L", "send": ["*"], "ask": ["*"]}
 ]}
 JSON
-"$S" make-workspace "$L" --tables-root "$T" > /dev/null
-"$S" make-table "$L.audit" --tables-root "$T" > /dev/null
+"$S" create-workspace "$L" --tables-root "$T" > /dev/null
+"$S" create-table "$L.audit" --tables-root "$T" > /dev/null
 serve() { "$S" ingest --listen "$A" --sink null --tables-root "$T" --tokens "$F" --wal-dir "/data/wal-$L" --scratch-dir /data/scratch >> "$R/otlpc.$L.server.log" 2>&1 & }
 serve; PA=$!
 env -u SIGLAKE_CATALOG "$S" ingest --listen "$B" --sink "$ONE" --wal-dir "/data/wal-$L-one" --scratch-dir /data/scratch \

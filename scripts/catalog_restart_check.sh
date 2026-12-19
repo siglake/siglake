@@ -34,8 +34,8 @@ done
 pg_ctl -D /data/pg/data status > /dev/null 2>&1 || { echo "the test catalog is not up (scripts/pg_up.sh)"; exit 1; }
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 rm -f "$R"/catalog-restart."$L".*
-"$SIGLAKE_BIN" make-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
-"$SIGLAKE_BIN" make-workspace "${L}b" --tables-root "$TABLES_ROOT" > /dev/null
+"$SIGLAKE_BIN" create-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
+"$SIGLAKE_BIN" create-workspace "${L}b" --tables-root "$TABLES_ROOT" > /dev/null
 python3 "$HERE/catalog_restart_check.py" "$L" "$R/catalog-restart-check.jsonl"
 # The database is to be up when the check leaves, whatever became of it.
 pg_ctl -D /data/pg/data status > /dev/null 2>&1 || "$HERE/pg_up.sh" > /dev/null 2>&1

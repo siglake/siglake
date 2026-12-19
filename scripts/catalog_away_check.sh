@@ -51,8 +51,8 @@ pg_ctl -D /data/pg/data status > /dev/null 2>&1 || { echo "the test catalog is n
 [[ -f "$LOGS" ]] || { echo "no payload at $LOGS (LOGS=<file> names another)"; exit 1; }
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 rm -f "$R"/catalog-away."$L".*
-"$S" make-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
-"$S" make-workspace "${L}b" --tables-root "$TABLES_ROOT" > /dev/null
+"$S" create-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
+"$S" create-workspace "${L}b" --tables-root "$TABLES_ROOT" > /dev/null
 "$S" compact --namespace "$L" --name "compact-$L" --find-secs 2 --scratch-dir /data/scratch --listen 127.0.0.1:9471 > "$R/catalog-away.$L.compactor.log" 2>&1 &
 PC=$!
 "$S" ingest --listen "$A" --sink null --tables-root "$TABLES_ROOT" --compactor --wal-dir "/data/wal-$L" --scratch-dir /data/scratch ${SERVE_EXTRA:-} \

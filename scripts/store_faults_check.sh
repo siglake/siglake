@@ -48,7 +48,7 @@ pg_ctl -D /data/pg/data status > /dev/null 2>&1 || { echo "the test catalog is n
 export SIGLAKE_CATALOG="$(cat /data/pg/url)"
 unset SIGLAKE_STORE_FAULTS
 rm -f "$R"/store-faults."$L".*
-"$SIGLAKE_BIN" make-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
+"$SIGLAKE_BIN" create-workspace "$L" --tables-root "$TABLES_ROOT" > /dev/null
 python3 "$HERE/store_faults_check.py" "$L" "$R/store-faults-check.jsonl"
 # Whatever became of the check, nothing of it is left running.
 pkill -TERM -f "(ingest|serve) --[l]isten 127.0.0.1:(4341|7301|7302)" 2>/dev/null
