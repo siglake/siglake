@@ -233,6 +233,9 @@ pub struct ScanWork {
     pub row_groups_to_read: AtomicU64,
     pub rows_from_index: AtomicU64,
     pub rows_to_read: AtomicU64,
+    /// The bytes the columns to read take in the row groups to read, by
+    /// the files' footers: known when a question is planned.
+    pub bytes_to_read: AtomicU64,
     /// Row groups with rows the filters chose that were left unread because
     /// their times stop short of the rows a query keeps.
     pub row_groups_out_of_reach: AtomicU64,
@@ -751,7 +754,7 @@ impl LogsTable {
                     for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(row_group, (_, rows))| *rows > 0 && held.as_ref().is_none_or(|held| held[*row_group])) {
                         match places[row_group] {
                             Place::Outside => outside += 1,
-                            place => units.push((place, Unit { file: file.clone(), row_groups: sizes.len(), row_group, access, rows, times: times[row_group] })),
+                            place => units.push((place, Unit { file: file.clone(), row_groups: sizes.len(), row_group, access, rows, times: times[row_group], footer: Some(footer.clone()) })),
                         }
                     }
                     anyhow::Ok((units, outside))
@@ -786,6 +789,17 @@ impl LogsTable {
         let n_groups = self.options.partitions.clamp(1, units.len().max(1));
         let mut groups: Vec<Vec<PartitionedFile>> = vec![Vec::new(); n_groups];
         let said = known.unwrap_or_else(|| at_most(&self.schema, units.iter().map(|unit| unit.rows).sum()));
+        // What reading a row group holds is told from the columns read: the
+        // ones wanted and the ones the predicate looks at.
+        let columns: Option<HashSet<String>> = projection.as_ref().map(|wanted| {
+            let mut columns: HashSet<String> = wanted.iter().map(|&at| self.schema.field(at).name().clone()).collect();
+            if let Some(predicate) = &predicate {
+                columns.extend(datafusion::physical_expr::utils::collect_columns(predicate).into_iter().map(|column| column.name().to_string()));
+            }
+            columns
+        });
+        // What the question is planned to read, said before a row is read.
+        self.work.bytes_to_read.fetch_add(units.iter().map(|unit| unit.bytes(columns.as_ref())).sum::<u64>(), Relaxed);
         // Dealt in turn, so the streams begin with the newest row groups and
         // a file's row groups are read side by side.
         for (i, unit) in units.into_iter().enumerate() {
@@ -801,15 +815,6 @@ impl LogsTable {
                 None => file,
             });
         }
-        // What reading a row group holds is told from the columns read: the
-        // ones wanted and the ones the predicate looks at.
-        let columns: Option<HashSet<String>> = projection.as_ref().map(|wanted| {
-            let mut columns: HashSet<String> = wanted.iter().map(|&at| self.schema.field(at).name().clone()).collect();
-            if let Some(predicate) = &predicate {
-                columns.extend(datafusion::physical_expr::utils::collect_columns(predicate).into_iter().map(|column| column.name().to_string()));
-            }
-            columns
-        });
         let factory = Arc::new(Factory::new(self.asking(), self.footers.clone()).waiting_for(self.options.room.clone(), columns));
         let mut source = ParquetSource::new(self.schema.clone()).with_parquet_file_reader_factory(factory).with_pushdown_filters(true).with_enable_page_index(true);
         if let Some(bytes) = self.options.predicate_cache {
@@ -1415,6 +1420,30 @@ struct Unit {
     /// The earliest and the latest time of the row group's rows, in the
     /// time column's own unit, when the file's footer has them.
     times: Option<(i64, i64)>,
+    /// The file's footer, which says how many bytes each column of the row
+    /// group takes in the file. None for a unit made up in a test.
+    footer: Option<Arc<ParquetMetaData>>,
+}
+
+impl Unit {
+    /// The bytes reading `columns` of this row group takes from the store
+    /// at most, every column without a list: what the footer says the
+    /// columns' chunks take in the file, and of a row group read in part
+    /// as much of that as the rows to read are of its rows.
+    fn bytes(&self, columns: Option<&HashSet<String>>) -> u64 {
+        let Some(footer) = &self.footer else { return 0 };
+        let group = footer.row_group(self.row_group);
+        let chunks: u64 = group
+            .columns()
+            .iter()
+            .filter(|chunk| columns.is_none_or(|wanted| chunk.column_path().parts().first().is_some_and(|top| wanted.contains(top))))
+            .map(|chunk| chunk.compressed_size().max(0) as u64)
+            .sum();
+        match group.num_rows() as u64 {
+            rows if rows > self.rows => (chunks as u128 * self.rows as u128 / rows as u128) as u64,
+            _ => chunks,
+        }
+    }
 }
 
 /// Of `units` and `checked`, those that can hold a row `newest` keeps. Every
@@ -3238,7 +3267,7 @@ mod tests {
         let (select, skip) = (RowSelector::select, RowSelector::skip);
         let selection = |selectors: Vec<RowSelector>| RowGroupAccess::Selection(RowSelection::from(selectors));
         let file = Arc::new(File { key: Path::from("f"), size: 1, rows: 30, min_ts_ns: 0, max_ts_ns: 1, index: None });
-        let unit = |row_group, access, rows| Unit { file: file.clone(), row_groups: 3, row_group, access, rows, times: None };
+        let unit = |row_group, access, rows| Unit { file: file.clone(), row_groups: 3, row_group, access, rows, times: None, footer: None };
         let units = || vec![unit(0, selection(vec![skip(2), select(3), skip(1), select(4)]), 7), unit(1, RowGroupAccess::Scan, 10), unit(2, RowGroupAccess::Scan, 10)];
         let read = |units: &[Unit]| units.iter().map(|u| (u.row_group, u.access.clone(), u.rows)).collect::<Vec<_>>();
         assert_eq!(read(&first_rows(units(), 4)), vec![(0, selection(vec![skip(2), select(3), skip(1), select(1), skip(3)]), 4)]);
@@ -3251,7 +3280,7 @@ mod tests {
     #[test]
     fn the_newest_rows_need_only_the_row_groups_that_reach_them() {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
-        let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_groups: 4, row_group, access: RowGroupAccess::Scan, rows, times };
+        let unit = |row_group: usize, times: Option<(i64, i64)>, rows: u64| Unit { file: file.clone(), row_groups: 4, row_group, access: RowGroupAccess::Scan, rows, times, footer: None };
         let kept = |units: Vec<Unit>, newest: Newest| within_reach(units, Vec::new(), newest).0.iter().map(|unit| unit.row_group).collect::<Vec<usize>>();
         let (latest, earliest) = (|rows| Newest { rows, latest: true }, |rows| Newest { rows, latest: false });
         // Four row groups whose times overlap, as the files of one commit do.
@@ -3292,7 +3321,7 @@ mod tests {
         // Row groups of four pages of ten rows, in the order of some other
         // column: every page spans most of the row group's time.
         let pages = |times: [(i64, i64); 4]| Pages { pages: times.iter().enumerate().map(|(i, &times)| PageTimes { first_row: i as u64 * 10, rows: 10, times }).collect(), group_rows: 40 };
-        let unit = |row_group: usize, access: RowGroupAccess, rows: u64| Unit { file: file.clone(), row_groups: 2, row_group, access, rows, times: Some((0, 100)) };
+        let unit = |row_group: usize, access: RowGroupAccess, rows: u64| Unit { file: file.clone(), row_groups: 2, row_group, access, rows, times: Some((0, 100)), footer: None };
         let two = || vec![(unit(0, RowGroupAccess::Scan, 40), Some(pages([(0, 100), (5, 90), (10, 95), (20, 99)]))), (unit(1, RowGroupAccess::Scan, 40), Some(pages([(1, 98), (2, 97), (3, 50), (4, 96)])))];
         let (latest, earliest) = (|rows| Newest { rows, latest: true }, |rows| Newest { rows, latest: false });
         let selectors = |unit: &Unit| match &unit.access {

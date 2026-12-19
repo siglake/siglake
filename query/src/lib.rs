@@ -1319,6 +1319,7 @@ impl Engine {
                     "row_groups_to_read": work.row_groups_to_read.load(Relaxed),
                     "rows_from_index": work.rows_from_index.load(Relaxed),
                     "rows_to_read": work.rows_to_read.load(Relaxed),
+                    "bytes_to_read": work.bytes_to_read.load(Relaxed),
                     "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
                     "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
                     "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
@@ -1742,8 +1743,25 @@ impl Engine {
         self.fault();
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
+        // What the scans were planned to read, before any row is: the files,
+        // row groups and rows the tables' lists, indexes and footers left,
+        // and the bytes the columns asked for take in them. Counted on the
+        // tables as questions are, so another question planned at the same
+        // instant is counted in.
+        let planned = || {
+            self.tables().iter().fold([0u64; 4], |mut sum, (_, table)| {
+                let work = &table.work;
+                for (at, counted) in [&work.files_to_read, &work.row_groups_to_read, &work.rows_to_read, &work.bytes_to_read].into_iter().enumerate() {
+                    sum[at] += counted.load(Relaxed);
+                }
+                sum
+            })
+        };
+        let before = planned();
         let plan = parquet_io::PLANNED_FOR.scope(Arc::default(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
-        let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        let after = planned();
+        let mut text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        text.push_str(&format!("planned: {} files, {} row groups, {} rows, {} bytes\n", after[0] - before[0], after[1] - before[1], after[2] - before[2], after[3] - before[3]));
         Ok(text)
     }
 
@@ -2090,7 +2108,7 @@ impl Engine {
         // did, to an asker who may know that it is one.
         let alone = *whole && self.tables().len() == 1;
         for name in scanned {
-            for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
+            for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = delta(&["tables", name, key]);
                 if value != json!(0) {
                     let key = if alone { key.to_string() } else { format!("{name}.{key}") };
