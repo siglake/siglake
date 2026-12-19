@@ -351,6 +351,10 @@ counters! {
     wal_bytes,
     /// Write-ahead log sync calls.
     wal_syncs,
+    /// Segments whose rows were committed before their writer had finished
+    /// with their files, which the writer then let go of: the log's disk
+    /// stalled for longer than a segment takes to its commit.
+    wal_files_let_go_late,
 }
 
 /// One holder's part of a figure that says how things stand now, where

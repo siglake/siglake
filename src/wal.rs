@@ -13,7 +13,9 @@
 //! `[u32 length][u32 crc32][u8 encoding][body]`. Nothing is re-encoded on the
 //! way in, a compressed request costs the disk only its compressed size, and
 //! a segment file is deleted once the rows it holds are committed to the
-//! table.
+//! table ([`let_go`]). A commit may come before the writer has done with a
+//! segment's file, where the disk stalls: that file is its writer's to
+//! delete ([`Unfinished`]).
 //!
 //! The ingest thread never touches the disk. It sends the payload to its
 //! writer thread and, when durability is on, waits for that thread to report
@@ -83,6 +85,14 @@ enum Msg {
     Close { id: SegmentId },
     /// The log is let go of: whatever segments it left open are closed.
     Gone { log: u64 },
+    /// The writer does nothing until it is told to go on: a disk that
+    /// stalls, for a test.
+    #[cfg(test)]
+    Hold(flume::Receiver<()>),
+    /// Says when the writer has done all it does for the messages before
+    /// this one, for a test.
+    #[cfg(test)]
+    Settle(flume::Sender<()>),
 }
 
 /// What the logs of one writer thread have together.
@@ -163,6 +173,28 @@ impl WalThread {
     }
 }
 
+impl WalThread {
+    /// Hold the thread at this place among its messages until what is
+    /// returned is dropped or sent to: a disk that stalls.
+    #[cfg(test)]
+    fn hold(&self) -> flume::Sender<()> {
+        let (tx, rx) = flume::bounded(1);
+        let _ = self.0.tx.send(Msg::Hold(rx));
+        tx
+    }
+}
+
+#[cfg(test)]
+impl WalWriter {
+    /// Wait until the writer has done all it does for what was sent to it
+    /// before this.
+    pub(crate) fn settle(&self) {
+        let (tx, rx) = flume::bounded(1);
+        let _ = self.thread.0.tx.send(Msg::Settle(tx));
+        let _ = rx.recv();
+    }
+}
+
 impl WalWriter {
     /// A log in `dir` with a writer thread to itself.
     pub fn spawn(dir: PathBuf, shard: usize, sync: WalSync, metrics: Arc<Metrics>) -> Result<WalWriter> {
@@ -172,6 +204,8 @@ impl WalWriter {
     /// Start the file for segment `id` and return its path.
     pub fn open_segment(&self, id: u64) -> PathBuf {
         let path = self.dir.join(format!("{:013}-{:08}.wal", self.boot, id));
+        // Before anything can commit its rows: see [`Unfinished`].
+        unfinished().lock().expect("the segments not finished").writing.insert(path.clone());
         let _ = self.thread.0.tx.send(Msg::Open { id: (self.log, id), path: path.clone() });
         path
     }
@@ -260,11 +294,108 @@ impl Syncers {
     }
 }
 
+/// The segments whose writers have not finished with their files, of every
+/// log of this process, by their files' names.
+///
+/// A segment's rows go to the table from memory, and a writer whose disk
+/// stalls is held in one sync for as long as that takes: a segment may be
+/// made, filled, sealed, stored and committed while its writer has yet to
+/// make its file, or to write the last of it. A file let go of then would
+/// not be there to let go of, or would be written to afterwards, and what
+/// the writer wrote when it came to it would be left in the log with no
+/// commit's record naming it any more: a start would read its rows into the
+/// table a second time.
+///
+/// So such a file is its writer's to let go of, when it has written all it
+/// will of it, which is in the order of its own messages: after the last
+/// append. Until the writer has, the file's rows being in the table, every
+/// commit's record goes on naming its segment ([`committed_and_held`]), and
+/// a start that finds the file does not read it.
+#[derive(Default)]
+struct Unfinished {
+    /// Made, and its writer has not finished with it.
+    writing: HashSet<PathBuf>,
+    /// The same, its rows committed meanwhile.
+    committed: HashSet<PathBuf>,
+}
+
+fn unfinished() -> &'static std::sync::Mutex<Unfinished> {
+    static UNFINISHED: std::sync::OnceLock<std::sync::Mutex<Unfinished>> = std::sync::OnceLock::new();
+    UNFINISHED.get_or_init(Default::default)
+}
+
+/// Of `paths`, the files of segments whose rows are committed, those to let
+/// go of now: the rest are their writers' to let go of, and are noted so
+/// ([`Unfinished`]).
+fn not_held(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut held = unfinished().lock().expect("the segments not finished");
+    let mut now = Vec::with_capacity(paths.len());
+    for path in paths {
+        if held.writing.remove(path) || held.committed.contains(path) {
+            held.committed.insert(path.clone());
+        } else {
+            now.push(path.clone());
+        }
+    }
+    now
+}
+
+/// The segments whose rows are committed and whose files their writers have
+/// still to let go of ([`Unfinished`]), in the logs the segment files `of`
+/// are of: what a commit's record names beside its own segments
+/// ([`record`]).
+pub fn committed_and_held(of: &[PathBuf]) -> Vec<PathBuf> {
+    let log = |path: &Path| path.parent().and_then(Path::parent).map(Path::to_path_buf);
+    let logs: HashSet<PathBuf> = of.iter().filter_map(|path| log(path)).collect();
+    let held = unfinished().lock().expect("the segments not finished");
+    held.committed.iter().filter(|path| log(path).is_some_and(|log| logs.contains(&log))).cloned().collect()
+}
+
+/// The writer has written all it will of the segment file at `path`, and
+/// holds it open no longer. If the segment's rows were committed meanwhile
+/// the file is let go of here, for good, and only then is it no longer
+/// named by the commits that follow.
+fn finished(path: &Path, metrics: &Metrics) {
+    {
+        let mut held = unfinished().lock().expect("the segments not finished");
+        if held.writing.remove(path) || !held.committed.contains(path) {
+            return;
+        }
+    }
+    gone_for_good(&[path.to_path_buf()]);
+    unfinished().lock().expect("the segments not finished").committed.remove(path);
+    metrics.wal_files_let_go_late.fetch_add(1, Relaxed);
+}
+
+/// Let go of the files of segments whose rows are in the table, for good:
+/// once this returns, a machine that stops does not show any of them as a
+/// segment again. The commit after this one no longer names them, and one
+/// that came back would be read into the table a second time.
+///
+/// A file whose writer has not finished with it is not touched here: its
+/// writer lets it go when it has, and until then the commits that follow
+/// name its segment ([`Unfinished`]).
+pub fn let_go(paths: &[PathBuf]) {
+    gone_for_good(&not_held(paths));
+}
+
+/// Delete these segment files, and sync their directories.
+fn gone_for_good(paths: &[PathBuf]) {
+    for path in paths {
+        if let Err(err) = std::fs::remove_file(path) {
+            eprintln!("remove wal segment {}: {err}", path.display());
+        }
+    }
+    sync_dirs(paths);
+}
+
 fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalSync, shard: usize, metrics: &Metrics) -> Result<()> {
-    let mut files: HashMap<SegmentId, Arc<File>> = HashMap::new();
+    let mut files: HashMap<SegmentId, (Arc<File>, PathBuf)> = HashMap::new();
     let mut dirty: Vec<SegmentId> = Vec::new();
     let mut closing: Vec<SegmentId> = Vec::new();
     let mut gone: Vec<u64> = Vec::new();
+    #[cfg(test)]
+    let mut settling: Vec<flume::Sender<()>> = Vec::new();
     let mut syncers = Syncers::new(shard);
     while let Ok(first) = rx.recv() {
         dirty.clear();
@@ -277,10 +408,10 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
             match msg {
                 Msg::Open { id, path } => {
                     let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
-                    files.insert(id, Arc::new(file));
+                    files.insert(id, (Arc::new(file), path));
                 }
                 Msg::Append { id, body, encoding, seq, key } => {
-                    let mut file: &File = files.get(&id).context("append to a segment that is not open")?;
+                    let mut file: &File = &files.get(&id).context("append to a segment that is not open")?.0;
                     let mut header = [0u8; FRAME_HEADER];
                     header[..4].copy_from_slice(&(body.len() as u32).to_le_bytes());
                     let mut crc = crc32fast::Hasher::new();
@@ -300,23 +431,38 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
                 }
                 Msg::Close { id } => closing.push(id),
                 Msg::Gone { log } => gone.push(log),
+                #[cfg(test)]
+                Msg::Hold(until) => {
+                    let _ = until.recv();
+                }
+                #[cfg(test)]
+                Msg::Settle(done) => settling.push(done),
             }
             handled += 1;
             next = if handled < MAX_GROUP { rx.try_recv().ok() } else { None };
         }
         if sync == WalSync::Data && !dirty.is_empty() {
-            let syncing: Vec<Arc<File>> = dirty.iter().filter_map(|id| files.get(id).cloned()).collect();
+            let syncing: Vec<Arc<File>> = dirty.iter().filter_map(|id| files.get(id).map(|(file, _)| file.clone())).collect();
             syncers.sync(&syncing)?;
             metrics.wal_syncs.fetch_add(syncing.len() as u64, Relaxed);
         }
-        for id in &closing {
-            files.remove(id);
-        }
-        if !gone.is_empty() {
-            files.retain(|(log, _), _| !gone.contains(log));
-        }
+        // The answers that wait for this sync first: a file let go of
+        // below is one more write that waits for the disk.
         if let Some(seq) = last_seq {
             let _ = durable.send(seq);
+        }
+        if !gone.is_empty() {
+            closing.extend(files.keys().filter(|(log, _)| gone.contains(log)));
+        }
+        for id in &closing {
+            if let Some((file, path)) = files.remove(id) {
+                drop(file);
+                finished(&path, metrics);
+            }
+        }
+        #[cfg(test)]
+        for done in settling.drain(..) {
+            let _ = done.send(());
         }
     }
     Ok(())
@@ -428,7 +574,7 @@ pub fn recorded(record: &str) -> HashSet<SegmentName> {
 /// Make the removal of these segment files last: their directories are
 /// synced. Until then a machine that stops may show them again when it
 /// starts, and by then a later commit's record no longer names them.
-pub fn sync_dirs(paths: &[PathBuf]) {
+fn sync_dirs(paths: &[PathBuf]) {
     let dirs: HashSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
     for dir in dirs {
         if let Err(err) = File::open(dir).and_then(|dir| dir.sync_all()) {
@@ -649,6 +795,79 @@ mod tests {
         let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("seen")).unwrap().map(|entry| entry.unwrap().path()).collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(std::fs::read(&kept[0]).unwrap(), vec![7; 16]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_segment_committed_before_its_writer_made_its_file_is_not_left_for_a_start_to_read() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-overtaken-{}", uuid::Uuid::now_v7().simple()));
+        let shard = dir.join("shard-00");
+        let metrics = Arc::new(Metrics::default());
+        let wal = WalWriter::spawn(shard.clone(), 0, WalSync::Data, metrics.clone()).unwrap();
+        let files = || std::fs::read_dir(&shard).unwrap().count();
+        let late = || metrics.wal_files_let_go_late.load(Relaxed);
+        // The writer is held in one sync for longer than a segment's way
+        // to its commit: the segment is made, appended to, sealed and
+        // committed meanwhile, and there is no file to let go of.
+        let held = wal.thread.hold();
+        let path = wal.open_segment(0);
+        let seq = wal.append(0, request(3), Encoding::Identity, Some([7; 16]));
+        wal.close_segment(0);
+        let_go(&[path.clone()]);
+        assert_eq!(files(), 0);
+        // Every commit of its log goes on naming it, and none of another
+        // log does.
+        let (later, other) = (shard.join("0000000000001-00000001.wal"), dir.join("tables/t/shard-00/0000000000001-00000001.wal"));
+        assert_eq!((committed_and_held(&[later.clone()]), committed_and_held(&[other])), (vec![path.clone()], vec![]));
+        assert!(recorded(&record(1, [later.clone()].into_iter().chain(committed_and_held(&[later.clone()])))).contains(&(0, wal.boot, 0)));
+        // The writer comes back, makes the file, writes the segment and
+        // syncs it: and lets it go, as the commit would have.
+        drop(held);
+        wal.wait_durable(seq).await.unwrap();
+        wal.settle();
+        assert_eq!((files(), late()), (0, 1));
+        assert!(committed_and_held(&[later]).is_empty());
+
+        // A segment whose rows are committed while its writer has one more
+        // request of it to write: the file is not touched until the writer
+        // has written that.
+        let path = wal.open_segment(1);
+        let seq = wal.append(1, request(3), Encoding::Identity, None);
+        wal.wait_durable(seq).await.unwrap();
+        let held = wal.thread.hold();
+        wal.append(1, request(5), Encoding::Identity, None);
+        wal.close_segment(1);
+        let_go(&[path.clone()]);
+        assert_eq!(read_segment(&path, crate::batch::Shape::Otel).unwrap().unwrap().payloads, vec![request(3)]);
+        assert_eq!(committed_and_held(&[path.clone()]), vec![path.clone()]);
+        drop(held);
+        wal.settle();
+        assert_eq!((files(), late()), (0, 2));
+
+        // A log let go of with a segment it never closed: the same.
+        let held = wal.thread.hold();
+        let path = wal.open_segment(2);
+        wal.append(2, request(2), Encoding::Identity, None);
+        let_go(&[path.clone()]);
+        let thread = wal.thread.clone();
+        drop(wal);
+        drop(held);
+        let wal = thread.writer(shard.clone()).unwrap();
+        wal.settle();
+        assert!(committed_and_held(&[path]).is_empty());
+        assert_eq!((files(), late()), (0, 3));
+
+        // And one its writer has finished with is deleted at once, as it
+        // was: a start reads nothing.
+        let path = wal.open_segment(0);
+        let seq = wal.append(0, request(1), Encoding::Identity, None);
+        wal.wait_durable(seq).await.unwrap();
+        wal.close_segment(0);
+        wal.settle();
+        assert_eq!(files(), 1);
+        let_go(&[path]);
+        assert_eq!((files(), late()), (0, 3));
+        assert_eq!(recover(&dir, crate::batch::Shape::Otel, &HashSet::new()).unwrap().0.len(), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -571,6 +571,18 @@
   one word without quotes, in every place the question has it.
   **`GET /api/v1/version`** says the release and its commit
   as JSON, to a client that does not read `/metrics`.
+- **A segment committed before its file was made is not read again at the
+  next start.** A segment's rows go to the table from memory, and the
+  thread that writes the log can be held in its syncs for as long as the
+  log's disk takes. Where that was longer than a segment's way to its
+  commit (a volume that stalls for seconds, under a server of many
+  tables), the commit found no file to delete; the thread made the file
+  and wrote the segment to it when the disk came back, and nothing
+  deleted it then: the next start read it into the table a second time.
+  1.0.0 did so too. Such a file is now its writer's to delete once it has
+  written it, and until then every commit goes on naming the segment as
+  one that is not to be read. `siglake_wal_files_let_go_late` counts
+  them: none while the log's disk keeps up.
 
 ## 1.0.0, 18 December 2026
 

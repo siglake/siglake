@@ -436,8 +436,15 @@ pub fn spawn_committer(
                 if cfg.aggregates && delta.is_none() {
                     eprintln!("a file arrived without a summary: this commit ends the table's aggregates");
                 }
-                // The log segments behind these files, named in the commit.
-                let record = cfg.log.as_ref().filter(|_| !logged.is_empty()).map(|log| (log.as_str(), crate::wal::record(unix_ms(), logged.iter().cloned())));
+                // The log segments behind these files, named in the commit:
+                // and with them those of earlier commits whose files their
+                // writers have still to let go of, which a start must not
+                // read either ([`crate::wal::committed_and_held`]).
+                let record = cfg
+                    .log
+                    .as_ref()
+                    .filter(|_| !logged.is_empty())
+                    .map(|log| (log.as_str(), crate::wal::record(unix_ms(), logged.iter().cloned().chain(crate::wal::committed_and_held(&logged)))));
                 match table.append_logged(&files, delta.as_ref(), record.as_ref().map(|(log, record)| (*log, record.as_str()))).await {
                     Ok(outcome) => {
                         metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
@@ -487,10 +494,9 @@ pub fn spawn_committer(
             if let Err(err) = crate::seen::keep(&logged, &keys) {
                 eprintln!("the keys of {} committed requests were not kept beside the log, and a server that starts now does not know them: {err:#}", keys.len());
             }
-            for file in batch {
-                file.tokens.committed();
-            }
-            crate::wal::sync_dirs(&logged);
+            let let_go: Vec<std::path::PathBuf> = batch.iter().flat_map(|file| file.tokens.committed()).collect();
+            drop(batch);
+            crate::wal::let_go(&let_go);
             metrics.commit_ns.fetch_add(commit_ns, Relaxed);
             metrics.commits.fetch_add(1, Relaxed);
             metrics.rows_committed.fetch_add(rows, Relaxed);

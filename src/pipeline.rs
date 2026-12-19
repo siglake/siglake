@@ -49,7 +49,7 @@ pub struct Segment {
 }
 
 /// What remains of a segment after decoding: the claim on its WAL file.
-/// The file is deleted when the rows are committed.
+/// The file is let go of when the rows are committed.
 pub struct SegmentToken {
     wal_path: Option<PathBuf>,
     /// The bytes of that file.
@@ -58,18 +58,15 @@ pub struct SegmentToken {
     keys: Vec<crate::seen::Key>,
 }
 
-impl SegmentToken {
-    pub fn release(self) {
-        if let Some(path) = self.wal_path {
-            if let Err(err) = std::fs::remove_file(&path) {
-                eprintln!("remove wal segment {}: {err}", path.display());
-            }
-        }
-    }
+/// Let go of the WAL files behind rows that go no further: a stage that
+/// measures and keeps nothing.
+fn let_go(tokens: &mut Vec<SegmentToken>) {
+    let paths: Vec<PathBuf> = tokens.drain(..).filter_map(|token| token.wal_path).collect();
+    crate::wal::let_go(&paths);
 }
 
 /// The WAL files behind the rows of one batch, shared by the files the batch
-/// was written as. They are deleted when every one of those files has been
+/// was written as. They are let go of when every one of those files has been
 /// committed; a file that never is leaves them for the next start to replay.
 pub struct BatchTokens {
     tokens: Mutex<Vec<SegmentToken>>,
@@ -104,13 +101,17 @@ impl BatchTokens {
         self.tokens.lock().expect("no holder panics").iter_mut().flat_map(|token| std::mem::take(&mut token.keys)).collect()
     }
 
-    /// One of the batch's files is in the table.
-    pub fn committed(&self) {
+    /// One of the batch's files is in the table. With the last of them the
+    /// batch's rows all are, and its WAL files are returned: they are the
+    /// caller's to let go of ([`crate::wal::let_go`]).
+    #[must_use]
+    pub fn committed(&self) -> Vec<PathBuf> {
         if self.uncommitted.fetch_sub(1, AcqRel) == 1 {
             let tokens = std::mem::take(&mut *self.tokens.lock().expect("no holder panics"));
-            tokens.into_iter().for_each(SegmentToken::release);
             drop(self.place.lock().expect("no holder panics").take());
+            return tokens.into_iter().filter_map(|token| token.wal_path).collect();
         }
+        Vec::new()
     }
 }
 
@@ -814,7 +815,7 @@ impl Worker {
         let m = &self.metrics;
         let (batch, info) = builder.finish();
         if self.cfg.stage == Stage::Decode {
-            tokens.drain(..).for_each(SegmentToken::release);
+            let_go(tokens);
             return Ok(());
         }
 
@@ -937,7 +938,7 @@ impl Worker {
             });
         }
         if !full {
-            tokens.drain(..).for_each(SegmentToken::release);
+            let_go(tokens);
         }
         Ok(())
     }
