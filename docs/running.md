@@ -374,7 +374,20 @@ and `/metrics` stay open, and so do the server's `/stats` and the reader's
 for a token that may ask of every workspace (`"ask": ["*"]`), and so are
 the three series of its `/metrics` that name tables, which a scrape
 without such a token is answered without
-([how Prometheus sends it](sql-endpoint.md#the-other-paths)). A token
+([how Prometheus sends it](sql-endpoint.md#the-other-paths)).
+
+**Apart from `/api/v1` a reader's port is for its operators, and is not
+to be reachable by those who hold tokens.** What `/metrics` and the other
+paths say without a token are the reader's own sums: the questions asked
+of it, what they hold together, what it asked of the store. They count
+every workspace's questions, and name none. An asker with a token for
+some workspaces is told on `/api/v1` only of its own question (a refusal
+for memory says what the question's own step held, and not what all
+questions hold), but anyone who can reach `/metrics` reads how busy the
+reader is with everyone's. Give askers `/api/v1` and nothing else, by
+what stands in front of the reader.
+
+A token
 that may only send is refused every question, one that names no table
 (`select 1`) included; such a question is answered for any token that may
 ask of some workspace.

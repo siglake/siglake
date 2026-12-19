@@ -135,11 +135,24 @@ impl std::fmt::Display for NoRoom {
 
 impl std::error::Error for NoRoom {}
 
+/// Where what a refusal of memory says of the question that asked ends,
+/// and what it says of every question's together begins. The second is of
+/// every asker's questions, of whatever workspace: an asker whose token is
+/// not for every workspace is told the first alone ([`of_its_own`]).
+const OF_ALL: &str = ": of every question's, ";
+
 /// What a question is told when the questions under way may hold no more
-/// together: the most they may, what they hold, and what this one asked
-/// for, and nothing of what the others are or hold each.
-fn no_more(most: usize, held: usize, additional: usize, asked_for: &str) -> String {
-    format!("the questions under way may hold {} MiB of memory together and hold {} MiB: {additional} more bytes were asked for {asked_for}", most >> 20, held >> 20)
+/// together: what it asked for and for which of its steps, what that step
+/// holds, and then the most all may hold and what they hold. Nothing of
+/// what the others are or hold each.
+fn no_more(most: usize, held: usize, additional: usize, asked_for: &str, own: usize) -> String {
+    format!("{additional} more bytes of memory were asked for {asked_for}, which holds {} MiB, and the reader's questions may hold no more together{OF_ALL}they may hold {} MiB and hold {} MiB", own >> 20, most >> 20, held >> 20)
+}
+
+/// What a refusal of memory says of the question it is said to, without
+/// what it says of every question's.
+pub(crate) fn of_its_own(said: &str) -> &str {
+    said.split_once(OF_ALL).map_or(said, |(own, _)| own)
 }
 
 /// What a question is told of a refusal of memory that was not worded
@@ -239,11 +252,11 @@ impl MemoryPool for Watched {
             if held > self.full {
                 self.refused.fetch_add(1, Relaxed);
                 return Err(DataFusionError::ResourcesExhausted(format!(
-                    "the reader holds {} MiB of memory, more than the {} MiB past which no question is given more: {} more bytes were asked for {}",
+                    "{additional} more bytes of memory were asked for {}, which holds {} MiB, and no question is given more while the reader holds what it does{OF_ALL}the reader holds {} MiB, more than the {} MiB past which none is given more",
+                    reservation.consumer().name(),
+                    reservation.size() >> 20,
                     held >> 20,
-                    self.full >> 20,
-                    additional,
-                    reservation.consumer().name()
+                    self.full >> 20
                 )));
             }
         }
@@ -254,7 +267,7 @@ impl MemoryPool for Watched {
             // The asker is told in the reader's words, of what its own
             // question asked for.
             eprintln!("a question is given up for memory: {refused}");
-            return Err(DataFusionError::ResourcesExhausted(no_more(self.limit(), self.inner.reserved(), additional, reservation.consumer().name())));
+            return Err(DataFusionError::ResourcesExhausted(no_more(self.limit(), self.inner.reserved(), additional, reservation.consumer().name(), reservation.size())));
         }
         self.seen();
         Ok(())
@@ -334,7 +347,11 @@ mod tests {
         assert!(matches!(refused, DataFusionError::ResourcesExhausted(_)), "{refused}");
         let said = refused.to_string();
         assert!(!said.contains("payroll") && !said.contains("GroupedHashAggregateStream") && !names_others(&said), "{said}");
-        assert!(said.contains("may hold 4 MiB of memory together and hold 3 MiB: 2097152 more bytes were asked for ExternalSorter[2]"), "{said}");
+        assert!(said.contains("2097152 more bytes of memory were asked for ExternalSorter[2], which holds 0 MiB") && said.contains("they may hold 4 MiB and hold 3 MiB"), "{said}");
+        // What it says of the question that asked says nothing of what all hold, nor of the most they may.
+        let own = of_its_own(&said);
+        assert!(own.contains("asked for ExternalSorter[2]") && own.ends_with("may hold no more together") && !own.contains("4 MiB") && !own.contains("3 MiB"), "{own}");
+        assert_eq!(of_its_own("words of another kind"), "words of another kind");
         // What DataFusion says of the same refusal, which the reader's log has, is what would have been said.
         let plain: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(GreedyMemoryPool::new(4 << 20), std::num::NonZeroUsize::new(5).expect("five")));
         let theirs = MemoryConsumer::new("GroupedHashAggregateStream[0] (max(payroll.salary))").register(&plain);
@@ -364,6 +381,9 @@ mod tests {
         let refused = one.try_grow(100).expect_err("more was given past the mark");
         assert!(matches!(refused, DataFusionError::ResourcesExhausted(_)), "{refused}");
         assert!(refused.to_string().contains("asked for one"), "{refused}");
+        // What the reader holds is of every asker's questions: not among what is said of this one.
+        let said = refused.to_string();
+        assert!(said.contains("the reader holds") && !of_its_own(&said).contains("MiB, more than") && of_its_own(&said).contains("asked for one"), "{said}");
         assert_eq!((pool.reserved(), watched.full()), (300, (5000, 1)));
         // Nothing asked for is nothing refused, and what is given back is.
         one.try_grow(0).expect("nothing was asked for");

@@ -343,6 +343,12 @@
   it failed, of whichever table it was: a question of one workspace
   could wait for a table of another, and be told of its store. A
   question now settles the tables its plan reads.
+- **A question given up for memory is told of its own, and of every
+  question's only if it may be**: what it asked for, for which of its
+  steps, and that the reader's questions may hold no more together. The
+  most they may hold and what they hold now, which count every asker's
+  questions, follow for a token for every workspace and on a reader
+  without tokens, and are left out for a token for some workspaces.
 - **A question given up for memory is told so in the reader's words**:
   how much the questions may hold together, how much they hold, and what
   this one asked for. 1.0.0 passed on DataFusion's own, which list the

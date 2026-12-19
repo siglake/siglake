@@ -629,6 +629,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_of_memory_says_what_all_questions_hold_only_to_who_may_be_told_of_all() {
+        // Questions may hold 2 MiB together: the held side of a join of two million numbers is more. On one
+        // thread, so that the join's is the step refused: groups, a sort and rows passed between threads try
+        // to put what they hold on disk when they are refused, and say that there is none.
+        let engine = Engine::with_catalog(&[], &Options { questions_memory_bytes: 2 << 20, target_partitions: 1, ..Options::default() }, None).unwrap();
+        let sql = "select count(*) from generate_series(1, 2000000) a join generate_series(1, 2000000) b on a.value = b.value";
+        let asked_as = |workspaces: Option<&[&str]>| Within { workspaces: workspaces.map(|of| of.iter().map(|workspace| workspace.to_string()).collect()), ..Within::default() };
+        for (workspaces, of_all) in [(None, true), (Some(&["*"][..]), true), (Some(&["acme", "*"][..]), true), (Some(&["acme"][..]), false)] {
+            let why = engine.run_within(sql, asked_as(workspaces)).await.err().unwrap_or_else(|| panic!("answered within 2 MiB"));
+            let said = why.to_string();
+            assert!(matches!(why, Unanswered::Memory(_)) && said.contains("more bytes of memory were asked for"), "{workspaces:?}: {said}");
+            assert_eq!(said.contains("they may hold 2 MiB and hold"), of_all, "{workspaces:?}: {said}");
+            assert_eq!(said.contains("every question's"), of_all, "{workspaces:?}: {said}");
+            // And as its rows are given, where the refusal may come after the first of them.
+            let said = match engine.rows_within(sql, asked_as(workspaces)).await {
+                Err(why) => why.to_string(),
+                Ok(mut rows) => loop {
+                    match rows.next().await {
+                        Some(Err(why)) => break why.to_string(),
+                        Some(Ok(_)) => {}
+                        None => panic!("answered within 2 MiB"),
+                    }
+                },
+            };
+            assert_eq!(said.contains("they may hold 2 MiB and hold"), of_all, "{workspaces:?}: {said}");
+            assert!(said.contains("more bytes of memory were asked for"), "{workspaces:?}: {said}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_question_that_scans_no_table_says_nothing_of_a_file_list() {
         let dir = scratch("no-list");
         let mine = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;

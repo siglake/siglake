@@ -258,6 +258,14 @@ pub struct Answer {
     pub stats: Value,
 }
 
+impl Within {
+    /// Whether its asker may be told of every workspace: one with no token
+    /// to be held to, or with a token for all of them.
+    fn of_every_workspace(&self) -> bool {
+        self.workspaces.as_deref().is_none_or(|may| may.iter().any(|workspace| workspace == "*"))
+    }
+}
+
 /// What a question may take, and of which workspaces it may read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Within {
@@ -503,6 +511,17 @@ impl Unanswered {
     /// Whose doing a failure of DataFusion's is: the asker's when the
     /// question could not be read, planned or worked out; the reader's or
     /// the store's otherwise.
+    /// As it is told to its asker. One who may not be told of every
+    /// workspace (`whole`) is not told, of a refusal of memory, what every
+    /// question holds together or the most they may: what its own asked
+    /// for, and that there is no more.
+    fn to_its_asker(self, whole: bool) -> Unanswered {
+        match self {
+            Unanswered::Memory(said) if !whole => Unanswered::Memory(anyhow::Error::msg(held::of_its_own(&format!("{said:#}")).to_string())),
+            other => other,
+        }
+    }
+
     fn of(err: datafusion::error::DataFusionError) -> Unanswered {
         use arrow::error::ArrowError;
         use datafusion::error::DataFusionError as E;
@@ -651,7 +670,7 @@ impl Rows {
                 Some(Ok(batch)) => batch,
                 Some(Err(err)) => {
                     self.stream = None;
-                    return Some(Err(Unanswered::of(err)));
+                    return Some(Err(Unanswered::of(err).to_its_asker(self.begun.whole)));
                 }
                 None => {
                     self.stream = None;
@@ -1624,12 +1643,13 @@ impl Engine {
     pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
         #[cfg(test)]
         self.fault();
-        match within.time {
+        let answer = match within.time {
             // Letting the question go ends the reading for it; what it has
             // asked of a file's index by then is answered and kept or let go.
             Some(limit) => tokio::time::timeout(limit, self.answer(sql, &within)).await.unwrap_or(Err(Unanswered::Time(limit))),
             None => self.answer(sql, &within).await,
-        }
+        };
+        answer.map_err(|why| why.to_its_asker(within.of_every_workspace()))
     }
 
     /// What a question's figures are counted from. Nothing of the files'
@@ -1648,7 +1668,7 @@ impl Engine {
         }
         self.trim_metadata();
         self.reads.take_longest_gap();
-        let whole = within.workspaces.as_deref().is_none_or(|may| may.iter().any(|workspace| workspace == "*"));
+        let whole = within.of_every_workspace();
         Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole }
     }
 
@@ -1723,6 +1743,7 @@ impl Engine {
     /// not there.
     pub async fn rows_within(&self, sql: &str, within: Within) -> Result<Rows, Unanswered> {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
+        let whole = within.of_every_workspace();
         let begin = async {
             let mut begun = self.begin(&within);
             let started = begun.started;
@@ -1752,10 +1773,11 @@ impl Engine {
             let stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx()).map_err(Unanswered::of)?;
             Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun })
         };
-        match until {
+        let begun = match until {
             Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),
             None => begin.await,
-        }
+        };
+        begun.map_err(|why| why.to_its_asker(whole))
     }
 
     /// What answering a question took, from what was counted when it began.
