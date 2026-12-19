@@ -421,6 +421,11 @@ and has sent; `siglake_refused_limit` is all of them.
 
 ## Requests sent again
 
+**Exactly once is for one server.** What follows holds for a request sent
+again to the server that took it. Several servers do not share what they
+remember, so behind a load balancer or a Kubernetes Service a request can
+still be in the table twice: the end of this section says when.
+
 A sender that had no answer to a request sends it again, and a server that
 had taken the first has its rows twice unless it knows the request. A
 server remembers what it takes: a request for the same table with the same

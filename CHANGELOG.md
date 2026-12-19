@@ -107,9 +107,11 @@
   `siglake_table_repaired_text`, `siglake_table_repaired_cut` and
   `siglake_table_repaired_ids`, labelled by workspace and table, so that
   whoever sends malformed records can be found by the table they send to.
-- **A request sent again to the server that took it is taken once.** A
-  sender that had no answer sends its request again, and the server that
-  had taken the first had its rows twice. A server now remembers what it
+- **A request sent again to the server that took it is taken once.** This
+  is delivery exactly once for one server, and not across several: each
+  remembers only what it took itself. A sender that had no answer sends
+  its request again, and the server that had taken the first had its
+  rows twice. A server now remembers what it
   takes, by a hash of the request's bytes once decompressed, its table and
   its `Idempotency-Key` header if it has one, for ten minutes at the least
   (`--remember-requests`; 0 for none) and through a stop or a kill: the

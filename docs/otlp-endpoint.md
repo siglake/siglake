@@ -254,7 +254,9 @@ what was mended either way. A request with nothing to be told costs a lock
 that nothing else waits for and one look, and no record is read before its
 request is acknowledged.
 
-**Sent again.** A sender that has no answer to a request sends it again,
+**Sent again.** *Exactly once is for one server: several servers do not
+share what they remember, as the end of this part says.* A sender that has
+no answer to a request sends it again,
 and does not know whether the first was taken: the server may have been
 killed with the request in its log and no answer given, or the answer lost
 on its way. A server remembers the requests it takes, and one it took
