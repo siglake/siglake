@@ -754,14 +754,58 @@ static OPENING_FAILS_FOR: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::
 #[cfg(test)]
 static CATALOG_UNREACHED_AT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// The servers, by the directories of their logs, whose openings made to
+/// fail ([`OPENING_FAILS_FOR`]) say so at this length in bytes: for the
+/// tests of what is said and kept of a failure that says much.
+#[cfg(test)]
+static OPENING_FAILS_AT_LENGTH: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the looks said of the tables they could not open
+/// ([`Tables::unsaid`]), each line by the directory of its server's log:
+/// for the tests of what is said of each table, and how often.
+#[cfg(test)]
+static SAID_OF_UNOPENED: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The most bytes of one reason that are said and kept. A failure says
+/// whatever it was given to say, and a store's refusal carries the whole
+/// of what the store answered with.
+const REASON_MOST: usize = 4 << 10;
+
+/// What `err` says, in [`REASON_MOST`] bytes at the most: of one that
+/// says more the end is cut, where a character ends, and a word says
+/// that it was and by how much, within those bytes too. So what was cut
+/// once is not cut again. This is what is said of a failure to open a
+/// table, what is kept of it, and what one reason is told from another
+/// by.
+fn reason(err: &anyhow::Error) -> String {
+    let mut why = format!("{err:#}");
+    if why.len() > REASON_MOST {
+        // Room for the word: 35 bytes and the digits of its count.
+        let mut cut = REASON_MOST - 64;
+        while !why.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let over = why.len() - cut;
+        why.truncate(cut);
+        why.push_str(&format!(" ... ({over} bytes more of this were cut)"));
+    }
+    why
+}
+
 /// A table that a look at the log's tables could not open.
 struct Unopened {
     /// How many looks in a row could not, for a reason of the table's own.
     failures: u32,
     /// No look tries it again before this.
     not_before: Instant,
-    /// What the last one said.
+    /// What the last one said ([`reason`]).
     said: String,
+    /// Whether that was a reason of the table's own, and not that the
+    /// catalog was away or the store did not answer.
+    own: bool,
+    /// Whether a line of the server's has said it of this table
+    /// ([`Tables::unsaid`]).
+    told: bool,
 }
 
 /// How long a table that could not be opened is left alone after the
@@ -900,7 +944,8 @@ impl Tables {
         #[cfg(test)]
         if let Some((dir, _)) = &self.wal {
             if OPENING_FAILS_FOR.lock().expect("the tables whose opening is made to fail").iter().any(|(log, table)| log == dir && table == &name.to_string()) {
-                anyhow::bail!("the opening of the table {name} was made to fail");
+                let bytes = OPENING_FAILS_AT_LENGTH.lock().expect("the servers whose failures say much").iter().find(|(log, _)| log == dir).map_or(0, |(_, bytes)| *bytes);
+                anyhow::bail!("the opening of the table {name} was made to fail{}", " and says so at length".repeat(bytes / 22));
             }
         }
         let args = self.settings_as_made(name, signal)?;
@@ -929,7 +974,7 @@ impl Tables {
                     // not opened again by this run, nor its log read. Its
                     // bytes are not: nothing was left out of a file that
                     // nothing was replayed of.
-                    if self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), format!("{err:#}")).is_none() {
+                    if self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), reason(&err)).is_none() {
                         self.metrics.wal_damaged_files.fetch_add(1, Relaxed);
                     }
                 }
@@ -1085,20 +1130,30 @@ impl Tables {
                 }
                 Err(err) => {
                     if !starting {
-                        let before = unopened.entry(key.clone()).or_insert(Unopened { failures: 0, not_before: now, said: String::new() });
+                        let before = unopened.entry(key.clone()).or_insert(Unopened { failures: 0, not_before: now, said: String::new(), own: false, told: false });
                         // Longer each time for a reason of the table's
                         // own, and not for the catalog's or the store's.
-                        if !not_its_own(&err) {
+                        let own = !not_its_own(&err);
+                        if own {
                             before.failures = (before.failures + 1).min(16);
                         }
                         let wait = AFTER_UNOPENED.saturating_mul(1 << before.failures.saturating_sub(1).min(8)).min(crate::merger::AFTER_FAILURES_MOST);
-                        (before.not_before, before.said) = (clock() + wait, format!("{err:#}"));
+                        // Said of this table anew only where it is
+                        // another reason than the one kept of it.
+                        let why = reason(&err);
+                        before.told &= before.said == why;
+                        (before.not_before, before.said, before.own) = (clock() + wait, why, own);
                     }
                     if first.is_ok() {
                         first = Err(err.context(format!("opening the table {key}")));
                     }
                 }
             }
+        }
+        for line in Self::unsaid(&mut unopened) {
+            #[cfg(test)]
+            SAID_OF_UNOPENED.lock().expect("what the looks said").push((dir.clone(), line.clone()));
+            eprintln!("{line}");
         }
         if let (true, Some((key, said))) = (first.is_ok(), waiting.first()) {
             first = Err(anyhow::anyhow!("{said}").context(format!("the table {key} could not be opened, and is left alone for a while before it is tried again, twice as long after each time it fails for a reason of its own")));
@@ -1111,6 +1166,34 @@ impl Tables {
         }
         self.metrics.tables_open.store(open.len() as u64, Relaxed);
         first
+    }
+
+    /// What is to be said of the tables that a look could not open for
+    /// reasons of their own and that no line has said yet: a line for
+    /// each, and those said are marked so. A table is said when it first
+    /// fails and when its reason is another than the one kept of it, and
+    /// not at every look. The error of a look names one table, the first
+    /// by its name, and so does the line a server prints of why it is
+    /// not ready; a request for a table whose log is damaged is told that
+    /// the server's log says where. So the log says it of each. Eight
+    /// tables at a look at the most ([`crate::wal::SAID_EACH`]), in the
+    /// order of their names, and then how many are left: those are said
+    /// by the looks that follow, eight at each. A table not opened
+    /// because the catalog was away or the store did not answer has no
+    /// line: that is one reason for all of them, and the look's.
+    fn unsaid(unopened: &mut HashMap<String, Unopened>) -> Vec<String> {
+        let mut unsaid: Vec<(&String, &mut Unopened)> = unopened.iter_mut().filter(|(_, before)| before.own && !before.told).collect();
+        unsaid.sort_by(|a, b| a.0.cmp(b.0));
+        let more = unsaid.len().saturating_sub(crate::wal::SAID_EACH);
+        let mut lines = Vec::new();
+        for (key, before) in unsaid.into_iter().take(crate::wal::SAID_EACH) {
+            lines.push(format!("the table {key} has rows left in the log and could not be opened: {}", before.said));
+            before.told = true;
+        }
+        if more > 0 {
+            lines.push(format!("{more} tables more with rows left in the log could not be opened, each for a reason of its own: they are said at the looks after this one, eight at a look"));
+        }
+        lines
     }
 
     /// One pass at being ready ([`Tables::make_ready`]): the catalog
@@ -1187,7 +1270,9 @@ impl Tables {
                 (true, unready.said.is_some().then(|| "the catalog answers, and the tables with rows left in the log are open: ready".to_string()))
             }
             Err(err) => {
-                let why = format!("{err:#}");
+                // Held to a size, and one reason is told from another
+                // by what is kept of it.
+                let why = reason(&err);
                 (false, unready.says(&why, now).then(|| format!("not ready, and looked at again each second: {why}")))
             }
         }
@@ -1309,7 +1394,7 @@ impl Tables {
             Ok(Ok(table)) if !leaving => Some(Arc::new(table)),
             Ok(Ok(_)) => None,
             Ok(Err(err)) => {
-                eprintln!("the table {key} could not be opened: {err:#}");
+                eprintln!("the table {key} could not be opened: {}", reason(&err));
                 None
             }
             Err(_) => None,
@@ -4200,6 +4285,160 @@ mod tests {
         // the server's log says where: it does.
         assert_eq!(give(&shard, &[(Some("acme.logs"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
         drop(shard);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_table_not_opened_for_a_reason_of_its_own_is_said_once_and_eight_at_a_look() {
+        let now = Instant::now();
+        let not_opened = |said: &str, own: bool| Unopened { failures: 1, not_before: now, said: said.to_string(), own, told: false };
+        // Two tables, each with its reason: a line for each, in the order
+        // of their names, and at the next look none.
+        let mut unopened: HashMap<String, Unopened> =
+            [("acme.b", "the log is damaged in b"), ("acme.a", "the log is damaged in a")].into_iter().map(|(table, said)| (table.to_string(), not_opened(said, true))).collect();
+        assert_eq!(
+            Tables::unsaid(&mut unopened),
+            vec![
+                "the table acme.a has rows left in the log and could not be opened: the log is damaged in a".to_string(),
+                "the table acme.b has rows left in the log and could not be opened: the log is damaged in b".to_string()
+            ]
+        );
+        assert!(Tables::unsaid(&mut unopened).is_empty());
+        // One not opened because the catalog was away has no line of its
+        // own: that is the look's reason, and every table's.
+        unopened.insert("acme.c".to_string(), not_opened("the catalog was made to be away", false));
+        assert!(Tables::unsaid(&mut unopened).is_empty());
+        // Twenty: eight at a look and how many are left, until each was
+        // said once.
+        let mut unopened: HashMap<String, Unopened> = (0..20).map(|n| (format!("acme.t{n:02}"), not_opened(&format!("made to fail {n}"), true))).collect();
+        let more = |left: usize| format!("{left} tables more with rows left in the log could not be opened, each for a reason of its own: they are said at the looks after this one, eight at a look");
+        let first = Tables::unsaid(&mut unopened);
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[0], "the table acme.t00 has rows left in the log and could not be opened: made to fail 0");
+        assert_eq!(first[7], "the table acme.t07 has rows left in the log and could not be opened: made to fail 7");
+        assert_eq!(first[8], more(12));
+        let second = Tables::unsaid(&mut unopened);
+        assert_eq!((second.len(), second[0].starts_with("the table acme.t08 "), second[8].clone()), (9, true, more(4)));
+        let third = Tables::unsaid(&mut unopened);
+        assert_eq!((third.len(), third[3].starts_with("the table acme.t19 ")), (4, true));
+        assert!(Tables::unsaid(&mut unopened).is_empty());
+    }
+
+    #[test]
+    fn a_second_table_whose_log_is_damaged_is_said_as_the_first_is_and_each_once() {
+        use clap::Parser;
+        let dir = scratch("unready-two-tables");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(), "--wal-stop-at-damage",
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
+        let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        passes_over(&tables);
+        // A server that waits for the catalog, and meanwhile the logs of
+        // two tables come to be there, each with a request in its middle
+        // that is none any more.
+        CATALOG_UNREACHED_AT.lock().unwrap().push(wal.clone());
+        let began = Instant::now();
+        let mut unready = Unready::default();
+        let (ready, say) = tables.ready_at(&mut unready, began);
+        assert!(!ready && say.as_deref().is_some_and(|say| say.contains("the catalog was made to be away")), "{say:?}");
+        let file = |table: &str| wal.join("tables").join(table).join("shard-00").join("0000000000001-00000000.wal");
+        let frames = [crate::wal::frame_of(&logs(3), Encoding::Identity, None), crate::wal::frame_of(&logs(5), Encoding::Identity, None), crate::wal::frame_of(&logs(7), Encoding::Identity, None)];
+        let mut damaged = frames.concat();
+        damaged[frames[0].len() + frames[1].len() - 1] ^= 0x20;
+        for table in ["acme.a", "acme.b"] {
+            std::fs::create_dir_all(file(table).parent().unwrap()).unwrap();
+            std::fs::write(file(table), &damaged).unwrap();
+        }
+        let said = || -> Vec<String> { SAID_OF_UNOPENED.lock().unwrap().iter().filter(|(log, _)| log == &wal).map(|(_, line)| line.clone()).collect() };
+        assert!(said().is_empty());
+        // The catalog answers, and one look tries both: told to stop at
+        // damage the server opens neither. The line of why it is not
+        // ready names one table, the first by its name.
+        CATALOG_UNREACHED_AT.lock().unwrap().retain(|log| log != &wal);
+        let (ready, say) = tables.ready_at(&mut unready, began + Duration::from_secs(1));
+        let say = say.expect("a reason that is not the one last said");
+        let damage_in = |table: &str| format!("the log is damaged in {}", file(table).display());
+        assert!(!ready && say.contains("opening the table acme.a") && say.contains(&damage_in("acme.a")) && !say.contains(&damage_in("acme.b")), "{say}");
+        // And each of the two was said in a line of its own, with its
+        // file: the second too, of which that line says nothing, and a
+        // request for which is told that the server's log says where.
+        let lines = said();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, table) in lines.iter().zip(["acme.a", "acme.b"]) {
+            assert!(line.starts_with(&format!("the table {table} has rows left in the log and could not be opened: ")) && line.contains(&damage_in(table)), "{line}");
+        }
+        assert_eq!(give(&shard, &[(Some("acme.b"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        // When a table first fails, and not at every look: the two are
+        // tried again once their wait is over, fail as before, and are
+        // not said again.
+        let failures = || tables.unopened.lock().unwrap().get("acme.b").map(|before| before.failures);
+        assert_eq!(failures(), Some(1));
+        let later = Instant::now() + Duration::from_secs(1);
+        assert!(tables.reopen_by(false, &|| later).is_err());
+        assert_eq!((failures(), said().len()), (Some(2), 2));
+        drop(shard);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_reason_is_said_and_kept_to_a_size_however_much_a_failure_says() {
+        use clap::Parser;
+        // What a failure says, cut where a character ends, with a word
+        // that it was cut and by how much: within the size, so that what
+        // was cut is not cut again.
+        let long = format!("the store said: {}", "\u{20ac}".repeat(1 << 18));
+        let kept = reason(&anyhow::anyhow!("{long}"));
+        assert!(kept.len() <= REASON_MOST && kept.len() > REASON_MOST - 64 && kept.starts_with("the store said: \u{20ac}\u{20ac}") && kept.ends_with(" bytes more of this were cut)"), "{}", kept.len());
+        assert_eq!(reason(&anyhow::anyhow!("{kept}")), kept);
+        assert_eq!(reason(&anyhow::anyhow!("short")), "short");
+        // One reason is told from another by what is kept of it: two
+        // failures that differ only past that are one reason, said once.
+        let now = Instant::now();
+        let mut unready = Unready::default();
+        assert!(unready.says(&reason(&anyhow::anyhow!("{long}, as the store's request 1 was told")), now));
+        assert!(!unready.says(&reason(&anyhow::anyhow!("{long}, as the store's request 2 was told")), now + Duration::from_secs(5)));
+        // And through a look and a pass: a table whose opening fails and
+        // says a MiB of why.
+        let dir = scratch("reason-to-a-size");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        passes_over(&tables);
+        let file = wal.join("tables").join("acme.a").join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        OPENING_FAILS_FOR.lock().unwrap().push((wal.clone(), "acme.a".to_string()));
+        OPENING_FAILS_AT_LENGTH.lock().unwrap().push((wal.clone(), 1 << 20));
+        let mut unready = Unready::default();
+        let (ready, say) = tables.ready_at(&mut unready, now);
+        let say = say.expect("why it is not ready");
+        assert!(!ready && say.len() <= REASON_MOST + 64 && say.contains("the opening of the table acme.a was made to fail and says so at length") && say.ends_with(" bytes more of this were cut)"), "{}", say.len());
+        assert!(unready.said.as_ref().is_some_and(|(said, _)| said.len() <= REASON_MOST));
+        {
+            let unopened = tables.unopened.lock().unwrap();
+            let before = unopened.get("acme.a").expect("a table that was not opened");
+            assert!(before.told && before.said.len() <= REASON_MOST && before.said.ends_with(" bytes more of this were cut)"), "{}", before.said.len());
+        }
+        let lines: Vec<String> = SAID_OF_UNOPENED.lock().unwrap().iter().filter(|(log, _)| log == &wal).map(|(_, line)| line.clone()).collect();
+        assert!(lines.len() == 1 && lines[0].len() <= REASON_MOST + 96 && lines[0].ends_with(" bytes more of this were cut)"), "{} lines", lines.len());
+        OPENING_FAILS_FOR.lock().unwrap().retain(|(log, _)| log != &wal);
+        OPENING_FAILS_AT_LENGTH.lock().unwrap().retain(|(log, _)| log != &wal);
+        drop(shards);
         tables.shutdown().unwrap();
         engine.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

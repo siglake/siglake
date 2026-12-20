@@ -1175,7 +1175,7 @@ const TOGETHER: &str = "with the requests found before it in this file, read bac
 /// that is said of a file is one line: with words for each, a start had
 /// printed over a hundred MiB of a file of 10 MiB, and held three times
 /// that to put the line together.
-const SAID_EACH: usize = 8;
+pub(crate) const SAID_EACH: usize = 8;
 
 #[cfg(test)]
 thread_local! {
