@@ -171,8 +171,9 @@ macOS.
 
 Everything an agent needs is over HTTP on the reader, and nothing it can
 send changes data. An agent whose host speaks the Model Context Protocol
-is given the reader by `siglake mcp`: four tools that only read, with
-limits on rows, bytes and time ([docs/mcp.md](docs/mcp.md)).
+is given the reader by `siglake mcp`, or by the reader's own address
+(`POST /mcp`): four tools that only read, with limits on rows, bytes and
+time ([docs/mcp.md](docs/mcp.md)).
 
 1. **Find the tables.** `GET /api/v1/tables` lists what may be asked:
    `{"tables": [{"name": "acme.logs", "workspace": "acme", "table": "logs"}, ...]}`.

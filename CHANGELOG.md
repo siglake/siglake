@@ -2,6 +2,31 @@
 
 ## 1.0.2, not yet released
 
+### Added
+
+- **A reader answers the Model Context Protocol itself, over HTTP at
+  `POST /mcp`.** A host that reaches a server by an address is given the
+  reader's and a header with a token, and installs nothing. The tools,
+  their schemas, the guide and what a model is told are `siglake mcp`'s,
+  by the same code, and a test holds the two to the same bytes in both
+  eras of the protocol. A call of a tool is the question it would be at
+  the reader's own address with the caller's token: held to the token's
+  workspaces, the reader's places, its time and its memory, and counted as
+  one. The token is asked for before a request's body is read. Revision
+  `2026-07-28` and the revisions that begin with `initialize` are
+  answered, with nothing kept between requests and nothing streamed; a
+  call is ended by closing its connection. A request that names an
+  `Origin` the reader was not told of is refused. As many answers may be
+  on their way as the reader answers questions at once. It is on unless
+  the reader is started with `--no-mcp`; `--mcp-origin`, `--mcp-max-rows`
+  and `--mcp-max-bytes` say the rest, and `/metrics` counts the requests
+  under names that are the reader's own. There is no OAuth.
+  The reader's program is 0.6 MiB larger for it (0.4%). It has been
+  asked by curl over HTTP/1.1 and HTTP/2 in both eras and by the official
+  Python SDK's client (`mcp` 2.3.0) in each of its modes.
+  [docs/mcp.md](docs/mcp.md#over-http-from-the-reader-itself) has the
+  whole of it.
+
 ### Changed
 
 - **A count by two columns that the index answers takes a fifth to a quarter
