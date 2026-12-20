@@ -415,7 +415,7 @@ whoever it answers a question, and a call of a tool is what it would be
 at the reader's own addresses: one that reads rows is one of its
 questions ([mcp.md](mcp.md#over-http-from-the-reader-itself)). It does so
 unless it is told not to (`--no-mcp`). On unless told, it costs a reader
-that is never asked there 0.8 MiB of its program (0.6%), ten lines in
+that is never asked there 0.6 MiB of its program (0.4%), ten lines in
 each scrape of `/metrics` and a line when it starts, and lets in no one a
 question does not: who may ask at `/mcp` is who may ask at `/api/v1/sql`.
 A call costs what it asks of the reader and the making of its answer

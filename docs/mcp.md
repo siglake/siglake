@@ -393,19 +393,19 @@ While it is made the reader holds more than it sends: the rows as lines,
 the two copies of them, and the answer written out and copied once into
 its message, which by the code is four times the rows of plain text at
 one moment and six times rows that are escaped throughout. A reader
-asked once for each held 6 MiB more at the most while it answered the
-first and 11 MiB more for the second (measured as the most resident
+asked once for each held 7 MiB more at the most while it answered the
+first and 14 MiB more for the second (measured as the most resident
 memory it had, over what it held before, on a reader started for it);
-asked twenty times over, 10 and 27 MiB more, since a reader keeps for a
+asked twenty times over, 11 and 31 MiB more, since a reader keeps for a
 time what it has held. Messages several together hold their answers
 until the last is made: eight such calls in one request were 16.0 and
-24.0 MiB as sent, and the reader held about 60 and 70 MiB more while it
-answered them, and up to 100 MiB more asked twenty times over.
+24.0 MiB as sent, and the reader held about 60 and 80 MiB more while it
+answered them, and up to 130 MiB more asked twenty times over.
 
 What the question itself holds is beside this and is the question's: a
 call that takes 1 MiB of a question of ten thousand such rows has the
 reader read a record batch of them, as an asker at `/api/v1/sql` has, and
-the reader held 26 and 52 MiB more for it, about what it held for the
+the reader held 27 and 53 MiB more for it, about what it held for the
 question asked there with every row taken. Of that the tool reads what
 it is given 64 KiB at a time.
 
@@ -449,7 +449,7 @@ stay with their connections, as a reply sent whole at the reader's other
 addresses does.
 
 **What a call costs.** More than the question it asks: the rows are
-read as JSON and written as JSON twice, about four thousandths of a
+read as JSON and written as JSON twice, four to five thousandths of a
 second of a processor beyond the question's own for an answer of the
 most bytes. The threads that take requests read a request's words, keep
 its question's time and answer what asks the reader nothing; the rows of
@@ -470,22 +470,22 @@ while a thread that answers questions is free, and with none free a
 call's answer waits a tenth of a second for one and no longer. Measured
 on 16 processors
 with the askers on the same machine, each asking for the most bytes as
-fast as it was answered: 64 askers were answered 2,190 calls a second
-with 11.9 processors busy in the reader, where the same question asked
-at `/api/v1/sql` was answered 4,950 times a second with 5.5. Beside the
-calls a request for `/readyz` was answered in 0.7 ms at the median and
-`select 1` in 1.7 ms; beside the questions, in 0.2 ms and 0.6 ms; with
+fast as it was answered: 64 askers were answered 2,140 calls a second
+with 12.0 processors busy in the reader, where the same question asked
+at `/api/v1/sql` was answered 5,020 times a second with 5.5. Beside the
+calls a request for `/readyz` was answered in 0.8 ms at the median and
+`select 1` in 1.8 ms; beside the questions, in 0.2 ms and 0.6 ms; with
 nothing else asked, in 0.05 ms and 0.16 ms. Beside 64 askers each
 calling `explain_query` for a short question whose plan is 1 MiB, about
-2,000 calls a second, they were answered in 0.9 ms and 1.9 ms.
+1,850 calls a second, they were answered in 0.7 ms and 1.7 ms.
 
 What does keep a request waiting is a long question, here as at the
 reader's other addresses: a request's words are read where requests are
 taken, and on a reader with tokens its SQL is read there for the
 workspaces it names. With 64 askers each sending a question of 1 MiB
-whose plan is as long, `/readyz` was answered in 8 ms at the median
-beside calls of `explain_query`, and in 30 to 40 ms beside the same
-question asked at `/api/v1/explain` (measured the same way).
+whose plan is as long, `/readyz` was answered in 7.5 ms at the median
+beside calls of `explain_query`, and in 44 ms beside the same question
+asked at `/api/v1/explain` (measured the same way).
 
 ### What to watch
 

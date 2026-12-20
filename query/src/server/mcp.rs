@@ -1154,7 +1154,7 @@ async fn one_message(endpoint: &Endpoint, server: &Server, headers: &HeaderMap, 
 /// one copy is. [`boxed`] is as it is for the same reason.
 ///
 /// Measured, stripped, against the program before it answered the
-/// protocol: 0.8 MiB larger as it is (0.6%); 1.0 MiB where the door makes
+/// protocol: 0.6 MiB larger as it is (0.4%); 1.0 MiB where the door makes
 /// the box of [`boxed`] itself; 3.5 MiB where the library compiles that
 /// box, and 3.9 MiB where it compiled these two, which is the second
 /// copy. Nothing in this tree holds it: the program's size is what shows
@@ -1293,7 +1293,7 @@ type Answering = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
 /// out twice as rows are, or the list of tables, which is read as JSON
 /// (measured with 64 askers each calling for a plan of 1 MiB to a short
 /// question: another request waited 3.5 ms at the median to be taken with
-/// those plans read here, and 0.9 ms with them read there). A shorter
+/// those plans read here, and 0.7 ms with them read there). A shorter
 /// one, as every refusal is, is read here. The answers of a request that
 /// holds several are put together there as well where they are long
 /// together ([`messages`]).

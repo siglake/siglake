@@ -25,7 +25,7 @@
   unless the reader is started with `--no-mcp`; `--mcp-origin`,
   `--mcp-max-rows` and `--mcp-max-bytes` say the rest, and `/metrics`
   counts the requests under names that are the reader's own. There is no
-  OAuth. The reader's program is 0.8 MiB larger for it (0.6%). It has
+  OAuth. The reader's program is 0.6 MiB larger for it (0.4%). It has
   been asked by curl over HTTP/1.1 and HTTP/2 in both eras and by the
   official Python SDK's client (`mcp` 2.3.0) in each of its modes.
   [docs/mcp.md](docs/mcp.md#over-http-from-the-reader-itself) has the
