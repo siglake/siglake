@@ -110,6 +110,38 @@
   the rows that hold two words took 48 ms and takes 33, and the count by
   severity and scope of the rows that hold either of two words took 96 ms
   and takes 74, each with the same rows.
+- **A count by a column of the rows a filter chooses takes up to a seventh
+  less time where the counted values' rows are kept as a list, and the same
+  time from one build to the next.** A value's rows in a row group are kept
+  as the differences between them, a byte for a row fewer than 128 rows
+  after the one before, and were walked a row at a turn: two branches taken
+  at every row, and a third to ask whether the chosen rows reach as far as
+  the row. What such a walk costs follows where a build happens to lay
+  those branches: of sixteen builds of the reader that differ only in where
+  the walk lies, four bytes on from one to the next, two counted a quarter
+  slower than the other fourteen. A value most of whose rows are a byte
+  apart (its list has fewer bytes past one a row than an eighth of its rows)
+  is now walked eight rows at a time: where the next eight bytes are eight
+  whole differences and the eighth row is within the row group, the eight
+  are taken with one branch among them, and chosen rows that reach to the
+  row group's end are read without being asked at each row. Any other row is
+  taken by itself, and every row of any other value, as all were, and a list
+  that is wrong is refused with the same words at the same row. The rows of
+  a word a filter asks for are walked the same way.
+
+  On a machine of sixteen processors, each asked again of a reader that
+  keeps what it has read and each with the same rows: of a billion rows of
+  logs in 98 files, the count by severity of the rows that hold two words
+  took 33 ms in fourteen of the sixteen builds and 35 to 36 in two, and
+  takes 28 in all sixteen (the counting itself 484 to 508 million cycles of
+  a processor, 614 to 631 million in the two, and 358 to 364 million in
+  every one); of a billion rows of more than seventeen thousand services,
+  the count by service of the rows that hold a word took 174 to 177 ms, and
+  192 where a build laid the walk badly, and takes 163 to 164; the count of
+  the rows that hold a phrase and a word took 88 ms and takes 85 to 86. A
+  value whose rows are further apart costs what it cost: counted over lists
+  made for it, rows two bytes apart take the 28 instructions a row they
+  took, where rows a byte apart take 13 and took 22.
 
 - **The latest few rows the indexes chose are looked for by 32 streams, and
   not by 128.** Under a sort that keeps a few rows by the table's time

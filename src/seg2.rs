@@ -1692,7 +1692,16 @@ impl TermRows<'_> {
             }
             None => {
                 let mut count = 0u64;
-                self.for_each(|row| count += u64::from(held(row)))?;
+                if u64::from(self.first_row) + u64::from(self.n_rows) <= set.len() as u64 * 64 {
+                    // The set has a word for every row of the row group, and a walk gives no row
+                    // but the row group's: each row's word is read as it stands. Asked at every
+                    // row whether the set has its word, a row took a branch, and what a count
+                    // cost followed where a build laid this function.
+                    self.for_each(|row| count += set[(row / 64) as usize] >> (row % 64) & 1)?;
+                } else {
+                    // A row past the set's end is in none of its words.
+                    self.for_each(|row| count += u64::from(held(row)))?;
+                }
                 Ok(count)
             }
         }
@@ -1819,16 +1828,44 @@ impl Entry {
     }
 }
 
+/// Whether a term's rows are walked eight at a time ([`for_each_row`]): where
+/// its postings have fewer bytes past one a row than an eighth of its rows.
+/// A row 128 rows or more after the one before it takes two bytes or more,
+/// so a term has no more such rows than it has such bytes: here fewer than
+/// one row in eight. Asking for eight rows costs every row that is not one
+/// of eight more than taking it by itself does; under that line eight are
+/// found often enough to pay for the asking, and a term over it is not
+/// asked.
+fn mostly_a_byte_apart(postings: &[u8], rows: u32) -> bool {
+    postings.len().saturating_sub(rows as usize) < rows as usize / 8
+}
+
 /// Call `f` with each row of one term's postings: ordinals within the file,
 /// ascending. `first_row` is the row group's first row.
+///
+/// Rows fewer than 128 apart are a byte each in the postings, and most rows
+/// of a term that many rows hold are. Where a term's postings say that of it
+/// (`mostly_a_byte_apart`), its rows are taken eight at a time: where the
+/// next eight bytes are eight whole differences and the eighth row is within
+/// the row group, the seven before it are too, since no difference is below
+/// zero, and nothing more is asked of each. The eight bytes are a slice of
+/// the postings or are not looked at: nothing is read past the postings'
+/// end. Any other row of such a term is taken by itself, as is every row of
+/// any other term, which is how every row was taken. Taken so, a row is two
+/// branches, and what a walk costs follows where a build happens to lay
+/// them; of eight rows at once one branch is taken.
 #[inline]
 pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut f: impl FnMut(u32)) -> Result<()> {
-    let (mut pos, mut row) = (0usize, 0u32);
-    for _ in 0..rows {
+    // Set in a byte that is not the last of its difference.
+    const CONTINUES: u64 = 0x8080_8080_8080_8080;
+    /// The row after `row`: one difference, read at `pos`, which is moved
+    /// past it.
+    #[inline(always)]
+    fn next(postings: &[u8], pos: &mut usize, row: u32, n_rows: u32) -> Result<u32> {
         let (mut delta, mut shift) = (0u32, 0);
         loop {
-            let Some(&byte) = postings.get(pos) else { bail!("index: postings end early") };
-            pos += 1;
+            let Some(&byte) = postings.get(*pos) else { bail!("index: postings end early") };
+            *pos += 1;
             delta |= u32::from(byte & 0x7f) << shift;
             if byte < 0x80 {
                 break;
@@ -1836,8 +1873,37 @@ pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut
             shift += 7;
             ensure!(shift <= 28, "index: a posting is too long");
         }
-        row = row.checked_add(delta).filter(|&r| r < n_rows).context("index: a posting is outside its row group")?;
+        row.checked_add(delta).filter(|&r| r < n_rows).context("index: a posting is outside its row group")
+    }
+    let (mut pos, mut row) = (0usize, 0u32);
+    if !mostly_a_byte_apart(postings, rows) {
+        for _ in 0..rows {
+            row = next(postings, &mut pos, row, n_rows)?;
+            f(first_row + row);
+        }
+        ensure!(pos == postings.len(), "index: postings have bytes left over");
+        return Ok(());
+    }
+    let mut left = rows;
+    while left > 0 {
+        if left >= 8 {
+            if let Some(eight) = postings.get(pos..).and_then(<[u8]>::first_chunk::<8>) {
+                if u64::from_le_bytes(*eight) & CONTINUES == 0 {
+                    let eighth = u64::from(row) + eight.iter().map(|byte| u64::from(*byte)).sum::<u64>();
+                    if eighth < u64::from(n_rows) {
+                        for byte in eight {
+                            row += u32::from(*byte);
+                            f(first_row + row);
+                        }
+                        (pos, left) = (pos + 8, left - 8);
+                        continue;
+                    }
+                }
+            }
+        }
+        row = next(postings, &mut pos, row, n_rows)?;
         f(first_row + row);
+        left -= 1;
     }
     ensure!(pos == postings.len(), "index: postings have bytes left over");
     Ok(())
@@ -2483,6 +2549,255 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The walk of a term's rows as it was before rows were taken eight at
+    /// a time: a row at each turn. What [`for_each_row`] is held to.
+    fn for_each_row_one_by_one(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut f: impl FnMut(u32)) -> Result<()> {
+        let (mut pos, mut row) = (0usize, 0u32);
+        for _ in 0..rows {
+            let (mut delta, mut shift) = (0u32, 0);
+            loop {
+                let Some(&byte) = postings.get(pos) else { bail!("index: postings end early") };
+                pos += 1;
+                delta |= u32::from(byte & 0x7f) << shift;
+                if byte < 0x80 {
+                    break;
+                }
+                shift += 7;
+                ensure!(shift <= 28, "index: a posting is too long");
+            }
+            row = row.checked_add(delta).filter(|&r| r < n_rows).context("index: a posting is outside its row group")?;
+            f(first_row + row);
+        }
+        ensure!(pos == postings.len(), "index: postings have bytes left over");
+        Ok(())
+    }
+
+    /// A difference in the fewest bytes that say it, or in `bytes` bytes
+    /// where that is more: six are one more than a difference may be.
+    fn difference(out: &mut Vec<u8>, mut delta: u32, bytes: usize) {
+        for at in 1.. {
+            let last = delta < 0x80 && at >= bytes;
+            out.push(delta as u8 & 0x7f | if last { 0 } else { 0x80 });
+            delta >>= 7;
+            if last {
+                break;
+            }
+        }
+    }
+
+    /// Both walks over the same postings: the rows each gave, in the order
+    /// given, and how each ended, which must be the same. Then the term's
+    /// rows counted in a set, held to the rows the walk of one row at a turn
+    /// gave that are in it: a set of no words, of the words up to the middle
+    /// row's, of those before the last row's, of a word more than the last
+    /// row's, and of the row group's words and no more; each with every bit
+    /// and with every other one. Says how many rows, and the error if the
+    /// walk ended in one.
+    fn walks_alike(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, old: &mut Vec<u32>, new: &mut Vec<u32>) -> (usize, Option<String>) {
+        static EVERY: [u64; 2_048] = [u64::MAX; 2_048];
+        static OTHER: [u64; 2_048] = [0x5555_5555_5555_5555; 2_048];
+        old.clear();
+        new.clear();
+        let was = for_each_row_one_by_one(postings, rows, first_row, n_rows, |row| old.push(row)).err().map(|err| format!("{err:#}"));
+        let is = for_each_row(postings, rows, first_row, n_rows, |row| new.push(row)).err().map(|err| format!("{err:#}"));
+        assert!(old == new && was == is, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}: one by one {} rows and {was:?}, by eights {} rows and {is:?}", old.len(), new.len());
+        let term = TermRows { rows, first_row, n_rows, bitmap: false, raw: Cow::Borrowed(postings) };
+        let words = |row: Option<&u32>| row.map_or(0, |row| (row / 64) as usize + 1);
+        let of_group = (u64::from(first_row) + u64::from(n_rows)).div_ceil(64) as usize;
+        for len in [0, words(old.get(old.len() / 2)), words(old.last()).saturating_sub(1), words(old.last()) + 1, of_group] {
+            for of in [&EVERY, &OTHER] {
+                // A row past the set's end is in none of its words.
+                let set = &of[..len.min(of.len())];
+                let counted = old.iter().filter(|&&row| set.get((row / 64) as usize).is_some_and(|word| word >> (row % 64) & 1 == 1)).count() as u64;
+                let said = term.count_in(set).map_err(|err| format!("{err:#}"));
+                assert_eq!(said, was.clone().map_or(Ok(counted), Err), "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, counted in a set of {} words", set.len());
+            }
+        }
+        (new.len(), is)
+    }
+
+    #[test]
+    fn rows_taken_eight_at_a_time_are_the_rows_taken_one_by_one() {
+        let (mut old, mut new, mut ends) = (Vec::new(), Vec::new(), BTreeSet::new());
+        let mut alike = |postings: &[u8], rows: u32, first_row: u32, n_rows: u32| {
+            let (given, end) = walks_alike(postings, rows, first_row, n_rows, &mut old, &mut new);
+            ends.insert(end.clone().unwrap_or_default());
+            (given, end.is_some())
+        };
+        // Rows a byte apart, none to seventeen of them, before a difference of two bytes to five, said
+        // in its fewest bytes or in more; then rows a byte apart again, few, so that the term is walked
+        // a row at a turn, or forty, so that it is walked by eights whatever the difference. The last
+        // row is the row group's last, and then one past it.
+        for run in 0..=17usize {
+            for (long, bytes) in [(0x80u32, 2usize), (0x3fff, 2), (0x4000, 3), (0x20_0000, 4), (0x1000_0000, 5), (5, 2), (5, 5), (0, 3)] {
+                for after in [0usize, 1, 7, 8, 9, 16, 40] {
+                    let (mut postings, mut last) = (Vec::new(), 0u32);
+                    for delta in (0..run).map(|at| [1u32, 0, 127, 2][at % 4]).chain([long]).chain((0..after).map(|at| [3u32, 0, 1, 126][at % 4])) {
+                        difference(&mut postings, delta, if delta == long { bytes } else { 1 });
+                        last += delta;
+                    }
+                    let rows = (run + 1 + after) as u32;
+                    assert_eq!(alike(&postings, rows, 64, last + 1), (rows as usize, false), "{run} rows, {long} in {bytes} bytes, {after} rows");
+                    let (given, ended) = alike(&postings, rows, 64, last);
+                    assert!(given < rows as usize && ended, "{run} rows, {long} in {bytes} bytes, {after} rows");
+                }
+            }
+        }
+        // Rows a byte apart, and rows that are one row several times. The row group ends at every row of
+        // the walk, one row after it and two, so that the eighth of a group of eight is past the end, on
+        // it and before it, as is every other. Then the term has fewer rows than its postings, or more:
+        // the walk ends inside a group of eight, or its bytes do.
+        for rows in 0..=26u32 {
+            for step in [[1u8, 1, 1], [0, 2, 127], [0, 0, 0], [127, 127, 127]] {
+                let postings: Vec<u8> = (0..rows as usize).map(|at| step[at % 3]).collect();
+                let at_row: Vec<u32> = postings.iter().map(|delta| u32::from(*delta)).scan(0u32, |row, delta| Some(std::mem::replace(row, *row + delta) + delta)).collect();
+                for n_rows in at_row.iter().flat_map(|row| [*row, row + 1, row + 2]).chain([0, 1]) {
+                    let within = at_row.iter().take_while(|row| **row < n_rows).count();
+                    assert_eq!(alike(&postings, rows, 128, n_rows), (within, within < rows as usize), "{rows} rows by {step:?} in a row group of {n_rows}");
+                }
+                let n_rows = at_row.last().map_or(1, |row| row + 1);
+                for said in [rows.saturating_sub(8), rows.saturating_sub(1), rows + 1, rows + 8] {
+                    if said != rows {
+                        assert_eq!(alike(&postings, said, 128, n_rows), (said.min(rows) as usize, true), "{said} rows said of {rows} by {step:?}");
+                    }
+                }
+            }
+        }
+        // The largest difference, and rows a byte apart that end at the last row a row group may hold,
+        // or would pass it: none is taken as one of eight that would not be taken by itself. With 32
+        // rows or more before it the term is walked by eights.
+        for before in [0u32, 3, 8, 9, 32, 35, 40, 41] {
+            for (step, given) in [(1u8, 12usize), (3, 6)] {
+                let mut postings = vec![1u8; before as usize];
+                difference(&mut postings, u32::MAX - 20 - before, 1);
+                postings.extend([step; 12]);
+                assert_eq!(alike(&postings, before + 13, 0, u32::MAX), (before as usize + 1 + given, given < 12), "{before} rows before, then by {step}");
+            }
+        }
+        // A difference that says more than a row's number can, one of a byte too many, and postings
+        // that end inside one: by themselves, and after 56 rows a byte apart, where the term is
+        // walked by eights.
+        for (ends_in, rows, given) in [(vec![0xffu8, 0xff, 0xff, 0xff, 0x7f], 1u32, 0usize), (vec![1, 0xff, 0xff, 0xff, 0xff, 0x0f], 2, 1), (vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x00], 1, 0), (vec![2, 0x80], 2, 1), (vec![0xff, 0xff], 1, 0)] {
+            for before in [0usize, 56] {
+                let postings = [vec![1u8; before], ends_in.clone()].concat();
+                assert_eq!(mostly_a_byte_apart(&postings, rows + before as u32), before == 56, "{postings:?}");
+                assert_eq!(alike(&postings, rows + before as u32, 0, u32::MAX), (given + before, true), "{postings:?}");
+            }
+        }
+        // Terms at the line between the two walks, and a difference to each side of it: as many
+        // differences of two bytes as an eighth of the rows, one fewer and one more; first in the
+        // term, last, and spread through it.
+        for rows in [8u32, 9, 15, 16, 17, 24, 40, 64, 65] {
+            for longer in [(rows / 8).saturating_sub(1), rows / 8, rows / 8 + 1] {
+                for place in 0..3u32 {
+                    let (mut postings, mut last) = (Vec::new(), 0u32);
+                    for at in 0..rows {
+                        let long = match place {
+                            0 => at < longer,
+                            1 => at >= rows - longer,
+                            _ => longer > 0 && at % (rows / longer) == 0 && at / (rows / longer) < longer,
+                        };
+                        let delta = if long { 128 + at } else { 1 + at % 3 };
+                        difference(&mut postings, delta, 1);
+                        last += delta;
+                    }
+                    assert_eq!(postings.len() as u32, rows + longer, "{rows} rows, {longer} of them two bytes, placed {place}");
+                    assert_eq!(mostly_a_byte_apart(&postings, rows), longer < rows / 8, "{rows} rows, {longer} of them two bytes");
+                    assert_eq!(alike(&postings, rows, 7, last + 1), (rows as usize, false), "{rows} rows, {longer} of them two bytes, placed {place}");
+                    assert_eq!(alike(&postings, rows, 7, last), (rows as usize - 1, true), "{rows} rows, {longer} of them two bytes, placed {place}");
+                }
+            }
+        }
+        let ends: Vec<&str> = ends.iter().map(String::as_str).collect();
+        assert_eq!(ends, ["", "index: a posting is outside its row group", "index: a posting is too long", "index: postings end early", "index: postings have bytes left over"]);
+    }
+
+    #[test]
+    fn rows_taken_eight_at_a_time_only_where_few_are_further_apart() {
+        // Fewer bytes past one a row than an eighth of the rows: a term of fewer than eight rows
+        // never, one of eight to fifteen only with a byte for every row, one of sixteen with one more.
+        for (bytes, rows, by_eights) in [(0usize, 0u32, false), (7, 7, false), (8, 8, true), (9, 8, false), (15, 15, true), (16, 15, false), (16, 16, true), (17, 16, true), (18, 16, false), (71, 64, true), (72, 64, false), (1_124, 1_000, true), (1_125, 1_000, false)] {
+            assert_eq!(mostly_a_byte_apart(&vec![1; bytes], rows), by_eights, "{bytes} bytes for {rows} rows");
+        }
+        // Postings shorter than the rows they are said to hold are no term's; the walk says so.
+        assert!(mostly_a_byte_apart(&[1; 4], 8) && !mostly_a_byte_apart(&[1; 4], 7));
+        assert!(mostly_a_byte_apart(&[], u32::MAX) && !mostly_a_byte_apart(&vec![1; 1 << 20], 1 << 19));
+    }
+
+    /// Numbers by chance, the same at every run.
+    fn by_chance(mut state: u64) -> impl FnMut() -> u64 {
+        move || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16
+        }
+    }
+
+    /// A term's postings made by chance, of none to eighty-nine rows, and one
+    /// time in three of fewer than thirty: mostly rows a byte apart, as the
+    /// terms that are walked most are, with longer differences among them,
+    /// few or many, some said in more bytes than they need or in one too
+    /// many; cut short now and then, or with a byte too many. With
+    /// them, what a walk is told: the rows the term has, which now and then
+    /// are a row or eight fewer than the postings hold, or more; the row
+    /// group's first row; and its rows, which end at the term's last row,
+    /// before it or after it.
+    fn postings_by_chance(next: &mut impl FnMut() -> u64, postings: &mut Vec<u8>) -> (u32, u32, u32) {
+        postings.clear();
+        let (in_all, longer_in) = (next() % [30, 90, 90][(next() % 3) as usize], [256, 64, 16, 4][(next() % 4) as usize]);
+        let mut last = 0u64;
+        for _ in 0..in_all {
+            let delta = match next() % longer_in {
+                0 => [next() % 0x4000, next() % 0x20_0000, next() % 0x1000_0000, next() % (1 << 32)][(next() % 4) as usize] as u32,
+                1 => 0,
+                _ => (1 + next() % 127) as u32,
+            };
+            difference(postings, delta, if next() % 32 == 0 { 1 + (next() % 6) as usize } else { 1 });
+            last += u64::from(delta);
+        }
+        match next() % 32 {
+            0 => drop(postings.pop()),
+            1 => postings.push(next() as u8),
+            _ => {}
+        }
+        let rows = match next() % 16 {
+            0 => in_all.saturating_sub(1),
+            1 => in_all + 1,
+            2 => in_all.saturating_sub(8),
+            3 => in_all + 8,
+            _ => in_all,
+        } as u32;
+        let n_rows = match next() % 8 {
+            0 => last,
+            1 => last.saturating_sub(next() % 300),
+            2 => next() % (last + 2),
+            _ => last + 1 + next() % 3,
+        }
+        .min(u64::from(u32::MAX)) as u32;
+        (rows, (next() % 64_000).min(u64::from(u32::MAX - n_rows)) as u32, n_rows)
+    }
+
+    #[test]
+    fn rows_taken_eight_at_a_time_are_the_rows_taken_one_by_one_of_any_postings() {
+        let mut next = by_chance(0x9e37_79b9_7f4a_7c15);
+        let (mut old, mut new, mut postings) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut well, mut by_eights, mut with_longer) = (0u32, 0u32, 0u32);
+        for _ in 0..3_000_000 {
+            let (rows, first_row, n_rows) = postings_by_chance(&mut next, &mut postings);
+            let (given, end) = walks_alike(&postings, rows, first_row, n_rows, &mut old, &mut new);
+            let eights = end.is_none() && given >= 8 && mostly_a_byte_apart(&postings, rows);
+            well += u32::from(end.is_none());
+            by_eights += u32::from(eights);
+            with_longer += u32::from(eights && postings.len() > rows as usize);
+        }
+        // A good share end well; of those a good share are walked by eights, and of those a good
+        // share have a difference of more than a byte among them: it is not errors alone, nor terms
+        // walked a row at a turn alone, nor rows a byte apart alone, that the two walks were held
+        // to one another over.
+        assert!(well > 800_000 && by_eights > 300_000 && with_longer > 120_000, "{well} ended well, {by_eights} of them walked by eights, {with_longer} of those with a longer difference");
     }
 
     #[test]
