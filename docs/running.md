@@ -554,9 +554,20 @@ A server takes no notice of `questions_at_once` and a reader none of the
 rates, so one file serves both; the rules for a workspace the file names
 with nothing and for one it does not name are the same. The limit is each
 reader's own, as a rate is each server's. The file is read again within
-seconds of a change. `siglake_query_workspace_questions_under_way` and
-`siglake_query_workspace_questions_refused`, labelled by workspace, have a
-line for every workspace that has been held to a limit.
+seconds of a change, and a change of `questions_at_once` alone leaves a
+server's workspaces what they had left to send. A server of 1.0.1 or
+before does not know the key and does not start with a file that has it:
+bring the servers to 1.0.2 before the key is written. A reader started
+with `--limits` needs the file. One that finds `SIGLAKE_LIMITS` in an
+environment it shares with a server, and no such file where it runs, says
+so and starts with no workspace held to anything.
+
+At `/metrics`, `siglake_query_workspace_questions_refused` is how many
+questions were told to come back for a workspace's limit, of all
+workspaces together. `siglake_query_workspace_questions_under_way`,
+labelled by workspace, has a line for every workspace that is held to a
+limit and has questions under way now. Those lines name workspaces, so
+they are said to whom the lines that name tables are ([tokens](#tokens)).
 
 ## Requests sent again
 
@@ -865,6 +876,14 @@ For `siglake query`:
 | `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
 | `--limits` | `SIGLAKE_LIMITS`, or none | The file of limits a server is given ([what a workspace may ask at once](#what-a-workspace-may-ask-at-once)): of it a reader takes `questions_at_once`. |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). A question that failed keeps its place while its reply waits for what it held to be given back and for the steps of its plan that are there still to end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
+| `--long-mib` | 0: no question is long by its bytes | Mebibytes a question's scans may read, by its plan at the most, past which it is a long question ([holding long questions apart](#holding-long-questions-apart)); one that has read as much of the store is a long one from then on. With this, `--long-rows` and `--long-after-s` all 0, no question is held apart and the settings below do nothing. |
+| `--long-rows` | 0: none is long by its rows | Rows a question's scans may hand a grouping, by its plan, past which it is a long question. |
+| `--long-after-s` | 0: none is long by its time | Seconds a question may run before it is counted a long one. |
+| `--long-questions` | 0: as many as come | Questions long by their plans that are answered at once. One more waits `--long-wait-ms` for a place and is then told to come back (503, kind `long`, `Retry-After` of 3 to 8 seconds). |
+| `--long-wait-ms` | 2000 | How long a long question waits for a place before it is told to come back. While it waits it holds none of the places of `--max-questions` and none of its workspace's. |
+| `--long-partitions` | 0: as any question (`--threads`) | Partitions a long question is planned for. Its plan is made a second time for them. |
+| `--long-scan-partitions` | 0: as any question's (`--scan-partitions`) | Streams a long question's scan reads its row groups in. |
+| `--long-threads`, `--long-nice` | 0: the reader's threads | Threads of their own that long questions' rows are read on, and their niceness. Not measured under load, and no wall between long questions and the others: see [holding long questions apart](#holding-long-questions-apart). |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
@@ -1069,6 +1088,112 @@ than its rate allows.
 `pace_wait_us` is the wait that was, with the timer's rounding to the
 millisecond in it; 1.0.1 counted the wait that was meant, so the two are
 not to be set beside each other.
+
+### Holding long questions apart
+
+The turns keep a short question from standing behind a long one's reads.
+They do not keep long questions from being most of what a reader does: a
+dozen searches of long text at once have the processors and the memory
+between them, and every other answer waits for what is left. A reader can
+be told what a long question is and how many of them it answers at once.
+It is told nothing unless this is set: with `--long-mib`, `--long-rows`
+and `--long-after-s` all 0, as they are, no question is held apart and
+the other `--long-…` settings do nothing.
+
+A question is long by its plan, before any row is read, when its scans may
+read more than `--long-mib` (the most the columns it asks for take in the
+row groups its plan leaves to read) or hand more than `--long-rows` rows
+to a grouping. A question whose scans all sit under a limit, or under a
+sort by time that keeps a few rows, is not long by its bytes, for those
+scans stop early. A question is long as it runs once it has read more
+than `--long-mib` of the store, or has run longer than `--long-after-s`.
+
+With `--long-questions N` the reader answers N questions that are long by
+their plans at once. One more waits `--long-wait-ms` for a place, two
+seconds unless told, and is then answered 503, kind `long`, with a
+`Retry-After` of 3 to 8 seconds that is not the same for each, so that
+those told together do not come back together. While it waits it holds
+none of the reader's places (`--max-questions`) and none of its
+workspace's (`questions_at_once`): long questions that wait, and will be
+told to come back, are in no short question's way. One that is given its
+place is under way again beside whatever took the place it left, so for
+that while a reader, or a workspace, may have more under way than it is
+held to, by no more than `--long-questions`. One told to come back is
+counted as refused (`siglake_query_questions_refused` and
+`siglake_query_long_questions_refused`), not as a question that failed.
+
+`--long-partitions` and `--long-scan-partitions` plan a long question for
+fewer partitions and read its scans by fewer streams than any question's:
+the long question is slower and leaves processors and room to the others.
+Its plan is made a second time for them, so what the first plan read of
+the indexes is in its time.
+
+Measured under the mix of [what was measured](#what-was-measured), on
+the same machines, with `--long-mib 1024 --long-rows 20000000
+--long-questions 2 --long-partitions 4 --long-scan-partitions 32`: 8,951
+of the 9,000 short questions were answered, at a median of 0.8 s and
+8,876 of them within ten seconds, where the same reader without these
+answered 6,714 at 4.5 s. Thirteen of the short questions were told to
+come back as long: model calls by model over an hour, a plan that may
+read just over the gigabyte at some hours. The long questions were asked
+848 times: 672 were told to come back and 21 were answered, where 11 of
+462 were without; the metric and the index question, asked in turn, were
+answered 14 times of 29, where 3 of 12. The reader held 43.4 GiB at the
+most against 53.6.
+
+What this does not do:
+
+- A plan does not say what a filter keeps. The latest rows that pass a
+  filter no index answers (`where … order by timestamp desc limit 100`)
+  are a short question by their plan whatever the filter keeps, because
+  most such questions are short: the latest spans of a service end at
+  the first row group. Where the filter keeps few rows the scan reads its
+  whole range, and the question becomes long as it runs.
+- A question that becomes long as it runs is not stopped, is not made to
+  wait, and keeps the partitions it was planned for. It runs beside the
+  N: `siglake_query_long_questions_over` counts those that became long
+  with every place taken, and `siglake_query_long_questions_under_way`
+  can stand above `--long-questions` by them.
+- A question answered while its plan is made, such as a count by a column
+  that the index answers, has no scan left and is not long by its plan.
+- The plan's bytes are the most its scans may read: the columns whole of
+  every row group left, though an index chose a few of its rows, and
+  though the reader holds some of it already. A question can be counted
+  long and read little. Measured at `--long-mib 1024`: three questions
+  that read one metric's points over some hours were long by 9.3, 18.5
+  and 92.5 GiB where the rows their indexes chose come to 0.12, 0.25 and
+  3.35 GiB; and model calls by model over an hour, a short question whose
+  plan may read 0.83 GiB at one hour and more than the gigabyte at
+  another, was long at some: in the mix above 13 of its askings were told
+  to come back.
+- The places are the reader's, not a workspace's: one workspace's long
+  questions can hold them all. And a place goes to whichever long
+  question asks when one is free: a question told to come back keeps no
+  place in line, and with many asking again one may be told so again.
+- `--long-threads` gives the reading of long questions' rows threads of
+  its own, and `--long-nice` their niceness. They are no wall: a long
+  question's plan is made on the reader's threads, a connection to the
+  store that a long question opened is driven by those threads for
+  whoever uses it next, and what a long question holds of the scans' room
+  and of memory comes back when one of those threads lets go of it. So
+  the reply to a long question that failed, which waits as any failed
+  question's does for what the question holds and for the steps of its
+  plan, waits there for a long thread to let them go: with every long
+  thread at other work, for as long as that takes and no longer than a
+  reply waits. None of what is said above was measured with them.
+
+At `/metrics`, `siglake_query_long_questions`, labelled by what made each long, counts the questions that were;
+`siglake_query_long_questions_under_way` are those under way now and
+`siglake_query_long_questions_most` what `--long-questions` is;
+`_waited` and `_waited_s` are those that waited for a place and how long,
+`_refused` those told to come back, `_over` those that became long with
+every place taken and went on. `siglake_query_store_bytes_by` and
+`siglake_query_store_paced_s_by`, labelled `kind="long"` and
+`kind="short"`, are what each kind read of the store and how long its
+reads waited for their turns. A question's `stats` say `long_by` (`bytes`
+or `rows` by its plan, `read` or `time` as it ran) where it was long,
+with `planned`, what its plan left its scans to read, and `read_bytes`,
+what it read of the store.
 
 ## What to watch
 

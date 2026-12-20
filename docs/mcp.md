@@ -132,7 +132,13 @@ tables there are); `usage` for a call
 made wrong; `time`, `memory`, `size`, `busy`, `catalog`, `store`, `token`,
 `connect` and the rest as there. `hint` says what to do where the server
 knows, `retry_after_s` is the reader's, and `busy`, `catalog` and `store`
-have been asked again `--retry` times before they are said. A failed call
+have been asked again `--retry` times before they are said. A reader that
+holds its long questions apart tells one more of them than it answers at
+once to come back (503, kind `long`): that word is none of the client's
+kinds, so the call fails with `kind` `failed` and `reader_kind` `long`,
+`retry_after_s` has the seconds the reader said, 3 to 8, and the call is
+not asked again for its caller, here or at the reader's own `/mcp`. A
+failed call
 has no structured content: the tools' output schemas describe answers.
 
 A tool that is not there, and a request made wrong, are errors of the

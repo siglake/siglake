@@ -40,7 +40,7 @@ any row is. The statement `EXPLAIN` asked as a question (`/api/v1/sql`)
 gives the plan in rows as DataFusion words it, without this line.
 
 ```
-planned: 12 files, 48 row groups, 1200000 rows, 73400320 bytes
+planned: 12 files, 48 row groups, 1200000 rows, 73400320 to 91226112 bytes
 ```
 
 The line is of this plan and of no other. Each figure is counted to the
@@ -53,13 +53,15 @@ moment is in it, whoever asked that one and of whatever workspace.
   read, and the rows to read of them: the rows an index chose where one
   did, every row of a row group where a comparison is left to the scan,
   and the rows a `LIMIT` leaves where any rows will do.
-- **bytes**: what the columns the question asks for take in those row
-  groups, as the files' footers say it. Of a row group an index chose
-  some rows of, it is as much of that as the chosen rows are of the row
-  group's rows. That share is a reckoning and no bound. A row group is
-  read by pages, each fetched whole: rows spread over a row group take
-  more from the store than the figure, and rows that lie together in
-  small pages can take less.
+- **bytes**: two numbers. The first is what the columns the question
+  asks for take in those row groups, as the files' footers say it. Of a
+  row group an index chose some rows of, it is as much of that as the
+  chosen rows are of the row group's rows. That share is a reckoning and
+  no bound. A row group is read by pages, each fetched whole: rows spread
+  over a row group take more from the store than the first number, and
+  rows that lie together in small pages can take less. The second is the
+  most the scans may read: the same columns of the same row groups
+  whole, whatever of their rows an index chose.
 
 Where the line is more than will be read:
 
@@ -83,6 +85,13 @@ Where what the line counts has been read already:
   plan of such a question is the one that is not made without reading
   rows.
 
+On a reader that holds its long questions apart
+([running.md](running.md#holding-long-questions-apart)) one more line
+says which kind of question this plan makes it: `kind: long, by its
+bytes`, `kind: long, by its rows`, `kind: short`, or `kind: short: its
+scans stop at the few rows kept`. A plan takes no place among the long
+questions and is never one itself.
+
 ## The answer, whole
 
 ```json
@@ -105,9 +114,10 @@ Where what the line counts has been read already:
   keys say what was read of the store and may change between versions.
   What they say of tables is of the tables the question's plan read, and
   of no other. Of a table, `files_to_read`, `row_groups_to_read`,
-  `rows_to_read` and `bytes_to_read` are what the question's own plan was
-  planned to read of it before any row was, as the last line of its
-  explained plan says them ([asking](#asking)). They are counted to the
+  `rows_to_read`, `bytes_to_read` and `bytes_to_read_at_most` are what
+  the question's own plan was planned to read of it before any row was,
+  as the last line of its explained plan says them
+  ([asking](#asking)). They are counted to the
   question: nothing of another question is in them, and a question begun
   again because its table had moved on (`answered_again`) says those of
   the plan it was answered by. A table's other figures are counted by
@@ -286,6 +296,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 | rows of an answer sent whole | `--max-rows`, `max_rows` | 100,000 | the answer is cut and says `truncated` |
 | questions answered at once | `--max-questions` | four for each thread the reader answers with | 503, kind `busy`, `Retry-After: 1` |
 | questions of one workspace answered at once | `questions_at_once` in the file of limits (`--limits`) | no most | 429, kind `busy`, `Retry-After: 1` |
+| long questions answered at once | `--long-questions`, where `--long-mib` or `--long-rows` says what a long question is | no most, and no question is long | 503, kind `long`, `Retry-After` of 3 to 8 seconds, after waiting `--long-wait-ms` for a place |
 | memory the questions under way hold together | `--questions-memory-mib` | half of the reader's memory beside what it keeps | 507, kind `memory` |
 | memory the reader holds, whatever is counted | `--memory-full-mib` | fifteen sixteenths of the reader's memory | 507, kind `memory`, for a question that asks for more past it |
 
@@ -550,6 +561,7 @@ change.
 | 413 | `size` | the body is longer than it may be |
 | 429 | `busy` | as many questions that read a workspace's tables are under way as the file of limits gives that workspace at once (`questions_at_once`); ask again (`Retry-After: 1`) |
 | 503 | `busy` | as many questions are under way as may be; ask again (`Retry-After: 1`) |
+| 503 | `long` | the question is a long one by its plan, and the reader is answering as many of those as it does at once (`--long-questions`); ask again after the seconds `Retry-After` says, 3 to 8 |
 | 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
 | 504 | `time` | the question ran as long as it may |

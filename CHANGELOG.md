@@ -60,6 +60,26 @@
   official Python SDK's client (`mcp` 2.3.0) in each of its modes.
   [docs/mcp.md](docs/mcp.md#over-http-from-the-reader-itself) has the
   whole of it.
+- **A reader can hold its long questions apart.** Off unless set. With
+  `--long-mib` or `--long-rows` a question is long by what its plan may
+  read, and with `--long-questions` the reader answers so many of those
+  at once: one more waits two seconds for a place, holding no other
+  question's, and is then answered 503, kind `long`, with a `Retry-After`
+  of 3 to 8 seconds. `--long-partitions` and `--long-scan-partitions`
+  plan them for fewer partitions and streams. Under the mix made to
+  break the reader, with a question long past 1 GiB planned or 20
+  million rows grouped, two of them at once and those planned for 4
+  partitions and 32 streams, 8,951 of 9,000 short questions were
+  answered, at a median of 0.8 s, where the turns alone answered 6,714
+  at 4.5 s. What it does not
+  do, a question that becomes long as it runs first of all, is in
+  [running.md](docs/running.md#holding-long-questions-apart).
+- **A workspace can be held to so many questions at once.** A reader
+  takes the file of limits a server is given (`--limits`) and of it
+  `questions_at_once`: one more question that reads the workspace's
+  tables is answered 429. Off unless the file has the key, which a server
+  of 1.0.1 or before does not know: bring the servers to 1.0.2 first.
+  ([running.md](docs/running.md#what-a-workspace-may-ask-at-once))
 
 ### Changed
 
@@ -202,13 +222,14 @@
 - **The explain endpoint says what a plan's scans are planned to read.**
   The reply of `/api/v1/explain` ends with a line `planned:` that has the
   files, row groups, rows and bytes the tables' lists, indexes and
-  footers leave to read, before any row is. It is counted to the plan
-  itself, so nothing of a question planned at the same moment is in it.
-  A question's `stats` say the bytes of each table as `bytes_to_read`,
-  beside the three they said, and the four are the question's own count
-  as well: a question that ran beside others has nothing of theirs in
-  them, and one begun again because its table had moved on says the plan
-  it was answered by. What each figure is, where it is more than will be
+  footers leave to read, before any row is: the bytes as two numbers,
+  what the chosen rows come to and the most the scans may read. It is
+  counted to the plan itself, so nothing of a question planned at the
+  same moment is in it. A question's `stats` say the bytes of each table
+  as `bytes_to_read`, beside the three they said, and the four are the
+  question's own count as well: a question that ran beside others has
+  nothing of theirs in them, and one begun again because its table had
+  moved on says the plan it was answered by. What each figure is, where it is more than will be
   read and where it has been read already are in
   [sql-endpoint.md](docs/sql-endpoint.md#asking).
 - **Two more lines at `/metrics` and one at `/stats`.**
