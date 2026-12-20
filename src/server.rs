@@ -770,6 +770,40 @@ struct Unopened {
 /// ([`crate::merger::AFTER_FAILURES_MOST`]).
 const AFTER_UNOPENED: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 
+/// What a server that is not ready yet has said of why
+/// ([`Tables::make_ready`]). A reason is said when it is not the one last
+/// said, and what is said is held to a size: the second line may come at
+/// the pass after the first, the third a second after the second at the
+/// soonest, and each one more after a wait twice as long, up to a
+/// minute. So a reason that stays is said within a minute of its coming,
+/// whatever came and went before it, and reasons that take turns at
+/// every pass, as the two of a table that is tried and then left alone
+/// for a while, are a line a minute between them in the end.
+#[derive(Default)]
+struct Unready {
+    /// The reason last said, and when it was said.
+    said: Option<(String, Instant)>,
+    /// No other is said sooner after that.
+    wait: Duration,
+}
+
+impl Unready {
+    /// The longest wait between two lines.
+    const WAIT_MOST: Duration = Duration::from_secs(60);
+
+    /// Whether `why` is said at `now`. It is then the reason last said.
+    fn says(&mut self, why: &str, now: Instant) -> bool {
+        if let Some((last, at)) = &self.said {
+            if last.as_str() == why || now.saturating_duration_since(*at) < self.wait {
+                return false;
+            }
+            self.wait = (self.wait * 2).clamp(Duration::from_secs(1), Self::WAIT_MOST);
+        }
+        self.said = Some((why.to_string(), now));
+        true
+    }
+}
+
 impl Tables {
     /// Where the log of the table `name` is kept, under the server's own.
     fn wal_dir(&self, name: &TableName) -> Option<PathBuf> {
@@ -1081,25 +1115,25 @@ impl Tables {
 
     /// One pass at being ready ([`Tables::make_ready`]): the catalog
     /// asked, where there is one, and then a look at the tables with rows
-    /// left in the log. `looked` says that the look was made just now, by
-    /// the start itself, and says so of no later pass. The look is made
-    /// at every pass after that one, and not only until a look has found
-    /// every table open: while a server waits for the catalog its tables
-    /// are closed for want of requests, a close fails with the catalog
-    /// away, and the rows it was to commit are in the log with the table
-    /// in nobody's hands. And the look is made last, with nothing between
-    /// it and the server's being ready: the catalog can take seconds to
-    /// answer, and a close that fails in them is to be seen. With the
-    /// catalog away no look is made, and none could open a table. Where
-    /// no table has rows left a look is a listing of the log's tables.
+    /// left in the log. The look is made at every pass, and not only
+    /// until a look has found every table open: while a server waits for
+    /// the catalog its tables are closed for want of requests, a close
+    /// fails with the catalog away, and the rows it was to commit are in
+    /// the log with the table in nobody's hands. And the look is made
+    /// last, with nothing between it and the server's being ready: the
+    /// catalog can take seconds to answer, and a close that fails in them
+    /// is to be seen. With the catalog away no look is made, and none
+    /// could open a table.
     ///
-    /// What stays: after a start whose own look found every table open,
-    /// the first pass asks the catalog and looks no second time, so a
-    /// table that is closed while the catalog is asked that once, and
-    /// whose close fails, is not seen before the server is ready. It
-    /// takes a `--table-idle-secs` shorter than that one answer.
-    fn pass(&self, looked: &mut bool) -> Result<()> {
-        let looked = std::mem::take(looked);
+    /// The first pass looks as every other does, though the start has
+    /// looked just before it. The catalog may take ten seconds over an
+    /// answer after five over a connection, and a table gives way to
+    /// another after ten without a request (`--table-evict-secs`): the
+    /// start's look can open as many tables as the server may have open,
+    /// a request name one more while the first pass asks the catalog, and
+    /// the table that gives way fail to close. Where no table has rows
+    /// left a look is a listing of the log's tables.
+    fn pass(&self) -> Result<()> {
         #[cfg(test)]
         if let Some((dir, _)) = &self.wal {
             if CATALOG_UNREACHED_AT.lock().expect("the servers made to find the catalog away").iter().any(|log| log == dir) {
@@ -1109,43 +1143,53 @@ impl Tables {
         if let Some(catalog) = crate::catalog::Catalog::from_env()? {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(catalog.reached())?;
         }
-        if !looked {
-            self.reopen(false)?;
-        }
-        Ok(())
+        self.reopen(false)
     }
 
     /// What a server of several tables does before it says it is ready
-    /// (`/readyz`): at one pass ([`Tables::pass`]) the tables an earlier
-    /// run left rows of are open and, with a catalog, it has answered.
-    /// `looked` says that the start has made the first pass's look itself.
-    /// A server started while the catalog is away can open no table, and
-    /// every request it is sent is told to send again: it is alive, and
-    /// looks again each second, and whatever sends by what is ready sends
-    /// to the servers that were there before.
-    fn make_ready(tables: std::sync::Weak<Tables>, mut looked: bool) {
-        let mut said = false;
+    /// (`/readyz`): at one pass ([`Tables::pass`]) the catalog has
+    /// answered, where there is one, and the tables an earlier run left
+    /// rows of are open. A server started while the catalog is away can
+    /// open no table, and every request it is sent is told to send again:
+    /// it is alive, and looks again each second, and whatever sends by
+    /// what is ready sends to the servers that were there before.
+    fn make_ready(tables: std::sync::Weak<Tables>) {
+        let mut unready = Unready::default();
         loop {
             let Some(tables) = tables.upgrade() else { return };
             if tables.told.lock().expect("the closer of tables").leaving {
                 return;
             }
-            match tables.pass(&mut looked) {
-                Ok(()) => {
-                    tables.ready.store(true, Relaxed);
-                    if said {
-                        eprintln!("the catalog answers, and the tables with rows left in the log are open: ready");
-                    }
-                    return;
-                }
-                Err(err) if !said => {
-                    eprintln!("not ready, and looked at again each second: {err:#}");
-                    said = true;
-                }
-                Err(_) => {}
+            let (ready, say) = tables.ready_at(&mut unready, Instant::now());
+            if let Some(say) = say {
+                eprintln!("{say}");
+            }
+            if ready {
+                return;
             }
             drop(tables);
             std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// One pass of [`Tables::make_ready`], made at `now`: whether the
+    /// server is ready by it, and the line to print of it, if there is
+    /// one. The reason of the first pass that fails is not the only one a
+    /// server has. One that waited for the catalog and then finds a
+    /// table's log damaged, told to stop at damage, is not ready for
+    /// that, and tells a request for the table that its log says where:
+    /// so a reason is said whenever it is not the one last said, as
+    /// [`Unready`] holds that to a size.
+    fn ready_at(&self, unready: &mut Unready, now: Instant) -> (bool, Option<String>) {
+        match self.pass() {
+            Ok(()) => {
+                self.ready.store(true, Relaxed);
+                (true, unready.said.is_some().then(|| "the catalog answers, and the tables with rows left in the log are open: ready".to_string()))
+            }
+            Err(err) => {
+                let why = format!("{err:#}");
+                (false, unready.says(&why, now).then(|| format!("not ready, and looked at again each second: {why}")))
+            }
         }
     }
 
@@ -2632,20 +2676,17 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
             };
             // With the catalog away no table can be opened: the server
             // starts all the same, and opens them when it is back.
-            let reopened = match tables.reopen(true) {
-                Ok(()) => true,
-                Err(err) if crate::catalog::away(&err) => {
-                    eprintln!("the catalog is away, and the tables with rows left in the log are opened when it is back: {err:#}");
-                    false
-                }
+            match tables.reopen(true) {
+                Ok(()) => {}
+                Err(err) if crate::catalog::away(&err) => eprintln!("the catalog is away, and the tables with rows left in the log are opened when it is back: {err:#}"),
                 Err(err) => return Err(err),
-            };
+            }
             let tables = Arc::new(tables);
             let weak = Arc::downgrade(&tables);
             let closer = std::thread::Builder::new().name("tables-closer".into()).spawn(move || Tables::close_idle(weak))?;
             *tables.closer.lock().expect("the closer of tables") = Some(closer);
             let weak = Arc::downgrade(&tables);
-            std::thread::Builder::new().name("tables-ready".into()).spawn(move || Tables::make_ready(weak, reopened))?;
+            std::thread::Builder::new().name("tables-ready".into()).spawn(move || Tables::make_ready(weak))?;
             Some(tables)
         }
         _ => None,
@@ -2940,6 +2981,20 @@ mod tests {
 
     fn scratch(what: &str) -> PathBuf {
         std::env::temp_dir().join(format!("siglake-server-test-{what}-{}", uuid::Uuid::now_v7().simple()))
+    }
+
+    /// Wait until the passes a server makes by itself before it is ready
+    /// are over ([`Tables::make_ready`]): each of them looks at the log's
+    /// tables, the first too. A server of these tests has no catalog and
+    /// starts on no table's log or on one it reads whole, so it is ready
+    /// at its first pass. What a test puts into the log after that is
+    /// looked at by the test alone, in the order the test makes.
+    fn passes_over(tables: &Tables) {
+        let began = Instant::now();
+        while !tables.ready.load(Relaxed) {
+            assert!(began.elapsed() < Duration::from_secs(60), "not ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -3840,6 +3895,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
         let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        passes_over(&tables);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &left).unwrap();
         // The first request that names the table has the log read. The
@@ -3864,6 +3920,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
         let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        passes_over(&tables);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &left).unwrap();
         assert_eq!(give(&shard, &[(Some("acme.logs"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
@@ -3917,6 +3974,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         let tables = tables.unwrap();
+        passes_over(&tables);
         // Then the logs of many tables, three times as many as a look
         // opens at once, and the first by its name cannot be opened, for
         // a reason of its own. Nothing is known of it before the look
@@ -3990,6 +4048,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         let tables = tables.unwrap();
+        passes_over(&tables);
         // The log of a table, found while the catalog is away, which is
         // what the look after a start is for.
         let file = wal.join("tables").join("acme.while_away").join("shard-00").join("0000000000001-00000000.wal");
@@ -4037,6 +4096,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         let tables = tables.unwrap();
+        passes_over(&tables);
         let file = |table: &str| wal.join("tables").join(table).join("shard-00").join("0000000000001-00000000.wal");
         for (table, rows) in [("acme.asked_for", 3), ("acme.other", 5)] {
             std::fs::create_dir_all(file(table).parent().unwrap()).unwrap();
@@ -4072,6 +4132,80 @@ mod tests {
     }
 
     #[test]
+    fn a_reason_a_server_is_not_ready_for_is_said_when_it_is_not_the_one_last_said_and_that_is_held_to_a_size() {
+        let began = Instant::now();
+        let at = |secs: u64| began + Duration::from_secs(secs);
+        // A reason is said once, however long it stays, and another at
+        // the pass that finds it, though it is not the first.
+        let mut unready = Unready::default();
+        assert!(unready.says("the catalog is away", at(0)));
+        assert!((1..3600).all(|sec| !unready.says("the catalog is away", at(sec))));
+        assert!(unready.says("a table's log is damaged", at(3600)));
+        assert!(!unready.says("a table's log is damaged", at(3601)));
+        // Two reasons that take turns at every pass for an hour, as those
+        // of a table that is tried and then left alone do. Each is said
+        // when it is not the one last said and the wait is over, which
+        // is twice as long after each line: in the end a line a minute.
+        let mut unready = Unready::default();
+        let said: Vec<u64> = (0..3600).filter(|sec| unready.says(if sec % 2 == 0 { "tried" } else { "left alone" }, at(*sec))).collect();
+        assert_eq!((&said[..9], said.len()), (&[0, 1, 2, 5, 10, 19, 36, 69, 130][..], 65), "{said:?}");
+        assert!(said.windows(2).all(|pair| pair[1] - pair[0] <= 61), "{said:?}");
+        // A reason that comes after them and stays is said within a
+        // minute of its coming.
+        let then = (3600..3700).find(|sec| unready.says("the store does not answer", at(*sec))).unwrap();
+        assert!(then <= 3660, "{then}");
+    }
+
+    #[test]
+    fn a_server_that_waited_for_the_catalog_says_the_damage_it_finds_then_and_not_only_its_first_reason() {
+        use clap::Parser;
+        let dir = scratch("unready-says-why");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(), "--wal-stop-at-damage",
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
+        let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        passes_over(&tables);
+        // A server that waits for the catalog says so, and not at every
+        // pass.
+        CATALOG_UNREACHED_AT.lock().unwrap().push(wal.clone());
+        let began = Instant::now();
+        let at = |secs: u64| began + Duration::from_secs(secs);
+        let mut unready = Unready::default();
+        let (ready, say) = tables.ready_at(&mut unready, at(0));
+        assert!(!ready && say.as_deref().is_some_and(|say| say.starts_with("not ready") && say.contains("the catalog was made to be away")), "{say:?}");
+        assert_eq!(tables.ready_at(&mut unready, at(1)), (false, None));
+        // While it waits the log of a table comes to be there, with a
+        // request in its middle that is none any more.
+        let file = wal.join("tables").join("acme.logs").join("shard-00").join("0000000000001-00000000.wal");
+        let frames = [crate::wal::frame_of(&logs(3), Encoding::Identity, None), crate::wal::frame_of(&logs(5), Encoding::Identity, None), crate::wal::frame_of(&logs(7), Encoding::Identity, None)];
+        let mut damaged = frames.concat();
+        damaged[frames[0].len() + frames[1].len() - 1] ^= 0x20;
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &damaged).unwrap();
+        // The catalog answers, and the look that follows finds the
+        // damage: told to stop at damage the server does not open the
+        // table, and is not ready. That is not the reason it said first,
+        // and it is said, with the file: a server that said its first
+        // reason only stayed unready from here on with no word of why.
+        CATALOG_UNREACHED_AT.lock().unwrap().retain(|log| log != &wal);
+        let (ready, say) = tables.ready_at(&mut unready, at(2));
+        let say = say.expect("a reason that is not the one last said");
+        assert!(!ready && say.starts_with("not ready") && say.contains("opening the table acme.logs") && say.contains(&format!("the log is damaged in {}", file.display())), "{say}");
+        // A request that names the table is told to send again, and that
+        // the server's log says where: it does.
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        drop(shard);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_look_is_made_at_every_pass_until_the_server_is_ready_and_not_only_until_one_finds_every_table_open() {
         use clap::Parser;
         let dir = scratch("look-at-every-pass");
@@ -4085,17 +4219,11 @@ mod tests {
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         let tables = tables.unwrap();
         // The server's own passes are over: it is ready, with no table.
-        let began = Instant::now();
-        while !tables.ready.load(Relaxed) {
-            assert!(began.elapsed() < Duration::from_secs(60), "not ready");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        // The passes of a server whose start made its look, and found
-        // every table open, and that waits for the catalog since: the
-        // first is not ready.
+        passes_over(&tables);
+        // The passes of a server that waits for the catalog since: not
+        // ready.
         CATALOG_UNREACHED_AT.lock().unwrap().push(wal.clone());
-        let mut looked = true;
-        let err = format!("{:#}", tables.pass(&mut looked).err().expect("the catalog is away"));
+        let err = format!("{:#}", tables.pass().err().expect("the catalog is away"));
         assert!(err.contains("the catalog was made to be away"), "{err}");
         // While it waits a table comes to have rows in the log and to be
         // in nobody's hands, as one does that was closed for want of
@@ -4103,13 +4231,20 @@ mod tests {
         let file = wal.join("tables").join("acme.closed").join("shard-00").join("0000000000001-00000000.wal");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        // A pass that finds the catalog away still has not looked: the
+        // look comes after the catalog's answer, and no table is opened
+        // by a pass that fails for the catalog. A pass that looked first
+        // had opened this one before it asked.
+        let err = format!("{:#}", tables.pass().err().expect("the catalog is away"));
+        assert!(err.contains("the catalog was made to be away"), "{err}");
+        assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed)), (0, 0));
         // The catalog answers. The pass that finds it so looks after
         // it: the table is open and its rows are read before the
         // server is ready. A pass that looked no more once a look had
         // found every table open were ready with three acknowledged rows
         // in the log and no table to commit them.
         CATALOG_UNREACHED_AT.lock().unwrap().retain(|log| log != &wal);
-        tables.pass(&mut looked).unwrap();
+        tables.pass().unwrap();
         assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed)), (1, 3));
         drop(shards);
         tables.shutdown().unwrap();
@@ -4131,6 +4266,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         let tables = tables.unwrap();
+        passes_over(&tables);
         let file = |table: &str| wal.join("tables").join(table).join("shard-00").join("0000000000001-00000000.wal");
         for (table, rows) in [("acme.idle", 3), ("acme.other", 5)] {
             std::fs::create_dir_all(file(table).parent().unwrap()).unwrap();
@@ -4183,6 +4319,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         let tables = tables.unwrap();
+        passes_over(&tables);
         const GOOD: usize = 40;
         let file = |table: &str| wal.join("tables").join(table).join("shard-00").join("0000000000001-00000000.wal");
         let put = |table: &str, bytes: &[u8]| {
@@ -4259,6 +4396,7 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
         let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        passes_over(&tables);
         // Two files of the table's log, which nobody has read yet, and the
         // second cannot be read when its turn comes: a disk that gives an
         // error for its blocks, after the first was read and handed on.
