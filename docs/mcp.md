@@ -222,8 +222,12 @@ of. No header is sent that lets a page read an answer across origins. It
 is the `Origin` that is held to this and not the request's `Host`: a name
 made to lead to the reader's address has the reader's address as its
 host too. What `--mcp-origin` is given must be an origin as a browser
-writes one (a scheme, `://`, a host, a port where the scheme has not its
-own, and nothing after): a reader given anything else, which no request
+writes one: a scheme, `://`, a host, a port where the scheme has not its
+own, and nothing after. One of `http` or `https` written with the port
+that is its scheme's own (`https://app.example.com:443`) is taken as the
+origin without it, which is what a browser sends, as one written with a
+slash after it is taken without the slash. A reader given anything else
+(no scheme, no host, a port that is no number, a path), which no request
 could match, does not start and says why.
 
 ### The transport
@@ -242,19 +246,35 @@ version in `MCP-Protocol-Version` and in its own `_meta`, its method in
 says what the request's own words do not, is 400 with `-32020`; a version
 that is not served is 400 with `-32022` and the versions that are; a
 method the server has not is 404 with `-32601`. A request that lacks what
-each request of this revision bears in its own words (what its client can
-do; for `server/discover`, which only this revision has, its version) is
-400 with `-32602`. A notification is asked for its version's header and
-no other; where it names its method in `Mcp-Method` the two are held to
-each other. `Mcp-Param-` headers are not read: no tool here asks for one.
+the specification requires each request of this revision to bear in its
+own words, its version or what its client can do
+(`clientCapabilities`), is 400 with `-32602`. Who its client is
+(`clientInfo`) the specification recommends and does not require, and
+the reader does not ask for it. A notification is asked for its
+version's header and no other; where it names its method in `Mcp-Method`
+the two are held to each other. `Mcp-Param-` headers are not read: no
+tool here asks for one.
 
-This revision has no `initialize`. One that names `2026-07-28` as its own
-version, in its header and in its `_meta`, is refused as a method the
-revision has not, 404 with `-32601`, and the error names the versions
-that are served (`data.supported`). The specification has no word for
-such a request, and this is the reader's choice: to answer it as the
+Where a request's header says `2026-07-28` and its own words say no
+version at all, two sentences of the specification meet: a request that
+lacks a required field is refused with `-32602`, and one whose header
+does not match its body with `-32020`. The specification does not choose
+between them for a version that is absent, and this is the reader's
+reading: a version that is absent is a field that is missing (`-32602`);
+two versions that differ, or one that is no text, are a mismatch
+(`-32020`); and a request whose words say `2026-07-28` under no header is
+one whose required header is missing (`-32020`).
+
+This revision has no `initialize`. One sent under the header
+`MCP-Protocol-Version: 2026-07-28`, whatever its own words bear, is
+refused as a method the revision has not, 404 with `-32601`, and the
+error names the versions that are served (`data.supported`): a client of
+an earlier revision that sends the new header sends this, and the error
+may be all it can show whoever set it up. The specification has no word
+for such a request, and this is the reader's choice: to answer it as the
 handshake of an earlier revision would be to contradict the version it
-names. `siglake mcp` refuses it with the same error.
+names. `siglake mcp`, which has no header to go by, refuses one whose
+`_meta` names `2026-07-28` with the same error.
 
 The revisions that begin with `initialize` are answered too, a request by
 the revision its `MCP-Protocol-Version` names, and as `2025-03-26` where
@@ -266,9 +286,11 @@ have the same reader, or the same process of it, answer two of its
 requests. `GET`, which those revisions have for a stream the server would
 open, and `DELETE`, which ends a session, are 405. Messages several
 together, which revision `2025-03-26` has a server take, are taken where
-the header names that revision or is not there: eight at the most,
-answered one after another in the order they came, their answers
-together. Each call among them holds its answer until the last is made,
+the header names that revision or is not there, and none of them bears
+in its `_meta` what a request of `2026-07-28` does (its version, or what
+its client can do): eight at the most, answered one after another in the
+order they came, their answers together. Each call among them holds its
+answer until the last is made,
 so such a request needs as many of the answers a reader holds at once
 ([below](#what-a-call-may-take)) as it has calls: a call that finds the
 calls before it in its own request holding them all is told so at once,
@@ -302,8 +324,10 @@ an unknown method, an `Origin` and a notification are the
 specification's. For any other error of the protocol it names no status,
 and the reader's choice is in the table: 200 for an error that answers a
 request, 400 for what is no message. It names 400 with `-32021` for a
-request that needs something its client did not say it can do: the reader
-needs nothing of its client, and never says so.
+request that needs something its client did not say it can do, which is
+not the same as a request that does not say what its client can do at
+all (the `-32602` above): the reader needs nothing of its client, and
+never says `-32021`.
 
 Not judged: `Content-Type` and `Accept`. The specification binds the
 client in what it sends there; the reader reads neither, takes a body as
@@ -335,7 +359,10 @@ the protocol's own words around the SQL.
 
 A call is told that its time is over when a question at `/api/v1/sql`
 is, within a tenth of a second of it, whatever the threads questions are
-answered on are doing: its time is kept where requests are taken.
+answered on are doing: its time is kept where requests are taken. That
+is so of each call of a request that holds several: each is asked, and
+what the reader first says of it is read, where requests are taken, and
+the message after it is begun there.
 
 A call that finds every place taken asks again as `siglake mcp` does,
 twice, each time after the second the reader tells it to wait
@@ -383,8 +410,13 @@ anything, from when it first asks until the last piece of its answer has
 been handed to its connection or the answer is let go of. Not counted:
 what a connection holds of an answer that has been handed to it and is
 not yet sent (up to 0.4 MiB a connection over HTTP/1.1), and the answers
-that ask the reader nothing (`tools/list`, the guide, a refusal), which
-are small. A call beyond the most is told `busy` without the reader
+that ask the reader nothing (`tools/list`, the guide, `ping`, a
+refusal). Those are not always short: an id is said back as it was
+written, so the answer to a request whose id is as long as a body may be
+is as long. Such an answer is held as any reply the reader sends whole
+is, until its connection has taken it, and is no longer than a body may
+be (`--max-question-bytes` and 16 KiB) and the guide after it. A call
+beyond the most is told `busy` without the reader
 being asked: in a question's words, or, on a reader that has no most of
 questions and so turns none away, in words of its own that say what it
 holds no more of. That is 192 MiB of answers at the most where every
@@ -405,8 +437,9 @@ parts at `/api/v1/sql`, and holds an answer no longer. Over HTTP/1.1 its
 connection is then closed. Over HTTP/2 the answer ends short and is
 counted among the connection's untaken replies, for which the connection
 is closed when it carries nothing else or too many of them. The answers
-that ask the reader nothing are not watched so: they are small, are in
-no count, and stay with their connections.
+that ask the reader nothing are not watched so: they are in no count and
+stay with their connections, as a reply sent whole at the reader's other
+addresses does.
 
 **What a call costs.** More than the question it asks: the rows are
 read as JSON and written as JSON twice, about four thousandths of a
@@ -417,15 +450,30 @@ a call are read and its answer made on the threads questions are
 answered on, where the answering goes when the rows begin, and from
 where it is taken back when the question's time is over; and an answer
 goes to its connection in pieces of 64 KiB, one each time the connection
-asks (which over HTTP/1.1 may be twice in a turn of its task). So calls
-do not keep other requests from being taken. Measured on 16 processors
+asks (which over HTTP/1.1 may be twice in a turn of its task). A plan or
+a list of tables longer than 64 KiB goes the same way, though the reader
+sends it whole: it is read, and a plan written out twice, on the threads
+questions are answered on, and is taken back when the time a call has
+unless it says is over, to be read where requests are taken if it has
+not been read by then. So what calls are answered does not keep other
+requests from being taken. Measured on 16 processors
 with the askers on the same machine, each asking for the most bytes as
 fast as it was answered: 64 askers were answered 2,190 calls a second
 with 11.9 processors busy in the reader, where the same question asked
 at `/api/v1/sql` was answered 4,950 times a second with 5.5. Beside the
 calls a request for `/readyz` was answered in 0.7 ms at the median and
 `select 1` in 1.7 ms; beside the questions, in 0.2 ms and 0.6 ms; with
-nothing else asked, in 0.05 ms and 0.16 ms.
+nothing else asked, in 0.05 ms and 0.16 ms. Beside 64 askers each
+calling `explain_query` for a short question whose plan is 1 MiB, about
+2,000 calls a second, they were answered in 0.9 ms and 1.9 ms.
+
+What does keep a request waiting is a long question, here as at the
+reader's other addresses: a request's words are read where requests are
+taken, and on a reader with tokens its SQL is read there for the
+workspaces it names. With 64 askers each sending a question of 1 MiB
+whose plan is as long, `/readyz` was answered in 8 ms at the median
+beside calls of `explain_query`, and in 30 to 40 ms beside the same
+question asked at `/api/v1/explain` (measured the same way).
 
 ### What to watch
 

@@ -415,7 +415,7 @@ whoever it answers a question, and a call of a tool is what it would be
 at the reader's own addresses: one that reads rows is one of its
 questions ([mcp.md](mcp.md#over-http-from-the-reader-itself)). It does so
 unless it is told not to (`--no-mcp`). On unless told, it costs a reader
-that is never asked there 0.9 MiB of its program (0.7%), ten lines in
+that is never asked there 0.8 MiB of its program (0.6%), ten lines in
 each scrape of `/metrics` and a line when it starts, and lets in no one a
 question does not: who may ask at `/mcp` is who may ask at `/api/v1/sql`.
 A call costs what it asks of the reader and the making of its answer
@@ -828,7 +828,7 @@ For `siglake query`:
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
 | `--no-mcp` | off | Do not answer the Model Context Protocol at `/mcp`: the address is then none of the reader's (404). Unasked, answering it costs its code in the program, ten lines in a scrape and a line at the start; asked, a call that reads rows is a question, and its answer is held whole until it is sent. |
-| `--mcp-origin` | none | An origin whose pages may ask at `/mcp`, as a browser names it; may be given more than once. A request that names another is refused (403), whatever its method, and one that names none, as an agent's client does, is answered. What is no origin (one with a path, or without a scheme) is refused when the reader starts. |
+| `--mcp-origin` | none | An origin whose pages may ask at `/mcp`, as a browser names it; may be given more than once. A request that names another is refused (403), whatever its method, and one that names none, as an agent's client does, is answered. One of `http` or `https` written with its scheme's own port (`:80`, `:443`) is taken without it, as a browser sends it. What is no origin (one with a path, or without a scheme or a host, or with a port that is no number) is refused when the reader starts. |
 | `--mcp-max-rows` | 10,000 | The most rows a call at `/mcp` may ask for; it is answered 100 unless it says. |
 | `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
