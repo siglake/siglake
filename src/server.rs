@@ -1443,10 +1443,18 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     // What of the log was not replayed, to be said: torn ends, the files
     // that held nothing whole and were deleted, and, file by file, damage.
     let (mut torn, mut emptied) = ((0u64, 0u64), 0u64);
+    // And the two ends a loss of power leaves, each in words of its own.
+    let (mut unwritten, mut lengthened) = ((0u64, 0u64), (0u64, 0u64));
     for path in &left {
         let read = crate::wal::read_back(path, shape, at_damage)?;
         if read.torn > 0 {
             torn = (torn.0 + 1, torn.1 + read.torn);
+        }
+        if read.unwritten > 0 {
+            unwritten = (unwritten.0 + 1, unwritten.1 + read.unwritten);
+        }
+        if read.lengthened > 0 {
+            lengthened = (lengthened.0 + 1, lengthened.1 + read.lengthened);
         }
         if let Some(damage) = &read.damage {
             // Said where it is found, and counted for as long as the
@@ -1470,10 +1478,24 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
         sender.send(segment);
     }
     eprintln!("replayed {segments} wal segments ({rows} rows, {} MiB) in {:.2} s", bytes >> 20, started.elapsed().as_secs_f64());
+    // A server told --wal-sync none answers before it writes: said with each.
+    const UNSYNCED: &str = "Where the log is synced (--wal-sync data, the default) nothing in them was acknowledged; a server told --wal-sync none answers a request before it is written to the log, and what a kill or a loss of power kept from the log may have been acknowledged";
     if torn.0 > 0 {
         eprintln!(
-            "{} wal segments ended torn, as a server stopped in the middle of a write leaves them: the {} bytes after their last whole request were not replayed. Where the log is synced (--wal-sync data, the default) nothing in them was acknowledged; a server told --wal-sync none acknowledges before it syncs, and what a loss of power cut short may have been",
+            "{} wal segments ended torn, as a server stopped in the middle of a write leaves them: the {} bytes after their last whole request were not replayed. {UNSYNCED}",
             torn.0, torn.1
+        );
+    }
+    if unwritten.0 > 0 {
+        eprintln!(
+            "{} wal segments ended in bytes their file system never wrote, as a loss of power in the middle of a write leaves them: the {} bytes at their ends lie in blocks it had set aside and not written, are no part of what the server wrote, and were not replayed. {UNSYNCED}",
+            unwritten.0, unwritten.1
+        );
+    }
+    if lengthened.0 > 0 {
+        eprintln!(
+            "{} wal segments ended in a length without its bytes, as a loss of power leaves them where the file system had taken a file's new length and not yet written the bytes: the {} bytes after their last whole request are nothing to the file's end, inside one block of the file system, and were not replayed. {UNSYNCED}",
+            lengthened.0, lengthened.1
         );
     }
     if emptied > 0 {

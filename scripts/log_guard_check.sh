@@ -53,6 +53,18 @@
 #              the start that goes on says that request is larger than any
 #              a server takes, where it could have asked the machine for
 #              the bytes and ended.
+#   what a loss of power leaves at a file's end, each on a copy that ends
+#   whole after its fourth request (100 rows), for a server told
+#   `--wal-stop-at-damage`, which is to start, read the 100 rows back and
+#   keep nothing:
+#     unwritten   blocks are set aside at the file's end and never written
+#                 (`fallocate`: the directory's file system must be one
+#                 that does that, and says so when asked): the start says
+#                 one segment ended in bytes its file system never wrote,
+#                 and one in a length without its bytes, which is the rest
+#                 of the block the fourth request ends in.
+#     lengthened  the file is nine bytes longer, of nothing: the start says
+#                 one segment ended in a length without its bytes, nine.
 #
 # The line appended to /data/results/log-guard-check.jsonl has "same" true
 # when everything was as written. Its directory, /data/log-guard-<label>,
@@ -86,7 +98,7 @@ SECOND_SAID=false; grep -q "another server holds the log in $W/wal (process $FIR
 python3 "$HERE/log_guard_check.py" send "$A" 10 20 30 40 50 > "$W/send.log" 2>&1
 SENT_RC=$?
 kill -9 $FIRST; wait $FIRST 2> /dev/null
-for copy in torn nothing flipped hole last alone within says; do cp -r "$W/wal" "$W/$copy"; done
+for copy in torn nothing flipped hole last alone within says unwritten lengthened; do cp -r "$W/wal" "$W/$copy"; done
 serve "$A" "$W/wal" > "$W/after.log" 2>&1 &
 AFTER=$!
 AFTER_READY=false; ready "$A" $AFTER && AFTER_READY=true
@@ -157,9 +169,26 @@ WITHIN_KEPT="$(find "$W/within/damaged" -type f 2> /dev/null | wc -l)"
 python3 "$HERE/log_guard_check.py" says "$(segment "$W/says")" 1
 SAYS="$(damaged says)"
 
-python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$LAST" "$ALONE" "$WITHIN" "${WITHIN_ROWS:-}" "$WITHIN_SAID" "$WITHIN_KEPT" "$SAYS" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
+# --- what a loss of power leaves at a file's end -------------------------------
+ended() {  # <copy> <words of a line>...: a server told to stop at damage on that copy; prints what was found as JSON
+  local copy="$1" start rows said=true kept words; shift
+  start="$(start_on "$copy" --wal-stop-at-damage)"; rows="$(rows_of "$W/$copy.log")"
+  for words in "$@"; do grep -q "^1 wal segments ended in $words" "$W/$copy.log" || said=false; done
+  kept="$(find "$W/$copy/damaged" -type f 2> /dev/null | wc -l)"
+  echo "{\"start_told_to_stop\":\"$start\",\"rows_read_back\":${rows:-null},\"said\":$said,\"files_kept\":$kept}"
+}
+FILE="$(segment "$W/unwritten")"
+python3 "$HERE/log_guard_check.py" cut "$FILE" 4 0
+SET_ASIDE=false; fallocate -o "$(stat -c %s "$FILE")" -l 8192 "$FILE" 2> "$W/unwritten.fallocate" && SET_ASIDE=true
+UNWRITTEN="$(ended unwritten "bytes their file system never wrote" "a length without its bytes")"
+FILE="$(segment "$W/lengthened")"
+python3 "$HERE/log_guard_check.py" cut "$FILE" 4 0
+truncate -s +9 "$FILE"
+LENGTHENED="$(ended lengthened "a length without its bytes, .*: the 9 bytes after")"
+
+python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$LAST" "$ALONE" "$WITHIN" "${WITHIN_ROWS:-}" "$WITHIN_SAID" "$WITHIN_KEPT" "$SAYS" "$SET_ASIDE" "$UNWRITTEN" "$LENGTHENED" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
 import json, sys, time
-(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, last, alone, within, within_rows, within_said, within_kept, says, program) = sys.argv[1:]
+(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, last, alone, within, within_rows, within_said, within_kept, says, set_aside, unwritten, lengthened, program) = sys.argv[1:]
 yes = lambda said: said == "true"
 num = lambda said: int(said) if said else None
 flipped, hole, last, alone, says = json.loads(flipped), json.loads(hole), json.loads(last), json.loads(alone), json.loads(says)
@@ -181,6 +210,7 @@ out = {
     "flipped": flipped, "hole": hole, "flipped_in_the_last": last, "flipped_in_a_file_of_one": alone,
     "cut_short_holding_a_request": {"start_told_to_stop": within, "rows_read_back": num(within_rows), "said_torn": yes(within_said), "files_kept": int(within_kept)},
     "found_and_says_more_than_a_server_takes": says,
+    "never_written_at_the_end": dict(json.loads(unwritten), blocks_set_aside=yes(set_aside)), "a_length_without_its_bytes": json.loads(lengthened),
 }
 out["same"] = (out["second_server"]["exit"] not in (0, 124) and out["second_server"]["said_who_holds_it"] and out["requests_taken_beside_it"]
     and out["after_a_kill"] == {"started": True, "rows_read_back": 150}
@@ -188,7 +218,9 @@ out["same"] = (out["second_server"]["exit"] not in (0, 124) and out["second_serv
     and out["nothing_whole"] == {"start": "ready", "said": True, "files_left": 0}
     and as_written(flipped, 120) and as_written(hole, 60) and as_written(last, 100) and as_written(alone, 0)
     and out["cut_short_holding_a_request"] == {"start_told_to_stop": "ready", "rows_read_back": 30, "said_torn": True, "files_kept": 0}
-    and as_written(says, 130) and says["said_larger_than_a_server_takes"])
+    and as_written(says, 130) and says["said_larger_than_a_server_takes"]
+    and out["never_written_at_the_end"] == {"start_told_to_stop": "ready", "rows_read_back": 100, "said": True, "files_kept": 0, "blocks_set_aside": True}
+    and out["a_length_without_its_bytes"] == {"start_told_to_stop": "ready", "rows_read_back": 100, "said": True, "files_kept": 0})
 print(json.dumps(out))
 PY
 tail -n 1 "$R/log-guard-check.jsonl"

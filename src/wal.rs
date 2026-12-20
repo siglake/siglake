@@ -1372,6 +1372,190 @@ impl std::fmt::Display for Damaged {
 
 impl std::error::Error for Damaged {}
 
+/// Where the bytes a file system wrote of a file end: the offset from
+/// which every byte to the file's end lies in extents it never wrote
+/// (marked unwritten), or in none. The file's length, `len`, where it has
+/// no such bytes. `Err` says why the file system could not be asked.
+///
+/// A file comes to end so by a loss of power in the middle of a write, on
+/// a file system that sets blocks aside for a file, and gives the file its
+/// new length, before the bytes are on the disk: the blocks are the
+/// file's, marked as never written, and read as nothing. ext4 does so as
+/// its defaults have it. Such bytes are no part of what the server wrote,
+/// and a start reads the file as if it ended before them ([`read_back`]).
+///
+/// What that rests on: a sync of a file returns only once its extents are
+/// marked written on the disk, with their bytes, so a request that was
+/// acknowledged under a synced log (`--wal-sync data`) lies in no extent
+/// marked unwritten. A server told `--wal-sync none` has no such claim, as
+/// it has none of any kind: it answers a request before the request is
+/// written to the log at all, and a kill or a loss of power takes what it
+/// had not written by then, acknowledged or not.
+///
+/// The file is synced as it is asked (`FIEMAP_FLAG_SYNC`; a start has
+/// synced every file it reads before this as well, [`left`]). Until a
+/// file's pages are written an extent may be marked unwritten while its
+/// bytes wait in memory, and those read as the bytes they are.
+///
+/// It is asked with `FS_IOC_FIEMAP`, which is Linux's, and which not every
+/// file system answers: NFS, a FUSE mount and tmpfs do not. Where it
+/// cannot be asked nothing is taken as never written, and a file is read
+/// as its bytes are.
+#[cfg(target_os = "linux")]
+fn written_until(file: &File, len: u64) -> std::result::Result<u64, String> {
+    use std::os::fd::AsRawFd;
+    // As linux/fs.h and linux/fiemap.h have them.
+    const FS_IOC_FIEMAP: u64 = 0xC020_660B;
+    const FIEMAP_FLAG_SYNC: u32 = 0x1;
+    const FIEMAP_EXTENT_LAST: u32 = 0x1;
+    const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
+    const EXTENTS: usize = 32;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        reserved64: [u64; 2],
+        flags: u32,
+        reserved: [u32; 3],
+    }
+    #[repr(C)]
+    struct Map {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped: u32,
+        count: u32,
+        reserved: u32,
+        extents: [Extent; EXTENTS],
+    }
+    const _: () = assert!(std::mem::size_of::<Extent>() == 56 && std::mem::size_of::<Map>() == 32 + 56 * EXTENTS);
+    // The end of the last extent that was written, and where to ask from.
+    let (mut until, mut start) = (0u64, 0u64);
+    loop {
+        let mut map = Map { start, length: u64::MAX - start, flags: FIEMAP_FLAG_SYNC, mapped: 0, count: EXTENTS as u32, reserved: 0, extents: [Extent::default(); EXTENTS] };
+        // SAFETY: `map` is a `struct fiemap` with room after it for the
+        // `count` extents it says it has, which is what the call fills
+        // and all it writes to; the descriptor is that of an open file.
+        if unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &mut map as *mut Map) } != 0 {
+            return Err(format!("FIEMAP: {}", std::io::Error::last_os_error()));
+        }
+        let extents = &map.extents[..(map.mapped as usize).min(EXTENTS)];
+        for extent in extents {
+            if extent.flags & FIEMAP_EXTENT_UNWRITTEN == 0 {
+                until = until.max(extent.logical.saturating_add(extent.length));
+            }
+        }
+        match extents.last() {
+            Some(last) if last.flags & FIEMAP_EXTENT_LAST == 0 => {
+                let next = last.logical.saturating_add(last.length);
+                if next <= start {
+                    return Err("FIEMAP: the extents it gives do not go on".to_string());
+                }
+                start = next;
+            }
+            _ => return Ok(until.min(len)),
+        }
+    }
+}
+
+/// [`written_until`] where there is no asking: nothing is taken as never
+/// written.
+#[cfg(not(target_os = "linux"))]
+fn written_until(_file: &File, _len: u64) -> std::result::Result<u64, String> {
+    Err("this system has no FIEMAP to ask with".to_string())
+}
+
+/// Files whose file system does not say what it wrote of them, for the
+/// tests of a start on one that cannot be asked.
+#[cfg(test)]
+pub(crate) static NOT_SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Where the file at `path`, read as `found`, ends as far as its file
+/// system wrote it ([`written_until`]), or why that is not known. Not on
+/// the file system's word alone: bytes it never wrote read as nothing, and
+/// where what it calls never written reads as anything else it is taken
+/// not to have said.
+fn written_of(file: &File, path: &Path, found: &[u8]) -> std::result::Result<usize, String> {
+    #[cfg(test)]
+    if NOT_SAID.lock().expect("the files not said of").iter().any(|file| file == path) {
+        return Err("made not to say".to_string());
+    }
+    let _ = path;
+    let ends = written_until(file, found.len() as u64)? as usize;
+    if found[ends..].iter().any(|&byte| byte != 0) {
+        return Err(format!("it says the {} bytes from byte {ends} were never written, and they do not read as nothing", found.len() - ends));
+    }
+    Ok(ends)
+}
+
+/// The size of a block of the file system `file` is on, as the file
+/// system gives it, and never more than 4,096 bytes: the fragment size of
+/// `statvfs`, or its block size where it gives no fragment size. Some
+/// file systems give there the size they like to be read and written in
+/// (NFS, a megabyte) and not that of a block; and the bytes of a file
+/// reach a disk a page at a time, which is 4,096 bytes on the machines
+/// this runs on. A smaller figure only narrows what
+/// [`length_without_bytes`] takes for a torn end, a larger one would widen
+/// it: so 4,096 at the most. `None` where the file system does not say.
+fn block_of(file: &File) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `of` is a statvfs for the call to fill, read only when the
+    // call says it did; the descriptor is that of an open file.
+    let mut of: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut of) } != 0 {
+        return None;
+    }
+    let size = if of.f_frsize > 0 { of.f_frsize as u64 } else { of.f_bsize as u64 };
+    (size > 0).then(|| size.min(4096) as usize)
+}
+
+/// Whether the bytes of `data` from `from` to its end are a length without
+/// its bytes: what a loss of power leaves where a file system had put the
+/// file's new length on the disk and not yet the bytes the length was for.
+/// They are that where all of this holds:
+///
+/// - a whole request ends at `from`, the last of `frames`, and `from` is
+///   not the first byte of a block of the file system, so the block holds
+///   bytes of the file that were written before;
+/// - every byte from there to the end is nothing;
+/// - and they lie wholly inside that one block (`block` bytes).
+///
+/// What a torn end looks like is the file system's doing. xfs gives a file
+/// its new length only once the write is done, and leaves none of these.
+/// ext4 gives it at the write itself where an append ends inside a block
+/// that is allocated and written already (`ext4_da_do_write_end` and
+/// `ext4_da_should_update_i_disksize` in fs/ext4/inode.c, as read at
+/// Linux 6.18): the length goes to the disk with the next commit of the
+/// journal, which the sync of any other file brings on, and this file's
+/// page is written later. Between the two the block's tail reads as the
+/// nothing it was first written with. An append that needs a new block
+/// gets its length when the block is set aside, and is told by the
+/// file system itself ([`written_until`]).
+///
+/// It is asked of every file system, since it rests on nothing of ext4's:
+/// a sync of a file returns only once its pages are written, so nothing
+/// acknowledged under a synced log lies in bytes that never were,
+/// whichever way a file system came to give the length first. A run of
+/// nothing that begins at a block's first byte is not this: a whole block
+/// that was never written is told by the file system where it can be
+/// asked, and where it cannot, a block of nothing stays damage. That
+/// keeps a block or a sector that a disk gave back as nothing from
+/// reading as a loss of power.
+///
+/// What it gives up: a disk that loses a write it had said was done,
+/// where that write filled out a block already partly written, leaves
+/// just this, and the requests in it were acknowledged. Nothing in the
+/// file's end tells the two apart.
+fn length_without_bytes(data: &[u8], from: usize, frames: &[Frame], block: Option<usize>) -> bool {
+    let Some(block) = block else { return false };
+    frames.last().is_some_and(|last| last.body.end + last.key.map_or(0, |key| key.len()) == from)
+        && from % block != 0
+        && data.len() <= (from / block + 1) * block
+        && data[from..].iter().all(|&byte| byte == 0)
+}
+
 /// What a start read back of one segment's file.
 pub struct ReadBack {
     /// The segment to replay, if the file held a whole request.
@@ -1380,6 +1564,15 @@ pub struct ReadBack {
     /// what a server stopped in the middle of a write leaves. Where the log
     /// is synced they were never acknowledged.
     pub torn: u64,
+    /// The bytes at the file's end that its file system never wrote
+    /// ([`written_until`]): what a loss of power in the middle of a write
+    /// leaves, and no part of what the server wrote.
+    pub unwritten: u64,
+    /// The bytes of a length without its bytes ([`length_without_bytes`]):
+    /// nothing, from the file's last whole request to its end, where a
+    /// loss of power came after the file's new length was on the disk and
+    /// before its bytes were.
+    pub lengthened: u64,
     /// What of the file is damage, was left out, and the start went on
     /// without: the file is kept as it was found ([`keep_damaged`]).
     pub damage: Option<Damage>,
@@ -1390,8 +1583,11 @@ pub struct ReadBack {
 /// Read back one segment file an earlier run left, for replaying it: one at
 /// a time, so a long log is never in memory whole.
 ///
-/// The file is read through ([`through`]). A torn end, a request cut short
-/// at the file's end, is left out and counted. Damage is another matter:
+/// The file is read as far as its file system wrote it ([`written_until`]:
+/// bytes at its end that were never written are counted and are none of
+/// the file's), and read through ([`through`]). A torn end is left out and
+/// counted: a request cut short at the file's end, or a length without its
+/// bytes ([`length_without_bytes`]). Damage is another matter:
 /// bytes that are no frame with a whole frame after them, bytes at the
 /// file's end that are no frame cut short, or a frame whole by its
 /// checksum that does not read back as a request. No stop of the server
@@ -1421,8 +1617,25 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
             at.root.join(DAMAGED_DIR).display()
         )
     };
-    let data = Bytes::from(std::fs::read(path).with_context(|| format!("read {}", path.display()))?);
+    let mut file = File::open(path).with_context(|| format!("read {}", path.display()))?;
+    let mut found = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut found).with_context(|| format!("read {}", path.display()))?;
+    let found = Bytes::from(found);
+    // The bytes at the file's end that its file system never wrote are no
+    // part of it: the file is read as ending before them.
+    let (data, not_said) = match written_of(&file, path, &found) {
+        Ok(ends) => (found.slice(..ends), None),
+        Err(why) => (found.clone(), Some(why)),
+    };
+    let unwritten = (found.len() - data.len()) as u64;
     let read = through(&data, at.most.logged);
+    // Nor is a length without its bytes damage: the end no stop leaves,
+    // where it is that.
+    let lengthened = match read.amiss {
+        Some(from) if !read.unsure && read.damaged.is_empty() && length_without_bytes(&data, from, &read.frames, block_of(&file)) => (data.len() - from) as u64,
+        _ => 0,
+    };
+    let amiss_at = if lengthened > 0 { None } else { read.amiss };
     let gap = |gap: &std::ops::Range<usize>| format!("the {} bytes from byte {} are no whole request, and a whole request lies after them, at byte {}", gap.len(), gap.start, gap.end);
     // An end that no stop of the server leaves.
     let amiss = |from: usize| {
@@ -1432,6 +1645,9 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
         )
     };
     const AMISS_IS: &str = "Either the machine lost power while they were written, and where the log is synced nothing in them was acknowledged; or they are damage, and a request in them may have been: the file does not say which";
+    // Where the file system could not be asked, an end it never wrote is
+    // not told from damage: said with the damage.
+    let not_asked = not_said.as_ref().map(|why| format!("the file system could not be asked which bytes of the file it wrote ({why}), so bytes it never wrote, as a loss of power leaves them at a file's end, are not told from damage here"));
     // The place from which the file was not looked through to its end.
     let unlooked = if read.unsure { read.torn.or(read.amiss) } else { None };
     if at.stop {
@@ -1454,8 +1670,9 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
             ))
             .into());
         }
-        if let Some(from) = read.amiss {
-            return Err(Damaged(format!("the log is damaged in {}: {}. {AMISS_IS}. {}", path.display(), amiss(from), go_on())).into());
+        if let Some(from) = amiss_at {
+            let not_asked = not_asked.as_ref().map(|said| format!(" And {said}.")).unwrap_or_default();
+            return Err(Damaged(format!("the log is damaged in {}: {}. {AMISS_IS}.{not_asked} {}", path.display(), amiss(from), go_on())).into());
         }
     }
     let mut what: Vec<String> = read.damaged.iter().map(gap).collect();
@@ -1488,10 +1705,11 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
             data.len() - from
         ));
         left_out += (data.len() - from) as u64;
-    } else if let Some(from) = read.amiss {
+    } else if let Some(from) = amiss_at {
         what.push(format!(
-            "{} (the machine lost power while they were written, and where the log is synced nothing in them was acknowledged; or they are damage)",
-            amiss(from)
+            "{} (the machine lost power while they were written, and where the log is synced nothing in them was acknowledged; or they are damage{})",
+            amiss(from),
+            not_asked.as_ref().map(|said| format!("; {said}")).unwrap_or_default()
         ));
         left_out += (data.len() - from) as u64;
     }
@@ -1506,10 +1724,10 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
         // deleted here. Not a damaged one that could not be kept, which
         // would be gone with nobody having seen it.
         let deleted = !damage.as_ref().is_some_and(|damage| damage.stays) && std::fs::remove_file(path).is_ok();
-        return Ok(ReadBack { segment: None, torn, damage, deleted });
+        return Ok(ReadBack { segment: None, torn, unwritten, lengthened, damage, deleted });
     }
-    let segment = Segment { payloads, from: Vec::new(), keys, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None, synced: None };
-    Ok(ReadBack { segment: Some(segment), torn, damage, deleted: false })
+    let segment = Segment { payloads, from: Vec::new(), keys, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: found.len() as u64, permit: None, synced: None };
+    Ok(ReadBack { segment: Some(segment), torn, unwritten, lengthened, damage, deleted: false })
 }
 
 /// Files whose reading back fails, for the tests of a start that cannot
@@ -1935,8 +2153,10 @@ mod tests {
         // written, which read as nothing; bytes that are no header; and a
         // request all of whose bytes are there and whose checksum does not
         // hold. A server that is stopped leaves a request cut short and
-        // nothing else.
-        let tails: [(&str, Vec<u8>); 5] = [("nothing", vec![0u8; 5000]), ("four of nothing", vec![0u8; 4]), ("ones", vec![0xff; 300]), ("text", text), ("spoiled", spoiled)];
+        // nothing else. (Nothing to the file's end inside the block the
+        // request before it ends in is another matter, and has a test of
+        // its own: a length without its bytes.)
+        let tails: [(&str, Vec<u8>); 5] = [("nothing", vec![0u8; 5000]), ("four of nothing and a byte", vec![0, 0, 0, 0, 7]), ("ones", vec![0xff; 300]), ("text", text), ("spoiled", spoiled)];
         for (what, tail) in &tails {
             for before in [&fa[..], &[][..]] {
                 let whole = [before, &tail[..]].concat();
@@ -2735,6 +2955,181 @@ mod tests {
         let (short, pairs) = made(42 * (small.len() + FRAME_HEADER));
         let read = read_through(&short);
         assert_eq!((pairs, read.frames.len(), read.unsure), (40, 40, false));
+    }
+
+    /// A frame of exactly `len` bytes that reads back as a request of
+    /// three rows: the request, and a field no reader knows to fill it out.
+    fn filling(len: usize) -> Vec<u8> {
+        let mut body = request(3).to_vec();
+        // The field's tag, its length in one byte or in two, and its bytes.
+        let room = len - FRAME_HEADER - body.len();
+        put_bytes(&mut body, 15, &vec![0u8; if room - 2 < 128 { room - 2 } else { room - 3 }]);
+        let frame = frame_of(&body, Encoding::Identity, None);
+        assert_eq!(frame.len(), len);
+        frame
+    }
+
+    /// The name of the file system `dir` is on, as far as this knows names.
+    #[cfg(target_os = "linux")]
+    fn file_system_of(dir: &Path) -> String {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a C string, and `of` is a statfs for the call
+        // to fill, read only when the call says it did.
+        let mut of: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(path.as_ptr(), &mut of) } != 0 {
+            return "a file system that does not say what it is".to_string();
+        }
+        match of.f_type as u64 & 0xffff_ffff {
+            0xef53 => "ext4, or ext2 or ext3".to_string(),
+            0x5846_5342 => "xfs".to_string(),
+            0x0102_1994 => "tmpfs".to_string(),
+            0x9123_683e => "btrfs".to_string(),
+            0x794c_7630 => "overlayfs".to_string(),
+            0x6969 => "nfs".to_string(),
+            other => format!("a file system of type {other:#x}"),
+        }
+    }
+
+    /// A directory whose file system sets blocks aside for a file without
+    /// writing them, and says which it never wrote: the one named in
+    /// `SIGLAKE_TEST_EXTENTS_DIR`, the directory for temporary files, the
+    /// one this program is in, or the one it was started in, whichever is
+    /// first on such a file system. None of them being so is a failure and
+    /// not a test passed over: what the test ran on is written out, past
+    /// what the test harness keeps of a test that passes.
+    #[cfg(target_os = "linux")]
+    fn where_extents_are_said() -> PathBuf {
+        let named = std::env::var_os("SIGLAKE_TEST_EXTENTS_DIR").map(PathBuf::from);
+        let beside = std::env::current_exe().ok().and_then(|program| program.parent().map(Path::to_path_buf));
+        let mut tried = Vec::new();
+        for dir in [named, Some(std::env::temp_dir()), beside, std::env::current_dir().ok()].into_iter().flatten() {
+            let probe = dir.join(format!("siglake-wal-extents-{}", uuid::Uuid::now_v7().simple()));
+            let says = std::fs::write(&probe, b"").is_ok() && set_aside(&probe, 8192).is_ok() && File::open(&probe).is_ok_and(|file| written_until(&file, 8192) == Ok(0));
+            std::fs::remove_file(&probe).ok();
+            let on = format!("{} ({})", dir.display(), file_system_of(&dir));
+            if says {
+                writeln!(std::io::stderr(), "what a file system never wrote of a file: tested in {on}").ok();
+                return dir;
+            }
+            tried.push(on);
+        }
+        panic!("no directory here is on a file system that sets blocks aside unwritten and says so: tried {}. Name one in SIGLAKE_TEST_EXTENTS_DIR", tried.join(", "));
+    }
+
+    /// Give the file at `path` `more` bytes at its end that its file
+    /// system sets aside and does not write.
+    #[cfg(target_os = "linux")]
+    fn set_aside(path: &Path, more: u64) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        let len = file.metadata()?.len();
+        // SAFETY: the descriptor is that of an open file.
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, len as libc::off_t, more as libc::off_t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        file.sync_all()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bytes_a_file_system_never_wrote_at_a_files_end_are_no_part_of_the_file() {
+        let shape = crate::batch::Shape::Otel;
+        let root = where_extents_are_said().join(format!("siglake-wal-unwritten-{}", uuid::Uuid::now_v7().simple()));
+        let path = root.join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fa = frame_of(&request(3), Encoding::Identity, Some([7; 16]));
+        let fb = frame_of(&request(5), Encoding::Identity, None);
+        // A request of more than two blocks: its header says so.
+        let long = frame_of(&[0x0a; 9000], Encoding::Identity, None);
+        let put = |bytes: &[u8], more: u64| {
+            std::fs::remove_file(&path).ok();
+            std::fs::write(&path, bytes).unwrap();
+            set_aside(&path, more).unwrap();
+            std::fs::metadata(&path).unwrap().len()
+        };
+        let rows = |read: &ReadBack| read.segment.as_ref().map(|segment| segment.records);
+        for at in [stopping(&path), going_on(&path)] {
+            // A whole file of it, as a file is whose first write a loss of
+            // power caught: nothing of the server's, and the file goes.
+            put(b"", 494);
+            let read = read_back(&path, shape, &at).unwrap();
+            assert_eq!((rows(&read), read.unwritten, read.lengthened, read.torn, read.damage.is_none(), read.deleted), (None, 494, 0, 0, true, true));
+            // After a whole request and the beginning of one whose length
+            // the file has: read as ending where the written bytes end, it
+            // is a request cut short.
+            let len = put(&[&fa[..], &long[..3000]].concat(), long.len() as u64 - 3000 + 100);
+            assert!(len > (fa.len() + long.len()) as u64);
+            let read = read_back(&path, shape, &at).unwrap();
+            assert_eq!((rows(&read), read.unwritten, read.lengthened, read.torn, read.damage.is_none()), (Some(3), len - 4096, 0, 4096 - fa.len() as u64, true));
+            // After whole requests that end with a block.
+            put(&[&fa[..], &filling(4096 - fa.len())[..]].concat(), 5000);
+            let read = read_back(&path, shape, &at).unwrap();
+            assert_eq!((rows(&read), read.unwritten, read.lengthened, read.torn, read.damage.is_none()), (Some(6), 5000, 0, 0, true));
+            // After whole requests that end inside a block, whose tail was
+            // written with nothing in it: a length without its bytes to the
+            // block's end, and from there what was never written.
+            let len = put(&[&fa[..], &fb[..]].concat(), 8192);
+            let read = read_back(&path, shape, &at).unwrap();
+            assert_eq!((rows(&read), read.unwritten, read.lengthened, read.torn, read.damage.is_none()), (Some(8), len - 4096, (4096 - fa.len() - fb.len()) as u64, 0, true));
+            assert!(!root.join(DAMAGED_DIR).exists());
+        }
+        // Where the file system does not say, the same bytes are what they
+        // read as: an end no stop leaves, and the start says it could not ask.
+        put(&[&fa[..], &filling(4096 - fa.len())[..]].concat(), 5000);
+        NOT_SAID.lock().unwrap().push(path.clone());
+        let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start told to stop"));
+        assert!(err.contains("the log is damaged in") && err.contains("And the file system could not be asked which bytes of the file it wrote (made not to say)"), "{err}");
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        let damage = read.damage.as_ref().expect("damage");
+        assert_eq!((rows(&read), read.unwritten, damage.bytes), (Some(6), 0, 5000));
+        assert!(damage.what[0].contains("; the file system could not be asked which bytes of the file it wrote (made not to say)"), "{:?}", damage.what);
+        NOT_SAID.lock().unwrap().retain(|file| file != &path);
+        std::fs::remove_dir_all(root.join(DAMAGED_DIR)).unwrap();
+        // And a block of nothing that was written is damage, whoever is asked.
+        std::fs::remove_file(&path).ok();
+        std::fs::write(&path, [&fa[..], &filling(4096 - fa.len())[..], &[0u8; 4096][..]].concat()).unwrap();
+        let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start told to stop"));
+        assert!(err.contains("the log is damaged in") && !err.contains("could not be asked"), "{err}");
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((rows(&read), read.unwritten, read.lengthened, read.damage.as_ref().map(|damage| damage.bytes)), (Some(6), 0, 0, Some(4096)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_length_without_its_bytes_is_a_torn_end_and_no_other_end_of_nothing_is() {
+        let shape = crate::batch::Shape::Otel;
+        let fa = frame_of(&request(3), Encoding::Identity, Some([7; 16]));
+        let fb = frame_of(&request(5), Encoding::Identity, None);
+        let whole = [&fa[..], &fb[..]].concat();
+        // Nothing from the last whole request to the file's end, inside the
+        // block the request ends in: nine bytes of it, and as many as the
+        // block has left.
+        for nothing in [9, 4096 - whole.len()] {
+            let (dir, path) = file_of("lengthened", &[&whole, &vec![0u8; nothing]]);
+            for at in [stopping(&path), going_on(&path)] {
+                let read = read_back(&path, shape, &at).unwrap();
+                assert_eq!((read.segment.map(|segment| segment.records), read.lengthened, read.torn, read.damage.is_none()), (Some(8), nothing as u64, 0, true), "{nothing}");
+            }
+            assert!(!dir.join(DAMAGED_DIR).exists());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // What is not that, and is damage as any end no stop leaves.
+        let ends: [(&str, Vec<u8>); 5] = [
+            ("nothing from a block's first byte", [&filling(4096)[..], &[0u8; 100][..]].concat()),
+            ("nothing that runs into the next block", [&whole[..], &vec![0u8; 4096 - whole.len() + 1][..]].concat()),
+            ("nothing, and a byte that is something before the end", [&whole[..], &[0u8; 100][..], &[1u8][..], &[0u8; 10][..]].concat()),
+            ("the beginning of a request, and nothing where the rest of it would be", [&whole[..], &fb[..FRAME_HEADER + 20], &vec![0u8; fb.len() - FRAME_HEADER - 20 + 30][..]].concat()),
+            ("nothing, with no request before it", vec![0u8; 100]),
+        ];
+        for (what, data) in ends {
+            let (dir, path) = file_of("not-lengthened", &[&data]);
+            let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().unwrap_or_else(|| panic!("{what}: a start told to stop")));
+            assert!(err.contains("the log is damaged in"), "{what}: {err}");
+            let read = read_back(&path, shape, &going_on(&path)).unwrap();
+            assert_eq!((read.lengthened, read.damage.is_some()), (0, true), "{what}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
