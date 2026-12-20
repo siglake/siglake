@@ -2064,14 +2064,22 @@ length without its bytes. A start reads all three as torn ends, says
 each, and stops for none.
 
 A file system that can show a file blocks it never wrote, after a loss
-of power, is unfit for the log: ext4 mounted `data=writeback` is one.
-What such blocks hold is what was there before, and where that is a
-file of a log that was deleted, the table's own or another table's, a
+of power, is unfit for the log's disk, and ext4 mounted `data=writeback`
+is one by its own account. The kernel's guide to ext4
+(`Documentation/admin-guide/ext4.rst` in its source) says of that mount
+that data "may be written into the main file system after its metadata
+has been committed to the journal", that a crash and recovery "can cause
+incorrect data to appear in files which were written shortly before the
+crash", and that it "can potentially leave stale data exposed in
+recently written files". On a log's disk what is stale is mostly a file
+of a log that was deleted, the table's own or another table's, and a
 start can find whole requests in it and replay them: rows a second time,
 or in a table they were never sent to, with damage said. Nothing in a
-request says which file it was written to. ext4 as `mkfs` and `mount`
-give it (`data=ordered`) and XFS show a file no such blocks, and those
-two are what was measured.
+request says which file it was written to. What we measured is ext4 as
+`mkfs` and `mount` give it, which is `data=ordered`, and XFS: at the
+3,597 points below no start said damage and no table had a row twice or
+one it was not sent, which bytes of another file at a file's end would
+have shown. No more is claimed of either than those points.
 
 Which bytes a file system never wrote only the file system can say, and
 not every one does. The start asks with `FIEMAP`, on Linux. ext4 and XFS
@@ -2213,21 +2221,21 @@ left of the file, and each such place costs a checksum over half of what
 is left, on average. For a request cut short after R bytes that comes to
 about R^3 / (3 x 2^48) bytes summed: 1.3 MiB at 10 MiB, 340 MiB at 64 MiB
 and 2.7 GiB at 128 MiB, against a bound of 1,088 MiB at 64 MiB and
-2,112 MiB at 128 MiB for a file that holds nothing else. Measured on three stretches of such bytes at each
-length, on one core of an arm64 machine: at 10 MiB between nothing and
-1.5 MiB were summed, in 0.02 s; at 64 MiB 314 to 462 MiB, in 0.12 to
-0.13 s; at 128 MiB the bound was used up in all three, after 0.16 to
-0.18 s. So a server that takes bodies of 10 MiB,
-the default, does not meet it; one told to take bodies of about 100 MiB
-and more (`--max-body-mb`, `--max-grpc-message-mb`) can, where it is
-killed in the middle of writing such a request: the start then says
-that the file was not looked through to its end and that those bytes may
-be damage, keeps the file, and stops if it was told to stop at damage,
-with no acknowledged row lost. What the looking misses: a plain request
-that begins with a field no export request has, and a zstd request that
-begins with a skippable frame, are read where they follow a whole
-request and are not found after damage. They are then part of what is
-left out, and said so.
+2,112 MiB at 128 MiB for a file that holds nothing else. Measured on
+three stretches of such bytes at each length, on one core of an arm64
+machine: at 10 MiB between nothing and 1.5 MiB were summed, in 0.02 s;
+at 64 MiB 314 to 462 MiB, in 0.12 to 0.13 s; at 128 MiB the bound was
+used up in all three, after 0.16 to 0.19 s. So a server that takes
+bodies of 10 MiB, the default, does not meet it; one told to take bodies
+of about 100 MiB and more (`--max-body-mb`, `--max-grpc-message-mb`)
+can, where it is killed in the middle of writing such a request: the
+start then says that the file was not looked through to its end and that
+those bytes may be damage, keeps the file, and stops if it was told to
+stop at damage, with no acknowledged row lost. What the looking misses:
+a plain request that begins with a field no export request has, and a
+zstd request that begins with a skippable frame, are read where they
+follow a whole request and are not found after damage. They are then
+part of what is left out, and said so.
 
 The log of a table that requests name is read the same way, at a start
 and where the table's log is read later, because the catalog was away when
