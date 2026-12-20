@@ -516,7 +516,9 @@ pub(crate) struct Gone {
 /// What the reader counts of the waits for memory on its way back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Waited {
-    /// Replies that waited for what their question held to be given back.
+    /// Replies that waited for what their question held to be given back,
+    /// and questions begun again for a table that moved on that waited so
+    /// for what their reading before held: one for each such wait.
     pub replies: u64,
     /// The seconds they waited together.
     pub seconds: f64,
@@ -631,6 +633,20 @@ impl Mine {
     /// begins again. Nothing waits for an asker who has gone: there is no
     /// reply to hold, and no wait is counted.
     pub(crate) async fn back(&self, no_later: Option<tokio::time::Instant>) {
+        self.wait(Wait::Reply, no_later).await;
+    }
+
+    /// The same wait, before the question is begun again for a table that
+    /// moved on: for what the reading that is not kept holds. It has no
+    /// end of its own but [`BACK_WITHIN`]: it is within the question's
+    /// time where the question has one, and ends with it, the question
+    /// then being out of time. It is counted with the replies' waits
+    /// ([`Waited::replies`]), and the log says which of the two it was.
+    pub(crate) async fn back_before_again(&self) {
+        self.wait(Wait::Again, None).await;
+    }
+
+    async fn wait(&self, of: Wait, no_later: Option<tokio::time::Instant>) {
         self.own.let_go();
         if self.own.held() == 0 || self.waited.load(Relaxed) || left() {
             return;
@@ -663,10 +679,31 @@ impl Mine {
             return;
         }
         let (waited, held) = (first.elapsed().as_secs_f64(), self.own.held() >> 20);
-        match its_time {
-            false if self.own.late() => eprintln!("the reply to a question waited {waited:.1} s for the {held} MiB of memory the question holds still, and waits no longer: the question's tasks have not ended"),
-            false => {}
-            true => no_later_than_its_time(waited, held),
+        match (its_time, of) {
+            (false, _) if self.own.late() => eprintln!("{}", of.no_longer(waited, held)),
+            (true, Wait::Reply) => no_later_than_its_time(waited, held),
+            _ => {}
+        }
+    }
+}
+
+/// Which wait for what a question holds it is: the wait of the reply that
+/// says why the question has no answer, or the wait before the question
+/// is begun again for a table that moved on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wait {
+    Reply,
+    Again,
+}
+
+impl Wait {
+    /// What the log says of a wait that was as long as one may be.
+    fn no_longer(self, waited: f64, held: usize) -> String {
+        match self {
+            Wait::Reply => format!("the reply to a question waited {waited:.1} s for the {held} MiB of memory the question holds still, and waits no longer: the question's tasks have not ended"),
+            Wait::Again => {
+                format!("a question begun again for a table that moved on waited {waited:.1} s before it began again, for the {held} MiB of memory its reading before holds still, and waits no longer: that reading's tasks have not ended")
+            }
         }
     }
 }
@@ -1194,6 +1231,162 @@ mod tests {
         assert_eq!((gone.held(), all.reserved()), (0, 0));
         // Work of no request has no one to let go of it.
         assert!(!left());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_before_a_question_is_begun_again_is_counted_with_the_replies_and_said_as_itself() {
+        let (all, gone, env) = counted_over();
+        let seconds = std::time::Duration::from_secs;
+        // A reading that is not kept, and a task of it that ends two seconds on with what it holds.
+        let before = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&before, "step");
+        step.try_grow(600).expect("within the most");
+        let ending = tokio::spawn(async move {
+            tokio::time::sleep(seconds(2)).await;
+            drop(step);
+        });
+        let began = tokio::time::Instant::now();
+        before.back_before_again().await;
+        ending.await.unwrap();
+        let waited = gone.waited();
+        assert_eq!((began.elapsed().as_secs(), before.own().held(), waited.replies, waited.not_back), (2, 0, 1, 0));
+        drop(before);
+        // One whose task does not end is waited for as long as a reply waits and no longer, and is one that
+        // was not back.
+        let stuck = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&stuck, "step");
+        step.try_grow(600).expect("within the most");
+        let began = tokio::time::Instant::now();
+        stuck.back_before_again().await;
+        let waited = gone.waited();
+        assert_eq!((began.elapsed().as_secs(), waited.replies, waited.not_back), (BACK_WITHIN.as_secs(), 2, 1));
+        drop(step);
+        // The log says which wait it was.
+        let (reply, again) = (Wait::Reply.no_longer(30.0, 4), Wait::Again.no_longer(30.0, 4));
+        assert!(reply.starts_with("the reply to a question waited 30.0 s for the 4 MiB"), "{reply}");
+        assert!(again.starts_with("a question begun again for a table that moved on waited 30.0 s before it began again, for the 4 MiB") && !again.contains("reply"), "{again}");
+    }
+
+    /// What a step of a plan does with a batch that comes to it after the
+    /// reader has let go of its question, as DataFusion 56.0.0 has it. A
+    /// question let go of is refused whatever it asks for, and a step that
+    /// may write to a disk answers a refusal by writing: so on a reader
+    /// with no most, the only one whose questions have a disk, a step
+    /// writes after the let-go, until the question's tasks have ended. A
+    /// sort writes what it holds and is then refused; a repartition writes
+    /// each batch it is refused room for and hands it on from the disk.
+    /// With no disk, as on a reader with a most, nothing is written, and
+    /// each ends with the error of a write that cannot be made.
+    #[tokio::test]
+    async fn a_step_that_may_write_to_a_disk_writes_what_it_is_refused_room_for_after_the_reader_let_go() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+        use datafusion::execution::memory_pool::UnboundedMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+        use datafusion::physical_expr::expressions::col;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::repartition::RepartitionExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+        use datafusion::physical_plan::{ExecutionPlan, Partitioning};
+        use futures::StreamExt;
+
+        /// Batches handed on as the test gives them, and how often the
+        /// step that reads them has asked for one.
+        #[derive(Debug)]
+        struct Fed {
+            schema: SchemaRef,
+            batches: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<RecordBatch>>>,
+            asked: Arc<AtomicUsize>,
+        }
+        impl PartitionStream for Fed {
+            fn schema(&self) -> &SchemaRef {
+                &self.schema
+            }
+            fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+                let batches = self.batches.lock().unwrap().take().expect("read once");
+                let handed = futures::stream::unfold((batches, self.asked.clone()), |(mut batches, asked)| async move {
+                    asked.fetch_add(1, Relaxed);
+                    let batch = batches.recv().await?;
+                    Some((Ok::<_, DataFusionError>(batch), (batches, asked)))
+                });
+                Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), handed))
+            }
+        }
+        // 2 MiB of numbers to a batch, in no order.
+        const ROWS: usize = 1 << 18;
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = |from: i64| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from_iter_values((0..ROWS as i64).map(|n| (n * 7919 + from) % 1_000_003)))]).unwrap();
+        for (disk, sorted) in [(true, true), (true, false), (false, true), (false, false)] {
+            let env = match disk {
+                true => RuntimeEnvBuilder::new().build().unwrap(),
+                false => RuntimeEnvBuilder::new().with_disk_manager_builder(DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled)).build().unwrap(),
+            };
+            let all: Arc<dyn MemoryPool> = Arc::new(Watched::over(Arc::new(UnboundedMemoryPool::default())));
+            let mine = Mine::of(all.clone(), &env, Arc::default());
+            let (feed, batches) = tokio::sync::mpsc::unbounded_channel();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let fed: Arc<dyn PartitionStream> = Arc::new(Fed { schema: schema.clone(), batches: std::sync::Mutex::new(Some(batches)), asked: asked.clone() });
+            let read: Arc<dyn ExecutionPlan> = Arc::new(StreamingTableExec::try_new(schema.clone(), vec![fed], None, Vec::<LexOrdering>::new(), false, None).unwrap());
+            let n = col("n", &schema).unwrap();
+            let (step, parts): (Arc<dyn ExecutionPlan>, usize) = match sorted {
+                true => (Arc::new(SortExec::new(LexOrdering::new([PhysicalSortExpr::new_default(n)]).unwrap(), read)), 1),
+                false => (Arc::new(RepartitionExec::try_new(read, Partitioning::Hash(vec![n], 2)).unwrap()), 2),
+            };
+            let task = Arc::new(TaskContext::default().with_runtime(mine.env()));
+            let reading: Vec<_> = (0..parts)
+                .map(|part| {
+                    let mut rows = step.execute(part, task.clone()).unwrap();
+                    tokio::spawn(async move {
+                        let mut read = 0;
+                        while let Some(batch) = rows.next().await {
+                            read += batch?.num_rows();
+                        }
+                        Ok::<usize, DataFusionError>(read)
+                    })
+                })
+                .collect();
+            let written = |step: &Arc<dyn ExecutionPlan>| step.metrics().map_or((0, 0), |metrics| (metrics.spill_count().unwrap_or(0), metrics.spilled_rows().unwrap_or(0)));
+            // The step has its first batch in hand when it asks for the next: nothing is written for it.
+            feed.send(batch(0)).unwrap();
+            let since = std::time::Instant::now();
+            while asked.load(Relaxed) < 2 {
+                assert!(since.elapsed() < std::time::Duration::from_secs(20), "disk {disk}, sorted {sorted}: the step asked for {} batches", asked.load(Relaxed));
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(written(&step), (0, 0), "disk {disk}, sorted {sorted}: written before the reader let go");
+            // The reader lets go of the question, and one more batch comes to the step.
+            mine.own().let_go();
+            feed.send(batch(1)).unwrap();
+            drop(feed);
+            let mut read = Vec::new();
+            for reading in reading {
+                read.push(reading.await.unwrap());
+            }
+            let (files, rows) = written(&step);
+            let what = format!("disk {disk}, sorted {sorted}: {files} files of {rows} rows written after the reader let go, and what was read of each part: {read:?}");
+            eprintln!("{what}");
+            match (disk, sorted) {
+                // A sort writes what it held, the first batch, and is refused room for the one that came.
+                (true, true) => assert!(files == 1 && rows == ROWS && read[0].is_err(), "{what}"),
+                // A repartition writes what it is refused room for, the batch that came, a file for each part
+                // it hands on to, and the rows are read back from there: none is lost.
+                (true, false) => assert!(files == 2 && rows == ROWS && read.iter().map(|read| *read.as_ref().unwrap_or(&0)).sum::<usize>() == 2 * ROWS, "{what}"),
+                // With no disk nothing is written, and the step ends with a refusal.
+                (false, _) => assert!((files, rows) == (0, 0) && read.iter().any(|read| read.is_err()), "{what}"),
+            }
+            drop((step, task));
+            // What the step's own tasks held is given back as they are ended.
+            let since = std::time::Instant::now();
+            while mine.own().held() > 0 && since.elapsed() < std::time::Duration::from_secs(20) {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(mine.own().held(), 0, "disk {disk}, sorted {sorted}");
+        }
     }
 
     #[test]

@@ -1074,14 +1074,14 @@ pub(crate) mod tests {
         // the reader has let go of it: the first reading's after `long`, and
         // any begun after the look that finds the table moved on after
         // `short`. The look says so once the first reading holds its MiB.
-        let moved = |engine: &std::sync::Arc<Engine>| -> tokio::task::JoinHandle<anyhow::Result<bool>> {
+        let moved = |engine: &std::sync::Arc<Engine>, then: Duration| -> tokio::task::JoinHandle<anyhow::Result<bool>> {
             *engine.held_after.lock().unwrap() = Some((HELD, long));
             let engine = engine.clone();
             tokio::spawn(async move {
                 while engine.questions_memory() < HELD {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                *engine.held_after.lock().unwrap() = Some((HELD, short));
+                *engine.held_after.lock().unwrap() = Some((HELD, then));
                 Ok(true)
             })
         };
@@ -1092,7 +1092,7 @@ pub(crate) mod tests {
         // Sent as its rows are read, the reading in hand is the second: begun
         // when the first's MiB was back, with a count of its own that the
         // reader has not let go of and that holds its own MiB and no more.
-        table.look_with(moved(&engine));
+        table.look_with(moved(&engine, short));
         let began = Instant::now();
         let mut rows = engine.rows_within(sql, Within::default()).await.unwrap();
         let held = (rows.mine.own().held(), rows.mine.own().was_let_go(), engine.questions_memory(), engine.questions_memory_returning());
@@ -1108,20 +1108,22 @@ pub(crate) mod tests {
 
         // Answered whole: when the answer is given the first reading's MiB
         // is back, and the second's is on its way, which no answer waits for.
-        table.look_with(moved(&engine));
+        // The second's is held until the test has looked, and no longer: no clock decides what the look finds.
+        table.look_with(moved(&engine, Duration::from_secs(3600)));
         let answer = engine.run_within(sql, Within::default()).await.unwrap();
         assert_eq!(answer.stats["answered_again"], 1, "{}", answer.stats);
         let held = (engine.questions_memory(), engine.questions_memory_returning());
         if held != (HELD, HELD) {
             wrong.push(format!("answered whole: {held:?} held and on its way back when the answer is given"));
         }
+        engine.held_no_longer.notify_one();
         nothing_held(&engine).await;
 
         // A question that fails, each time it is read: when its asker is
         // told, nothing is held of either reading. The first's would be,
         // for longer than the second's, had it not been waited for.
         let failing = "select 10 / count(*) as n from mine";
-        table.look_with(moved(&engine));
+        table.look_with(moved(&engine, short));
         let failed = engine.run_within(failing, Within::default()).await;
         assert!(matches!(failed, Err(Unanswered::Question(_))), "{:?}", failed.map(|answer| answer.stats));
         let held = (engine.questions_memory(), engine.questions_memory_returning());
@@ -1129,7 +1131,7 @@ pub(crate) mod tests {
             wrong.push(format!("failed whole: {held:?} held and on its way back when its asker is told"));
         }
         nothing_held(&engine).await;
-        table.look_with(moved(&engine));
+        table.look_with(moved(&engine, short));
         let mut rows = engine.rows_within(failing, Within::default()).await.unwrap();
         let failed = rows.next().await;
         assert!(matches!(failed, Some(Err(Unanswered::Question(_)))), "{:?}", failed.map(|rows| rows.map(|rows| rows.num_rows())));
@@ -1146,6 +1148,72 @@ pub(crate) mod tests {
             wrong.push(format!("the waits: {waited:?}"));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+        *engine.held_after.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The wait before a question is begun again is of the question's own
+    /// time: where the reading before has not given back what it held by
+    /// then, the wait ends with that time and the question is out of time.
+    /// With time enough the question is begun again when that is back, and
+    /// answered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wait_before_a_question_is_begun_again_is_within_the_questions_own_time() {
+        use std::time::{Duration, Instant};
+        const HELD: usize = 1 << 20;
+        let dir = scratch("again-in-time");
+        let told = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;
+        let engine = std::sync::Arc::new(Engine::with_catalog(&[("mine".to_string(), told)], &Options::default(), None).unwrap());
+        assert!(count(&engine, "mine").await.unwrap().contains(r#""n":0"#));
+        let table = engine.tables().remove(0).1;
+        assert!(!table.unsettled() && !table.settle().await.unwrap());
+        // The first reading holds a MiB that its tasks give back `after` the
+        // reader has let go of it, or when the test says so. A reading begun
+        // after the look that finds the table moved on holds nothing so.
+        let moved = |engine: &std::sync::Arc<Engine>, after: Duration| -> tokio::task::JoinHandle<anyhow::Result<bool>> {
+            *engine.held_after.lock().unwrap() = Some((HELD, after));
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                while engine.questions_memory() < HELD {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                *engine.held_after.lock().unwrap() = None;
+                Ok(true)
+            })
+        };
+        let sql = "select count(*) as n from mine";
+        for whole in [true, false] {
+            // Not given back before the question's time is over. The time is one in which the wait has
+            // begun: on a machine too busy for that, a longer one is taken.
+            let mut time = Duration::from_secs(1);
+            loop {
+                table.look_with(moved(&engine, Duration::from_secs(3600)));
+                let (began, before) = (Instant::now(), engine.memory_waited());
+                let within = Within { time: Some(time), ..Within::default() };
+                let told = if whole { engine.run_within(sql, within).await.err() } else { engine.rows_within(sql, within).await.err() };
+                assert!(matches!(told, Some(Unanswered::Time(_))) && began.elapsed() >= time, "whole {whole}: {told:?} after {:?}", began.elapsed());
+                let waited = engine.memory_waited();
+                // The reading's task ends when the test says so, and nothing is held.
+                engine.held_no_longer.notify_one();
+                let since = Instant::now();
+                while (engine.questions_memory(), engine.questions_memory_returning()) != (0, 0) {
+                    assert!(since.elapsed() < Duration::from_secs(20), "whole {whole}: {} bytes are held still", engine.questions_memory());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // One wait was begun, and it ended with the question's time: it was not as long as a wait may be.
+                if (waited.replies, waited.not_back) == (before.replies + 1, before.not_back) {
+                    break;
+                }
+                assert!(time < Duration::from_secs(16) && waited.replies == before.replies, "whole {whole}: {before:?} before and {waited:?} after a question of {time:?}");
+                time *= 4;
+            }
+        }
+        // With time enough: begun again when what the reading before held is back, and answered.
+        let after = Duration::from_millis(300);
+        table.look_with(moved(&engine, after));
+        let began = Instant::now();
+        let answer = engine.run_within(sql, Within { time: Some(Duration::from_secs(60)), ..Within::default() }).await.unwrap();
+        assert!(answer.stats["answered_again"] == 1 && began.elapsed() >= after, "{} after {:?}", answer.stats, began.elapsed());
         *engine.held_after.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }

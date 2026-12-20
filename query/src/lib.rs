@@ -888,6 +888,10 @@ pub struct Engine {
     /// slow to end.
     #[cfg(test)]
     pub(crate) held_after: std::sync::Mutex<Option<(usize, Duration)>>,
+    /// For the same: told so, one task that holds a question's bytes so
+    /// gives them back without waiting any longer.
+    #[cfg(test)]
+    pub(crate) held_no_longer: Arc<tokio::sync::Notify>,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -1108,7 +1112,7 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Default::default(), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default() })
+        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Default::default(), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default(), #[cfg(test)] held_no_longer: Default::default() })
     }
 
     /// Let go of what is held of index files and footers until it is within
@@ -1795,12 +1799,15 @@ impl Engine {
             if let Some((bytes, after)) = held_after {
                 let step = datafusion::execution::memory_pool::MemoryConsumer::new("a task that is slow to end").register(&mine.env().memory_pool);
                 step.grow(bytes);
-                let own = mine.own();
+                let (own, no_longer) = (mine.own(), self.held_no_longer.clone());
                 tokio::spawn(async move {
                     while !own.was_let_go() {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
-                    tokio::time::sleep(after).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(after) => {}
+                        () = no_longer.notified() => {}
+                    }
                     drop(step);
                 });
             }
@@ -1904,8 +1911,11 @@ impl Engine {
             // ended. Were it not waited for, it could be what the reading
             // begun now is refused for, and it would be held still when
             // the reply is sent, which waits for the last reading's only.
-            // Within the question's time, as all of this is.
-            mine.back(None).await;
+            // Within the question's time, as all of this is: where that
+            // reading has not given back what it held by then, the wait
+            // ends with the question's time, and the question is out of
+            // time.
+            mine.back_before_again().await;
             *mine = self.mine();
         };
         Ok(Answer { batches, columns, truncated, stats: self.stats(&begun) })
@@ -1954,7 +1964,7 @@ impl Engine {
                 begun.again += 1;
                 // With a count of its own, once what the reading before
                 // held is back, as in [`Engine::answer`].
-                mine.back(None).await;
+                mine.back_before_again().await;
                 mine = self.mine();
             };
             let stream = datafusion::physical_plan::execute_stream(plan, task).map_err(Unanswered::of)?;
