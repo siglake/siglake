@@ -9,21 +9,25 @@
   reader's and a header with a token, and installs nothing. The tools,
   their schemas, the guide and what a model is told are `siglake mcp`'s,
   by the same code, and a test holds the two to the same bytes in both
-  eras of the protocol. A call of a tool is the question it would be at
-  the reader's own address with the caller's token: held to the token's
-  workspaces, the reader's places, its time and its memory, and counted as
-  one. The token is asked for before a request's body is read. Revision
-  `2026-07-28` and the revisions that begin with `initialize` are
-  answered, with nothing kept between requests and nothing streamed; a
-  call is ended by closing its connection. A request that names an
-  `Origin` the reader was not told of is refused. As many answers may be
-  on their way as the reader answers questions at once. It is on unless
-  the reader is started with `--no-mcp`; `--mcp-origin`, `--mcp-max-rows`
-  and `--mcp-max-bytes` say the rest, and `/metrics` counts the requests
-  under names that are the reader's own. There is no OAuth.
-  The reader's program is 0.6 MiB larger for it (0.4%). It has been
-  asked by curl over HTTP/1.1 and HTTP/2 in both eras and by the official
-  Python SDK's client (`mcp` 2.3.0) in each of its modes.
+  eras of the protocol. A call of a tool is the request it would be at
+  the reader's own addresses with the caller's token, held to the token's
+  workspaces: one that reads rows (`query_sql`, `describe_table`) is a
+  question, with a question's place, time and memory, counted as one and
+  told that its time is over when a question is; a plan and the list of
+  tables take no place, as at their own addresses. The token is asked
+  for before a request's body is read. Revision `2026-07-28` and the
+  revisions that begin with `initialize` are answered, with nothing kept
+  between requests and nothing streamed; a call is ended by closing its
+  connection. A request that names an `Origin` the reader was not told of
+  is refused, whatever its method. As many answers may be held for their
+  askers as the reader answers questions at once, each its rows two to
+  three times over, and one that is not taken is let go of. It is on
+  unless the reader is started with `--no-mcp`; `--mcp-origin`,
+  `--mcp-max-rows` and `--mcp-max-bytes` say the rest, and `/metrics`
+  counts the requests under names that are the reader's own. There is no
+  OAuth. The reader's program is 0.9 MiB larger for it (0.7%). It has
+  been asked by curl over HTTP/1.1 and HTTP/2 in both eras and by the
+  official Python SDK's client (`mcp` 2.3.0) in each of its modes.
   [docs/mcp.md](docs/mcp.md#over-http-from-the-reader-itself) has the
   whole of it.
 

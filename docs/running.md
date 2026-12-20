@@ -411,13 +411,15 @@ acknowledged.
 
 An agent's host asks the same reader at `POST /mcp`: the reader answers
 the Model Context Protocol itself, with the tools `siglake mcp` has, to
-whoever it answers a question, and a call of a tool is one of its
+whoever it answers a question, and a call of a tool is what it would be
+at the reader's own addresses: one that reads rows is one of its
 questions ([mcp.md](mcp.md#over-http-from-the-reader-itself)). It does so
 unless it is told not to (`--no-mcp`). On unless told, it costs a reader
-that is never asked there 0.6 MiB of its program and nothing else, and
-lets in no one a question does not: who may ask at `/mcp` is who may ask
-at `/api/v1/sql`. A call costs the question it asks and the making of
-its answer ([mcp.md](mcp.md#what-a-call-may-take) has the figures).
+that is never asked there 0.9 MiB of its program (0.7%), ten lines in
+each scrape of `/metrics` and a line when it starts, and lets in no one a
+question does not: who may ask at `/mcp` is who may ask at `/api/v1/sql`.
+A call costs what it asks of the reader and the making of its answer
+([mcp.md](mcp.md#what-a-call-may-take) has the figures).
 
 ## Tokens
 
@@ -825,10 +827,10 @@ For `siglake query`:
 | `--max-seconds` | 300 | The longest a question may run (504). It is told within a tenth of a second of being over, whatever the question is doing, and the question is ended: how soon its processors are given back is under "What a question may take" in [sql-endpoint.md](sql-endpoint.md). |
 | `--max-rows` | 100,000 | The most rows of an answer sent whole; a longer one is cut and says so. An answer sent as its rows are read (lines of JSON, an Arrow stream, CSV, a Parquet file) is not cut. |
 | `--max-question-bytes` | 1 MiB | The longest question (413). |
-| `--no-mcp` | off | Do not answer the Model Context Protocol at `/mcp`: the address is then none of the reader's (404). Answering it costs nothing until it is asked; asked, a call is a question, and its answer is held whole until it is sent. |
-| `--mcp-origin` | none | An origin whose pages may ask at `/mcp`, as a browser names it; may be given more than once. A request that names another is refused (403), and one that names none, as an agent's client does, is answered. |
+| `--no-mcp` | off | Do not answer the Model Context Protocol at `/mcp`: the address is then none of the reader's (404). Unasked, answering it costs its code in the program, ten lines in a scrape and a line at the start; asked, a call that reads rows is a question, and its answer is held whole until it is sent. |
+| `--mcp-origin` | none | An origin whose pages may ask at `/mcp`, as a browser names it; may be given more than once. A request that names another is refused (403), whatever its method, and one that names none, as an agent's client does, is answered. What is no origin (one with a path, or without a scheme) is refused when the reader starts. |
 | `--mcp-max-rows` | 10,000 | The most rows a call at `/mcp` may ask for; it is answered 100 unless it says. |
-| `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent, about twice its rows. |
+| `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits. 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
@@ -903,8 +905,8 @@ does not take a reader out for one asker's question.
   `siglake_query_mcp_requests` by era, method and outcome,
   `siglake_query_mcp_refused` by why, and
   `siglake_query_mcp_answers_on_their_way` beside its `_limit`
-  ([mcp.md](mcp.md#what-to-watch)). The calls are questions, and are in
-  the counts below.
+  ([mcp.md](mcp.md#what-to-watch)). The calls that read rows are
+  questions, and are in the counts below.
 - **Query**: `siglake_query_questions_under_way`, and beside it
   `siglake_query_questions_out_of_time`, `_out_of_memory`, `_refused` and
   `_failed`, `siglake_query_questions_memory_bytes`, and the histogram
