@@ -74,7 +74,9 @@ pub fn inflate(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, I
 /// stream of the body's length can grow to (1032 times its length, and no
 /// further); the room a zstd frame's header asks for is asked of the
 /// allocator in a way that can be refused, and is touched only as far as
-/// the frame decompresses.
+/// the frame decompresses; and a zstd frame that says nothing of its size
+/// grows piece by piece, each asked for in the same way
+/// ([`unzstd_stream_back`]).
 pub fn inflate_back(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, InflateError> {
     match encoding {
         Encoding::Identity => {
@@ -104,7 +106,7 @@ pub fn inflate_back(encoding: Encoding, body: Bytes, limit: usize) -> Result<Byt
         Encoding::Zstd => {
             let size = match zstd::zstd_safe::get_frame_content_size(&body) {
                 Ok(Some(size)) => usize::try_from(size).map_err(|_| InflateError::TooLarge)?,
-                _ => return unzstd_stream(&body, limit),
+                _ => return unzstd_stream_back(&body, limit),
             };
             if size > limit {
                 return Err(InflateError::TooLarge);
@@ -131,6 +133,35 @@ fn unzstd_stream(body: &[u8], limit: usize) -> Result<Bytes, InflateError> {
     let n = decoder.take(limit as u64 + 1).read_to_end(&mut out).map_err(|_| InflateError::Corrupt)?;
     if n > limit {
         return Err(InflateError::TooLarge);
+    }
+    Ok(Bytes::from(out))
+}
+
+/// [`unzstd_stream`] for a body read back from a file: what it grows by is
+/// asked of the allocator in a way that can be refused, piece by piece as
+/// the frame decompresses, so a frame that says nothing of its size and
+/// holds more than there is memory for is an error and not the end of the
+/// process.
+fn unzstd_stream_back(body: &[u8], limit: usize) -> Result<Bytes, InflateError> {
+    use std::io::Read;
+    let mut decoder = zstd::stream::read::Decoder::new(body).map_err(|_| InflateError::Corrupt)?;
+    let window_log = (limit.max(1).next_power_of_two().trailing_zeros()).clamp(10, 27);
+    decoder.window_log_max(window_log).map_err(|_| InflateError::Corrupt)?;
+    let mut out: Vec<u8> = Vec::new();
+    let mut piece = vec![0u8; 64 << 10];
+    loop {
+        let n = match decoder.read(&mut piece) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(InflateError::Corrupt),
+        };
+        if n > limit - out.len() {
+            return Err(InflateError::TooLarge);
+        }
+        // Twice what it holds at the most, as a vector grows: asked, not taken.
+        out.try_reserve(n).map_err(|_| InflateError::TooLarge)?;
+        out.extend_from_slice(&piece[..n]);
     }
     Ok(Bytes::from(out))
 }
@@ -198,5 +229,10 @@ mod tests {
         assert_eq!(inflate(Encoding::Zstd, wire.clone(), raw.len()).unwrap(), raw);
         assert_eq!(inflate(Encoding::Zstd, wire.clone(), raw.len() - 1), Err(InflateError::TooLarge));
         assert_eq!(inflate(Encoding::Zstd, wire.slice(..wire.len() / 2), raw.len()), Err(InflateError::Corrupt));
+        // And read back from a file, where what it grows by can be refused: the same.
+        assert_eq!(inflate_back(Encoding::Zstd, wire.clone(), raw.len()).unwrap(), raw);
+        assert_eq!(inflate_back(Encoding::Zstd, wire.clone(), usize::MAX >> 1).unwrap(), raw);
+        assert_eq!(inflate_back(Encoding::Zstd, wire.clone(), raw.len() - 1), Err(InflateError::TooLarge));
+        assert_eq!(inflate_back(Encoding::Zstd, wire.slice(..wire.len() / 2), raw.len()), Err(InflateError::Corrupt));
     }
 }

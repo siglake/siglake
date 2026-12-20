@@ -825,6 +825,14 @@ pub struct Most {
     /// The most rows a request has. What a row takes of a server's memory
     /// is not bounded by the bytes of its request.
     pub rows: u64,
+    /// The most the requests found in one file hold together,
+    /// decompressed: what a server lets the requests of a file come to
+    /// before it begins another (`--segment-mb`), and one request more.
+    /// Their rows together are held to those of two requests
+    /// ([`Most::rows_together`]), as a server begins another file at the
+    /// rows of one. What a server wrote into a file is bounded so by the
+    /// server; what is found in a file is bounded by nothing but this.
+    pub together: usize,
 }
 
 impl Most {
@@ -839,18 +847,21 @@ impl Most {
 
     /// Of a server told `body` bytes for a body as it arrives, `inflated`
     /// for one decompressed, `message` for a gRPC message, either way,
-    /// and `rows` rows a request.
-    pub fn of(body: usize, inflated: usize, message: usize, rows: u64) -> Most {
-        Most {
-            logged: body.max(message).max(Self::WRITTEN_DOWN),
-            inflated: inflated.max(body).max(message).max(Self::WRITTEN_DOWN),
-            rows: rows.max(Self::ROWS_WRITTEN_DOWN),
-        }
+    /// `rows` rows a request, and `segment` bytes for the requests of one
+    /// file.
+    pub fn of(body: usize, inflated: usize, message: usize, rows: u64, segment: usize) -> Most {
+        let inflated = inflated.max(body).max(message).max(Self::WRITTEN_DOWN);
+        Most { logged: body.max(message).max(Self::WRITTEN_DOWN), inflated, rows: rows.max(Self::ROWS_WRITTEN_DOWN), together: inflated.saturating_add(segment) }
     }
 
     /// Of a server told nothing more than is written down.
     pub fn written_down() -> Most {
-        Most::of(0, 0, 0, 0)
+        Most::of(0, 0, 0, 0, 0)
+    }
+
+    /// The most rows the requests found in one file have together.
+    pub fn rows_together(&self) -> u64 {
+        self.rows.saturating_mul(2)
     }
 }
 
@@ -951,8 +962,11 @@ fn begins_as(encoding: Encoding, body: &[u8]) -> bool {
 /// comparisons and builds nothing ([`said_at`]); `summed` counts the bytes
 /// a checksum was made of, the frame found among them once. A place that
 /// says a body longer than `logged`, the longest a server logs, is none.
-fn next_whole(data: &[u8], from: usize, logged: usize, work: &mut u64, summed: &mut u64) -> Result<Option<(usize, Frame, usize)>, ()> {
-    for at in from..data.len() {
+/// A frame is looked for where it begins before `written`, as far as the
+/// file system wrote the file, and is whole or not by all the bytes of
+/// `data` it speaks of ([`through`]).
+fn next_whole(data: &[u8], written: usize, from: usize, logged: usize, work: &mut u64, summed: &mut u64) -> Result<Option<(usize, Frame, usize)>, ()> {
+    for at in from..written {
         let Said::Within { encoding, body, whole, crc, keyed } = said_at(data, at) else { continue };
         if body.len() > logged || !begins_as(encoding, &data[body.clone()]) {
             continue;
@@ -977,6 +991,13 @@ struct Through {
     frames: Vec<Frame>,
     /// Bytes that are no frame with a whole frame after them: damage.
     damaged: Vec<std::ops::Range<usize>>,
+    /// The first of [`Through::damaged`] begins where, with every frame
+    /// before it following on the one before, a header says a frame that
+    /// would end past the file's end. Damage to a frame's length leaves
+    /// that, with the frames after it; and so does a server stopped in
+    /// the middle of writing a frame whose body holds what reads as a
+    /// whole frame, which the body's sender can bring about.
+    reaches: bool,
     /// Where a frame cut short begins that the file ends in: a torn end,
     /// which is what a server stopped in the middle of a write leaves.
     /// Where every frame before it follows on the one before, from the
@@ -996,16 +1017,21 @@ struct Through {
     /// The bytes a checksum was made of in reading it: each whole frame's
     /// once, and those of the places looked at after bytes that are none.
     summed: u64,
+    /// Where the file is read as ending: where its file system wrote it
+    /// to, or where a whole frame that begins before that ends.
+    ends: usize,
 }
 
-/// Read `data`, a segment's file, through.
+/// Read `data`, a segment's file, through. `written` is how far its file
+/// system wrote it ([`written_of`]), all of it where that is not known:
+/// the bytes after that read as nothing and were never written.
 ///
 /// A server appends to a file and syncs it before it acknowledges, one
 /// round of appends at a time, so everything acknowledged lies before the
 /// last round written. What a server that is stopped in the middle of a
 /// write leaves is at the file's end and is a frame cut short: a header
 /// that is not all there, or one whose frame would end past the end of
-/// the file. That is a torn end, and nothing whole lies after it.
+/// the file. That is a torn end, where nothing whole lies after it.
 ///
 /// Everything else that is no whole frame is another matter. Bytes with a
 /// whole frame after them: a frame is written after the one before it, so
@@ -1019,41 +1045,61 @@ struct Through {
 /// while they were written. The two cannot be told apart from the file,
 /// and the first may have been acknowledged: both are damage here.
 ///
+/// A header that says a frame ending past the file's end is looked past
+/// as other bytes are that are no frame, byte by byte ([`next_whole`]).
+/// One bit changed in a frame's length makes such a header of it, at any
+/// frame of a file, and the frames after it were acknowledged: a start
+/// that took the header for the file's torn end would leave them out and
+/// say nothing. So where a whole frame lies after such a header the bytes
+/// between are damage ([`Through::reaches`]), and where none does it is
+/// the torn end.
+///
 /// Whose bytes are looked into. A frame's body is its sender's bytes: a
 /// request sent plain that does not compress is logged as it was sent,
-/// and one its sender compressed as the sender compressed it. So where
-/// every frame so far follows on the one before, and the next header says
-/// a frame that ends past the file's end, that is the frame the server
-/// was writing when it stopped, and nothing is looked for in what it
-/// claims: what is there is one sender's bytes, which may hold what
-/// passes for a frame, checksum and all. Only where the file has bytes
-/// that are no frame's, which no sender can bring about, is a whole frame
-/// looked for after them, byte by byte ([`next_whole`]); and every frame
-/// from there on, however it was reached, is one that was found
-/// ([`Frame::found`]), read back under the bounds a server holds a sender
-/// to and not under the trust its own writing has.
+/// and one its sender compressed as the sender compressed it. So the
+/// frame a server was writing when it stopped may hold what passes for a
+/// frame, checksum and all, if its sender put it there, and that reads
+/// here as damage does: the file does not say which it is. What bounds
+/// the harm is that every frame after bytes that are none, however it was
+/// reached, is one that was found ([`Frame::found`]), read back under the
+/// bounds a server holds a sender to and not under the trust its own
+/// writing has; and that a sender who brings it about gets a start that
+/// says damage, keeps the file and, told to stop at damage, stops.
 ///
-/// What this does not find: a header changed by damage to say a frame
-/// that ends past the file's end reads as the frame cut short that the
-/// file ends in, and the whole frames after it are not looked for. That
-/// is so at any frame of a file and not only its last. One thing narrows
-/// it: a length greater than any body a server logs (`logged`) is no
-/// header of the server's, and is looked past as other damage is.
-fn through(data: &[u8], logged: usize) -> Through {
+/// Nor is a file ended inside a frame that is whole. A frame may end in
+/// bytes of nothing, and where a file was copied with its blocks of
+/// nothing left out, or lies on a file system that keeps none, the frame's
+/// last bytes read as never written. So a frame is whole or not by all
+/// the bytes it speaks of, those after `written` too, and the file is
+/// read as ending after it ([`Through::ends`]); `written` says only how
+/// what follows the last whole frame is read.
+///
+/// What this does not find: a length changed by damage in the last frame
+/// of a file, or in one after which no frame is whole, reads as the frame
+/// cut short that a file ends in. And a length greater than any body a
+/// server logs (`logged`) is no header of the server's, and no torn end
+/// where nothing whole follows it.
+fn through(data: &[u8], written: usize, logged: usize) -> Through {
     // Sixteen passes over the file and a little: a file of frames costs
     // none of it.
-    through_within(data, logged, 16 * data.len() as u64 + (64 << 20))
+    through_within(data, written, logged, 16 * data.len() as u64 + (64 << 20))
 }
 
 /// [`through`], with `work` bytes at the most summed in vain: in looking
 /// for a whole frame after bytes that are none, and at headers whose
 /// frame's checksum does not hold.
-fn through_within(data: &[u8], logged: usize, mut work: u64) -> Through {
-    let mut read = Through { frames: Vec::new(), damaged: Vec::new(), torn: None, amiss: None, unsure: false, summed: 0 };
+fn through_within(data: &[u8], written: usize, logged: usize, mut work: u64) -> Through {
+    let mut read = Through { frames: Vec::new(), damaged: Vec::new(), reaches: false, torn: None, amiss: None, unsure: false, summed: 0, ends: written };
+    // The file as far as it was written: what follows its last whole
+    // frame is read by this.
+    let wrote = &data[..written];
     let mut pos = 0usize;
     loop {
         // Frame after frame. One that follows bytes that were none is found, as all after it are.
         let followed = loop {
+            if pos >= written {
+                break true;
+            }
             match frame_at(data, pos, &mut work, &mut read.summed) {
                 Ok(Some((frame, end))) => {
                     read.frames.push(Frame { found: !read.damaged.is_empty(), ..frame });
@@ -1063,27 +1109,26 @@ fn through_within(data: &[u8], logged: usize, mut work: u64) -> Through {
                 Err(()) => break false,
             }
         };
-        if pos == data.len() {
+        if pos >= written {
+            // At the end of what was written, or past it with a frame
+            // that is whole by bytes that were not.
+            read.ends = pos;
             return read;
         }
         // A header's length, where four bytes of one are there, and
         // whether it is one no server logs.
-        let said = said_at(data, pos);
-        let longer = data.len() - pos >= 4 && u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize > logged;
+        let said = said_at(wrote, pos);
+        let longer = written - pos >= 4 && u32::from_le_bytes(wrote[pos..pos + 4].try_into().unwrap()) as usize > logged;
         let cut_short = matches!(said, Said::CutShort) && !longer;
         if !followed {
             // More was summed in vain than a file is given, here.
             (read.amiss, read.unsure) = (Some(pos), true);
             return read;
         }
-        if cut_short && read.damaged.is_empty() {
-            // The frame the server was writing: nothing in it is looked for.
-            read.torn = Some(pos);
-            return read;
-        }
-        match next_whole(data, pos + 1, logged, &mut work, &mut read.summed) {
+        match next_whole(data, written, pos + 1, logged, &mut work, &mut read.summed) {
             // Found by its checksum, which is not made a second time.
             Ok(Some((next, frame, end))) => {
+                read.reaches |= cut_short && read.damaged.is_empty();
                 read.damaged.push(pos..next);
                 read.frames.push(frame);
                 pos = end;
@@ -1102,6 +1147,21 @@ fn through_within(data: &[u8], logged: usize, mut work: u64) -> Through {
     }
 }
 
+/// What the requests found in one file hold together, as far as a start
+/// has read them back ([`request_of`]).
+#[derive(Default)]
+struct Together {
+    /// Their bytes, decompressed.
+    bytes: usize,
+    rows: u64,
+    /// One was left out for what they hold together: so are those after it.
+    full: bool,
+}
+
+/// Why a found request is left out for what the found requests of its
+/// file hold together ([`Most::together`]).
+const TOGETHER: &str = "with the requests found before it in this file it holds more than the requests of one file do";
+
 /// The request a whole frame of `data` holds, as a start reads it back:
 /// its payload and how many rows that is, as `shape` counts them. `Err`
 /// says why it does not read back. The frame is whole by its checksum, so
@@ -1113,20 +1173,58 @@ fn through_within(data: &[u8], logged: usize, mut work: u64) -> Through {
 /// ([`RECOVER_LIMIT`]). One that was found after bytes that are none
 /// ([`Frame::found`]) may lie in bytes a sender chose, and is held to what
 /// a server holds a sender to (`most`), in its bytes decompressed and in
-/// its rows: a request no server took is none to replay. Either way what
-/// the bytes say of themselves sizes nothing that cannot be refused
-/// ([`inflate_back`]).
-fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most) -> Result<(Bytes, u64), &'static str> {
-    let limit = if frame.found { most.inflated } else { RECOVER_LIMIT };
-    match inflate_back(frame.encoding, data.slice(frame.body.clone()), limit) {
+/// its rows: a request no server took is none to replay. And the found
+/// requests of one file are held together to what a server lets one file
+/// come to (`held`, [`Most::together`]): a sender's bytes can hold
+/// hundreds of frames that each decompress to the most one request may,
+/// and a start holds every request of a file at once. The first that
+/// would pass that is left out, and every found request after it, read
+/// back or not: the frames of a file are to be asked in their order, with
+/// one `held` for the file. Either way what the bytes say of themselves
+/// sizes nothing that cannot be refused ([`inflate_back`]).
+fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most, held: &mut Together) -> Result<(Bytes, u64), &'static str> {
+    if !frame.found {
+        return match inflate_back(frame.encoding, data.slice(frame.body.clone()), RECOVER_LIMIT) {
+            Ok(payload) => shape.count_rows(&payload).map(|rows| (payload, rows)).map_err(|_| "its rows cannot be counted"),
+            Err(_) => Err("it does not decompress"),
+        };
+    }
+    if held.full {
+        return Err(TOGETHER);
+    }
+    let room = most.together.saturating_sub(held.bytes);
+    match inflate_back(frame.encoding, data.slice(frame.body.clone()), most.inflated.min(room)) {
         Ok(payload) => match shape.count_rows(&payload) {
-            Ok(rows) if frame.found && rows > most.rows => Err("it has more rows than any request a server takes"),
-            Ok(rows) => Ok((payload, rows)),
+            Ok(rows) if rows > most.rows => Err("it has more rows than any request a server takes"),
+            Ok(rows) if held.rows.saturating_add(rows) > most.rows_together() => {
+                held.full = true;
+                Err(TOGETHER)
+            }
+            Ok(rows) => {
+                (held.bytes, held.rows) = (held.bytes + payload.len(), held.rows + rows);
+                Ok((payload, rows))
+            }
             Err(_) => Err("its rows cannot be counted"),
         },
-        Err(crate::wire::InflateError::TooLarge) if frame.found => Err("it is larger than any request a server takes"),
+        // Larger than the room there is left, where that is less than
+        // one request may be.
+        Err(crate::wire::InflateError::TooLarge) if room < most.inflated => {
+            held.full = true;
+            Err(TOGETHER)
+        }
+        Err(crate::wire::InflateError::TooLarge) => Err("it is larger than any request a server takes"),
         Err(_) => Err("it does not decompress"),
     }
+}
+
+/// The file at `path` and its bytes as they read, with how far its file
+/// system wrote it or why that is not known ([`written_of`]).
+fn bytes_of(path: &Path) -> std::io::Result<(File, Bytes, std::result::Result<usize, String>)> {
+    let mut file = File::open(path)?;
+    let mut found = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut found)?;
+    let written = written_of(&file, path, &found);
+    Ok((file, Bytes::from(found), written))
 }
 
 /// The segment files left under `wal_dir` by an earlier run, oldest first
@@ -1174,9 +1272,17 @@ pub fn left(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<Segm
     let mut keys: Vec<Key> = Vec::new();
     for path in &gone {
         // One that cannot be read is let go all the same: its rows are in the table.
-        if let Ok(data) = std::fs::read(path) {
-            let data = Bytes::from(data);
-            keys.extend(through(&data, most.logged).frames.iter().filter(|frame| frame.key.is_some() && request_of(&data, frame, shape, most).is_ok()).filter_map(|frame| frame.key));
+        if let Ok((_, data, written)) = bytes_of(path) {
+            // Read as the start that replayed it read it ([`read_back`]):
+            // the same frames, in their order, under the same bounds.
+            let mut held = Together::default();
+            for frame in through(&data, written.unwrap_or(data.len()), most.logged).frames {
+                // One that was followed and has no key says nothing here,
+                // and is not decompressed to be asked.
+                if (frame.key.is_some() || frame.found) && request_of(&data, &frame, shape, most, &mut held).is_ok() {
+                    keys.extend(frame.key);
+                }
+            }
         }
     }
     crate::seen::keep(&gone, &keys)?;
@@ -1586,17 +1692,23 @@ pub struct ReadBack {
 ///
 /// The file is read as far as its file system wrote it ([`written_until`]:
 /// bytes at its end that were never written are counted and are none of
-/// the file's), and read through ([`through`]). A torn end is left out and
+/// the file's, but where a whole frame ends in them), and read through
+/// ([`through`]). A torn end is left out and
 /// counted: a request cut short at the file's end, or a length without its
 /// bytes ([`length_without_bytes`]). Damage is another matter:
 /// bytes that are no frame with a whole frame after them, bytes at the
 /// file's end that are no frame cut short, or a frame whole by its
 /// checksum that does not read back as a request. No stop of the server
-/// leaves any of them. What they held may have
+/// leaves any of them, but for one: a request cut short that holds what
+/// reads as a whole request, which is not told from a request whose
+/// length damage changed and is said as that. What they held may have
 /// been acknowledged, and stopping does not bring it back, while a server
 /// that does not start takes nothing: so the start goes on. The file is
-/// first kept as it was found ([`keep_damaged`]), then every whole frame of
-/// it is replayed, those after the damage too, and what was left out is
+/// first kept as it was found ([`keep_damaged`]), before any request
+/// found after damage is read back, then every whole frame of it is
+/// replayed, those after the damage too, as far as the found ones
+/// together stay within what one file holds ([`Most::together`]), and
+/// what was left out is
 /// given back to be said and counted ([`Damage`]). A server told to stop at
 /// damage (`at.stop`, `--wal-stop-at-damage`) gets an error that says
 /// where, with nothing of the file replayed and the file as it was found:
@@ -1618,18 +1730,17 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
             at.root.join(DAMAGED_DIR).display()
         )
     };
-    let mut file = File::open(path).with_context(|| format!("read {}", path.display()))?;
-    let mut found = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut found).with_context(|| format!("read {}", path.display()))?;
-    let found = Bytes::from(found);
-    // The bytes at the file's end that its file system never wrote are no
-    // part of it: the file is read as ending before them.
-    let (data, not_said) = match written_of(&file, path, &found) {
-        Ok(ends) => (found.slice(..ends), None),
-        Err(why) => (found.clone(), Some(why)),
+    let (file, found, written) = bytes_of(path).with_context(|| format!("read {}", path.display()))?;
+    let (written, not_said) = match written {
+        Ok(ends) => (ends, None),
+        Err(why) => (found.len(), Some(why)),
     };
+    let read = through(&found, written, at.most.logged);
+    // The bytes at the file's end that its file system never wrote are no
+    // part of it: the file is read as ending before them, and never
+    // inside a request that is whole.
+    let data = found.slice(..read.ends);
     let unwritten = (found.len() - data.len()) as u64;
-    let read = through(&data, at.most.logged);
     // Nor is a length without its bytes damage: the end no stop leaves,
     // where it is that.
     let lengthened = match read.amiss {
@@ -1637,7 +1748,17 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
         _ => 0,
     };
     let amiss_at = if lengthened > 0 { None } else { read.amiss };
-    let gap = |gap: &std::ops::Range<usize>| format!("the {} bytes from byte {} are no whole request, and a whole request lies after them, at byte {}", gap.len(), gap.start, gap.end);
+    // The first of them where a header says a request that would end past
+    // the file's end: said in words of its own.
+    let reaches = |gap: &std::ops::Range<usize>| read.reaches && read.damaged.first() == Some(gap);
+    let gap = |gap: &std::ops::Range<usize>| {
+        if reaches(gap) {
+            format!("the {} bytes from byte {} begin as a request that would end past the file's end, and a whole request lies after its beginning, at byte {}", gap.len(), gap.start, gap.end)
+        } else {
+            format!("the {} bytes from byte {} are no whole request, and a whole request lies after them, at byte {}", gap.len(), gap.start, gap.end)
+        }
+    };
+    const REACHES_IS: &str = "Either damage changed the length of the request that begins there, which was acknowledged then, as were the requests after it, found here; or the server stopped in the middle of writing a request that holds what reads as a whole request, which whoever sends a request can bring about, and then nobody was acknowledged for it and what was found is no request the server took: the file does not say which, and nothing that was acknowledged is known to be lost";
     // An end that no stop of the server leaves.
     let amiss = |from: usize| {
         format!(
@@ -1653,13 +1774,12 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     let unlooked = if read.unsure { read.torn.or(read.amiss) } else { None };
     if at.stop {
         if let Some(first) = read.damaged.first() {
-            return Err(Damaged(format!(
-                "the log is damaged in {}: {}, which the torn end of a stopped server's log never has. A request in those bytes may have been acknowledged; or the machine lost power while they were written, and none was: the file does not say which. {}",
-                path.display(),
-                gap(first),
-                go_on()
-            ))
-            .into());
+            let which = if reaches(first) {
+                format!(". {REACHES_IS}.")
+            } else {
+                ", which the torn end of a stopped server's log never has. A request in those bytes may have been acknowledged; or the machine lost power while they were written, and none was: the file does not say which.".to_string()
+            };
+            return Err(Damaged(format!("the log is damaged in {}: {}{which} {}", path.display(), gap(first), go_on())).into());
         }
         if let Some(from) = unlooked {
             return Err(Damaged(format!(
@@ -1676,13 +1796,31 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
             return Err(Damaged(format!("the log is damaged in {}: {}. {AMISS_IS}.{not_asked} {}", path.display(), amiss(from), go_on())).into());
         }
     }
-    let mut what: Vec<String> = read.damaged.iter().map(gap).collect();
+    let mut what: Vec<String> = read.damaged.iter().map(|at| if reaches(at) { format!("{} ({})", gap(at), REACHES_IS.replacen("Either", "either", 1)) } else { gap(at) }).collect();
     let mut left_out: u64 = read.damaged.iter().map(|gap| gap.len() as u64).sum();
+    // Kept as it was found before anything found in it is read back: a
+    // start that does not live through that has kept the file and said so.
+    let keep = || keep_damaged(&at.root, path).map_err(|err| format!("{err:#}"));
+    let mut kept = None;
+    if !read.damaged.is_empty() {
+        let as_found = keep();
+        match &as_found {
+            Ok(kept) => eprintln!("the log is damaged in {}: kept as it was found, as {}, before the requests found after its damage are read back", path.display(), kept.display()),
+            Err(err) => eprintln!("the log is damaged in {}, and it could not be kept as it was found ({err}): the requests found after its damage are read back now", path.display()),
+        }
+        kept = Some(as_found);
+    }
     let (mut payloads, mut keys) = (Vec::new(), Vec::new());
     let (mut bytes, mut records) = (0usize, 0u64);
-    for frame in read.frames {
-        let whole = request_of(&data, &frame, shape, &at.most);
-        let unread = || format!("the request at byte {} is whole by its checksum and does not read back as a request", frame.body.start - FRAME_HEADER);
+    let mut held = Together::default();
+    // Those left out for what the found requests hold together: where
+    // the first begins, how many, and their bytes in the file.
+    let mut over: Option<(usize, u64, u64)> = None;
+    for frame in &read.frames {
+        let whole = request_of(&data, frame, shape, &at.most, &mut held);
+        let begins = frame.body.start - FRAME_HEADER;
+        let takes = (FRAME_HEADER + frame.body.len() + frame.key.map_or(0, |key| key.len())) as u64;
+        let unread = || format!("the request at byte {begins} is whole by its checksum and does not read back as a request");
         match whole {
             Ok((payload, n)) => {
                 records += n;
@@ -1691,11 +1829,23 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
                 keys.extend(frame.key);
             }
             Err(why) if at.stop => return Err(Damaged(format!("the log is damaged in {}: {} ({why}), which no torn write leaves. {}", path.display(), unread(), go_on())).into()),
+            Err(why) if why == TOGETHER => {
+                let (first, many, of) = over.unwrap_or((begins, 0, 0));
+                over = Some((first, many + 1, of + takes));
+                left_out += takes;
+            }
             Err(why) => {
                 what.push(format!("{} ({why})", unread()));
-                left_out += (FRAME_HEADER + frame.body.len() + frame.key.map_or(0, |key| key.len())) as u64;
+                left_out += takes;
             }
         }
+    }
+    if let Some((first, many, of)) = over {
+        what.push(format!(
+            "{many} requests found from byte {first} on, {of} bytes of the file, were left out: with the requests found before them in this file they hold more than the requests of one file do ({} bytes decompressed, or {} rows), which no file a server wrote does",
+            at.most.together,
+            at.most.rows_together()
+        ));
     }
     let torn = if unlooked.is_some() { 0 } else { read.torn.map_or(0, |at| (data.len() - at) as u64) };
     if let Some(from) = unlooked {
@@ -1717,7 +1867,7 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     // Kept before anything of the file is replayed: what is replayed is
     // committed, and the log lets go of the file then.
     let damage = (!what.is_empty()).then(|| {
-        let kept = keep_damaged(&at.root, path).map_err(|err| format!("{err:#}"));
+        let kept = kept.unwrap_or_else(keep);
         Damage { path: path.to_path_buf(), what, bytes: left_out, stays: kept.is_err() && payloads.is_empty(), kept }
     });
     if payloads.is_empty() {
@@ -1776,7 +1926,7 @@ mod tests {
 
     /// [`through`], where a server logs nothing longer than is written down.
     fn read_through(data: &[u8]) -> Through {
-        through(data, Most::WRITTEN_DOWN)
+        through(data, data.len(), Most::WRITTEN_DOWN)
     }
     use crate::pb::put_bytes;
 
@@ -2294,6 +2444,30 @@ mod tests {
         assert_eq!((read.torn, damage.bytes, damage.kept.is_ok()), (0, rest as u64, true));
         assert!(damage.what[0].contains("whether a whole one lies among them was not found out: the file was not looked through to its end, and they may be damage"), "{:?}", damage.what);
         assert!(!damage.what.iter().any(|said| said.contains("no whole request follows")), "{:?}", damage.what);
+        assert_eq!(read.segment.unwrap().payloads, vec![a.clone()]);
+        assert_eq!(std::fs::read(damage.kept.as_ref().unwrap()).unwrap(), data);
+        std::fs::remove_dir_all(&dir).ok();
+        // The same after the header of a request longer than the file,
+        // which a stopped server leaves where it was writing one: the
+        // places are in what was written of it, as a long request's bytes
+        // hold them by chance, and the look runs out among them. Not a
+        // torn end then, since a length that damage changed is not told
+        // from it without looking: not known, said, kept, and a stop for
+        // a start told to stop.
+        let mut cut = frame_of(&tail, Encoding::Identity, None)[..FRAME_HEADER].to_vec();
+        cut[..4].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        let data = [&fa[..], &cut[..], &data[fa.len()..]].concat();
+        let read = read_through(&data);
+        assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.amiss, read.unsure), (1, 0, Some(fa.len()), None, true));
+        let rest = data.len() - fa.len();
+        let (dir, path) = file_of("unsure-cut-short", &[&data]);
+        let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start told to stop"));
+        assert!(err.contains("the log could not be read through in") && err.contains(&format!("the {rest} bytes from byte {} to its end", fa.len())) && err.contains("--wal-stop-at-damage"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        let damage = read.damage.as_ref().expect("damage");
+        assert_eq!((read.torn, damage.bytes, damage.kept.is_ok()), (0, rest as u64, true));
+        assert!(damage.what[0].contains("whether a whole one lies among them was not found out: the file was not looked through to its end, and they may be damage"), "{:?}", damage.what);
         assert_eq!(read.segment.unwrap().payloads, vec![a]);
         assert_eq!(std::fs::read(damage.kept.as_ref().unwrap()).unwrap(), data);
         std::fs::remove_dir_all(&dir).ok();
@@ -2622,21 +2796,29 @@ mod tests {
         assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.amiss, read.unsure), (1, 0, None, Some(fa.len()), false));
         assert_eq!(read.summed, (fa.len() - FRAME_HEADER) as u64 + 200 * 300);
         // With less work allowed than its places take: not known.
-        let read = through_within(&data, Most::WRITTEN_DOWN, 1000);
+        let read = through_within(&data, data.len(), Most::WRITTEN_DOWN, 1000);
         assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.amiss, read.unsure), (1, 0, None, Some(fa.len()), true));
         assert!(read.summed <= (fa.len() - FRAME_HEADER) as u64 + 1000);
         // What a stopped server could have left: the header of a request
         // longer than the file, and what was written of it, which holds
-        // the places. An end, with no work at all: nothing in what one
-        // sender sent is looked at.
+        // the places. They are looked at as after any bytes that are no
+        // request, since damage to a length leaves such a header too:
+        // with a file's work an end, and that is known; with less than
+        // the places take, not known.
         let mut cut = frame_of(&[0x0a; 300], Encoding::Identity, None)[..FRAME_HEADER].to_vec();
         cut[..4].copy_from_slice(&(1u32 << 30).to_le_bytes());
         let data = [&fa[..], &cut[..], &places[..]].concat();
-        let read = through_within(&data, Most::WRITTEN_DOWN, 0);
+        let read = read_through(&data);
         assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.amiss, read.unsure), (1, 0, Some(fa.len()), None, false));
-        assert_eq!(read.summed, (fa.len() - FRAME_HEADER) as u64);
+        assert_eq!(read.summed, (fa.len() - FRAME_HEADER) as u64 + 200 * 300);
+        for work in [0, 1000] {
+            let read = through_within(&data, data.len(), Most::WRITTEN_DOWN, work);
+            assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.amiss, read.unsure), (1, 0, Some(fa.len()), None, true), "{work}");
+            assert!(read.summed <= (fa.len() - FRAME_HEADER) as u64 + work);
+        }
         let (dir, path) = file_of("unsure", &[&data]);
-        assert!(read_back(&path, crate::batch::Shape::Otel, &stopping(&path)).unwrap().segment.is_some());
+        let read = read_back(&path, crate::batch::Shape::Otel, &stopping(&path)).unwrap();
+        assert_eq!((read.segment.map(|segment| segment.records), read.torn, read.damage.is_none()), (Some(3), (cut.len() + places.len()) as u64, true));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2788,6 +2970,44 @@ mod tests {
         }
     }
 
+    /// Not a test of anything: says what it costs to look through a
+    /// request cut short whose bytes are as good as random, as those of
+    /// a compressed request are, by how much of it was written: the
+    /// bytes summed for checksums that do not hold, beside what a file
+    /// of that length is given and what is reckoned (`R^3 / (3 * 2^48)`),
+    /// and whether the look ran out. Three stretches of bytes for each
+    /// length. `cargo test --release --lib -- --ignored --nocapture
+    /// how_long_a_request_cut_short`.
+    #[test]
+    #[ignore = "a measurement: requests cut short of 16, 64 and 128 MiB looked through"]
+    fn how_long_a_request_cut_short_of_bytes_as_good_as_random_takes_to_look_through() {
+        let random = scrambled(3 * (128 << 20));
+        for mib in [10usize, 16, 64, 128] {
+            let len = mib << 20;
+            for stretch in 0..3 {
+                // The header of a compressed request a block longer than
+                // what follows it, and that much of its body.
+                let mut data = Vec::with_capacity(FRAME_HEADER + len);
+                data.extend_from_slice(&((len + 4096) as u32).to_le_bytes());
+                data.extend_from_slice(&0x5eed_5eedu32.to_le_bytes());
+                data.push(Encoding::Zstd.to_byte());
+                data.extend_from_slice(&random[stretch * len..(stretch + 1) * len]);
+                let began = Instant::now();
+                let read = read_through(&data);
+                eprintln!(
+                    "a request cut short after {mib} MiB, stretch {stretch}: looked through in {:.3} s, {} bytes summed in vain ({} reckoned), of {} a file of its length is given; whole requests {}, an end at {:?}, not looked through: {}",
+                    began.elapsed().as_secs_f64(),
+                    read.summed,
+                    (len as u128).pow(3) / (3 << 48),
+                    16 * data.len() as u64 + (64 << 20),
+                    read.frames.len(),
+                    read.torn.or(read.amiss),
+                    read.unsure
+                );
+            }
+        }
+    }
+
     /// A request sent plain whose bytes hold what passes for a frame, right
     /// checksum and all: `inner` as a frame, in the middle of a body that
     /// begins as a request does.
@@ -2803,7 +3023,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_looked_for_in_the_request_a_server_was_writing_when_it_stopped() {
+    fn a_request_cut_short_that_holds_a_whole_request_is_said_as_damage_which_its_sender_can_bring_about() {
         let dir = std::env::temp_dir().join(format!("siglake-wal-senders-{}", uuid::Uuid::now_v7().simple()));
         let shard = dir.join("shard-00");
         std::fs::create_dir_all(&shard).unwrap();
@@ -2812,26 +3032,153 @@ mod tests {
         let (fa, forged) = (frame_of(&request(3), Encoding::Identity, None), frame_of(&request(5), Encoding::Identity, Some([7; 16])));
         // The request a sender sent plain, with a whole frame in its bytes,
         // and a kill while the server wrote it: its header and, of its
-        // body, as much as holds the forged frame and some more.
+        // body, as much as holds the forged frame and some more. A length
+        // that damage changed reads the same, with acknowledged requests
+        // after it, so it is not passed over as a torn end.
         let theirs = frame_of(&holding(&forged), Encoding::Identity, None);
-        for keep in [FRAME_HEADER + 420 + forged.len(), theirs.len() - 1] {
+        let within = FRAME_HEADER + 7 + 400;
+        for keep in [within + forged.len() + 13, theirs.len() - 1] {
             let data = [&fa[..], &theirs[..keep]].concat();
-            // A torn end: one frame, no damage, and nothing of the sender's bytes read as the server's.
+            // The frame before it, the one found, and the bytes between as
+            // damage that begins at a header reaching past the file's end.
             let read = read_through(&data);
-            assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.amiss, read.unsure), (1, 0, Some(fa.len()), None, false), "{keep}");
-            // A server told to stop at damage starts on it, and so does one that goes on: three rows, and nothing kept.
-            for at in [stopping(&path), going_on(&path)] {
-                std::fs::write(&path, &data).unwrap();
-                let read = read_back(&path, shape, &at).unwrap();
-                assert_eq!((read.segment.as_ref().map(|segment| segment.records), read.torn, read.damage.is_none()), (Some(3), keep as u64, true), "{keep}");
-                assert!(read.segment.unwrap().keys.is_empty());
-                assert!(!dir.join(DAMAGED_DIR).exists());
-            }
+            assert_eq!((read.frames.len(), read.damaged.clone(), read.reaches, read.unsure), (2, vec![fa.len()..fa.len() + within], true, false), "{keep}");
+            assert!(!read.frames[0].found && read.frames[1].found);
+            // A server told to stop at damage stops, and says both things
+            // it can be; the file is as it was.
+            std::fs::write(&path, &data).unwrap();
+            let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start told to stop"));
+            assert!(
+                err.contains(&format!("the {within} bytes from byte {} begin as a request that would end past the file's end, and a whole request lies after its beginning, at byte {}", fa.len(), fa.len() + within)),
+                "{keep}: {err}"
+            );
+            assert!(err.contains("which whoever sends a request can bring about") && err.contains("nothing that was acknowledged is known to be lost") && err.contains("--wal-stop-at-damage"), "{keep}: {err}");
+            assert!(!err.contains("never has"), "{keep}: {err}");
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+            assert!(!dir.join(DAMAGED_DIR).exists());
+            // One that goes on keeps the file, says the same, and replays
+            // what was found as it replays any found request.
+            let read = read_back(&path, shape, &going_on(&path)).unwrap();
+            let damage = read.damage.as_ref().expect("damage");
+            assert!(damage.what[0].contains("begin as a request that would end past the file's end") && damage.what[0].contains("which whoever sends a request can bring about"), "{keep}: {:?}", damage.what);
+            // What follows the found one is left out too, as the end it
+            // is or as bytes that are none, whichever they read as.
+            assert_eq!((read.torn + damage.bytes, std::fs::read(damage.kept.as_ref().unwrap()).unwrap()), ((keep - forged.len()) as u64, data), "{keep}");
+            let segment = read.segment.unwrap();
+            assert_eq!((segment.records, segment.keys), (3 + 5, vec![[7; 16]]), "{keep}");
+            std::fs::remove_dir_all(dir.join(DAMAGED_DIR)).unwrap();
         }
-        // And alone in its file: nothing whole, and the file goes as any that holds a torn end and no more.
-        std::fs::write(&path, &theirs[..theirs.len() - 1]).unwrap();
-        let read = read_back(&path, shape, &stopping(&path)).unwrap();
-        assert_eq!((read.segment.is_none(), read.torn, read.damage.is_none(), read.deleted), (true, theirs.len() as u64 - 1, true, true));
+        // Without what it holds it is the torn end it always was, for
+        // both starts: a request cut short with nothing whole in it.
+        let data = [&fa[..], &theirs[..within + 20]].concat();
+        for at in [stopping(&path), going_on(&path)] {
+            std::fs::write(&path, &data).unwrap();
+            let read = read_back(&path, shape, &at).unwrap();
+            assert_eq!((read.segment.as_ref().map(|segment| segment.records), read.torn, read.damage.is_none()), (Some(3), within as u64 + 20, true));
+            assert!(!dir.join(DAMAGED_DIR).exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_bit_changed_in_the_length_of_a_request_in_the_middle_does_not_hide_the_requests_after_it() {
+        let shape = crate::batch::Shape::Otel;
+        let (a, c) = (request(3), request(7));
+        let (fa, fb, fc) = (frame_of(&a, Encoding::Identity, None), frame_of(&request(5), Encoding::Identity, Some([7; 16])), frame_of(&c, Encoding::Identity, Some([9; 16])));
+        let whole = [&fa[..], &fb[..], &fc[..]].concat();
+        let between = fa.len()..fa.len() + fb.len();
+        // Any bit of the second request's length: the third is read all
+        // the same, and the second's bytes are what is left out.
+        for bit in 0..32 {
+            let mut data = whole.clone();
+            data[fa.len() + bit / 8] ^= 1 << (bit % 8);
+            let read = read_through(&data);
+            assert_eq!((read.frames.len(), read.damaged.clone(), read.torn, read.amiss, read.unsure), (2, vec![between.clone()], None, None, false), "bit {bit}");
+            // A length that reaches past the file's end, and is one a
+            // server logs: said as that.
+            let said = u32::from_le_bytes(data[fa.len()..fa.len() + 4].try_into().unwrap()) as usize;
+            assert_eq!(read.reaches, fa.len() + FRAME_HEADER + said + 16 > data.len() && said <= Most::WRITTEN_DOWN, "bit {bit}");
+        }
+        // The sixteen megabytes more that one bit says: the header of a
+        // request that would end past the file's end, which is what a
+        // request cut short begins with. It is damage, said and kept, and
+        // the request after it is replayed.
+        let mut data = whole.clone();
+        data[fa.len() + 3] ^= 1;
+        assert!(read_through(&data).reaches);
+        let (dir, path) = file_of("length-in-the-middle", &[&data]);
+        let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start told to stop"));
+        assert!(
+            err.contains(&format!("the log is damaged in {}: the {} bytes from byte {} begin as a request that would end past the file's end, and a whole request lies after its beginning, at byte {}", path.display(), fb.len(), between.start, between.end)),
+            "{err}"
+        );
+        assert!(err.contains("Either damage changed the length of the request that begins there, which was acknowledged then, as were the requests after it, found here") && err.contains("--wal-stop-at-damage"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(!dir.join(DAMAGED_DIR).exists());
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        let damage = read.damage.as_ref().expect("damage");
+        assert_eq!((read.torn, damage.bytes, damage.what.len(), std::fs::read(damage.kept.as_ref().unwrap()).unwrap()), (0, fb.len() as u64, 1, data));
+        let segment = read.segment.unwrap();
+        assert_eq!((segment.payloads, segment.keys, segment.records), (vec![a, c], vec![[9; 16]], 10));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_requests_found_in_one_file_are_held_together_to_what_one_file_holds() {
+        let shape = crate::batch::Shape::Otel;
+        let (a, b, forty) = (request(3), request(5), request(40));
+        let (fa, fb) = (frame_of(&a, Encoding::Identity, None), frame_of(&b, Encoding::Identity, Some([5; 16])));
+        // What a sender can put into one request: frames that each
+        // decompress to much more than they take, one after another.
+        const FORGED: usize = 5;
+        let zipped = crate::bench::compress(Encoding::Zstd, &forty).unwrap();
+        let forged: Vec<Vec<u8>> = (0..FORGED).map(|n| frame_of(&zipped, Encoding::Zstd, Some([n as u8 + 1; 16]))).collect();
+        let body = [&b"\x0a\x05plain"[..], &scrambled(400)[..], &forged.concat()[..], &scrambled(300)[..]].concat();
+        // The request that held them, damaged, and an honest one after it.
+        let mut theirs = frame_of(&body, Encoding::Identity, None);
+        theirs[5] ^= 0xff;
+        let data = [&fa[..], &theirs[..], &fb[..]].concat();
+        let first = fa.len() + FRAME_HEADER + 7 + 400;
+        let (dir, path) = file_of("found-together", &[&data]);
+        let read = read_through(&data);
+        assert_eq!((read.frames.len(), read.frames.iter().filter(|frame| frame.found).count(), read.damaged.len()), (1 + FORGED + 1, FORGED + 1, 2));
+        // A start that holds a file's found requests to two of them and a
+        // half: two are replayed, and the three after them are left out
+        // with the honest one, said in one line, the file kept.
+        let at = AtDamage { most: Most { together: forty.len() * 5 / 2, ..Most::written_down() }, ..going_on(&path) };
+        let read = read_back(&path, shape, &at).unwrap();
+        let damage = read.damage.as_ref().expect("damage");
+        let left_out = (FORGED - 2) * forged[0].len() + fb.len();
+        assert!(
+            damage.what.iter().any(|said| said.starts_with(&format!("{} requests found from byte {} on, {left_out} bytes of the file, were left out: with the requests found before them in this file they hold more than the requests of one file do ({} bytes decompressed", FORGED - 1, first + 2 * forged[0].len(), forty.len() * 5 / 2))),
+            "{:?}",
+            damage.what
+        );
+        assert_eq!(damage.what.len(), 3, "{:?}", damage.what);
+        assert_eq!((damage.bytes, std::fs::read(damage.kept.as_ref().unwrap()).unwrap()), ((FRAME_HEADER + 7 + 400 + 300 + left_out) as u64, data.clone()));
+        let segment = read.segment.unwrap();
+        assert_eq!((segment.records, segment.keys, segment.bytes), (3 + 2 * 40, vec![[1; 16], [2; 16]], a.len() + 2 * forty.len()));
+        std::fs::remove_dir_all(dir.join(DAMAGED_DIR)).unwrap();
+        // Held to the rows of two requests: five of forty rows are that
+        // where a request has a hundred, and the honest one is one more.
+        std::fs::write(&path, &data).unwrap();
+        let at = AtDamage { most: Most { rows: 100, ..Most::written_down() }, ..going_on(&path) };
+        let read = read_back(&path, shape, &at).unwrap();
+        let damage = read.damage.as_ref().expect("damage");
+        assert!(damage.what.iter().any(|said| said.starts_with(&format!("1 requests found from byte {} on, {} bytes of the file, were left out", data.len() - fb.len(), fb.len())) && said.contains("or 200 rows")), "{:?}", damage.what);
+        assert_eq!(read.segment.unwrap().records, 3 + 5 * 40);
+        std::fs::remove_dir_all(dir.join(DAMAGED_DIR)).unwrap();
+        // With room for them all, all are replayed, as before.
+        std::fs::write(&path, &data).unwrap();
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((read.segment.unwrap().records, read.damage.unwrap().what.len()), (3 + 5 * 40 + 5, 2));
+        // And the keys of a file that was committed are those of the
+        // requests a start replayed of it, under the same bound.
+        let mut held = Together::default();
+        let most = Most { together: forty.len() * 5 / 2, ..Most::written_down() };
+        let data = Bytes::from(data);
+        let read_as: Vec<bool> = read_through(&data).frames.iter().map(|frame| request_of(&data, frame, shape, &most, &mut held).is_ok()).collect();
+        assert_eq!(read_as, [true, true, true, false, false, false, false]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2912,8 +3259,8 @@ mod tests {
         // A found frame within the bounds reads back; one that is longer
         // than any body a server logs is not taken for a frame at all.
         let data = [&fa[..], &[0u8; 50][..], &fb[..]].concat();
-        assert_eq!(through(&data, fb.len() - FRAME_HEADER).frames.len(), 2);
-        assert_eq!(through(&data, fb.len() - FRAME_HEADER - 1).frames.len(), 1);
+        assert_eq!(through(&data, data.len(), fb.len() - FRAME_HEADER).frames.len(), 2);
+        assert_eq!(through(&data, data.len(), fb.len() - FRAME_HEADER - 1).frames.len(), 1);
         // And a header that says a request longer than any a server logs is
         // no request cut short: it is looked past, as other damage is.
         let long = [&fa[..], &(u32::MAX - 7).to_le_bytes()[..], &[1, 2, 3, 4, 0][..], &scrambled(60)[..], &fb[..]].concat();
@@ -2996,11 +3343,17 @@ mod tests {
     /// writing them, and says which it never wrote: the one named in
     /// `SIGLAKE_TEST_EXTENTS_DIR`, the directory for temporary files, the
     /// one this program is in, or the one it was started in, whichever is
-    /// first on such a file system. None of them being so is a failure and
-    /// not a test passed over: what the test ran on is written out, past
-    /// what the test harness keeps of a test that passes.
+    /// first on such a file system. What the test ran on is written out,
+    /// past what the test harness keeps of a test that passes.
+    ///
+    /// None of them being so is a failure where the tests are run to
+    /// decide whether a change is taken (the environment says `CI`): a
+    /// rule that reads a file's end is not to go untested there. Elsewhere
+    /// it is `None`, with a line that says the test was not run and why:
+    /// what file system a checkout lies on is not the fault of whoever
+    /// runs the tests in it.
     #[cfg(target_os = "linux")]
-    fn where_extents_are_said() -> PathBuf {
+    fn where_extents_are_said(test: &str) -> Option<PathBuf> {
         let named = std::env::var_os("SIGLAKE_TEST_EXTENTS_DIR").map(PathBuf::from);
         let beside = std::env::current_exe().ok().and_then(|program| program.parent().map(Path::to_path_buf));
         let mut tried = Vec::new();
@@ -3010,12 +3363,17 @@ mod tests {
             std::fs::remove_file(&probe).ok();
             let on = format!("{} ({})", dir.display(), file_system_of(&dir));
             if says {
-                writeln!(std::io::stderr(), "what a file system never wrote of a file: tested in {on}").ok();
-                return dir;
+                writeln!(std::io::stderr(), "{test}: tested in {on}").ok();
+                return Some(dir);
             }
             tried.push(on);
         }
-        panic!("no directory here is on a file system that sets blocks aside unwritten and says so: tried {}. Name one in SIGLAKE_TEST_EXTENTS_DIR", tried.join(", "));
+        let none = format!("no directory here is on a file system that sets blocks aside unwritten and says so: tried {}. Name one in SIGLAKE_TEST_EXTENTS_DIR", tried.join(", "));
+        if std::env::var_os("CI").is_some_and(|set| !set.is_empty() && set != "false" && set != "0") {
+            panic!("{test}: {none}");
+        }
+        writeln!(std::io::stderr(), "{test}: NOT RUN, and passed over: {none}").ok();
+        None
     }
 
     /// Give the file at `path` `more` bytes at its end that its file
@@ -3036,7 +3394,8 @@ mod tests {
     #[test]
     fn bytes_a_file_system_never_wrote_at_a_files_end_are_no_part_of_the_file() {
         let shape = crate::batch::Shape::Otel;
-        let root = where_extents_are_said().join(format!("siglake-wal-unwritten-{}", uuid::Uuid::now_v7().simple()));
+        let Some(dir) = where_extents_are_said("bytes a file system never wrote at a file's end are no part of the file") else { return };
+        let root = dir.join(format!("siglake-wal-unwritten-{}", uuid::Uuid::now_v7().simple()));
         let path = root.join("shard-00").join("0000000000001-00000000.wal");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let fa = frame_of(&request(3), Encoding::Identity, Some([7; 16]));
@@ -3094,6 +3453,65 @@ mod tests {
         assert!(err.contains("the log is damaged in") && !err.contains("could not be asked"), "{err}");
         let read = read_back(&path, shape, &going_on(&path)).unwrap();
         assert_eq!((rows(&read), read.unwritten, read.lengthened, read.damage.as_ref().map(|damage| damage.bytes)), (Some(6), 0, 0, Some(4096)));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_is_not_ended_inside_a_whole_request_by_bytes_its_file_system_never_wrote() {
+        let shape = crate::batch::Shape::Otel;
+        let Some(dir) = where_extents_are_said("a file is not ended inside a whole request by bytes its file system never wrote") else { return };
+        let root = dir.join(format!("siglake-wal-hole-{}", uuid::Uuid::now_v7().simple()));
+        let path = root.join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fa = frame_of(&request(3), Encoding::Identity, Some([7; 16]));
+        // A file whose last bytes are nothing and lie in a block its file
+        // system keeps none of: a copy made with the blocks of nothing
+        // left out. All of `bytes` but the last `hole`, and the length.
+        let put = |bytes: &[u8], hole: usize| {
+            std::fs::remove_file(&path).ok();
+            std::fs::write(&path, &bytes[..bytes.len() - hole]).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(bytes.len() as u64).unwrap();
+            file.sync_all().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(written_until(&File::open(&path).unwrap(), bytes.len() as u64), Ok(4096));
+        };
+        let rows = |read: &ReadBack| read.segment.as_ref().map(|segment| segment.records);
+        // A request that ends in bytes of nothing, one of them past its
+        // file's first block, and the same after another request. And one
+        // whose key ends so: four bytes of it.
+        let keyed = frame_of(&filling(4100 - 16 - fa.len())[FRAME_HEADER..], Encoding::Identity, Some([9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0]));
+        let files: [(Vec<u8>, usize, u64, usize); 3] =
+            [(filling(4097), 1, 3, 0), ([&fa[..], &filling(4097 - fa.len())[..]].concat(), 1, 6, 1), ([&fa[..], &keyed[..]].concat(), 4, 6, 2)];
+        for (bytes, hole, records, keys) in &files {
+            for at in [stopping(&path), going_on(&path)] {
+                put(bytes, *hole);
+                let read = read_back(&path, shape, &at).unwrap();
+                assert_eq!((rows(&read), read.unwritten, read.lengthened, read.torn, read.damage.is_none(), read.deleted), (Some(*records), 0, 0, 0, true, false), "{}", bytes.len());
+                assert_eq!(read.segment.unwrap().keys.len(), *keys);
+            }
+            let read = through(bytes, 4096, Most::WRITTEN_DOWN);
+            assert_eq!((read.ends, read.torn, read.amiss, read.damaged.len()), (bytes.len(), None, None, 0));
+        }
+        // Bytes set aside after it are still none of the file's.
+        put(&files[0].0, 1);
+        set_aside(&path, 5000).unwrap();
+        let read = read_back(&path, shape, &stopping(&path)).unwrap();
+        assert_eq!((rows(&read), read.unwritten, read.torn, read.damage.is_none()), (Some(3), 5000, 0, true));
+        // One found after bytes that are none is whole in the same way.
+        let after = [&fa[..], &scrambled(40)[..], &filling(4097 - fa.len() - 40)[..]].concat();
+        put(&after, 1);
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((rows(&read), read.unwritten, read.torn, read.damage.as_ref().map(|damage| damage.bytes)), (Some(6), 0, 0, Some(40)));
+        std::fs::remove_dir_all(root.join(DAMAGED_DIR)).unwrap();
+        // And a request that is not whole with them is the request cut
+        // short it was: its last written byte changed.
+        let mut cut = filling(4097);
+        cut[4095] ^= 1;
+        put(&cut, 1);
+        let read = read_back(&path, shape, &stopping(&path)).unwrap();
+        assert_eq!((rows(&read), read.unwritten, read.torn, read.damage.is_none(), read.deleted), (None, 1, 4096, true, true));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

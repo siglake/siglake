@@ -43,10 +43,12 @@
 #   copy:
 #     within   the file ends in the middle of a request whose bytes, as its
 #              sender sent them, hold a whole request of the log, checksum
-#              and all. A server told `--wal-stop-at-damage` is to start
-#              with the 30 rows before it, say one segment ended torn, and
-#              keep nothing: nothing is looked for in the request a server
-#              was writing when it stopped.
+#              and all. That is not told from a request whose length damage
+#              changed, with acknowledged requests after it, and is said as
+#              damage: as flipped, with the 30 rows before it and the 30 of
+#              the request found; and both starts say that whoever sends a
+#              request can bring this about, and that nothing acknowledged
+#              is known to be lost.
 #     says     one byte of the second request is another, and after it
 #              stands a request, whole by its checksum, that says it
 #              decompresses to 2^62 bytes. As flipped, with 130 rows; and
@@ -129,7 +131,7 @@ NOTHING_LEFT="$(find "$W/nothing" -name '*.wal' | wc -l)"
 
 # --- damage -------------------------------------------------------------------
 damaged() {  # <copy>: prints what was found as JSON fields
-  local copy="$1" large file before size kept told stop_said unchanged none went rows said same files bytes kept_bytes after files_after kept_after still
+  local copy="$1" large sender file before size kept told stop_said unchanged none went rows said same files bytes kept_bytes after files_after kept_after still
   file="$(segment "$W/$copy")"; before="$(sha256sum < "$file")"; size="$(stat -c %s "$file")"
   kept="$W/$copy/damaged/$(basename "$(dirname "$file")")+$(basename "$file").kept"
   # Told to stop at damage.
@@ -143,13 +145,16 @@ damaged() {  # <copy>: prints what was found as JSON fields
   said=false; grep -q "^the log is damaged in $file: .*may have been acknowledged, and is not in the table.*kept as it was found at $kept" "$W/$copy.log" && said=true
   same=false; [[ -f "$kept" && "$(sha256sum < "$kept")" == "$before" ]] && same=true
   large=false; grep -q "^the log is damaged in $file: .*is larger than any request a server takes" "$W/$copy.log" && large=true
+  sender=false
+  if grep -q "the log is damaged in $file: .*begin as a request that would end past the file's end, and a whole request lies after its beginning.*which whoever sends a request can bring about.*nothing that was acknowledged is known to be lost" "$W/$copy.stopped.log" \
+    && grep -q "^the log is damaged in $file: .*begin as a request that would end past the file's end, and a whole request lies after its beginning.*which whoever sends a request can bring about.*nothing that was acknowledged is known to be lost" "$W/$copy.log"; then sender=true; fi
   files="$(counted "$W/$copy.metrics" wal_damaged_files)"; bytes="$(counted "$W/$copy.metrics" wal_damaged_bytes)"; kept_bytes="$(counted "$W/$copy.metrics" wal_damaged_kept_bytes)"
   cp "$W/$copy.log" "$W/$copy.went.log"
   # Started once more: nothing is damaged now, and what was kept is there and counted still.
   after="$(start_on "$copy")"
   files_after="$(counted "$W/$copy.metrics" wal_damaged_files)"; kept_after="$(counted "$W/$copy.metrics" wal_damaged_kept_bytes)"
   still=false; [[ -f "$kept" && "$(sha256sum < "$kept")" == "$before" && "$(find "$W/$copy/damaged" -type f | wc -l)" == 1 ]] && still=true
-  echo "{\"file_bytes\":$size,\"told_to_stop\":\"$told\",\"stop_said\":$stop_said,\"file_unchanged\":$unchanged,\"stop_kept_nothing\":$none,\"start\":\"$went\",\"rows\":${rows:-null},\"said\":$said,\"kept_as_found\":$same,\"said_larger_than_a_server_takes\":$large,\"damaged_files\":${files:-null},\"damaged_bytes\":${bytes:-null},\"kept_bytes\":${kept_bytes:-null},\"start_after\":\"$after\",\"damaged_files_after\":${files_after:-null},\"kept_bytes_after\":${kept_after:-null},\"kept_still\":$still}"
+  echo "{\"file_bytes\":$size,\"told_to_stop\":\"$told\",\"stop_said\":$stop_said,\"file_unchanged\":$unchanged,\"stop_kept_nothing\":$none,\"start\":\"$went\",\"rows\":${rows:-null},\"said\":$said,\"kept_as_found\":$same,\"said_larger_than_a_server_takes\":$large,\"said_a_sender_can_bring_it_about\":$sender,\"damaged_files\":${files:-null},\"damaged_bytes\":${bytes:-null},\"kept_bytes\":${kept_bytes:-null},\"start_after\":\"$after\",\"damaged_files_after\":${files_after:-null},\"kept_bytes_after\":${kept_after:-null},\"kept_still\":$still}"
 }
 python3 "$HERE/log_guard_check.py" flip "$(segment "$W/flipped")" 2
 FLIPPED="$(damaged flipped)"
@@ -163,9 +168,7 @@ ALONE="$(damaged alone)"
 
 # --- what the bytes of a request can and cannot make a start do ---------------
 python3 "$HERE/log_guard_check.py" within "$(segment "$W/within")" 2
-WITHIN="$(start_on within --wal-stop-at-damage)"; WITHIN_ROWS="$(rows_of "$W/within.log")"
-WITHIN_SAID=false; grep -q "^1 wal segments ended torn" "$W/within.log" && WITHIN_SAID=true
-WITHIN_KEPT="$(find "$W/within/damaged" -type f 2> /dev/null | wc -l)"
+WITHIN="$(damaged within)"
 python3 "$HERE/log_guard_check.py" says "$(segment "$W/says")" 1
 SAYS="$(damaged says)"
 
@@ -186,12 +189,12 @@ python3 "$HERE/log_guard_check.py" cut "$FILE" 4 0
 truncate -s +9 "$FILE"
 LENGTHENED="$(ended lengthened "a length without its bytes, .*: the 9 bytes after")"
 
-python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$LAST" "$ALONE" "$WITHIN" "${WITHIN_ROWS:-}" "$WITHIN_SAID" "$WITHIN_KEPT" "$SAYS" "$SET_ASIDE" "$UNWRITTEN" "$LENGTHENED" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
+python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$LAST" "$ALONE" "$WITHIN" "$SAYS" "$SET_ASIDE" "$UNWRITTEN" "$LENGTHENED" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
 import json, sys, time
-(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, last, alone, within, within_rows, within_said, within_kept, says, set_aside, unwritten, lengthened, program) = sys.argv[1:]
+(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, last, alone, within, says, set_aside, unwritten, lengthened, program) = sys.argv[1:]
 yes = lambda said: said == "true"
 num = lambda said: int(said) if said else None
-flipped, hole, last, alone, says = json.loads(flipped), json.loads(hole), json.loads(last), json.loads(alone), json.loads(says)
+flipped, hole, last, alone, within, says = json.loads(flipped), json.loads(hole), json.loads(last), json.loads(alone), json.loads(within), json.loads(says)
 def as_written(found, rows):
     # Told to stop: ended by itself with an error (not by the check's patience), said why, left the file, kept nothing.
     # Told nothing: started with the rows that can be read, said what it left out, kept the file as it was found and
@@ -208,7 +211,7 @@ out = {
     "torn": {"start": torn, "rows_read_back": num(torn_rows), "said": yes(torn_said)},
     "nothing_whole": {"start": nothing, "said": yes(nothing_said), "files_left": int(nothing_left)},
     "flipped": flipped, "hole": hole, "flipped_in_the_last": last, "flipped_in_a_file_of_one": alone,
-    "cut_short_holding_a_request": {"start_told_to_stop": within, "rows_read_back": num(within_rows), "said_torn": yes(within_said), "files_kept": int(within_kept)},
+    "cut_short_holding_a_request": within,
     "found_and_says_more_than_a_server_takes": says,
     "never_written_at_the_end": dict(json.loads(unwritten), blocks_set_aside=yes(set_aside)), "a_length_without_its_bytes": json.loads(lengthened),
 }
@@ -217,7 +220,7 @@ out["same"] = (out["second_server"]["exit"] not in (0, 124) and out["second_serv
     and out["torn"] == {"start": "ready", "rows_read_back": 100, "said": True}
     and out["nothing_whole"] == {"start": "ready", "said": True, "files_left": 0}
     and as_written(flipped, 120) and as_written(hole, 60) and as_written(last, 100) and as_written(alone, 0)
-    and out["cut_short_holding_a_request"] == {"start_told_to_stop": "ready", "rows_read_back": 30, "said_torn": True, "files_kept": 0}
+    and as_written(within, 60) and within["said_a_sender_can_bring_it_about"]
     and as_written(says, 130) and says["said_larger_than_a_server_takes"]
     and out["never_written_at_the_end"] == {"start_told_to_stop": "ready", "rows_read_back": 100, "said": True, "files_kept": 0, "blocks_set_aside": True}
     and out["a_length_without_its_bytes"] == {"start_told_to_stop": "ready", "rows_read_back": 100, "said": True, "files_kept": 0})

@@ -131,7 +131,10 @@ pub struct ServeArgs {
     /// the table. With this the start ends there instead and says where,
     /// with nothing replayed of that file and the file left as it was
     /// found, and a table whose log is found so later is not opened. For
-    /// where a server that takes nothing is the lesser harm.
+    /// where a server that takes nothing is the lesser harm. Whoever may
+    /// send requests can bring such a stop about: a request cut short by
+    /// a kill that holds what reads as a whole request is not told from
+    /// one whose length damage changed, and is damage.
     #[arg(long)]
     pub wal_stop_at_damage: bool,
     /// The file of tokens: with it a request is taken
@@ -2440,7 +2443,7 @@ fn ingest_thread(
 fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc<Tables>>, Vec<Arc<Shard>>)> {
     // What this server holds a request to, for what a start finds in a log
     // it cannot follow frame after frame.
-    let most = crate::wal::Most::of(args.max_body_mb << 20, args.max_decompressed_mb << 20, args.max_grpc_message_mb << 20, args.max_request_rows);
+    let most = crate::wal::Most::of(args.max_body_mb << 20, args.max_decompressed_mb << 20, args.max_grpc_message_mb << 20, args.max_request_rows, args.segment_mb << 20);
     let log = match args.wal() {
         Some(dir) => Some(crate::wal::log_name(dir)?),
         None => None,
