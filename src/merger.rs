@@ -106,8 +106,9 @@ pub(crate) struct Merger {
     rows_under_way: u64,
     /// What this merger last said of how it stands, in the figures that the
     /// mergers of a server's tables make up together: bytes held, writers
-    /// left, old rows waiting, merges and old merges under way, their rows.
-    said: [crate::metrics::Part; 6],
+    /// left, old rows waiting, merges and old merges under way, their rows,
+    /// and the merges that wait after a failure.
+    said: [crate::metrics::Part; 7],
     /// The bytes of committed files and of their indexes, by the files'
     /// locations, and the order they came in.
     kept: HashMap<String, (Bytes, Option<Bytes>)>,
@@ -140,10 +141,11 @@ pub(crate) struct Merger {
     slots: Arc<Semaphore>,
     done_tx: flume::Sender<Finished>,
     done_rx: flume::Receiver<Finished>,
-    /// The merges that failed since one last took its sources' place, and
-    /// when the next may begin: see [`Merger::failed`].
-    failures: u32,
-    not_before: Option<Instant>,
+    /// The merges that failed and have not gone through since, by each
+    /// of the commits they were of ([`Merger::fail`]), and how many have
+    /// failed in all, which is what tells one of them from another here.
+    after: HashMap<String, Failed>,
+    failed: u64,
     /// Said once the table is being closed: a merge still waiting for its
     /// place then gives up ([`Left`]).
     leaving: tokio::sync::watch::Sender<bool>,
@@ -188,10 +190,88 @@ impl std::error::Error for Stopped {}
 /// the store.
 const END_WITHIN: Duration = Duration::from_secs(20);
 
-/// How long no merge begins after one that failed, and after several in a
-/// row the most it becomes.
+/// How long a merge that failed is not made again: this long after it
+/// first fails, twice as long after each time more, and this at the most.
 const AFTER_FAILURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
-pub(crate) const AFTER_FAILURES_MOST: Duration = Duration::from_secs(30);
+pub(crate) const AFTER_FAILURES_MOST: Duration = Duration::from_secs(300);
+
+/// After how many failures in the same way, one after another, the log
+/// says of a merge that it will not go through by itself.
+const ALIKE_PLAIN: u32 = 5;
+
+/// How long a merge that has failed `failures` times running waits.
+fn wait_after(failures: u32) -> Duration {
+    AFTER_FAILURE.saturating_mul(1 << (failures.max(1) - 1).min(20)).min(AFTER_FAILURES_MOST)
+}
+
+/// A merge that failed, to each of the commits it was of.
+#[derive(Clone, Debug)]
+struct Failed {
+    /// Which of its merger's failed merges it was.
+    merge: u64,
+    /// How many merges of this commit have failed one after another, and
+    /// how many of the last of them in the same way ([`way_of`]).
+    failures: u32,
+    alike: u32,
+    way: String,
+    /// When a merge may take the commit again.
+    not_before: Instant,
+}
+
+/// The way a merge failed, to tell a failure like the last from another:
+/// which of the store's kinds of error it was, where it was the store's,
+/// and else what was said at the bottom of it, less its numbers.
+fn way_of(err: &anyhow::Error) -> String {
+    match err.chain().find_map(|cause| cause.downcast_ref::<object_store::Error>()) {
+        Some(store) => format!("the store's, {:?}", std::mem::discriminant(store)),
+        None => err.root_cause().to_string().chars().filter(|c| !c.is_ascii_digit()).take(200).collect(),
+    }
+}
+
+/// A merge, as the log names it when it fails.
+struct Tried {
+    what: &'static str,
+    manifests: Vec<String>,
+    files: usize,
+    rows: u64,
+    first: String,
+}
+
+impl Tried {
+    fn of(task: &Task) -> Tried {
+        let what = match (task.fold, task.old) {
+            (true, _) => "a fold of late rows",
+            (false, true) => "a merge of old files",
+            (false, false) => "a merge",
+        };
+        Tried {
+            what,
+            manifests: task.manifests.iter().map(|(manifest, _)| manifest.path.clone()).collect(),
+            files: task.outputs.iter().map(Vec::len).sum(),
+            rows: rows_of(task),
+            first: task.outputs.iter().flatten().next().map(|file| file.path.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+/// What the log says of a merge that failed: what it was, what it did not
+/// do, how many times running, when it is tried next, and what the
+/// failure was. After [`ALIKE_PLAIN`] failures in the same way it says
+/// that waiting will not mend it.
+fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyhow::Error) -> String {
+    let Tried { what, manifests, files, rows, first } = tried;
+    let of = format!("{files} files of {} commits, {rows} rows, the first {first}", manifests.len());
+    let (times, wait) = (failed.failures, wait.as_secs_f64());
+    if failed.alike >= ALIKE_PLAIN {
+        let most = AFTER_FAILURES_MOST.as_secs();
+        return format!(
+            "{what} {did}, {times} times running and the last {} in the same way: it will not go through until what it fails for is mended. It is tried again in {wait:.1} s, and every {most} s at the most; the table's other merges go on ({of}): {err:#}",
+            failed.alike
+        );
+    }
+    let times = if times == 1 { "for the first time".to_owned() } else { format!("{times} times running") };
+    format!("{what} {did}, {times}, and is tried again in {wait:.1} s; the table's other merges go on ({of}): {err:#}")
+}
 
 impl Merger {
     pub(crate) fn new(mut cfg: MergeConfig, store: Store, shape: Shape, column_stats: bool, metrics: Arc<Metrics>, writer: Option<String>) -> Merger {
@@ -204,7 +284,7 @@ impl Merger {
         // Until it has looked twice the server takes every processor for
         // busy: a merge of old files more begins once it has seen otherwise.
         let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, failures: 0, not_before: None, leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -309,20 +389,74 @@ impl Merger {
         self.under_way == 0
     }
 
-    /// A merge failed: none begins for a while, twice as long after each
-    /// one more that fails, up to half a minute. Its sources are free again
-    /// and the next plan takes them, so without the wait a store that
-    /// refuses at once what it is asked, as one whose credentials have run
-    /// out does, is asked for the same merge several times a second.
-    fn failed(&mut self) {
-        self.failures = (self.failures + 1).min(16);
-        let wait = AFTER_FAILURE.saturating_mul(1 << (self.failures - 1).min(8)).min(AFTER_FAILURES_MOST);
-        self.not_before = Some(Instant::now() + wait);
+    /// A merge failed, or the table did not take its files. Its sources
+    /// are free again, and without a wait the next plan takes them: a
+    /// store that refuses at once what it is asked, as one whose
+    /// credentials have run out does, is then asked for the same merge
+    /// several times a second, and a merge that cannot go through at all
+    /// reads its sources over and over. So its commits are kept out of
+    /// the plans for a while ([`Merger::held_out`]): half a second after
+    /// it first fails, twice as long after each time more, five minutes
+    /// at the most. The wait is the merge's own. The rest of the table is
+    /// planned as it was, so one merge that fails holds up no other.
+    ///
+    /// A merge is the same merge again when it takes any commit of one
+    /// that failed, whatever else it takes: a group that a new commit
+    /// joins does not begin again from nothing. What is remembered of a
+    /// commit goes when a merge of it goes through, and when the table no
+    /// longer names it.
+    fn fail(&mut self, tried: &Tried, did: &str, err: &anyhow::Error) {
+        let way = way_of(err);
+        let before = tried.manifests.iter().filter_map(|path| self.after.get(path)).max_by_key(|failed| failed.failures);
+        let failures = before.map_or(0, |failed| failed.failures).saturating_add(1);
+        let alike = match before {
+            Some(failed) if failed.way == way => failed.alike.saturating_add(1),
+            _ => 1,
+        };
+        let wait = wait_after(failures);
+        self.failed += 1;
+        let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait };
+        eprintln!("{}", said_of(tried, did, &failed, wait, err));
+        for path in &tried.manifests {
+            self.after.insert(path.clone(), failed.clone());
+        }
     }
 
-    /// How long no merge begins yet, after those that failed.
+    /// The commits no merge may take now: those a merge is reading, and
+    /// those of a merge that failed whose wait is not over.
+    fn held_out(&self) -> HashSet<String> {
+        let now = Instant::now();
+        let mut held = self.busy.clone();
+        held.extend(self.after.iter().filter(|(_, failed)| failed.not_before > now).map(|(path, _)| path.clone()));
+        held
+    }
+
+    /// The merges that failed and still wait: not begun again, and not
+    /// yet to be.
+    fn waiting_after(&self) -> u64 {
+        if self.after.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let merges: HashSet<u64> = self.after.iter().filter(|(path, failed)| failed.not_before > now && !self.busy.contains(*path)).map(|(_, failed)| failed.merge).collect();
+        merges.len() as u64
+    }
+
+    /// How long the merge that failed and waits the longest waits yet.
     pub(crate) fn waits(&self) -> Duration {
-        self.not_before.map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now()))
+        let now = Instant::now();
+        self.after.iter().filter(|(path, _)| !self.busy.contains(*path)).map(|(_, failed)| failed.not_before.saturating_duration_since(now)).max().unwrap_or(Duration::ZERO)
+    }
+
+    /// The merges that failed and have not gone through since: how many
+    /// times running each has failed, and how many of the last in the
+    /// same way.
+    #[cfg(test)]
+    pub(crate) fn failing(&self) -> Vec<(u32, u32)> {
+        let mut merges: Vec<(u64, u32, u32)> = self.after.values().map(|failed| (failed.merge, failed.failures, failed.alike)).collect();
+        merges.sort();
+        merges.dedup();
+        merges.into_iter().map(|(_, failures, alike)| (failures, alike)).collect()
     }
 
     /// The commits of the table that none of its merges takes again, for
@@ -349,11 +483,8 @@ impl Merger {
     }
 
     /// Whether the table's files could be listed, and no merge that failed
-    /// is being waited after.
+    /// is being waited after: one that is, is not in this plan.
     async fn plan_as(&mut self, table: &mut Table, waiting: Waiting) -> bool {
-        if !self.waits().is_zero() {
-            return false;
-        }
         let listed = match table.list_files().await {
             Ok(listed) => listed,
             Err(err) => {
@@ -362,6 +493,11 @@ impl Merger {
             }
         };
         let commits: Vec<Commit> = table.manifests().iter().cloned().zip(listed).collect();
+        // What the table no longer names waits for nothing.
+        if !self.after.is_empty() {
+            let named: HashSet<&str> = commits.iter().map(|(manifest, _)| manifest.path.as_str()).collect();
+            self.after.retain(|path, _| named.contains(path.as_str()));
+        }
         // What is old is old beside the table's newest row, whoever wrote it.
         let newest = newest_ns(&commits);
         // The processors the server kept busy since it last looked, looked
@@ -414,7 +550,11 @@ impl Merger {
             }
         }
         for (writer, waiting, rest, left) in plans {
-            for task in plan_but(of_writer(commits.clone(), writer.as_deref()), &policy, waiting, newest, now_ms, &self.busy) {
+            // A merge that failed is not made again before its wait is
+            // over: until then its commits are kept out of the plan as
+            // those being read are, and the table's other merges go on.
+            let held = self.held_out();
+            for task in plan_but(of_writer(commits.clone(), writer.as_deref()), &policy, waiting, newest, now_ms, &held) {
                 // Of the plan of every writer's commits such a compactor
                 // takes the merges of old files, and of one writer's the
                 // others.
@@ -444,7 +584,7 @@ impl Merger {
         }
         self.gauges();
         self.said[0].set(&self.metrics.merge_held_bytes, self.held);
-        true
+        self.waits().is_zero()
     }
 
     /// The merges under way, those behind ingest apart from those of old
@@ -453,6 +593,7 @@ impl Merger {
         self.said[3].set(&self.metrics.merges_in_flight, (self.under_way - self.old_under_way) as u64);
         self.said[4].set(&self.metrics.old_merges_in_flight, self.old_under_way as u64);
         self.said[5].set(&self.metrics.merge_rows_under_way, self.rows_under_way);
+        self.said[6].set(&self.metrics.merges_waiting_after_failure, self.waiting_after());
     }
 
     fn start(&mut self, task: Task) {
@@ -541,6 +682,8 @@ impl Merger {
         let mut added: Vec<DataFile> = Vec::new();
         let (mut tasks, mut rows, mut old_tasks, mut old_rows) = (0u64, 0u64, 0u64, 0u64);
         let (mut folds, mut fold_rows, mut fold_files) = (0u64, 0u64, 0u64);
+        // The merges whose files go to the table, should it not take them.
+        let mut made: Vec<Tried> = Vec::new();
         for (task, bytes, merged) in finished {
             self.under_way -= 1;
             self.old_under_way -= usize::from(task.old);
@@ -577,6 +720,7 @@ impl Merger {
                         metrics.merge_store_ns.fetch_add(file.store_ns, Relaxed);
                     }
                     added.extend(files.iter().map(|merged| merged.file.clone()));
+                    made.push(Tried::of(&task));
                     replaced.extend(task.manifests);
                     if task.fold {
                         folds += 1;
@@ -592,15 +736,15 @@ impl Merger {
                 Err(err) if err.is::<Left>() || err.is::<Stopped>() => {}
                 Err(err) => {
                     // Its commits are free again, and a plan takes them
-                    // after a while.
-                    self.failed();
-                    eprintln!("a merge failed, and none begins for {:.1} s: {err:#}", self.waits().as_secs_f64());
+                    // once its wait is over.
+                    self.fail(&Tried::of(&task), "failed", &err);
                     metrics.merge_failures.fetch_add(1, Relaxed);
                 }
             }
         }
         self.said[0].set(&metrics.merge_held_bytes, self.held);
         if replaced.is_empty() {
+            self.said[6].set(&metrics.merges_waiting_after_failure, self.waiting_after());
             return;
         }
         let started = Instant::now();
@@ -616,18 +760,23 @@ impl Merger {
                 metrics.fold_files.fetch_add(fold_files, Relaxed);
                 metrics.merge_commits.fetch_add(1, Relaxed);
                 metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
-                (self.failures, self.not_before) = (0, None);
+                for path in made.iter().flat_map(|tried| &tried.manifests) {
+                    self.after.remove(path);
+                }
                 metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
                 metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
             }
             Err(err) => {
                 // The merged files are in the store and the table does not
-                // name them: the rows stay where they were.
-                self.failed();
-                eprintln!("merged files could not take their sources' place: {err:#}");
+                // name them: the rows stay where they were, and each of
+                // the merges is one that failed.
+                for tried in &made {
+                    self.fail(tried, "could not put what it made in its sources' place", &err);
+                }
                 metrics.merge_failures.fetch_add(tasks + old_tasks + folds, Relaxed);
             }
         }
+        self.said[6].set(&metrics.merges_waiting_after_failure, self.waiting_after());
         metrics.merge_commit_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
     }
 
@@ -691,7 +840,15 @@ impl Drop for Merger {
     /// no longer counted, as nothing is left to say when it ends.
     fn drop(&mut self) {
         let metrics = self.metrics.clone();
-        let gauges = [&metrics.merge_held_bytes, &metrics.left_writers, &metrics.old_rows_waiting, &metrics.merges_in_flight, &metrics.old_merges_in_flight, &metrics.merge_rows_under_way];
+        let gauges = [
+            &metrics.merge_held_bytes,
+            &metrics.left_writers,
+            &metrics.old_rows_waiting,
+            &metrics.merges_in_flight,
+            &metrics.old_merges_in_flight,
+            &metrics.merge_rows_under_way,
+            &metrics.merges_waiting_after_failure,
+        ];
         for (said, gauge) in self.said.iter().zip(gauges) {
             said.set(gauge, 0);
         }
@@ -796,4 +953,39 @@ pub(crate) fn old_room(jobs: usize, cores: f64, busy_cores: f64) -> usize {
 
 fn size_of(data: &Bytes, index: &Option<Bytes>) -> u64 {
     data.len() as u64 + index.as_ref().map_or(0, |index| index.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A merge that failed waits half a second, twice as long after each
+    /// time more and five minutes at the most; and the log says what it
+    /// was, how many times it has failed and when it is tried next, and
+    /// plainly, after five failures in the same way, that waiting does
+    /// not mend it.
+    #[test]
+    fn a_failed_merge_waits_longer_each_time_and_the_log_says_so() {
+        let waits: Vec<u128> = (1..=6).map(|failures| wait_after(failures).as_millis() / AFTER_FAILURE.as_millis()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32]);
+        assert_eq!((wait_after(0), wait_after(40), wait_after(u32::MAX)), (AFTER_FAILURE, AFTER_FAILURES_MOST, AFTER_FAILURES_MOST));
+        assert_eq!(AFTER_FAILURES_MOST, Duration::from_secs(300));
+
+        let not_there = || anyhow::Error::new(object_store::Error::NotFound { path: "data/a-7.parquet".into(), source: "no such file 7".into() }).context("reading a source");
+        let refused = anyhow::Error::new(object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() });
+        assert_eq!(way_of(&not_there()), way_of(&not_there()));
+        assert_ne!(way_of(&not_there()), way_of(&refused));
+        assert_eq!(way_of(&anyhow::anyhow!("row group 12 of 40 is short")), way_of(&anyhow::anyhow!("row group 3 of 7 is short")));
+        assert_ne!(way_of(&anyhow::anyhow!("row group 12 is short")), way_of(&anyhow::anyhow!("no room")));
+
+        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".into(), "m2".into()], files: 4, rows: 16_000, first: "s3://b/t/data/a-7.parquet".into() };
+        let failed = |failures, alike| Failed { merge: 1, failures, alike, way: way_of(&not_there()), not_before: Instant::now() };
+        let first = said_of(&tried, "failed", &failed(1, 1), wait_after(1), &not_there());
+        assert!(first.starts_with("a merge of old files failed, for the first time, and is tried again in 0.0 s; the table's other merges go on (4 files of 2 commits, 16000 rows, the first s3://b/t/data/a-7.parquet): reading a source"), "{first}");
+        let third = said_of(&tried, "failed", &failed(3, 2), Duration::from_secs(2), &not_there());
+        assert!(third.contains("failed, 3 times running, and is tried again in 2.0 s;") && !third.contains("mended"), "{third}");
+        let plain = said_of(&tried, "failed", &failed(7, 5), Duration::from_secs(32), &not_there());
+        assert!(plain.contains("failed, 7 times running and the last 5 in the same way: it will not go through until what it fails for is mended. It is tried again in 32.0 s, and every 300 s at the most;"), "{plain}");
+        assert!(plain.ends_with("data/a-7.parquet not found: no such file 7") || plain.contains("no such file 7"), "{plain}");
+    }
 }

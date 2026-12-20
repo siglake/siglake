@@ -261,6 +261,10 @@ counters! {
     merge_commits,
     /// Merges that failed, or whose files the table could not take.
     merge_failures,
+    /// Merges that failed and wait to be made again (gauge): each is kept
+    /// out of the plans for a while, longer each time it fails, while the
+    /// table's other merges go on.
+    merges_waiting_after_failure,
     /// Times a worker that had nothing to do let go of what it keeps
     /// between batches.
     workers_rested,

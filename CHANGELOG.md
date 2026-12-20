@@ -133,6 +133,26 @@
   that is killed still leaves its uploads behind: a bucket wants its rule
   for unfinished uploads all the same (see "What a compactor holds" in
   [running.md](docs/running.md)). In 1.0.0 and 1.0.1.
+- **A merge that fails waits by itself, and longer each time.** After a
+  merge had failed no merge of its table began for a while, half a minute
+  at the most, and then the same merge was made again: one merge that
+  could not go through, for a file of its sources that was not there or a
+  part the store would not take, held up every other merge of its table
+  for as long as it failed, and read its sources again every half minute.
+  Now the wait is the merge's own: half a second after it first fails,
+  twice as long after each time more, five minutes at the most, and the
+  table's other merges go on meanwhile, in a server and in a compactor,
+  of fresh commits, of old files and of late rows. Each failure's line in
+  the log says what failed, how many times running and when it is tried
+  next, and after five failures in the same way that it will not go
+  through until what it fails for is mended. Nothing is given up for
+  good. `siglake_merges_waiting_after_failure` (and
+  `merges_waiting_after_failure` in a compactor's report and the
+  statistics) is how many merges wait so, and `siglake loadgen
+  --wait-merged` takes a table with one for a table not yet at rest. Its
+  cost: merges that failed while a store was away begin again up to five
+  minutes after it is back, where it was half a minute. In 1.0.0 and
+  1.0.1.
 
 ## 1.0.1, 20 December 2026
 

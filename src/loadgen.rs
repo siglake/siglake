@@ -878,6 +878,9 @@ struct Merges {
     rows: u64,
     ended: u64,
     failed: u64,
+    /// Merges that failed and wait to be made again, where the server
+    /// says them.
+    after_failure: u64,
 }
 
 impl Merges {
@@ -889,12 +892,13 @@ impl Merges {
             rows: stats.rows_committed,
             ended: stats.merges + stats.old_merges + stats.folds,
             failed: stats.merge_failures,
+            after_failure: stats.merges_waiting_after_failure,
         }
     }
 
     /// Whether the server says it has merges to do.
     fn owed(&self) -> bool {
-        self.under_way > 0 || self.waiting_rows > 0 || self.rows_under_way > 0
+        self.under_way > 0 || self.waiting_rows > 0 || self.rows_under_way > 0 || self.after_failure > 0
     }
 }
 
@@ -914,9 +918,12 @@ const REST_MARGIN: Duration = Duration::from_millis(if cfg!(test) { 100 } else {
 /// ended, the merges that one left to do. So nothing under way is rest
 /// only once the quiet wait and two such looks have passed since the last
 /// commit, and two looks since the last merge ended. A merge that failed
-/// is begun again after half a minute at the most
-/// ([`crate::merger::AFTER_FAILURES_MOST`]): once one has, the rest has to
-/// last that much longer.
+/// waits to be made again, and a server says how many do
+/// (`merges_waiting_after_failure`): those are merges it has to do. A
+/// server of 1.0.1 or before does not say it, and began a merge again
+/// half a minute at the most after one had failed
+/// ([`AFTER_FAILURE_UNSAID`]): once one has failed, the rest has to last
+/// that much longer.
 fn holds(quiet_ms: Option<u64>, pace_ms: u64, failed: bool) -> (Duration, Duration) {
     let pace = match pace_ms {
         0 => Duration::from_secs_f64(crate::engine::COMMIT_INTERVAL_SECS),
@@ -924,8 +931,12 @@ fn holds(quiet_ms: Option<u64>, pace_ms: u64, failed: bool) -> (Duration, Durati
     };
     let looks = 2 * pace + REST_MARGIN;
     let quiet = quiet_ms.map_or(Duration::from_secs_f64(crate::engine::MERGE_QUIET_SECS), Duration::from_millis);
-    (quiet + looks, if failed { looks + crate::merger::AFTER_FAILURES_MOST } else { looks })
+    (quiet + looks, if failed { looks + AFTER_FAILURE_UNSAID } else { looks })
 }
+
+/// The longest a server that does not say its merges waiting after a
+/// failure had one wait.
+const AFTER_FAILURE_UNSAID: Duration = Duration::from_secs(30);
 
 /// How a wait for a server's merges went.
 struct Settle {
@@ -2001,7 +2012,7 @@ mod tests {
         assert_eq!(holds(Some(0), 5000, false), (secs(10) + margin, secs(10) + margin));
         assert_eq!(holds(Some(120_000), 1000, false).0, secs(122) + margin);
         // After a merge that failed, as long as the server may wait before it begins another.
-        assert_eq!(holds(Some(30_000), 5000, true).1, secs(10) + margin + crate::merger::AFTER_FAILURES_MOST);
+        assert_eq!(holds(Some(30_000), 5000, true).1, secs(10) + margin + secs(30));
         // And what says that merges are owed.
         let owed = |change: fn(&mut Snapshot)| {
             let mut stats = Snapshot::default();
@@ -2010,5 +2021,7 @@ mod tests {
         };
         assert!(!owed(|_| ()) && !owed(|stats| stats.merges = 3));
         assert!(owed(|stats| stats.merges_in_flight = 1) && owed(|stats| stats.old_merges_in_flight = 1) && owed(|stats| stats.old_rows_waiting = 1) && owed(|stats| stats.merge_rows_under_way = 1));
+        // A merge that failed and waits to be made again is one the server has to do.
+        assert!(owed(|stats| stats.merges_waiting_after_failure = 1));
     }
 }

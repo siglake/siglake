@@ -293,6 +293,7 @@ fn done(metrics: &Metrics) -> serde_json::Map<String, serde_json::Value> {
         ("left_merges", count(&metrics.left_merges)),
         ("merge_commits", count(&metrics.merge_commits)),
         ("merge_failures", count(&metrics.merge_failures)),
+        ("merges_waiting_after_failure", count(&metrics.merges_waiting_after_failure)),
         ("commit_conflicts", count(&metrics.commit_conflicts)),
         ("upkeep_runs", count(&metrics.upkeep_runs)),
         ("upkeep_objects", count(&metrics.upkeep_objects)),

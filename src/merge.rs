@@ -6366,6 +6366,98 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A merge that fails waits by itself. Its sources are not tried again
+    /// before a wait that is longer each time it fails, the table's other
+    /// merges go on meanwhile, and the server says that one waits. When it
+    /// goes through nothing is remembered of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_that_fails_waits_by_itself_and_the_others_go_on() {
+        use crate::merger::{MergeConfig, Merger};
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("siglake-merge-waits-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Eight commits of one file of four thousand rows: old files, of
+        // which two merges of old files make two, one merge at a time.
+        for commit in 0..8usize {
+            let source = source(&batch(commit * 10_000, 4000), "time-buckets,group-counts,seg3");
+            let name = format!("ab-00-{commit:06}");
+            let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            let sidecar = source.index.clone().unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            let file = DataFile {
+                path: store.url_for(&data),
+                size: source.data.len() as u64,
+                rows: source.file.rows,
+                min_ts_ns: source.file.min_ts_ns,
+                max_ts_ns: source.file.max_ts_ns,
+                sorted: true,
+                day: None,
+                stats: None,
+                index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                index_blob: None,
+            };
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        let count = |counter: &std::sync::atomic::AtomicU64| counter.load(Relaxed);
+        // A file of the first merge is not in the store: that merge cannot
+        // go through, however often it is made.
+        let gone = dir.join("data/ab-00-000001.parquet");
+        let bytes = std::fs::read(&gone).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        merger.plan(&mut table).await;
+        assert_eq!(count(&metrics.old_merges_in_flight), 1);
+        merger.drain_all(&mut table).await;
+        assert_eq!((count(&metrics.merge_failures), count(&metrics.old_merges), merger.failing()), (1, 0, vec![(1, 1)]));
+        // The second merge is made while the first fails and waits: with
+        // the one place there is, it is never made by a server that takes
+        // the first again whenever it may take anything.
+        let began = Instant::now();
+        while count(&metrics.old_merges) == 0 {
+            assert!(began.elapsed() < std::time::Duration::from_secs(10), "the table's other merge was not made: {} failures", count(&metrics.merge_failures));
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let rows = |files: Vec<Arc<Vec<LiveFile>>>| files.iter().flat_map(|files| files.iter().map(|f| f.rows)).collect::<Vec<u64>>();
+        assert_eq!(rows(table.list_files().await.unwrap()).iter().filter(|&&rows| rows == 16_000).count(), 1);
+        // The first is made again after each wait, and each wait is twice
+        // the last: after six failures it is 640 ms here, where the first
+        // was 20. While it waits nothing of it begins, the server says
+        // that one merge waits, and a table gone quiet is not yet at rest.
+        while count(&metrics.merge_failures) < 6 {
+            assert!(began.elapsed() < std::time::Duration::from_secs(20), "{} failures", count(&metrics.merge_failures));
+            tokio::time::sleep(merger.waits()).await;
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+        }
+        assert_eq!((count(&metrics.merge_failures), merger.failing()), (6, vec![(6, 6)]));
+        let wait = merger.waits();
+        assert!(wait > std::time::Duration::from_millis(400) && wait <= std::time::Duration::from_millis(640), "{wait:?}");
+        merger.plan(&mut table).await;
+        assert!(merger.idle(), "a merge that had failed was made again before its wait was over");
+        assert_eq!(merger.plan_quiet(&mut table).await, None);
+        assert_eq!((count(&metrics.merges_waiting_after_failure), count(&metrics.merge_failures), count(&metrics.old_merges)), (1, 6, 1));
+        // Its file is there again: after the wait the merge goes through,
+        // and nothing waits or is remembered.
+        std::fs::write(&gone, &bytes).unwrap();
+        tokio::time::sleep(merger.waits()).await;
+        merger.plan(&mut table).await;
+        assert_eq!((count(&metrics.old_merges_in_flight), count(&metrics.merges_waiting_after_failure)), (1, 0));
+        merger.drain_all(&mut table).await;
+        assert_eq!((count(&metrics.old_merges), count(&metrics.merge_failures), count(&metrics.merges_waiting_after_failure)), (2, 6, 0));
+        assert_eq!((merger.failing(), merger.waits()), (vec![], std::time::Duration::ZERO));
+        assert_eq!(rows(table.list_files().await.unwrap()), [16_000, 16_000]);
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(false));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Work on old files that is under way when its table is closed is
     /// ended where it is, and what it was sending is given up in the
     /// store: no upload is left there with parts and no end. Nothing has

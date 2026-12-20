@@ -857,9 +857,11 @@ does not take a reader out for one asker's question.
   says there are too few compactors. `siglake_folds`, `siglake_fold_rows` and
   `siglake_fold_files` count late rows folded into their days.
   `siglake_merges_in_flight` and `siglake_old_merges_in_flight` are the
-  merges under way. A server's table is at rest, its files no longer
-  changing, when those and `siglake_old_rows_waiting` are nothing and
-  stay so: a server begins the merges of what a quiet table has waiting
+  merges under way, and `siglake_merges_waiting_after_failure` those that
+  failed and wait to be made again: above nothing for long, a merge is
+  failing every time, and the log says which and for what. A server's
+  table is at rest, its files no longer changing, when those and
+  `siglake_old_rows_waiting` are nothing and stay so: a server begins the merges of what a quiet table has waiting
   only once it has had no rows to commit for `--merge-quiet-secs` (30;
   `siglake_merge_quiet_ms` says what a server has), at the next of its
   looks at the table, which come a commit interval apart, and after a
@@ -1394,12 +1396,28 @@ request the client has given up on.
 - **A server** tries the upload of a file again until it is stored, and a
   commit likewise: the rows are acknowledged, and until they are committed
   they are in its log. A merge that fails leaves its sources as they were
-  and is planned again after a wait, half a second and twice as long after
-  each one more that fails, up to half a minute, so that a store that
-  refuses everything at once is not asked for the same merge over and
-  over.
-- **A compactor** does the same with its merges. What its upkeep could not
-  delete it says and tries at its next look.
+  and is made again after a wait of its own: half a second after it first
+  fails, twice as long after each time more, five minutes at the most, so
+  that a store that refuses everything at once is not asked for the same
+  merge over and over, and a merge that cannot go through does not read
+  its sources again and again. The wait is that merge's: the table's
+  other merges go on, of fresh commits, of old files and of late rows
+  alike. A merge is the same merge again when it takes any commit of the
+  one that failed, and what is remembered of it goes when it goes through
+  or the table no longer names its commits. Each failure is a line in the
+  log that says what failed (which kind of merge, its files, commits and
+  rows, and the first file), how many times running, when it is tried
+  next, and what the store or the merge said. After five failures in the
+  same way the line says that it will not go through until what it fails
+  for is mended; it is tried every five minutes all the same, and nothing
+  is given up for good. `siglake_merges_waiting_after_failure` is how
+  many merges wait so, and `siglake_merge_failures` counts the failures.
+  The cost of the longer wait: merges that failed while a store was away
+  for some minutes begin again up to five minutes after it is back,
+  where it was half a minute.
+- **A compactor** does the same with its merges, and its report has
+  `merges_waiting_after_failure` beside `merge_failures`. What its upkeep
+  could not delete it says and tries at its next look.
 - **A reader** tells a question whose read failed to ask again: 503 with
   the kind `store` and `Retry-After: 1`. Nothing of the failure is kept,
   and the next question reads anew.
