@@ -9,14 +9,63 @@
 //! table's list of files and the files' own footers, so any reader that
 //! holds the version can plan any part, and the parts together are the
 //! table's rows, each once.
+//!
+//! **The cut** ([`cut_of`]). A plan made of a part has a place below which
+//! rows are only handed on one by one, so that what the parts give there,
+//! taken together, is what one reader would have there of all the rows.
+//! Every reader runs its plan up to that place; what is above it is run
+//! once, over the parts together. Where the cut may be, looking from the
+//! top of the plan down:
+//!
+//! * rows with one limit at most, which is held to once more;
+//! * an aggregate's first step over such rows: what the parts give is
+//!   DataFusion's own state of each aggregate (a sum and a count for an
+//!   average, the set of values for a count of distinct ones), and the last
+//!   step is run once;
+//! * a sort over such rows: each part comes sorted, cut to the rows the
+//!   sort keeps if it keeps a few, and they are merged and cut once;
+//! * the counts the indexes give by a column's values or by the minute
+//!   ([`crate::counts`]), which are added up by their values.
+//!
+//! A plan with no such place has no cut, and is one reader's: a join of two
+//! tables, a table read twice, a limit under an aggregate, an aggregate that
+//! stops at a count of groups, a limit within a limit, rows left out of the
+//! start of an answer that is in no order. What is above the cut (a HAVING,
+//! a second aggregate, a window, the limit) is run once, over what was put
+//! together.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use arrow::array::{ArrayRef, Int64Array, RecordBatch, UInt32Array};
+use arrow::datatypes::SchemaRef;
+use arrow::row::{RowConverter, SortField};
 use datafusion::catalog::Session;
+use datafusion::common::alias::AliasGenerator;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::JoinType;
+use datafusion::datasource::physical_plan::ParquetSource;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
-use datafusion::execution::SessionState;
+use datafusion::execution::{SendableRecordBatchStream, SessionState, TaskContext};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, EmissionType};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties};
 use object_store::path::Path;
 
 /// What a refusal of a part says first, wherever it is said.
@@ -82,8 +131,14 @@ impl Share {
     /// session and not kept beside the task that plans: a task begun while
     /// a plan is made would not have it, and a plan made without it is of
     /// the whole table and says nothing of that.
+    ///
+    /// The names DataFusion makes up for columns while it plans are counted
+    /// on from the last plan made in the session. A part is planned from
+    /// their start, so that every part's plan names its columns as the
+    /// others do, whatever its reader planned before.
     pub(crate) fn told_to(self: &Arc<Self>, mut state: SessionState) -> SessionState {
         state.config_mut().set_extension(self.clone());
+        state.execution_props_mut().alias_generator = Arc::new(AliasGenerator::new());
         state
     }
 
@@ -177,18 +232,440 @@ impl Part {
     }
 }
 
+/// What is above a cut, over what the parts give there together.
+type Above = Box<dyn FnOnce(Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> + Send>;
+
+/// The places a plan made of a part is cut at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Rows, with one limit at most.
+    Rows,
+    /// The states of an aggregate's first step.
+    States,
+    /// A sort, of all its rows or of the few it keeps.
+    Sorted,
+    /// The counts the indexes give by value.
+    Counts,
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Kind::Rows => "rows",
+            Kind::States => "states",
+            Kind::Sorted => "sorted",
+            Kind::Counts => "counts",
+        })
+    }
+}
+
+/// Where a plan made of a part of the tables' rows is cut ([`cut_of`]).
+pub(crate) struct Cut {
+    kind: Kind,
+    /// What every reader runs of its part.
+    below: Arc<dyn ExecutionPlan>,
+    /// What the cut is, in words that are the same for every part of a
+    /// question that is cut at the same place.
+    reads: String,
+    above: Above,
+    /// The order each part comes in, and the rows kept of it, at a sort.
+    sorted: Option<(LexOrdering, Option<usize>)>,
+}
+
+/// What a reader that asks for the parts of a question, or is asked for
+/// one, does with the cut of its plan.
+#[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet: until one does, a plan is cut and put together again by the tests alone"))]
+impl Cut {
+    /// Which of the places the plan is cut at.
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// What the cut is, in words. Every reader makes its own plan of a
+    /// question, and the plans of the parts must be one plan: two readers
+    /// hold these words to one another before what they ran is put together.
+    pub(crate) fn reads(&self) -> &str {
+        &self.reads
+    }
+
+    /// What a reader runs of its part, as it stands in the part's plan.
+    pub(crate) fn below(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.below
+    }
+
+    /// What a reader hands on of its part: [`Cut::below`], as one stream in
+    /// the sort's order where the cut is a sort, and with each group's
+    /// states put together across the reader's streams where it is an
+    /// aggregate's first step (every stream of a first step says each group
+    /// it met, so a group met in sixteen would be handed on sixteen times).
+    /// `streams` is how many the groups are put together in.
+    pub(crate) fn given(&self, streams: usize) -> Result<Arc<dyn ExecutionPlan>> {
+        let below = self.below.clone();
+        let many = below.output_partitioning().partition_count() > 1;
+        if let Some((by, fetch)) = self.sorted.as_ref().filter(|_| many) {
+            return Ok(Arc::new(SortPreservingMergeExec::new(by.clone(), below).with_fetch(*fetch)));
+        }
+        match below.downcast_ref::<AggregateExec>() {
+            Some(first) if *first.mode() == AggregateMode::Partial && many => reduced(first, below.clone(), streams),
+            _ => Ok(below),
+        }
+    }
+
+    /// The plan of what is above the cut, over `together`: what every part
+    /// gives at the cut, each part in streams of its own ([`Cut::given`] of
+    /// it, or its [`Cut::below`] as it stands), and every stream in the
+    /// sort's order where the cut is a sort.
+    pub(crate) fn over(self, together: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        (self.above)(together)
+    }
+}
+
+fn reads(kind: Kind, schema: &SchemaRef, more: &str) -> String {
+    let columns: Vec<String> = schema.fields().iter().map(|field| format!("{} {}", field.name(), field.data_type())).collect();
+    format!("{kind} {more} | {}", columns.join(", "))
+}
+
+/// A scan of a table's files as a table of ours plans it
+/// ([`crate::provider`]).
+fn scan_of_ours(node: &Arc<dyn ExecutionPlan>) -> bool {
+    let scan = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>());
+    scan.is_some_and(|(config, _)| config.object_store_url.as_str().starts_with("siglake://"))
+}
+
+/// A scan of a table's files, or of none of them.
+fn leaf_of_ours(node: &Arc<dyn ExecutionPlan>) -> bool {
+    scan_of_ours(node) || node.is::<crate::provider::RowCountExec>() || node.is::<EmptyExec>()
+}
+
+/// A node that hands its inputs' rows on one by one, or leaves some out.
+fn hands_rows_on(node: &Arc<dyn ExecutionPlan>) -> bool {
+    node.is::<FilterExec>()
+        || node.is::<ProjectionExec>()
+        || node.is::<RepartitionExec>()
+        || node.is::<CoalescePartitionsExec>()
+        || node.is::<CooperativeExec>()
+        || node.is::<UnionExec>()
+        // Around a join, and under it: they end its turns ([`crate::paced`]).
+        || node.is::<crate::paced::PacedExec>()
+        || node.is::<crate::paced::TurnExec>()
+}
+
+/// Whether `plan` reads nothing of a table: its rows are given in the
+/// question itself.
+fn reads_nothing(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let reads = scan_of_ours(plan) || plan.is::<crate::provider::RowCountExec>() || plan.is::<crate::counts::CountsExec>();
+    !reads && plan.children().into_iter().all(reads_nothing)
+}
+
+/// Whether `node` is a join of a table's rows with rows that are of no
+/// table: rows given in the question itself (a list of values, as the
+/// bounds of a histogram's buckets are), set against every row of a table
+/// or against those that match them. Each row of the table then makes its
+/// rows of the join whichever part it is of, so the join of a part is the
+/// part of the join. Only a join that keeps the pairs that match: one that
+/// also keeps a row for which nothing matched would keep, in every part,
+/// the given rows nothing in that part matched.
+fn set_against_what_is_given(node: &Arc<dyn ExecutionPlan>) -> bool {
+    let pairs = node.is::<CrossJoinExec>()
+        || node.downcast_ref::<NestedLoopJoinExec>().is_some_and(|join| *join.join_type() == JoinType::Inner)
+        || node.downcast_ref::<HashJoinExec>().is_some_and(|join| *join.join_type() == JoinType::Inner);
+    let children = node.children();
+    let [left, right] = children.as_slice() else { return false };
+    pairs && ((reads_nothing(left) && row_by_row(right)) || (reads_nothing(right) && row_by_row(left)))
+}
+
+/// Whether `node` gives, of a part of a table, the rows it would give of
+/// the whole table that come of that part: scans of ours under nodes that
+/// hand rows on, and nowhere a count of rows to stop at.
+fn row_by_row(node: &Arc<dyn ExecutionPlan>) -> bool {
+    if node.fetch().is_some() {
+        return false;
+    }
+    let children = node.children();
+    if children.is_empty() { leaf_of_ours(node) } else { set_against_what_is_given(node) || (hands_rows_on(node) && children.into_iter().all(row_by_row)) }
+}
+
+/// [`row_by_row`], but for the counts of rows to stop at, which are put in
+/// `limits`; none of them after rows left out of the start.
+fn rows_within_limits(node: &Arc<dyn ExecutionPlan>, limits: &mut Vec<usize>) -> bool {
+    limits.extend(node.fetch());
+    if node.downcast_ref::<GlobalLimitExec>().is_some_and(|limit| limit.skip() != 0) {
+        return false;
+    }
+    let children = node.children();
+    if children.is_empty() {
+        return leaf_of_ours(node);
+    }
+    (hands_rows_on(node) || node.is::<GlobalLimitExec>() || node.is::<LocalLimitExec>()) && children.into_iter().all(|child| rows_within_limits(child, limits))
+}
+
+fn states_of(aggregate: &AggregateExec) -> String {
+    let by: Vec<String> = aggregate.group_expr().expr().iter().map(|(expr, name)| format!("{expr} as {name}")).collect();
+    let of: Vec<String> = aggregate
+        .aggr_expr()
+        .iter()
+        .map(|of| format!("{}{}({})", of.name(), if of.is_distinct() { " distinct" } else { "" }, of.expressions().iter().map(|expr| expr.to_string()).collect::<Vec<_>>().join(", ")))
+        .collect();
+    format!("by [{}] of [{}]", by.join(", "), of.join(", "))
+}
+
+/// The parts together, in streams as the part's own came at the cut where
+/// what is above may count on them. A last step that was planned over one
+/// stream finishes each stream it is given by itself: given a stream for
+/// each part, a group would come out once for every part that holds it,
+/// and nothing would say so. And a step planned over streams that each
+/// hold all of a group's rows needs the parts' rows dealt so again.
+fn streamed_as(planned: &Partitioning, together: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    Ok(match planned {
+        Partitioning::Hash(by, streams) => Arc::new(RepartitionExec::try_new(together, Partitioning::Hash(by.clone(), *streams))?),
+        one if one.partition_count() == 1 => Arc::new(CoalescePartitionsExec::new(together)),
+        _ => together,
+    })
+}
+
+/// The cut at `node` itself, if it is a place for one. `merged` is how many
+/// rows a merge above `node` keeps of its streams, where there is one with
+/// nothing between that does more than hand each row on in its place.
+fn here(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result<Option<Cut>> {
+    if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+        // One that stops at a count of groups is left to one reader: every
+        // part would stop at groups of its own. So is one over rows that
+        // stop at a count.
+        if aggregate.limit_options().is_some() || !row_by_row(aggregate.input()) {
+            return Ok(None);
+        }
+        let said = states_of(aggregate);
+        return Ok(match aggregate.mode() {
+            AggregateMode::Partial => {
+                let planned = node.output_partitioning().clone();
+                let above: Above = Box::new(move |together| streamed_as(&planned, together));
+                Some(Cut { kind: Kind::States, reads: reads(Kind::States, &node.schema(), &said), below: node.clone(), above, sorted: None })
+            }
+            // One step where the part's rows came in one stream: its first
+            // step is every reader's, and its last is run once.
+            AggregateMode::Single | AggregateMode::SinglePartitioned => {
+                let first: Arc<dyn ExecutionPlan> =
+                    Arc::new(AggregateExec::try_new(AggregateMode::Partial, aggregate.group_expr().clone(), aggregate.aggr_expr().to_vec(), aggregate.filter_expr().to_vec(), aggregate.input().clone(), aggregate.input_schema())?);
+                let (by, of, rows) = (aggregate.group_expr().as_final(), aggregate.aggr_expr().to_vec(), aggregate.input_schema());
+                let above: Above = Box::new(move |together| {
+                    let unfiltered = vec![None; of.len()];
+                    Ok(Arc::new(AggregateExec::try_new(AggregateMode::Final, by, of, unfiltered, Arc::new(CoalescePartitionsExec::new(together)), rows)?))
+                });
+                Some(Cut { kind: Kind::States, reads: reads(Kind::States, &first.schema(), &said), below: first, above, sorted: None })
+            }
+            _ => None,
+        });
+    }
+    if let Some(sort) = node.downcast_ref::<SortExec>().filter(|sort| row_by_row(sort.input())) {
+        let (by, fetch) = (sort.expr().clone(), sort.fetch());
+        // A sort that keeps a few rows of each of several streams is of the
+        // rows a merge above it keeps of them all, and of nothing without
+        // one: so many rows a stream are one reader's streams and no
+        // others'. The merge is found here whichever of the nodes that only
+        // hand rows on DataFusion put between the two, so that the plans of
+        // two parts, made with those in other places, are cut at one place.
+        let kept_of_all = |kept: usize| node.output_partitioning().partition_count() == 1 || merged.is_some_and(|merged| merged.is_some_and(|merged| merged <= kept));
+        if fetch.is_some_and(|kept| !kept_of_all(kept)) {
+            return Ok(None);
+        }
+        let merging = by.clone();
+        let above: Above = Box::new(move |together| Ok(Arc::new(SortPreservingMergeExec::new(merging, together).with_fetch(fetch))));
+        return Ok(Some(Cut { kind: Kind::Sorted, reads: reads(Kind::Sorted, &node.schema(), &format!("by [{by}] fetch {fetch:?}")), below: node.clone(), above, sorted: Some((by, fetch)) }));
+    }
+    if let Some(counts) = node.downcast_ref::<crate::counts::CountsExec>() {
+        // Added up by their values, so every value's column must be there.
+        let schema = node.schema();
+        let values = schema.fields().iter().filter(|field| field.name() != crate::counts::ROWS).count();
+        if values == 0 || values != counts.by().len() {
+            return Ok(None);
+        }
+        let above: Above = Box::new(|together| Ok(Arc::new(SummedExec::new(together))));
+        return Ok(Some(Cut { kind: Kind::Counts, reads: reads(Kind::Counts, &schema, &counts.by().join(", ")), below: node.clone(), above, sorted: None }));
+    }
+    Ok(None)
+}
+
+/// The highest cut in the one line of nodes from `node` down, and what is
+/// above it made again over the parts together. `merged` is as [`here`]
+/// takes it.
+fn under(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result<Option<Cut>> {
+    if let Some(found) = here(node, merged)? {
+        return Ok(Some(found));
+    }
+    let children = node.children();
+    let [child] = children.as_slice() else { return Ok(None) };
+    let merged = match node.downcast_ref::<SortPreservingMergeExec>() {
+        Some(merge) => Some(merge.fetch()),
+        None if node.is::<ProjectionExec>() || node.is::<CooperativeExec>() => merged,
+        None => None,
+    };
+    let Some(Cut { kind, below, reads, above, sorted }) = under(child, merged)? else { return Ok(None) };
+    let node = node.clone();
+    Ok(Some(Cut { kind, below, reads, sorted, above: Box::new(move |together| replace_children_if_necessary(node, vec![above(together)?])) }))
+}
+
+/// Whether what a part gives at a cut comes in an order that the parts
+/// taken together do not come in. A sort's order is made again where its
+/// parts are merged; any other is lost, and whatever above the cut was
+/// planned to find its rows in that order (a step that needs it, or the
+/// answer itself, where a sort was left out because the rows came sorted)
+/// would be wrong over the parts and say nothing.
+fn loses_an_order(sorted: bool, below: &Arc<dyn ExecutionPlan>) -> bool {
+    !sorted && below.output_ordering().is_some()
+}
+
+/// Where `plan`, which was made of a part of the tables' rows for
+/// `question`, is cut, if anywhere.
+#[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet: until one does, a plan is cut by the tests alone"))]
+pub(crate) fn cut_of(question: &LogicalPlan, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Cut>> {
+    // A question that reads two tables, or one twice, is one reader's: a
+    // row of one part would have to meet the rows of every part. The plan
+    // does not say which it is, since a table may plan one reading of it as
+    // several scans; the question does.
+    let mut tables = 0usize;
+    question.apply_with_subqueries(|node| {
+        tables += usize::from(matches!(node, LogicalPlan::TableScan(_)));
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    if tables != 1 {
+        return Ok(None);
+    }
+    let mut limits = Vec::new();
+    let found = if rows_within_limits(plan, &mut limits) {
+        // One limit, said wherever DataFusion pushed it to; two that
+        // differ are a limit within a limit, which one reader answers.
+        let fetch = limits.first().copied();
+        if limits.iter().any(|limit| Some(*limit) != fetch) {
+            return Ok(None);
+        }
+        let above: Above = Box::new(move |together| {
+            Ok(match fetch {
+                Some(fetch) => Arc::new(GlobalLimitExec::new(Arc::new(CoalescePartitionsExec::new(together)), 0, Some(fetch))),
+                None => together,
+            })
+        });
+        Some(Cut { kind: Kind::Rows, reads: reads(Kind::Rows, &plan.schema(), &format!("fetch {fetch:?}")), below: plan.clone(), above, sorted: None })
+    } else {
+        under(plan, None)?
+    };
+    Ok(found.filter(|cut| !loses_an_order(cut.sorted.is_some(), &cut.below)))
+}
+
+/// The states of a reader's first step, each group's put together across
+/// the reader's streams. They are states as before (DataFusion's
+/// `PartialReduce`), so the last step takes them as it takes the first
+/// step's.
+fn reduced(first: &AggregateExec, states: Arc<dyn ExecutionPlan>, streams: usize) -> Result<Arc<dyn ExecutionPlan>> {
+    let (by, of) = (first.group_expr().as_final(), first.aggr_expr().to_vec());
+    let together: Arc<dyn ExecutionPlan> = if by.is_empty() {
+        Arc::new(CoalescePartitionsExec::new(states))
+    } else {
+        Arc::new(RepartitionExec::try_new(states, Partitioning::Hash(by.input_exprs(), streams.max(1)))?)
+    };
+    let unfiltered = vec![None; of.len()];
+    Ok(Arc::new(AggregateExec::try_new(AggregateMode::PartialReduce, by, of, unfiltered, together, first.input_schema())?))
+}
+
+/// The counts of every part, added up by their values.
+#[derive(Debug)]
+struct SummedExec {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+}
+
+impl SummedExec {
+    fn new(input: Arc<dyn ExecutionPlan>) -> SummedExec {
+        let properties = PlanProperties::new(EquivalenceProperties::new(input.schema()), Partitioning::UnknownPartitioning(1), EmissionType::Final, input.boundedness());
+        SummedExec { input, properties: Arc::new(properties) }
+    }
+}
+
+impl DisplayAs for SummedExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "SummedExec")
+    }
+}
+
+impl ExecutionPlan for SummedExec {
+    fn name(&self) -> &str {
+        "SummedExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(self: Arc<Self>, mut children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+        match children.pop() {
+            Some(input) if children.is_empty() => Ok(Arc::new(SummedExec::new(input))),
+            _ => Err(DataFusionError::Internal("SummedExec has one input".to_string())),
+        }
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!("SummedExec has no stream {partition}")));
+        }
+        let (schema, input) = (self.schema(), self.input.clone());
+        let summed = async move {
+            let batches = datafusion::physical_plan::collect(input, context).await?;
+            summed(&schema, &batches)
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), futures::stream::once(summed))))
+    }
+}
+
+/// One row for each set of values in `batches`, in the order of the
+/// values, with the sum of its counts where the counts are among the columns.
+fn summed(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<RecordBatch> {
+    let all = arrow::compute::concat_batches(schema, batches)?;
+    let counted = schema.index_of(crate::counts::ROWS).ok();
+    let values: Vec<usize> = (0..schema.fields().len()).filter(|at| Some(*at) != counted).collect();
+    let converter = RowConverter::new(values.iter().map(|at| SortField::new(schema.field(*at).data_type().clone())).collect())?;
+    let rows = converter.convert_columns(&values.iter().map(|at| all.column(*at).clone()).collect::<Vec<_>>())?;
+    let counts = match counted {
+        Some(at) => Some(all.column(at).as_any().downcast_ref::<Int64Array>().ok_or_else(|| DataFusionError::Internal("counts that are not whole numbers".to_string()))?.clone()),
+        None => None,
+    };
+    let mut sums: BTreeMap<arrow::row::Row<'_>, (u32, i64)> = BTreeMap::new();
+    for (at, row) in rows.iter().enumerate() {
+        let sum = sums.entry(row).or_insert((at as u32, 0));
+        sum.1 += counts.as_ref().map_or(0, |counts| counts.value(at));
+    }
+    let first = UInt32Array::from_iter_values(sums.values().map(|(at, _)| *at));
+    let columns = (0..schema.fields().len())
+        .map(|at| match Some(at) == counted {
+            true => Ok(Arc::new(Int64Array::from_iter_values(sums.values().map(|(_, sum)| *sum))) as ArrayRef),
+            false => Ok(arrow::compute::take(all.column(at), &first, None)?),
+        })
+        .collect::<Result<Vec<ArrayRef>>>()?;
+    Ok(RecordBatch::try_new(schema.clone(), columns)?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
 
-    use arrow::array::{Array, Float64Array, RecordBatch};
+    use arrow::array::{Array, Float64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
     use arrow::util::display::{ArrayFormatter, FormatOptions};
     use datafusion::common::stats::Precision;
+    use datafusion::common::tree_node::{Transformed, TreeNode};
     use datafusion::dataframe::DataFrame;
-    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::PhysicalSortExpr;
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-    use datafusion::physical_plan::ExecutionPlan;
+    use futures::StreamExt;
     use siglake::batch::Shape;
     use siglake::iceberg::{Table, TableOptions};
     use siglake::index::IndexSet;
@@ -601,5 +1078,622 @@ mod tests {
             assert!(planned.as_ref().is_err_and(|said| said.contains(REFUSED) && said.contains(&format!("version {version}"))), "{sql}: {planned:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The cut.
+
+    /// The plan that answers `frame` in the parts `shares`, and where it
+    /// was cut: each part's plan cut, what is below the cuts put together,
+    /// and what is above one of them put over that. `None` where no part's
+    /// plan has a place to cut, and an error where the parts' plans are not
+    /// cut alike. The first part is put as it stands in its plan, as a
+    /// reader that asks has its own; with `handed`, as a reader hands a
+    /// part on, like the rest.
+    async fn in_parts(frame: &DataFrame, shares: &[Arc<Share>], handed: bool) -> Result<Option<(Kind, String, Arc<dyn ExecutionPlan>)>> {
+        let streams = frame.clone().into_parts().0.config().target_partitions();
+        let (mut cuts, mut plans) = (Vec::new(), Vec::new());
+        for share in shares {
+            let (question, plan) = planned_of(frame, Some(share)).await?;
+            cuts.push(cut_of(&question, &plan)?);
+            plans.push(plan);
+        }
+        if cuts.iter().all(Option::is_none) {
+            return Ok(None);
+        }
+        let unlike = |why: String| DataFusionError::Internal(format!("the parts are not cut alike: {why}"));
+        if let (Some(uncut), Some(cut)) = (cuts.iter().position(Option::is_none), cuts.iter().position(Option::is_some)) {
+            return Err(unlike(format!("of {} parts, part {uncut} has no place to cut:\n{}and part {cut} has one:\n{}", shares.len(), words(&plans[uncut]), words(&plans[cut]))));
+        }
+        let cuts: Vec<Cut> = cuts.into_iter().flatten().collect();
+        let (kind, reads) = (cuts[0].kind(), cuts[0].reads().to_string());
+        let mut given = Vec::new();
+        for (at, cut) in cuts.iter().enumerate() {
+            if cut.reads() != reads {
+                return Err(unlike(format!("part {at} reads [{}] and part 0 [{reads}]", cut.reads())));
+            }
+            given.push(if at == 0 && !handed { cut.below().clone() } else { cut.given(streams)? });
+        }
+        let together = if given.len() == 1 { given.remove(0) } else { UnionExec::try_new(given)? };
+        let first = cuts.into_iter().next().expect("a part");
+        Ok(Some((kind, reads, first.over(together)?)))
+    }
+
+    /// Whether the question says an order for its answer.
+    fn ordered(question: &LogicalPlan) -> bool {
+        match question {
+            LogicalPlan::Sort(_) => true,
+            LogicalPlan::Projection(above) => ordered(&above.input),
+            LogicalPlan::Limit(above) => ordered(&above.input),
+            LogicalPlan::SubqueryAlias(above) => ordered(&above.input),
+            _ => false,
+        }
+    }
+
+    /// What is asked of a question's answer in parts.
+    enum Held {
+        /// The whole plan's rows, in its order where the question says one.
+        Same,
+        /// As many rows as the whole plan gives, none twice, each a row of
+        /// this question, which is the same without its limit: a limit with
+        /// no order keeps whichever rows come first.
+        Of(String),
+    }
+
+    /// Record `row`'s time as the table's `timestamp` has it, for a question.
+    fn at(row: usize) -> String {
+        format!("to_timestamp_micros({})", time(row) / 1_000)
+    }
+
+    /// The shapes of question a plan is cut for, and where: those the check
+    /// of the SQL endpoint asks, and those that are hard to answer in parts
+    /// (exact distinct counts and an exact median, an aggregate of an
+    /// aggregate, a HAVING, a sort that keeps a few rows, counts by value
+    /// and by the minute, rows with a limit, a join with rows given in the
+    /// question).
+    fn shapes() -> Vec<(String, Kind, Held)> {
+        let between = format!("timestamp_ns >= {} and timestamp_ns < {}", time(250), time(1_650));
+        let late = format!("timestamp_ns > {}", time(2_240));
+        let seconds = "(timestamp_ns - 1700000000000000000) / 1000000000";
+        let same = |sql: &str, kind: Kind| (sql.to_string(), kind, Held::Same);
+        let of = |sql: &str, kind: Kind, limit: &str| (format!("{sql} {limit}"), kind, Held::Of(sql.to_string()));
+        vec![
+            // What the check of the SQL endpoint asks.
+            of("select * from logs", Kind::Rows, "limit 3"),
+            same("select count(*) as n, min(timestamp_ns) as oldest, max(timestamp_ns) as newest from logs", Kind::States),
+            same("select count(*) as n from logs", Kind::States),
+            same("select timestamp_ns from logs order by timestamp_ns limit 1", Kind::Sorted),
+            same("select timestamp_ns from logs order by timestamp_ns desc limit 1", Kind::Sorted),
+            same("select timestamp_ns, severity_text from logs", Kind::Rows),
+            same(&format!("select count(*) as n from logs where {late}"), Kind::States),
+            same(&format!("select timestamp_ns, service_name, severity_text, body from logs where {late}"), Kind::Rows),
+            same(&format!("select service_name, severity_text, count(*) as n, min(timestamp_ns) as first from logs where {between} group by service_name, severity_text"), Kind::States),
+            same("select count(distinct body) as n from logs", Kind::States),
+            same("select timestamp_ns, body from logs", Kind::Rows),
+            same("select * from logs", Kind::Rows),
+            same(&format!("select * from logs where {late}"), Kind::Rows),
+            of("select trace_id, '' as a_blank, cast(null as varchar) as no_value, severity_text, 'a \"b\", c' as in_quotes from logs", Kind::Rows, "limit 4"),
+            // An exact count of distinct values by group, and two of them with a count.
+            same(&format!("select service_name, count(distinct trace_id) as traces from logs where {between} group by 1 order by 1"), Kind::States),
+            same(&format!("select count(distinct service_name) as services, count(distinct trace_id) as traces, count(*) as n from logs where {between}"), Kind::States),
+            same("select count(distinct trace_id) as traces, count(*) as n from logs where log_attributes['model'] = 'm1'", Kind::States),
+            // An exact median by group.
+            same(&format!("select resource_attributes['host.name'] as host, median(timestamp_ns) as middle, count(*) as n from logs where {between} group by 1 order by 1"), Kind::States),
+            // A HAVING and a second aggregate over a count by group; an aggregate of an aggregate.
+            same("select count(*) as busy, max(records) as most from (select trace_id, count(*) as records from logs group by trace_id having count(*) > 9)", Kind::States),
+            same("select max(n) as most, min(n) as least, count(*) as groups from (select trace_id, count(*) as n from logs group by trace_id)", Kind::States),
+            same("select service_name, sum(length(body)) as letters, avg(severity_number) as level, max(timestamp_ns) as last from logs group by service_name order by service_name", Kind::States),
+            // What is above the cut is run once: a window over the groups, and the groups kept by what was counted of them.
+            same("select service_name, n, longest, sum(n) over (order by service_name) as so_far from (select service_name, count(*) as n, max(length(body)) as longest from logs group by service_name) order by service_name", Kind::States),
+            same("select service_name, n, sum(n) over (order by service_name) as so_far from (select service_name, count(*) as n from logs group by service_name) order by service_name", Kind::Counts),
+            same("select trace_id, count(*) as n, max(timestamp_ns) as last from logs group by trace_id order by last desc limit 5", Kind::States),
+            // A sort that keeps a few rows, by the time and not; one that keeps them all; the top twenty.
+            same("select timestamp, service_name, severity_text, body from logs where word_terms(body, 'answered') order by timestamp desc limit 100", Kind::Sorted),
+            // Of a range of time that cuts through files, where one part reads files within it and another files it cuts.
+            same(&format!("select timestamp, service_name, severity_text, body from logs where word_terms(body, 'answered') and timestamp >= {} and timestamp < {} order by timestamp desc limit 100", at(250), at(1_650)), Kind::Sorted),
+            same(&format!("select timestamp, body from logs where timestamp >= {} order by timestamp limit 25", at(1_000)), Kind::Sorted),
+            same("select body, length(body) as letters from logs where service_name = 'svc-1' order by body desc limit 20", Kind::Sorted),
+            same("select body from logs where service_name = 'svc-2' order by body", Kind::Sorted),
+            // Rows left out of the start of a sorted answer are left out once, above the sort.
+            same("select body from logs order by body limit 5 offset 3", Kind::Sorted),
+            // A limit over a sort is a sort's; an aggregate over that is run once, above it.
+            same("select count(*) as n, min(body) as first, max(body) as last from (select body from logs order by body limit 50)", Kind::Sorted),
+            // Counts by value and by the minute, from the indexes.
+            same("select service_name, count(*) as cnt from logs group by service_name order by cnt desc, service_name limit 20", Kind::Counts),
+            same("select severity_text, service_name, count(*) as cnt from logs where word_terms(body, 'answered') group by severity_text, service_name", Kind::Counts),
+            same("select count(distinct service_name) as services from logs", Kind::Counts),
+            same("select distinct service_name from logs", Kind::Counts),
+            same("select date_trunc('minute', timestamp) as minute, count(*) as cnt from logs group by minute order by minute", Kind::Counts),
+            same(&format!("select date_trunc('minute', timestamp) as minute, count(*) as cnt from logs where word_terms(body, 'answered') and timestamp >= {} group by minute order by minute", at(1_000)), Kind::Counts),
+            // Rows with a limit.
+            of("select timestamp, service_name, severity_text, body from logs where word_terms(body, 'answered')", Kind::Rows, "limit 100"),
+            of(&format!("select body from logs where {between}"), Kind::Rows, "limit 7"),
+            // A join with rows given in the question: by a range, by a value, and every row with every one.
+            same(&format!("select b.name, count(*) as n from logs join (values ('early', 0, 1000), ('late', 1000, 5000)) as b(name, lo, hi) on {seconds} >= b.lo and {seconds} < b.hi group by b.name order by b.name"), Kind::States),
+            same("select v.label, count(*) as n from logs join (values ('svc-0', 'zero'), ('svc-2', 'two')) as v(service, label) on logs.service_name = v.service group by v.label order by v.label", Kind::States),
+            same("select v.k, count(*) as n, max(timestamp_ns) as last from logs cross join (values (1), (2)) as v(k) group by v.k order by v.k", Kind::States),
+        ]
+    }
+
+    /// Every shape, planned as 1, 2, 3 and 7 parts by a reader of `streams`
+    /// streams: what the parts give below the cut, put together and run
+    /// through what is above it, is what the plan gives run whole.
+    async fn the_shapes_in_parts(streams: usize) {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-shapes-{streams}-{}", std::process::id()));
+        let engine = reader_of(&dir, streams).await;
+        let mut wrong = Vec::new();
+        'shapes: for (sql, kind, held) in shapes() {
+            let frame = asked(&engine, &sql).await;
+            let (question, whole) = planned_of(&frame, None).await.unwrap();
+            let (in_order, whole) = (ordered(&question), given(&engine, whole).await);
+            let all = match &held {
+                Held::Of(all) => Some(sorted(given(&engine, planned(&engine, all, None).await.1).await)),
+                Held::Same => None,
+            };
+            if whole.is_empty() {
+                wrong.push(format!("{sql}: no rows to hold the parts to"));
+            }
+            for grain in GRAINS {
+                for of in [1usize, 2, 3, 7] {
+                    for handed in [false, true] {
+                        let how = format!("{sql}\n  as {of} parts at {grain:?} by a reader of {streams} streams, the first handed on: {handed}");
+                        let (cut, plan) = match in_parts(&frame, &parts(of, grain), handed).await {
+                            Ok(Some((cut, _, plan))) => (cut, plan),
+                            Ok(None) => {
+                                wrong.push(format!("{how}\n  no place to cut:\n{}", words(&planned_of(&frame, Some(&parts(of, grain)[0])).await.unwrap().1)));
+                                continue 'shapes;
+                            }
+                            Err(err) => {
+                                wrong.push(format!("{how}\n  {err}"));
+                                continue 'shapes;
+                            }
+                        };
+                        if cut != kind {
+                            wrong.push(format!("{how}\n  cut at {cut} and not at {kind}:\n{}", words(&plan)));
+                            continue 'shapes;
+                        }
+                        let rows = match datafusion::physical_plan::collect(plan.clone(), engine.ctx.task_ctx()).await {
+                            Ok(batches) => lines(&batches),
+                            Err(err) => {
+                                wrong.push(format!("{how}\n  {err}:\n{}", words(&plan)));
+                                continue 'shapes;
+                            }
+                        };
+                        let same = match &all {
+                            None if in_order => rows == whole,
+                            None => sorted(rows.clone()) == sorted(whole.clone()),
+                            Some(all) => {
+                                let mut once = sorted(rows.clone());
+                                once.dedup();
+                                rows.len() == whole.len() && once.len() == rows.len() && rows.iter().all(|row| all.binary_search(row).is_ok())
+                            }
+                        };
+                        if !same {
+                            wrong.push(format!("{how}\n  {} rows where the whole plan gives {}: first {:?} and {:?}\n{}", rows.len(), whole.len(), rows.first(), whole.first(), words(&plan)));
+                            continue 'shapes;
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{} of the shapes:\n\n{}", wrong.len(), wrong.join("\n\n"));
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_a_question_put_together_answer_as_the_whole_plan() {
+        the_shapes_in_parts(4).await;
+    }
+
+    #[tokio::test]
+    async fn the_parts_of_a_question_planned_in_one_stream_answer_as_the_whole_plan() {
+        the_shapes_in_parts(1).await;
+    }
+
+    /// The questions whose plans have no place to cut, and why.
+    fn uncut() -> Vec<(String, &'static str)> {
+        let late = format!("timestamp_ns > {}", time(2_240));
+        vec![
+            ("select count(*) as n from (select body from logs limit 10)".to_string(), "a limit under an aggregate"),
+            ("select service_name, count(*) as n from (select service_name from logs where word_terms(body, 'answered') limit 40) group by service_name".to_string(), "a limit under an aggregate"),
+            ("select distinct trace_id from logs limit 5".to_string(), "an aggregate that stops at a count of groups"),
+            ("select body from (select body from logs where word_terms(body, 'answered') limit 20) where body like '%1%' limit 5".to_string(), "a limit within a limit"),
+            ("select body from logs limit 5 offset 3".to_string(), "rows left out of the start of an answer"),
+            ("select count(*) as n from logs a join logs b on a.trace_id = b.trace_id".to_string(), "a table read twice"),
+            ("select count(*) as n from logs union all select count(*) from logs".to_string(), "a table read twice"),
+            ("with busy as (select trace_id, count(*) as n from logs group by trace_id) select count(*) from busy a join busy b on a.n = b.n".to_string(), "a table read twice"),
+            ("select count(*) as n from logs where timestamp_ns = (select max(timestamp_ns) from logs)".to_string(), "a table read twice"),
+            (format!("select body from logs where {late} union all select body from logs where service_name = 'svc-1'"), "a table read twice"),
+            ("select v.service, count(l.body) as n from (values ('svc-0'), ('svc-9')) as v(service) left join logs l on l.service_name = v.service group by v.service".to_string(), "a join that keeps what nothing matched"),
+            ("select 1 as one".to_string(), "no table read"),
+            ("select length('xxxx') as n".to_string(), "no table read"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_plan_with_no_place_to_cut_has_no_cut() {
+        let mut wrong = Vec::new();
+        for streams in [4usize, 1] {
+            let dir = std::env::temp_dir().join(format!("siglake-shared-uncut-{streams}-{}", std::process::id()));
+            let engine = reader_of(&dir, streams).await;
+            for (sql, why) in uncut() {
+                let frame = asked(&engine, &sql).await;
+                for grain in GRAINS {
+                    for share in [1usize, 2, 7].into_iter().flat_map(|of| parts(of, grain)) {
+                        let (question, plan) = planned_of(&frame, Some(&share)).await.unwrap();
+                        if let Some(cut) = cut_of(&question, &plan).unwrap() {
+                            wrong.push(format!("{sql}\n  ({why}) is cut at {} by a reader of {streams} streams, {share:?}:\n{}", cut.kind(), words(&plan)));
+                            break;
+                        }
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert!(wrong.is_empty(), "{} of the questions:\n\n{}", wrong.len(), wrong.join("\n\n"));
+    }
+
+    #[tokio::test]
+    async fn every_part_of_a_question_is_cut_at_the_same_place() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-alike-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        // Two of seven parts of five files have nothing to read, and a part of a narrow range of time has
+        // little: their plans are cut where the others' are, and read as theirs do.
+        let late = format!("timestamp_ns > {}", time(2_240));
+        for sql in [
+            "select count(*) as n from logs".to_string(),
+            format!("select count(*) as n, max(length(body)) as longest from logs where {late}"),
+            format!("select service_name, count(distinct trace_id) as traces from logs where {late} group by service_name"),
+            format!("select body from logs where {late} order by body desc limit 3"),
+            // One part reads files within the range of time and another files it cuts: DataFusion puts the
+            // columns in the order asked for above the merge in the one plan and under it in the other.
+            format!("select timestamp, service_name, severity_text, body from logs where word_terms(body, 'answered') and timestamp >= {} and timestamp < {} order by timestamp desc limit 100", at(250), at(1_650)),
+            format!("select body from logs where {late}"),
+            format!("select service_name, count(*) as n from logs where {late} group by service_name"),
+            // DataFusion makes up a name for the column the groups are of.
+            format!("select resource_attributes['host.name'] as host, count(*) as n, max(length(body)) as longest from logs where {late} group by 1"),
+        ] {
+            let frame = asked(&engine, &sql).await;
+            let mut reads = Vec::new();
+            for share in [1usize, 2, 3, 7].into_iter().flat_map(|of| parts(of, GRAINS[0])) {
+                let (question, plan) = planned_of(&frame, Some(&share)).await.unwrap();
+                let cut = cut_of(&question, &plan).unwrap().unwrap_or_else(|| panic!("{sql}: no place to cut for {share:?}:\n{}", words(&plan)));
+                reads.push(cut.reads().to_string());
+            }
+            reads.dedup();
+            assert_eq!(reads.len(), 1, "{sql}: {reads:#?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_near_and_not_exact_is_cut_as_any_other() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-near-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        // What it answers is not held to the whole plan's: it comes of how the rows were dealt among
+        // streams, within one reader as among several.
+        let frame = asked(&engine, "select service_name, approx_percentile_cont(0.99) within group (order by timestamp_ns) as high from logs group by service_name order by service_name").await;
+        let (cut, _, plan) = in_parts(&frame, &parts(3, GRAINS[1]), true).await.unwrap().expect("a place to cut");
+        assert_eq!(cut, Kind::States);
+        assert_eq!(given(&engine, plan).await.len(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_last_step_planned_over_one_stream_takes_the_parts_as_one() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-one-stream-{}", std::process::id()));
+        let engine = reader_of(&dir, 1).await;
+        let frame = asked(&engine, "select service_name, count(*) as n, max(length(body)) as longest from logs group by service_name").await;
+        // The two steps of an aggregate with one stream between them and nothing else: where DataFusion
+        // made one step of the two, they are taken apart again.
+        let two_steps = |plan: Arc<dyn ExecutionPlan>| {
+            let apart = plan.transform_up(|node| {
+                let Some(one) = node.downcast_ref::<AggregateExec>().filter(|one| *one.mode() == AggregateMode::Single) else { return Ok(Transformed::no(node)) };
+                let first = Arc::new(AggregateExec::try_new(AggregateMode::Partial, one.group_expr().clone(), one.aggr_expr().to_vec(), one.filter_expr().to_vec(), one.input().clone(), one.input_schema())?);
+                let last = AggregateExec::try_new(AggregateMode::Final, one.group_expr().as_final(), one.aggr_expr().to_vec(), vec![None; one.aggr_expr().len()], first, one.input_schema())?;
+                Ok(Transformed::yes(Arc::new(last) as Arc<dyn ExecutionPlan>))
+            });
+            apart.unwrap().data
+        };
+        let (question, whole) = planned_of(&frame, None).await.unwrap();
+        let whole = sorted(given(&engine, whole).await);
+        assert_eq!(whole.len(), 3);
+        let mut cuts = Vec::new();
+        for share in parts(3, GRAINS[0]) {
+            let plan = two_steps(planned_of(&frame, Some(&share)).await.unwrap().1);
+            let said = words(&plan);
+            assert!(said.contains("mode=Final,") && said.contains("mode=Partial,") && !said.contains("Repartition") && !said.contains("Coalesce"), "{said}");
+            cuts.push(cut_of(&question, &plan).unwrap().expect("a place to cut"));
+        }
+        // Each part as it stands, in a stream of its own: three streams under a step that reads one.
+        let together = UnionExec::try_new(cuts.iter().map(|cut| cut.below().clone()).collect()).unwrap();
+        assert_eq!(together.output_partitioning().partition_count(), 3);
+        let plan = cuts.remove(0).over(together).unwrap();
+        assert_eq!(sorted(given(&engine, plan).await), whole);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_order_the_parts_together_do_not_come_in_is_no_cut() {
+        // On a plan made up for it: no table says its rows come in an order, so no plan a reader makes
+        // has a cut to refuse for one.
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+        let rows: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+        let by = LexOrdering::new([PhysicalSortExpr::new_default(Arc::new(Column::new("n", 0)))]).expect("an order");
+        let in_order: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(by, rows.clone()));
+        assert!(rows.output_ordering().is_none() && in_order.output_ordering().is_some());
+        // Rows that come in an order, where the cut is not the sort that made it: the parts together would not.
+        assert!(loses_an_order(false, &in_order));
+        // A sort's parts are merged in its order, and rows in no order lose none.
+        assert!(!loses_an_order(true, &in_order) && !loses_an_order(false, &rows));
+    }
+
+    #[test]
+    fn counts_by_value_from_the_parts_are_added_up() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("service", DataType::Utf8, true), Field::new(crate::counts::ROWS, DataType::Int64, false)]));
+        let batch = |services: &[&str], rows: &[i64]| RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(services.to_vec())) as ArrayRef, Arc::new(Int64Array::from(rows.to_vec())) as ArrayRef]).unwrap();
+        let all = summed(&schema, &[batch(&["b", "a"], &[2, 1]), batch(&["a", "c"], &[10, 5]), batch(&[], &[])]).unwrap();
+        assert_eq!(lines(&[all]), ["a | 11", "b | 2", "c | 5"]);
+        // Values with no counts beside them are each said once.
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("service", DataType::Utf8, true)]));
+        let batch = |services: &[&str]| RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(services.to_vec())) as ArrayRef]).unwrap();
+        assert_eq!(lines(&[summed(&schema, &[batch(&["b", "a"]), batch(&["a", "c"])]).unwrap()]), ["a", "b", "c"]);
+    }
+
+    // On tables that are there already.
+
+    /// What a plan gave: how many rows, a sum of them that is the same in
+    /// whatever order they come, and the rows themselves while they are
+    /// few, each with the values it is ordered by.
+    struct Gave {
+        rows: u64,
+        sum: u64,
+        lines: Option<Vec<(String, String)>>,
+        seconds: f64,
+    }
+
+    /// `plan` run, every stream of it at once, for no longer than `within`;
+    /// no more than `most` rows are held. `keys` are the columns the answer
+    /// is ordered by.
+    async fn gave(plan: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>, keys: &[usize], most: usize, within: Duration) -> std::result::Result<Gave, String> {
+        let began = Instant::now();
+        let mut streams = tokio::task::JoinSet::new();
+        for stream in 0..plan.output_partitioning().partition_count() {
+            let (plan, context, keys) = (plan.clone(), context.clone(), keys.to_vec());
+            streams.spawn(async move {
+                let mut batches = plan.execute(stream, context)?;
+                let (mut rows, mut sum, mut held) = (0u64, 0u64, Some(Vec::new()));
+                while let Some(batch) = batches.next().await {
+                    let batch = batch?;
+                    let by = match keys.is_empty() {
+                        true => vec![String::new(); batch.num_rows()],
+                        false => lines(&[batch.project(&keys)?]),
+                    };
+                    for (line, by) in lines(&[batch]).into_iter().zip(by) {
+                        rows += 1;
+                        sum = sum.wrapping_add(line.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)));
+                        if held.as_ref().is_some_and(|held| held.len() >= most) {
+                            held = None;
+                        }
+                        if let Some(held) = &mut held {
+                            held.push((by, line));
+                        }
+                    }
+                }
+                Ok::<_, DataFusionError>((stream, rows, sum, held))
+            });
+        }
+        let all = async {
+            let mut ended = Vec::new();
+            while let Some(stream) = streams.join_next().await {
+                ended.push(stream.map_err(|err| err.to_string())?.map_err(|err| err.to_string())?);
+            }
+            Ok::<_, String>(ended)
+        };
+        let mut ended = match tokio::time::timeout(within, all).await {
+            Ok(ended) => ended?,
+            Err(_) => return Err(format!("not answered within {} s", within.as_secs())),
+        };
+        ended.sort_by_key(|(stream, ..)| *stream);
+        let (mut rows, mut sum, mut lines) = (0u64, 0u64, Some(Vec::new()));
+        for (_, of_rows, of_sum, held) in ended {
+            (rows, sum) = (rows + of_rows, sum.wrapping_add(of_sum));
+            lines = match (lines, held) {
+                (Some(mut lines), Some(held)) if lines.len() + held.len() <= most => {
+                    lines.extend(held);
+                    Some(lines)
+                }
+                _ => None,
+            };
+        }
+        Ok(Gave { rows, sum, lines, seconds: began.elapsed().as_secs_f64() })
+    }
+
+    /// The order a question says for its answer.
+    enum Order {
+        /// None: its rows come as they come.
+        Unsaid,
+        /// By these of its columns.
+        By(Vec<usize>),
+        /// By what is not among its columns.
+        ByOthers,
+    }
+
+    /// The order `question` says for its answer, and whether it keeps a
+    /// count of rows and no more.
+    fn order_of(question: &LogicalPlan) -> (Order, bool) {
+        let (mut node, mut kept, mut columns_as_sorted) = (question, false, true);
+        loop {
+            match node {
+                LogicalPlan::Projection(above) => (node, columns_as_sorted) = (above.input.as_ref(), false),
+                LogicalPlan::SubqueryAlias(above) => node = above.input.as_ref(),
+                LogicalPlan::Limit(above) => (node, kept) = (above.input.as_ref(), true),
+                LogicalPlan::Sort(sort) => {
+                    let keys: Option<Vec<usize>> = sort
+                        .expr
+                        .iter()
+                        .map(|by| match &by.expr {
+                            datafusion::logical_expr::Expr::Column(column) if columns_as_sorted => sort.input.schema().index_of_column(column).ok(),
+                            _ => None,
+                        })
+                        .collect();
+                    return (keys.map_or(Order::ByOthers, Order::By), kept || sort.fetch.is_some());
+                }
+                _ => return (Order::Unsaid, kept),
+            }
+        }
+    }
+
+    /// Whether what the parts gave together is what the whole plan gave,
+    /// and how it was told.
+    fn held_to(whole: &Gave, parts: &Gave, order: &Order, kept: bool) -> (bool, String) {
+        if whole.rows != parts.rows {
+            return (false, format!("{} rows where the whole plan gives {}", parts.rows, whole.rows));
+        }
+        let whichever = kept && matches!(order, Order::Unsaid);
+        let (Some(a), Some(b)) = (&whole.lines, &parts.lines) else {
+            return match (whichever, whole.sum == parts.sum) {
+                (true, _) => (true, "as many rows, whichever came first".to_string()),
+                (false, true) => (true, "as many rows, and the same sum of them".to_string()),
+                (false, false) => (false, "as many rows, and another sum of them".to_string()),
+            };
+        };
+        if a == b {
+            return (true, "the same rows in the same order".to_string());
+        }
+        let rows = |lines: &[(String, String)]| sorted(lines.iter().map(|(_, line)| line.clone()).collect());
+        let keys = |lines: &[(String, String)]| lines.iter().map(|(by, _)| by.clone()).collect::<Vec<_>>();
+        match order {
+            Order::Unsaid if whichever => (true, "as many rows, whichever came first".to_string()),
+            Order::Unsaid => match rows(a) == rows(b) {
+                true => (true, "the same rows in another order, where none is said".to_string()),
+                false => (false, "other rows".to_string()),
+            },
+            Order::By(_) if keys(a) != keys(b) => (false, "other values of what the answer is ordered by".to_string()),
+            Order::By(_) if rows(a) == rows(b) => (true, "the same rows, in another order among those that are equal in what the answer is ordered by".to_string()),
+            Order::By(_) => {
+                // An answer that keeps a count of rows keeps whichever of those equal to its last.
+                let last = a.last().map(|(by, _)| by.clone()).unwrap_or_default();
+                let before = |lines: &[(String, String)]| sorted(lines.iter().filter(|(by, _)| *by != last).map(|(_, line)| line.clone()).collect());
+                match kept && before(a) == before(b) {
+                    true => (true, "the same rows, but for which are kept of those equal to the last in what the answer is ordered by".to_string()),
+                    false => (false, "other rows with the same values of what the answer is ordered by".to_string()),
+                }
+            }
+            Order::ByOthers => (false, format!("another order, by what is not among the columns; the same rows: {}", rows(a) == rows(b))),
+        }
+    }
+
+    /// Questions of a table that is there already, each planned as 1, 2, 3
+    /// and 7 parts by this one reader and the parts' answer held to the
+    /// whole plan's. Nothing is written to the table, and nothing is
+    /// registered anywhere.
+    ///
+    /// `SIGLAKE_PARTS_TABLE` is the table, as `name=location`, under the
+    /// name the questions call it by. `SIGLAKE_PARTS_QUESTIONS` is a file
+    /// of them: a JSON list of objects with an `id` and the `sql`.
+    /// `SIGLAKE_PARTS_OUT` is a file a line of JSON is added to for each:
+    /// where its plan is cut, how many rows it gave whole and in parts, and
+    /// whether they were the same, with the first rows of the whole plan's
+    /// answer. `SIGLAKE_PARTS_ONLY` names the ids to
+    /// ask, where not all. An answer of more rows than
+    /// `SIGLAKE_PARTS_MOST_ROWS` (200,000) is held by the count of its rows
+    /// and a sum of them; a whole plan that has not answered within
+    /// `SIGLAKE_PARTS_MOST_SECONDS` (300) is not held to anything, nor is
+    /// one given up for needing more memory than `SIGLAKE_PARTS_MOST_BYTES`
+    /// (no most, unless told), which is what the questions may hold.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "reads the table SIGLAKE_PARTS_TABLE names"]
+    async fn the_parts_of_questions_of_a_table_that_is_there_answer_as_the_whole_plan() {
+        let said = |name: &str| std::env::var(name).ok().filter(|said| !said.trim().is_empty());
+        let table = said("SIGLAKE_PARTS_TABLE").expect("SIGLAKE_PARTS_TABLE: the table, as name=location");
+        let (name, location) = table.split_once('=').expect("SIGLAKE_PARTS_TABLE: name=location");
+        let questions = std::fs::read_to_string(said("SIGLAKE_PARTS_QUESTIONS").expect("SIGLAKE_PARTS_QUESTIONS: a file of questions")).unwrap();
+        let questions: Vec<serde_json::Value> = serde_json::from_str(&questions).expect("a JSON list of questions");
+        let only: Option<Vec<String>> = said("SIGLAKE_PARTS_ONLY").map(|only| only.split(',').map(|id| id.trim().to_string()).collect());
+        let most: usize = said("SIGLAKE_PARTS_MOST_ROWS").map_or(200_000, |most| most.parse().expect("SIGLAKE_PARTS_MOST_ROWS: a count of rows"));
+        let within = Duration::from_secs(said("SIGLAKE_PARTS_MOST_SECONDS").map_or(300, |most| most.parse().expect("SIGLAKE_PARTS_MOST_SECONDS: seconds")));
+        let mut out = said("SIGLAKE_PARTS_OUT").map(|out| std::fs::OpenOptions::new().create(true).append(true).open(out).unwrap());
+        let bytes: usize = said("SIGLAKE_PARTS_MOST_BYTES").map_or(0, |most| most.parse().expect("SIGLAKE_PARTS_MOST_BYTES: bytes"));
+        let engine = Engine::with_catalog(&[(name.to_string(), location.to_string())], &Options { questions_memory_bytes: bytes, ..Options::default() }, None).unwrap();
+        let mut differing = Vec::new();
+        for question in &questions {
+            let (id, sql) = (question["id"].as_str().expect("a question's id"), question["sql"].as_str().expect("a question's sql"));
+            if only.as_ref().is_some_and(|only| !only.iter().any(|only| only == id)) {
+                continue;
+            }
+            let mut line = serde_json::json!({"id": id, "sql": sql, "table": location});
+            let ended = async {
+                engine.load_named(sql).await.map_err(|err| format!("{err:#}"))?;
+                let frame = engine.asked(sql, None).await.map_err(|err| err.to_string())?;
+                let (question, whole) = planned_of(&frame, None).await.map_err(|err| err.to_string())?;
+                // The version the table is read at, which every part is then asked at.
+                let first = Share::new(0, 1, BTreeMap::new()).map_err(|err| err.to_string())?;
+                planned_of(&frame, Some(&first)).await.map_err(|err| err.to_string())?;
+                let told: BTreeMap<String, u64> = first.versions().split(';').filter_map(|read| read.split_once('@')).map(|(table, version)| (table.to_string(), version.parse().expect("a version"))).collect();
+                let mut plans = Vec::new();
+                for of in [1usize, 2, 3, 7] {
+                    let shares: Vec<Arc<Share>> = (0..of).map(|at| Share::new(at, of, told.clone())).collect::<Result<_>>().map_err(|err| err.to_string())?;
+                    plans.push((of, in_parts(&frame, &shares, of % 2 == 1).await.map_err(|err| err.to_string())?));
+                }
+                let cuts: Vec<Option<(Kind, &str)>> = plans.iter().map(|(_, cut)| cut.as_ref().map(|(kind, reads, _)| (*kind, reads.as_str()))).collect();
+                if cuts.iter().any(|cut| *cut != cuts[0]) {
+                    return Err(format!("cut otherwise as more parts or fewer: {cuts:?}"));
+                }
+                match cuts[0] {
+                    Some((kind, reads)) => (line["cut"], line["reads"], line["versions"]) = (kind.to_string().into(), reads.into(), first.versions().into()),
+                    None => line["cut"] = "none".into(),
+                }
+                let (order, kept) = order_of(&question);
+                let keys = match &order {
+                    Order::By(keys) => keys.clone(),
+                    _ => Vec::new(),
+                };
+                // The whole plan is run where there is no cut too: its rows are then all there is to say.
+                let whole = match gave(whole, engine.ctx.task_ctx(), &keys, most, within).await {
+                    Ok(whole) => whole,
+                    Err(why) => {
+                        line["whole"] = serde_json::json!({"failed": why});
+                        return Ok(true);
+                    }
+                };
+                let shown: Option<Vec<&String>> = whole.lines.as_ref().map(|lines| lines.iter().take(3).map(|(_, line)| line).collect());
+                line["whole"] = serde_json::json!({"rows": whole.rows, "seconds": whole.seconds, "first": shown});
+                if cuts[0].is_none() {
+                    return Ok(true);
+                }
+                let mut same = true;
+                for (of, plan) in plans {
+                    let (_, _, plan) = plan.expect("a cut");
+                    let (held, how, rows, seconds) = match gave(plan, engine.ctx.task_ctx(), &keys, most, within * 4).await {
+                        Ok(parts) => {
+                            let (held, how) = held_to(&whole, &parts, &order, kept);
+                            (held, how, Some(parts.rows), Some(parts.seconds))
+                        }
+                        Err(why) => (false, why, None, None),
+                    };
+                    same &= held;
+                    line[format!("parts_{of}")] = serde_json::json!({"same": held, "how": how, "rows": rows, "seconds": seconds});
+                }
+                Ok(same)
+            };
+            let ended = ended.await;
+            let same = match ended {
+                Ok(same) => same,
+                Err(why) => {
+                    line["failed"] = why.into();
+                    false
+                }
+            };
+            line["held"] = same.into();
+            if !same {
+                differing.push(line.to_string());
+            }
+            println!("{line}");
+            if let Some(out) = &mut out {
+                use std::io::Write as _;
+                writeln!(out, "{line}").unwrap();
+            }
+        }
+        assert!(differing.is_empty(), "{} of the questions were not answered in parts as whole:\n{}", differing.len(), differing.join("\n"));
     }
 }

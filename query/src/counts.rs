@@ -49,7 +49,7 @@ use siglake::index::MINUTE_US;
 use crate::provider::LogsTable;
 
 /// The column of [`ValueCountsTable`] that holds the counts.
-const ROWS: &str = "rows";
+pub(crate) const ROWS: &str = "rows";
 
 /// The rows of a logs table that some filters choose, counted by the values
 /// of one or two columns: a table of its own, one row for each value or pair
@@ -153,7 +153,7 @@ impl TableProvider for MinuteCountsTable {
 
 /// The counts, as the one batch of a plan.
 #[derive(Debug)]
-struct CountsExec {
+pub(crate) struct CountsExec {
     batch: RecordBatch,
     by: Vec<String>,
     properties: Arc<PlanProperties>,
@@ -163,6 +163,12 @@ impl CountsExec {
     fn new(batch: RecordBatch, by: Vec<String>) -> Self {
         let properties = PlanProperties::new(EquivalenceProperties::new(batch.schema()), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
         CountsExec { batch, by, properties: Arc::new(properties) }
+    }
+
+    /// What the rows are counted by: a name for each column of values the
+    /// counts are of.
+    pub(crate) fn by(&self) -> &[String] {
+        &self.by
     }
 }
 
