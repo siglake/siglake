@@ -987,7 +987,10 @@ answered nothing for five minutes. A merge of old files that is under way
 when its server or compactor is told to stop is not waited for: it is ended
 where it is. The program waits up to 20 s for such merges to end, puts one
 that had just ended in the table, which takes what a commit takes, and then
-waits up to 20 s more for what they were sending to be given up. A file a
+waits up to 20 s more for what they were sending to be given up. A command
+that ends by itself (`siglake merge`, `siglake pack`) waits those 20 s as
+well, whether it failed or not: `siglake merge` works on several groups of
+commits at once and lets go of the others at the first that fails. A file a
 merge had already stored whole is cleared with the other files no version
 names. No look over the store finds parts that are not objects, and nothing
 lists an upload's parts once it was given up: a process that is killed

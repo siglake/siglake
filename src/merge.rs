@@ -6151,6 +6151,9 @@ mod tests {
         refused: Arc<std::sync::atomic::AtomicU64>,
         /// While this says false no part lands: each stays on its way.
         open: Arc<tokio::sync::watch::Sender<bool>>,
+        /// An object asked for that is answered only once some upload has
+        /// a part on its way.
+        late: std::sync::Mutex<Option<StorePath>>,
         /// The uploads begun, and the parts they have been given.
         begun: std::sync::atomic::AtomicU64,
         given: Arc<std::sync::atomic::AtomicU64>,
@@ -6162,7 +6165,7 @@ mod tests {
     impl Parted {
         /// `store` with its objects behind such a store, and that store.
         fn over(store: &Store) -> (Store, Arc<Parted>) {
-            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), begun: Default::default(), given: Default::default(), needed: Default::default() });
+            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), late: Default::default(), begun: Default::default(), given: Default::default(), needed: Default::default() });
             (Store { store: parted.clone(), ..store.clone() }, parted)
         }
 
@@ -6200,6 +6203,11 @@ mod tests {
         }
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            if self.late.lock().unwrap().as_ref() == Some(location) {
+                while self.given.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            }
             self.inner.get_opts(location, options).await
         }
 
@@ -6260,6 +6268,71 @@ mod tests {
             self.ended.lock().unwrap().push((self.of.clone(), self.parts, self.largest, false));
             self.upload.abort().await
         }
+    }
+
+    /// `siglake merge` merges several groups of commits at once and lets
+    /// go of the others at the first that fails. What those were sending
+    /// is ended or given up by tasks of its own, begun as they are let go
+    /// of, and the command waits for them before it ends: a process that
+    /// ended under them left their parts in the store.
+    #[tokio::test]
+    async fn a_merge_command_that_fails_waits_for_what_its_other_merges_were_sending() {
+        let dir = std::env::temp_dir().join(format!("siglake-merge-fails-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Four commits of two files each: two merges, of two commits each.
+        for commit in 0..4usize {
+            let mut files = Vec::new();
+            for worker in 0..2usize {
+                let source = source(&batch(commit * 2000 + worker * 1000, 1000), "time-buckets,group-counts,seg3");
+                let (data, index) = (format!("data/{commit}-{worker}.parquet"), format!("index/{commit}-{worker}.puffin"));
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                let sidecar = source.index.clone().unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+                files.push(DataFile {
+                    path: store.url_for(&data),
+                    size: source.data.len() as u64,
+                    rows: 1000,
+                    min_ts_ns: source.file.min_ts_ns,
+                    max_ts_ns: source.file.max_ts_ns,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                    index_blob: None,
+                });
+            }
+            table.append(&files, None).await.unwrap();
+        }
+        // A source of the first merge is gone, and the store says so only
+        // once the other merge has a part on its way. No part lands until
+        // the command's own work is over.
+        let gone = store.key("data/0-0.parquet");
+        store.store.delete(&gone).await.unwrap();
+        let (store, parted) = Parted::over(&store);
+        *parted.late.lock().unwrap() = Some(gone);
+        parted.open.send_replace(false);
+        let args = MergeArgs { table: spec, region: "us-west-2".to_string(), shape: Shape::Otel, partition: Partition::None, target_rows: 4000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_secs: 86_400.0, max_file_gib: 0.0, no_leftovers: false, jobs: 2, fetches: 4, no_column_stats: false, dry_run: false, threads: None };
+        let open = parted.open.clone();
+        let failed = crate::sink::settling(async {
+            let merged = merge_table(store.clone(), &args).await;
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                open.send_replace(true);
+            });
+            merged
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{failed:#}").contains("0-0.parquet"), "{failed:#}");
+        // The other merge was let go of as it ended its index, its file
+        // still to be ended: the index was ended by itself and the file
+        // given up, and both had been when the command was over.
+        let begun = parted.begun.load(std::sync::atomic::Ordering::Relaxed);
+        let (files, indexes) = parted.ended();
+        assert_eq!((begun, files.iter().map(|ended| ended.2).collect::<Vec<_>>(), indexes.iter().map(|ended| ended.2).collect::<Vec<_>>()), (2, vec![false], vec![true]), "{files:?} {indexes:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The parts a merged file and a merged index are sent in are the

@@ -152,7 +152,10 @@
   giving up goes on by itself. A server or compactor that stops ends its
   merges of old files where they are: it waits up to 20 s for them to end,
   and then up to 20 s for what they were sending to be given up; an upload
-  whose sender goes while it is being ended is ended by itself. A process
+  whose sender goes while it is being ended is ended by itself. A command
+  that ends by itself waits those 20 s too, failed or not: `siglake merge`
+  lets go of its other merges at the first that fails, and ended under what
+  they were giving up. A process
   that is killed still leaves its uploads behind, and so does a part that
   lands after its upload was given up: a bucket wants its rule
   for unfinished uploads all the same (see "What a compactor holds" in

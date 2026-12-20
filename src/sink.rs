@@ -992,10 +992,29 @@ async fn settled(tasks: &AtomicU64) -> bool {
     tasks.load(Relaxed) == 0
 }
 
-/// `work`, and then [`rewrites_settled`].
+/// How long a program that is about to end waits for the uploads that
+/// tasks of their own are ending or giving up.
+const UPLOADS_SETTLE: Duration = Duration::from_secs(20);
+
+/// Wait for the uploads that tasks of their own are ending or giving up
+/// ([`Upload::settled`]), [`UPLOADS_SETTLE`] at the most: for a process
+/// that is about to end. Its runtime takes those tasks with it, and what
+/// they had not ended or given up stays in the store as parts. One still
+/// under way when the wait runs out is said.
+pub async fn uploads_settled() {
+    if !Upload::settled(UPLOADS_SETTLE).await {
+        eprintln!("uploads that were being ended or given up are left to the store: they had not ended after {} s", UPLOADS_SETTLE.as_secs());
+    }
+}
+
+/// `work`, and then [`rewrites_settled`] and [`uploads_settled`], whether
+/// `work` failed or not: a command that merges several groups of commits
+/// at once lets go of the others at the first that fails, and what those
+/// were sending is given up by tasks that are only then begun.
 pub async fn settling<T>(work: impl std::future::Future<Output = T>) -> T {
     let done = work.await;
     rewrites_settled().await;
+    uploads_settled().await;
     done
 }
 
