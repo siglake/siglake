@@ -279,16 +279,27 @@
   the microsecond (`timestamp`) beside the time to the nanosecond
   (`timestamp_ns`), and what its files and row groups say of their times
   answers a bound of the microsecond. `timestamp_ns < 1788886165568699904`
-  is a bound inside one, as any time read off a row is, and under `order by
-  timestamp_ns desc limit 25` the reader left the sort every row group
-  before that time, where a bound at a whole microsecond left it the few
-  that reach the latest rows. It is now the same question either way: the
-  files and row groups wholly before the time are counted as they are, a
-  row group the time is inside of is read for its rows' times and counted
-  for nothing, and each row is still asked the bound to the nanosecond. So
-  for a bound at or after a time, for the earliest rows, and for both ends
-  of a range. Something else asked of each row that no index answers
-  leaves the question as it was.
+  is a bound inside one, as most times read off a row are (a row at a
+  whole microsecond gives a bound the table answers as it stands), and
+  under `order by timestamp_ns desc limit 25` the reader left the sort
+  every row group before that time, where a bound at a whole microsecond
+  left it the few that reach the latest rows. It is now the same question
+  either way: the files and row groups wholly before the time are counted
+  as they are, a row group the time is inside of is read for its rows'
+  times and counted for nothing, and each row is still asked the bound to
+  the nanosecond. So for a bound at or after a time, for the earliest
+  rows, and for both ends of a range. Beside anything else that the table
+  does not answer exactly the question is as it was: something asked of
+  each row that no index answers, a comparison of another column, a
+  certain time (`timestamp_ns = 1788886165568699904`), a phrase or a word
+  that the index answers in part, and a span's trace (`trace_id`), which a
+  table of spans finds through its files' keys.
+  A question with no such sort answers as it did under such a bound, and
+  reads one column more of a few row groups. A row group whose last
+  microsecond is the bound's own (its first, for a bound at or after a
+  time) was taken whole, each of its rows asked the bound. It is now read
+  as a row group the time is inside of, for its rows' times as well:
+  `timestamp`, beside the columns the question asks for.
   Measured on sixteen processors beside the store, by a reader that keeps
   nothing of the data, on a table of spans: the latest 25 spans of one
   service before a time read off a row, five such times. They were left

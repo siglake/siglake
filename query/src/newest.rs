@@ -233,4 +233,95 @@ mod tests {
         assert!(!hands_on_the_time(&projected(vec![named(col::TIMESTAMP)]), &nanos));
         assert!(is_a_time(col::TIMESTAMP) && is_a_time(col::TIMESTAMP_NS) && !is_a_time(col::OBSERVED_TIMESTAMP_NS));
     }
+
+    /// The filter DataFusion keeps over a scan is seen through where it is
+    /// the bounds of the time that the scan was given and does not answer
+    /// exactly: all of them, and nothing else. Each way it may be otherwise
+    /// is refused by itself, here in plans made by hand. SQL gives no plan
+    /// in which a scan was given a filter that it does not answer exactly
+    /// and nothing over the scan checks it; and a scan that is told what a
+    /// sort keeps refuses a filter that is no bound as well
+    /// ([`LogsTable::scan_rows`]), so that in a plan made of SQL either of
+    /// those two refusals hides the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_filter_over_a_scan_is_seen_through_only_where_it_is_the_scans_bounds_of_the_time() {
+        use datafusion::logical_expr::utils::conjunction;
+        use datafusion::logical_expr::TableScanBuilder;
+        use siglake::batch::Shape;
+        use siglake::parquet_out::ParquetOptions;
+
+        use crate::short::tests::{made, put_as, records};
+
+        let dir = std::env::temp_dir().join(format!("siglake-newest-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (location, store, mut written) = made(&dir, "logs").await;
+        put_as(&store, &mut written, "f0", &records(0, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let engine = crate::Engine::with_catalog(&[("logs".to_string(), location)], &crate::Options::default(), None).unwrap();
+        engine.run("select count(*) from logs").await.unwrap();
+        let (_, table) = engine.tables().pop().expect("the table");
+        let rule = NewestFirst::new(vec![table.clone()]);
+
+        // Bounds of the time inside a microsecond, before a number and from one; a bound where a microsecond
+        // begins, which the table answers exactly; and two comparisons that it does not answer exactly and
+        // that are no bounds: of another column, and a certain time.
+        let of = |name: &str| Expr::Column(Column::new(Some("logs"), name));
+        let at = 1_700_000_000_000_000_000i64 + 50 * 1_000_000_000;
+        let before = of(col::TIMESTAMP_NS).lt(lit(at + 500));
+        let from = of(col::TIMESTAMP_NS).gt_eq(lit(at - 9_999_999_500));
+        let whole = of(col::TIMESTAMP_NS).lt(lit(at));
+        let severe = of(col::SEVERITY_NUMBER).gt(lit(8i32));
+        let certain = of(col::TIMESTAMP_NS).eq(lit(at + 100));
+        assert!(table.bounds_the_time(&before) && table.bounds_the_time(&from) && table.scans_exactly(&whole));
+        assert!(!table.bounds_the_time(&severe) && !table.scans_exactly(&severe));
+        assert!(!table.bounds_the_time(&certain) && !table.scans_exactly(&certain));
+
+        // A sort that keeps the five latest rows, over a filter of `checked` (straight over the scan where
+        // there is none) over a scan that was given `given`: what the rule tells the scan the sort keeps,
+        // where it narrows the sort.
+        let told = |given: &[&Expr], checked: &[&Expr]| -> Option<Newest> {
+            let given: Vec<Expr> = given.iter().map(|filter| (*filter).clone()).collect();
+            let scan = LogicalPlan::TableScan(TableScanBuilder::new("logs", provider_as_source(table.clone())).with_filters(given).build().unwrap());
+            let input = match conjunction(checked.iter().map(|filter| (*filter).clone())) {
+                Some(predicate) => LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(scan)).unwrap()),
+                None => scan,
+            };
+            let sort = Sort { expr: vec![of(col::TIMESTAMP_NS).sort(false, false)], input: Arc::new(input), fetch: Some(5) };
+            let narrowed = rule.narrowed(&sort).unwrap()?;
+            let LogicalPlan::Sort(sort) = &narrowed else { panic!("not a sort: {narrowed:?}") };
+            let scan = match sort.input.as_ref() {
+                LogicalPlan::TableScan(scan) => scan,
+                LogicalPlan::Filter(kept) => match kept.input.as_ref() {
+                    LogicalPlan::TableScan(scan) => scan,
+                    other => panic!("not a scan: {other:?}"),
+                },
+                other => panic!("neither a filter nor a scan: {other:?}"),
+            };
+            let provider = source_as_provider(&scan.source).unwrap();
+            Some(provider.downcast_ref::<NewestRows>().expect("a scan told what the sort keeps").newest)
+        };
+        let latest = Some(Newest { rows: 5, latest: true });
+
+        // Seen through: the filter is the scan's bounds, one or both, in either order. And nothing is kept
+        // over a scan for a bound it answers exactly, alone or beside one it does not.
+        assert_eq!(told(&[&before], &[&before]), latest);
+        assert_eq!(told(&[&from, &before], &[&from, &before]), latest);
+        assert_eq!(told(&[&from, &before], &[&before, &from]), latest);
+        assert_eq!(told(&[&whole], &[]), latest);
+        assert_eq!(told(&[&whole, &from], &[&from]), latest);
+        // The scan was given something that is no bound of the time, and it is checked over the scan as
+        // DataFusion checks it: a row the scan counted may be one that it refuses.
+        assert_eq!(told(&[&before, &severe], &[&before, &severe]), None);
+        assert_eq!(told(&[&before, &certain], &[&before, &certain]), None);
+        assert_eq!(told(&[&severe], &[&severe]), None);
+        // The scan was given a bound that nothing over it checks: rows on the far side of its number would
+        // come through, out of the row group it ends within.
+        assert_eq!(told(&[&before], &[]), None);
+        assert_eq!(told(&[&from, &before], &[&before]), None);
+        // Something is checked over the scan that the scan was not given, a bound or anything else: it takes
+        // away rows the scan counted.
+        assert_eq!(told(&[], &[&before]), None);
+        assert_eq!(told(&[&before], &[&before, &severe]), None);
+        assert_eq!(told(&[&whole], &[&severe]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

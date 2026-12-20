@@ -1095,6 +1095,22 @@ impl LogsTable {
         if !read.contains(&ts) {
             read.push(ts);
         }
+        // What the filter below asks is `timestamp`, the time to the
+        // microsecond. Under a bound of `timestamp_ns` whose number is
+        // inside a microsecond, a row group the bound ends within may hold
+        // rows of that microsecond on both sides of the number, and the
+        // filter keeps them all. What tells them apart is the bound
+        // itself, among `column_filters`, in the scan's predicate: the
+        // scan's Parquet reader asks its predicate of each row
+        // ([`LogsTable::parquet`] sets it so), and nothing over the plan
+        // asks again, since the reader sets Parquet's pushdown of filters
+        // for the session ([`crate::Engine::with_catalog`]) and DataFusion
+        // then hands the filter it kept over the scans to the scans and
+        // keeps none of its own. So a scan's predicate is the one check
+        // of the nanosecond, and was before a sort's rows were looked for
+        // under such a bound: it is not only what the reader skips by.
+        // The test of two rows in one microsecond, in `soon`, holds this
+        // from the question to the answer.
         let both: Vec<Expr> = time_filters.iter().chain(column_filters).cloned().collect();
         let scan = self.parquet(units, Some(read.clone()), physical(state, &both, &table_schema)?, None, None)?;
         let read_schema = DFSchema::try_from(Arc::new(self.schema.project(&read)?))?;
