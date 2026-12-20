@@ -1113,8 +1113,9 @@ fn through_within(data: &[u8], logged: usize, mut work: u64) -> Through {
 /// ([`RECOVER_LIMIT`]). One that was found after bytes that are none
 /// ([`Frame::found`]) may lie in bytes a sender chose, and is held to what
 /// a server holds a sender to (`most`), in its bytes decompressed and in
-/// its rows: a request no server took is none to replay. Either way what the bytes say of themselves sizes nothing
-/// that cannot be refused ([`inflate_back`]).
+/// its rows: a request no server took is none to replay. Either way what
+/// the bytes say of themselves sizes nothing that cannot be refused
+/// ([`inflate_back`]).
 fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most) -> Result<(Bytes, u64), &'static str> {
     let limit = if frame.found { most.inflated } else { RECOVER_LIMIT };
     match inflate_back(frame.encoding, data.slice(frame.body.clone()), limit) {

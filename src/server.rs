@@ -714,7 +714,28 @@ struct Tables {
     /// no better the next time it is read: such a table is not opened
     /// again, nor its log read again, by this run of the server.
     damaged: std::sync::Mutex<HashMap<String, String>>,
+    /// The tables with rows left in the log that a look after the start
+    /// could not open ([`Tables::reopen`]): each is left alone for a
+    /// while, twice as long after each look that fails, before it is tried
+    /// again.
+    unopened: std::sync::Mutex<HashMap<String, Unopened>>,
 }
+
+/// A table that a look at the log's tables could not open.
+struct Unopened {
+    /// How many looks in a row could not.
+    failures: u32,
+    /// No look tries it again before this.
+    not_before: Instant,
+    /// What the last one said.
+    said: String,
+}
+
+/// How long a table that could not be opened is left alone after the
+/// first look that failed, and twice as long after each one more, up to
+/// what a merge that fails waits at the most
+/// ([`crate::merger::AFTER_FAILURES_MOST`]).
+const AFTER_UNOPENED: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 
 impl Tables {
     /// Where the log of the table `name` is kept, under the server's own.
@@ -827,7 +848,13 @@ impl Tables {
             let at_damage = crate::wal::AtDamage { stop: self.stop_at_damage, root: root.clone(), most: self.most };
             if let Err(err) = replay(&engine, dir, args.shape, &self.metrics, self.seen.as_deref(), &at_damage) {
                 if err.downcast_ref::<crate::wal::Damaged>().is_some() {
-                    self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), format!("{err:#}"));
+                    // Counted as a file found damaged, once: the table is
+                    // not opened again by this run, nor its log read. Its
+                    // bytes are not: nothing was left out of a file that
+                    // nothing was replayed of.
+                    if self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), format!("{err:#}")).is_none() {
+                        self.metrics.wal_damaged_files.fetch_add(1, Relaxed);
+                    }
                 }
                 // The files read before the one that failed were handed to
                 // the engine, and an engine that is let go of commits what
@@ -865,11 +892,17 @@ impl Tables {
     ///
     /// `starting` at the server's start: each table is said, and the first
     /// that cannot be opened ends the opening, since the start ends with
-    /// it. Later the server stays, and a table it does not open because it
-    /// was told to stop at damage and that table's log is damaged
-    /// ([`Tables::start`]) does not keep the others' logs from being read:
-    /// their rows were acknowledged as well, and wait for nobody to name
-    /// them. The first failure is given back either way.
+    /// it. Later the server stays, and a table that cannot be opened,
+    /// whatever the reason, does not keep the others' logs from being
+    /// read: their rows were acknowledged as well, and wait for nobody to
+    /// name them. Such a table is left alone for a while before a later
+    /// look tries it again, twice as long after each that fails and up to
+    /// half a minute ([`Unopened`]): an opening that fails for a lasting
+    /// reason starts an engine and sees it out again, with every table's
+    /// opening waiting behind it. A failure is given back either way, of
+    /// a table tried or of one left alone, so the server is not said to
+    /// be ready while a table's acknowledged rows wait in the log. The
+    /// tables are taken in the order of their names.
     fn reopen(&self, starting: bool) -> Result<()> {
         let Some((dir, _)) = &self.wal else { return Ok(()) };
         let Ok(entries) = std::fs::read_dir(dir.join("tables")) else { return Ok(()) };
@@ -878,10 +911,15 @@ impl Tables {
             return Ok(());
         }
         let mut left: Vec<(TableName, Signal)> = Vec::new();
+        // Those left alone by this look, and what was last said of each.
+        let mut waiting: Vec<(String, String)> = Vec::new();
+        let mut unopened = self.unopened.lock().expect("the tables not opened");
+        let now = Instant::now();
         for entry in entries {
             let path = entry?.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()).and_then(|name| TableName::parse(name).ok()) else { continue };
             if open.contains_key(&name.to_string()) {
+                unopened.remove(&name.to_string());
                 continue;
             }
             if !walkdir(&path).iter().any(|file| file.extension().is_some_and(|e| e == "wal")) {
@@ -889,12 +927,18 @@ impl Tables {
             }
             if starting {
                 eprintln!("the table {name} has rows left in the log: opening it");
+            } else if let Some(before) = unopened.get(&name.to_string()).filter(|before| before.not_before > now) {
+                waiting.push((name.to_string(), before.said.clone()));
+                continue;
             }
             // The table says what it is, and for one that was never made
             // its log says which kind its rows are. A log from before logs
             // said so has rows of the server's own kind.
             left.push((name, log_kind(&path).unwrap_or(self.template.shape.signal())));
         }
+        // In the order of their names, whatever order the directory gave them in.
+        left.sort_by_key(|(name, _)| name.to_string());
+        waiting.sort();
         // A few at once, as long as each can be: a server that was writing
         // hundreds of tables is not ready until all of them are open.
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
@@ -905,22 +949,38 @@ impl Tables {
                     while !failed.load(Relaxed) {
                         let Some((name, signal)) = left.get(next.fetch_add(1, Relaxed)) else { break };
                         let table = self.start(name, *signal);
-                        let known = !starting && table.is_err() && self.damaged.lock().expect("the logs found damaged").contains_key(&name.to_string());
-                        failed.fetch_or(table.is_err() && !known, Relaxed);
+                        // At the start the first that fails ends the
+                        // opening. Later the look goes on to the others.
+                        failed.fetch_or(table.is_err() && starting, Relaxed);
                         started.lock().expect("the tables opened").push((name.to_string(), table));
                     }
                 });
             }
         });
         let mut first = Ok(());
-        for (key, table) in started.into_inner().expect("the tables opened") {
+        let mut started = started.into_inner().expect("the tables opened");
+        started.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, table) in started {
             match table {
                 Ok(table) => {
+                    unopened.remove(&key);
                     open.insert(key, Slot::Open(Arc::new(table)));
                 }
-                Err(err) if first.is_ok() => first = Err(err.context(format!("opening the table {key}"))),
-                Err(_) => {}
+                Err(err) => {
+                    if !starting {
+                        let before = unopened.entry(key.clone()).or_insert(Unopened { failures: 0, not_before: now, said: String::new() });
+                        before.failures = (before.failures + 1).min(16);
+                        let wait = AFTER_UNOPENED.saturating_mul(1 << (before.failures - 1).min(8)).min(crate::merger::AFTER_FAILURES_MOST);
+                        (before.not_before, before.said) = (Instant::now() + wait, format!("{err:#}"));
+                    }
+                    if first.is_ok() {
+                        first = Err(err.context(format!("opening the table {key}")));
+                    }
+                }
             }
+        }
+        if let (true, Some((key, said))) = (first.is_ok(), waiting.first()) {
+            first = Err(anyhow::anyhow!("{said}").context(format!("the table {key} could not be opened, and is left alone for a while before it is tried again, twice as long after each time")));
         }
         self.metrics.tables_open.store(open.len() as u64, Relaxed);
         first
@@ -1465,7 +1525,9 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
             metrics.wal_damaged_bytes.fetch_add(damage.bytes, Relaxed);
             metrics.wal_damaged_kept_bytes.store(crate::wal::damaged_kept_bytes(&at_damage.root), Relaxed);
         }
-        emptied += read.deleted as u64;
+        // A damaged file with nothing whole in it is kept, and said with
+        // its damage: not one of these.
+        emptied += (read.deleted && read.damage.is_none()) as u64;
         let Some(segment) = read.segment else { continue };
         if let Some(seen) = seen {
             seen.read_back(&segment.keys);
@@ -1499,7 +1561,7 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
         );
     }
     if emptied > 0 {
-        eprintln!("{emptied} files of the log held no whole request and were deleted");
+        eprintln!("{emptied} files of the log held no whole request and were deleted: they held nothing at all, or a torn end, and no damage");
     }
     Ok(())
 }
@@ -2446,6 +2508,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
                 closer: Default::default(),
                 ready: AtomicBool::new(false),
                 damaged: Default::default(),
+                unopened: Default::default(),
             };
             // With the catalog away no table can be opened: the server
             // starts all the same, and opens them when it is back.
@@ -3694,7 +3757,8 @@ mod tests {
         let err = format!("{:#}", tables.reopen(false).err().expect("the opening of a table whose log is damaged"));
         assert!(err.contains("opening the table acme.logs") && err.contains(&said), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), left);
-        assert_eq!((metrics.records_in.load(Relaxed), metrics.wal_damaged_files.load(Relaxed)), (4, 0));
+        // The file is counted as found damaged, once, however often the table is named.
+        assert_eq!((metrics.records_in.load(Relaxed), metrics.wal_damaged_files.load(Relaxed)), (4, 1));
         drop(shard);
         tables.shutdown().unwrap();
         engine.shutdown().unwrap();
@@ -3719,6 +3783,63 @@ mod tests {
     }
 
     #[test]
+    fn a_table_that_cannot_be_opened_is_left_alone_longer_each_time_and_the_others_are_opened() {
+        use clap::Parser;
+        let dir = scratch("table-left-alone");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        // A server that started with no table's log to read, as one does
+        // that starts while the catalog is away.
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        // Then the logs of three tables, and the first by its name cannot
+        // be read: a disk that gives an error for its file's blocks.
+        let file = |table: &str| wal.join("tables").join(table).join("shard-00").join("0000000000001-00000000.wal");
+        for (table, rows) in [("acme.a", 3), ("acme.b", 5), ("acme.c", 7)] {
+            std::fs::create_dir_all(file(table).parent().unwrap()).unwrap();
+            std::fs::write(file(table), crate::wal::frame_of(&logs(rows), Encoding::Identity, None)).unwrap();
+        }
+        crate::wal::UNREADABLE.lock().unwrap().push(file("acme.a"));
+        let failures = || tables.unopened.lock().unwrap().get("acme.a").map(|before| before.failures);
+        // The look says which table could not be opened, and opens the others.
+        let err = format!("{:#}", tables.reopen(false).err().expect("a table that cannot be opened"));
+        assert!(err.contains("opening the table acme.a") && err.contains("made to fail"), "{err}");
+        assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed), failures()), (2, 5 + 7, Some(1)));
+        // A look a moment later leaves the table alone, with no engine
+        // started for it, and says what the last one found.
+        let err = format!("{:#}", tables.reopen(false).err().expect("the same"));
+        assert!(err.contains("the table acme.a could not be opened, and is left alone for a while") && err.contains("made to fail"), "{err}");
+        assert_eq!(failures(), Some(1));
+        // After the wait it is tried again, and left alone twice as long.
+        std::thread::sleep(AFTER_UNOPENED + Duration::from_millis(20));
+        let began = Instant::now();
+        assert!(tables.reopen(false).is_err());
+        assert_eq!(failures(), Some(2));
+        let waits = tables.unopened.lock().unwrap().get("acme.a").unwrap().not_before.duration_since(began);
+        assert!(waits >= AFTER_UNOPENED * 2 && waits < AFTER_UNOPENED * 2 + Duration::from_secs(20), "{waits:?}");
+        assert!(tables.reopen(false).is_err());
+        assert_eq!(failures(), Some(2));
+        // The disk gives the file again: the look after the wait opens the
+        // table, with its rows once, and forgets that it could not.
+        crate::wal::UNREADABLE.lock().unwrap().retain(|path| path != &file("acme.a"));
+        std::thread::sleep(waits + Duration::from_millis(20));
+        tables.reopen(false).unwrap();
+        assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed), failures()), (3, 3 + 5 + 7, None));
+        drop(shards);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        for (table, rows) in [("a", 3), ("b", 5), ("c", 7)] {
+            assert_eq!(rows_at(&dir.join(format!("root/acme/{table}"))), Some(rows));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_table_not_opened_for_damage_in_its_log_does_not_keep_the_others_logs_from_being_read() {
         use clap::Parser;
         let dir = scratch("tables-beside-damage");
@@ -3733,33 +3854,46 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         let tables = tables.unwrap();
-        // Then the logs of forty tables with two rows each, and of one
-        // whose file is damaged.
         const GOOD: usize = 40;
         let file = |table: &str| wal.join("tables").join(table).join("shard-00").join("0000000000001-00000000.wal");
         let put = |table: &str, bytes: &[u8]| {
             std::fs::create_dir_all(file(table).parent().unwrap()).unwrap();
             std::fs::write(file(table), bytes).unwrap();
         };
-        for n in 0..GOOD {
-            put(&format!("acme.t{n:02}"), &crate::wal::frame_of(&logs(2), Encoding::Identity, None));
-        }
         let frames = [crate::wal::frame_of(&logs(3), Encoding::Identity, None), crate::wal::frame_of(&logs(5), Encoding::Identity, None), crate::wal::frame_of(&logs(7), Encoding::Identity, None)];
         let mut damaged = frames.concat();
         damaged[frames[0].len() + crate::wal::FRAME_HEADER + 4] ^= 0x20;
-        put("acme.spoiled", &damaged);
-        // The opening says which table's log is damaged, and that table is
-        // not opened. Every other is, in the one pass: their rows are read.
+        // Two whose logs are damaged, one whose name comes before every
+        // other's and one after, found so by a look: neither is opened.
+        put("acme.a_spoiled", &damaged);
+        put("acme.z_spoiled", &damaged);
         let err = format!("{:#}", tables.reopen(false).err().expect("the opening of a table whose log is damaged"));
-        assert!(err.contains("opening the table acme.spoiled") && err.contains(&format!("the log is damaged in {}", file("acme.spoiled").display())), "{err}");
-        assert_eq!(tables.damaged.lock().unwrap().len(), 1);
+        assert!(err.contains("opening the table acme.a_spoiled") && err.contains(&format!("the log is damaged in {}", file("acme.a_spoiled").display())), "{err}");
+        assert_eq!((tables.damaged.lock().unwrap().len(), tables.open.blocking_lock().len()), (2, 0));
+        // Then the logs of forty tables with two rows each, and a look
+        // once the two are tried again. The tables are taken in the order
+        // of their names, and the first is one known to be damaged, which
+        // is said at once, before any other is open. Every other is opened
+        // all the same, in the one look: their rows are read.
+        for n in 0..GOOD {
+            put(&format!("acme.t{n:02}"), &crate::wal::frame_of(&logs(2), Encoding::Identity, None));
+        }
+        std::thread::sleep(AFTER_UNOPENED + Duration::from_millis(20));
+        let err = format!("{:#}", tables.reopen(false).err().expect("the same"));
+        assert!(err.contains("opening the table acme.a_spoiled") && err.contains(&format!("the log is damaged in {}", file("acme.a_spoiled").display())), "{err}");
+        assert_eq!(tables.unopened.lock().unwrap().get("acme.a_spoiled").map(|before| before.failures), Some(2));
         assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed)), (GOOD, 2 * GOOD as u64));
-        // And the next look, a second later, finds the same and reads
-        // nothing again.
+        // And the next look, a moment later, leaves the two alone, says
+        // the same of them and reads nothing again.
         let again = format!("{:#}", tables.reopen(false).err().expect("the same"));
-        assert!(again.contains("opening the table acme.spoiled"), "{again}");
+        assert!(again.contains("the table acme.a_spoiled could not be opened") && again.contains(&format!("the log is damaged in {}", file("acme.a_spoiled").display())), "{again}");
         assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed)), (GOOD, 2 * GOOD as u64));
-        assert_eq!(std::fs::read(file("acme.spoiled")).unwrap(), damaged);
+        // Each counted once, as a file found damaged, though the server
+        // was told to stop at them and kept neither.
+        assert_eq!((tables.damaged.lock().unwrap().len(), metrics.wal_damaged_files.load(Relaxed)), (2, 2));
+        for spoiled in ["acme.a_spoiled", "acme.z_spoiled"] {
+            assert_eq!(std::fs::read(file(spoiled)).unwrap(), damaged);
+        }
         drop(shards);
         tables.shutdown().unwrap();
         engine.shutdown().unwrap();
@@ -3793,6 +3927,12 @@ mod tests {
         assert_eq!(give(&shard, &[(Some("acme.logs"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
         assert!(tables.damaged.lock().unwrap().is_empty());
         assert!(second.exists());
+        // What was read before the file that failed is in the table by
+        // now, and its file is gone from the log: the opening saw its
+        // engine out before it gave up, and left nothing of the first
+        // file for the next opening to read a second time.
+        assert!(!first.exists());
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(3));
         // The disk gives the file again, and the next request that names
         // the table opens it: with the rows of the first file once.
         crate::wal::UNREADABLE.lock().unwrap().retain(|file| file != &second);
