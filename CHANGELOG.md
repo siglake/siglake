@@ -5,18 +5,21 @@
 ### Moving from 1.0.1
 
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
-  file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same directory takes no
-  hold and is not stopped by one: do not run the two releases on one
-  directory at once, which was never safe.
+  file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
+  directory takes no hold and is not stopped by one: do not run the two
+  releases on one directory at once, which was never safe.
 - **A start says what is damaged in its log, keeps the file and goes on
   with every request it can read**, where 1.0.1 went on without a word
   and without the rest of the file. Damaged files are kept under
   `damaged` in `--wal-dir` until you clear them away, and
   `siglake_wal_damaged_kept_bytes` is above nothing for as long as any is
   there: alert on it, and on `siglake_wal_damaged_files`, which counts a
-  damaged file also where it could not be kept. After a loss of power a
-  start may say so of a file in which nobody was acknowledged anything
-  ("A log that is damaged" in docs/running.md says how often it did).
+  damaged file also where it could not be kept. What a loss of power
+  leaves at the end of a file on ext4 and on XFS is read as a torn end
+  and not as damage; on a file system that cannot be asked which bytes
+  of a file it wrote (NFS, a FUSE mount) a start after a loss of power
+  may say damage of a file in which nobody was acknowledged anything
+  ("A log that is damaged" in docs/running.md).
   `--wal-stop-at-damage` has the start stop instead. A log that 1.0.1 was
   killed on is read as before: its torn end, the request it was cut short
   in, is left out, and now said.
@@ -319,12 +322,16 @@
   before; and a file with one request in it, which a quiet thread's file
   has, was deleted where one bit of that request had changed. A file is
   now read through. What a stopped server leaves at a file's end is a
-  request cut short, and that alone is a torn end. Bytes that are no
-  whole request with a whole request after them, bytes at a file's end
-  that are no request cut short, and a request whole by its checksum
-  that does not read back as one, are damage: the start keeps the file as
-  it found it under `damaged` in `--wal-dir` (a second name for the file,
-  or a copy; a server never deletes it), replays every request it can
+  request cut short, and a loss of power can leave two things more:
+  bytes the file system set aside and never wrote, which the start asks
+  the file system for, and a length without its bytes, nothing from the
+  last whole request to the file's end inside one block of the file
+  system. Those three are torn ends. Bytes that are no whole request
+  with a whole request after them, bytes at a file's end that are none
+  of the three, and a request whole by its checksum that does not read
+  back as one, are damage: the start keeps the file as it found it under
+  `damaged` in `--wal-dir` (a second name for the file, or a copy; a
+  server never deletes a file it has kept), replays every request it can
   read, those after the damage too, and says for each file which bytes it
   left out, that a request in them may have been acknowledged and is not
   in the table, and where the file is kept. New on `/metrics`:
@@ -338,16 +345,18 @@
   and the file left as it was found, and a table whose log is found
   damaged later not opened, while the other tables' logs are read: for
   where a row missing unnoticed is the greater harm. A torn end is left
-  out as before, and the start now says how many files ended in one and
-  in how many bytes, and how many files held nothing but a request cut
-  short and were deleted, which it did without a word. The keys kept
-  beside the log for a file that is let go of are those of the requests
-  that read back, and of no others. What a loss of power in the middle of
-  a write can leave reads as damage though nobody was acknowledged
-  anything in it, and one thing a file does not say (a bit changed in the
-  header of its last request that makes the request longer than the
-  file): both are in docs/running.md, "A log that is damaged".
-  `scripts/log_guard_check.sh` asks both mends of the program.
+  out as before, and the start now says how many files ended in one of
+  each kind and in how many bytes, and how many files held no whole
+  request and no damage and were deleted, which it did without a word.
+  The keys kept beside the log for a file that is let go of are those of
+  the requests that read back, and of no others. What a request's bytes
+  can and cannot make a start do, what a start cannot tell (a header
+  changed so that its request reaches past the file's end, and a disk
+  that loses a write it had said was done), what was measured of a loss
+  of power on ext4 and on XFS, and what a file system that cannot be
+  asked means for `--wal-stop-at-damage`, are in docs/running.md, "A log
+  that is damaged". `scripts/log_guard_check.sh` asks both mends of the
+  program.
 - **A table opened after its log could not be read to the end has no row
   twice.** Where a file of a named table's log could not be read as the
   table was opened (a disk that gives an error), the files read before it
@@ -355,6 +364,16 @@
   the next request that named the table read them from the log a second
   time: their rows were in the table twice. The opening now ends only
   when what it handed on is committed.
+- **A table that cannot be opened is not tried anew each second, and does
+  not hold the others back.** A server that started while the catalog was
+  away looks each second, once it is back, for the tables with rows left
+  in the log, and opens them. A table that could not be opened was tried
+  at every look, and each look took no further table once one had
+  failed, so the others were opened a few at a look. A look now goes on
+  to every other table, in the order of their names, and a table that
+  could not be opened is left alone before it is tried again, twice as
+  long after each look that fails and up to half a minute. The server is
+  not ready while one is not open, as before.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
@@ -370,8 +389,12 @@
   after it then read the segment's file up to that request and no
   further, without a word: the request and every acknowledged request
   after it in the file were not replayed. A start has no bound of its own
-  now: a request in the log was taken within the bound its server was
-  told, and is read back by a server told less.
+  now for a request that the file's requests lead to one after another:
+  it was taken within the bound its server was told, and is read back by
+  a server told less. Only a request found after damage in its file is
+  held to a bound, the greater of this server's limits and 1 GiB, since
+  nothing but its own bytes says that a server took it ("A log that is
+  damaged" in docs/running.md).
 
 ## 1.0.1, 20 December 2026
 
