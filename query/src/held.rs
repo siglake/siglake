@@ -179,6 +179,39 @@ fn logged(refused: &DataFusionError) {
     }
 }
 
+/// What a question holds, for the log: in MiB, and under one MiB in KiB,
+/// so that something held is not said to be nothing.
+fn held_as(bytes: usize) -> String {
+    match bytes >> 20 {
+        0 => format!("{} KiB", bytes.div_ceil(1 << 10)),
+        mib => format!("{mib} MiB"),
+    }
+}
+
+/// What the log is told once a second at the most, with how many went
+/// unsaid since the last that was said.
+#[derive(Debug, Default)]
+struct Seldom {
+    last: std::sync::Mutex<Option<tokio::time::Instant>>,
+    unsaid: std::sync::atomic::AtomicU64,
+}
+
+impl Seldom {
+    /// `said` as the log is to have it, where a second has passed since
+    /// the last that was: with how many went unsaid between the two. Else
+    /// nothing, and it is counted with those.
+    fn line(&self, said: &str) -> Option<String> {
+        let now = tokio::time::Instant::now();
+        let mut last = self.last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if (*last).is_some_and(|at| now.saturating_duration_since(at) < std::time::Duration::from_secs(1)) {
+            self.unsaid.fetch_add(1, Relaxed);
+            return None;
+        }
+        *last = Some(now);
+        Some(format!("{said} ({} more such went unsaid before this one)", self.unsaid.swap(0, Relaxed)))
+    }
+}
+
 /// Whether what is said once a second at most is due at `now`, in seconds:
 /// it then counts as said.
 fn due(last: &std::sync::atomic::AtomicU64, now: u64) -> bool {
@@ -384,8 +417,8 @@ pub(crate) struct Own {
     /// What a test holds of a step's asking ([`Asking`]).
     #[cfg(test)]
     asking: Asking,
-    /// What the log was told of the waits for this question, for a test
-    /// to read.
+    /// What the log was told of the waits for this question, as it was
+    /// printed, for a test to read.
     #[cfg(test)]
     told: std::sync::Mutex<Vec<String>>,
 }
@@ -689,6 +722,12 @@ pub(crate) struct Gone {
     /// What the reader does past the mark of its whole memory before a
     /// question is told that it failed.
     full: Full,
+    /// What the log is told of the replies that did not wait past their
+    /// question's own time: of those that waited for memory, and of those
+    /// that waited for steps that held none, each once a second at the
+    /// most and each with its own count of what went unsaid.
+    its_time_memory: Seldom,
+    its_time_steps: Seldom,
 }
 
 /// What the reader counts of the waits for memory on its way back.
@@ -746,7 +785,7 @@ impl Gone {
         }
         // Said once whoever lets go of a question is no longer kept from it.
         for (since, held) in late {
-            eprintln!("a question the reader let go of {:.1} s ago holds {} MiB of memory still: its tasks have not ended", since.as_secs_f64(), held >> 20);
+            eprintln!("a question the reader let go of {:.1} s ago holds {} of memory still: its tasks have not ended", since.as_secs_f64(), held_as(held));
         }
         all
     }
@@ -782,8 +821,10 @@ impl Mine {
     /// with the rest of `env` as it is.
     pub(crate) fn of(all: Arc<dyn MemoryPool>, env: &datafusion::execution::runtime_env::RuntimeEnv, gone: Arc<Gone>) -> Mine {
         // Each question that begins looks at those let go of: so they are
-        // kept count of no longer than they hold something, however seldom
-        // anyone reads what they hold.
+        // kept count of no longer than a look keeps them ([`Gone::held`]:
+        // while they hold something or a step of theirs is registered,
+        // and [`BACK_WITHIN`] from the let-go whatever they hold),
+        // however seldom anyone reads what they hold.
         gone.held();
         let own = Arc::new(Own {
             all,
@@ -837,8 +878,16 @@ impl Mine {
     /// it was given (a sort, for rows in hand as it writes them out) or
     /// where temporary files may be written, which they may not with a
     /// most. On a reader with no most the join of two sorted sides, built
-    /// so late, takes the room of its keys without asking as it writes
-    /// its rows out: counted as on its way back ([`Gone`]). No longer than
+    /// so late, takes without asking the room of its keys as it writes
+    /// its rows out, and of each whole batch as it reads it back to give
+    /// them; and a nested loop join that the mark had turned to a
+    /// temporary file before the let-go takes without asking as it reads
+    /// that back, its step registered all the while. Both are counted as
+    /// on its way back for as long as the reader keeps count of the
+    /// question ([`Gone::held`]): [`BACK_WITHIN`] from the let-go, and
+    /// past that while it holds something or a step of it is registered.
+    /// Past that count is only a step built later still, after a look
+    /// that found neither. No longer than
     /// [`BACK_WITHIN`], nor past `no_later`, when the question's own time
     /// is over: the log says either. A wait that ran to its end is not
     /// begun again; one its caller let go of in the middle is gone on
@@ -907,19 +956,26 @@ impl Mine {
             // back. (Nothing held and no step: it came back as the wait
             // ended, and there is nothing to say.)
             (false, _) if held == 0 => (steps > 0).then(|| of.no_longer_for_steps(waited, steps)),
-            (false, _) if self.own.late() => Some(of.no_longer(waited, held >> 20)),
+            (false, _) if self.own.late() => Some(of.no_longer(waited, held)),
             // At the question's own time the reply says what it waited
             // for as well: memory, or steps that hold none.
             (true, Wait::Reply) if held > 0 || steps > 0 => Some(its_time_over(waited, held, steps)),
             _ => None,
         };
         let Some(said) = said else { return };
+        // A wait that ran as long as one may is said each time. One cut
+        // by its question's own time is said once a second at the most:
+        // many questions may come to their time together.
+        let line = match (its_time, held) {
+            (false, _) => Some(said),
+            (true, 0) => self.own.gone.its_time_steps.line(&said),
+            (true, _) => self.own.gone.its_time_memory.line(&said),
+        };
+        let Some(line) = line else { return };
+        eprintln!("{line}");
+        // What a test reads is what was printed, not what might have been.
         #[cfg(test)]
-        self.own.told.lock().expect("what the log was told").push(said.clone());
-        match its_time {
-            true => no_later_than_its_time(&said),
-            false => eprintln!("{said}"),
-        }
+        self.own.told.lock().expect("what the log was told").push(line);
     }
 }
 
@@ -933,12 +989,14 @@ enum Wait {
 }
 
 impl Wait {
-    /// What the log says of a wait that was as long as one may be.
+    /// What the log says of a wait that was as long as one may be, for
+    /// the `held` bytes that were not back.
     fn no_longer(self, waited: f64, held: usize) -> String {
+        let held = held_as(held);
         match self {
-            Wait::Reply => format!("the reply to a question waited {waited:.1} s for the {held} MiB of memory the question holds still, and waits no longer: the question's tasks have not ended"),
+            Wait::Reply => format!("the reply to a question waited {waited:.1} s for the {held} of memory the question holds still, and waits no longer: the question's tasks have not ended"),
             Wait::Again => {
-                format!("a question begun again for a table that moved on waited {waited:.1} s before it began again, for the {held} MiB of memory its reading before holds still, and waits no longer: that reading's tasks have not ended")
+                format!("a question begun again for a table that moved on waited {waited:.1} s before it began again, for the {held} of memory its reading before holds still, and waits no longer: that reading's tasks have not ended")
             }
         }
     }
@@ -965,7 +1023,7 @@ impl Wait {
 fn its_time_over(waited: f64, held: usize, steps: usize) -> String {
     match held {
         0 => format!("the reply to a question waited {waited:.1} s for steps of the question that hold no memory and may yet take some ({steps} registered still), until the question's own time was over: its asker is told, and what they take is on its way back"),
-        _ => format!("the reply to a question waited {waited:.1} s for the {} MiB of memory the question holds still, until the question's own time was over: its asker is told, and what it holds is on its way back", held >> 20),
+        _ => format!("the reply to a question waited {waited:.1} s for the {} of memory the question holds still, until the question's own time was over: its asker is told, and what it holds is on its way back", held_as(held)),
     }
 }
 
@@ -1025,21 +1083,6 @@ impl Gate {
             let (still, waited) = self.moved.wait_timeout(at, std::time::Duration::from_secs(20)).unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(still.1 >= come || !waited.timed_out(), "no one came to a test's gate");
             at = still;
-        }
-    }
-}
-
-/// Say in the log, once a second at most, that a reply did not wait past
-/// its question's own time for what the question holds still or for the
-/// steps of it that may yet take ([`its_time_over`]).
-fn no_later_than_its_time(said: &str) {
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static UNSAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    match due(&LAST, now) {
-        true => eprintln!("{said} ({} more such went unsaid before this one)", UNSAID.swap(0, Relaxed)),
-        false => {
-            UNSAID.fetch_add(1, Relaxed);
         }
     }
 }
@@ -1479,7 +1522,7 @@ mod tests {
         let theirs = step_of(&other, "theirs");
         other.back(Some(tokio::time::Instant::now() + seconds(2))).await;
         assert_eq!((began.elapsed().as_secs(), gone.waited().replies, gone.waited().not_back), (BACK_WITHIN.as_secs() + 2, 3, 0));
-        assert_eq!(other.own().told(), ["the reply to a question waited 2.0 s for steps of the question that hold no memory and may yet take some (1 registered still), until the question's own time was over: its asker is told, and what they take is on its way back"]);
+        assert_eq!(other.own().told(), ["the reply to a question waited 2.0 s for steps of the question that hold no memory and may yet take some (1 registered still), until the question's own time was over: its asker is told, and what they take is on its way back (0 more such went unsaid before this one)"]);
         // A question begun again for a table that moved on waits so for
         // the steps of its reading before, and the log says which it was.
         let again = Mine::of(all.clone(), &env, gone.clone());
@@ -1503,7 +1546,12 @@ mod tests {
         // Until the step ends: then nothing is kept count of.
         drop(step);
         assert_eq!((gone.held(), gone.let_go().len(), all.reserved(), gone.waited().not_back), (0, 0, 0, 1));
-        // A reply that waits for memory says memory, by either end.
+        // A reply that waits for memory says memory, by either end, and
+        // under a MiB says it in KiB: what is held is not said to be none.
+        assert!(its_time_over(1.5, 300, 2).contains("for the 1 KiB of memory the question holds still"));
+        assert!(Wait::Reply.no_longer(30.0, 5000).contains("for the 5 KiB of memory the question holds still"));
+        assert!(Wait::Again.no_longer(30.0, 3 << 10).contains("for the 3 KiB of memory its reading before holds still"));
+        assert_eq!((held_as(1), held_as(1 << 20), held_as((1 << 20) - 1), held_as(5 << 30)), ("1 KiB".to_string(), "1 MiB".to_string(), "1024 KiB".to_string(), "5120 MiB".to_string()));
         assert_eq!(its_time_over(1.5, 3 << 20, 2), "the reply to a question waited 1.5 s for the 3 MiB of memory the question holds still, until the question's own time was over: its asker is told, and what it holds is on its way back");
     }
 
@@ -1649,6 +1697,44 @@ mod tests {
         tokio::time::sleep(BACK_WITHIN).await;
         assert_eq!((gone.held(), gone.let_go().len(), held.held()), (0, 0, 0));
         assert_eq!(gone.waited(), Waited { replies: 0, seconds: 0.0, not_back: 2 });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_cut_by_its_questions_time_is_said_once_a_second_and_the_next_says_how_many_were_not() {
+        let (all, gone, env) = counted_over();
+        let (seconds, tenth) = (std::time::Duration::from_secs, std::time::Duration::from_millis(100));
+        // A reply that waits for a step until its question's time is over,
+        // a tenth of a second on: what the log is told of it.
+        let cut = |holding: usize| {
+            let mine = Mine::of(all.clone(), &env, gone.clone());
+            let step = step_of(&mine, "step");
+            step.grow(holding);
+            async move {
+                mine.back(Some(tokio::time::Instant::now() + tenth)).await;
+                drop(step);
+                mine.own().told()
+            }
+        };
+        let for_steps = |unsaid: usize| format!("the reply to a question waited 0.1 s for steps of the question that hold no memory and may yet take some (1 registered still), until the question's own time was over: its asker is told, and what they take is on its way back ({unsaid} more such went unsaid before this one)");
+        let for_memory = |unsaid: usize| format!("the reply to a question waited 0.1 s for the 2 KiB of memory the question holds still, until the question's own time was over: its asker is told, and what it holds is on its way back ({unsaid} more such went unsaid before this one)");
+        // The first is said; those of the same second are not.
+        assert_eq!(cut(0).await, [for_steps(0)]);
+        assert!(cut(0).await.is_empty() && cut(0).await.is_empty(), "said more than once in a second");
+        // One that waited for memory is counted apart: it is said in that
+        // same second, and has none unsaid before it.
+        assert_eq!(cut(2000).await, [for_memory(0)]);
+        assert!(cut(2000).await.is_empty());
+        // A second on, each says how many of its own kind went unsaid.
+        tokio::time::sleep(seconds(1)).await;
+        assert_eq!(cut(0).await, [for_steps(2)]);
+        assert_eq!(cut(2000).await, [for_memory(1)]);
+        // The count itself: said, unsaid and counted, said with the count.
+        let seldom = Seldom::default();
+        assert_eq!(seldom.line("a").as_deref(), Some("a (0 more such went unsaid before this one)"));
+        assert_eq!((seldom.line("b"), seldom.line("c")), (None, None));
+        tokio::time::sleep(seconds(1)).await;
+        assert_eq!(seldom.line("d").as_deref(), Some("d (2 more such went unsaid before this one)"));
+        assert_eq!(gone.waited().not_back, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1872,7 +1958,7 @@ mod tests {
         assert_eq!((began.elapsed().as_secs(), waited.replies, waited.not_back), (BACK_WITHIN.as_secs(), 2, 1));
         drop(step);
         // The log says which wait it was.
-        let (reply, again) = (Wait::Reply.no_longer(30.0, 4), Wait::Again.no_longer(30.0, 4));
+        let (reply, again) = (Wait::Reply.no_longer(30.0, 4 << 20), Wait::Again.no_longer(30.0, 4 << 20));
         assert!(reply.starts_with("the reply to a question waited 30.0 s for the 4 MiB"), "{reply}");
         assert!(again.starts_with("a question begun again for a table that moved on waited 30.0 s before it began again, for the 4 MiB") && !again.contains("reply"), "{again}");
     }

@@ -617,8 +617,10 @@
   for a task of which no step is registered when every other has ended:
   what its steps ask for is refused, which on a reader with a most is
   all they can do, and what one takes without asking on a reader with
-  no most is counted as on its way back for as long as it is held
-  ([which step takes so](docs/sql-endpoint.md#what-a-question-may-take)).
+  no most is counted as on its way back for as long as the reader keeps
+  count of the question: 30 s from the let-go, and past that while it
+  holds something or a step of it is registered
+  ([which steps take so, and the one that is past that count](docs/sql-endpoint.md#what-a-question-may-take)).
   It is told why as it was
   found, also where that wait ran to the end of its time, and until it is
   told it holds its place among the questions answered at once

@@ -1289,16 +1289,27 @@ does not take a reader out for one asker's question.
   of which no step is registered when the others have ended. On a
   reader with a most such a task takes nothing: what its steps ask for
   is refused, and every step asks first. On a reader with no most, the
-  join of two sorted sides built so late takes the room of its keys
-  without asking as it writes its rows out. That, and whatever a step
-  takes after its reply has stopped waiting for it, shows in
-  `siglake_query_questions_memory_returning_bytes` until the step ends:
-  a question let go of is kept count of for 30 s, and for as long after
-  as it holds something or a step of it is registered. It is counted in
-  `_not_back` the first time it is seen held 30 s or more after the
-  let-go. On a reader with a most, what is on its way back is within
-  the most all the while, and a question asked meanwhile may be given
-  up for it
+  join of two sorted sides built so late takes without asking the room
+  of its keys as it writes its rows out, and of each whole batch as it
+  reads it back to give them; and a nested loop join that the mark of
+  the reader's whole memory had turned to a temporary file before the
+  let-go takes without asking as it reads that back. That, and whatever
+  a step takes after its reply has stopped waiting for it, shows in
+  `siglake_query_questions_memory_returning_bytes` for as long as the
+  reader keeps count of the question: 30 s from the let-go, and past
+  that while the question holds something or a step of it is registered.
+  Past that count is only a step built later still, more than 30 s
+  after the let-go and after a look that found the question holding
+  nothing and no step of it registered: what that takes is in what the
+  questions hold and in no count of what is on its way back. A question
+  is counted in `_not_back` the first time it is seen held 30 s or more
+  after the let-go. On a reader with a most, what is on its way back is
+  counted within the most, but for one batch of a sort: a sort refused
+  room with sorted rows in hand counts one batch of them without asking
+  before it turns to a temporary file, which it may not write on such a
+  reader, so it ends there, and for that moment the questions are
+  counted to hold more than the most by that batch at the most. A
+  question asked while memory is on its way back may be given up for it
   ([what a question may take](sql-endpoint.md#what-a-question-may-take)).
   For its memory:
   `siglake_query_scans_memory_bytes` beside `_limit_bytes` and
