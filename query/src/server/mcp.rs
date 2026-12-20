@@ -980,12 +980,17 @@ async fn one_message(endpoint: &Endpoint, server: &Server, headers: &HeaderMap, 
 /// compiled and not for speed. A future is compiled into the crate that
 /// comes to wait for it or to forget what it is, and each of the two
 /// forgets what one is: left to be compiled here, in the library, they
-/// brought with them a second copy of all that answers a question, beside
-/// the one the program has for its connections and its commands, and the
-/// program was 3.9 MiB larger than before it answered the protocol, where
-/// with the one copy it is 0.6 MiB larger (measured, stripped). Marked so,
-/// they are compiled where they are called from, which is where that one
-/// copy is.
+/// bring with them a second copy of all that answers a question, beside
+/// the one the program has for its connections and its commands. Marked
+/// so, they are compiled where they are called from, which is where that
+/// one copy is. [`boxed`] is as it is for the same reason.
+///
+/// Measured, stripped, against the program before it answered the
+/// protocol: 0.9 MiB larger as it is (0.7%); 1.0 MiB where the door makes
+/// the box of [`boxed`] itself; 3.5 MiB where the library compiles that
+/// box, and 3.9 MiB where it compiled these two, which is the second
+/// copy. Nothing in this tree holds it: the program's size is what shows
+/// its loss, and is to be measured when any of the three is touched.
 #[inline]
 pub(super) fn answer(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Pin<Box<dyn Future<Output = Response<Body>> + Send>> {
     Box::pin(answered(endpoint, request))
@@ -1051,8 +1056,23 @@ async fn answered(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Response
     };
     let asker = Asker { closing: parts.extensions.get::<Closing>().cloned().map(|closing| (closing, parts.version >= hyper::Version::HTTP_2)), takes_within: endpoint.limits.taken };
     let course = Arc::new(Course::new());
-    let answering: Answering = Box::pin(messages(endpoint.clone(), headers, authorization, body, asker, course.clone()));
+    let answering = boxed(messages(endpoint.clone(), headers, authorization, body, asker, course.clone()));
     carried(&endpoint, answering, course).await
+}
+
+/// A request's answering in a box, as [`carried`] takes it.
+///
+/// A function of its own, and generic, for the program's size and nothing
+/// else: it is compiled once, by the program, where what it is given is
+/// known, as a task given to a runtime is. The door is compiled wherever
+/// [`answer`] is used, three times over as the program is built, and where
+/// the door made this box itself each of the three brought its own copy of
+/// all that a tool does. It bears no `#[inline(never)]`: a generic function
+/// that does is compiled by the library for the program to share, and the
+/// library then brought a second copy of all that answers a question (the
+/// program's size each way, stripped, is under [`answer`]).
+fn boxed<A: Future<Output = Response<Body>> + Send + 'static>(answering: A) -> Answering {
+    Box::pin(answering)
 }
 
 /// The answering of a request that is through the door, wherever it is
