@@ -306,12 +306,16 @@ impl MemoryPool for Watched {
 }
 
 /// How long a question's reply waits at the most for what the question
-/// holds to be given back ([`Mine::back`]). What a question held is given
-/// back as the tasks that worked on it end, each when it next comes to a
-/// thread: with 29 GiB held on sixteen processors that took 0.6 to 8.4 s
-/// while a question let go of was still given memory, which it no longer
-/// is ([`Own::let_go`]). Past this the wait is given up and the reader's
-/// log says so: a task that does not end holds no reply.
+/// holds to be given back ([`Mine::back`]), from when it first waits. What
+/// a question held is given back as the tasks that worked on it end, each
+/// when it next comes to a thread. Measured on a machine of sixteen
+/// processors with the release before this wait was made, which went on
+/// giving memory to a question it had let go of: a question that held 29
+/// GiB when its time was over or its asker went, eighty times, was counted
+/// to hold under 1 GiB 0.6 to 8.4 s later, 1.2 and 1.8 s in the middle.
+/// Such a question is given no more since ([`Own::let_go`]). Past this the
+/// wait is given up and the reader's log says so: a task that does not end
+/// holds no reply.
 pub const BACK_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What a step is told that asks for memory for a question the reader has
@@ -576,6 +580,8 @@ pub(crate) struct Mine {
     env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
     /// Its reply has waited for what it holds, which is counted once,
     waiting: std::sync::atomic::AtomicBool,
+    /// from this moment, whoever waits and however often,
+    first: std::sync::OnceLock<tokio::time::Instant>,
     /// and the wait has run to its end: it is not waited for again.
     waited: std::sync::atomic::AtomicBool,
 }
@@ -590,7 +596,7 @@ impl Mine {
         gone.held();
         let own = Arc::new(Own { all, held: AtomicUsize::new(0), nothing: tokio::sync::Notify::new(), gone, let_go: Default::default(), kept: Default::default(), said: Default::default() });
         let env = env_of(&own, env);
-        let mine = Mine { own, env, waiting: Default::default(), waited: Default::default() };
+        let mine = Mine { own, env, waiting: Default::default(), first: Default::default(), waited: Default::default() };
         // Whoever began the work this is part of says so if it lets go of
         // it. If it has already, the question is let go of from its start.
         if LEAVE.try_with(|leave| leave.question(&mine.own)).unwrap_or(false) {
@@ -619,17 +625,26 @@ impl Mine {
     /// [`BACK_WITHIN`], nor past `no_later`, when the question's own time
     /// is over: the log says either. A wait that ran to its end is not
     /// begun again; one its caller let go of in the middle is gone on
-    /// with by whoever calls next.
+    /// with by whoever calls next, and [`BACK_WITHIN`] is counted from the
+    /// first of them, not from each. A question begun again for a table
+    /// that moved on waits so for what its reading before held, before it
+    /// begins again. Nothing waits for an asker who has gone: there is no
+    /// reply to hold, and no wait is counted.
     pub(crate) async fn back(&self, no_later: Option<tokio::time::Instant>) {
         self.own.let_go();
-        if self.own.held() == 0 || self.waited.load(Relaxed) {
+        if self.own.held() == 0 || self.waited.load(Relaxed) || left() {
             return;
         }
-        let began = tokio::time::Instant::now();
-        let mine = no_later.map_or(BACK_WITHIN, |at| at.saturating_duration_since(began));
+        let now = tokio::time::Instant::now();
+        let first = *self.first.get_or_init(|| now);
+        let (until, its_time) = match (first.checked_add(BACK_WITHIN), no_later) {
+            (Some(longest), Some(at)) if at < longest => (at, true),
+            (Some(longest), _) => (longest, false),
+            (None, at) => (at.unwrap_or(now), true),
+        };
         let gone = &self.own.gone;
         // With no time left there is no wait, and none is counted.
-        let back = !mine.is_zero() && {
+        let back = now < until && {
             if !self.waiting.swap(true, Relaxed) {
                 gone.replies_waited.fetch_add(1, Relaxed);
             }
@@ -640,18 +655,18 @@ impl Mine {
                     self.0.waited_nanos.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
                 }
             }
-            let _waiting = Waiting(gone, began);
-            self.own.back(mine.min(BACK_WITHIN)).await
+            let _waiting = Waiting(gone, now);
+            self.own.back(until.saturating_duration_since(now)).await
         };
         self.waited.store(true, Relaxed);
         if back {
             return;
         }
-        let (waited, held) = (began.elapsed().as_secs_f64(), self.own.held() >> 20);
-        match mine >= BACK_WITHIN {
-            true if self.own.late() => eprintln!("the reply to a question waited {waited:.1} s for the {held} MiB of memory the question holds still, and waits no longer: the question's tasks have not ended"),
-            true => {}
-            false => no_later_than_its_time(waited, held),
+        let (waited, held) = (first.elapsed().as_secs_f64(), self.own.held() >> 20);
+        match its_time {
+            false if self.own.late() => eprintln!("the reply to a question waited {waited:.1} s for the {held} MiB of memory the question holds still, and waits no longer: the question's tasks have not ended"),
+            false => {}
+            true => no_later_than_its_time(waited, held),
         }
     }
 }
@@ -900,8 +915,18 @@ mod tests {
         let refused = step.try_grow(200).expect_err("more than the most was given");
         assert!(matches!(refused, DataFusionError::ResourcesExhausted(_)) && !LetGo::said(&refused), "{refused}");
         let refused = refused.to_string();
-        assert!(refused.contains("200 more bytes of memory were asked for step, which holds 0 MiB") && refused.contains("they may hold 0 MiB and hold 0 MiB"), "{refused}");
+        assert!(refused.contains("200 more bytes of memory were asked for step"), "{refused}");
         assert_eq!((one.own().held(), all.reserved()), (300, 900));
+        // What those words say of the step and of every question's, where each is a figure of its own.
+        {
+            let all = Arc::new(Watched::over(Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(4 << 20))));
+            let (one, other) = (Mine::of(all.clone(), &env, gone.clone()), Mine::of(all.clone(), &env, gone.clone()));
+            let (step, theirs) = (step_of(&one, "step"), step_of(&other, "theirs"));
+            step.try_grow(1 << 20).expect("within the most");
+            theirs.try_grow(2 << 20).expect("within the most");
+            let refused = step.try_grow(2 << 20).expect_err("more than the most was given").to_string();
+            assert!(refused.contains("2097152 more bytes of memory were asked for step, which holds 1 MiB") && refused.contains("they may hold 4 MiB and hold 3 MiB"), "{refused}");
+        }
         step.shrink(100);
         step.grow(50);
         assert_eq!((one.own().held(), other.own().held(), all.reserved(), all.peak(), gone.held()), (250, 600, 850, 900, 0));
@@ -912,6 +937,9 @@ mod tests {
         let refused = step.try_grow(1).expect_err("a question let go of was given more");
         assert!(LetGo::said(&refused) && !matches!(refused.find_root(), DataFusionError::ResourcesExhausted(_) | DataFusionError::Execution(_)), "{refused}");
         assert!(LetGo::said(&refused.context("a step")) && !LetGo::said(&DataFusionError::Execution("another".into())));
+        // Were an asker told it, it is the reader's failure: not the asker's doing, and not a want of memory.
+        let told = crate::Unanswered::of(DataFusionError::External(Box::new(LetGo)).context("a step"));
+        assert!(matches!(&told, crate::Unanswered::Failed(said) if said.to_string().contains("the reader has let go of the question")), "{told:?}");
         step.try_grow(0).expect("nothing was asked for");
         // What a step takes without asking is counted still: it is not refused.
         step.grow(30);
@@ -998,6 +1026,44 @@ mod tests {
         assert_eq!((gone.held(), all.reserved(), gone.waited().not_back), (100, 100, 1));
         drop((stuck, step));
         assert_eq!((gone.held(), all.reserved(), gone.waited().not_back), (0, 0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_asked_for_again_is_counted_from_the_first_and_none_is_for_an_asker_who_has_gone() {
+        let (all, gone, env) = counted_over();
+        let seconds = std::time::Duration::from_secs;
+        // Held by what does not end, and waited for by a caller that lets go of the wait each second and asks
+        // again: as long as one wait may be, counted from the first, and said once.
+        let stuck = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&stuck, "stuck");
+        step.try_grow(100).expect("within the most");
+        let began = tokio::time::Instant::now();
+        let mut let_go = 0;
+        while tokio::time::timeout(seconds(1), stuck.back(None)).await.is_err() {
+            let_go += 1;
+            assert!(let_go <= BACK_WITHIN.as_secs(), "the wait was begun anew each time it was asked for");
+        }
+        let waited = gone.waited();
+        assert_eq!((began.elapsed().as_secs(), waited.replies, waited.not_back), (BACK_WITHIN.as_secs(), 1, 1), "let go of {let_go} times");
+        assert!(let_go >= BACK_WITHIN.as_secs() - 1 && (waited.seconds - BACK_WITHIN.as_secs_f64()).abs() < 0.1, "let go of {let_go} times: {waited:?}");
+        // And not waited for again.
+        stuck.back(None).await;
+        assert_eq!((began.elapsed().as_secs(), gone.waited().replies), (BACK_WITHIN.as_secs(), 1));
+        drop((stuck, step));
+        // An asker who has gone has no reply to hold: nothing waits, and no wait is counted.
+        let leave = Arc::<Leave>::default();
+        leave.gone();
+        let began = tokio::time::Instant::now();
+        let held = leaving(leave, async {
+            let mine = Mine::of(all.clone(), &env, gone.clone());
+            let step = step_of(&mine, "held");
+            step.grow(200);
+            mine.back(None).await;
+            (mine, step)
+        })
+        .await;
+        assert_eq!((began.elapsed(), gone.waited().replies, gone.held()), (seconds(0), 1, 200));
+        drop(held);
     }
 
     #[tokio::test(start_paused = true)]

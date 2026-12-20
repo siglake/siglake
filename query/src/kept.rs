@@ -1048,6 +1048,108 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A question begun again for a table that had moved on begins again
+    /// once what its reading before held is back, with a count of its own:
+    /// so that reading's memory is neither what the reading begun again is
+    /// refused for, nor held still when the question's asker is told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_begun_again_for_a_table_that_moved_on_waits_for_what_its_reading_before_held() {
+        use std::time::{Duration, Instant};
+        const HELD: usize = 1 << 20;
+        let (long, short) = (Duration::from_millis(600), Duration::from_millis(100));
+        let dir = scratch("again");
+        let told = made(None, &dir, "plain.mine", siglake::batch::Shape::Otel).await;
+        let engine = std::sync::Arc::new(Engine::with_catalog(&[("mine".to_string(), told)], &Options::default(), None).unwrap());
+        assert!(count(&engine, "mine").await.unwrap().contains(r#""n":0"#));
+        let table = engine.tables().remove(0).1;
+        assert!(!table.unsettled() && !table.settle().await.unwrap());
+        async fn nothing_held(engine: &Engine) {
+            let since = Instant::now();
+            while (engine.questions_memory(), engine.questions_memory_returning()) != (0, 0) {
+                assert!(since.elapsed() < Duration::from_secs(20), "{} bytes are held still", engine.questions_memory());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        // Each reading holds a MiB that its tasks give back some time after
+        // the reader has let go of it: the first reading's after `long`, and
+        // any begun after the look that finds the table moved on after
+        // `short`. The look says so once the first reading holds its MiB.
+        let moved = |engine: &std::sync::Arc<Engine>| -> tokio::task::JoinHandle<anyhow::Result<bool>> {
+            *engine.held_after.lock().unwrap() = Some((HELD, long));
+            let engine = engine.clone();
+            tokio::spawn(async move {
+                while engine.questions_memory() < HELD {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                *engine.held_after.lock().unwrap() = Some((HELD, short));
+                Ok(true)
+            })
+        };
+        let sql = "select count(*) as n from mine";
+        // Every part is looked at, and what was not as it should be is said together.
+        let mut wrong: Vec<String> = Vec::new();
+
+        // Sent as its rows are read, the reading in hand is the second: begun
+        // when the first's MiB was back, with a count of its own that the
+        // reader has not let go of and that holds its own MiB and no more.
+        table.look_with(moved(&engine));
+        let began = Instant::now();
+        let mut rows = engine.rows_within(sql, Within::default()).await.unwrap();
+        let held = (rows.mine.own().held(), rows.mine.own().was_let_go(), engine.questions_memory(), engine.questions_memory_returning());
+        if held != (HELD, false, HELD, 0) || began.elapsed() < long {
+            wrong.push(format!("as its rows are read: the reading in hand holds {held:?}, begun again after {:?}", began.elapsed()));
+        }
+        while let Some(batch) = rows.next().await {
+            batch.unwrap();
+        }
+        assert_eq!(rows.stats(&engine)["answered_again"], 1, "{}", rows.stats(&engine));
+        drop(rows);
+        nothing_held(&engine).await;
+
+        // Answered whole: when the answer is given the first reading's MiB
+        // is back, and the second's is on its way, which no answer waits for.
+        table.look_with(moved(&engine));
+        let answer = engine.run_within(sql, Within::default()).await.unwrap();
+        assert_eq!(answer.stats["answered_again"], 1, "{}", answer.stats);
+        let held = (engine.questions_memory(), engine.questions_memory_returning());
+        if held != (HELD, HELD) {
+            wrong.push(format!("answered whole: {held:?} held and on its way back when the answer is given"));
+        }
+        nothing_held(&engine).await;
+
+        // A question that fails, each time it is read: when its asker is
+        // told, nothing is held of either reading. The first's would be,
+        // for longer than the second's, had it not been waited for.
+        let failing = "select 10 / count(*) as n from mine";
+        table.look_with(moved(&engine));
+        let failed = engine.run_within(failing, Within::default()).await;
+        assert!(matches!(failed, Err(Unanswered::Question(_))), "{:?}", failed.map(|answer| answer.stats));
+        let held = (engine.questions_memory(), engine.questions_memory_returning());
+        if held != (0, 0) {
+            wrong.push(format!("failed whole: {held:?} held and on its way back when its asker is told"));
+        }
+        nothing_held(&engine).await;
+        table.look_with(moved(&engine));
+        let mut rows = engine.rows_within(failing, Within::default()).await.unwrap();
+        let failed = rows.next().await;
+        assert!(matches!(failed, Some(Err(Unanswered::Question(_)))), "{:?}", failed.map(|rows| rows.map(|rows| rows.num_rows())));
+        let held = (engine.questions_memory(), engine.questions_memory_returning());
+        if held != (0, 0) {
+            wrong.push(format!("failed as its rows are read: {held:?} held and on its way back when its asker is told"));
+        }
+        assert_eq!(rows.stats(&engine)["answered_again"], 1, "{}", rows.stats(&engine));
+        drop(rows);
+        nothing_held(&engine).await;
+        // A wait before each beginning again, and one for each reply that said why there was no answer.
+        let waited = engine.memory_waited();
+        if (waited.replies, waited.not_back) != (6, 0) {
+            wrong.push(format!("the waits: {waited:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        *engine.held_after.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_table_that_cannot_be_read_fails_the_questions_about_it_and_no_others() {
         let dir = scratch("unread");

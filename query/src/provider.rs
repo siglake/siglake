@@ -124,6 +124,14 @@ impl<F: std::future::Future> std::future::Future for Numbered<F> {
     }
 }
 
+/// A lookup in a table's index for the question `own` is of, on a task of
+/// its own: the room it asks for there is counted to that question
+/// ([`crate::held::counted`]). Every lookup made for a question is begun
+/// here.
+fn looked_up<T: Send + 'static>(own: Option<Arc<crate::held::Own>>, lookup: impl std::future::Future<Output = T> + Send + 'static) -> tokio::task::JoinHandle<T> {
+    tokio::spawn(crate::held::counted(own, lookup))
+}
+
 fn df(err: anyhow::Error) -> DataFusionError {
     // The catalog being away stays known for what it is: see
     // `Unanswered::of`.
@@ -133,8 +141,6 @@ fn df(err: anyhow::Error) -> DataFusionError {
         // under way left no room: the question is given up as one that
         // would hold too much is.
         false if err.chain().any(|cause| cause.is::<crate::held::NoRoom>()) => DataFusionError::ResourcesExhausted(format!("{err:#}")),
-        // And an index asked for a question the reader has let go of.
-        false if err.chain().any(|cause| cause.is::<crate::held::LetGo>()) => DataFusionError::External(Box::new(crate::held::LetGo)),
         false => DataFusionError::External(err.into()),
     }
 }
@@ -949,7 +955,7 @@ impl LogsTable {
                 let (indexes, store, index, name, own) = (self.indexes.clone(), self.store.store.clone(), asked[i].0.index.clone(), asked[i].0.key.clone(), own.clone());
                 async move {
                     let (key, size) = index.with_context(|| format!("{name} has no index file")).map_err(df)?;
-                    let matched = tokio::spawn(crate::held::counted(own, async move { indexes.ask(store.as_ref(), &key, size, &node, need_rows).await }))
+                    let matched = looked_up(own, async move { indexes.ask(store.as_ref(), &key, size, &node, need_rows).await })
                         .await
                         .map_err(|e| DataFusionError::External(Box::new(e)))?
                         .map_err(df)?;
@@ -1158,7 +1164,7 @@ impl LogsTable {
                     return Ok((file, Matched::Count(rows), Some(counts)));
                 }
                 let through = over.and_then(|over| over.of(&key));
-                let (matched, counts) = tokio::spawn(crate::held::counted(own, async move { indexes.count_by_over(store.as_ref(), &key, size, &question, &columns, through.as_deref()).await })).await.map_err(spawned)?.map_err(df)?;
+                let (matched, counts) = looked_up(own, async move { indexes.count_by_over(store.as_ref(), &key, size, &question, &columns, through.as_deref()).await }).await.map_err(spawned)?.map_err(df)?;
                 Ok::<_, DataFusionError>((file, matched, counts))
             }
             })), lookups)
@@ -1175,7 +1181,7 @@ impl LogsTable {
                 }
                 let (key, size) = file.index.clone().ok_or_else(|| no_index(&file))?;
                 let through = over.and_then(|over| over.of(&key));
-                let matched = tokio::spawn(crate::held::counted(own, async move { indexes.ask_over(store.as_ref(), &key, size, &question, true, through.as_deref()).await })).await.map_err(spawned)?.map_err(df)?;
+                let matched = looked_up(own, async move { indexes.ask_over(store.as_ref(), &key, size, &question, true, through.as_deref()).await }).await.map_err(spawned)?.map_err(df)?;
                 Ok::<_, DataFusionError>((file, matched))
             }
             })), lookups)
@@ -2534,7 +2540,7 @@ impl LogsTable {
                             }
                         }
                         let through = over.and_then(|over| over.of(&key));
-                        let matched = tokio::spawn(crate::held::counted(own, async move { indexes.ask_over(store.as_ref(), &key, size, &question, need_rows, through.as_deref()).await }))
+                        let matched = looked_up(own, async move { indexes.ask_over(store.as_ref(), &key, size, &question, need_rows, through.as_deref()).await })
                             .await
                             .map_err(|e| DataFusionError::External(Box::new(e)))?
                             .map_err(df)?;
@@ -3578,6 +3584,26 @@ mod tests {
             engine
         }
 
+        /// The table `sql` reads, as the making of its plan asks it: with
+        /// the session of the question `mine` is of, and the columns and
+        /// filters its scan is given.
+        async fn asked_of(engine: &Engine, mine: &crate::held::Mine, sql: &str) -> (datafusion::execution::session_state::SessionState, Arc<dyn datafusion::catalog::TableProvider>, Option<Vec<usize>>, Vec<datafusion::logical_expr::Expr>) {
+            let frame = Engine::of_question(engine.asked(sql, None).await.unwrap(), mine);
+            let (state, plan) = frame.into_parts();
+            let plan = state.optimize(&plan).unwrap();
+            let mut scans = Vec::new();
+            datafusion::common::tree_node::TreeNode::apply(&plan, |node| {
+                if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node {
+                    scans.push((datafusion::datasource::source_as_provider(&scan.source)?, scan.projection.clone(), datafusion::logical_expr::expr_rewriter::unnormalize_cols(scan.filters.iter().cloned())));
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+            assert_eq!(scans.len(), 1, "{sql}: {}", plan.display_indent());
+            let (table, projection, filters) = scans.pop().unwrap();
+            (state, table, projection, filters)
+        }
+
         async fn planned(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
             ctx.sql(sql).await.unwrap_or_else(|err| panic!("{sql}: {err}")).create_physical_plan().await.unwrap_or_else(|err| panic!("{sql}: {err}"))
         }
@@ -3934,12 +3960,93 @@ mod tests {
             // as one for which there was no room; one it has not let go of
             // is given it.
             let chosen = "select body from many where word_terms(body, '000042')";
-            let leave = Arc::<crate::held::Leave>::default();
-            leave.gone();
-            let refused = crate::held::leaving(leave, engine.rows_within(chosen, Within::default())).await;
-            assert!(matches!(&refused, Err(Unanswered::Failed(said)) if format!("{said:#}").contains("the reader has let go of the question")), "{:?}", refused.map(|_| ()));
+            let from = time(2_750);
+            let mut given = Vec::new();
+            for asked in [chosen.to_string(), format!("select count(*) from many where timestamp_ns >= {from} and word_terms(body, 'zzzzzz')")] {
+                let leave = Arc::<crate::held::Leave>::default();
+                leave.gone();
+                let outcome = crate::held::leaving(leave, async {
+                    match engine.rows_within(&asked, Within::default()).await {
+                        Err(why) => format!("{why:#}"),
+                        Ok(mut rows) => loop {
+                            match rows.next().await {
+                                Some(Ok(_)) => {}
+                                Some(Err(why)) => break format!("{why:#}"),
+                                None => break "answered".to_string(),
+                            }
+                        },
+                    }
+                })
+                .await;
+                if !outcome.contains("the reader has let go of the question") {
+                    given.push(format!("{asked}, let go of: {outcome}"));
+                }
+                assert_eq!((engine.questions_memory(), engine.questions_memory_returning()), (0, 0), "{asked}");
+            }
             assert_eq!(self::rows(&engine, chosen).await.len(), 1);
-            assert_eq!((engine.questions_memory(), engine.questions_memory_returning()), (0, 0));
+            // And the lookups a count is answered by while its plan is
+            // made. They are asked here of the table as the plan's making
+            // asks it, with the question's session and what its scan is
+            // given, and nothing is run after them: the step that counts
+            // rows asks for memory too, and would be refused whatever the
+            // lookups were given. By a column: of a file the question's
+            // times take whole, and of one they cut through, whose rows the
+            // index chooses and which is then read for their times.
+            for (chosen, of) in [
+                ("word_terms(body, '000042')".to_string(), "a file taken whole"),
+                (format!("timestamp_ns >= {from} and word_terms(body, 'zzzzzz')"), "a file cut through, no row chosen"),
+                (format!("timestamp_ns >= {from} and word_terms(body, '002800')"), "a file cut through, a row chosen"),
+            ] {
+                for let_go in [true, false] {
+                    let mine = engine.mine();
+                    let (state, table, _, filters) = asked_of(&engine, &mine, &format!("select service_name from many where {chosen}")).await;
+                    if let_go {
+                        mine.own().let_go();
+                    }
+                    let outcome = match table.downcast_ref::<LogsTable>().expect("the table").count_by(&state, &[col::SERVICE_NAME.to_string()], &filters).await {
+                        Ok(counts) => format!("counted {}", counts.values().sum::<u64>()),
+                        Err(why) => why.to_string(),
+                    };
+                    if outcome.contains("the reader has let go of the question") != let_go {
+                        given.push(format!("counted by a column, {of}, let go of {let_go}: {outcome}"));
+                    }
+                    drop(mine);
+                    assert_eq!((engine.questions_memory(), engine.questions_memory_returning()), (0, 0), "{chosen}");
+                }
+            }
+            // Within a time alone, of a table whose indexes are known to
+            // list their rows by the minute: of a file the time cuts
+            // through, the rows of the minute at the range's end.
+            let listed = {
+                let location = format!("file://{}", dir.join("listed").display());
+                let store = Store::open(&location.parse().unwrap(), "us-west-2").unwrap().unwrap();
+                let how = siglake::iceberg::TableOptions { shape: Shape::Otel, fields: true, minutes: true, ..Default::default() };
+                let mut table = siglake::iceberg::Table::open_or_create(store.clone(), how).await.unwrap();
+                put_as(&store, &mut table, "listed0", &records(0, MANY, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+                let listed = Engine::with_catalog(&[("listed".to_string(), location)], &Options { target_partitions: 4, ..Options::default() }, None).unwrap();
+                assert_eq!(self::rows(&listed, "select count(*) from listed").await.len(), 1);
+                listed
+            };
+            for let_go in [true, false] {
+                let mine = listed.mine();
+                let (state, table, projection, filters) = asked_of(&listed, &mine, &format!("select count(*) from listed where timestamp_ns >= {from}")).await;
+                if let_go {
+                    mine.own().let_go();
+                }
+                let by_minute = || table.downcast_ref::<LogsTable>().expect("the table").work.files_by_minute.load(Relaxed);
+                let before = by_minute();
+                let outcome = match table.scan(&state, projection.as_deref(), &filters, None).await {
+                    Ok(_) => "planned".to_string(),
+                    Err(why) => why.to_string(),
+                };
+                assert_eq!(by_minute() - before, 1, "the file was not asked by the minute");
+                if outcome.contains("the reader has let go of the question") != let_go {
+                    given.push(format!("counted within a time by the minute, let go of {let_go}: {outcome}"));
+                }
+                drop(mine);
+                assert_eq!((listed.questions_memory(), listed.questions_memory_returning()), (0, 0));
+            }
+            assert!(given.is_empty(), "lookups for a question let go of were given room, or one not let go of was refused: {given:#?}");
             // What is run while a plan is made is run with the session the
             // plan is made in, which is the question's.
             let mine = engine.mine();

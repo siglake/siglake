@@ -551,14 +551,6 @@ impl Unanswered {
         if causes().any(|cause| cause.is::<NotFor>()) {
             return Unanswered::NotFor;
         }
-        // A step of a question the reader had let go of was refused the
-        // memory it asked for ([`held::LetGo`]). The question's asker has
-        // been told how it ended, or has gone: this is no one's answer. It
-        // is not the asker's doing, and not a question that needed more
-        // memory than there was.
-        if causes().any(|cause| cause.is::<held::LetGo>()) {
-            return Unanswered::Failed(said);
-        }
         // A task that ended without its result, as one that panicked does:
         // what it says of itself is the panic's own words, which are the
         // reader's to read and not the asker's.
@@ -594,7 +586,29 @@ impl Unanswered {
     }
 }
 
+/// Told why a question has no answer the moment the reader knows it,
+/// where its reply then waits for what the question held to be given back
+/// ([`held::Mine::back`]): whoever watches the question's time meanwhile
+/// tells a failure already known as itself.
+pub(crate) type Told = Arc<dyn Fn(&Unanswered) + Send + Sync>;
+
 impl Unanswered {
+    /// The same said again, its kind and its words: for whoever tells it
+    /// in the place of the one that holds it ([`Told`]).
+    pub(crate) fn again(&self) -> Unanswered {
+        let said = || anyhow::Error::msg(self.to_string());
+        match self {
+            Unanswered::Question(_) => Unanswered::Question(said()),
+            Unanswered::Table(_) => Unanswered::Table(said()),
+            Unanswered::Memory(_) => Unanswered::Memory(said()),
+            Unanswered::Failed(_) => Unanswered::Failed(said()),
+            Unanswered::Store(_) => Unanswered::Store(said()),
+            Unanswered::Away(_) => Unanswered::Away(said()),
+            Unanswered::Time(limit) => Unanswered::Time(*limit),
+            Unanswered::NotFor => Unanswered::NotFor,
+        }
+    }
+
     /// What went wrong, for a caller that does not tell the kinds apart.
     fn said(self) -> anyhow::Error {
         match self {
@@ -666,6 +680,8 @@ pub struct Rows {
     /// for: a caller that lets go of [`Rows::next`] in that wait and asks
     /// again is told it then.
     failed: Option<Unanswered>,
+    /// Told why there is no answer when it is known, before that wait.
+    told: Option<Told>,
 }
 
 impl Rows {
@@ -702,7 +718,11 @@ impl Rows {
                 Some(Ok(batch)) => batch,
                 Some(Err(err)) => {
                     self.stream = None;
-                    self.failed = Some(Unanswered::of(err).to_its_asker(self.begun.whole));
+                    let why = Unanswered::of(err).to_its_asker(self.begun.whole);
+                    if let Some(told) = &self.told {
+                        told(&why);
+                    }
+                    self.failed = Some(why);
                     continue;
                 }
                 None => {
@@ -1730,6 +1750,12 @@ impl Engine {
 
     /// The answer to `sql` within what a question may take, or why there is none.
     pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
+        self.run_known(sql, within, &|_| ()).await
+    }
+
+    /// [`Engine::run_within`], with `told` told why there is no answer the
+    /// moment it is known, where the reply then waits ([`Told`]).
+    pub(crate) async fn run_known(&self, sql: &str, within: Within, told: &(dyn Fn(&Unanswered) + Send + Sync)) -> Result<Answer, Unanswered> {
         #[cfg(test)]
         self.fault();
         let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
@@ -1749,10 +1775,14 @@ impl Engine {
         // time is over, as it always was, and an answer is not kept from
         // its asker: what those hold still is on its way back, and nothing
         // waits for it ([`held::Gone`]).
-        if answer.as_ref().is_err_and(|why| !matches!(why, Unanswered::Time(_))) {
-            mine.back(until).await;
+        let answer = answer.map_err(|why| why.to_its_asker(within.of_every_workspace()));
+        if let Err(why) = &answer {
+            if !matches!(why, Unanswered::Time(_)) {
+                told(why);
+                mine.back(until).await;
+            }
         }
-        answer.map_err(|why| why.to_its_asker(within.of_every_workspace()))
+        answer
     }
 
     /// A question's hold on its own count of what the questions hold
@@ -1868,9 +1898,14 @@ impl Engine {
                 break (columns, batches, truncated);
             }
             begun.again += 1;
-            // Begun again with a count of its own: the reading that is not
-            // kept is let go of, and what its tasks hold until they have
-            // ended is on its way back, not this one's.
+            // Begun again with a count of its own, once what the reading
+            // that is not kept held has been given back: that reading is
+            // let go of, and its tasks hold what they held until they have
+            // ended. Were it not waited for, it could be what the reading
+            // begun now is refused for, and it would be held still when
+            // the reply is sent, which waits for the last reading's only.
+            // Within the question's time, as all of this is.
+            mine.back(None).await;
             *mine = self.mine();
         };
         Ok(Answer { batches, columns, truncated, stats: self.stats(&begun) })
@@ -1882,6 +1917,12 @@ impl Engine {
     /// row is read is told here: that it does not parse, or names what is
     /// not there.
     pub async fn rows_within(&self, sql: &str, within: Within) -> Result<Rows, Unanswered> {
+        self.rows_known(sql, within, None).await
+    }
+
+    /// [`Engine::rows_within`], with `told` told why there is no answer the
+    /// moment it is known, here and as the rows are read ([`Told`]).
+    pub(crate) async fn rows_known(&self, sql: &str, within: Within, told: Option<Told>) -> Result<Rows, Unanswered> {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let whole = within.of_every_workspace();
         let mut mine = self.mine();
@@ -1911,7 +1952,9 @@ impl Engine {
                     break (columns, plan, task);
                 }
                 begun.again += 1;
-                // With a count of its own, as in [`Engine::answer`].
+                // With a count of its own, once what the reading before
+                // held is back, as in [`Engine::answer`].
+                mine.back(None).await;
                 mine = self.mine();
             };
             let stream = datafusion::physical_plan::execute_stream(plan, task).map_err(Unanswered::of)?;
@@ -1922,13 +1965,17 @@ impl Engine {
             None => begin.await,
         };
         match begun {
-            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None }),
+            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
             // As a question answered whole is told ([`Engine::run_within`]).
             Err(why) => {
+                let why = why.to_its_asker(whole);
                 if !matches!(why, Unanswered::Time(_)) {
+                    if let Some(told) = &told {
+                        told(&why);
+                    }
                     mine.back(until.map(|(at, _)| at)).await;
                 }
-                Err(why.to_its_asker(whole))
+                Err(why)
             }
         }
     }
