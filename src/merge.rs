@@ -6968,14 +6968,19 @@ mod tests {
         });
         merger.drain(&mut table).await;
         assert!(!merger.idle());
-        tokio::time::timeout(std::time::Duration::from_secs(15), merger.end(&mut table)).await.expect("the merge of old files was not ended");
+        // The close is over once that is done, a moment after the store
+        // answers: well inside what it may wait for either.
+        let began = std::time::Instant::now();
+        merger.end(&mut table).await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(10), "the close took {:?}", began.elapsed());
+        // Every upload begun has ended or been given up, and had when the
+        // close was over: the file's, which the merge held when it was let
+        // go of, was given up, and the index's, which was being ended, was
+        // ended by itself.
+        let (files, indexes) = parted.ended();
         answers.await.unwrap();
         assert!(merger.idle());
         assert_eq!((metrics.old_merges_in_flight.load(Relaxed), metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (0, 0, 0));
-        // Every upload begun has ended or been given up: the file's, which
-        // the merge held when it was let go of, was given up, and the
-        // index's, which was being ended, was ended by itself.
-        let (files, indexes) = parted.ended();
         assert_eq!((files.len(), indexes.len()), (1, 1), "{files:?} {indexes:?}");
         assert!(!files[0].2 && indexes[0].2, "{files:?} {indexes:?}");
         let rows: Vec<u64> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();

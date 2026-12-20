@@ -186,8 +186,8 @@ impl std::fmt::Display for Stopped {
 impl std::error::Error for Stopped {}
 
 /// How long a table being closed waits for the work on old files it ends
-/// where it is, and then as long again for what that had begun to send to
-/// be given up in the store.
+/// where it is. It then waits as long again for what that had begun to
+/// send to be given up in the store ([`crate::sink::uploads_settled`]).
 const END_WITHIN: Duration = Duration::from_secs(20);
 
 /// How long a merge that failed is not made again: this long after it
@@ -814,8 +814,10 @@ impl Merger {
     /// is let go of, what it was sending is given up, and that is waited
     /// for, a moment as a rule. At the most: [`END_WITHIN`] for the work
     /// to end, one that had just ended being put in the table, which takes
-    /// what a commit takes; and then [`END_WITHIN`] again for what was
-    /// being sent to be given up.
+    /// what a commit takes; and then as long again for what was being
+    /// sent to be given up ([`crate::sink::uploads_settled`]): the uploads
+    /// that nothing waits for any more, and not those of other tables
+    /// that their senders are waiting for.
     pub(crate) async fn end(&mut self, table: &mut Table) {
         if self.under_way > 0 {
             self.stopping.send_replace(true);
@@ -827,9 +829,7 @@ impl Merger {
             }
             self.stopping.send_replace(false);
         }
-        if !crate::sink::Upload::settled(END_WITHIN).await {
-            eprintln!("uploads that were being given up are left to the store: they had not ended after {} s", END_WITHIN.as_secs());
-        }
+        crate::sink::uploads_settled().await;
     }
 
     /// [`Merger::drain`], waiting for a merge of old files as well.

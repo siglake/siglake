@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1765,25 +1765,60 @@ pub(crate) struct Upload {
     writer: Option<WriteMultipart>,
 }
 
-/// The uploads that tasks of their own are ending or giving up, and what
-/// is told when there are none.
+/// The uploads that tasks of their own are ending or giving up with
+/// nothing waiting for them any more, and what is told when there are
+/// none. An upload whose sender still waits for its task is that sender's
+/// and none of these: a server of many tables has such uploads at any
+/// moment, and a table of it that is closed has nothing to wait for in
+/// them, and nothing to say of them.
 static SETTLING: AtomicUsize = AtomicUsize::new(0);
 static SETTLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// One of them, for as long as its task has it.
-struct Settling;
+/// Where a task that ends an upload or gives it up stands with what began
+/// it: waited for, let go of while it goes on, or ended.
+const AWAITED: u8 = 0;
+const LET_GO: u8 = 1;
+const ENDED: u8 = 2;
 
-impl Settling {
-    fn new() -> Settling {
-        SETTLING.fetch_add(1, Relaxed);
-        Settling
+/// Such a task's own hold of that, for as long as the task goes on.
+struct Going(Arc<std::sync::atomic::AtomicU8>);
+
+/// The hold of whatever waits for the task: its sender, or the task that
+/// began it. Let go of before the task has ended, as by a sender that is
+/// cancelled or has waited long enough, the task is one of [`SETTLING`]
+/// until it ends.
+struct Awaited(Arc<std::sync::atomic::AtomicU8>);
+
+/// The two holds of a task that is about to begin.
+fn apart() -> (Going, Awaited) {
+    let stands = Arc::new(std::sync::atomic::AtomicU8::new(AWAITED));
+    (Going(stands.clone()), Awaited(stands))
+}
+
+fn settled_one() {
+    if SETTLING.fetch_sub(1, SeqCst) == 1 {
+        SETTLED.notify_waiters();
     }
 }
 
-impl Drop for Settling {
+impl Drop for Awaited {
     fn drop(&mut self) {
-        if SETTLING.fetch_sub(1, Relaxed) == 1 {
-            SETTLED.notify_waiters();
+        if self.0.load(SeqCst) == ENDED {
+            return;
+        }
+        // Counted before it is marked: the task's end, where it comes
+        // between the two, takes off what is already there.
+        SETTLING.fetch_add(1, SeqCst);
+        if self.0.compare_exchange(AWAITED, LET_GO, SeqCst, SeqCst).is_err() {
+            settled_one();
+        }
+    }
+}
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        if self.0.swap(ENDED, SeqCst) == LET_GO {
+            settled_one();
         }
     }
 }
@@ -1846,6 +1881,19 @@ async fn given_up(mut writer: WriteMultipart) {
     }
 }
 
+/// [`given_up`] by a task of its own, waited for [`SENDER_WAITS`] at the
+/// most. Past that, or where what waits is cancelled, the task goes on by
+/// itself and is one of those [`Upload::settled`] waits for.
+async fn given_up_apart(writer: WriteMultipart) {
+    let (going, awaited) = apart();
+    let given = tokio::spawn(async move {
+        let _going = going;
+        given_up(writer).await;
+    });
+    let _ = tokio::time::timeout(SENDER_WAITS, given).await;
+    drop(awaited);
+}
+
 impl Upload {
     /// Begin sending the object `key` in parts of `part_bytes`.
     pub(crate) async fn begin(store: &Store, key: &StorePath, part_bytes: usize) -> Result<Upload> {
@@ -1883,25 +1931,21 @@ impl Upload {
     /// parts.
     pub(crate) async fn finish(mut self) -> Result<()> {
         let Some(mut writer) = self.writer.take() else { bail!("the upload was given up") };
-        let settling = Settling::new();
+        let (going, awaited) = apart();
         let ended = tokio::spawn(async move {
+            let _going = going;
             match arrived(&mut writer).await {
                 Some(failed) => {
-                    let given = tokio::spawn(async move {
-                        given_up(writer).await;
-                        drop(settling);
-                    });
-                    let _ = tokio::time::timeout(SENDER_WAITS, given).await;
+                    given_up_apart(writer).await;
                     Err(failed)
                 }
-                None => {
-                    let ended = writer.finish().await.map(|_| ());
-                    drop(settling);
-                    ended
-                }
+                None => writer.finish().await.map(|_| ()),
             }
         });
-        ended.await.context("the upload stopped")??;
+        // This sender's while it waits here, and nobody else's to wait for.
+        let ended = ended.await;
+        drop(awaited);
+        ended.context("the upload stopped")??;
         Ok(())
     }
 
@@ -1917,18 +1961,16 @@ impl Upload {
     /// itself, still one of those [`Upload::settled`] waits for.
     async fn give_up(&mut self) {
         if let Some(writer) = self.writer.take() {
-            let settling = Settling::new();
-            let given = tokio::spawn(async move {
-                given_up(writer).await;
-                drop(settling);
-            });
-            let _ = tokio::time::timeout(SENDER_WAITS, given).await;
+            given_up_apart(writer).await;
         }
     }
 
     /// Wait, `within` at the most, until no upload is being ended or given
-    /// up by a task of its own: whether there is none. What a process
-    /// does before it ends, so that it leaves no parts behind.
+    /// up by a task that nothing waits for any more: whether there is
+    /// none. What a process does before it ends, and a table that is
+    /// closed, so that they leave no parts behind. An upload whose sender
+    /// waits for it is not waited for here, whatever the store takes over
+    /// it: it is its sender's.
     pub(crate) async fn settled(within: Duration) -> bool {
         let none = async {
             loop {
@@ -1937,7 +1979,7 @@ impl Upload {
                 let told = SETTLED.notified();
                 tokio::pin!(told);
                 told.as_mut().enable();
-                if SETTLING.load(Relaxed) == 0 {
+                if SETTLING.load(SeqCst) == 0 {
                     return;
                 }
                 told.await;
@@ -1953,10 +1995,12 @@ impl Drop for Upload {
     fn drop(&mut self) {
         let Some(writer) = self.writer.take() else { return };
         let Ok(runtime) = Handle::try_current() else { return };
-        let settling = Settling::new();
+        // Nothing waits for it, from the first.
+        let (going, awaited) = apart();
+        drop(awaited);
         runtime.spawn(async move {
+            let _going = going;
             given_up(writer).await;
-            drop(settling);
         });
     }
 }
@@ -2411,6 +2455,30 @@ mod tests {
         upload.put(bytes.slice(..3 * 1024));
         drop(upload);
         none_late(&sent, "let go of").await;
+    }
+
+    /// What a table that is closed waits for, and a program that ends, is
+    /// the uploads that are being ended or given up with nothing waiting
+    /// for them. One whose sender still waits for it is none of those,
+    /// however long the store takes over it: a server of many tables has
+    /// such uploads at any moment. Let go of by its sender, it is.
+    #[tokio::test]
+    async fn an_upload_its_sender_waits_for_is_nobody_elses_to_wait_for() {
+        let (store, sent) = Sent::over(u64::MAX);
+        sent.held.send_replace(true);
+        let sender = {
+            let store = store.clone();
+            tokio::spawn(async move { put_multipart(&store, &store.key("slow"), Bytes::from(vec![7u8; 3 * 1024]), 1024, 2).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(sent.counted(), (1, 0, 0));
+        assert!(Upload::settled(Duration::from_secs(5)).await, "an upload that its sender waits for was waited for");
+        sender.abort();
+        assert!(sender.await.unwrap_err().is_cancelled());
+        assert!(!Upload::settled(Duration::from_millis(100)).await, "an upload being ended by itself was not waited for");
+        sent.held.send_replace(false);
+        assert!(Upload::settled(Duration::from_secs(5)).await);
+        assert_eq!(sent.counted(), (1, 1, 0));
     }
 
     /// A store that never answers a giving up holds the upload's sender
