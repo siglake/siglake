@@ -834,9 +834,97 @@ For `siglake query`:
 | `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
 | `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). A question that failed keeps its place while its reply waits for what it held to be given back and for the steps of its plan that are there still to end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
-| `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits. 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
+| `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
 | `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507). 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
+
+## Long questions beside short ones
+
+A reader answers many questions at once, and two things inside it are
+shared by all of them and waited for: the room its scans read row groups in
+(`--scans-memory-mib`), and the rate at which each table's reads are asked
+of the store (`--store-mib-per-s`, 1,200 MiB a second unless told; 0 is no
+rate). Through 1.0.1 each was one line, first come. A search of long text
+that reads two thousand row groups by a hundred streams has a hundred of
+them waiting at any time, and a question about one row group stood behind
+them all. From 1.0.2 each is waited for by turns, a question at a time.
+Nothing is set to have it and nothing turns it off.
+
+- **The scans' room.** Of the row groups that wait, the next read is one of
+  the question that holds the least of the room, and of that question's the
+  one that came first. A question that has had a row group waiting for half
+  a second and was given no room meanwhile has the next turn whatever it
+  holds, so a question that holds much is read a row group every half
+  second at the least. The row group whose turn it is waits for the room it
+  needs and none passes it, unless it needs more than the room less what
+  its own question holds: only its own question can then give it room, and
+  the others are read meanwhile.
+- **A table's pace.** Reads are sent as they come while the pace is not
+  behind. Those that have to wait are sent a read of each question in turn,
+  so a question that asks for gigabytes at once, as one answered through an
+  index does while its plan is made, is not in front of another question's
+  read of a megabyte for seconds. The bytes asked of the store in a second
+  are the same.
+
+What it buys, measured on a reader of 16 processors and 62 GiB with ten
+short questions a second asked beside long ones (eight kinds of short
+question, of logs, metrics and traces; 800 counted in each row but the
+last):
+
+| beside the short questions | through 1.0.1 | with the turns |
+|---|---|---|
+| one search of long text (96 s alone) | 721 answered, at a median of 6.2 s | 800, at 0.36 s |
+| two such searches | 350, at 12.7 s | 800, at 0.37 s |
+| one such search on a reader held to 8 GiB | 59, at 59 s | 800, at 0.18 s |
+| a question answered through an index while its plan is made, asked again and again | 800, nine in ten within 12.6 s | 800, nine in ten within 0.76 s |
+| a mix made to break the reader, for fifteen minutes | 21 to 28 in a hundred answered, at 19 to 22 s | 64 to 67 in a hundred, at 4.4 to 4.9 s |
+
+What it costs, on the same machine:
+
+- A long question takes as long alone as it did (the search: 95.8 s, and
+  96.0 and 96.3 s). Beside short questions it is the one that waits: the
+  search took 105 s on both readers in one run and 157 s against 143 s in
+  another, and two at once 205 and 208 s against 198 and 199 s.
+- A reader that is asked for more than it can do holds more, because more
+  of its questions get further. Under the mix made to break it the most
+  the reader held was 48.1 to 56.6 GiB against 41.2 to 42.0 GiB, of 62;
+  in one run of forty minutes it reached 58.4 GiB, past the mark at which
+  questions that ask for more are given up (`--memory-full-mib`). With
+  the short questions alone and beside one search it holds what it did
+  (4.4 GiB, and 20.9 against 21.9 GiB).
+
+What the turns do not do:
+
+- They make no room. A reader whose room is full of what long questions
+  read answers the short ones sooner and no more questions in all: under
+  the mix above it still tells a third of the short ones to come back
+  (503, `busy`).
+- They do not order the processors. Beside questions that group or sort
+  billions of rows a short question is slower by what the processors are
+  short of, as before.
+- A question whose asker reads its answer slowly keeps the room of the row
+  groups its streams have open until it ends or runs out of time. With
+  nothing else asking it may come to hold all the room, and what comes then
+  waits for it, as through 1.0.1.
+- Where the room is so full that every question waits longer than the half
+  second for each row group, the turn is that of the question given room
+  the longest ago, and a question that comes holding nothing waits its half
+  second with the rest.
+- A search of thousands of row groups that questions holding less keep
+  passing is read two row groups a second at the least, which can be
+  slower than its time limit allows (`--max-seconds`).
+- Past the memory mark (`--memory-high-mib`) row groups go on one at a
+  time in the order they came, whoever asked.
+
+At `/metrics`, `siglake_query_scans_waiting_row_groups` is how many row
+groups wait for room now and `siglake_query_scans_memory_free_bytes` how
+much of the room no row group has been given; `_waited_row_groups` and
+`_waited_s` are their sums since the reader started. At `/stats`,
+`pace_wait_us` is how long reads waited at their tables' paces, summed, and
+`pace_late_us` how long a pace stood unused with reads waiting at it
+because the reader's threads were too busy to give them their times: a
+reader where that grows is short of processors, and reads less of the store
+than its rate allows.
 
 ## What to watch
 
@@ -937,7 +1025,9 @@ does not take a reader out for one asker's question.
   For its memory:
   `siglake_query_scans_memory_bytes` beside `_limit_bytes` and
   `_peak_bytes`, `siglake_query_scans_waited_row_groups` and `_waited_s`
-  (row groups that waited for room), `siglake_query_scans_eased_row_groups`
+  (row groups that waited for room), `siglake_query_scans_waiting_row_groups`
+  and `siglake_query_scans_memory_free_bytes` (those that wait now, and the
+  room no row group has been given), `siglake_query_scans_eased_row_groups`
   and `_eased_s` (those that waited for the reader to hold less than
   `siglake_query_memory_high_bytes`), and
   `siglake_query_memory_full_refusals` (times a question asked for more
@@ -1215,7 +1305,9 @@ To see what holds a server's or a reader's memory:
   columns asked for, a page of each opened, and two batches of its rows.
   One for which there is no room waits, and is never given up: a question
   that reads every row of a large table goes on more slowly beside others
-  like it. A question whose answer is read slowly keeps the room of the row
+  like it. Those that wait take turns by question
+  ([long questions beside short ones](#long-questions-beside-short-ones)).
+  A question whose answer is read slowly keeps the room of the row
   groups it has open until it ends or runs out of time (`--max-seconds`).
 - **What is not counted**: what is fetched from the store for an index and
   has not yet become sets of rows, what each stream of each question has

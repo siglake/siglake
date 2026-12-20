@@ -34,6 +34,22 @@ kind `question`, asked as a question or sent here. A request for a plan is
 not counted among the questions answered at once (`--max-questions`), by
 intent: it reads no row and holds none, and is not told to come back.
 
+The plan's last line is what its scans are planned to read, before any row
+is:
+
+```
+planned: 12 files, 48 row groups, 1200000 rows, 73400320 bytes
+```
+
+The files, row groups and rows are those the tables' lists, indexes and
+footers leave to read. The bytes are what the columns the question asks for
+take in those row groups as the files' footers say it, and of a row group
+whose rows the index chose, as much of that as the chosen rows are of its
+rows: a row group is read by pages, so what is read of such a one is more.
+A scan that stops early, as one under a `LIMIT` does, reads less. The line
+is counted on the tables, as a question's `stats` are: a plan made while
+another question's is being made has that one's figures in its own.
+
 ## The answer, whole
 
 ```json
@@ -57,7 +73,10 @@ intent: it reads no row and holds none, and is not told to come back.
   What they say of tables is of the tables the question's plan read, and
   of no other. The figures are counted by the reader and not by the
   question, so a question that ran beside others has their reads of the
-  same tables in its own. The reader's own sums (`gets`, `bytes`, the
+  same tables in its own. Of a table, `files_to_read`,
+  `row_groups_to_read`, `rows_to_read` and `bytes_to_read` are what the
+  question's scans were planned to read of it before any row was, as the
+  last line of its plan says them ([asking](#asking)). The reader's own sums (`gets`, `bytes`, the
   waits, the slowest lookups) count every asker's questions of every
   workspace: on a reader with tokens they are said to a token that may
   ask of every workspace (`"ask": ["*"]`), and anyone else has
@@ -314,7 +333,12 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   What scans read of the tables' files has a room of its own
   (`--scans-memory-mib`), in which a row group waits for room and no
   question is given up: a question that reads every row of a large table
-  is slower beside others like it. And since a reader holds more than it
+  is slower beside others like it. The row groups that wait take turns by
+  question, and so do the reads that wait for a table's rate at the
+  store, so a question about a few row groups does not stand behind all
+  that a long one has waiting
+  ([long questions beside short ones](running.md#long-questions-beside-short-ones)).
+  And since a reader holds more than it
   counts, a question that asks for more while the reader holds nearly all
   its memory (`--memory-full-mib`) is given up the same way, whatever the
   counts say ([what a reader holds](running.md#what-a-reader-holds)).

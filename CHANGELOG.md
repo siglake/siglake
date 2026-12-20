@@ -173,6 +173,40 @@
   streams, 64 and 128: a common word's took 0.37 s, 0.52 to 0.56 and 0.82 to
   0.89, and a rare word's 0.43 to 0.54 s, 0.43 to 0.48 and 0.45 to 0.48.
   Scans under no such sort have the streams they had.
+- **Questions take turns at the scans' room and at a table's rate of
+  reads.** Both were one line, first come: a search of long text has a
+  hundred row groups waiting for room at any time, a question answered
+  through an index asks for gigabytes while its plan is made, and a
+  question about one row group stood behind all of it. The row groups
+  that wait for room now go by question, the one whose question holds the
+  least of the room first, and a question given no room for half a second
+  has the next turn whatever it holds; the reads that wait for a table's
+  rate are sent a read of each question in turn. Nothing is set to have
+  it. On a reader of 16 processors and 62 GiB with ten short questions a
+  second: beside one search of long text 721 of 800 were answered, at a
+  median of 6.2 s, and all 800 are, at 0.36 s; beside two, 350 at 12.7 s
+  and 800 at 0.37 s; on a reader held to 8 GiB, 59 and 800; beside a question
+  answered through an index, asked again and again, nine in ten were answered within
+  12.6 s and are within 0.76 s. The search takes as long alone as it did
+  (95.8 s, and 96.0 and 96.3), and beside the short questions it is the
+  one that waits (two at once 205 and 208 s against 198 and 199). A
+  reader asked for more than it can do holds more, because more of its
+  questions get further: under a mix made to break it it answered 64 to
+  67 in a hundred of the short questions against 21 to 28 and held 48.1
+  to 56.6 GiB at the most against 41.2 to 42.0. What the turns are, what
+  they do not do and what to watch are in
+  [running.md](docs/running.md#long-questions-beside-short-ones).
+- **A plan says what its scans are planned to read.** The last line of
+  `EXPLAIN` and of `/api/v1/explain` is `planned:` with the files, row
+  groups, rows and bytes the tables' lists, indexes and footers leave to
+  read, before any row is. A question's `stats` say the bytes of each
+  table as `bytes_to_read`, beside the three they said.
+- **Two more lines at `/metrics` and one at `/stats`.**
+  `siglake_query_scans_waiting_row_groups` and
+  `siglake_query_scans_memory_free_bytes` are the row groups that wait for
+  the scans' room now and what of the room none has been given.
+  `pace_late_us` is how long a table's rate stood unused with reads
+  waiting for it because the reader's threads were too busy to send them.
 
 - **A merged file's sources come to 128 GiB of stored bytes at the most.**
   The targets of a merge are in rows (`--merge-target-rows`,
@@ -448,6 +482,15 @@
   held to a bound, the greater of this server's limits and 1 GiB, since
   nothing but its own bytes says that a server took it ("A log that is
   damaged" in docs/running.md).
+- **A row group that could only be given room by its own question kept
+  every question waiting.** A row group that needs more of the scans' room
+  than is left beside what its own question holds waited at the head of
+  the line for room no other question could give it, and none passed it.
+  Where the question's asker had stopped reading its answer, so that
+  nothing of the question's was let go, no question's scan read anything
+  until that one ended or ran out of time. Such a row group now waits for
+  its own question and the others are read meanwhile; once its question
+  has let go of enough it has its turn, and none passes it then.
 - **A question asked the moment another was given up for memory is not
   given up for what that one held.** A reader told its asker that a
   question needed more memory than questions may hold (507) while the
