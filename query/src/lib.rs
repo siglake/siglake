@@ -1315,8 +1315,13 @@ impl Engine {
     /// endpoint does when it begins: what works for every question's
     /// reads of a table runs there from then on, and not on the runtime
     /// of whichever question's read came first ([`store::Reads::home`]).
+    /// So does the timer of the scans' room, which brings a turn that
+    /// time alone brings ([`parquet_io::ScanRoom::answers_on`]).
     /// Said once: a second saying changes nothing.
     pub fn answers_on(&self, runtime: tokio::runtime::Handle) {
+        if let Some(room) = &self.scan_room {
+            room.answers_on(runtime.clone());
+        }
         let _ = self.reads.home.set(runtime);
     }
 
