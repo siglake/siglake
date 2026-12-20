@@ -673,7 +673,7 @@ impl LogsTable {
     /// version held.
     fn part(&self, state: &dyn Session, loaded: &Loaded) -> Result<Option<Arc<crate::shared::Part>>> {
         match crate::shared::Share::of(state) {
-            Some(share) => Ok(Some(Arc::new(share.table(&self.store.url, loaded.version, loaded.files.iter().map(|file| &file.key))?))),
+            Some(share) => Ok(Some(Arc::new(share.table(&self.store.url, loaded.version, loaded.files.iter().map(|file| (&file.key, file.size, file.rows)))?))),
             None => Ok(None),
         }
     }
@@ -2430,6 +2430,10 @@ impl LogsTable {
         // Of a part of the table ([`crate::shared`]): the files a row group
         // of the part may be in, and nothing is asked of any other.
         let part = self.part(state, &loaded)?;
+        // Whether a file the scan reads is one whose row groups are dealt
+        // among the parts: told of every part's files, before this part's
+        // are taken from them.
+        let apart = part.as_ref().is_some_and(|part| inside.iter().chain(&cut).any(|file| part.deals_apart(file.size)));
         if let Some(part) = &part {
             inside.retain(|file| part.reaches(&file.key, file.size));
             cut.retain(|file| part.reaches(&file.key, file.size));
@@ -2465,7 +2469,7 @@ impl LogsTable {
         // Which of the two it is follows this reader's settings as well as
         // the question, so the part says it among its terms.
         if let Some(part) = &part {
-            part.dealt(if by_row_groups.is_some() { crate::shared::Dealt::RowGroups } else { crate::shared::Dealt::Files });
+            part.dealt(if by_row_groups.is_some() && apart { crate::shared::Dealt::RowGroups } else { crate::shared::Dealt::Files });
         }
         if let Some(part) = part.as_ref().filter(|_| by_row_groups.is_none()) {
             inside.retain(|file| part.owns(&file.key));

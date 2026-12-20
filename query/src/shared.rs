@@ -9,11 +9,26 @@
 //! table's list of files and the files' own footers, so any reader that
 //! holds the version can plan any part, and the parts together are the
 //! table's rows, each once. What a part's plan stands on beside the
-//! question's words is said in the part's terms ([`Share::terms`]): the
-//! instant the question was asked, which is every part's `now()`, the
-//! version each table was read at, and whether a scan dealt the table's rows
-//! by files or by row groups, which follows a reader's settings as well as
-//! the question. Parts planned on other terms are not put together.
+//! question's words is said in the part's terms ([`Share::terms`]): how
+//! many parts the rows are dealt among and the sizes a large file is dealt
+//! by, the instant the question was asked, which is every part's `now()`,
+//! the version each table was read at with a digest of its list of files,
+//! and whether a scan dealt the table's rows by files or by row groups,
+//! which follows a reader's settings as well as the question. Parts planned
+//! on other terms are not put together.
+//!
+//! What this leaves to the asking, which is not built. A reader holds one
+//! version of a table, the newest it has followed, and a part asked at
+//! another is refused: readers of a table that is being written hold
+//! different versions most of the time, so the asking needs a part planned
+//! at the version told. Nothing here makes a caller hold the parts' terms
+//! to one another before it puts them together ([`Share::holds_to`] and
+//! [`Cut::over`] are two calls): the asking should have one way to put
+//! parts together, which takes each part's terms and cut with its rows. And
+//! a part costs what one reader's plan does not: a table's files are ranked
+//! for each part's plan, the term packs are asked only when a scan asks a
+//! fourth of the whole table's files, which one part among five or more
+//! never does, and a sort that keeps every row sends every row.
 //!
 //! **The cut** ([`cut_of`]). A plan made of a part has a place below which
 //! rows are only handed on one by one, so that what the parts give there,
@@ -103,9 +118,14 @@ const MOST_PARTS: usize = 4096;
 /// A table as readers name it to one another: not where it is, which is
 /// not every asker's to know. The same on every reader of every build.
 fn named(location: &str) -> String {
-    // FNV-1a, 64 bits.
-    let hash = location.trim_end_matches('/').bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3));
-    format!("{hash:016x}")
+    format!("{:016x}", fnv(FNV, location.trim_end_matches('/').bytes()))
+}
+
+/// FNV-1a, 64 bits: where it starts, and `hash` carried on over `bytes`.
+const FNV: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv(hash: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
+    bytes.into_iter().fold(hash, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 /// How a scan deals a table's rows among the parts of a question.
@@ -131,9 +151,25 @@ impl fmt::Display for Dealt {
 struct Seen {
     /// The time zone of the session it was planned in.
     zone: Option<String>,
-    /// Each table read, by its name among readers: the version it was read
-    /// at, and how its rows were dealt.
-    tables: BTreeMap<String, (u64, BTreeSet<Dealt>)>,
+    /// Each table read, by its name among readers.
+    tables: BTreeMap<String, Read>,
+}
+
+/// A table as a part's plan read it.
+#[derive(Debug)]
+struct Read {
+    /// The version it was read at.
+    version: u64,
+    /// How many files that version lists, and a digest of the list: each
+    /// file's name, bytes and rows, in the order of the names. The rows are
+    /// dealt by these, and a version's list comes to a reader one of several
+    /// ways (the list its writer keeps, or the table's manifests).
+    files: usize,
+    list: u64,
+    /// Each file's rank among them, by its name.
+    ranks: Arc<HashMap<Path, usize>>,
+    /// How its scans dealt its rows.
+    dealt: BTreeSet<Dealt>,
 }
 
 const SEEN: &str = "what a part's plan was made on";
@@ -142,6 +178,12 @@ const SEEN: &str = "what a part's plan was made on";
 /// made of it when the session it is planned in was told of it
 /// ([`Share::told_to`]): a table then gives the part's rows alone, wherever
 /// the plan asks what the table holds ([`crate::provider::LogsTable`]).
+///
+/// A share is good for one planning of one question. It keeps what the
+/// plan was made on, for its terms, and a table it has read at one version
+/// it does not read at another: planned with again once the reader has
+/// followed the table to a later version, it is refused. Every planning
+/// takes a share of its own.
 #[derive(Debug)]
 pub(crate) struct Share {
     part: usize,
@@ -156,12 +198,13 @@ pub(crate) struct Share {
 }
 
 /// What a reader that asks for a part, or is asked for one, does with it.
-/// No reader does yet, and the build refuses what nothing uses. So each of
-/// these says by itself that it expects to be unused outside the tests, and
-/// its expectation fails the build when its own first caller comes. What
-/// they call in turn says no such thing, and is in the program unused until
-/// then: the compiler takes an item that is expected to be unused as a use
-/// of what it calls.
+/// No reader does yet. So each of these says by itself that it expects to
+/// be unused outside the tests, and when its own first caller comes the
+/// expectation is not met: a warning of a plain build, and the failure of
+/// one that refuses warnings, as the repository's checks do. What they call
+/// in turn says no such thing, and is in the program unused until then: the
+/// compiler takes an item that is expected to be unused as a use of what it
+/// calls.
 impl Share {
     /// Part `part` of `of`, counted from 0, of a question asked at the
     /// instant `asked`, with the versions the tables are to be read at, by
@@ -200,13 +243,17 @@ impl Share {
     /// parts, having planned its own.
     #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn versions(&self) -> BTreeMap<String, u64> {
-        self.seen.lock().expect(SEEN).tables.iter().map(|(table, (version, _))| (table.clone(), *version)).collect()
+        self.seen.lock().expect(SEEN).tables.iter().map(|(table, read)| (table.clone(), read.version)).collect()
     }
 
-    /// The terms the part was planned on, in words: the instant the
-    /// question was asked, the time zone of the session, each table read
-    /// (the version it was read at, and how a scan dealt its rows), and
-    /// each table whose version was told and that was not read. Two
+    /// The terms the part was planned on, in words: how many parts the
+    /// rows are dealt among, the bytes a file is dealt by its row groups
+    /// from and the bytes of a stretch of it, the instant the question was
+    /// asked, the time zone of the session, each table read (the version it
+    /// was read at, how many files that version lists and a digest of them,
+    /// and how a scan dealt its rows), and each table whose version was
+    /// told and that was not read. The part's own number is not among them:
+    /// they are the same for every part of one question. Two
     /// readers hold these to one another, as they do the words of the cut
     /// ([`Cut::reads`]), before the parts they planned are put together.
     #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
@@ -233,6 +280,13 @@ impl Share {
         if part >= of || of > MOST_PARTS {
             return Err(refused(format!("there is no part {part} of {of}: a question is of {MOST_PARTS} parts at the most, counted from 0")));
         }
+        // `now()` is the instant in nanoseconds from the first of 1970, and
+        // what gives DataFusion the instant ([`Share::told_to`]) fails on
+        // one too far from it to be a date.
+        let from_1970 = asked.duration_since(UNIX_EPOCH).unwrap_or_else(|before| before.duration());
+        if from_1970.as_nanos() > i64::MAX as u128 {
+            return Err(refused("the question was asked at an instant no time in nanoseconds says: it is more than 292 years from 1970"));
+        }
         Ok(Arc::new(Share { part, of, whole_below, stretch: stretch.max(1), asked, told, seen: Arc::default() }))
     }
 
@@ -248,10 +302,16 @@ impl Share {
             Ok(since) => since.as_nanos().to_string(),
             Err(before) => format!("-{}", before.duration().as_nanos()),
         };
-        let mut terms = vec![format!("asked at {asked}"), format!("time zone {}", seen.zone.as_deref().unwrap_or("of no session"))];
-        for (table, (version, dealt)) in &seen.tables {
-            let dealt: Vec<String> = dealt.iter().map(Dealt::to_string).collect();
-            terms.push(format!("{table}@{version} by {}", if dealt.is_empty() { "nothing".to_string() } else { dealt.join(" and ") }));
+        let mut terms = vec![
+            format!("{} parts", self.of),
+            format!("a file of {} bytes or more by stretches of {} bytes", self.whole_below, self.stretch),
+            format!("asked at {asked}"),
+            format!("time zone {}", seen.zone.as_deref().unwrap_or("of no session")),
+        ];
+        for (table, read) in &seen.tables {
+            let list = format!("of {} files {:016x}", read.files, read.list);
+            let dealt: Vec<String> = read.dealt.iter().map(Dealt::to_string).collect();
+            terms.push(format!("{table}@{} {list} by {}", read.version, if dealt.is_empty() { "nothing".to_string() } else { dealt.join(" and ") }));
         }
         for (table, version) in self.told.iter().filter(|(table, _)| !seen.tables.contains_key(*table)) {
             terms.push(format!("{table}@{version} not read"));
@@ -260,27 +320,35 @@ impl Share {
     }
 
     /// The part's own of the table at `location`, which this reader holds
-    /// at `version` with `files`, every file of that version. Refused
-    /// where the question was asked at another version: a part is of the
-    /// rows the other parts leave, and they are told from one list of
-    /// files. Refused too where versions were told and this table's was
-    /// not: it is a table the reader that asked does not read, or names
-    /// otherwise, and nobody held its list of files to another's.
-    pub(crate) fn table<'a>(&self, location: &str, version: u64, files: impl Iterator<Item = &'a Path>) -> Result<Part> {
+    /// at `version` with `files`, every file of that version: its name,
+    /// its bytes and its rows. Refused where the question was asked at
+    /// another version: a part is of the rows the other parts leave, and
+    /// they are told from one list of files. Refused too where versions
+    /// were told and this table's was not: it is a table the reader that
+    /// asked does not read, or names otherwise, and nobody held its list
+    /// of files to another's.
+    pub(crate) fn table<'a>(&self, location: &str, version: u64, files: impl Iterator<Item = (&'a Path, u64, u64)>) -> Result<Part> {
         let table = named(location);
         match self.told.get(&table) {
             Some(told) if *told != version => return Err(refused(format!("this reader holds version {version} of a table the question is asked at version {told} of"))),
             None if !self.told.is_empty() => return Err(refused("the question reads a table here that is not among the tables whose versions it was asked at")),
             _ => {}
         }
-        let read = self.seen.lock().expect(SEEN).tables.entry(table.clone()).or_insert((version, BTreeSet::new())).0;
-        if read != version {
-            return Err(refused(format!("one part of a question read a table at version {read} and at version {version}")));
+        let mut seen = self.seen.lock().expect(SEEN);
+        match seen.tables.get(&table) {
+            Some(read) if read.version != version => return Err(refused(format!("one part of a question read a table at version {} and at version {version}", read.version))),
+            // Read already for this plan, by another scan: the files are ranked once.
+            Some(_) => {}
+            None => {
+                let mut listed: Vec<(&Path, u64, u64)> = files.collect();
+                listed.sort_unstable();
+                let list = listed.iter().fold(FNV, |hash, (name, bytes, rows)| fnv(hash, AsRef::<str>::as_ref(*name).bytes().chain([0]).chain(bytes.to_le_bytes()).chain(rows.to_le_bytes())));
+                let ranks = Arc::new(listed.iter().enumerate().map(|(rank, (name, _, _))| ((*name).clone(), rank)).collect());
+                seen.tables.insert(table.clone(), Read { version, files: listed.len(), list, ranks, dealt: BTreeSet::new() });
+            }
         }
-        let mut names: Vec<&Path> = files.collect();
-        names.sort_unstable();
-        let ranks = names.into_iter().enumerate().map(|(rank, name)| (name.clone(), rank)).collect();
-        Ok(Part { part: self.part, of: self.of, whole_below: self.whole_below, stretch: self.stretch, ranks, table, seen: self.seen.clone() })
+        let read = &seen.tables[&table];
+        Ok(Part { part: self.part, of: self.of, whole_below: self.whole_below, stretch: self.stretch, ranks: read.ranks.clone(), table, seen: self.seen.clone() })
     }
 }
 
@@ -302,7 +370,7 @@ pub(crate) struct Part {
     whole_below: u64,
     stretch: u64,
     /// Each file's rank among its table's, by its name.
-    ranks: HashMap<Path, usize>,
+    ranks: Arc<HashMap<Path, usize>>,
     /// The table, by its name among readers, and where what is planned of
     /// it is said.
     table: String,
@@ -325,11 +393,20 @@ impl Part {
     /// is each reader's to find. Parts of which one was dealt files and
     /// another row groups would hold a large file's rows twice or not at
     /// all, so it is among the terms the parts are held to one another by
-    /// ([`Share::terms`]).
+    /// ([`Share::terms`]). A scan of row groups that reads no file large
+    /// enough for its row groups to be dealt apart ([`Part::deals_apart`])
+    /// deals every file whole as any other scan does, and says files:
+    /// readers that differ in their settings then plan on the same terms.
     pub(crate) fn dealt(&self, by: Dealt) {
-        if let Some((_, dealt)) = self.seen.lock().expect(SEEN).tables.get_mut(&self.table) {
-            dealt.insert(by);
+        if let Some(read) = self.seen.lock().expect(SEEN).tables.get_mut(&self.table) {
+            read.dealt.insert(by);
         }
+    }
+
+    /// Whether a file of `size` bytes is one whose row groups are dealt
+    /// among several parts, where a scan deals by row groups.
+    pub(crate) fn deals_apart(&self, size: u64) -> bool {
+        self.stretches(size) > 1
     }
 
     /// Whether the file is this part's where a file is one part's whole.
@@ -648,6 +725,14 @@ pub(crate) fn cut_of(question: &LogicalPlan, plan: &Arc<dyn ExecutionPlan>) -> R
     // row of one part would have to meet the rows of every part. The plan
     // does not say which it is, since a table may plan one reading of it as
     // several scans; the question does.
+    //
+    // The rule carries one thing more. Rows a function makes
+    // (`generate_series(now() - interval '1 hour', now(), ...)`) are a table
+    // to the question, and what the function is given is worked out when
+    // the question's words are read, at the reader's own instant, before a
+    // part's instant can be told to the session ([`Share::told_to`]). Set
+    // against a table's rows, each part would have rows of its own made;
+    // counted as a second table, such a question has no cut.
     let mut tables = 0usize;
     question.apply_with_subqueries(|node| {
         tables += usize::from(matches!(node, LogicalPlan::TableScan(_)));
@@ -812,7 +897,13 @@ mod tests {
 
     fn part(part: usize, of: usize, names: &[&str]) -> Part {
         let names: Vec<Path> = names.iter().map(|name| Path::from(*name)).collect();
-        Share::new(part, of, when(), BTreeMap::new()).unwrap().table("s3://bucket/table", 1, names.iter()).unwrap()
+        Share::new(part, of, when(), BTreeMap::new()).unwrap().table("s3://bucket/table", 1, listed(&names)).unwrap()
+    }
+
+    /// A list of files by their names alone, where a test has nothing to
+    /// say of their bytes and rows.
+    fn listed(names: &[Path]) -> impl Iterator<Item = (&Path, u64, u64)> {
+        names.iter().map(|name| (name, 0, 0))
     }
 
     /// A table's files: the name, the bytes, and the rows of each row group.
@@ -894,22 +985,82 @@ mod tests {
         assert!(Share::new(4095, 4096, when(), BTreeMap::new()).is_ok() && Share::new(0, 1, when(), BTreeMap::new()).is_ok());
     }
 
+    #[tokio::test]
+    async fn an_instant_no_time_in_nanoseconds_says_is_refused() {
+        // Further from 1970 than a time in nanoseconds says, either way: what gives DataFusion the
+        // instant would fail on the furthest of these, and `now()` would be no time on the nearest.
+        let most = Duration::from_nanos(i64::MAX as u64);
+        for asked in [UNIX_EPOCH + Duration::from_secs(1 << 60), UNIX_EPOCH - Duration::from_secs(1 << 60), UNIX_EPOCH + most + Duration::from_nanos(1), UNIX_EPOCH - most - Duration::from_nanos(1)] {
+            let refused = Share::new(0, 1, asked, BTreeMap::new()).unwrap_err().to_string();
+            assert!(refused.contains(REFUSED) && refused.contains("no time in nanoseconds"), "{asked:?}: {refused}");
+        }
+        // The last instants one says, and one before 1970, are a question's as any other: a part is
+        // planned at each, and `now()` is that instant.
+        let dir = std::env::temp_dir().join(format!("siglake-shared-instants-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        for asked in [UNIX_EPOCH + most, UNIX_EPOCH - most] {
+            let share = Share::new(0, 1, asked, BTreeMap::new()).unwrap();
+            let (_, plan) = planned(&engine, "select body from logs", Some(&share)).await;
+            assert_eq!(given(&engine, plan).await.len(), ROWS, "{asked:?}");
+        }
+        for (asked, rows) in [(UNIX_EPOCH - Duration::from_secs(86_400), ROWS), (UNIX_EPOCH + Duration::from_secs(7_000_000_000), 0)] {
+            let share = Share::new(0, 1, asked, BTreeMap::new()).unwrap();
+            let (_, plan) = planned(&engine, "select body from logs where timestamp > now()", Some(&share)).await;
+            assert_eq!(given(&engine, plan).await.len(), rows, "{asked:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_share_is_good_for_one_planning() {
+        let none: [Path; 0] = [];
+        let share = Share::new(0, 2, when(), BTreeMap::new()).unwrap();
+        // A table read by two scans of one plan is read at one version.
+        assert!(share.table("s3://bucket/t", 4, listed(&none)).is_ok() && share.table("s3://bucket/t", 4, listed(&none)).is_ok());
+        // The reader has followed the table since. This share read it at version 4, and a part is of one
+        // version's rows.
+        let refused = share.table("s3://bucket/t", 5, listed(&none)).unwrap_err().to_string();
+        assert!(refused.contains(REFUSED) && refused.contains("at version 4 and at version 5"), "{refused}");
+        // Another planning takes a share of its own.
+        assert!(Share::new(0, 2, when(), BTreeMap::new()).unwrap().table("s3://bucket/t", 5, listed(&none)).is_ok());
+    }
+
+    #[test]
+    fn parts_of_lists_of_files_that_differ_are_on_other_terms() {
+        let names = [Path::from("data/a.parquet"), Path::from("data/b.parquet"), Path::from("data/c.parquet")];
+        let read = |list: &[(&Path, u64, u64)]| {
+            let share = Share::new(0, 2, when(), BTreeMap::new()).unwrap();
+            share.table("s3://bucket/t", 5, list.iter().copied()).unwrap();
+            share
+        };
+        let ours = read(&[(&names[0], 10, 1), (&names[1], 20, 2)]);
+        assert!(ours.terms().contains("@5 of 2 files "), "{}", ours.terms());
+        // In whatever order a reader came by the list, it is one list.
+        assert!(ours.holds_to(&read(&[(&names[1], 20, 2), (&names[0], 10, 1)]).terms()).is_ok());
+        // One version, and lists that differ in a file, in a file's name, in its bytes, in its rows: the
+        // rows are dealt by all of these.
+        for theirs in [vec![(&names[0], 10, 1)], vec![(&names[0], 10, 1), (&names[2], 20, 2)], vec![(&names[0], 10, 1), (&names[1], 21, 2)], vec![(&names[0], 10, 1), (&names[1], 20, 3)]] {
+            let theirs = read(&theirs).terms();
+            assert!(ours.holds_to(&theirs).unwrap_err().to_string().contains(REFUSED), "[{theirs}] and [{}]", ours.terms());
+        }
+    }
+
     #[test]
     fn a_part_is_of_the_versions_it_was_asked_at() {
         let none: [Path; 0] = [];
         let (t, u, v, w) = (named("s3://bucket/t"), named("s3://bucket/u"), named("s3://bucket/v"), named("s3://bucket/w"));
         let share = Share::new(1, 2, when(), BTreeMap::from([(t.clone(), 7), (u.clone(), 3), (w.clone(), 1)])).unwrap();
         // However the place is written, it is one table.
-        assert!(share.table("s3://bucket/t/", 7, none.iter()).is_ok() && share.table("s3://bucket/u", 3, none.iter()).is_ok());
-        assert!(share.table("s3://bucket/t", 8, none.iter()).unwrap_err().to_string().contains(REFUSED));
+        assert!(share.table("s3://bucket/t/", 7, listed(&none)).is_ok() && share.table("s3://bucket/u", 3, listed(&none)).is_ok());
+        assert!(share.table("s3://bucket/t", 8, listed(&none)).unwrap_err().to_string().contains(REFUSED));
         // A table that is read and was not told is refused: nobody held its list of files to another's.
-        assert!(share.table("s3://bucket/v", 1, none.iter()).unwrap_err().to_string().contains(REFUSED));
+        assert!(share.table("s3://bucket/v", 1, listed(&none)).unwrap_err().to_string().contains(REFUSED));
         assert_eq!(share.versions(), BTreeMap::from([(t.clone(), 7), (u.clone(), 3)]));
         // And a table that was told and is not read is said.
         assert!(share.terms().contains(&format!("{w}@1 not read")) && !share.terms().contains(&v), "{}", share.terms());
         // Told no versions, a part reads what its reader holds and says it.
         let share = Share::new(1, 2, when(), BTreeMap::new()).unwrap();
-        assert!(share.table("s3://bucket/v", 4, none.iter()).is_ok());
+        assert!(share.table("s3://bucket/v", 4, listed(&none)).is_ok());
         assert_eq!(share.versions(), BTreeMap::from([(v, 4)]));
         // The name a table has among readers is the same on every reader, of every build.
         assert_eq!(t, "aa1103a2c16504b0");
@@ -1324,6 +1475,99 @@ mod tests {
         assert!(first.holds_to(&second.terms()).unwrap_err().to_string().contains(REFUSED));
         // Two readers set alike plan on the same terms.
         assert!(first.holds_to(&alike.terms()).is_ok(), "[{}] and [{}]", first.terms(), alike.terms());
+        // At the sizes a reader deals by, no file of this table is dealt by its row groups: a scan of row
+        // groups deals every file whole, as the other reader's does. The two plan on the same terms, and
+        // their parts hold the newest hundred rows between them.
+        let (first, second) = (Share::new(0, 2, when(), BTreeMap::new()).unwrap(), Share::new(1, 2, when(), BTreeMap::new()).unwrap());
+        let (_, of_first) = planned(&newest_first, sql, Some(&first)).await;
+        let (_, of_second) = planned(&to_the_end, sql, Some(&second)).await;
+        assert!(first.terms().ends_with("by files") && first.holds_to(&second.terms()).is_ok(), "[{}] and [{}]", first.terms(), second.terms());
+        let whole = given(&newest_first, planned(&newest_first, sql, None).await.1).await;
+        let mut together = given(&newest_first, of_first).await;
+        together.extend(given(&to_the_end, of_second).await);
+        together.sort_by(|one, other| other.cmp(one));
+        together.truncate(100);
+        assert_eq!((whole.len(), together), (100, whole.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parts_of_other_dealings_of_the_rows_are_on_other_terms() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-dealings-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        let mut terms = Vec::new();
+        // Part 0 of two, part 1 of two, and part 1 of three: of five files, the one at rank 4 is in part
+        // 0 of two and in part 1 of three, and the one at rank 3 in neither. Then part 1 of two as readers
+        // of other builds might deal it: a file dealt by its row groups from other bytes, or by other
+        // stretches.
+        for share in [
+            Share::new(0, 2, when(), BTreeMap::new()).unwrap(),
+            Share::new(1, 2, when(), BTreeMap::new()).unwrap(),
+            Share::new(1, 3, when(), BTreeMap::new()).unwrap(),
+            Share::with_grain(1, 2, when(), BTreeMap::new(), WHOLE_BELOW / 2, STRETCH).unwrap(),
+            Share::with_grain(1, 2, when(), BTreeMap::new(), WHOLE_BELOW, STRETCH / 2).unwrap(),
+        ] {
+            planned(&engine, "select body from logs", Some(&share)).await;
+            terms.push((share.clone(), share.terms()));
+        }
+        let ours = &terms[0].0;
+        assert!(ours.holds_to(&terms[1].1).is_ok(), "[{}] and [{}]", terms[0].1, terms[1].1);
+        for (_, theirs) in &terms[2..] {
+            assert!(ours.holds_to(theirs).unwrap_err().to_string().contains(REFUSED), "[{}] and [{theirs}]", terms[0].1);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_count_the_indexes_give_says_how_it_dealt_the_table() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-counted-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        // Counted file by file, whatever the sizes a file is dealt by its row groups from: by files.
+        for sql in ["select service_name, count(*) as n from logs group by service_name", "select date_trunc('minute', timestamp) as minute, count(*) as n from logs group by 1"] {
+            for share in parts(2, GRAINS[1]) {
+                let (question, plan) = planned(&engine, sql, Some(&share)).await;
+                assert_eq!(cut_of(&question, &plan).unwrap().map(|cut| cut.kind()), Some(Kind::Counts), "{sql}:\n{}", words(&plan));
+                assert!(share.terms().ends_with(" by files"), "{sql}: {}", share.terms());
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn parts_planned_in_sessions_of_other_time_zones_are_on_other_terms() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-zones-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        let frame = asked(&engine, "select body from logs").await;
+        // No reader's session has a time zone but DataFusion's own, and no question can set one. Were one
+        // set, a time said without a zone would be another instant to that reader.
+        let mut shares = Vec::new();
+        for (part, zone) in [(0, None), (1, None), (1, Some("+08:00"))] {
+            let share = parts(2, GRAINS[0]).remove(part);
+            let (mut state, question) = frame.clone().into_parts();
+            if let Some(zone) = zone {
+                state.config_mut().options_mut().set("datafusion.execution.time_zone", zone).unwrap();
+            }
+            share.told_to(state).create_physical_plan(&question).await.unwrap();
+            shares.push(share);
+        }
+        assert!(shares[2].terms().contains("+08:00") && !shares[0].terms().contains("+08:00"), "[{}] and [{}]", shares[0].terms(), shares[2].terms());
+        assert!(shares[0].holds_to(&shares[1].terms()).is_ok());
+        assert!(shares[0].holds_to(&shares[2].terms()).unwrap_err().to_string().contains(REFUSED));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_date_and_the_time_of_day_are_of_the_instant_asked() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-day-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        // Asked at eight in the morning of the 15th of January 2027, whenever a part is planned.
+        let frame = asked(&engine, "select current_date as day, current_time as at, count(*) as n from logs").await;
+        for grain in GRAINS {
+            for of in [1usize, 3] {
+                let (_, _, plan) = in_parts(&frame, &parts(of, grain), true).await.unwrap().expect("a place to cut");
+                assert_eq!(given(&engine, plan).await, [format!("2027-01-15 | 08:00:00 | {ROWS}")], "{of} parts at {grain:?}");
+            }
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1344,7 +1588,9 @@ mod tests {
             cuts.push(cut_of(&question, &plan)?);
             plans.push(plan);
         }
-        // Parts planned on other terms are not put together.
+        // Parts planned on other terms are not put together. These are planned by one reader from one
+        // question, so this holds only that planning them sets their terms alike: where terms differ is
+        // held by the tests of the terms themselves.
         for share in shares {
             shares[0].holds_to(&share.terms())?;
         }
@@ -1622,10 +1868,11 @@ mod tests {
         let engine = reader(&dir).await;
         // What it answers comes of how the rows were dealt among streams, within one reader as among
         // several: its states are digests of the values, put together in whatever order they come. So
-        // the parts' answer is not held to the whole plan's rows but to what the whole plan's is held
-        // to: it lies among the values within a hundredth of the rank asked for.
+        // the parts' answer is not held to be one reader's answer, but to lie no further from it than
+        // two answers of the digest lie from one another: a hundredth of the rank, for a digest of a
+        // hundred points. At the middle rank that is a narrow hold: a part's state counted twice would
+        // move the middle by many hundredths.
         let seconds = "(timestamp_ns - 1700000000000000000) / 1000000000";
-        let frame = asked(&engine, &format!("select service_name, approx_percentile_cont(0.99) within group (order by {seconds}) as high from logs group by service_name order by service_name")).await;
         let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for line in given(&engine, planned(&engine, &format!("select service_name, {seconds} from logs"), None).await.1).await {
             let (service, value) = line.split_once(" | ").unwrap();
@@ -1634,21 +1881,28 @@ mod tests {
         for of in values.values_mut() {
             of.sort_by(f64::total_cmp);
         }
-        let near = |rows: Vec<String>, how: String| {
+        let answered = |rows: Vec<String>, how: &str| -> BTreeMap<String, f64> {
             assert_eq!(rows.len(), 3, "{how}");
-            for row in rows {
-                let (service, high) = row.split_once(" | ").unwrap();
-                let (high, of): (f64, &Vec<f64>) = (high.parse().unwrap(), &values[service]);
-                let (least, most) = (of[(of.len() - 1) * 98 / 100], of[of.len() - 1]);
-                assert!(least <= high && high <= most, "{how}: {high} for {service}, and the hundredth of its values about the rank is {least} to {most}");
-            }
+            rows.iter().map(|row| row.split_once(" | ").unwrap()).map(|(service, answer)| (service.to_string(), answer.parse().unwrap())).collect()
         };
-        near(given(&engine, planned_of(&frame, None).await.unwrap().1).await, "the whole plan".to_string());
-        for grain in GRAINS {
-            for of in [2usize, 3, 7] {
-                let (cut, _, plan) = in_parts(&frame, &parts(of, grain), true).await.unwrap().expect("a place to cut");
-                assert_eq!(cut, Kind::States);
-                near(given(&engine, plan).await, format!("{of} parts at {grain:?}"));
+        for (rank, said) in [(0.5, "0.5"), (0.99, "0.99")] {
+            let frame = asked(&engine, &format!("select service_name, approx_percentile_cont({said}) within group (order by {seconds}) as near from logs group by service_name order by service_name")).await;
+            // The value at a rank, and how far apart the values half a hundredth of the rank to either side are.
+            let at = |service: &str, rank: f64| values[service][((values[service].len() - 1) as f64 * rank.clamp(0.0, 1.0)).round() as usize];
+            let hundredth = |service: &str| at(service, rank + 0.005) - at(service, rank - 0.005);
+            let whole = answered(given(&engine, planned_of(&frame, None).await.unwrap().1).await, "the whole plan");
+            for (service, answer) in &whole {
+                assert!(at(service, rank - 0.01) <= *answer && *answer <= at(service, rank + 0.01), "the whole plan, rank {rank}: {answer} for {service}");
+            }
+            for grain in GRAINS {
+                for of in [2usize, 3, 7] {
+                    let (cut, _, plan) = in_parts(&frame, &parts(of, grain), true).await.unwrap().expect("a place to cut");
+                    assert_eq!(cut, Kind::States);
+                    let how = format!("{of} parts at {grain:?}, rank {rank}");
+                    for (service, answer) in answered(given(&engine, plan).await, &how) {
+                        assert!((answer - whole[&service]).abs() <= hundredth(&service), "{how}: {answer} for {service}, where one reader answers {} and a hundredth of the rank is {}", whole[&service], hundredth(&service));
+                    }
+                }
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1771,6 +2025,28 @@ mod tests {
             true => rows.clone(),
             false => replace_children_if_necessary(plan.clone(), under.into_iter().map(|under| over_rows(under, rows)).collect()).unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn rows_a_function_makes_are_a_second_table_and_the_question_one_readers() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-made-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        let (once, _) = planned(&engine, "select body from logs", None).await;
+        // What the function is given is worked out as the question's words are read, at this reader's own
+        // instant and not the one the question was asked at: each part would have rows of its own made.
+        // The plans do have a place to cut, taken as one reading of one table, as a join with rows the
+        // question gives has; the question says a second table, and there is none.
+        for sql in [
+            "select made.value, count(*) as n, max(timestamp_ns) as last from logs cross join generate_series(1, 2) as made group by made.value",
+            "select made.value, count(*) as n, max(timestamp_ns) as last from logs join generate_series(now() - interval '1 hour', now(), interval '30 minutes') as made on logs.timestamp < made.value group by made.value",
+        ] {
+            for share in parts(2, GRAINS[1]) {
+                let (question, plan) = planned(&engine, sql, Some(&share)).await;
+                assert!(cut_of(&once, &plan).unwrap().is_some(), "{sql}: no place to cut, taken as one reading of one table:\n{}", words(&plan));
+                assert!(cut_of(&question, &plan).unwrap().is_none(), "{sql}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
