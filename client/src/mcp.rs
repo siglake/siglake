@@ -31,7 +31,8 @@ pub const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-1
 
 /// Where a request of the modern era bears its protocol version, in `params._meta`.
 pub const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
-const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+/// Where it bears what its client can do, there too.
+pub const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
 pub const GUIDE_URI: &str = "siglake://query-guide";
@@ -276,6 +277,26 @@ fn capabilities() -> Value {
     json!({"tools": {"listChanged": false}, "resources": {"subscribe": false, "listChanged": false}})
 }
 
+/// What an `initialize` request that names revision 2026-07-28 as its own
+/// is told: the code of a method that is not there, the words, and the
+/// revisions served. Said by whoever comes to know which revision a
+/// request names: this server by the request's own words, and a transport
+/// that is told it beside them (over HTTP, in a header) by that.
+pub fn no_handshake() -> (i64, String, Value) {
+    (
+        -32601,
+        format!("Method not found: initialize is the handshake of the revisions before {MODERN}, and this request names {MODERN} as its own, which has none: a request of it bears its version itself"),
+        json!({"supported": supported()}),
+    )
+}
+
+/// What a request of revision 2026-07-28 that does not bear its version in
+/// its own words is told, with the code of wrong params: here, and by a
+/// transport that knows the request's revision by other means.
+pub fn version_required() -> String {
+    format!("params._meta[\"{VERSION_KEY}\"] is required, as text")
+}
+
 /// Which era a request is of, by how it is written. Every refusal here
 /// with the code of wrong params is of a request that lacks what each
 /// request of revision 2026-07-28 bears ([`Answer::lacks_a_field`]).
@@ -290,11 +311,8 @@ fn era_of(method: &str, params: Option<&Value>) -> Result<Era, Refusal> {
         // which revisions are served, since that may be all its sender
         // can show whoever set it up.
         if version.and_then(Value::as_str) == Some(MODERN) {
-            return Err(Refusal {
-                code: -32601,
-                message: format!("Method not found: initialize is the handshake of the revisions before {MODERN}, and this request names {MODERN} as its own, which has none: a request of it bears its version itself"),
-                data: Some(json!({"supported": supported()})),
-            });
+            let (code, message, data) = no_handshake();
+            return Err(Refusal { code, message, data: Some(data) });
         }
         return Ok(Era::Legacy);
     }
@@ -306,7 +324,7 @@ fn era_of(method: &str, params: Option<&Value>) -> Result<Era, Refusal> {
         return Ok(Era::Legacy);
     }
     let Some(version) = version.and_then(Value::as_str) else {
-        return Err(Refusal::params(format!("params._meta[\"{VERSION_KEY}\"] is required, as text")));
+        return Err(Refusal::params(version_required()));
     };
     if version != MODERN {
         return Err(Refusal { code: -32022, message: "Unsupported protocol version".into(), data: Some(json!({"supported": supported(), "requested": version})) });

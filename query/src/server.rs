@@ -932,7 +932,13 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     let reading_ends_after = *endpoint.reading_ends_after.lock().expect("a test's end");
     #[cfg(test)]
     let mut batches_read = 0usize;
+    #[cfg(test)]
+    let waits_after = endpoint.reading_waits.lock().expect("a test's wait").filter(|(words, _)| asked.query.contains(*words)).map(|(_, batches)| batches);
     let work = endpoint.begin(async move {
+        #[cfg(test)]
+        if waits_after == Some(0) {
+            std::future::pending::<()>().await;
+        }
         let rows = engine.rows_within(&asked.query, asked.within).await;
         question.came_to(&rows);
         let mut rows = match rows {
@@ -972,6 +978,9 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             {
                 batches_read += 1;
                 assert!(reading_ends_after.is_none_or(|after| batches_read < after), "a test's end of the reading after {batches_read} batches");
+                if waits_after == Some(batches_read) {
+                    std::future::pending::<()>().await;
+                }
             }
             next = rows.next().await;
         };
@@ -1086,11 +1095,19 @@ pub struct Endpoint {
     #[cfg(test)]
     reading_ends_after: std::sync::Mutex<Option<usize>>,
     /// The name of the thread each answer sent in parts was begun on,
-    /// which is where its question's time is kept, and each watch begun
-    /// on the threads that take requests ([`Endpoint::watching`]): for a
-    /// test of where each is.
+    /// which is where its question's time is kept, and of the thread each
+    /// watch given to the threads that take requests first ran on
+    /// ([`Endpoint::watching`]), said by the watch itself; and where each
+    /// message of the protocol was begun and each asking of the reader
+    /// made ([`mcp`]): for tests of where each is.
     #[cfg(test)]
-    ran_on: std::sync::Mutex<Vec<String>>,
+    ran_on: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The reading of a question whose words hold this waits, after that
+    /// many batches of its rows and before the first where that is none,
+    /// for as long as the question is let run: for tests of what becomes
+    /// of a question whose rows are slow to come, and of its answer.
+    #[cfg(test)]
+    reading_waits: std::sync::Mutex<Option<(&'static str, usize)>>,
 }
 
 impl Endpoint {
@@ -1114,7 +1131,9 @@ impl Endpoint {
             #[cfg(test)]
             reading_ends_after: std::sync::Mutex::default(),
             #[cfg(test)]
-            ran_on: std::sync::Mutex::default(),
+            ran_on: Arc::default(),
+            #[cfg(test)]
+            reading_waits: std::sync::Mutex::default(),
         })
     }
 
@@ -1168,7 +1187,13 @@ impl Endpoint {
         match self.taking.get() {
             Some(taking) => {
                 #[cfg(test)]
-                self.ran_on.lock().expect("a test's threads").push("a watch on the threads that take requests".to_string());
+                let watch = {
+                    let ran_on = self.ran_on.clone();
+                    async move {
+                        ran_on.lock().expect("a test's threads").push(format!("a watch on {}", std::thread::current().name().unwrap_or_default()));
+                        watch.await
+                    }
+                };
                 taking.spawn(watch)
             }
             None => tokio::spawn(watch),

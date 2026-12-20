@@ -374,7 +374,8 @@ enum Command {
         no_mcp: bool,
         /// An origin whose pages may ask at `/mcp`, as a browser names it
         /// (`https://app.example.com`: a scheme, a host, a port where the
-        /// scheme has not its own, and no path); may be given more than
+        /// scheme has not its own, and no path; the scheme's own port,
+        /// where it is written, is left out); may be given more than
         /// once. A request that names an origin not given here is refused
         /// (403). One that names none is answered: an agent's client
         /// names none.
@@ -679,11 +680,12 @@ mod tests {
     fn serve_is_told_of_the_model_context_protocol_in_four_flags() {
         // Told nothing: answered, to no page, and a call given 10,000 rows and 1 MiB of them at the most.
         assert_eq!(told(&[]), Ok((false, Vec::new(), 10_000, 1 << 20)));
-        let all = told(&["--no-mcp", "--mcp-origin", "https://app.example.com", "--mcp-origin", " http://localhost:7280/ ", "--mcp-max-rows", "5", "--mcp-max-bytes", "4096"]);
+        let all = told(&["--no-mcp", "--mcp-origin", "https://app.example.com:443", "--mcp-origin", " http://localhost:7280/ ", "--mcp-max-rows", "5", "--mcp-max-bytes", "4096"]);
         assert_eq!(all, Ok((true, vec!["https://app.example.com".to_string(), "http://localhost:7280".to_string()], 5, 4096)));
         assert_eq!(told(&["--mcp-max-rows", "0"]).map(|told| told.2), Ok(0));
         // What no browser could send as an origin is refused where it is written, with why; and a call's bytes are one or more.
-        for (flags, why) in [(["--mcp-origin", "app.example.com"], "no scheme"), (["--mcp-origin", "https://app.example.com/mcp"], "a path"), (["--mcp-max-bytes", "0"], "'0'"), (["--mcp-max-rows", "many"], "'many'")] {
+        // (The first origin above was written with the port that is its scheme's own, and is the origin without it.)
+        for (flags, why) in [(["--mcp-origin", "app.example.com"], "no scheme"), (["--mcp-origin", "https://app.example.com/mcp"], "a path"), (["--mcp-origin", "https://:8443"], "no host"), (["--mcp-origin", "https://app.example.com:https"], "no number a port has"), (["--mcp-max-bytes", "0"], "'0'"), (["--mcp-max-rows", "many"], "'many'")] {
             let refused = told(&flags).unwrap_err();
             assert!(refused.contains(why) && refused.contains(flags[0]), "{flags:?}: {refused}");
         }
