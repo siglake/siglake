@@ -2072,6 +2072,18 @@ impl Upload {
         self.give_up().await;
     }
 
+    /// Give two uploads up together, as a merge that has failed gives up
+    /// its file and its index: whatever was sending them waits once, for
+    /// the two at once, and not for one and then for the other.
+    pub(crate) async fn abort_both(one: Option<Upload>, other: Option<Upload>) {
+        let give_up = |upload: Option<Upload>| async move {
+            if let Some(upload) = upload {
+                upload.abort().await;
+            }
+        };
+        tokio::join!(give_up(one), give_up(other));
+    }
+
     /// On a task of its own, so that a sender cancelled meanwhile leaves
     /// nothing behind either, and so that the sender need not wait for all
     /// of it: past [`SENDER_WAITS`] the sender goes on and the task by
@@ -2374,7 +2386,7 @@ pub(crate) mod tests {
         /// How long the store takes over a part once it has been sent one,
         /// in milliseconds, and the parts that it stored after their
         /// upload had been given up.
-        slow_ms: AtomicU64,
+        pub(crate) slow_ms: AtomicU64,
         late: Arc<AtomicU64>,
         /// While this says so the store never answers a giving up, and how
         /// many of those have been let go of unanswered.
@@ -2399,7 +2411,7 @@ pub(crate) mod tests {
         }
 
         /// The uploads begun, ended and given up.
-        fn counted(&self) -> (u64, u64, u64) {
+        pub(crate) fn counted(&self) -> (u64, u64, u64) {
             (self.begun.load(Relaxed), self.ended.load(Relaxed), self.given_up.load(Relaxed))
         }
     }
@@ -2745,14 +2757,16 @@ pub(crate) mod tests {
     /// which else keeps its parts: when one of its parts fails, when it is
     /// let go of unended, and when its sender gives it up. One whose
     /// sender is cancelled while it is being ended is ended all the same.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// By a clock that stands still while anything is at work, so that no
+    /// wait here is lost on a busy machine.
+    #[tokio::test(start_paused = true)]
     async fn an_upload_that_is_not_ended_is_given_up() {
         use futures_util::TryStreamExt;
         let bytes = Bytes::from(vec![7u8; 5 * 1024]);
         // What tasks of their own do is waited for by what this store
         // counts: other tests' uploads settle beside this one's.
         async fn comes_to(sent: &Sent, counted: (u64, u64, u64)) {
-            let began = Instant::now();
+            let began = Moment::now();
             while sent.counted() != counted {
                 assert!(began.elapsed() < Duration::from_secs(10), "{:?}, not {counted:?}", sent.counted());
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2804,7 +2818,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         sender.abort();
         assert!(sender.await.unwrap_err().is_cancelled());
-        assert!(!Upload::settled(Duration::from_millis(100)).await, "an upload still being ended was not waited for");
+        assert_eq!(Upload::settled_of(&store, Duration::from_millis(100)).await, 1, "an upload still being ended was not waited for");
         sent.held.send_replace(false);
         comes_to(&sent, (1, 1, 0)).await;
         assert_eq!(listed(store.clone()).await, 1);
@@ -2814,8 +2828,9 @@ pub(crate) mod tests {
     /// and the upload with it. So an upload is given up once none of its
     /// parts is on its way: where a part of it is refused while others are
     /// being sent, or at its end, and where its sender gives it up or lets
-    /// go of it. The store here takes a tenth of a second over a part.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// go of it. The store here takes a tenth of a second over a part, by
+    /// a clock that stands still while anything is at work.
+    #[tokio::test(start_paused = true)]
     async fn an_upload_is_given_up_once_none_of_its_parts_is_on_its_way() {
         let bytes = Bytes::from(vec![7u8; 6 * 1024]);
         let slow = |fails_from: u64| {
@@ -2826,7 +2841,7 @@ pub(crate) mod tests {
         // Given up, and nothing of it stored afterwards, however long the
         // store is given.
         async fn none_late(sent: &Sent, what: &str) {
-            let began = Instant::now();
+            let began = Moment::now();
             while sent.counted() != (1, 0, 1) {
                 assert!(began.elapsed() < Duration::from_secs(10), "{what}: {:?}", sent.counted());
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2864,8 +2879,10 @@ pub(crate) mod tests {
     /// the uploads that are being ended or given up with nothing waiting
     /// for them. One whose sender still waits for it is none of those,
     /// however long the store takes over it: a server of many tables has
-    /// such uploads at any moment. Let go of by its sender, it is.
-    #[tokio::test]
+    /// such uploads at any moment. Let go of by its sender, it is: one of
+    /// its table's, and one of its process's. Asked of the table's count,
+    /// which no other test moves, by a clock that stands still.
+    #[tokio::test(start_paused = true)]
     async fn an_upload_its_sender_waits_for_is_nobody_elses_to_wait_for() {
         let (store, sent) = Sent::over(u64::MAX);
         sent.held.send_replace(true);
@@ -2875,12 +2892,16 @@ pub(crate) mod tests {
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(sent.counted(), (1, 0, 0));
-        assert!(Upload::settled(Duration::from_secs(5)).await, "an upload that its sender waits for was waited for");
+        assert_eq!(Upload::settled_of(&store, Duration::from_secs(5)).await, 0, "an upload that its sender waits for was waited for");
         sender.abort();
         assert!(sender.await.unwrap_err().is_cancelled());
-        assert!(!Upload::settled(Duration::from_millis(100)).await, "an upload being ended by itself was not waited for");
+        assert_eq!(Upload::settled_of(&store, Duration::from_millis(100)).await, 1, "an upload being ended by itself was not waited for");
+        assert!(!Upload::settled(Duration::from_millis(100)).await, "an upload being ended by itself was not waited for by its process");
+        // Another table has none to wait for meanwhile.
+        let (other, _) = Sent::over(u64::MAX);
+        assert_eq!(Upload::settled_of(&other, Duration::ZERO).await, 0);
         sent.held.send_replace(false);
-        assert!(Upload::settled(Duration::from_secs(5)).await);
+        assert_eq!(Upload::settled_of(&store, Duration::from_secs(5)).await, 0);
         assert_eq!(sent.counted(), (1, 1, 0));
     }
 
@@ -2958,6 +2979,23 @@ pub(crate) mod tests {
             upload.put(bytes.slice(..1024));
             upload.abort().await;
             assert_eq!(sent.counted(), (1, 0, 1), "an upload was not given up by the time its sender had given it up");
+
+            // Two given up together, as a merge that has failed gives up
+            // its file and its index, into a store that answers neither:
+            // their sender waits its bound once, and not once for each.
+            let (store, sent) = Sent::over(u64::MAX);
+            sent.silent.store(true, Relaxed);
+            let mut both = Vec::new();
+            for object in ["a file", "its index"] {
+                let mut upload = Upload::begin(&store, &store.key(object), 1024).await.unwrap();
+                upload.put(bytes.slice(..1024));
+                both.push(Some(upload));
+            }
+            let began = tokio::time::Instant::now();
+            Upload::abort_both(both.pop().unwrap(), both.pop().unwrap()).await;
+            assert!(near(began.elapsed(), SENDER_WAITS), "two uploads were given up in {:?}", began.elapsed());
+            assert_eq!(sent.counted(), (2, 0, 0));
+            Upload::abort_both(None, None).await;
 
             // Parts that never arrive: given up after their bound.
             let (store, sent) = Sent::over(u64::MAX);
@@ -3210,7 +3248,7 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(1));
         // Read, found not to be there, and made.
         assert_eq!((by.gets.load(Relaxed), by.puts.load(Relaxed)), (1, 1));
@@ -3226,7 +3264,7 @@ pub(crate) mod tests {
             write(&store, &key, version).await.unwrap();
         }
         assert_eq!(held(&over, &key).await, Some(6));
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(9));
         assert_eq!((by.gets.load(Relaxed), by.puts.load(Relaxed)), (1, 7));
         // A program started on the table as it is: a read and a write, then a write each.
@@ -3234,7 +3272,7 @@ pub(crate) mod tests {
         let store = handle(&again);
         apart().await;
         write(&store, &key, 10).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         write(&store, &key, 11).await.unwrap();
         assert_eq!(held(&over, &key).await, Some(11));
@@ -3250,7 +3288,7 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         let before = rewrites_counted();
         // Not for there being too many: the caller is told.
@@ -3259,7 +3297,7 @@ pub(crate) mod tests {
         // The next comes too soon to be sent, and waits in the first one's place.
         write(&store, &key, 3).await.unwrap();
         assert_eq!(held(&over, &key).await, Some(1));
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(3));
         let counted = rewrites_counted();
         assert_eq!((counted.put_off - before.put_off, counted.given_up - before.given_up), (2, 0));
@@ -3274,14 +3312,14 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         let before = rewrites_put_off();
         write(&store, &key, 2).await.unwrap();
         write(&store, &key, 3).await.unwrap();
         assert_eq!(held(&over, &key).await, Some(2));
         assert_eq!(rewrites_put_off() - before, 1);
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(3));
         // Long enough after, the next is sent at once again.
         apart().await;
@@ -3300,7 +3338,7 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         // Sent at once, the store does not take the second; sent again,
         // it takes 0.4 s over it.
@@ -3312,7 +3350,7 @@ pub(crate) mod tests {
         assert_eq!(held(&over, &key).await, Some(1));
         write(&store, &key, 3).await.unwrap();
         assert_eq!(held(&over, &key).await, Some(1));
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(3));
     }
 
@@ -3327,7 +3365,7 @@ pub(crate) mod tests {
         let (by_one, by_other) = (told(&over), told(&over));
         let (one, other, key) = (handle(&by_one), handle(&by_other), hint());
         write(&one, &key, 86).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         let before = rewrites_counted();
         by_one.next.lock().unwrap().push_back(Next::Late(Duration::from_millis(400)));
@@ -3340,7 +3378,7 @@ pub(crate) mod tests {
         // Until the late one has arrived.
         tokio::time::sleep(Duration::from_millis(700)).await;
         late.await.unwrap().unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(88));
         // The one's commit did not wait for it, and its task found the name holding a later version.
         let counted = rewrites_counted();
@@ -3358,11 +3396,11 @@ pub(crate) mod tests {
         let (by_one, by_other) = (told(&over), told(&over));
         let (one, other, key) = (handle(&by_one), handle(&by_other), hint());
         write(&one, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         let before = rewrites_counted();
         write(&one, &key, 2).await.unwrap();
         write(&other, &key, 3).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(3));
         let counted = rewrites_counted();
         assert_eq!((counted.refused_for_anothers - before.refused_for_anothers, counted.skipped - before.skipped), (1, 1));
@@ -3370,11 +3408,11 @@ pub(crate) mod tests {
         apart().await;
         let puts = by_one.puts.load(Relaxed);
         write(&one, &key, 2).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!((held(&over, &key).await, by_one.puts.load(Relaxed) - puts), (Some(3), 0));
         // and a newer one is written over what it read.
         write(&one, &key, 4).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!((held(&over, &key).await, by_one.puts.load(Relaxed) - puts), (Some(4), 1));
     }
 
@@ -3387,12 +3425,12 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         let before = rewrites_counted();
         // Too soon after the first, the second is put off; and refused when it is sent.
         by.next.lock().unwrap().push_back(Next::TooMany);
         write(&store, &key, 2).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(2));
         let counted = rewrites_counted();
         assert_eq!((counted.refused_for_too_many - before.refused_for_too_many, counted.sent_again - before.sent_again, counted.given_up - before.given_up), (1, 1, 0));
@@ -3407,7 +3445,7 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         let before = rewrites_counted();
         by.never.store(true, Relaxed);
         let began = Moment::now();
@@ -3426,7 +3464,7 @@ pub(crate) mod tests {
         assert!(again >= most - 2 && again <= most, "{again} of {most}");
         by.never.store(false, Relaxed);
         write(&store, &key, 3).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(3));
         assert_eq!(rewrites_counted().given_up - before.given_up, 1);
     }
@@ -3443,7 +3481,7 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         let before = (rewrites_counted(), by.puts.load(Relaxed));
         by.never.store(true, Relaxed);
         let began = Moment::now();
@@ -3464,7 +3502,7 @@ pub(crate) mod tests {
         by.never.store(false, Relaxed);
         version += 1;
         write(&store, &key, version).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(version));
         assert_eq!(rewrites_counted().given_up - before.0.given_up, given_up);
     }
@@ -3479,19 +3517,19 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         let before = rewrites_counted();
         by.next.lock().unwrap().push_back(Next::Late(Duration::from_millis(600)));
         let began = Moment::now();
         write(&store, &key, 2).await.unwrap();
         assert!(began.elapsed() < Duration::from_millis(300), "{:?}", began.elapsed());
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(2));
         assert!(began.elapsed() < Duration::from_millis(600), "{:?}", began.elapsed());
         apart().await;
         write(&store, &key, 3).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         // The slow one has landed by now, and was refused.
         assert_eq!(held(&over, &key).await, Some(3));
@@ -3509,17 +3547,17 @@ pub(crate) mod tests {
         over.put(&key, PutPayload::from(Bytes::from_static(b"500"))).await.unwrap();
         let store = handle(&told(&over));
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(500));
         let store = handle(&told(&over));
         store.rewrite(&key, Bytes::from_static(b"1"), Version { of: 1, table: None, read: number, has: has_not }).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(1));
         // One that says nothing a version can be read from is written over too.
         over.put(&key, PutPayload::from(Bytes::from_static(b"not a number"))).await.unwrap();
         let store = handle(&told(&over));
         write(&store, &key, 2).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(2));
     }
 
@@ -3618,7 +3656,7 @@ pub(crate) mod tests {
         over.put(&key, PutPayload::from(Bytes::from_static(b"2"))).await.unwrap();
         apart().await;
         write(&store, &key, 3).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         by.get_ms.store(3 * REWRITE_ANSWER.as_millis() as u64, Relaxed);
         apart().await;
         write(&store, &key, 4).await.unwrap();
@@ -3666,16 +3704,16 @@ pub(crate) mod tests {
         let (by_one, by_other) = (told(&over), told(&over));
         let (one, other, key) = (handle(&by_one), handle(&by_other), hint());
         write(&one, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         write(&other, &key, 2).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         let before = rewrites_counted();
         write(&one, &key, 3).await.unwrap();
         // Refused, and with the task: not there yet.
         let counted = rewrites_counted();
         assert_eq!((held(&over, &key).await, counted.refused_for_anothers - before.refused_for_anothers, counted.put_off - before.put_off), (Some(2), 1, 1));
-        settling(async {}).await;
+        rewrites_settled().await;
         let counted = rewrites_counted();
         assert_eq!((held(&over, &key).await, by_one.puts.load(Relaxed)), (Some(3), 3));
         // No send of it had failed: it was not sent again, and nothing is behind.
@@ -3725,7 +3763,7 @@ pub(crate) mod tests {
             let before = rewrites_counted();
             write(&one, &key, first).await.unwrap();
             write(&other, &key, second).await.unwrap();
-            settling(async {}).await;
+            rewrites_settled().await;
             assert_eq!(held(&over, &key).await, Some(left));
             let counted = rewrites_counted();
             assert_eq!(counted.refused_for_anothers - before.refused_for_anothers, 1);
@@ -3742,12 +3780,12 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         over.delete(&key).await.unwrap();
         apart().await;
         let before = rewrites_counted();
         write(&store, &key, 2).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!((held(&over, &key).await, rewrites_counted().refused_for_anothers - before.refused_for_anothers), (Some(2), 1));
         // Its own again: the next is one request.
         apart().await;
@@ -3766,14 +3804,14 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         let before = (rewrites_counted(), by.gets.load(Relaxed), by.puts.load(Relaxed));
         // It lands 20 ms after the commit stopped waiting, long before the name's next time.
         by.next.lock().unwrap().push_back(Next::Late(REWRITE_AT_ONCE + Duration::from_millis(20)));
         write(&store, &key, 2).await.unwrap();
         assert_eq!(held(&over, &key).await, Some(1));
-        settling(async {}).await;
+        rewrites_settled().await;
         // One read told the task so, and nothing was written again.
         let counted = rewrites_counted();
         assert_eq!((held(&over, &key).await, by.gets.load(Relaxed) - before.1, by.puts.load(Relaxed) - before.2), (Some(2), 1, 1));
@@ -4038,16 +4076,16 @@ pub(crate) mod tests {
         for version in 1..=6 {
             let store = if version % 2 == 1 { &one } else { &other };
             store.rewrite(&key, Bytes::from(version.to_string()), of(version, ours)).await.unwrap();
-            settling(async {}).await;
+            rewrites_settled().await;
             assert_eq!(held(&over, &key).await, Some(version));
             apart().await;
         }
         // The other's 6 is there, and its bytes are none that can be read: the one leaves it for an earlier version.
         other.rewrite(&key, Bytes::from_static(b"of a later program"), of(7, ours)).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         one.rewrite(&key, Bytes::from_static(b"5"), of(5, ours)).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(over.get(&key).await.unwrap().bytes().await.unwrap().as_ref(), b"of a later program");
         // No bytes were read for any of it, and the table was asked nothing: it has no version, were it asked.
         let counted = rewrites_counted();
@@ -4056,23 +4094,23 @@ pub(crate) mod tests {
         // A table made where that one was: its first version is written over the other's seventh.
         let made = handle(&told(&over));
         made.rewrite(&key, Bytes::from_static(b"1"), Version { has, ..of(1, theirs) }).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(1));
         // A writing from before, which says nothing on the object: its bytes are read, and the table asked.
         over.put(&key, PutPayload::from(Bytes::from_static(b"9"))).await.unwrap();
         let by = told(&over);
         let later = handle(&by);
         later.rewrite(&key, Bytes::from_static(b"2"), Version { has, ..of(2, theirs) }).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         let counted = rewrites_counted();
         assert_eq!((held(&over, &key).await, by.bodies.load(Relaxed), counted.asked_of_the_table - before.asked_of_the_table), (Some(9), 1, 1));
         // What it writes there says, and the next to meet it reads no bytes.
         apart().await;
         later.rewrite(&key, Bytes::from_static(b"10"), Version { has, ..of(10, theirs) }).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         let by = told(&over);
         handle(&by).rewrite(&key, Bytes::from_static(b"3"), of(3, theirs)).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!((held(&over, &key).await, by.bodies.load(Relaxed), by.puts.load(Relaxed)), (Some(10), 0, 0));
     }
 
@@ -4116,7 +4154,7 @@ pub(crate) mod tests {
         *by.rivals_have_none.lock().unwrap() = Some(table);
         by.rivals.lock().unwrap().push_back(6);
         list(&store, &key, 5, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((6, true)));
         assert_eq!(by.bodies.load(Relaxed), 1);
     }
@@ -4132,20 +4170,20 @@ pub(crate) mod tests {
         let (by_a, by_b) = (told(&over), told(&over));
         let (a, b, key, table) = (handle(&by_a), handle(&by_b), hint(), uuid::Uuid::now_v7());
         list(&b, &key, 8, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         list(&a, &key, 9, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         by_b.get_ms.store(50, Relaxed);
         list(&b, &key, 10, table).await;
         no_list(&a, &key, 11, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((11, true)));
         for version in [12, 13] {
             apart().await;
             no_list(&a, &key, version, table).await;
         }
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((13, true)));
     }
 
@@ -4158,20 +4196,20 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key, table) = (handle(&by), hint(), uuid::Uuid::now_v7());
         list(&store, &key, 1, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         no_list(&store, &key, 2, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         by.next.lock().unwrap().push_back(Next::Late(REWRITE_AT_ONCE + Duration::from_millis(300)));
         list(&store, &key, 3, table).await;
         no_list(&store, &key, 4, table).await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((4, true)));
         apart().await;
         no_list(&store, &key, 5, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((5, true)));
     }
 
@@ -4184,14 +4222,14 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key, table) = (handle(&by), hint(), uuid::Uuid::now_v7());
         list(&store, &key, 1, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         by.next.lock().unwrap().push_back(Next::Late(REWRITE_ANSWER + Duration::from_millis(500)));
         no_list(&store, &key, 2, table).await;
         tokio::time::sleep(REWRITE_ANSWER + Duration::from_millis(50)).await;
         list(&store, &key, 3, table).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((3, false)));
     }
 
@@ -4205,16 +4243,16 @@ pub(crate) mod tests {
         let (by_a, by_b, by_c) = (told(&over), told(&over), told(&over));
         let (a, b, c, key, table) = (handle(&by_a), handle(&by_b), handle(&by_c), hint(), uuid::Uuid::now_v7());
         list(&b, &key, 8, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         list(&c, &key, 9, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         by_b.get_ms.store(80, Relaxed);
         list(&b, &key, 10, table).await;
         list(&c, &key, 12, table).await;
         assert_eq!(stands(&over, &key).await, Some((12, false)));
         no_list(&a, &key, 13, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((13, true)));
     }
 
@@ -4229,12 +4267,12 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key, table) = (handle(&by), hint(), uuid::Uuid::now_v7());
         list(&store, &key, 1, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         // The second version's list waits, too soon after the first: the third has none.
         list(&store, &key, 2, table).await;
         no_list(&store, &key, 3, table).await;
         assert_eq!(stands(&over, &key).await, Some((1, false)));
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((3, true)));
         // No bytes, which no reader can take for a list; and the second version's list was never sent.
         assert!(over.get(&key).await.unwrap().bytes().await.unwrap().is_empty());
@@ -4243,7 +4281,7 @@ pub(crate) mod tests {
         apart().await;
         list(&store, &key, 2, table).await;
         no_list(&store, &key, 3, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!((stands(&over, &key).await, by.puts.load(Relaxed)), (Some((3, true)), 2));
         // The versions after have none either: one request each, sent at once.
         for version in 4..=5 {
@@ -4259,7 +4297,7 @@ pub(crate) mod tests {
         // Another program of the table, asked for a version with none that is earlier than what stands, leaves it.
         let other = handle(&told(&over));
         no_list(&other, &key, 5, table).await;
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(stands(&over, &key).await, Some((6, false)));
         // Where a name is written as any object is, it is taken away as any is.
         let plain = Store { again: None, ..store.clone() };
@@ -4280,18 +4318,18 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 5).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         let before = (rewrites_counted(), by.puts.load(Relaxed), by.gets.load(Relaxed));
         // Too soon after it to go at once.
         write(&store, &key, 3).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(5));
         // Long enough after to go at once.
         apart().await;
         write(&store, &key, 4).await.unwrap();
         assert_eq!(held(&over, &key).await, Some(5));
         write(&store, &key, 5).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!((by.puts.load(Relaxed), by.gets.load(Relaxed)), (before.1, before.2));
         assert_eq!(rewrites_counted().skipped - before.0.skipped, 3);
         // A later one is written as ever.
@@ -4379,7 +4417,7 @@ pub(crate) mod tests {
         let by = told(&over);
         let (store, key) = (handle(&by), hint());
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         apart().await;
         let before = rewrites_counted();
         by.never.store(true, Relaxed);
@@ -4390,7 +4428,7 @@ pub(crate) mod tests {
         by.never.store(false, Relaxed);
         tokio::time::sleep(Duration::from_secs(3 * 3600)).await;
         write(&store, &key, 3).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!((held(&over, &key).await, rewrites_counted().given_up - before.given_up), (Some(3), 1));
         // And one that fails then is said, after it has failed.
         apart().await;
@@ -4447,14 +4485,14 @@ pub(crate) mod tests {
         let began = Moment::now();
         store.look_again(&key).await;
         assert_eq!(began.elapsed(), Duration::ZERO);
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(1));
         // Put back behind the handle, which would say it has written version 1.
         by.get_ms.store(0, Relaxed);
         over.put(&key, PutPayload::from(Bytes::from_static(b"0"))).await.unwrap();
         apart().await;
         write(&store, &key, 1).await.unwrap();
-        settling(async {}).await;
+        rewrites_settled().await;
         assert_eq!(held(&over, &key).await, Some(1));
     }
 

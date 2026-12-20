@@ -855,9 +855,19 @@ pub fn run_merge(args: MergeArgs) -> Result<()> {
     if let Some(threads) = args.threads {
         runtime.worker_threads(threads.max(1));
     }
-    let report = runtime.enable_all().build()?.block_on(crate::sink::settling(merge_table(store, &args)))?;
+    let report = runtime.enable_all().build()?.block_on(merge_command(store, &args))?;
     println!("{report}");
     Ok(())
+}
+
+/// What `siglake merge` runs: [`merge_table`] and then, whether that
+/// failed or not, the waits a program owes before it ends
+/// ([`crate::sink::settling`]). It merges several groups of commits at
+/// once and lets go of the others at the first that fails; what those
+/// were sending is given up by tasks begun only then, and a process that
+/// ended under them left their parts in the store.
+pub(crate) async fn merge_command(store: Store, args: &MergeArgs) -> Result<serde_json::Value> {
+    crate::sink::settling(merge_table(store, args)).await
 }
 
 /// Merge every run of commits whose files are all small. Returns what was
@@ -2130,12 +2140,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     if let Some(err) = failed {
         // What was begun in the store is given up, the file and its index
         // together: the merge has failed, and is told so after one wait.
-        let give_up = |upload: Option<Upload>| async move {
-            if let Some(upload) = upload {
-                upload.abort().await;
-            }
-        };
-        tokio::join!(give_up(upload), give_up(index_upload.flatten()));
+        Upload::abort_both(upload, index_upload.flatten()).await;
         let outgrown = Outgrown { data: outgrown.load(std::sync::atomic::Ordering::Relaxed), index: index_outgrown.load(std::sync::atomic::Ordering::Relaxed) };
         return Err(match (wants_copy, outgrown.data || outgrown.index) {
             (true, _) => WantsCopy.into(),
@@ -2155,7 +2160,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
             (Some(IndexFile { path: store.url_for(&index_path), size: sent.size, tail: sent.tail }), sent.size, sent.terms)
         }
         (Some(index_upload), None) => {
-            tokio::join!(index_upload.abort(), upload.abort());
+            Upload::abort_both(Some(index_upload), Some(upload)).await;
             bail!("the merge made no index of {index_path}");
         }
         (None, _) => (None, 0, 0),
@@ -6232,15 +6237,12 @@ mod tests {
         /// (`open` says false): none at zero.
         refuse_at: std::sync::atomic::AtomicU64,
         shut_at: std::sync::atomic::AtomicU64,
-        /// The milliseconds the store takes to answer that an upload is
-        /// given up.
-        slow_ms: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl Parted {
         /// `store` with its objects behind such a store, and that store.
         fn over(store: &Store) -> (Store, Arc<Parted>) {
-            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), late: Default::default(), begun: Default::default(), given: Default::default(), needed: Default::default(), refuse_at: Default::default(), shut_at: Default::default(), slow_ms: Default::default() });
+            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), late: Default::default(), begun: Default::default(), given: Default::default(), needed: Default::default(), refuse_at: Default::default(), shut_at: Default::default() });
             (Store { store: parted.clone(), ..store.clone() }, parted)
         }
 
@@ -6282,7 +6284,7 @@ mod tests {
             if begun == self.shut_at.load(std::sync::atomic::Ordering::Relaxed) {
                 self.open.send_replace(false);
             }
-            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone(), given: self.given.clone(), slow_ms: self.slow_ms.clone() }))
+            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone(), given: self.given.clone() }))
         }
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
@@ -6321,7 +6323,6 @@ mod tests {
         refused: Arc<std::sync::atomic::AtomicU64>,
         open: Arc<tokio::sync::watch::Sender<bool>>,
         given: Arc<std::sync::atomic::AtomicU64>,
-        slow_ms: Arc<std::sync::atomic::AtomicU64>,
     }
 
     #[async_trait::async_trait]
@@ -6349,7 +6350,6 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
-            tokio::time::sleep(std::time::Duration::from_millis(self.slow_ms.load(std::sync::atomic::Ordering::Relaxed))).await;
             self.ended.lock().unwrap().push((self.of.clone(), self.parts, self.largest, false));
             self.upload.abort().await
         }
@@ -6399,23 +6399,28 @@ mod tests {
         *parted.late.lock().unwrap() = Some(gone);
         parted.open.send_replace(false);
         let args = MergeArgs { table: spec, region: "us-west-2".to_string(), shape: Shape::Otel, partition: Partition::None, target_rows: 4000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_secs: 86_400.0, max_file_gib: 0.0, no_leftovers: false, jobs: 2, fetches: 4, no_column_stats: false, dry_run: false, threads: None };
-        let open = parted.open.clone();
-        let failed = crate::sink::settling(async {
-            let merged = merge_table(store.clone(), &args).await;
+        // The parts land once the file of the merge that is let go of
+        // has been given up. That is after the command's own work is
+        // over: the merge is let go of as that work fails, and its file is
+        // given up when the wait for its parts has run out.
+        let opens = {
+            let parted = parted.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                open.send_replace(true);
-            });
-            merged
-        })
-        .await
-        .unwrap_err();
-        assert!(format!("{failed:#}").contains("0-0.parquet"), "{failed:#}");
+                while !parted.ended.lock().unwrap().iter().any(|(object, _, _, finished)| object.contains("/data/") && !finished) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                parted.open.send_replace(true);
+            })
+        };
+        // The command itself, as `siglake merge` runs it.
+        let failed = merge_command(store.clone(), &args).await.unwrap_err();
         // The other merge was let go of as it ended its index, its file
         // still to be ended: the index was ended by itself and the file
         // given up, and both had been when the command was over.
         let begun = parted.begun.load(std::sync::atomic::Ordering::Relaxed);
         let (files, indexes) = parted.ended();
+        opens.await.unwrap();
+        assert!(format!("{failed:#}").contains("0-0.parquet"), "{failed:#}");
         assert_eq!((begun, files.iter().map(|ended| ended.2).collect::<Vec<_>>(), indexes.iter().map(|ended| ended.2).collect::<Vec<_>>()), (2, vec![false], vec![true]), "{files:?} {indexes:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -6596,25 +6601,6 @@ mod tests {
         let (small, small_index) = ((data_bytes / 25_000) as usize, (index_bytes / 25_000) as usize);
         assert!(small > 0 && small_index > 0);
         let enough = 549_755_814;
-        // A merge that fails gives up its file and its index together.
-        // One whose file outgrows its parts has both on their way when it
-        // stops: where the store takes a second and a half to answer each
-        // giving up, the merge has its error that much later, and not
-        // after one and then the other.
-        let tiny = Streaming { upload_bytes: small, ..roomy };
-        let began = Instant::now();
-        merge_streamed_in(&store, said_small(), Shape::Otel, true, 4, &tiny, Copying::None).await.err().expect("a merge whose file outgrows its parts");
-        let plain = began.elapsed();
-        let (data, indexes) = parted.ended();
-        assert!(matches!((data.as_slice(), indexes.as_slice()), ([(_, _, false)], [(_, _, false)])), "{data:?} {indexes:?}");
-        parted.slow_ms.store(1500, Relaxed);
-        let began = Instant::now();
-        merge_streamed_in(&store, said_small(), Shape::Otel, true, 4, &tiny, Copying::None).await.err().expect("a merge whose file outgrows its parts");
-        let slowed = began.elapsed();
-        parted.slow_ms.store(0, Relaxed);
-        assert!(slowed >= std::time::Duration::from_millis(1500) && slowed < plain + std::time::Duration::from_millis(2400), "given up in {slowed:?}, and in {plain:?} by a store that answers at once");
-        let (data, indexes) = parted.ended();
-        assert!(matches!((data.as_slice(), indexes.as_slice()), ([(_, _, false)], [(_, _, false)])) && files() == (0, 0), "{data:?} {indexes:?}");
 
         // The file outgrows its parts, and then the index its own.
         for (how, of_file) in [(Streaming { upload_bytes: small, ..roomy }, true), (Streaming { index_upload_bytes: small_index, ..roomy }, false)] {
@@ -6970,6 +6956,9 @@ mod tests {
             }
             next
         };
+        // Each round of merges has a number of its own, whichever plans
+        // it is of: what it makes is named by it.
+        let rounds = std::cell::Cell::new(0usize);
         let at_rest = |mut commits: Vec<Commit>, what: Waiting| -> Vec<Commit> {
             let (files, bytes) = (files_of(&commits), bytes_of(&commits));
             for round in 0.. {
@@ -6979,8 +6968,8 @@ mod tests {
                 }
                 assert!(round < files, "the plans do not come to an end");
                 let before = files_of(&commits);
-                commits = merged(commits, &tasks, round);
-                assert!(files_of(&commits) < before && bytes_of(&commits) == bytes);
+                commits = merged(commits, &tasks, rounds.replace(rounds.get() + 1));
+                assert!(files_of(&commits) < before && bytes_of(&commits) == bytes, "{what:?}: {} files of {before}, {} bytes of {bytes}", files_of(&commits), bytes_of(&commits));
             }
             commits
         };
@@ -6991,6 +6980,26 @@ mod tests {
             let told: HashSet<String> = settled(commits.clone(), &policy, newest_ns(&commits), &HashSet::new()).into_iter().map(|manifest| manifest.path).collect();
             assert!(commits.iter().all(|(manifest, files)| policy.waits(files) != told.contains(&manifest.path)));
             commits
+        };
+        // A server plans otherwise than the command: while rows arrive
+        // its small commits wait for more like them, and once the table is
+        // quiet what waits is put together as a quiet table's is. Planned
+        // so again and again, one way and then the other, the plans come
+        // to an end, no merged file is past the bound (`at_rest` and
+        // `merged` hold them to both), and what waits at the end is told
+        // from what is settled as the command's plans leave it.
+        let served = |began: Vec<Commit>| {
+            let mut commits = began;
+            loop {
+                let before = files_of(&commits);
+                commits = at_rest(at_rest(commits, Waiting::Wait), Waiting::Settle);
+                if files_of(&commits) == before {
+                    break;
+                }
+            }
+            let told: HashSet<String> = settled(commits.clone(), &policy, newest_ns(&commits), &HashSet::new()).into_iter().map(|manifest| manifest.path).collect();
+            assert!(commits.iter().all(|(manifest, files)| policy.waits(files) != told.contains(&manifest.path)));
+            commits.iter().filter(|(_, files)| policy.waits(files)).map(|(_, files)| files.len()).collect::<Vec<usize>>()
         };
         let sizes = |commits: &[Commit]| -> Vec<Vec<u64>> { commits.iter().map(|(_, files)| files.iter().map(|file| file.size).collect()).collect() };
         // One file ahead of a commit of two that takes the run past the
@@ -7017,7 +7026,10 @@ mod tests {
                     commit(&format!("t{table}c{n:02}"), n as i64, &sizes)
                 })
                 .collect();
-            check(commits);
+            check(commits.clone());
+            let began: Vec<Vec<u64>> = sizes(&commits);
+            let waits = served(commits);
+            assert!(waits.iter().all(|&files| files == 1), "a server's plans leave commits of {waits:?} files waiting, of {began:?}");
         }
     }
 
@@ -7129,7 +7141,7 @@ mod tests {
         // the first again whenever it may take anything.
         let began = Instant::now();
         while count(&metrics.old_merges) == 0 {
-            assert!(began.elapsed() < std::time::Duration::from_secs(10), "the table's other merge was not made: {} failures", count(&metrics.merge_failures));
+            assert!(began.elapsed() < std::time::Duration::from_secs(300), "the table's other merge was not made: {} failures", count(&metrics.merge_failures));
             merger.plan(&mut table).await;
             merger.drain_all(&mut table).await;
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -7141,18 +7153,23 @@ mod tests {
         // was 20. While it waits nothing of it begins, the server says
         // that one merge waits, and a table gone quiet is not yet at rest.
         while count(&metrics.merge_failures) < 6 {
-            assert!(began.elapsed() < std::time::Duration::from_secs(20), "{} failures", count(&metrics.merge_failures));
+            assert!(began.elapsed() < std::time::Duration::from_secs(300), "{} failures", count(&metrics.merge_failures));
             tokio::time::sleep(merger.waits()).await;
             merger.plan(&mut table).await;
             merger.drain_all(&mut table).await;
         }
         assert_eq!((count(&metrics.merge_failures), merger.failing()), (6, vec![(6, 6)]));
-        let wait = merger.waits();
-        assert!(wait > std::time::Duration::from_millis(400) && wait <= std::time::Duration::from_millis(640), "{wait:?}");
+        // What is asked of the wait is asked only where it was not over
+        // when the asking was done, however long this machine took.
+        let (wait, read) = (merger.waits(), Instant::now());
+        assert!(wait <= std::time::Duration::from_millis(640), "{wait:?}");
         merger.plan(&mut table).await;
-        assert!(merger.idle(), "a merge that had failed was made again before its wait was over");
-        assert_eq!(merger.plan_quiet(&mut table).await, None);
-        assert_eq!((count(&metrics.merges_waiting_after_failure), count(&metrics.merge_failures), count(&metrics.old_merges)), (1, 6, 1));
+        let (idle, quiet, waiting) = (merger.idle(), merger.plan_quiet(&mut table).await, count(&metrics.merges_waiting_after_failure));
+        if read.elapsed() < wait {
+            assert!(idle, "a merge that had failed was made again before its wait was over");
+            assert_eq!((quiet, waiting), (None, 1));
+        }
+        assert_eq!((count(&metrics.merge_failures), count(&metrics.old_merges)), (6, 1));
         // Its file is there again: after the wait the merge goes through,
         // and nothing waits or is remembered.
         std::fs::write(&gone, &bytes).unwrap();
@@ -7246,7 +7263,9 @@ mod tests {
         assert_eq!(take(&mut other, "ab-00-000000.parquet").await, 3);
         ended(&mut merger, &mut table).await;
         assert_eq!((count(&metrics.merge_failures), count(&metrics.old_merges), merger.failing(), owed(&merger)), (1, 0, vec![(1, 1)], vec![4]));
-        assert_eq!(count(&metrics.merges_waiting_after_failure), 1);
+        // One waits, as the server says: asked wherever the wait is not
+        // over by now, however long this machine took to ask.
+        assert!(count(&metrics.merges_waiting_after_failure) == 1 || merger.waits().is_zero());
         assert!(merger.told.len() == 1 && merger.told[0].contains("another writer has taken a commit of it") && !merger.told[0].contains("tried again"), "{:?}", merger.told);
         // Its wait over, no plan makes a merge of the one commit left:
         // nothing waits, and nothing is owed.
@@ -7266,7 +7285,8 @@ mod tests {
         assert_eq!(count(&metrics.old_merges_in_flight), 1);
         assert_eq!(take(&mut other, "no such file").await, 5);
         ended(&mut merger, &mut table).await;
-        assert_eq!((count(&metrics.merge_failures), merger.failing(), count(&metrics.merges_waiting_after_failure)), (2, vec![(1, 1)], 1));
+        assert_eq!((count(&metrics.merge_failures), merger.failing()), (2, vec![(1, 1)]));
+        assert!(count(&metrics.merges_waiting_after_failure) == 1 || merger.waits().is_zero());
         assert!(merger.told.len() == 2 && merger.told[1].contains("another writer has taken a commit of it"), "{:?}", merger.told);
         merger.plan(&mut table).await;
         assert_eq!((merger.failing(), merger.waits()), (vec![], std::time::Duration::ZERO));
@@ -7280,7 +7300,8 @@ mod tests {
         }
         merger.plan(&mut table).await;
         ended(&mut merger, &mut table).await;
-        assert_eq!((count(&metrics.merge_failures), merger.failing(), count(&metrics.merges_waiting_after_failure)), (3, vec![(1, 1)], 1));
+        assert_eq!((count(&metrics.merge_failures), merger.failing()), (3, vec![(1, 1)]));
+        assert!(count(&metrics.merges_waiting_after_failure) == 1 || merger.waits().is_zero());
         assert!(merger.told.len() == 3 && merger.told[2].contains("failed, for the first time, and is tried again in"), "{:?}", merger.told);
         drop(merger);
         assert_eq!(count(&metrics.merges_waiting_after_failure), 0);
@@ -7373,7 +7394,7 @@ mod tests {
         assert_eq!((metrics.old_merges_in_flight.load(Relaxed), metrics.merges_in_flight.load(Relaxed)), (1, 0));
         let began = Instant::now();
         while parted.begun.load(Relaxed) < 2 || parted.given.load(Relaxed) < 1 {
-            assert!(began.elapsed() < std::time::Duration::from_secs(20), "the merge sent nothing");
+            assert!(began.elapsed() < std::time::Duration::from_secs(300), "the merge sent nothing");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

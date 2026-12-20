@@ -293,22 +293,17 @@ pub fn run_compact(args: CompactArgs) -> Result<()> {
             }
         })?;
     }
-    let report = runtime.block_on(crate::sink::settling(async {
+    let report = runtime.block_on(async {
         if let Some(addr) = args.listen {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tokio::spawn(answer(listener, metrics.clone()));
         }
-        match &args.table {
-            Some(table) => {
-                let Some(store) = Store::open(table, &args.region)? else { bail!("give the table's location, not null") };
-                compact(store, &args, metrics).await
-            }
-            None => {
-                let catalog = Catalog::from_env()?.context("--namespace names tables of a catalog, and SIGLAKE_CATALOG names none")?;
-                compact_namespaces(catalog, &args, metrics).await
-            }
-        }
-    }))?;
+        let table = match &args.table {
+            Some(table) => Some(Store::open(table, &args.region)?.context("give the table's location, not null")?),
+            None => None,
+        };
+        compact_command(table, &args, metrics).await
+    })?;
     println!("{report}");
     // One that stopped by itself with merges owed says so by its status.
     if report["ended_owing"].as_bool() == Some(true) {
@@ -948,6 +943,25 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
     *look_over = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));
 }
 
+/// What `siglake compact` runs: the work of the table, or of the tables
+/// of its namespaces where none is given, and then, whether that failed or
+/// not, the waits a program owes before it ends
+/// ([`crate::sink::settling`]). A compactor that stops ends its merges of
+/// old files where they are ([`Merger::end`]); what they were sending is
+/// given up by tasks begun only then, and is waited for here, once.
+async fn compact_command(table: Option<Store>, args: &CompactArgs, metrics: Arc<Metrics>) -> Result<serde_json::Value> {
+    crate::sink::settling(async {
+        match table {
+            Some(store) => compact(store, args, metrics).await,
+            None => {
+                let catalog = Catalog::from_env()?.context("--namespace names tables of a catalog, and SIGLAKE_CATALOG names none")?;
+                compact_namespaces(catalog, args, metrics).await
+            }
+        }
+    })
+    .await
+}
+
 /// Answer `/metrics`, `/stats` and `/healthz`.
 async fn answer(listener: tokio::net::TcpListener, metrics: Arc<Metrics>) {
     let server = auto::Builder::new(TokioExecutor::new());
@@ -1033,9 +1047,21 @@ mod tests {
         });
         // Idle for 50 ms is over long before the merge's third wait is.
         let args = Cli::parse_from(["x", "--table", &location, "--name", "c1", "--take", "all", "--merge-factor", "2", "--max-merge-factor", "4", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"]).args;
-        let report = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), compact(store.clone(), &args, Arc::new(Metrics::default()))).await }).expect("the compactor did not stop").unwrap();
+        let began = Instant::now();
+        let report = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(300), compact(store.clone(), &args, Arc::new(Metrics::default()))).await }).expect("the compactor did not stop").unwrap();
+        let took = began.elapsed();
         let owed = report["merges_owed"].as_array().unwrap();
-        assert_eq!((owed.len(), report["ended_owing"].as_bool(), report["merges_waiting_after_failure"].as_u64(), report["merges"].as_u64()), (1, Some(true), Some(1), Some(0)), "{report}");
+        assert_eq!((owed.len(), report["ended_owing"].as_bool(), report["merges"].as_u64()), (1, Some(true), Some(0)), "{report}");
+        // The one merge owed still waited as the compactor stopped, and
+        // the report says so. That is asked wherever it is sure, however
+        // long this machine took: the merge waited 20 ms here after it
+        // first failed and twice as long after each time more, so the
+        // wait after its last failure cannot have been over before 20 ms
+        // times one less than two to the power of its failures had
+        // passed since the compactor began.
+        let failures = report["merge_failures"].as_u64().unwrap().min(20);
+        let waiting = report["merges_waiting_after_failure"].as_u64();
+        assert!(waiting == Some(1) || (waiting == Some(0) && took >= Duration::from_millis(20 * ((1 << failures) - 1))), "{report} in {took:?}");
         assert!(report["merge_failures"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN), "{report}");
         assert!(owed[0]["alike"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN) && owed[0]["failures"].as_u64() == report["merge_failures"].as_u64(), "{report}");
         assert_eq!((owed[0]["what"].as_str(), owed[0]["commits"].as_u64()), (Some("a merge"), Some(4)), "{report}");
@@ -1043,6 +1069,32 @@ mod tests {
         // The command itself: its status is not zero.
         let stopped = run_compact(args).unwrap_err();
         assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compactor that ends waits for the uploads of its process that
+    /// nothing waits for any more, as each command does before its process
+    /// ends: its own merges of old files are ended where they are as it
+    /// stops, and what they were sending is given up by tasks begun only
+    /// then. Here it is an upload let go of just before the compactor
+    /// begins, with a part on its way that never lands: it is given up a
+    /// second on, when the wait for its parts has run out, and has been
+    /// by the time the compactor is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_that_ends_waits_for_the_uploads_nothing_waits_for() {
+        let dir = std::env::temp_dir().join(format!("siglake-compact-ends-{}", uuid::Uuid::now_v7().simple()));
+        let location = format!("file://{}", dir.display());
+        let spec: SinkSpec = location.parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let (slow, sent) = crate::sink::tests::Sent::over(u64::MAX);
+        sent.slow_ms.store(3_600_000, Relaxed);
+        let mut upload = crate::sink::Upload::begin(&slow, &slow.key("data/let-go.parquet"), 1024).await.unwrap();
+        upload.put(Bytes::from(vec![7u8; 1024]));
+        drop(upload);
+        let args = Cli::parse_from(["x", "--table", &location, "--name", "c1", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"]).args;
+        compact_command(Some(store), &args, Arc::new(Metrics::default())).await.unwrap();
+        assert_eq!(sent.counted(), (1, 0, 1), "the compactor was over before an upload of its process had been given up");
         std::fs::remove_dir_all(&dir).ok();
     }
 

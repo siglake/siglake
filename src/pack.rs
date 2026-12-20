@@ -1006,9 +1006,18 @@ pub struct PackArgs {
 
 pub fn run_pack(args: PackArgs) -> Result<()> {
     let Some(store) = Store::open(&args.table, &args.region)? else { bail!("give the table's location, not null") };
-    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(pack_table(store, &args)))?;
+    let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(pack_command(store, &args))?;
     println!("{report}");
     Ok(())
+}
+
+/// What `siglake pack` runs: [`pack_table`] and then, whether that failed
+/// or not, the waits a program owes before it ends
+/// ([`crate::sink::settling`]): for the names its commit writes again, and
+/// for an upload of its pack that failed and whose giving up it did not
+/// wait out.
+pub(crate) async fn pack_command(store: Store, args: &PackArgs) -> Result<serde_json::Value> {
+    crate::sink::settling(pack_table(store, args)).await
 }
 
 /// Gather a pack from the index of every file of the table that has
@@ -1444,6 +1453,38 @@ mod tests {
         let directory = PackDirectory::parse(&packed.bytes[trailer.directory().start as usize..trailer.directory().end as usize], &trailer).unwrap();
         assert!(!directory.values_whole);
         assert!(directory.term(b"failed").is_some());
+    }
+
+    /// The command waits, before it ends, for the uploads of its process
+    /// that nothing waits for any more, as each command does. Here it is
+    /// an upload let go of just before, with a part on its way that never
+    /// lands: it is given up a second on, when the wait for its parts has
+    /// run out, and has been by the time the command is over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pack_command_that_ends_waits_for_the_uploads_nothing_waits_for() {
+        use clap::Parser;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: PackArgs,
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-pack-ends-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let (slow, sent) = crate::sink::tests::Sent::over(u64::MAX);
+        sent.slow_ms.store(3_600_000, Relaxed);
+        let mut upload = crate::sink::Upload::begin(&slow, &slow.key("index/let-go.ktp"), 1024).await.unwrap();
+        upload.put(Bytes::from(vec![7u8; 1024]));
+        drop(upload);
+        let args = Cli::parse_from(["pack", "--table", &format!("file://{}", dir.display())]).args;
+        // A table with no file gets no pack, and the command fails: it
+        // waits all the same.
+        let failed = pack_command(store, &args).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("no file of"), "{failed:#}");
+        assert_eq!(sent.counted(), (1, 0, 1), "the command was over before an upload of its process had been given up");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A table of fewer files than a reader would go to a pack for gets
