@@ -1498,7 +1498,7 @@ mod tests {
     use hyper::body::Body as _;
     use siglake::tokens::Tokens;
 
-    use super::super::tests::{endpoint, every_thread_taken, get, over_the_wire, post, sent, served, under_way};
+    use super::super::tests::{endpoint, endpoint_of, every_thread_taken, get, over_the_wire, post, sent, served, under_way};
     use super::super::Limits as Readers;
     use super::*;
     use crate::Engine;
@@ -2308,6 +2308,26 @@ mod tests {
             assert!(!failed, "{tool}: {said}");
         }
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_given_up_for_memory_is_told_once_what_its_question_held_is_back_as_a_question_is() {
+        // A call that reads rows is the question it would be from outside,
+        // and its reply waits as that question's does. A task of the
+        // question that is slow to end holds a megabyte of what the
+        // question held until 300 ms after the reader has let go of it.
+        let reader = endpoint_of(Readers::default(), crate::Options { questions_memory_bytes: 8 << 20, ..crate::Options::default() });
+        let slow = Duration::from_millis(300);
+        *reader.engine.held_after.lock().unwrap() = Some((1 << 20, slow));
+        let began = std::time::Instant::now();
+        let (status, said) = asked(&reader, call("query_sql", json!({"sql": "select count(distinct value % 50000000) as n from generate_series(1, 50000000)"}))).await;
+        let told = text_of(&said);
+        assert_eq!((status, said["result"]["isError"].as_bool(), told["kind"].as_str()), (StatusCode::OK, Some(true), Some("memory")), "{said}");
+        // Told when that megabyte is back and not before: nothing is held,
+        // and the one wait is the reader's count of it.
+        let waited = reader.engine.memory_waited();
+        assert!(began.elapsed() >= slow - Duration::from_millis(20), "told after {:?}", began.elapsed());
+        assert_eq!((reader.engine.questions_memory(), waited.replies, waited.not_back), (0, 1, 0), "{waited:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

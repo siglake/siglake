@@ -1712,7 +1712,7 @@ mod tests {
         endpoint_of(limits, crate::Options::default())
     }
 
-    fn endpoint_of(limits: Limits, options: crate::Options) -> Arc<Endpoint> {
+    pub(super) fn endpoint_of(limits: Limits, options: crate::Options) -> Arc<Endpoint> {
         let engine = Engine::with_catalog(&[], &options, None).unwrap();
         Endpoint::new(Arc::new(engine), None, true, limits)
     }
@@ -1794,6 +1794,19 @@ mod tests {
     async fn settled(endpoint: &Endpoint) {
         let began = Instant::now();
         while metric(endpoint, "siglake_query_questions_under_way") > 0 && began.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Wait until the questions hold nothing, after an answer. No answer
+    /// is kept from its asker for what its question holds: that is given
+    /// back as the question's tasks end, and the reader does not say that
+    /// it is back when the answer arrives. So a test that goes on to hold
+    /// that nothing is held, of the question after it, waits here first.
+    async fn given_back(endpoint: &Endpoint) {
+        let began = Instant::now();
+        while endpoint.engine.questions_memory() > 0 {
+            assert!(began.elapsed() < Duration::from_secs(20), "{} bytes are held still after an answer", endpoint.engine.questions_memory());
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
@@ -1881,6 +1894,7 @@ mod tests {
             // not refused for what that one held.
             let (status, reply) = whole(&endpoint, &apart(1000)).await;
             assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "round {round}: {reply}");
+            given_back(&endpoint).await;
             // A line at a time, given up before any row and after some.
             let (status, said) = lines(&endpoint, &apart(50_000_000)).await;
             assert_eq!((status, said[0]["kind"].as_str(), endpoint.engine.questions_memory()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory"), 0), "round {round}: {said:?}");
@@ -1889,6 +1903,7 @@ mod tests {
             assert_eq!((last["kind"].as_str(), last.get("row_count"), endpoint.engine.questions_memory()), (Some("memory"), None, 0), "round {round}: {last}");
             let (status, said) = lines(&endpoint, &apart(1000)).await;
             assert_eq!((status, &said[1]["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "round {round}: {said:?}");
+            given_back(&endpoint).await;
         }
         // Nothing is on its way back, and no wait was given up.
         settled(&endpoint).await;
@@ -2134,7 +2149,9 @@ mod tests {
         assert!(told.contains(&format!("siglake_query_questions_memory_limit_bytes {limit}\n")) && told.contains(&format!("siglake_query_questions_memory_peak_bytes {peak}\n")), "{told}");
         let (status, reply) = whole(&endpoint, &apart(1000)).await;
         assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "{reply}");
-        assert_eq!(endpoint.engine.questions_memory(), 0);
+        // An answer is not kept for what its question holds: that is back
+        // as its tasks end, which this waits for.
+        given_back(&endpoint).await;
         settled(&endpoint).await;
         assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_out_of_memory"), metric(&endpoint, "siglake_query_questions_out_of_time")), (3, 2, 2, 0));
         // With no most, the same question is answered.
