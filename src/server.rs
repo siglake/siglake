@@ -129,9 +129,9 @@ pub struct ServeArgs {
     /// `damaged` in --wal-dir, replays every request it can read, and says
     /// what it left out, which may have been acknowledged and is not in
     /// the table. With this the start ends there instead and says where,
-    /// with nothing replayed of the file and nothing deleted, and a table
-    /// whose log is found so later is not opened. For where a server that
-    /// takes nothing is the lesser harm.
+    /// with nothing replayed of that file and the file left as it was
+    /// found, and a table whose log is found so later is not opened. For
+    /// where a server that takes nothing is the lesser harm.
     #[arg(long)]
     pub wal_stop_at_damage: bool,
     /// The file of tokens: with it a request is taken
@@ -1449,7 +1449,10 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     }
     eprintln!("replayed {segments} wal segments ({rows} rows, {} MiB) in {:.2} s", bytes >> 20, started.elapsed().as_secs_f64());
     if torn.0 > 0 {
-        eprintln!("{} wal segments ended torn, as a server stopped in the middle of a write leaves them: the {} bytes after their last whole request were not replayed, and were never acknowledged", torn.0, torn.1);
+        eprintln!(
+            "{} wal segments ended torn, as a server stopped in the middle of a write leaves them: the {} bytes after their last whole request were not replayed. Where the log is synced (--wal-sync data, the default) nothing in them was acknowledged; a server told --wal-sync none acknowledges before it syncs, and what a loss of power cut short may have been",
+            torn.0, torn.1
+        );
     }
     if emptied > 0 {
         eprintln!("{emptied} files of the log held no whole request and were deleted");
@@ -2354,7 +2357,9 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     // taking new traffic.
     if let Some(dir) = args.wal() {
         // What earlier starts kept of damaged files, and nobody has
-        // cleared: it shows for as long as it is there.
+        // cleared: it shows for as long as it is there. Not a copy one of
+        // them was stopped in the middle of.
+        crate::wal::clear_copies(dir);
         metrics.wal_damaged_kept_bytes.store(crate::wal::damaged_kept_bytes(dir), Relaxed);
         replay(&engine, dir, args.engine.shape, metrics, seen.as_deref(), &crate::wal::AtDamage { stop: args.wal_stop_at_damage, root: dir.clone() })?;
     }

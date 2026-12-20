@@ -38,10 +38,13 @@
 //!
 //! One server has a log's directory at a time ([`hold_dir`]). And a start reads
 //! a segment's file through ([`through`]): the whole frames it begins with,
-//! then either nothing more, or a torn end, which is what a server that was
-//! stopped in the middle of a write leaves and was never acknowledged, or
-//! bytes that are no frame with whole frames after them, which is damage:
-//! the start stops there, deletes nothing and says where ([`read_back`]).
+//! then either nothing more, or a torn end, a frame cut short, which is
+//! what a server that was stopped in the middle of a write leaves and,
+//! where the log is synced, was never acknowledged; or anything else that
+//! is no whole frame, before a whole one or at the file's end, which is
+//! damage. At damage a start keeps the file as it found it, replays what it
+//! can read of it and says what it left out, unless it was told to stop
+//! there ([`read_back`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -1063,10 +1066,10 @@ pub const DAMAGED_DIR: &str = "damaged";
 /// What a start does at damage in its log ([`read_back`]).
 #[derive(Clone, Debug)]
 pub struct AtDamage {
-    /// Stop there and say where, with nothing of the file replayed and
-    /// nothing deleted (`--wal-stop-at-damage`). Otherwise the file is kept
-    /// as it was found and every request of it that can be read is
-    /// replayed.
+    /// Stop there and say where, with nothing of that file replayed and
+    /// the file left as it was found (`--wal-stop-at-damage`). Otherwise
+    /// the file is kept as it was found and every request of it that can
+    /// be read is replayed.
     pub stop: bool,
     /// The server's log directory (`--wal-dir`), which the logs of its
     /// tables are under: [`DAMAGED_DIR`] is in it.
@@ -1177,10 +1180,35 @@ fn keep_damaged_as(root: &Path, path: &Path, link: bool) -> Result<PathBuf> {
 
 /// The bytes of the files kept under [`DAMAGED_DIR`] in the server's log
 /// directory `root`: what earlier starts and this one found damaged, and
-/// nobody has cleared yet.
+/// nobody has cleared yet. Those a start kept, by their names
+/// ([`keep_damaged`]): not what somebody put beside them, and not a copy
+/// that was never finished ([`clear_copies`]).
 pub fn damaged_kept_bytes(root: &Path) -> u64 {
     let Ok(kept) = std::fs::read_dir(root.join(DAMAGED_DIR)) else { return 0 };
-    kept.flatten().filter_map(|file| file.metadata().ok()).filter(|file| file.is_file()).map(|file| file.len()).sum()
+    kept.flatten()
+        .filter(|file| file.file_name().to_string_lossy().ends_with(".kept"))
+        .filter_map(|file| file.metadata().ok())
+        .filter(|file| file.is_file())
+        .map(|file| file.len())
+        .sum()
+}
+
+/// Delete what a server that was stopped in the middle of copying a
+/// damaged file left under [`DAMAGED_DIR`] in `root` ([`keep_damaged`]): a
+/// part of a copy, under the name a copy has until it is whole. For a
+/// start, which has the directory to itself ([`hold_dir`]): the file it was
+/// a copy of is in the log still, and is found and kept again.
+pub fn clear_copies(root: &Path) {
+    let Ok(kept) = std::fs::read_dir(root.join(DAMAGED_DIR)) else { return };
+    for file in kept.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') && name.ends_with(".copying") {
+            if let Err(err) = std::fs::remove_file(file.path()) {
+                eprintln!("remove {}, part of a copy of a damaged file that was never finished: {err}", file.path().display());
+            }
+        }
+    }
 }
 
 /// What stops a start at a log it does not replay ([`read_back`]): damage,
@@ -1228,7 +1256,10 @@ pub struct ReadBack {
 /// it is replayed, those after the damage too, and what was left out is
 /// given back to be said and counted ([`Damage`]). A server told to stop at
 /// damage (`at.stop`, `--wal-stop-at-damage`) gets an error that says
-/// where, with nothing replayed and nothing deleted. `shape` says how the
+/// where, with nothing of the file replayed and the file as it was found:
+/// the files a start read before it are none of this function's, and were
+/// replayed, or deleted where they held no whole request, as at any
+/// start. `shape` says how the
 /// rows of a request are counted. A file without one whole frame holds
 /// nothing that can be replayed: it is deleted, and said to be. Where what
 /// it holds is damage it is kept first as any damaged file is, and is not
@@ -1236,7 +1267,7 @@ pub struct ReadBack {
 pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Result<ReadBack> {
     let go_on = || {
         format!(
-            "Nothing was deleted, and the server stops here as it was told (--wal-stop-at-damage). Started without that, it keeps the file as it is under {}, replays every request of it that can be read, and says what it left out",
+            "Nothing of this file was replayed, and it is as it was found, neither kept elsewhere nor deleted: the server stops here as it was told (--wal-stop-at-damage). The files of the log read before it were read back as at any start. Started without that, the server keeps the file as it is under {}, replays every request of it that can be read, and says what it left out",
             at.root.join(DAMAGED_DIR).display()
         )
     };
@@ -1898,7 +1929,7 @@ mod tests {
             let err = format!("{:#}", read_back(path, shape, &stopping(path)).err().expect("a start on a damaged file"));
             assert!(err.contains(&format!("the log is damaged in {}", path.display())), "{err}");
             assert!(err.contains(&format!("the {len} bytes from byte {from} are no whole request, and a whole request lies after them, at byte {}", from + len)), "{err}");
-            assert!(err.contains("Nothing was deleted") && err.contains("--wal-stop-at-damage"), "{err}");
+            assert!(err.contains("Nothing of this file was replayed, and it is as it was found") && err.contains("--wal-stop-at-damage"), "{err}");
             assert_eq!((std::fs::read(path).unwrap(), kept_files(path)), (before, kept_before), "the file is as it was");
         };
         // One byte of the second request's body is another: an
@@ -1976,7 +2007,7 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start on it"));
         assert!(err.contains(&format!("the log is damaged in {}: the request at byte {} is whole by its checksum and does not read back as a request (it does not decompress)", path.display(), fa.len())), "{err}");
-        assert!(err.contains("Nothing was deleted") && err.contains("--wal-stop-at-damage"), "{err}");
+        assert!(err.contains("Nothing of this file was replayed, and it is as it was found") && err.contains("--wal-stop-at-damage"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!dir.join(DAMAGED_DIR).exists());
         let read = read_back(&path, shape, &going_on(&path)).unwrap();
@@ -1994,6 +2025,27 @@ mod tests {
         assert_eq!((read.torn, past(&read), read.deleted), (0, no_request.len() as u64, false));
         assert!(read.damage.as_ref().unwrap().what[0].ends_with("(its rows cannot be counted)"));
         assert_eq!(read.segment.unwrap().payloads, vec![a]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn what_is_kept_of_damaged_files_is_counted_by_its_name_and_a_copy_never_finished_is_cleared() {
+        let (dir, path) = file_of("kept-count", &[&[0xffu8; 300][..]]);
+        assert_eq!(damaged_kept_bytes(&dir), 0);
+        clear_copies(&dir);
+        let read = read_back(&path, crate::batch::Shape::Otel, &going_on(&path)).unwrap();
+        let kept = read.damage.unwrap().kept.unwrap();
+        assert_eq!(damaged_kept_bytes(&dir), 300);
+        // Part of a copy that a server was stopped in the middle of, and a
+        // file somebody put there: neither is a file a start kept.
+        let (part, note) = (dir.join(DAMAGED_DIR).join(".shard-00+0000000000001-00000007.wal.copying"), dir.join(DAMAGED_DIR).join("looked-at.txt"));
+        std::fs::write(&part, [0u8; 70]).unwrap();
+        std::fs::write(&note, b"on Tuesday").unwrap();
+        assert_eq!(damaged_kept_bytes(&dir), 300);
+        // A start clears the first and leaves everything else.
+        clear_copies(&dir);
+        assert_eq!((part.exists(), note.exists(), std::fs::read(&kept).unwrap()), (false, true, vec![0xffu8; 300]));
+        assert_eq!(damaged_kept_bytes(&dir), 300);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2080,7 +2132,8 @@ mod tests {
         assert_eq!((std::fs::read(&copy).unwrap(), std::fs::read(&kept).unwrap()), (other.clone(), found.clone()));
         // A copy is known again by what it holds.
         assert_eq!(keep_damaged_as(&root, &path, false).unwrap(), copy);
-        assert_eq!(damaged_kept_bytes(&root), (found.len() + other.len() + fa.len()) as u64);
+        // What a start kept is counted, by its name: not what else is there.
+        assert_eq!(damaged_kept_bytes(&root), (found.len() + other.len()) as u64);
         // Where the file cannot be kept the start says so, and goes on
         // with what can be read.
         let blocked = std::env::temp_dir().join(format!("siglake-wal-not-kept-{}", uuid::Uuid::now_v7().simple()));
