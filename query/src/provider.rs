@@ -1101,6 +1101,7 @@ impl LogsTable {
         // Of a part of the table ([`crate::shared`]): rows are counted file
         // by file, so of the files the part owns.
         if let Some(part) = self.part(state, &loaded)? {
+            part.dealt(crate::shared::Dealt::Files);
             inside.retain(|file| part.owns(&file.key));
             cut.retain(|file| part.owns(&file.key));
         }
@@ -2458,6 +2459,11 @@ impl LogsTable {
         // and a scan that stops when it has rows enough, is told of files as
         // wholes, so it is of the files the part owns.
         let by_row_groups = part.clone().filter(|_| !count_only && enough.is_none() && newest.is_none());
+        // Which of the two it is follows this reader's settings as well as
+        // the question, so the part says it among its terms.
+        if let Some(part) = &part {
+            part.dealt(if by_row_groups.is_some() { crate::shared::Dealt::RowGroups } else { crate::shared::Dealt::Files });
+        }
         if let Some(part) = part.as_ref().filter(|_| by_row_groups.is_none()) {
             inside.retain(|file| part.owns(&file.key));
             cut.retain(|file| part.owns(&file.key));
