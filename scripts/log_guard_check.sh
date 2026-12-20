@@ -33,6 +33,12 @@
 #     hole     the bytes from the middle of the second request to the middle
 #              of the fourth are nothing, as blocks never written read: the
 #              same, and 60 rows.
+#     last     one byte of the fifth request, the last of the file, is
+#              another, with nothing whole after it: no stop of the server
+#              leaves that at the end of a file. The same, and 100 rows.
+#     alone    the file is its first request alone, and one byte of that
+#              is another: the same, with no rows, and the file is in the
+#              log no longer once it is kept.
 #
 # The line appended to /data/results/log-guard-check.jsonl has "same" true
 # when everything was as written. Its directory, /data/log-guard-<label>,
@@ -66,7 +72,7 @@ SECOND_SAID=false; grep -q "another server holds the log in $W/wal (process $FIR
 python3 "$HERE/log_guard_check.py" send "$A" 10 20 30 40 50 > "$W/send.log" 2>&1
 SENT_RC=$?
 kill -9 $FIRST; wait $FIRST 2> /dev/null
-for copy in torn nothing flipped hole; do cp -r "$W/wal" "$W/$copy"; done
+for copy in torn nothing flipped hole last alone; do cp -r "$W/wal" "$W/$copy"; done
 serve "$A" "$W/wal" > "$W/after.log" 2>&1 &
 AFTER=$!
 AFTER_READY=false; ready "$A" $AFTER && AFTER_READY=true
@@ -122,13 +128,18 @@ python3 "$HERE/log_guard_check.py" flip "$(segment "$W/flipped")" 2
 FLIPPED="$(damaged flipped)"
 python3 "$HERE/log_guard_check.py" nothing "$(segment "$W/hole")" 1 3
 HOLE="$(damaged hole)"
+python3 "$HERE/log_guard_check.py" flip "$(segment "$W/last")" 4
+LAST="$(damaged last)"
+python3 "$HERE/log_guard_check.py" cut "$(segment "$W/alone")" 1 0
+python3 "$HERE/log_guard_check.py" flip "$(segment "$W/alone")" 0
+ALONE="$(damaged alone)"
 
-python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
+python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$LAST" "$ALONE" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
 import json, sys, time
-(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, program) = sys.argv[1:]
+(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, last, alone, program) = sys.argv[1:]
 yes = lambda said: said == "true"
 num = lambda said: int(said) if said else None
-flipped, hole = json.loads(flipped), json.loads(hole)
+flipped, hole, last, alone = json.loads(flipped), json.loads(hole), json.loads(last), json.loads(alone)
 def as_written(found, rows):
     # Told to stop: ended by itself with an error (not by the check's patience), said why, left the file, kept nothing.
     # Told nothing: started with the rows that can be read, said what it left out, kept the file as it was found and
@@ -144,13 +155,13 @@ out = {
     "after_a_kill": {"started": yes(after_ready), "rows_read_back": num(after_rows)},
     "torn": {"start": torn, "rows_read_back": num(torn_rows), "said": yes(torn_said)},
     "nothing_whole": {"start": nothing, "said": yes(nothing_said), "files_left": int(nothing_left)},
-    "flipped": flipped, "hole": hole,
+    "flipped": flipped, "hole": hole, "flipped_in_the_last": last, "flipped_in_a_file_of_one": alone,
 }
 out["same"] = (out["second_server"]["exit"] not in (0, 124) and out["second_server"]["said_who_holds_it"] and out["requests_taken_beside_it"]
     and out["after_a_kill"] == {"started": True, "rows_read_back": 150}
     and out["torn"] == {"start": "ready", "rows_read_back": 100, "said": True}
     and out["nothing_whole"] == {"start": "ready", "said": True, "files_left": 0}
-    and as_written(flipped, 120) and as_written(hole, 60))
+    and as_written(flipped, 120) and as_written(hole, 60) and as_written(last, 100) and as_written(alone, 0))
 print(json.dumps(out))
 PY
 tail -n 1 "$R/log-guard-check.jsonl"
