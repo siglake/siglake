@@ -367,7 +367,11 @@ impl LetGo {
 pub(crate) struct Own {
     all: Arc<dyn MemoryPool>,
     held: AtomicUsize,
-    /// Told each time the question holds nothing.
+    /// The steps registered with this count, those that hold nothing as
+    /// well: each may yet take, with or without asking.
+    registered: AtomicUsize,
+    /// Told each time the question holds nothing, and each time no step
+    /// of it is registered.
     nothing: tokio::sync::Notify,
     gone: Arc<Gone>,
     /// The reader has let go of the question,
@@ -386,6 +390,14 @@ impl Own {
     /// What the question holds now.
     pub(crate) fn held(&self) -> usize {
         self.held.load(SeqCst)
+    }
+
+    /// Whether nothing is left of the question that this count can know
+    /// of: it holds nothing, and no step of it is registered. A step that
+    /// is registered before the first look stays so until what it holds
+    /// is back, so the two looks do not miss it between them.
+    fn nothing_left(&self) -> bool {
+        self.held() == 0 && self.registered.load(SeqCst) == 0
     }
 
     /// Whether the reader has let go of the question.
@@ -436,8 +448,8 @@ impl Own {
         }
     }
 
-    /// Wait until the question holds nothing, `within` at the most:
-    /// whether it holds nothing.
+    /// Wait until the question holds nothing and no step of it is
+    /// registered, `within` at the most: whether that is so.
     async fn back(&self, within: std::time::Duration) -> bool {
         let nothing = async {
             loop {
@@ -446,7 +458,7 @@ impl Own {
                 let told = self.nothing.notified();
                 tokio::pin!(told);
                 told.as_mut().enable();
-                if self.held() == 0 {
+                if self.nothing_left() {
                     return;
                 }
                 told.await;
@@ -480,12 +492,19 @@ impl MemoryPool for Own {
         self.all.name()
     }
 
+    /// A step that is registered may take, also without asking and also
+    /// where it holds nothing: the wait for what a question held holds
+    /// until the last of them has ended ([`Mine::back`]).
     fn register(&self, consumer: &MemoryConsumer) {
+        self.registered.fetch_add(1, SeqCst);
         self.all.register(consumer)
     }
 
     fn unregister(&self, consumer: &MemoryConsumer) {
-        self.all.unregister(consumer)
+        self.all.unregister(consumer);
+        if self.registered.fetch_sub(1, SeqCst) == 1 {
+            self.nothing.notify_waiters();
+        }
     }
 
     /// What a step takes without asking is counted, and is not refused:
@@ -657,6 +676,7 @@ impl Mine {
         let own = Arc::new(Own {
             all,
             held: AtomicUsize::new(0),
+            registered: AtomicUsize::new(0),
             nothing: tokio::sync::Notify::new(),
             gone,
             let_go: Default::default(),
@@ -691,7 +711,13 @@ impl Mine {
     /// before its asker is told so: so that the next question, which may
     /// be the same asker's and sent the moment the reply arrives, is not
     /// refused for memory the one before it is still counted to hold. A
-    /// question that holds nothing waits for nothing. No longer than
+    /// question that holds nothing, and of which no step is registered
+    /// still, waits for nothing; a step that is registered and holds
+    /// nothing may yet take, without asking as well, and is waited for
+    /// until it has ended. What is not waited for is a task that has
+    /// registered no step yet when every other has ended: what its steps
+    /// ask for is refused, and what they take without asking is counted
+    /// as on its way back ([`Gone`]). No longer than
     /// [`BACK_WITHIN`], nor past `no_later`, when the question's own time
     /// is over: the log says either. A wait that ran to its end is not
     /// begun again; one its caller let go of in the middle is gone on
@@ -716,7 +742,7 @@ impl Mine {
 
     async fn wait(&self, of: Wait, no_later: Option<tokio::time::Instant>) {
         self.own.let_go();
-        if self.own.held() == 0 || self.waited.load(Relaxed) || left() {
+        if self.own.nothing_left() || self.waited.load(Relaxed) || left() {
             return;
         }
         let now = tokio::time::Instant::now();
@@ -748,6 +774,9 @@ impl Mine {
         }
         let (waited, held) = (first.elapsed().as_secs_f64(), self.own.held() >> 20);
         match (its_time, of) {
+            // Nothing is held, and a step is there still: not counted
+            // with the questions whose memory was not back.
+            (false, _) if self.own.held() == 0 => eprintln!("{}", of.no_longer_for_steps(waited, self.own.registered.load(SeqCst))),
             (false, _) if self.own.late() => eprintln!("{}", of.no_longer(waited, held)),
             (true, Wait::Reply) => no_later_than_its_time(waited, held),
             _ => {}
@@ -773,6 +802,21 @@ impl Wait {
                 format!("a question begun again for a table that moved on waited {waited:.1} s before it began again, for the {held} MiB of memory its reading before holds still, and waits no longer: that reading's tasks have not ended")
             }
         }
+    }
+}
+
+impl Wait {
+    /// What the log says of a wait that was as long as one may be for
+    /// steps that hold nothing and have not ended.
+    fn no_longer_for_steps(self, waited: f64, steps: usize) -> String {
+        let whose = match self {
+            Wait::Reply => "the reply to a question",
+            Wait::Again => "a question begun again for a table that moved on",
+        };
+        format!("{whose} waited {waited:.1} s for {steps} steps of {} that hold no memory and may yet take some, and waits no longer: the question's tasks have not ended", match self {
+            Wait::Reply => "the question",
+            Wait::Again => "its reading before",
+        })
     }
 }
 
@@ -1232,6 +1276,46 @@ mod tests {
         own.asking.back.open();
         ending.join().expect("the step");
         assert_eq!((own.held(), all.reserved()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_waits_for_a_step_that_holds_nothing_and_may_yet_take() {
+        let (all, gone, env) = counted_over();
+        let seconds = std::time::Duration::from_secs;
+        let began = tokio::time::Instant::now();
+        // A step that holds nothing when the reader lets go: one that has
+        // handed on what it held, or has taken nothing yet. The reply
+        // waits for it.
+        let mine = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&mine, "step");
+        {
+            let mut reply = std::pin::pin!(mine.back(None));
+            assert!(futures::poll!(reply.as_mut()).is_pending(), "the reply did not wait for a step that holds nothing");
+            // It takes without asking, which no count refuses, also of a
+            // question let go of: that is not behind the reply either.
+            step.grow(200);
+            assert_eq!((mine.own().held(), all.reserved()), (200, 200));
+            assert!(futures::poll!(reply.as_mut()).is_pending());
+            // Nothing is held again, and the step is there still.
+            step.free();
+            assert!(futures::poll!(reply.as_mut()).is_pending());
+            drop(step);
+            reply.await;
+        }
+        assert_eq!((began.elapsed().as_secs(), all.reserved(), gone.waited().replies, gone.waited().not_back), (0, 0, 1, 0));
+        // A step that does not end holds no reply longer than one may be
+        // held: the wait is as long as it was, and a question that holds
+        // nothing is not counted with those whose memory was not back.
+        let mine = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&mine, "step");
+        mine.back(None).await;
+        assert_eq!((began.elapsed().as_secs(), gone.waited().replies, gone.waited().not_back), (BACK_WITHIN.as_secs(), 2, 0));
+        // Nor past the question's own time.
+        let other = Mine::of(all.clone(), &env, gone.clone());
+        let theirs = step_of(&other, "theirs");
+        other.back(Some(tokio::time::Instant::now() + seconds(2))).await;
+        assert_eq!((began.elapsed().as_secs(), gone.waited().replies, gone.waited().not_back), (BACK_WITHIN.as_secs() + 2, 3, 0));
+        drop((step, theirs));
     }
 
     #[tokio::test(start_paused = true)]
