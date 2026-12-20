@@ -551,6 +551,14 @@ impl Unanswered {
         if causes().any(|cause| cause.is::<NotFor>()) {
             return Unanswered::NotFor;
         }
+        // A step of a question the reader had let go of was refused the
+        // memory it asked for ([`held::LetGo`]). The question's asker has
+        // been told how it ended, or has gone: this is no one's answer. It
+        // is not the asker's doing, and not a question that needed more
+        // memory than there was.
+        if causes().any(|cause| cause.is::<held::LetGo>()) {
+            return Unanswered::Failed(said);
+        }
         // A task that ended without its result, as one that panicked does:
         // what it says of itself is the panic's own words, which are the
         // reader's to read and not the asker's.
@@ -651,6 +659,13 @@ pub struct Rows {
     /// The rows given so far.
     pub rows: usize,
     begun: Begun,
+    /// The question's hold on what it is counted to hold: waited for when
+    /// the reading is let go of ([`held::Mine::back`]).
+    mine: held::Mine,
+    /// Why there is no answer, kept while what the question held is waited
+    /// for: a caller that lets go of [`Rows::next`] in that wait and asks
+    /// again is told it then.
+    failed: Option<Unanswered>,
 }
 
 impl Rows {
@@ -660,6 +675,12 @@ impl Rows {
     pub async fn next(&mut self) -> Option<Result<RecordBatch, Unanswered>> {
         use futures::StreamExt;
         loop {
+            // Why there is no answer is said once what the question held
+            // has been given back: see [`held::Mine::back`].
+            if self.failed.is_some() {
+                self.given_up().await;
+                return self.failed.take().map(Err);
+            }
             let stream = self.stream.as_mut()?;
             let next = match self.until {
                 // Rows that are ready are given without the clock being
@@ -681,7 +702,8 @@ impl Rows {
                 Some(Ok(batch)) => batch,
                 Some(Err(err)) => {
                     self.stream = None;
-                    return Some(Err(Unanswered::of(err).to_its_asker(self.begun.whole)));
+                    self.failed = Some(Unanswered::of(err).to_its_asker(self.begun.whole));
+                    continue;
                 }
                 None => {
                     self.stream = None;
@@ -708,6 +730,16 @@ impl Rows {
     /// What answering took so far, as [`Answer::stats`] has it.
     pub fn stats(&self, engine: &Engine) -> Value {
         engine.stats(&self.begun)
+    }
+
+    /// Let go of the reading for an answer that will not be given, as one
+    /// is that cannot be put in the form asked for, and wait for what the
+    /// question held to be given back ([`held::Mine::back`]). Not for a
+    /// question whose time is over, which is told so at once. Once that
+    /// wait has run to its end it is not begun again, whoever asks.
+    pub async fn given_up(&mut self) {
+        self.stream = None;
+        self.mine.back(self.until.map(|(at, _)| at)).await;
     }
 }
 
@@ -813,6 +845,8 @@ pub struct Engine {
     /// What the questions under way hold together, the most they may and
     /// the most they have.
     held: Arc<held::Watched>,
+    /// The questions let go of that hold something of it still.
+    gone: Arc<held::Gone>,
     /// The room the scans have for the row groups they are reading, where
     /// it is bounded.
     scan_room: Option<Arc<parquet_io::ScanRoom>>,
@@ -828,6 +862,12 @@ pub struct Engine {
     /// asked of the reader panics as its work begins.
     #[cfg(test)]
     pub(crate) faults: std::sync::atomic::AtomicBool,
+    /// For a test of a reply that waits for what its question holds: each
+    /// question holds this many bytes from its beginning, until this long
+    /// after the reader has let go of it, as a task of it does that is
+    /// slow to end.
+    #[cfg(test)]
+    pub(crate) held_after: std::sync::Mutex<Option<(usize, Duration)>>,
 }
 
 /// What a reader makes a table with: its settings, what its tables share,
@@ -1048,7 +1088,7 @@ impl Engine {
         if options.newest_first {
             ctx.add_optimizer_rule(Arc::new(NewestFirst::over(registry.clone())));
         }
-        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default() })
+        Ok(Engine { scan_room, ctx, reads, registry, started_with, catalog: listed_in, started: Instant::now(), slices, keep_data: options.keep_data, metadata_cache_bytes: options.metadata_cache_bytes, tables_read: Default::default(), io, held, gone: Default::default(), #[cfg(test)] words_unread: Default::default(), #[cfg(test)] plan_unread: Default::default(), #[cfg(test)] faults: Default::default(), #[cfg(test)] held_after: Default::default() })
     }
 
     /// Let go of what is held of index files and footers until it is within
@@ -1573,6 +1613,19 @@ impl Engine {
         self.ctx.runtime_env().memory_pool.reserved()
     }
 
+    /// Of that, what is held still by questions the reader has let go of:
+    /// on its way back.
+    pub fn questions_memory_returning(&self) -> usize {
+        self.gone.held()
+    }
+
+    /// The waits there have been for it: replies that waited for what
+    /// their question held, and the questions that held memory still
+    /// [`held::BACK_WITHIN`] after the reader let go of them.
+    pub fn memory_waited(&self) -> held::Waited {
+        self.gone.waited()
+    }
+
     /// The most they may hold together; 0 where there is no most.
     pub fn questions_memory_limit(&self) -> usize {
         self.held.limit()
@@ -1679,13 +1732,58 @@ impl Engine {
     pub async fn run_within(&self, sql: &str, within: Within) -> Result<Answer, Unanswered> {
         #[cfg(test)]
         self.fault();
+        let until = within.time.and_then(|limit| tokio::time::Instant::now().checked_add(limit));
+        let mut mine = self.mine();
         let answer = match within.time {
             // Letting the question go ends the reading for it; what it has
             // asked of a file's index by then is answered and kept or let go.
-            Some(limit) => tokio::time::timeout(limit, self.answer(sql, &within)).await.unwrap_or(Err(Unanswered::Time(limit))),
-            None => self.answer(sql, &within).await,
+            Some(limit) => tokio::time::timeout(limit, self.answer(sql, &within, &mut mine)).await.unwrap_or(Err(Unanswered::Time(limit))),
+            None => self.answer(sql, &within, &mut mine).await,
         };
+        // A question refused or failed, for whatever reason but its time:
+        // the reading for it is let go of, and what it held is given back
+        // as its tasks end, which is not at once. Its asker is told once
+        // that is done, and no later than the question's own time: so that
+        // what is asked the moment the reply arrives is not refused for
+        // what this question held. One out of time is told so when its
+        // time is over, as it always was, and an answer is not kept from
+        // its asker: what those hold still is on its way back, and nothing
+        // waits for it ([`held::Gone`]).
+        if answer.as_ref().is_err_and(|why| !matches!(why, Unanswered::Time(_))) {
+            mine.back(until).await;
+        }
         answer.map_err(|why| why.to_its_asker(within.of_every_workspace()))
+    }
+
+    /// A question's hold on its own count of what the questions hold
+    /// together.
+    pub(crate) fn mine(&self) -> held::Mine {
+        let mine = held::Mine::of(self.held.clone(), &self.ctx.runtime_env(), self.gone.clone());
+        #[cfg(test)]
+        {
+            let held_after = *self.held_after.lock().expect("a test's memory");
+            if let Some((bytes, after)) = held_after {
+                let step = datafusion::execution::memory_pool::MemoryConsumer::new("a task that is slow to end").register(&mine.env().memory_pool);
+                step.grow(bytes);
+                let own = mine.own();
+                tokio::spawn(async move {
+                    while !own.was_let_go() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    tokio::time::sleep(after).await;
+                    drop(step);
+                });
+            }
+        }
+        mine
+    }
+
+    /// `frame`, as the question `mine` is of asked it: what is made of its
+    /// plan finds the question's count in its session ([`held::own_of`]).
+    fn of_question(frame: datafusion::dataframe::DataFrame, mine: &held::Mine) -> datafusion::dataframe::DataFrame {
+        let (mut state, plan) = frame.into_parts();
+        state.config_mut().set_extension(mine.own());
+        datafusion::dataframe::DataFrame::new(state, plan)
     }
 
     /// What a question's figures are counted from. Nothing of the files'
@@ -1732,7 +1830,7 @@ impl Engine {
         scanned
     }
 
-    async fn answer(&self, sql: &str, within: &Within) -> Result<Answer, Unanswered> {
+    async fn answer(&self, sql: &str, within: &Within, mine: &mut held::Mine) -> Result<Answer, Unanswered> {
         let (rows, may) = (within.rows, within.workspaces.as_deref());
         let mut begun = self.begin(within);
         let started = begun.started;
@@ -1741,13 +1839,15 @@ impl Engine {
         let (columns, batches, truncated) = loop {
             let mut scanned = Vec::new();
             let answer = async {
-                let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
+                let frame = Engine::of_question(self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?, mine);
                 scanned = self.scanned(frame.logical_plan());
                 let framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
+                // What the plan's steps hold is counted to the question.
+                let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
                 let planned = started.elapsed();
-                let (batches, truncated) = gathered(plan, self.ctx.task_ctx(), rows).await.map_err(Unanswered::of)?;
+                let (batches, truncated) = gathered(plan, task, rows).await.map_err(Unanswered::of)?;
                 Ok::<_, Unanswered>((columns, batches, truncated, framed, planned))
             }
             .await;
@@ -1768,6 +1868,10 @@ impl Engine {
                 break (columns, batches, truncated);
             }
             begun.again += 1;
+            // Begun again with a count of its own: the reading that is not
+            // kept is let go of, and what its tasks hold until they have
+            // ended is on its way back, not this one's.
+            *mine = self.mine();
         };
         Ok(Answer { batches, columns, truncated, stats: self.stats(&begun) })
     }
@@ -1780,17 +1884,19 @@ impl Engine {
     pub async fn rows_within(&self, sql: &str, within: Within) -> Result<Rows, Unanswered> {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let whole = within.of_every_workspace();
+        let mut mine = self.mine();
         let begin = async {
             let mut begun = self.begin(&within);
             let started = begun.started;
             self.load_named(sql).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
-            let (columns, plan) = loop {
-                let frame = self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?;
+            let (columns, plan, task) = loop {
+                let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
                 begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
+                let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
                 let plan = frame.create_physical_plan().await.map_err(Unanswered::of)?;
                 begun.planned = started.elapsed();
                 // The look for a later version of a table read for the
@@ -1802,18 +1908,29 @@ impl Engine {
                     moved |= table.settle().await.map_err(Unanswered::failed)?;
                 }
                 if !moved {
-                    break (columns, plan);
+                    break (columns, plan, task);
                 }
                 begun.again += 1;
+                // With a count of its own, as in [`Engine::answer`].
+                mine = self.mine();
             };
-            let stream = datafusion::physical_plan::execute_stream(plan, self.ctx.task_ctx()).map_err(Unanswered::of)?;
-            Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun })
+            let stream = datafusion::physical_plan::execute_stream(plan, task).map_err(Unanswered::of)?;
+            Ok((columns, stream, begun))
         };
         let begun = match until {
             Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),
             None => begin.await,
         };
-        begun.map_err(|why| why.to_its_asker(whole))
+        match begun {
+            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None }),
+            // As a question answered whole is told ([`Engine::run_within`]).
+            Err(why) => {
+                if !matches!(why, Unanswered::Time(_)) {
+                    mine.back(until.map(|(at, _)| at)).await;
+                }
+                Err(why.to_its_asker(whole))
+            }
+        }
     }
 
     /// What answering a question took, from what was counted when it began.

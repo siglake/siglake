@@ -305,6 +305,499 @@ impl MemoryPool for Watched {
     }
 }
 
+/// How long a question's reply waits at the most for what the question
+/// holds to be given back ([`Mine::back`]). What a question held is given
+/// back as the tasks that worked on it end, each when it next comes to a
+/// thread: with 29 GiB held on sixteen processors that took 0.6 to 8.4 s
+/// while a question let go of was still given memory, which it no longer
+/// is ([`Own::let_go`]). Past this the wait is given up and the reader's
+/// log says so: a task that does not end holds no reply.
+pub const BACK_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a step is told that asks for memory for a question the reader has
+/// let go of. No asker is told it: the question's asker has been told how
+/// it ended, or has gone. It is not a question that needed more memory
+/// than there was, nor one its asker asked wrongly, and is counted as
+/// neither ([`crate::Unanswered`]).
+#[derive(Debug)]
+pub(crate) struct LetGo;
+
+impl std::fmt::Display for LetGo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the reader has let go of the question, which is given no more memory")
+    }
+}
+
+impl std::error::Error for LetGo {}
+
+impl LetGo {
+    /// Whether `refused` is this, or was caused by it.
+    pub(crate) fn said(refused: &DataFusionError) -> bool {
+        std::iter::successors(Some(refused as &(dyn std::error::Error + 'static)), |cause| cause.source()).any(|cause| cause.is::<LetGo>())
+    }
+}
+
+/// What one question holds of what the questions hold together: every
+/// step of its plan asks the reader's count for room through this, which
+/// passes it on unchanged and counts it as the question's own, and so does
+/// what a table's indexes hold of its answer ([`counted`]). So the reader
+/// can tell when what a question held has been given back, which is after
+/// the question is let go of and not at once: see [`Mine::back`].
+#[derive(Debug)]
+pub(crate) struct Own {
+    all: Arc<dyn MemoryPool>,
+    held: AtomicUsize,
+    /// Told each time the question holds nothing.
+    nothing: tokio::sync::Notify,
+    gone: Arc<Gone>,
+    /// The reader has let go of the question,
+    let_go: std::sync::atomic::AtomicBool,
+    /// and keeps count of it among those it has let go of ([`Gone`]).
+    kept: std::sync::atomic::AtomicBool,
+    /// The log has said that what it holds was not back [`BACK_WITHIN`]
+    /// after it was let go of: said once.
+    said: std::sync::atomic::AtomicBool,
+}
+
+impl Own {
+    /// What the question holds now.
+    pub(crate) fn held(&self) -> usize {
+        self.held.load(Relaxed)
+    }
+
+    /// Whether the reader has let go of the question.
+    #[cfg(test)]
+    pub(crate) fn was_let_go(&self) -> bool {
+        self.let_go.load(Relaxed)
+    }
+
+    fn more(&self, bytes: usize) {
+        self.held.fetch_add(bytes, Relaxed);
+    }
+
+    fn less(&self, bytes: usize) {
+        if bytes > 0 && self.held.fetch_sub(bytes, Relaxed) == bytes {
+            self.nothing.notify_waiters();
+        }
+    }
+
+    /// The reader lets go of the question: it has been refused or has
+    /// failed, its time is over, its asker has gone, or it has been
+    /// answered. From here on it is refused whatever memory it asks for
+    /// ([`LetGo`]), so that a step still at work that takes a refusal for
+    /// its end ends where it next asks: left to themselves the steps work
+    /// on until their tasks are ended, each when it next comes to a thread
+    /// and those that feed it only after it. Not every step asks, and not
+    /// every one that is refused ends, see the reader's documents: those
+    /// end with their tasks, as they always did. And what the question
+    /// holds still is counted as on its way back ([`Gone`]).
+    pub(crate) fn let_go(self: &Arc<Self>) {
+        self.let_go_of(false)
+    }
+
+    /// The same, where whoever lets go of it knows whether `others` hold
+    /// what its plan was run with.
+    fn let_go_of(self: &Arc<Self>, others: bool) {
+        self.let_go.store(true, Relaxed);
+        // Kept count of where something is counted to it or may yet be.
+        // A step that holds memory holds this as well, and a question's
+        // own hold on it is two ([`Mine`]); a task that holds nothing yet
+        // holds what the plan is run with.
+        if (others || self.held() > 0 || Arc::strong_count(self) > 2) && !self.kept.swap(true, Relaxed) {
+            self.gone.still().push((self.clone(), tokio::time::Instant::now()));
+        }
+    }
+
+    /// Wait until the question holds nothing, `within` at the most:
+    /// whether it holds nothing.
+    async fn back(&self, within: std::time::Duration) -> bool {
+        let nothing = async {
+            loop {
+                // Listening before the look, so that what is given back
+                // between the look and the wait is not missed.
+                let told = self.nothing.notified();
+                tokio::pin!(told);
+                told.as_mut().enable();
+                if self.held() == 0 {
+                    return;
+                }
+                told.await;
+            }
+        };
+        tokio::time::timeout(within, nothing).await.is_ok()
+    }
+
+    /// Count that what the question holds was not back [`BACK_WITHIN`]
+    /// after it was let go of: whether this is the first that was seen of
+    /// it, which is when the log is told.
+    fn late(&self) -> bool {
+        let first = !self.said.swap(true, Relaxed);
+        if first {
+            self.gone.not_back.fetch_add(1, Relaxed);
+        }
+        first
+    }
+}
+
+impl std::fmt::Display for Own {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.all)
+    }
+}
+
+/// Every method a count has is passed on: none is left to what the trait
+/// does unless told.
+impl MemoryPool for Own {
+    fn name(&self) -> &str {
+        self.all.name()
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.all.register(consumer)
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.all.unregister(consumer)
+    }
+
+    /// What a step takes without asking is counted, and is not refused:
+    /// also of a question let go of.
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.all.grow(reservation, additional);
+        self.more(additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.all.shrink(reservation, shrink);
+        self.less(shrink);
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
+        if additional > 0 && self.let_go.load(Relaxed) {
+            return Err(DataFusionError::External(Box::new(LetGo)));
+        }
+        self.all.try_grow(reservation, additional)?;
+        self.more(additional);
+        Ok(())
+    }
+
+    /// Of every question's, as the steps of a plan that ask it mean it.
+    fn reserved(&self) -> usize {
+        self.all.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        self.all.memory_limit()
+    }
+}
+
+/// The questions the reader has let go of that hold something still, or
+/// may: one refused or failed, one that ran out of time, one whose asker
+/// went away, one whose answer was cut at its most rows. What they hold
+/// is on its way back, and is counted with what the questions under way
+/// hold until it is.
+#[derive(Debug, Default)]
+pub(crate) struct Gone {
+    /// Each with when it was let go of.
+    still: std::sync::Mutex<Vec<(Arc<Own>, tokio::time::Instant)>>,
+    /// The replies that waited for what their question held, and how long
+    /// they waited together.
+    replies_waited: std::sync::atomic::AtomicU64,
+    waited_nanos: std::sync::atomic::AtomicU64,
+    /// The questions that held memory still [`BACK_WITHIN`] after they
+    /// were let go of.
+    not_back: std::sync::atomic::AtomicU64,
+}
+
+/// What the reader counts of the waits for memory on its way back.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Waited {
+    /// Replies that waited for what their question held to be given back.
+    pub replies: u64,
+    /// The seconds they waited together.
+    pub seconds: f64,
+    /// Questions that held memory still [`BACK_WITHIN`] after the reader
+    /// let go of them: seen by the reply that waited so long for it, or
+    /// at a look at the questions let go of, which each question that
+    /// begins takes and each reading of what they hold.
+    pub not_back: u64,
+}
+
+impl Gone {
+    /// The questions let go of. Whoever held them when it failed left them
+    /// as they are: a question is let go of wherever it ends, and that is
+    /// not where a second failure may be made of the first.
+    fn still(&self) -> std::sync::MutexGuard<'_, Vec<(Arc<Own>, tokio::time::Instant)>> {
+        self.still.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What they hold together. A look: one that nothing else holds has no
+    /// step left to count anything to it, and is kept count of no longer;
+    /// nor is one that holds nothing [`BACK_WITHIN`] after it was let go
+    /// of. One that holds something then is said to, once.
+    pub(crate) fn held(&self) -> usize {
+        let now = tokio::time::Instant::now();
+        let (mut all, mut late) = (0, Vec::new());
+        {
+            let mut still = self.still();
+            still.retain(|(own, since)| Arc::strong_count(own) > 1 && (own.held() > 0 || now.saturating_duration_since(*since) < BACK_WITHIN));
+            for (own, since) in still.iter() {
+                let (held, since) = (own.held(), now.saturating_duration_since(*since));
+                all += held;
+                if held > 0 && since >= BACK_WITHIN && own.late() {
+                    late.push((since, held));
+                }
+            }
+        }
+        // Said once whoever lets go of a question is no longer kept from it.
+        for (since, held) in late {
+            eprintln!("a question the reader let go of {:.1} s ago holds {} MiB of memory still: its tasks have not ended", since.as_secs_f64(), held >> 20);
+        }
+        all
+    }
+
+    pub(crate) fn waited(&self) -> Waited {
+        Waited { replies: self.replies_waited.load(Relaxed), seconds: self.waited_nanos.load(Relaxed) as f64 / 1e9, not_back: self.not_back.load(Relaxed) }
+    }
+
+    /// The questions let go of that are kept count of.
+    #[cfg(test)]
+    pub(crate) fn let_go(&self) -> Vec<Arc<Own>> {
+        self.still().iter().map(|(own, _)| own.clone()).collect()
+    }
+}
+
+/// A question's hold on its own count while the reader answers it: what
+/// its plan is made and run with ([`Mine::env`], [`Mine::own`]). Let go of
+/// with the question, however that ends; what the question holds then is
+/// counted as on its way back ([`Gone`]).
+pub(crate) struct Mine {
+    own: Arc<Own>,
+    env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    /// Its reply has waited for what it holds, which is counted once,
+    waiting: std::sync::atomic::AtomicBool,
+    /// and the wait has run to its end: it is not waited for again.
+    waited: std::sync::atomic::AtomicBool,
+}
+
+impl Mine {
+    /// For a question of a reader whose questions are counted in `all`,
+    /// with the rest of `env` as it is.
+    pub(crate) fn of(all: Arc<dyn MemoryPool>, env: &datafusion::execution::runtime_env::RuntimeEnv, gone: Arc<Gone>) -> Mine {
+        // Each question that begins looks at those let go of: so they are
+        // kept count of no longer than they hold something, however seldom
+        // anyone reads what they hold.
+        gone.held();
+        let own = Arc::new(Own { all, held: AtomicUsize::new(0), nothing: tokio::sync::Notify::new(), gone, let_go: Default::default(), kept: Default::default(), said: Default::default() });
+        let env = env_of(&own, env);
+        let mine = Mine { own, env, waiting: Default::default(), waited: Default::default() };
+        // Whoever began the work this is part of says so if it lets go of
+        // it. If it has already, the question is let go of from its start.
+        if LEAVE.try_with(|leave| leave.question(&mine.own)).unwrap_or(false) {
+            mine.own.let_go();
+        }
+        mine
+    }
+
+    /// What the steps of the question's plan are run with.
+    pub(crate) fn env(&self) -> Arc<datafusion::execution::runtime_env::RuntimeEnv> {
+        self.env.clone()
+    }
+
+    /// The question's count, for what is made of its plan to find
+    /// ([`own_of`]).
+    pub(crate) fn own(&self) -> Arc<Own> {
+        self.own.clone()
+    }
+
+    /// Wait for what the question holds to be given back, once the reading
+    /// for it has been let go of because it was refused or failed, and
+    /// before its asker is told so: so that the next question, which may
+    /// be the same asker's and sent the moment the reply arrives, is not
+    /// refused for memory the one before it is still counted to hold. A
+    /// question that holds nothing waits for nothing. No longer than
+    /// [`BACK_WITHIN`], nor past `no_later`, when the question's own time
+    /// is over: the log says either. A wait that ran to its end is not
+    /// begun again; one its caller let go of in the middle is gone on
+    /// with by whoever calls next.
+    pub(crate) async fn back(&self, no_later: Option<tokio::time::Instant>) {
+        self.own.let_go();
+        if self.own.held() == 0 || self.waited.load(Relaxed) {
+            return;
+        }
+        let began = tokio::time::Instant::now();
+        let mine = no_later.map_or(BACK_WITHIN, |at| at.saturating_duration_since(began));
+        let gone = &self.own.gone;
+        // With no time left there is no wait, and none is counted.
+        let back = !mine.is_zero() && {
+            if !self.waiting.swap(true, Relaxed) {
+                gone.replies_waited.fetch_add(1, Relaxed);
+            }
+            // For as long as it was waited, however the wait ends.
+            struct Waiting<'a>(&'a Gone, tokio::time::Instant);
+            impl Drop for Waiting<'_> {
+                fn drop(&mut self) {
+                    self.0.waited_nanos.fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+                }
+            }
+            let _waiting = Waiting(gone, began);
+            self.own.back(mine.min(BACK_WITHIN)).await
+        };
+        self.waited.store(true, Relaxed);
+        if back {
+            return;
+        }
+        let (waited, held) = (began.elapsed().as_secs_f64(), self.own.held() >> 20);
+        match mine >= BACK_WITHIN {
+            true if self.own.late() => eprintln!("the reply to a question waited {waited:.1} s for the {held} MiB of memory the question holds still, and waits no longer: the question's tasks have not ended"),
+            true => {}
+            false => no_later_than_its_time(waited, held),
+        }
+    }
+}
+
+/// Say in the log, once a second at most, that a reply did not wait past
+/// its question's own time for what the question holds still.
+fn no_later_than_its_time(waited: f64, held: usize) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static UNSAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    match due(&LAST, now) {
+        true => eprintln!(
+            "the reply to a question waited {waited:.1} s for the {held} MiB of memory the question holds still, until the question's own time was over: its asker is told, and what it holds is on its way back ({} more such went unsaid before this one)",
+            UNSAID.swap(0, Relaxed)
+        ),
+        false => {
+            UNSAID.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // A task of the plan that is still to end holds what the plan was
+        // run with, and may yet take memory without asking.
+        self.own.let_go_of(Arc::strong_count(&self.env) > 1);
+    }
+}
+
+/// `env` with the count of one question in place of every question's:
+/// every other part is the reader's own.
+fn env_of(own: &Arc<Own>, env: &datafusion::execution::runtime_env::RuntimeEnv) -> Arc<datafusion::execution::runtime_env::RuntimeEnv> {
+    Arc::new(datafusion::execution::runtime_env::RuntimeEnv {
+        memory_pool: own.clone(),
+        disk_manager: env.disk_manager.clone(),
+        cache_manager: env.cache_manager.clone(),
+        object_store_registry: env.object_store_registry.clone(),
+    })
+}
+
+/// What the steps of a plan are run with when they are run while the plan
+/// is made at `state`, as the reading for a count is: counted to the
+/// question the session is of, where it is of one.
+pub(crate) fn task_of(state: &dyn datafusion::catalog::Session) -> Arc<datafusion::execution::TaskContext> {
+    let task = state.task_ctx();
+    match own_of(state.config()) {
+        Some(own) => of_question(task, own),
+        None => task,
+    }
+}
+
+/// `task`, with what is run with it counted to the question `own` is of.
+fn of_question(task: Arc<datafusion::execution::TaskContext>, own: Arc<Own>) -> Arc<datafusion::execution::TaskContext> {
+    let env = env_of(&own, &task.runtime_env());
+    // The session makes one for whoever asks, which nothing else holds.
+    // Were one held elsewhere, one like it is made: what is run with it is
+    // counted to the question either way.
+    Arc::new(match Arc::try_unwrap(task) {
+        Ok(task) => task.with_runtime(env),
+        Err(task) => datafusion::execution::TaskContext::new(
+            task.task_id(),
+            task.session_id(),
+            task.session_config().clone(),
+            task.scalar_functions().clone(),
+            task.higher_order_functions().clone(),
+            task.aggregate_functions().clone(),
+            task.window_functions().clone(),
+            env,
+        ),
+    })
+}
+
+/// The count of the question `config` is of, where it is of one: what is
+/// made of a question's plan is given the question's session, and finds
+/// there whose it is.
+pub(crate) fn own_of(config: &datafusion::execution::config::SessionConfig) -> Option<Arc<Own>> {
+    config.get_extension::<Own>()
+}
+
+tokio::task_local! {
+    /// The count of the question the task works for: see [`counted`].
+    static OWN: Arc<Own>;
+    /// The question the work begun for a request is for: see [`leaving`].
+    static LEAVE: Arc<Leave>;
+}
+
+/// `work`, with the room it asks of a table's indexes counted to the
+/// question `own` is of ([`room_of`]). Where the work is given a task of its
+/// own, that is where this is said.
+pub(crate) async fn counted<T>(own: Option<Arc<Own>>, work: impl std::future::Future<Output = T>) -> T {
+    match own {
+        Some(own) => OWN.scope(own, work).await,
+        None => work.await,
+    }
+}
+
+/// Where room is asked for by a table whose own count is `table`: the
+/// count of the question this task works for, where it works for one.
+pub(crate) fn room_of(table: &Arc<dyn MemoryPool>) -> Arc<dyn MemoryPool> {
+    OWN.try_with(|own| own.clone() as Arc<dyn MemoryPool>).unwrap_or_else(|_| table.clone())
+}
+
+/// The question that work begun for a request is for, known to whoever
+/// began the work: so that the question is let go of the moment the work
+/// is, as when its asker goes away, and not when the task it is on next
+/// comes to a thread to be ended.
+#[derive(Debug, Default)]
+pub(crate) struct Leave {
+    question: std::sync::Mutex<std::sync::Weak<Own>>,
+    /// The work has been let go of.
+    gone: std::sync::atomic::AtomicBool,
+}
+
+impl Leave {
+    /// The work is let go of, and its question with it: the one it is for
+    /// now, and any it begins after this.
+    pub(crate) fn gone(&self) {
+        // Said before the question is looked for: one that begins in this
+        // moment has either put itself here by then, or finds this said.
+        self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        let own = self.question.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade();
+        if let Some(own) = own {
+            own.let_go();
+        }
+    }
+
+    /// The work is for the question `own` is of from here on: whether the
+    /// work has been let go of already.
+    fn question(&self, own: &Arc<Own>) -> bool {
+        *self.question.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(own);
+        self.gone.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// `work`, whose question `leave` is told of when it has one ([`Mine::of`]).
+pub(crate) async fn leaving<T>(leave: Arc<Leave>, work: impl std::future::Future<Output = T>) -> T {
+    LEAVE.scope(leave, work).await
+}
+
+/// Whether whoever began the work this task is part of has let go of it:
+/// what its question yields after that is no one's answer, and how it
+/// ended is not counted from it.
+pub(crate) fn left() -> bool {
+    LEAVE.try_with(|leave| leave.gone.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +876,284 @@ mod tests {
         assert!(names_others(&listed) && listed.contains("payroll"), "{listed}");
     }
 
+    /// A reader's count with a most of 1000 bytes, those of its questions
+    /// it has let go of, and what a question is made with over them.
+    fn counted_over() -> (Arc<Watched>, Arc<Gone>, datafusion::execution::runtime_env::RuntimeEnv) {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        (Arc::new(Watched::over(Arc::new(GreedyMemoryPool::new(1000)))), Arc::default(), datafusion::execution::runtime_env::RuntimeEnv::default())
+    }
+
+    /// A step of the question `mine` is of: what it holds is counted to it.
+    fn step_of(mine: &Mine, name: &str) -> MemoryReservation {
+        MemoryConsumer::new(name).register(&mine.env().memory_pool)
+    }
+
+    #[test]
+    fn what_a_question_holds_is_counted_as_its_own_and_with_every_questions() {
+        let (all, gone, env) = counted_over();
+        let (one, other) = (Mine::of(all.clone(), &env, gone.clone()), Mine::of(all.clone(), &env, gone.clone()));
+        let (step, theirs) = (step_of(&one, "step"), step_of(&other, "theirs"));
+        step.try_grow(300).expect("within the most");
+        theirs.try_grow(600).expect("within the most");
+        assert_eq!((one.own().held(), other.own().held(), all.reserved(), one.env().memory_pool.reserved()), (300, 600, 900, 900));
+        // Refused as the reader's count refuses, in its words, and nothing more is counted for it.
+        let refused = step.try_grow(200).expect_err("more than the most was given");
+        assert!(matches!(refused, DataFusionError::ResourcesExhausted(_)) && !LetGo::said(&refused), "{refused}");
+        let refused = refused.to_string();
+        assert!(refused.contains("200 more bytes of memory were asked for step, which holds 0 MiB") && refused.contains("they may hold 0 MiB and hold 0 MiB"), "{refused}");
+        assert_eq!((one.own().held(), all.reserved()), (300, 900));
+        step.shrink(100);
+        step.grow(50);
+        assert_eq!((one.own().held(), other.own().held(), all.reserved(), all.peak(), gone.held()), (250, 600, 850, 900, 0));
+        // Let go of, a question is refused what it asks for, as that and not as one for which there was no room,
+        // and what it holds is on its way back until its steps have ended.
+        drop(one);
+        assert_eq!((gone.held(), all.reserved()), (250, 850));
+        let refused = step.try_grow(1).expect_err("a question let go of was given more");
+        assert!(LetGo::said(&refused) && !matches!(refused.find_root(), DataFusionError::ResourcesExhausted(_) | DataFusionError::Execution(_)), "{refused}");
+        assert!(LetGo::said(&refused.context("a step")) && !LetGo::said(&DataFusionError::Execution("another".into())));
+        step.try_grow(0).expect("nothing was asked for");
+        // What a step takes without asking is counted still: it is not refused.
+        step.grow(30);
+        assert_eq!((gone.held(), all.reserved()), (280, 880));
+        theirs.try_grow(100).expect("within the most");
+        drop(step);
+        assert_eq!((gone.held(), all.reserved()), (0, 700));
+        // One that holds nothing when it is let go of, and that nothing else holds, is not kept count of.
+        drop(theirs);
+        drop(other);
+        assert_eq!((gone.held(), all.reserved(), gone.let_go().len()), (0, 0, 0));
+        assert_eq!(gone.waited(), Waited { replies: 0, seconds: 0.0, not_back: 0 });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_waits_for_what_its_question_holds_and_no_longer_than_it_may() {
+        let (all, gone, env) = counted_over();
+        let seconds = std::time::Duration::from_secs;
+        let began = tokio::time::Instant::now();
+        // Nothing held: nothing waited for.
+        Mine::of(all.clone(), &env, gone.clone()).back(None).await;
+        assert_eq!((began.elapsed(), gone.waited().replies), (seconds(0), 0));
+        // Held by a task that ends three seconds on, as the tasks of a question let go of end after it.
+        let first = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&first, "step");
+        step.try_grow(600).expect("within the most");
+        let ending = tokio::spawn(async move {
+            tokio::time::sleep(seconds(3)).await;
+            drop(step);
+        });
+        first.back(None).await;
+        ending.await.unwrap();
+        let waited = gone.waited();
+        assert_eq!((began.elapsed().as_secs(), first.own().held(), all.reserved(), waited.replies, waited.not_back), (3, 0, 0, 1, 0));
+        assert!((waited.seconds - 3.0).abs() < 0.1, "{waited:?}");
+        drop(first);
+        // No longer than the question's own time, which is not a question that holds memory too long.
+        let timed = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&timed, "timed");
+        step.try_grow(400).expect("within the most");
+        let began = tokio::time::Instant::now();
+        timed.back(Some(began + seconds(2))).await;
+        assert_eq!((began.elapsed().as_secs(), gone.waited().replies, gone.waited().not_back, gone.held()), (2, 2, 0, 400));
+        // And not twice for the same question.
+        timed.back(None).await;
+        assert_eq!((began.elapsed().as_secs(), gone.waited().replies), (2, 2));
+        drop((timed, step));
+        // A question whose time is over already has no wait, and none is counted.
+        let over = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&over, "over");
+        step.try_grow(200).expect("within the most");
+        let began = tokio::time::Instant::now();
+        over.back(Some(began)).await;
+        let waited = gone.waited();
+        assert_eq!((began.elapsed(), waited.replies, waited.not_back, gone.held()), (seconds(0), 2, 0, 200));
+        assert!((waited.seconds - 5.0).abs() < 0.1, "{waited:?}");
+        drop((over, step));
+        // A wait let go of in the middle is gone on with by whoever asks next: one reply's wait, for as long as both were.
+        let twice = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&twice, "twice");
+        step.try_grow(300).expect("within the most");
+        let began = tokio::time::Instant::now();
+        assert!(tokio::time::timeout(seconds(1), twice.back(None)).await.is_err());
+        assert_eq!((gone.waited().replies, twice.own().held()), (3, 300));
+        let ending = tokio::spawn(async move {
+            tokio::time::sleep(seconds(4)).await;
+            drop(step);
+        });
+        twice.back(None).await;
+        ending.await.unwrap();
+        let waited = gone.waited();
+        assert_eq!((began.elapsed().as_secs(), waited.replies, waited.not_back, twice.own().held()), (5, 3, 0, 0));
+        assert!((waited.seconds - 10.0).abs() < 0.1, "{waited:?}");
+        drop(twice);
+        // Held by what does not end: as long as a reply waits, and the wait is given up and said to be, once.
+        let stuck = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&stuck, "stuck");
+        step.try_grow(100).expect("within the most");
+        let began = tokio::time::Instant::now();
+        stuck.back(None).await;
+        assert_eq!((began.elapsed().as_secs(), gone.waited().replies, gone.waited().not_back), (BACK_WITHIN.as_secs(), 4, 1));
+        // What it holds still is counted as on its way back until it is given back, and is not said again by a look.
+        tokio::time::sleep(seconds(60)).await;
+        assert_eq!((gone.held(), all.reserved(), gone.waited().not_back), (100, 100, 1));
+        drop((stuck, step));
+        assert_eq!((gone.held(), all.reserved(), gone.waited().not_back), (0, 0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_question_let_go_of_holds_too_long_is_said_once_by_whoever_looks() {
+        let (all, gone, env) = counted_over();
+        let seconds = std::time::Duration::from_secs;
+        // Let go of with no reply that waits, as one out of time is, and held by tasks that do not end.
+        let timed = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&timed, "timed");
+        step.try_grow(300).expect("within the most");
+        drop(timed);
+        tokio::time::sleep(BACK_WITHIN - seconds(1)).await;
+        assert_eq!((gone.held(), gone.waited().not_back), (300, 0));
+        tokio::time::sleep(seconds(1)).await;
+        assert_eq!((gone.held(), gone.waited().not_back), (300, 1));
+        assert_eq!((gone.held(), gone.waited().not_back), (300, 1));
+        // A question that begins looks too.
+        let gone_from = Mine::of(all.clone(), &env, gone.clone());
+        let theirs = step_of(&gone_from, "theirs");
+        theirs.try_grow(200).expect("within the most");
+        drop(gone_from);
+        tokio::time::sleep(BACK_WITHIN + seconds(5)).await;
+        assert_eq!(gone.waited().not_back, 1);
+        let begins = Mine::of(all.clone(), &env, gone.clone());
+        assert_eq!((gone.waited().not_back, gone.let_go().len()), (2, 2));
+        // Given back at last, they are kept count of no longer; nor is one that holds nothing so long after.
+        let held = begins.own();
+        drop((step, theirs, begins));
+        assert_eq!((gone.held(), gone.let_go().len(), all.reserved()), (0, 1, 0));
+        tokio::time::sleep(BACK_WITHIN).await;
+        assert_eq!((gone.held(), gone.let_go().len(), held.held()), (0, 0, 0));
+        assert_eq!(gone.waited(), Waited { replies: 0, seconds: 0.0, not_back: 2 });
+    }
+
+    #[tokio::test]
+    async fn what_a_tables_indexes_hold_is_counted_to_the_question_the_task_works_for() {
+        let (all, gone, env) = counted_over();
+        let table: Arc<dyn MemoryPool> = all.clone();
+        let mine = Mine::of(all.clone(), &env, gone);
+        // On a task of no question: the table's own count.
+        let room = MemoryConsumer::new("index").register(&room_of(&table));
+        room.try_grow(100).expect("within the most");
+        assert_eq!((mine.own().held(), all.reserved()), (0, 100));
+        // On one that works for a question, a task of its own among them.
+        let asked = tokio::spawn(counted(Some(mine.own()), {
+            let table = table.clone();
+            async move {
+                let room = MemoryConsumer::new("index").register(&room_of(&table));
+                room.try_grow(200).map(|()| room)
+            }
+        }));
+        let theirs = asked.await.unwrap().expect("within the most");
+        assert_eq!((mine.own().held(), all.reserved()), (200, 300));
+        let none = counted(None, async { MemoryConsumer::new("index").register(&room_of(&table)) }).await;
+        none.try_grow(50).expect("within the most");
+        assert_eq!((mine.own().held(), all.reserved()), (200, 350));
+        drop((room, theirs, none));
+        assert_eq!((mine.own().held(), all.reserved()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn what_is_run_while_a_plan_is_made_is_counted_to_the_question_the_session_is_of() {
+        use datafusion::execution::runtime_env::RuntimeEnv;
+        use datafusion::execution::session_state::SessionStateBuilder;
+        let (all, gone, env) = counted_over();
+        let mine = Mine::of(all.clone(), &env, gone);
+        // The reader's own: every question's count, and no one question's.
+        let readers = Arc::new(RuntimeEnv { memory_pool: all.clone(), disk_manager: env.disk_manager.clone(), cache_manager: env.cache_manager.clone(), object_store_registry: env.object_store_registry.clone() });
+        let mut config = datafusion::execution::config::SessionConfig::new();
+        config.set_extension(mine.own());
+        let state = SessionStateBuilder::new().with_config(config).with_runtime_env(readers.clone()).build();
+        // What the session makes for whoever asks is held by no one else, and is given the question's count.
+        let task = task_of(&state);
+        let step = MemoryConsumer::new("a count").register(task.memory_pool());
+        step.try_grow(300).expect("within the most");
+        assert_eq!((mine.own().held(), all.reserved()), (300, 300));
+        // One that is held elsewhere as well is not handed on as it is.
+        let held = state.task_ctx();
+        let task = of_question(held.clone(), mine.own());
+        assert!(!Arc::ptr_eq(&task, &held) && task.session_id() == held.session_id());
+        let other = MemoryConsumer::new("another count").register(task.memory_pool());
+        other.try_grow(200).expect("within the most");
+        assert_eq!((mine.own().held(), all.reserved()), (500, 500));
+        // A session of no question: the reader's own.
+        let state = SessionStateBuilder::new().with_runtime_env(readers).build();
+        let unowned = MemoryConsumer::new("no question's").register(task_of(&state).memory_pool());
+        unowned.try_grow(100).expect("within the most");
+        assert_eq!((mine.own().held(), all.reserved()), (500, 600));
+        drop((step, other, unowned));
+        assert_eq!((mine.own().held(), all.reserved()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn work_let_go_of_lets_go_of_its_question_at_once() {
+        let (all, gone, env) = counted_over();
+        let leave = Arc::<Leave>::default();
+        assert!(!left());
+        let (mine, step) = leaving(leave.clone(), async {
+            let mine = Mine::of(all.clone(), &env, gone.clone());
+            let step = step_of(&mine, "step");
+            step.try_grow(600).expect("within the most");
+            assert!(!left());
+            (mine, step)
+        })
+        .await;
+        // Under way: what it holds is not on its way back.
+        step.try_grow(100).expect("within the most");
+        assert_eq!((gone.held(), all.reserved()), (0, 700));
+        // Its asker gone: the question is given no more from then, before the task it is on has been ended.
+        leave.gone();
+        assert!(step.try_grow(1).is_err_and(|refused| LetGo::said(&refused)));
+        assert_eq!((gone.held(), all.reserved()), (700, 700));
+        // A question begun for the same work after that, as one begun again for a table that had moved on,
+        // is let go of from its start; and the work can tell that it has been let go of.
+        let (again, more) = leaving(leave.clone(), async {
+            let again = Mine::of(all.clone(), &env, gone.clone());
+            let more = step_of(&again, "more");
+            assert!(left());
+            (again, more)
+        })
+        .await;
+        assert!(more.try_grow(1).is_err_and(|refused| LetGo::said(&refused)));
+        more.grow(50);
+        drop(again);
+        assert_eq!((gone.held(), all.reserved()), (750, 750));
+        drop((mine, step, more));
+        leave.gone();
+        assert_eq!((gone.held(), all.reserved()), (0, 0));
+        // Work of no request has no one to let go of it.
+        assert!(!left());
+    }
+
+    #[test]
+    fn a_question_is_let_go_of_where_whoever_held_those_let_go_of_failed() {
+        let (all, gone, env) = counted_over();
+        // A failure with the questions let go of in hand, and one with a request's question.
+        let (failing, leave) = (gone.clone(), Arc::<Leave>::default());
+        let leaving = leave.clone();
+        let failed = std::thread::spawn(move || {
+            let (_still, _question) = (failing.still.lock().unwrap(), leaving.question.lock().unwrap());
+            panic!("a failure made for a test");
+        });
+        assert!(failed.join().is_err() && gone.still.is_poisoned() && leave.question.is_poisoned());
+        // A question is let go of all the same, wherever that is: where it ends, and where its asker goes.
+        let mine = Mine::of(all.clone(), &env, gone.clone());
+        let step = step_of(&mine, "step");
+        step.try_grow(100).expect("within the most");
+        assert!(!leave.question(&mine.own()));
+        leave.gone();
+        assert!(step.try_grow(1).is_err_and(|refused| LetGo::said(&refused)));
+        drop(mine);
+        assert_eq!((gone.held(), gone.let_go().len()), (100, 1));
+        drop(step);
+        assert_eq!((gone.held(), gone.let_go().len(), all.reserved()), (0, 0, 0));
+    }
+
     #[test]
     fn refusals_are_logged_once_a_second_at_most() {
         let last = std::sync::atomic::AtomicU64::new(0);
@@ -430,6 +1201,46 @@ mod tests {
         HELD.store(u64::MAX, Relaxed);
         let unwatched: Arc<dyn MemoryPool> = Arc::new(Watched::over(Arc::new(GreedyMemoryPool::new(1000))));
         MemoryConsumer::new("other").register(&unwatched).try_grow(300).expect("within the most");
+    }
+
+    #[test]
+    fn past_the_mark_the_next_question_is_refused_too_for_as_long_as_the_process_holds_what_it_does() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn held() -> u64 {
+            HELD.load(Relaxed)
+        }
+        let watched = Arc::new(Watched::watching(Arc::new(GreedyMemoryPool::new(1000)), 5000, held));
+        let (gone, env) = (Arc::<Gone>::default(), datafusion::execution::runtime_env::RuntimeEnv::default());
+        // A question is given what it may hold while the process holds less than the mark,
+        HELD.store(4000, Relaxed);
+        let first = Mine::of(watched.clone(), &env, gone.clone());
+        let step = step_of(&first, "first");
+        step.try_grow(600).expect("within the most");
+        // is refused once the process holds more, and gives back what it held: counted, that is back at once.
+        HELD.store(6000, Relaxed);
+        std::thread::sleep(Memory::EVERY * 2);
+        assert!(step.try_grow(100).is_err());
+        drop((step, first));
+        assert_eq!((watched.reserved(), gone.held(), watched.full()), (0, 0, (5000, 1)));
+        // What the process holds is not what is counted: it is the allocator's to give back to the machine, and
+        // the mark goes by it. While it is more than the mark, a question that holds nothing is refused the
+        // first thing it asks for, with nothing held by any question; and so is every one after it.
+        for refusals in 2..5 {
+            let next = Mine::of(watched.clone(), &env, gone.clone());
+            let step = step_of(&next, "next");
+            let refused = step.try_grow(1).expect_err("more was given past the mark");
+            assert!(matches!(refused, DataFusionError::ResourcesExhausted(_)) && !LetGo::said(&refused), "{refused}");
+            assert!(refused.to_string().contains("asked for next, which holds 0 MiB, and no question is given more while the reader holds what it does"), "{refused}");
+            assert_eq!((watched.reserved(), next.own().held(), watched.full()), (0, 0, (5000, refusals)));
+        }
+        // Until the process holds no more than the mark, as the reading says a hundredth of a second on.
+        HELD.store(5000, Relaxed);
+        std::thread::sleep(Memory::EVERY * 2);
+        let next = Mine::of(watched.clone(), &env, gone.clone());
+        let step = step_of(&next, "next");
+        step.try_grow(600).expect("within the most");
+        assert_eq!((watched.reserved(), next.own().held(), watched.full(), gone.waited()), (600, 600, (5000, 4), Waited { replies: 0, seconds: 0.0, not_back: 0 }));
     }
 
     #[test]

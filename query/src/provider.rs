@@ -133,6 +133,8 @@ fn df(err: anyhow::Error) -> DataFusionError {
         // under way left no room: the question is given up as one that
         // would hold too much is.
         false if err.chain().any(|cause| cause.is::<crate::held::NoRoom>()) => DataFusionError::ResourcesExhausted(format!("{err:#}")),
+        // And an index asked for a question the reader has let go of.
+        false if err.chain().any(|cause| cause.is::<crate::held::LetGo>()) => DataFusionError::External(Box::new(crate::held::LetGo)),
         false => DataFusionError::External(err.into()),
     }
 }
@@ -878,7 +880,7 @@ impl LogsTable {
     /// so how much of each file would be read for its times, and the
     /// indexes are asked when that is likely to save more than the round
     /// costs, see [`ByMinute::saves`].
-    async fn by_minute(&self, time: TimeRange, mut inside: Vec<(File, Option<Matched>)>, cut: Vec<(File, Option<Matched>)>, count_only: bool) -> Result<(Vec<(File, Option<Matched>)>, Vec<(File, Option<Matched>)>)> {
+    async fn by_minute(&self, own: Option<Arc<crate::held::Own>>, time: TimeRange, mut inside: Vec<(File, Option<Matched>)>, cut: Vec<(File, Option<Matched>)>, count_only: bool) -> Result<(Vec<(File, Option<Matched>)>, Vec<(File, Option<Matched>)>)> {
         let mut kept: Vec<(File, Option<Matched>)> = Vec::with_capacity(cut.len());
         let mut wanted: Vec<(File, Option<Bitmap>, ByMinute)> = Vec::new();
         for (file, matched) in cut {
@@ -944,10 +946,10 @@ impl LogsTable {
         }
         let answers = in_order(
             futures::stream::iter(asks.into_iter().map(|(i, edge, node, need_rows)| {
-                let (indexes, store, index, name) = (self.indexes.clone(), self.store.store.clone(), asked[i].0.index.clone(), asked[i].0.key.clone());
+                let (indexes, store, index, name, own) = (self.indexes.clone(), self.store.store.clone(), asked[i].0.index.clone(), asked[i].0.key.clone(), own.clone());
                 async move {
                     let (key, size) = index.with_context(|| format!("{name} has no index file")).map_err(df)?;
-                    let matched = tokio::spawn(async move { indexes.ask(store.as_ref(), &key, size, &node, need_rows).await })
+                    let matched = tokio::spawn(crate::held::counted(own, async move { indexes.ask(store.as_ref(), &key, size, &node, need_rows).await }))
                         .await
                         .map_err(|e| DataFusionError::External(Box::new(e)))?
                         .map_err(df)?;
@@ -1137,10 +1139,12 @@ impl LogsTable {
             };
             Ok::<_, DataFusionError>((tallied, over))
         };
+        // What the indexes hold of their answers is counted to the question the plan is made for.
+        let own = crate::held::own_of(state.config());
         let count_inside = |files: Vec<File>, over: Option<Arc<Overlays>>, tallied: Option<Arc<Tallied>>| {
-            let (question, this) = (&question, self);
+            let (question, this, own) = (&question, self, &own);
             in_order(futures::stream::iter(files.into_iter().map(move |file| {
-            let (question, indexes, store, columns, over, tallied) = (question.clone(), this.indexes.clone(), this.store.store.clone(), columns.to_vec(), over.clone(), tallied.clone());
+            let (question, indexes, store, columns, over, tallied, own) = (question.clone(), this.indexes.clone(), this.store.store.clone(), columns.to_vec(), over.clone(), tallied.clone(), own.clone());
             async move {
                 let Some((key, size)) = file.index.clone() else {
                     // Every row of a file without an index can still be read.
@@ -1154,16 +1158,16 @@ impl LogsTable {
                     return Ok((file, Matched::Count(rows), Some(counts)));
                 }
                 let through = over.and_then(|over| over.of(&key));
-                let (matched, counts) = tokio::spawn(async move { indexes.count_by_over(store.as_ref(), &key, size, &question, &columns, through.as_deref()).await }).await.map_err(spawned)?.map_err(df)?;
+                let (matched, counts) = tokio::spawn(crate::held::counted(own, async move { indexes.count_by_over(store.as_ref(), &key, size, &question, &columns, through.as_deref()).await })).await.map_err(spawned)?.map_err(df)?;
                 Ok::<_, DataFusionError>((file, matched, counts))
             }
             })), lookups)
         };
         // One the range cuts through, for the rows the question chooses.
         let ask_cut = |files: Vec<File>, over: Option<Arc<Overlays>>| {
-            let (question, this) = (&question, self);
+            let (question, this, own) = (&question, self, &own);
             in_order(futures::stream::iter(files.into_iter().map(move |file| {
-            let (question, indexes, store, over) = (question.clone(), this.indexes.clone(), this.store.store.clone(), over.clone());
+            let (question, indexes, store, over, own) = (question.clone(), this.indexes.clone(), this.store.store.clone(), over.clone(), own.clone());
             async move {
                 if *question == Node::True {
                     let rows = file.rows;
@@ -1171,7 +1175,7 @@ impl LogsTable {
                 }
                 let (key, size) = file.index.clone().ok_or_else(|| no_index(&file))?;
                 let through = over.and_then(|over| over.of(&key));
-                let matched = tokio::spawn(async move { indexes.ask_over(store.as_ref(), &key, size, &question, true, through.as_deref()).await }).await.map_err(spawned)?.map_err(df)?;
+                let matched = tokio::spawn(crate::held::counted(own, async move { indexes.ask_over(store.as_ref(), &key, size, &question, true, through.as_deref()).await })).await.map_err(spawned)?.map_err(df)?;
                 Ok::<_, DataFusionError>((file, matched))
             }
             })), lookups)
@@ -1221,9 +1225,11 @@ impl LogsTable {
             // sixteen processors: two a processor loses least either way.
             let streams = datafusion::physical_plan::ExecutionPlanProperties::output_partitioning(&plan).partition_count();
             let tasks = (2 * state.config().target_partitions()).clamp(1, streams.max(1));
+            // What the reading holds is counted to the question the plan is made for.
+            let task = crate::held::task_of(state);
             let mut dealt: Vec<Vec<SendableRecordBatchStream>> = (0..tasks).map(|_| Vec::new()).collect();
             for partition in 0..streams {
-                dealt[partition % tasks].push(plan.execute(partition, state.task_ctx())?);
+                dealt[partition % tasks].push(plan.execute(partition, task.clone())?);
             }
             let mut counting = tokio::task::JoinSet::new();
             for streams in dealt {
@@ -2502,7 +2508,7 @@ impl LogsTable {
             Ok::<_, DataFusionError>((tallied, over))
         };
         let ask_with = |files: Vec<File>, need_rows: bool, over: Option<Arc<Overlays>>, tallied: Option<Arc<Tallied>>| {
-            let (question, indexes, store) = (question.clone(), self.indexes.clone(), self.store.store.clone());
+            let (question, indexes, store, own) = (question.clone(), self.indexes.clone(), self.store.store.clone(), crate::held::own_of(state.config()));
             let lookups = self.options.lookups.max(1);
             if question.is_some() {
                 asked_files.fetch_add(files.len() as u64, Relaxed);
@@ -2519,7 +2525,7 @@ impl LogsTable {
                     return Ok::<_, DataFusionError>(files.into_iter().map(|f| (f, None)).collect::<Vec<(File, Option<Matched>)>>());
                 };
                 in_order(futures::stream::iter(files.into_iter().map(|file| {
-                    let (question, indexes, store, over, tallied) = (question.clone(), indexes.clone(), store.clone(), over.clone(), tallied.clone());
+                    let (question, indexes, store, over, tallied, own) = (question.clone(), indexes.clone(), store.clone(), over.clone(), tallied.clone(), own.clone());
                     async move {
                         let (key, size) = file.index.clone().with_context(|| format!("{} has no index file: the table was written without --index seg2", file.key)).map_err(df)?;
                         if !need_rows {
@@ -2528,7 +2534,7 @@ impl LogsTable {
                             }
                         }
                         let through = over.and_then(|over| over.of(&key));
-                        let matched = tokio::spawn(async move { indexes.ask_over(store.as_ref(), &key, size, &question, need_rows, through.as_deref()).await })
+                        let matched = tokio::spawn(crate::held::counted(own, async move { indexes.ask_over(store.as_ref(), &key, size, &question, need_rows, through.as_deref()).await }))
                             .await
                             .map_err(|e| DataFusionError::External(Box::new(e)))?
                             .map_err(df)?;
@@ -2615,7 +2621,7 @@ impl LogsTable {
         // the first rows it finds: that one stops reading as soon as it has
         // them, and rows picked out by the minute are further apart.
         let (inside, cut) = if self.options.minute_ranges && loaded.indexed.minutes && keyed.is_none() && attributes.is_empty() && !cut.is_empty() && enough.is_none() {
-            self.by_minute(time, inside, cut, count_only).await?
+            self.by_minute(crate::held::own_of(state.config()), time, inside, cut, count_only).await?
         } else {
             (inside, cut)
         };
@@ -3877,6 +3883,74 @@ mod tests {
             let (kind, held, _) = join(&plan).unwrap();
             assert!(kind.contains("mode=CollectLeft") && reads(&held) == ["few0"], "{}", words(&plan));
             assert!(matches!(engine.run_within(&joined, Within::default()).await, Err(Unanswered::Memory(_))), "{joined}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// What a question's plan holds is counted to the question itself
+        /// as it is to every question's together: by the steps of its
+        /// plan, by a file's index for the rows it chose, and by what is
+        /// run with the session the plan is made in. The reader goes by
+        /// the question's own count when it waits for what a question held
+        /// ([`crate::held::Mine::back`]): a plan that counted past it would
+        /// be waited for by no reply.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn what_a_questions_plan_holds_is_counted_to_the_question() {
+            use datafusion::execution::memory_pool::MemoryConsumer;
+            use std::time::Duration;
+            let dir = std::env::temp_dir().join(format!("siglake-sides-own-{}", std::process::id()));
+            let engine = reader(&dir, Options::default()).await;
+            // What the question holds and what every question holds, once
+            // they are the same twice over: the tasks of a plan whose rows
+            // are not taken come to rest.
+            async fn at_rest(engine: &Engine, rows: &crate::Rows) -> (usize, usize) {
+                let (began, mut last) = (Instant::now(), (usize::MAX, usize::MAX));
+                loop {
+                    let now = (rows.mine.own().held(), engine.questions_memory());
+                    if (now == last && now.0 == now.1 && now.0 > 0) || began.elapsed() > Duration::from_secs(10) {
+                        return now;
+                    }
+                    last = now;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            // The steps of a plan: groups held while the first of them are given.
+            let sql = "select value % 200000 as k, count(*) as n from generate_series(1, 1000000) group by 1";
+            let mut rows = engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why:?}"));
+            assert!(rows.next().await.is_some_and(|batch| batch.is_ok_and(|batch| batch.num_rows() > 0)), "{sql}");
+            let (own, all) = at_rest(&engine, &rows).await;
+            assert!(own > 0 && own == all, "{sql}: the question holds {own} bytes of the {all} that questions hold");
+            // Let go of, it holds what its tasks hold until they have ended, and then nothing.
+            let own = rows.mine.own();
+            drop(rows);
+            let ended = Instant::now();
+            while (own.held() > 0 || engine.questions_memory() > 0) && ended.elapsed() < Duration::from_secs(10) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!((own.held(), engine.questions_memory(), engine.questions_memory_returning()), (0, 0, 0), "{sql}");
+            // The rows a file's index chooses: their room is asked of the
+            // question's count too, on the tasks the lookups are given, and
+            // is given back once the rows to read are known. So a question
+            // the reader has let go of is refused it there, as that and not
+            // as one for which there was no room; one it has not let go of
+            // is given it.
+            let chosen = "select body from many where word_terms(body, '000042')";
+            let leave = Arc::<crate::held::Leave>::default();
+            leave.gone();
+            let refused = crate::held::leaving(leave, engine.rows_within(chosen, Within::default())).await;
+            assert!(matches!(&refused, Err(Unanswered::Failed(said)) if format!("{said:#}").contains("the reader has let go of the question")), "{:?}", refused.map(|_| ()));
+            assert_eq!(self::rows(&engine, chosen).await.len(), 1);
+            assert_eq!((engine.questions_memory(), engine.questions_memory_returning()), (0, 0));
+            // What is run while a plan is made is run with the session the
+            // plan is made in, which is the question's.
+            let mine = engine.mine();
+            let frame = Engine::of_question(engine.asked("select service_name, count(*) from many group by 1", None).await.unwrap(), &mine);
+            let (state, _) = frame.into_parts();
+            let task = crate::held::task_of(&state);
+            let step = MemoryConsumer::new("a count").register(task.memory_pool());
+            step.try_grow(4096).expect("no most");
+            assert_eq!((mine.own().held(), engine.questions_memory()), (4096, 4096));
+            drop(step);
+            assert_eq!((mine.own().held(), engine.questions_memory()), (0, 0));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

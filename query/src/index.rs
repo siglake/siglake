@@ -593,11 +593,17 @@ impl Indexes {
     }
 
     /// Room for `bytes` among what the questions hold, where that is
-    /// counted.
+    /// counted: to the question this is asked for, where the task it is
+    /// asked on says whose that is ([`crate::held::counted`]).
     fn room_for(&self, key: &Path, bytes: usize) -> Result<Option<MemoryReservation>> {
         let Some(pool) = &self.room else { return Ok(None) };
-        let room = MemoryConsumer::new("index").register(pool);
-        room.try_grow(bytes).map_err(|err| anyhow::Error::new(crate::held::NoRoom(format!("the index of {key} has no room for the {bytes} bytes its part of the answer holds: {err}"))))?;
+        let room = MemoryConsumer::new("index").register(&crate::held::room_of(pool));
+        // A question the reader has let go of is refused as that, and not
+        // as one for which there was no room.
+        room.try_grow(bytes).map_err(|err| match crate::held::LetGo::said(&err) {
+            true => anyhow::Error::new(crate::held::LetGo),
+            false => anyhow::Error::new(crate::held::NoRoom(format!("the index of {key} has no room for the {bytes} bytes its part of the answer holds: {err}"))),
+        })?;
         Ok(Some(room))
     }
 
@@ -2373,6 +2379,14 @@ mod tests {
                 assert_eq!(counting.ask(&store, &key, size, node, false).await.unwrap().count(), indexes.ask(&store, &key, size, node, true).await.unwrap().count(), "{node:?}");
                 assert_eq!(pool.reserved(), 0, "{node:?}");
             }
+            // Asked for a question, by work that says whose it is, the
+            // room is counted to that question as well: the reader waits
+            // for it where it waits for what a question held.
+            let mine = crate::held::Mine::of(pool.clone(), &datafusion::execution::runtime_env::RuntimeEnv::default(), Arc::default());
+            let found = crate::held::counted(Some(mine.own()), counting.ask(&store, &key, size, &questions[10], true)).await.unwrap();
+            assert_eq!((mine.own().held(), pool.reserved()), (set_bytes, set_bytes));
+            drop(found);
+            assert_eq!((mine.own().held(), pool.reserved()), (0, 0));
             // Room for one set is none for a question: its terms' sets and
             // the answer's are more.
             let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(set_bytes));

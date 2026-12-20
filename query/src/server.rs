@@ -250,6 +250,13 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {}", engine.questions_memory());
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
     let _ = writeln!(text, "siglake_query_questions_memory_peak_bytes {}", engine.questions_memory_peak());
+    // Of what they hold, what questions the reader has let go of hold
+    // still, and the waits there have been for it.
+    let waited = engine.memory_waited();
+    let _ = writeln!(text, "siglake_query_questions_memory_returning_bytes {}", engine.questions_memory_returning());
+    let _ = writeln!(text, "siglake_query_questions_memory_replies_waited {}", waited.replies);
+    let _ = writeln!(text, "siglake_query_questions_memory_waited_s {}", waited.seconds);
+    let _ = writeln!(text, "siglake_query_questions_memory_not_back {}", waited.not_back);
     let (full, refused) = engine.memory_full();
     let _ = writeln!(text, "siglake_query_memory_full_bytes {full}");
     let _ = writeln!(text, "siglake_query_memory_full_refusals {refused}");
@@ -542,11 +549,49 @@ where
 /// is ended when it is let go of: so a request that is let go of, as one is
 /// whose asker has gone, ends what was begun for it, at the end of its turn
 /// on a thread.
-struct Work<T>(tokio::task::JoinHandle<T>);
+struct Work<T>(tokio::task::JoinHandle<T>, Arc<crate::held::Leave>);
+
+impl<T> Work<T> {
+    /// `work` begun on `threads`, or on those of whoever asks.
+    fn on<W>(threads: Option<&tokio::runtime::Handle>, work: W) -> Work<T>
+    where
+        W: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let question = Arc::<crate::held::Leave>::default();
+        let work = crate::held::leaving(question.clone(), work);
+        let task = match threads {
+            Some(threads) => threads.spawn(work),
+            None => tokio::spawn(work),
+        };
+        Work(task, question)
+    }
+
+    /// What ends the work without holding it.
+    fn ending(&self) -> Ending {
+        Ending { task: self.0.abort_handle(), question: self.1.clone() }
+    }
+}
 
 impl<T> Drop for Work<T> {
     fn drop(&mut self) {
-        self.0.abort();
+        self.ending().end();
+    }
+}
+
+/// What ends work begun for a request: its task at the end of its turn on
+/// a thread, and a question it is for at once, so that the question is
+/// given no more memory and what it holds is counted as on its way back
+/// from then ([`crate::held::Own::let_go`]).
+struct Ending {
+    task: tokio::task::AbortHandle,
+    question: Arc<crate::held::Leave>,
+}
+
+impl Ending {
+    fn end(&self) {
+        self.question.gone();
+        self.task.abort();
     }
 }
 
@@ -823,7 +868,7 @@ struct Watch {
     parts: tokio::sync::mpsc::WeakSender<Part>,
     /// What the reader holds of the reply, let go of when it is overdue.
     kept: Arc<Mutex<Kept>>,
-    reading: tokio::task::AbortHandle,
+    reading: Ending,
     /// The connection the request came on, and whether it may carry other
     /// requests, as one of HTTP/2 may.
     closing: Option<(Closing, bool)>,
@@ -865,7 +910,7 @@ async fn watched(watch: Watch) {
         let why = Unanswered::Time(limit);
         timed.store(true, Relaxed);
         served.count(&why);
-        reading.abort();
+        reading.end();
         if let Some(parts) = &parts {
             let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
             let _ = tokio::time::timeout(taken, parts.send((said, true))).await;
@@ -878,7 +923,7 @@ async fn watched(watch: Watch) {
     tokio::time::sleep_until(closed_at).await;
     // Overdue: this watch is ended with a reply that is taken to its end
     // or let go of, and is still here.
-    reading.abort();
+    reading.end();
     let mut kept = kept(&held);
     kept.taken = None;
     match closing {
@@ -951,7 +996,10 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         };
         let (mut written, first) = match Written::begin(form, &rows.columns, &rows.schema) {
             Ok(begun) => begun,
-            Err(err) => return drop(head.send(Err(Unanswered::Failed(err)))),
+            Err(err) => {
+                rows.given_up().await;
+                return drop(head.send(Err(Unanswered::Failed(err))));
+            }
         };
         // An asker who has gone takes no part, and the reading is ended
         // with the reply that is let go of then.
@@ -987,6 +1035,14 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         let stats = rows.stats(&engine);
         let made = read.and_then(|()| written.end(rows.rows, rows.truncated, &stats).map_err(Unanswered::Failed));
         let (count, truncated) = (rows.rows as u64, rows.truncated);
+        // An answer that will not be given: where the reading did not end
+        // of itself, as for rows that cannot be put in the form asked for,
+        // it is let go of here, and its asker is told as one refused is,
+        // once what the question held is given back. A question out of
+        // time is told so at once.
+        if made.as_ref().is_err_and(|why| !matches!(why, Unanswered::Time(_))) {
+            rows.given_up().await;
+        }
         // The question is ended here, and how is said once. If the threads
         // that take requests have said that its time is over, that is what
         // its asker was told: nothing made here a moment late is sent
@@ -1021,7 +1077,13 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
                 }
             }
             Err(why) => {
-                counted.count(&why);
+                // Nothing a question yields after the reader let go of it
+                // is counted: an asker that went away in this moment left
+                // a question that is refused whatever memory it asks for,
+                // and that is not a question out of memory.
+                if !crate::held::left() {
+                    counted.count(&why);
+                }
                 let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
                 drop((question, rows));
                 let _ = parts.send((said, true)).await;
@@ -1049,7 +1111,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             let timed = Arc::new(AtomicBool::new(false));
             let end = End { form, whole, timed: timed.clone(), limit: due.map(|(_, limit)| limit), said_so: said_so.clone(), served: served.clone() };
             let on = closing.as_ref().filter(|(_, carries_others)| *carries_others).map(|(closing, _)| closing.clone());
-            let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, kept: kept.clone(), reading: work.0.abort_handle(), closing, taken: endpoint.limits.taken, timed })));
+            let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, kept: kept.clone(), reading: work.ending(), closing, taken: endpoint.limits.taken, timed })));
             response.body(StreamBody::new(Parts { kept, on, _work: work, watch, ended: false, end }).boxed_unsync()).expect("a response")
         }
         Ok(Err(why)) => {
@@ -1163,11 +1225,8 @@ impl Endpoint {
                 work.await
             }
         };
-        Work(match self.questions.get() {
-            Some(questions) => questions.spawn(work),
-            // Not served: asked as it is, on the threads of whoever asks.
-            None => tokio::spawn(work),
-        })
+        // Not served: asked as it is, on the threads of whoever asks.
+        Work::on(self.questions.get(), work)
     }
 
     /// Do `work` on the threads requests are taken on, whichever threads
@@ -1179,11 +1238,8 @@ impl Endpoint {
         W: Future + Send + 'static,
         W::Output: Send + 'static,
     {
-        Work(match self.taking.get() {
-            Some(taking) => taking.spawn(work),
-            // Not served: on the threads of whoever asks.
-            None => tokio::spawn(work),
-        })
+        // Not served: on the threads of whoever asks.
+        Work::on(self.taking.get(), work)
     }
 
     /// A task of its own on the threads requests are taken on, as a watch
@@ -1663,6 +1719,174 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_question_given_up_held_is_given_back_before_its_asker_is_told() {
+        let endpoint = endpoint_of(Limits { rows: None, ..Limits::default() }, crate::Options { questions_memory_bytes: 8 << 20, ..crate::Options::default() });
+        let apart = |most: u64| format!(r#"{{"query": "select count(distinct value % {most}) as n from generate_series(1, {most})"}}"#);
+        // Rows at once from the first half, and a second half that needs
+        // more than it may hold: given up after rows have been sent.
+        let late = r#"{"query": "select value as n from generate_series(1, 100000) union all select count(distinct value % 50000000) as n from generate_series(1, 50000000)"}"#;
+        // Many times over: what a question held comes back as its tasks
+        // end, each when it next comes to a thread, and that may be before
+        // anyone looks. Every reply is held to it.
+        let mut after_rows = 0;
+        for round in 0..10 {
+            // Sent whole: nothing is held when the reply has arrived.
+            let (status, reply) = whole(&endpoint, &apart(50_000_000)).await;
+            assert_eq!((status, reply["kind"].as_str(), endpoint.engine.questions_memory()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory"), 0), "round {round}: {reply}");
+            // So the next question, asked the moment the reply arrived, is
+            // not refused for what that one held.
+            let (status, reply) = whole(&endpoint, &apart(1000)).await;
+            assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "round {round}: {reply}");
+            // A line at a time, given up before any row and after some.
+            let (status, said) = lines(&endpoint, &apart(50_000_000)).await;
+            assert_eq!((status, said[0]["kind"].as_str(), endpoint.engine.questions_memory()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory"), 0), "round {round}: {said:?}");
+            let (status, said) = lines(&endpoint, late).await;
+            let last = said.last().unwrap();
+            assert_eq!((last["kind"].as_str(), last.get("row_count"), endpoint.engine.questions_memory()), (Some("memory"), None, 0), "round {round}: {last}");
+            after_rows += usize::from(status == StatusCode::OK && said.len() > 2);
+            let (status, said) = lines(&endpoint, &apart(1000)).await;
+            assert_eq!((status, &said[1]["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "round {round}: {said:?}");
+        }
+        assert!(after_rows > 0, "no question was given up after rows of its answer had been sent");
+        // Nothing is on its way back, and no wait was given up.
+        settled(&endpoint).await;
+        let told = super::prometheus(&endpoint.engine, &endpoint.served, true);
+        assert!(told.contains("siglake_query_questions_memory_returning_bytes 0\n") && told.contains("siglake_query_questions_memory_not_back 0\n") && told.contains("siglake_query_questions_memory_replies_waited "), "{told}");
+        let waited = endpoint.engine.memory_waited();
+        assert_eq!((endpoint.engine.questions_memory_returning(), waited.not_back), (0, 0), "{waited:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_is_not_kept_from_its_asker_for_what_its_question_holds() {
+        // No most for what questions hold: it is counted all the same.
+        let endpoint = endpoint(Limits { rows: Some(1000), ..Limits::default() });
+        // Groups held to be counted, of which the first thousand are the
+        // answer: the reading is let go of with the rest of them, as it is
+        // behind a LIMIT. And an answer read to its last row.
+        let groups = r#"{"query": "select value % 300007 as k, count(*) as n from generate_series(1, 1000000) group by 1"}"#;
+        let first = r#"{"query": "select value % 300007 as k, count(*) as n from generate_series(1, 1000000) group by 1 limit 10"}"#;
+        let every = r#"{"query": "select count(distinct value % 1000) as n from generate_series(1, 100000)"}"#;
+        for round in 0..3 {
+            let (status, reply) = whole(&endpoint, groups).await;
+            assert_eq!((status, reply["row_count"].as_u64(), reply["truncated"].as_bool()), (StatusCode::OK, Some(1000), Some(true)), "round {round}");
+            let (status, said) = lines(&endpoint, &groups.replace("\"}", "\", \"max_rows\": 1000}")).await;
+            let last = said.last().unwrap();
+            assert_eq!((status, &last["row_count"], &last["truncated"]), (StatusCode::OK, &json!(1000), &json!(true)), "round {round}: {last}");
+            for asked in [first, every] {
+                let (status, reply) = whole(&endpoint, asked).await;
+                assert_eq!((status, reply["truncated"].as_bool()), (StatusCode::OK, Some(false)), "round {round}: {asked}");
+                let (status, said) = lines(&endpoint, asked).await;
+                assert_eq!((status, &said.last().unwrap()["truncated"]), (StatusCode::OK, &json!(false)), "round {round}: {asked}");
+            }
+        }
+        // No reply waited: what the questions held is given back a moment
+        // after the last reply.
+        let waited = endpoint.engine.memory_waited();
+        assert_eq!((waited.replies, waited.seconds, waited.not_back), (0, 0.0, 0), "{waited:?}");
+        let given_up = Instant::now();
+        while endpoint.engine.questions_memory() > 0 && given_up.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!((endpoint.engine.questions_memory(), endpoint.engine.questions_memory_returning()), (0, 0));
+        assert!(endpoint.engine.questions_memory_peak() > 1 << 20, "{}", endpoint.engine.questions_memory_peak());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_waits_for_what_its_question_holds_whatever_it_failed_for_and_not_past_its_time() {
+        let endpoint = endpoint_of(Limits { rows: None, ..Limits::default() }, crate::Options { questions_memory_bytes: 8 << 20, ..crate::Options::default() });
+        // More to tell apart than questions may hold; and a number divided
+        // by nothing, which is found as the rows are worked out and is not
+        // for want of memory.
+        let apart = r#"{"query": "select count(distinct value % 50000000) as n from generate_series(1, 50000000)"}"#;
+        let divided = r#"{"query": "select 10 / (value - 5) as n from generate_series(1, 10)"}"#;
+        // A task of each question that is slow to end: it holds a megabyte
+        // of what the question held until 300 ms after the reader has let
+        // go of the question.
+        let slow = Duration::from_millis(300);
+        *endpoint.engine.held_after.lock().unwrap() = Some((1 << 20, slow));
+        let mut replies = 0;
+        for (asked, told, kind) in [(apart, StatusCode::INSUFFICIENT_STORAGE, "memory"), (divided, StatusCode::BAD_REQUEST, "question")] {
+            // The reply comes when that is given back, and a wait is counted for it.
+            let began = Instant::now();
+            let (status, reply) = whole(&endpoint, asked).await;
+            replies += 1;
+            assert_eq!((status, reply["kind"].as_str(), endpoint.engine.questions_memory(), endpoint.engine.memory_waited().replies), (told, Some(kind), 0, replies), "{reply}");
+            assert!(began.elapsed() >= slow, "{kind}: told after {:?}", began.elapsed());
+            // A line at a time, the same.
+            let began = Instant::now();
+            let (status, said) = lines(&endpoint, asked).await;
+            replies += 1;
+            assert_eq!((status, said[0]["kind"].as_str(), endpoint.engine.questions_memory(), endpoint.engine.memory_waited().replies), (told, Some(kind), 0, replies), "{said:?}");
+            assert!(began.elapsed() >= slow, "{kind}: told after {:?}", began.elapsed());
+        }
+        let waited = endpoint.engine.memory_waited();
+        assert!(waited.seconds >= 3.9 * slow.as_secs_f64() && waited.seconds < 4.0 && waited.not_back == 0, "{waited:?}");
+        let told = super::prometheus(&endpoint.engine, &endpoint.served, true);
+        assert!(told.contains("siglake_query_questions_memory_replies_waited 4\n") && !told.contains("begins_waited"), "{told}");
+        // Held for longer than the question may take: the reply waits until
+        // the question's time is over and no longer, and says what the
+        // question was given up for, not that its time is over.
+        *endpoint.engine.held_after.lock().unwrap() = Some((1 << 20, Duration::from_secs(6)));
+        let (limit, timed) = (Duration::from_secs(1), apart.replace("\"}", "\", \"timeout_ms\": 1000}"));
+        let began = Instant::now();
+        let (status, reply) = whole(&endpoint, &timed).await;
+        assert_eq!((status, reply["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory")), "after {:?}: {reply}", began.elapsed());
+        assert!((limit..limit + LATE * 5).contains(&began.elapsed()), "told after {:?}", began.elapsed());
+        let began = Instant::now();
+        let (status, said) = lines(&endpoint, &timed).await;
+        assert_eq!((status, said[0]["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory")), "after {:?}: {said:?}", began.elapsed());
+        assert!((limit..limit + LATE * 5).contains(&began.elapsed()), "told after {:?}", began.elapsed());
+        // Those waits are counted, and are not questions whose memory was
+        // too long in coming back; what they hold is on its way back still.
+        let waited = endpoint.engine.memory_waited();
+        assert_eq!((waited.replies, waited.not_back), (6, 0), "{waited:?}");
+        assert!(endpoint.engine.questions_memory_returning() >= 2 << 20 && endpoint.engine.questions_memory() >= 2 << 20);
+        *endpoint.engine.held_after.lock().unwrap() = None;
+        // One asked now is answered: nothing waits for them.
+        let began = Instant::now();
+        let (status, reply) = whole(&endpoint, r#"{"query": "select count(distinct value % 1000) as n from generate_series(1, 100000)"}"#).await;
+        assert_eq!((status, &reply["rows"], reply["stats"].get("memory_wait_ms")), (StatusCode::OK, &json!([{"n": 1000}]), None), "{reply}");
+        assert!(began.elapsed() < Duration::from_secs(2) && endpoint.engine.questions_memory_returning() >= 2 << 20, "answered after {:?}", began.elapsed());
+        let given_up = Instant::now();
+        while endpoint.engine.questions_memory() > 0 && given_up.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!((endpoint.engine.questions_memory(), endpoint.engine.questions_memory_returning(), endpoint.engine.memory_waited().not_back), (0, 0, 0));
+        settled(&endpoint).await;
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_out_of_memory"), metric(&endpoint, "siglake_query_questions_out_of_time")), (7, 4, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn why_there_is_no_answer_is_told_to_a_caller_that_let_go_of_the_wait_and_asks_again() {
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+        let endpoint = endpoint(Limits::default());
+        // A number divided by nothing, found as the first rows are worked out.
+        let mut rows = endpoint.engine.rows_within("select 10 / (value - 5) as n from generate_series(1, 10)", crate::Within::default()).await.unwrap();
+        // What a task of the question that is slow to end holds of it.
+        let pool: Arc<dyn MemoryPool> = rows.mine.own();
+        let step = MemoryConsumer::new("a task that is slow to end").register(&pool);
+        step.grow(1 << 20);
+        // Why there is no answer is kept while that is waited for. A caller that lets go of the wait
+        assert!(tokio::time::timeout(Duration::from_millis(200), rows.next()).await.is_err());
+        assert_eq!((endpoint.engine.memory_waited().replies, endpoint.engine.questions_memory_returning()), (1, 1 << 20));
+        // and asks again is told it, when what the question held is back,
+        let slow = Duration::from_millis(200);
+        let ending = tokio::spawn(async move {
+            tokio::time::sleep(slow).await;
+            drop(step);
+        });
+        let began = Instant::now();
+        let told = rows.next().await;
+        assert!(matches!(told, Some(Err(Unanswered::Question(_)))), "{:?}", told.map(|told| told.map(|rows| rows.num_rows())));
+        assert!(began.elapsed() >= slow - Duration::from_millis(20) && endpoint.engine.questions_memory() == 0, "told after {:?}", began.elapsed());
+        ending.await.unwrap();
+        // and is told it once: it was one reply's wait, and the answer has ended.
+        assert!(rows.next().await.is_none());
+        let waited = endpoint.engine.memory_waited();
+        assert!(waited.replies == 1 && waited.seconds >= 0.35 && waited.not_back == 0, "{waited:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_question_that_needs_more_than_questions_may_hold_is_given_up() {
         let endpoint = endpoint_of(Limits::default(), crate::Options { questions_memory_bytes: 8 << 20, ..crate::Options::default() });
         // Fifty million numbers to tell apart are more than 8 MiB; a
@@ -1678,12 +1902,7 @@ mod tests {
         let (status, said) = lines(&endpoint, &apart(50_000_000)).await;
         assert_eq!((status, said.len(), said[0]["kind"].as_str()), (StatusCode::INSUFFICIENT_STORAGE, 1, Some("memory")), "{said:?}");
         // What the parts of a question given up still hold is given back
-        // as they end, which is at once but after its reply: until then it
-        // counts against the next, as what any other question holds does.
-        let given_up = Instant::now();
-        while endpoint.engine.questions_memory() > 0 && given_up.elapsed() < Duration::from_secs(10) {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        // as they end, which is not at once: its reply waited for that.
         assert_eq!(endpoint.engine.questions_memory(), 0);
         // The most they held is remembered, and is within what they might.
         let (limit, peak) = (endpoint.engine.questions_memory_limit(), endpoint.engine.questions_memory_peak());
@@ -2202,6 +2421,70 @@ mod tests {
     }
 
     #[test]
+    fn a_question_let_go_of_is_refused_memory_before_its_tasks_have_ended() {
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
+        use std::io::{Read, Write};
+        let endpoint = endpoint(Limits { rows: None, ..Limits::default() });
+        let (at, questions) = served(endpoint.clone(), 2);
+        // Rows at once, and then numbers held to be told apart for as long as the question is worked on, which is hours.
+        let query = "select value as n from generate_series(1, 100000) union all select count(distinct value % 200000) as n from generate_series(1, 1000000000000)";
+        for timed in [false, true] {
+            let limit = if timed { r#", "timeout_ms": 2000"# } else { "" };
+            let mut asker = std::net::TcpStream::connect(at).unwrap();
+            asker.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            asker.write_all(post("application/x-ndjson", &format!(r#"{{"query": "{query}"{limit}}}"#)).as_bytes()).unwrap();
+            // Its reply has begun, and it holds memory.
+            let mut first = [0u8; 12];
+            asker.read_exact(&mut first).unwrap();
+            assert_eq!(&first, b"HTTP/1.1 200");
+            let began = Instant::now();
+            while endpoint.engine.questions_memory() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(5), "the question holds nothing");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // From here on its tasks have no thread: none of them can end, or be ended.
+            let taken = every_thread_taken(&questions, 2);
+            assert_eq!(endpoint.engine.questions_memory_returning(), 0);
+            match timed {
+                // Its time over: the threads that take requests say so, as its asker reads, and let go of it.
+                true => {
+                    let mut reply = Vec::new();
+                    let _ = asker.read_to_end(&mut reply);
+                    let reply = String::from_utf8_lossy(&reply);
+                    assert!(reply.contains(r#""kind":"time""#), "{}", &reply[reply.len().saturating_sub(300)..]);
+                }
+                // Its asker gone.
+                false => drop(asker),
+            }
+            // Let go of at once: what it holds is on its way back and it is given no more, with its tasks where they were.
+            let gone = Instant::now();
+            while endpoint.engine.questions_memory_returning() == 0 {
+                assert!(gone.elapsed() < Duration::from_secs(5), "the question was not let go of (its time over: {timed})");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(under_way(at, 1), "its time over: {timed}");
+            let own = endpoint.engine.gone.let_go().into_iter().find(|own| own.held() > 0).expect("a question let go of that holds memory");
+            assert_eq!((own.held(), endpoint.engine.questions_memory()), (endpoint.engine.questions_memory_returning(), endpoint.engine.questions_memory_returning()));
+            let pool: Arc<dyn MemoryPool> = own;
+            let refused = MemoryConsumer::new("a step of it").register(&pool).try_grow(1).expect_err("a question let go of was given more");
+            assert!(crate::held::LetGo::said(&refused), "{refused}");
+            drop(pool);
+            // With threads again its tasks are ended, and what it held is back.
+            drop(taken);
+            let ended = Instant::now();
+            while !under_way(at, 0) || endpoint.engine.questions_memory() > 0 {
+                assert!(ended.elapsed() < Duration::from_secs(10), "its time over: {timed}: {} bytes held {:?} after its tasks had threads again", endpoint.engine.questions_memory(), ended.elapsed());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(endpoint.engine.questions_memory_returning(), 0);
+        }
+        // Neither was a question out of memory; one was out of time.
+        let metrics = over_the_wire(at, get("/metrics"));
+        assert!(metrics.contains("siglake_query_questions 2\n") && metrics.contains("siglake_query_questions_failed 2\n") && metrics.contains("siglake_query_questions_out_of_memory 0\n") && metrics.contains("siglake_query_questions_out_of_time 1\n"), "{metrics}");
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
     fn a_plan_and_a_list_of_tables_whose_asker_has_gone_are_not_worked_out() {
         use std::io::Write;
         let endpoint = endpoint(Limits::default());
@@ -2448,7 +2731,7 @@ mod tests {
                     form,
                     parts: parts.downgrade(),
                     kept: Arc::default(),
-                    reading: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+                    reading: Ending { task: tokio::spawn(std::future::pending::<()>()).abort_handle(), question: Arc::default() },
                     closing: None,
                     taken: Duration::from_secs(5),
                     timed: Arc::default(),
@@ -2605,7 +2888,7 @@ mod tests {
             form: Form::Csv,
             parts: parts.downgrade(),
             kept: held.clone(),
-            reading: reading.abort_handle(),
+            reading: Ending { task: reading.abort_handle(), question: Arc::default() },
             closing: Some((closing.clone(), true)),
             taken: Duration::from_millis(40),
             timed: Arc::default(),
@@ -2622,7 +2905,7 @@ mod tests {
         assert!(told(&closing).await);
         // Taken up after all, the reply ends short; and let go of, it is counted no longer.
         let end = End { form: Form::Csv, whole: Arc::default(), timed: Arc::default(), limit: Some(limit), said_so, served: Arc::new(Served::default()) };
-        let mut reply = Parts { kept: held, on: Some(closing.clone()), _work: Work(tokio::spawn(async {})), watch: None, ended: false, end };
+        let mut reply = Parts { kept: held, on: Some(closing.clone()), _work: Work::on(None, async {}), watch: None, ended: false, end };
         assert!(matches!(futures::StreamExt::next(&mut reply).await, Some(Err(Cut))));
         assert!(futures::StreamExt::next(&mut reply).await.is_none());
         drop(reply);
