@@ -261,7 +261,12 @@ impl Known {
     }
 
     /// `why` is known, by the question's own work: counted, and kept for
-    /// whoever tells it.
+    /// whoever tells it. Not where the reader has let go of the question:
+    /// what it yields after that is not counted ([`Known::count`]), and it
+    /// is not kept either, or whoever says in the work's place that the
+    /// time is over, on a thread of its own, would say and count a failure
+    /// that no one asks any longer. It then says that the time is over,
+    /// which is so.
     fn tell(&self, served: &Served, why: &Unanswered) {
         #[cfg(test)]
         {
@@ -269,6 +274,9 @@ impl Known {
             self.telling.before.pass();
         }
         let mut known = self.known();
+        if crate::held::left() {
+            return;
+        }
         Known::counted(&mut known.1, served, why);
         #[cfg(test)]
         self.telling.between.pass();
@@ -2910,10 +2918,13 @@ mod tests {
     }
 
     /// What a question yields after the reader has let go of it is counted
-    /// as nothing, whatever it is: a true refusal for want of memory that
-    /// is told only then, and the refusal that the let-go itself makes of
-    /// what the question asks for next, which is a failure and not want of
-    /// memory.
+    /// as nothing and kept for no one, whatever it is: a true refusal for
+    /// want of memory that is told only then, and what comes of the
+    /// refusal that the let-go itself makes of what the question asks for
+    /// next. That refusal is a failure and not want of memory, but a step
+    /// answers it in its own words, and a sort that may write to no disk
+    /// says that memory is exhausted. Whoever then says, at the question's
+    /// time, what its work knew says that the time is over.
     #[tokio::test]
     async fn what_a_question_yields_after_the_reader_let_go_of_it_is_counted_as_nothing() {
         use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
@@ -2938,10 +2949,19 @@ mod tests {
         leave.gone();
         crate::held::leaving(leave.clone(), async { known.tell(&endpoint.served, &refused) }).await;
         assert_eq!(counted(&endpoint), (1, 0));
+        // Nor is it kept. Whoever says at the question's time what its work knew, on a thread of its own, says
+        // that the time is over, which is so, and that is counted: not a question out of memory that no one
+        // asks any longer.
+        let said = known.at_its_time(&endpoint.served, Duration::from_secs(1));
+        assert!(matches!(said, Unanswered::Time(_)), "{said:?}");
+        assert_eq!(counted(&endpoint), (1, 1));
         // A question that holds a megabyte, with room for more, whose asker goes: what it asks for next is
-        // refused by the let-go. That is a failure, and is counted as nothing, by whoever tells it.
+        // refused by the let-go. That refusal is a failure, not want of memory. A step answers it in its own
+        // words, though: a sort that may write to no disk says of any refusal that memory is exhausted, which
+        // by its kind is a question out of memory. Told after the let-go, and counted by whoever would have
+        // replied with it, it is counted as nothing all the same, and is kept for no one.
         let (known, leave) = (Known::of(&endpoint), Arc::<crate::held::Leave>::default());
-        let why = crate::held::leaving(leave.clone(), async {
+        let (refused, why) = crate::held::leaving(leave.clone(), async {
             let mine = endpoint.engine.mine();
             let pool: Arc<dyn MemoryPool> = mine.own();
             let step = MemoryConsumer::new("a step of it").register(&pool);
@@ -2949,15 +2969,69 @@ mod tests {
             leave.gone();
             let refused = step.try_grow(1).expect_err("a question let go of was given more");
             assert!(crate::held::LetGo::said(&refused), "{refused}");
-            let why = Unanswered::of(refused);
+            let why = Unanswered::of(datafusion::error::DataFusionError::ResourcesExhausted("Memory Exhausted while Sorting (DiskManager is disabled)".to_string()));
             known.tell(&endpoint.served, &why);
-            why
+            known.count(&endpoint.served, &why);
+            (Unanswered::of(refused), why)
         })
         .await;
-        assert!(matches!(why, Unanswered::Failed(_)), "{why:?}");
-        assert_eq!(counted(&endpoint), (1, 0));
-        assert!(matches!(known.at_its_time(&endpoint.served, Duration::from_secs(1)), Unanswered::Failed(_)));
-        assert_eq!((counted(&endpoint), endpoint.engine.questions_memory()), ((1, 0), 0));
+        assert!(matches!(refused, Unanswered::Failed(_)), "{refused:?}");
+        assert!(matches!(why, Unanswered::Memory(_)), "{why:?}");
+        assert_eq!(counted(&endpoint), (1, 1));
+        let said = known.at_its_time(&endpoint.served, Duration::from_secs(1));
+        assert!(matches!(said, Unanswered::Time(_)), "{said:?}");
+        assert_eq!((counted(&endpoint), endpoint.engine.questions_memory()), ((1, 2), 0));
+    }
+
+    /// What the watch says when a question's time is over is what its
+    /// reply ends with where that word was not taken in time: that the
+    /// time was over, where the watch said and counted that; and not that,
+    /// where it said a failure the question's work knew by then, which is
+    /// what the question was counted as. By a clock that the test steps.
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_that_did_not_take_what_the_watch_said_ends_as_out_of_time_only_where_the_watch_said_so() {
+        let endpoint = endpoint(Limits::default());
+        let limit = Duration::from_secs(1);
+        for known_before in [false, true] {
+            let served = Arc::new(Served::default());
+            let counted = |served: &Served| (served.out_of_memory.load(Relaxed), served.out_of_time.load(Relaxed));
+            let known = Known::of(&endpoint);
+            if known_before {
+                known.tell(&served, &Unanswered::Memory(anyhow::anyhow!("more than questions may hold")));
+            }
+            // A part made and not taken, with room for no other: what the watch says is not taken either.
+            let (parts, taken) = tokio::sync::mpsc::channel::<Part>(1);
+            parts.send((Ok(Frame::data(Bytes::from_static(b"a part"))), false)).await.unwrap();
+            let held = Arc::new(Mutex::new(Kept { taken: Some(taken), ..Kept::default() }));
+            let reading = tokio::spawn(std::future::pending::<()>());
+            let (said_so, timed) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let watch = Watch {
+                due: (tokio::time::Instant::now() + limit, limit),
+                said_so: said_so.clone(),
+                served: served.clone(),
+                form: Form::Lines,
+                parts: parts.downgrade(),
+                kept: held.clone(),
+                reading: Ending { task: reading.abort_handle(), question: Arc::default() },
+                closing: None,
+                taken: Duration::from_millis(40),
+                timed: timed.clone(),
+                known,
+            };
+            tokio::spawn(watched(watch)).await.unwrap();
+            assert!(said_so.load(Relaxed) && kept(&held).taken.is_none(), "a failure known before: {known_before}");
+            assert_eq!(counted(&served), if known_before { (1, 0) } else { (0, 1) }, "a failure known before: {known_before}");
+            // The reply, taken up after all, ends short, and its last line says why.
+            let end = End { form: Form::Lines, whole: Arc::default(), timed, limit: Some(limit), said_so, served: served.clone() };
+            let last = match end.short() {
+                Some(Ok(last)) => String::from_utf8(last.into_data().unwrap_or_default().to_vec()).unwrap(),
+                _ => panic!("a failure known before: {known_before}: the reply had no last line"),
+            };
+            let kind = if known_before { r#""kind":"failed""# } else { r#""kind":"time""# };
+            assert!(last.contains(kind), "a failure known before: {known_before}: {last}");
+            // Counted once, as what the watch said.
+            assert_eq!(counted(&served), if known_before { (1, 0) } else { (0, 1) }, "a failure known before: {known_before}");
+        }
     }
 
     /// A reading that ended without a word, and whose question the watch

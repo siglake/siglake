@@ -310,9 +310,10 @@ impl MemoryPool for Watched {
 /// a question held is given back as the tasks that worked on it end, each
 /// when it next comes to a thread. Measured on a machine of sixteen
 /// processors with the release before this wait was made, which went on
-/// giving memory to a question it had let go of: a question that held 29
-/// GiB when its time was over or its asker went, eighty times, was counted
-/// to hold under 1 GiB 0.6 to 8.4 s later, 1.2 and 1.8 s in the middle.
+/// giving memory to a question it had let go of: a question that held
+/// over 28 GiB when its time was over or its asker went, eighty times, was
+/// counted to hold under 1 GiB 0.6 to 8.4 s later, 1.2 and 1.8 s in the
+/// middle.
 /// Such a question is given no more since ([`Own::let_go`]). Past this the
 /// wait is given up and the reader's log says so: a task that does not end
 /// holds no reply.
@@ -1273,10 +1274,12 @@ mod tests {
     /// may write to a disk answers a refusal by writing: so on a reader
     /// with no most, the only one whose questions have a disk, a step
     /// writes after the let-go, until the question's tasks have ended. A
-    /// sort writes what it holds and is then refused; a repartition writes
-    /// each batch it is refused room for and hands it on from the disk.
-    /// With no disk, as on a reader with a most, nothing is written, and
-    /// each ends with the error of a write that cannot be made.
+    /// sort with one batch in hand, which is all this test gives it,
+    /// writes that batch and is then refused; a repartition writes each
+    /// batch it is refused room for and hands it on from the disk. With no
+    /// disk, as on a reader with a most, nothing is written, and each ends
+    /// with the error of a write that cannot be made, which says that
+    /// memory is exhausted.
     #[tokio::test]
     async fn a_step_that_may_write_to_a_disk_writes_what_it_is_refused_room_for_after_the_reader_let_go() {
         use datafusion::arrow::array::Int64Array;
@@ -1376,8 +1379,9 @@ mod tests {
                 // A repartition writes what it is refused room for, the batch that came, a file for each part
                 // it hands on to, and the rows are read back from there: none is lost.
                 (true, false) => assert!(files == 2 && rows == ROWS && read.iter().map(|read| *read.as_ref().unwrap_or(&0)).sum::<usize>() == 2 * ROWS, "{what}"),
-                // With no disk nothing is written, and the step ends with a refusal.
-                (false, _) => assert!((files, rows) == (0, 0) && read.iter().any(|read| read.is_err()), "{what}"),
+                // With no disk nothing is written, and the step ends with a refusal, which it words as memory
+                // exhausted: by its kind what a question out of memory is told.
+                (false, _) => assert!((files, rows) == (0, 0) && read.iter().any(|read| matches!(read, Err(refused) if matches!(refused.find_root(), DataFusionError::ResourcesExhausted(_)))), "{what}"),
             }
             drop((step, task));
             // What the step's own tasks held is given back as they are ended.
