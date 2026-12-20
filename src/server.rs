@@ -827,6 +827,17 @@ impl Tables {
                 if err.downcast_ref::<crate::wal::Damaged>().is_some() {
                     self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), format!("{err:#}"));
                 }
+                // The files read before the one that failed were handed to
+                // the engine, and an engine that is let go of commits what
+                // it was handed, behind whoever let go of it. The next
+                // opening of this table would find those files in the log
+                // still, named by no commit yet, and read their rows in a
+                // second time. So the engine is seen out here: what it
+                // was handed is committed, and its files are let go of,
+                // before the table can be opened again.
+                if let Err(late) = engine.shutdown() {
+                    eprintln!("the table {name}: what was read of its log before it could not be read on was not committed, and is read again when the table is next opened: {late:#}");
+                }
                 return Err(err);
             }
         }
@@ -3667,6 +3678,41 @@ mod tests {
         engine.shutdown().unwrap();
         assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(22));
         assert_eq!((std::fs::read(&kept).unwrap(), std::fs::read_dir(wal.join(crate::wal::DAMAGED_DIR)).unwrap().count()), (left, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tables_open_that_fails_part_way_through_its_log_puts_no_row_in_twice() {
+        use clap::Parser;
+        let dir = scratch("table-open-fails");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let shard_dir = wal.join("tables/acme.logs/shard-00");
+        let (first, second) = (shard_dir.join("0000000000001-00000000.wal"), shard_dir.join("0000000000001-00000001.wal"));
+        let flags = ["serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
+        let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        // Two files of the table's log, which nobody has read yet, and the
+        // second cannot be read when its turn comes: a disk that gives an
+        // error for its blocks, after the first was read and handed on.
+        std::fs::create_dir_all(&shard_dir).unwrap();
+        std::fs::write(&first, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        std::fs::write(&second, crate::wal::frame_of(&logs(5), Encoding::Identity, None)).unwrap();
+        crate::wal::UNREADABLE.lock().unwrap().push(second.clone());
+        // The table is not opened, the sender is told to send again, and
+        // the log is none that is known damaged.
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        assert!(tables.damaged.lock().unwrap().is_empty());
+        assert!(second.exists());
+        // The disk gives the file again, and the next request that names
+        // the table opens it: with the rows of the first file once.
+        crate::wal::UNREADABLE.lock().unwrap().retain(|file| file != &second);
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 2)]), vec![Ok(())]);
+        drop(shard);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(3 + 5 + 2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

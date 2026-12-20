@@ -1285,6 +1285,10 @@ pub struct ReadBack {
 /// it holds is damage it is kept first as any damaged file is, and is not
 /// deleted where it could not be kept.
 pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Result<ReadBack> {
+    #[cfg(test)]
+    if UNREADABLE.lock().expect("the files made unreadable").iter().any(|file| file == path) {
+        bail!("read {}: made to fail", path.display());
+    }
     let go_on = || {
         format!(
             "Nothing of this file was replayed, and it is as it was found, neither kept elsewhere nor deleted: the server stops here as it was told (--wal-stop-at-damage). The files of the log read before it were read back as at any start. Started without that, the server keeps the file as it is under {}, replays every request of it that can be read, and says what it left out",
@@ -1380,6 +1384,12 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     let segment = Segment { payloads, from: Vec::new(), keys, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None, synced: None };
     Ok(ReadBack { segment: Some(segment), torn, damage, deleted: false })
 }
+
+/// Files whose reading back fails, for the tests of a start that cannot
+/// read one: a disk that gives an error for a file's blocks gives it where
+/// the file is read, after [`left`] has listed it and synced it.
+#[cfg(test)]
+pub(crate) static UNREADABLE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// The segment [`read_back`] gives of a file, if any.
 #[cfg(test)]
