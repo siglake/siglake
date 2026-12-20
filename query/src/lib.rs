@@ -1300,6 +1300,15 @@ impl Engine {
         json!({"tables": tables})
     }
 
+    /// Say which runtime the questions are answered on, as the reader's
+    /// endpoint does when it begins: what works for every question's
+    /// reads of a table runs there from then on, and not on the runtime
+    /// of whichever question's read came first ([`store::Reads::home`]).
+    /// Said once: a second saying changes nothing.
+    pub fn answers_on(&self, runtime: tokio::runtime::Handle) {
+        let _ = self.reads.home.set(runtime);
+    }
+
     /// What the process has done so far.
     pub fn totals(&self) -> Value {
         let (gets, bytes) = self.reads.snapshot();
@@ -1362,6 +1371,7 @@ impl Engine {
         let mut totals = json!({"uptime_s": self.started.elapsed().as_secs_f64(), "gets": gets, "bytes": bytes, "get_wait_us": self.reads.wait_ns.load(Relaxed) / 1000, "tables": tables});
         totals["body_wait_us"] = json!(self.reads.body_ns.load(Relaxed) / 1000);
         totals["pace_wait_us"] = json!(self.reads.pace_ns.load(Relaxed) / 1000);
+        totals["pace_late_us"] = json!(self.reads.pace_late_ns.load(Relaxed) / 1000);
         for ((limit, count), body) in store::SLOW_MS.iter().zip(&self.reads.slow).zip(&self.reads.slow_body) {
             totals[format!("gets_over_{limit}ms")] = json!(count.load(Relaxed));
             totals[format!("bodies_over_{limit}ms")] = json!(body.load(Relaxed));

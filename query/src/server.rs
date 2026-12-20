@@ -1637,6 +1637,7 @@ pub async fn serve(endpoint: Arc<Endpoint>, listen: SocketAddr) -> Result<()> {
 /// [`serve`], and where it listens said to `bound` once it does.
 async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::sync::oneshot::Sender<SocketAddr>>) -> Result<()> {
     let _ = endpoint.questions.set(tokio::runtime::Handle::current());
+    endpoint.engine.answers_on(tokio::runtime::Handle::current());
     if !endpoint.ready_unread {
         let engine = endpoint.engine.clone();
         tokio::spawn(async move {
