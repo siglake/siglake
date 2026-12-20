@@ -2,7 +2,7 @@
 
 ## 1.0.2, not yet released
 
-### Added
+### New
 
 - **A reader answers the Model Context Protocol itself, over HTTP at
   `POST /mcp`.** A host that reaches a server by an address is given the
