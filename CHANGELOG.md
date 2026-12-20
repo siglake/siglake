@@ -494,7 +494,11 @@
   it last said, a line a minute at the most in the end, where it said
   its first reason only: one that waited for the catalog and then found
   a table's log damaged, told to stop at damage, stayed unready with no
-  word of why.
+  word of why. Where several tables cannot be opened, each for a reason
+  of its own, each is said in a line of its own, when it first fails and
+  when its reason changes, where the line named the first only; and one
+  reason is said and kept in 4 KiB at the most, whatever a store
+  answered with.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
