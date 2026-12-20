@@ -113,6 +113,24 @@ pub struct MergeArgs {
     pub threads: Option<usize>,
 }
 
+impl MergeArgs {
+    /// What the merges are planned by, as the flags say.
+    fn policy(&self) -> Policy {
+        Policy {
+            target_rows: self.target_rows,
+            merge_factor: self.merge_factor,
+            max_merge_factor: self.max_merge_factor,
+            min_level_rows: self.min_level_rows,
+            old_target_rows: self.old_target_rows,
+            old_after_ns: (self.old_after_secs * 1e9) as i64,
+            // What rows are written again by is their server's or a
+            // compactor's to know: this puts files together and no more.
+            fold_late: false,
+            max_file_bytes: Policy::bytes_of_gib(self.max_file_gib),
+        }
+    }
+}
+
 /// The files of some commits, and how they are to be put together.
 pub(crate) struct Task {
     pub(crate) manifests: Vec<(ManifestRef, Vec<LiveFile>)>,
@@ -854,18 +872,7 @@ pub async fn merge_table(store: Store, args: &MergeArgs) -> Result<serde_json::V
 
     // Which commits to merge, as the policy has it, and what it would
     // leave waiting unless told to.
-    let policy = Policy {
-        target_rows: args.target_rows,
-        merge_factor: args.merge_factor,
-        max_merge_factor: args.max_merge_factor,
-        min_level_rows: args.min_level_rows,
-        old_target_rows: args.old_target_rows,
-        old_after_ns: (args.old_after_secs * 1e9) as i64,
-        // What rows are written again by is their server's or a
-        // compactor's to know: this puts files together and no more.
-        fold_late: false,
-        max_file_bytes: Policy::bytes_of_gib(args.max_file_gib),
-    };
+    let policy = args.policy();
     let listed = table.list_files().await?;
     let files_before: usize = listed.iter().map(|files| files.len()).sum();
     let tasks: Vec<Task> = plan(table.manifests().iter().cloned().zip(listed).collect(), &policy, if args.no_leftovers { Waiting::Wait } else { Waiting::All });
@@ -6179,12 +6186,20 @@ mod tests {
         /// What the merges of old files were counted to need together when
         /// each upload was begun, on the task that began it ([`NEEDED`]).
         needed: std::sync::Mutex<Vec<Option<u64>>>,
+        /// The upload, counted among those begun, that the store does not
+        /// begin, and the one at whose beginning no part lands any more
+        /// (`open` says false): none at zero.
+        refuse_at: std::sync::atomic::AtomicU64,
+        shut_at: std::sync::atomic::AtomicU64,
+        /// The milliseconds the store takes to answer that an upload is
+        /// given up.
+        slow_ms: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl Parted {
         /// `store` with its objects behind such a store, and that store.
         fn over(store: &Store) -> (Store, Arc<Parted>) {
-            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), late: Default::default(), begun: Default::default(), given: Default::default(), needed: Default::default() });
+            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), late: Default::default(), begun: Default::default(), given: Default::default(), needed: Default::default(), refuse_at: Default::default(), shut_at: Default::default(), slow_ms: Default::default() });
             (Store { store: parted.clone(), ..store.clone() }, parted)
         }
 
@@ -6216,9 +6231,17 @@ mod tests {
 
         async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             let upload = self.inner.put_multipart_opts(location, opts).await?;
-            self.begun.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let begun = self.begun.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             self.needed.lock().unwrap().push(NEEDED.try_with(|needed| needed.load(std::sync::atomic::Ordering::Relaxed)).ok());
-            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone(), given: self.given.clone() }))
+            if begun == self.refuse_at.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut upload = upload;
+                let _ = upload.abort().await;
+                return Err(object_store::Error::Generic { store: "parted", source: "no upload is begun".into() });
+            }
+            if begun == self.shut_at.load(std::sync::atomic::Ordering::Relaxed) {
+                self.open.send_replace(false);
+            }
+            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone(), given: self.given.clone(), slow_ms: self.slow_ms.clone() }))
         }
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
@@ -6257,6 +6280,7 @@ mod tests {
         refused: Arc<std::sync::atomic::AtomicU64>,
         open: Arc<tokio::sync::watch::Sender<bool>>,
         given: Arc<std::sync::atomic::AtomicU64>,
+        slow_ms: Arc<std::sync::atomic::AtomicU64>,
     }
 
     #[async_trait::async_trait]
@@ -6284,6 +6308,7 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
+            tokio::time::sleep(std::time::Duration::from_millis(self.slow_ms.load(std::sync::atomic::Ordering::Relaxed))).await;
             self.ended.lock().unwrap().push((self.of.clone(), self.parts, self.largest, false));
             self.upload.abort().await
         }
@@ -6503,6 +6528,7 @@ mod tests {
     /// holding its sources whole makes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_merge_whose_file_outgrows_its_parts_is_made_again_in_larger_ones() {
+        use std::sync::atomic::Ordering::Relaxed;
         let dir = std::env::temp_dir().join(format!("siglake-merge-outgrown-{}", uuid::Uuid::now_v7().simple()));
         let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
         let (store, parted) = Parted::over(&Store::open(&spec, "us-west-2").unwrap().unwrap());
@@ -6529,6 +6555,26 @@ mod tests {
         let (small, small_index) = ((data_bytes / 25_000) as usize, (index_bytes / 25_000) as usize);
         assert!(small > 0 && small_index > 0);
         let enough = 549_755_814;
+        // A merge that fails gives up its file and its index together.
+        // One whose file outgrows its parts has both on their way when it
+        // stops: where the store takes a second and a half to answer each
+        // giving up, the merge has its error that much later, and not
+        // after one and then the other.
+        let tiny = Streaming { upload_bytes: small, ..roomy };
+        let began = Instant::now();
+        merge_streamed_in(&store, said_small(), Shape::Otel, true, 4, &tiny, Copying::None).await.err().expect("a merge whose file outgrows its parts");
+        let plain = began.elapsed();
+        let (data, indexes) = parted.ended();
+        assert!(matches!((data.as_slice(), indexes.as_slice()), ([(_, _, false)], [(_, _, false)])), "{data:?} {indexes:?}");
+        parted.slow_ms.store(1500, Relaxed);
+        let began = Instant::now();
+        merge_streamed_in(&store, said_small(), Shape::Otel, true, 4, &tiny, Copying::None).await.err().expect("a merge whose file outgrows its parts");
+        let slowed = began.elapsed();
+        parted.slow_ms.store(0, Relaxed);
+        assert!(slowed >= std::time::Duration::from_millis(1500) && slowed < plain + std::time::Duration::from_millis(2400), "given up in {slowed:?}, and in {plain:?} by a store that answers at once");
+        let (data, indexes) = parted.ended();
+        assert!(matches!((data.as_slice(), indexes.as_slice()), ([(_, _, false)], [(_, _, false)])) && files() == (0, 0), "{data:?} {indexes:?}");
+
         // The file outgrows its parts, and then the index its own.
         for (how, of_file) in [(Streaming { upload_bytes: small, ..roomy }, true), (Streaming { index_upload_bytes: small_index, ..roomy }, false)] {
             // Made once, in the parts given, it ends there: nothing stored.
@@ -6566,6 +6612,49 @@ mod tests {
             assert_eq!((files(), parted.refused()), ((1, 1), 0));
             for kept in [&merged.file.path, &index.path] {
                 std::fs::remove_file(kept.strip_prefix("file://").unwrap()).unwrap();
+            }
+
+            // Made again and failing, it is counted no longer either: of
+            // the second try the store does not begin an upload.
+            parted.refuse_at.store(parted.begun.load(Relaxed) + 3, Relaxed);
+            let failed = NEEDED.scope(needed.clone(), merge_streamed_told(&store, said_small(), Shape::Otel, true, 4, &how, Copying::None)).await;
+            parted.refuse_at.store(0, Relaxed);
+            assert!(failed.is_err_and(|err| format!("{err:#}").contains("no upload is begun")), "a merge was made of which an upload was not begun");
+            assert_eq!((parted.needed.lock().unwrap().last().copied(), needed.load(Relaxed)), (Some(Some(7 + more)), 7));
+            crate::sink::uploads_settled().await;
+            parted.ended();
+            assert_eq!(files(), (0, 0));
+
+            // Nor when it is let go of while it is made again, as a
+            // table that is closed lets go of it: no part of the second
+            // try lands, and the merge is dropped where it is.
+            let shut = parted.begun.load(Relaxed) + 3;
+            parted.shut_at.store(shut, Relaxed);
+            let mut again = Box::pin(NEEDED.scope(needed.clone(), merge_streamed_told(&store, said_small(), Shape::Otel, true, 4, &how, Copying::None)));
+            let began = Instant::now();
+            while parted.begun.load(Relaxed) < shut || began.elapsed() < std::time::Duration::from_millis(100) {
+                assert!(began.elapsed() < std::time::Duration::from_secs(60), "the merge was not made again");
+                tokio::select! {
+                    biased;
+                    _ = &mut again => panic!("a merge was made of which no part landed"),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
+                }
+            }
+            assert_eq!(needed.load(Relaxed), 7 + more);
+            drop(again);
+            assert_eq!(needed.load(Relaxed), 7);
+            parted.shut_at.store(0, Relaxed);
+            parted.open.send_replace(true);
+            // What it was sending is given up; an index it was ending
+            // when it was let go of is ended all the same, and is in the
+            // store with no table that names it, for a look over the
+            // store to find.
+            crate::sink::uploads_settled().await;
+            let (data, indexes) = parted.ended();
+            assert!(data.len() + indexes.len() >= 3 && data.iter().all(|&(_, _, finished)| !finished), "{data:?} {indexes:?}");
+            assert_eq!(files().0, 0);
+            for left in std::fs::read_dir(dir.join("index")).into_iter().flatten().flatten() {
+                std::fs::remove_file(left.path()).unwrap();
             }
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -6731,14 +6820,39 @@ mod tests {
         assert_eq!(shapes(&tasks), [(names(3, 6), vec![90], true, true)]);
     }
 
-    /// With no bound every plan is the one made before there was one, and
-    /// the bound a server has unless told (128 GiB) changes no plan of
-    /// files of ordinary rows: the plans of this file's other tests, whose
-    /// files are of a byte each, and those of the tests of the bound.
+    #[derive(clap::Parser)]
+    struct AskedToMerge {
+        #[command(flatten)]
+        merge: MergeArgs,
+    }
+
+    /// `siglake merge` bounds the stored bytes a merged file has sources
+    /// of as `--max-file-gib` says: 128 GiB unless told, and none at 0.
     #[test]
-    fn with_no_bound_on_a_merged_files_bytes_the_plans_are_as_they_were() {
+    fn a_merge_command_bounds_a_merged_files_bytes_as_its_flag_says() {
+        use clap::Parser;
+        let policy = |flags: &[&str]| AskedToMerge::parse_from(["merge", "--table", "file:///nowhere"].iter().chain(flags).copied()).merge.policy();
+        assert_eq!(policy(&[]).max_file_bytes, 128 << 30);
+        assert_eq!(policy(&["--max-file-gib", "0.5"]).max_file_bytes, 1 << 29);
+        assert_eq!(policy(&["--merge-max-file-gib", "2"]).max_file_bytes, 2 << 30);
+        assert_eq!(policy(&["--max-file-gib", "0"]).max_file_bytes, 0);
+    }
+
+    /// A bound said in GiB is that many bytes: none at zero or where what
+    /// is said is no number of bytes, and a byte where it comes to less.
+    #[test]
+    fn a_bound_said_in_gib_is_one_in_bytes() {
         assert_eq!([128.0, 0.5, 0.0, -1.0, f64::NAN, 1e-10, f64::MIN_POSITIVE].map(Policy::bytes_of_gib), [137_438_953_472, 536_870_912, 0, 0, 0, 1, 1]);
         assert_eq!(Policy::default().max_file_bytes, 0);
+    }
+
+    /// With no bound, and with the bound a server has unless told (128
+    /// GiB), the plans of files of ordinary rows are the ones written out
+    /// here: those the tests that were there before the bound hold of
+    /// files of a byte each, and those of the inputs of the tests of the
+    /// bound.
+    #[test]
+    fn with_no_bound_on_a_merged_files_bytes_the_plans_are_as_they_were() {
         let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
         let default = Policy { max_file_bytes: Policy::bytes_of_gib(128.0), ..policy };
         // Ten commits of late rows and ten of the others, turn about: a
@@ -6750,26 +6864,26 @@ mod tests {
             (manifest, Arc::new((0..4).map(|k| LiveFile { path: name(k), rows: 25, size: 1, min_ts_ns: n as i64, max_ts_ns: n as i64, sorted: true, day: None, index: None }).collect()))
         };
         let turn_about: Vec<Commit> = (0..20).map(|n| commit(n, n % 2 == 1)).collect();
-        let tasks = plan(turn_about.clone(), &policy, Waiting::Wait);
-        assert_eq!(tasks.iter().map(|task| (task.manifests.len(), task.outputs.len(), task.bound)).collect::<Vec<_>>(), [(10, 1, false), (10, 1, false)]);
+        let bounds = [0, default.max_file_bytes];
+        for max_file_bytes in bounds {
+            let tasks = plan(turn_about.clone(), &Policy { max_file_bytes, ..policy }, Waiting::Wait);
+            assert_eq!(tasks.iter().map(|task| (task.manifests.len(), task.outputs.len(), task.bound)).collect::<Vec<_>>(), [(10, 1, false), (10, 1, false)], "{max_file_bytes}");
+        }
         // Old files, as `the_commits_no_merge_takes_again_are_told_and_a_gathered_manifest_is_left_alone`
         // has them: put together before, left beside, waiting for a fourth.
         let old = Policy { old_target_rows: 40_000, old_after_ns: 1000, ..policy };
         let rows = [40_000, 10_000, 40_000, 10_000, 10_000, 10_000];
         let olds: Vec<Commit> = rows.iter().enumerate().map(|(n, &rows)| sized(&format!("c{n:02}"), n as i64, rows, 1)).chain([sized("c06", 6000, 100, 1), sized("c07", 6001, 40_000, 1), sized("c08", 9000, 40_000, 1)]).collect();
         let told = |commits: &[Commit], policy: &Policy| -> Vec<String> { settled(commits.to_vec(), policy, newest_ns(commits), &HashSet::new()).into_iter().map(|m| m.path).collect() };
-        assert_eq!(told(&olds, &old), ["c00", "c01", "c02", "c03", "c04", "c05", "c07", "c08"]);
+        for max_file_bytes in bounds {
+            assert_eq!(told(&olds, &Policy { max_file_bytes, ..old }), ["c00", "c01", "c02", "c03", "c04", "c05", "c07", "c08"], "{max_file_bytes}");
+        }
         // And the inputs of the tests of the bound.
         let fresh: Vec<Commit> = (0..12).map(|n| sized(&format!("c{n:02}"), n, 100, 20)).collect();
         let aged: Vec<Commit> = (0..8).map(|n| sized(&format!("c{n:02}"), n, 10_000, 30)).chain([sized("new", 9000, 40_000, 30)]).collect();
-        assert_eq!(shapes(&plan(fresh.clone(), &policy, Waiting::Wait)), [(names(0, 12), vec![240], false, false)]);
-        assert_eq!(shapes(&plan(aged.clone(), &old, Waiting::Wait)), [(names(0, 4), vec![120], true, false), (names(4, 8), vec![120], true, false)]);
-        for what in [Waiting::Wait, Waiting::Settle, Waiting::All] {
-            for (commits, policy) in [(&turn_about, policy), (&olds, old), (&fresh, policy), (&aged, old), (&fresh, old)] {
-                let none = shapes(&plan(commits.clone(), &Policy { max_file_bytes: 0, ..policy }, what));
-                assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: default.max_file_bytes, ..policy }, what)), none, "{what:?}");
-                assert_eq!(told(commits, &Policy { max_file_bytes: default.max_file_bytes, ..policy }), told(commits, &Policy { max_file_bytes: 0, ..policy }), "{what:?}");
-            }
+        for max_file_bytes in bounds {
+            assert_eq!(shapes(&plan(fresh.clone(), &Policy { max_file_bytes, ..policy }, Waiting::Wait)), [(names(0, 12), vec![240], false, false)], "{max_file_bytes}");
+            assert_eq!(shapes(&plan(aged.clone(), &Policy { max_file_bytes, ..old }, Waiting::Wait)), [(names(0, 4), vec![120], true, false), (names(4, 8), vec![120], true, false)], "{max_file_bytes}");
         }
     }
 

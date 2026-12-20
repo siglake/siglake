@@ -248,6 +248,22 @@ pub struct CompactArgs {
 }
 
 impl CompactArgs {
+    /// What the compactor's merges are planned by, as its flags say.
+    fn policy(&self) -> Policy {
+        Policy {
+            target_rows: self.target_rows,
+            merge_factor: self.merge_factor,
+            max_merge_factor: self.max_merge_factor,
+            min_level_rows: self.min_level_rows,
+            old_target_rows: self.old_target_rows,
+            old_after_ns: (self.old_after_secs * 1e9) as i64,
+            fold_late: self.fold_late,
+            max_file_bytes: Policy::bytes_of_gib(self.max_file_gib),
+        }
+    }
+}
+
+impl CompactArgs {
     /// The name this compactor writes the table under.
     pub fn compactor_name(&self) -> String {
         let given = self.name.as_deref().and_then(writer_name);
@@ -677,16 +693,7 @@ async fn compact_table(
     };
     let quiet = (scope == Scope::All && args.quiet_secs > 0.0).then(|| Duration::from_secs_f64(args.quiet_secs));
     let cfg = MergeConfig {
-        policy: Policy {
-            target_rows: args.target_rows,
-            merge_factor: args.merge_factor,
-            max_merge_factor: args.max_merge_factor,
-            min_level_rows: args.min_level_rows,
-            old_target_rows: args.old_target_rows,
-            old_after_ns: (args.old_after_secs * 1e9) as i64,
-            fold_late: args.fold_late,
-            max_file_bytes: Policy::bytes_of_gib(args.max_file_gib),
-        },
+        policy: args.policy(),
         jobs: args.jobs.unwrap_or(half).max(1),
         old_jobs: args.old_jobs.unwrap_or(half).max(1),
         fetches: args.fetches.max(1),
@@ -960,6 +967,17 @@ async fn answer(listener: tokio::net::TcpListener, metrics: Arc<Metrics>) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// A compactor bounds the stored bytes a merged file has sources of as
+    /// `--max-file-gib` says: 128 GiB unless told, and none at 0.
+    #[test]
+    fn a_compactor_bounds_a_merged_files_bytes_as_its_flag_says() {
+        let policy = |flags: &[&str]| Cli::parse_from(["x", "--table", "file:///nowhere", "--name", "c1"].iter().chain(flags).copied()).args.policy();
+        assert_eq!(policy(&[]).max_file_bytes, 128 << 30);
+        assert_eq!(policy(&["--max-file-gib", "0.5"]).max_file_bytes, 1 << 29);
+        assert_eq!(policy(&["--merge-max-file-gib", "2"]).max_file_bytes, 2 << 30);
+        assert_eq!(policy(&["--max-file-gib", "0"]).max_file_bytes, 0);
+    }
 
     #[derive(Parser)]
     struct Cli {

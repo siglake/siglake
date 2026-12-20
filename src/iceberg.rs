@@ -3796,8 +3796,38 @@ mod tests {
     /// A store that answers a write made only where no object has the name
     /// as `says`: with the 501 of a store that has no such write, with the
     /// client's own word for that, or with a refusal for having too much.
+    /// Or, where it says `turns`, a store that pushes back: every put,
+    /// and every upload in parts as it is begun, is a while in the store;
+    /// the first nine are refused and the rest go through.
     #[derive(Debug)]
-    struct Unconditional(Arc<dyn ObjectStore>, &'static str);
+    struct Unconditional(Arc<dyn ObjectStore>, &'static str, Arc<Turns>);
+
+    /// What a store that pushes back has counted: the requests it has
+    /// answered, those in it now, and the most that were in it at once
+    /// among those that came after the first six, which come together,
+    /// and while it still refused.
+    #[derive(Debug, Default)]
+    struct Turns {
+        answered: std::sync::atomic::AtomicU64,
+        now: std::sync::atomic::AtomicU64,
+        most: std::sync::atomic::AtomicU64,
+    }
+
+    impl Unconditional {
+        async fn turn(&self) -> object_store::Result<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let (answered, now) = (self.2.answered.load(SeqCst), self.2.now.fetch_add(1, SeqCst) + 1);
+            if (6..9).contains(&answered) {
+                self.2.most.fetch_max(now, SeqCst);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.2.now.fetch_sub(1, SeqCst);
+            match self.2.answered.fetch_add(1, SeqCst) {
+                0..=8 => Err(object_store::Error::Generic { store: crate::faults::STORE, source: "the store has too much to do".into() }),
+                _ => Ok(()),
+            }
+        }
+    }
 
     impl std::fmt::Display for Unconditional {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3808,6 +3838,10 @@ mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for Unconditional {
         async fn put_opts(&self, location: &StorePath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            if self.1 == "turns" {
+                self.turn().await?;
+                return self.0.put_opts(location, payload, opts).await;
+            }
             if !matches!(opts.mode, PutMode::Create) {
                 return self.0.put_opts(location, payload, opts).await;
             }
@@ -3823,6 +3857,9 @@ mod tests {
         }
 
         async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            if self.1 == "turns" {
+                self.turn().await?;
+            }
             self.0.put_multipart_opts(location, opts).await
         }
 
@@ -3854,7 +3891,7 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_says_it_has_no_conditional_write_is_said_to_have_none() {
         let made = |says: &'static str| async move {
-            let store = Store { store: Arc::new(Unconditional(Arc::new(object_store::memory::InMemory::new()), says)), prefix: String::new(), url: format!("memory:///unconditional-{says}"), pointer: None, again: None };
+            let store = Store { store: Arc::new(Unconditional(Arc::new(object_store::memory::InMemory::new()), says, Arc::default())), prefix: String::new(), url: format!("memory:///unconditional-{says}"), pointer: None, again: None };
             let failed = Table::open_or_create(store, TableOptions::default()).await.err().expect("a table made without the write that makes it");
             format!("{failed:#}")
         };
@@ -3865,6 +3902,50 @@ mod tests {
         }
         let said = made("503").await;
         assert!(said.starts_with("put ") && said.contains("503 Service Unavailable") && !said.contains("no write"), "{said}");
+
+        // Of a table that is there, at a commit: the version is not put,
+        // and what the commit fails with says the same. The commit does
+        // not end for it: it is tried again, as after any failure.
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let over = |store: Arc<dyn ObjectStore>| Store { store, prefix: String::new(), url: "memory:///unconditional-later".to_string(), pointer: None, again: None };
+        Table::open_or_create(over(inner.clone()), TableOptions::default()).await.unwrap();
+        let later = over(Arc::new(Unconditional(inner, "501", Arc::default())));
+        let said = format!("{:#}", put_version(&later, None, 2, b"{}".to_vec()).await.err().expect("a version put without the write that puts it"));
+        assert!(said.starts_with("the store says it has no write that is made only where no object has the name yet (`If-None-Match: *`).") && said.contains("501 Not Implemented"), "{said}");
+        let mut table = Table::open(later, TableOptions::default()).await.unwrap().expect("the table made before");
+        tokio::time::pause();
+        let tried = tokio::time::timeout(Duration::from_secs(5), table.append(&[file(1)], None)).await;
+        assert!(tried.is_err(), "a commit ended in a store with no write to commit by");
+    }
+
+    /// What a table writes of itself goes to a store that pushes back in
+    /// its turn among the uploads to that store, one at a time: a
+    /// manifest, and one large enough to go in parts.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_table_writes_of_itself_takes_its_turn_in_a_store_that_pushes_back() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for large in [false, true] {
+            let (inner, turns): (Arc<dyn ObjectStore>, Arc<Turns>) = (Arc::new(object_store::memory::InMemory::new()), Arc::default());
+            let store = Store { store: Arc::new(Unconditional(inner.clone(), "turns", turns.clone())), prefix: String::new(), url: format!("memory:///turns-{large}"), pointer: None, again: None };
+            let body = Bytes::from(vec![7u8; if large { (32 << 20) + 1 } else { 1024 }]);
+            let key = |n: usize| StorePath::from(format!("metadata/m{n}.avro"));
+            // Six at once, each refused; then each tried again, of which
+            // the store refuses three more.
+            let puts = (0..6).map(|n| {
+                let (store, body) = (store.clone(), body.clone());
+                async move {
+                    match large {
+                        true => put_large_retry(&store, &key(n), body).await,
+                        false => put_retry(&store, &key(n), body.to_vec()).await,
+                    }
+                }
+            });
+            futures_util::future::join_all(puts).await;
+            assert_eq!((turns.answered.load(SeqCst), turns.most.load(SeqCst)), (15, 1), "in parts: {large}");
+            for n in 0..6 {
+                assert_eq!(inner.get(&key(n)).await.unwrap().bytes().await.unwrap().len(), body.len());
+            }
+        }
     }
 
     #[test]

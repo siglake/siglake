@@ -350,6 +350,20 @@ pub const MERGE_QUIET_SECS: f64 = 30.0;
 pub const DEFAULT_INDEX: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,any-script";
 
 impl EngineArgs {
+    /// What the server's merges are planned by, as these settings say.
+    pub(crate) fn merge_policy(&self) -> Policy {
+        Policy {
+            target_rows: self.merge_target_rows,
+            merge_factor: self.merge_factor,
+            max_merge_factor: self.max_merge_factor,
+            min_level_rows: self.merge_min_level_rows,
+            old_target_rows: if self.compactor { 0 } else { self.merge_old_target_rows },
+            old_after_ns: (self.merge_old_after_secs * 1e9) as i64,
+            fold_late: self.merge_fold_late && !self.compactor,
+            max_file_bytes: Policy::bytes_of_gib(self.merge_max_file_gib),
+        }
+    }
+
     /// The store of the table these settings name, as its catalog keeps it
     /// when there is one. `None`: no table (`--sink null`).
     pub fn table_store(&self) -> Result<Option<Store>> {
@@ -582,16 +596,7 @@ impl Engine {
                 attributes: index.attributes_of(),
                 index: Some(index),
                 merge: merge_rt.as_ref().map(|rt| MergeConfig {
-                    policy: Policy {
-                        target_rows: args.merge_target_rows,
-                        merge_factor: args.merge_factor,
-                        max_merge_factor: args.max_merge_factor,
-                        min_level_rows: args.merge_min_level_rows,
-                        old_target_rows: if args.compactor { 0 } else { args.merge_old_target_rows },
-                        old_after_ns: (args.merge_old_after_secs * 1e9) as i64,
-                        fold_late: args.merge_fold_late && !args.compactor,
-                        max_file_bytes: Policy::bytes_of_gib(args.merge_max_file_gib),
-                    },
+                    policy: args.merge_policy(),
                     jobs: args.merge_jobs,
                     old_jobs: args.merge_old_jobs,
                     fetches: 16,

@@ -28,16 +28,18 @@ prototype's repository, before the code moved here.
   versions goes to one writer by a write the store makes only where no
   object has the name yet (`If-None-Match: *`). S3 and Google Cloud
   Storage have it. Of a store that answers that it has no such write
-  (501), a server says so: it ends when it is to make the table, and at a
-  commit it says it each time it tries. Such a store takes tables kept in
-  a catalog, where the catalog says whose each version is. A store that
-  takes the write and does not hold to its condition says nothing, and a
-  server does not tell it from one that does: that takes writing one name
-  twice, which it does not do, and there two writers of one table would
-  each take a version for its own. Before a table without a catalog goes
-  to a store that is neither of the two, write one name twice with the
-  condition (`aws s3api put-object --if-none-match '*'`, with the
-  store's endpoint): the second has to be refused (412).
+  (501), a server says so: it ends when it is to make the table, and a
+  commit is tried again each half second, with a line in the log that
+  says so when it first fails and each minute after. Such a store takes
+  tables kept in a catalog, where the catalog says whose each version
+  is. A store that takes the write and does not hold to its condition
+  says nothing, and a server does not tell it from one that does: that
+  takes writing one name twice, which it does not do, and there two
+  writers of one table would each take a version for its own. Before a
+  table without a catalog goes to a store that is neither of the two,
+  write one name twice with the condition (`aws s3api put-object
+  --if-none-match '*'`, with the store's endpoint): the second has to be
+  refused (412).
 - **A disk for each ingest server's write-ahead log** (`--wal-dir`). A
   request is acknowledged once it is synced there, so the disk's sync rate
   bounds the ingest rate. Measured on local NVMe and on EBS gp3 at 8,000 IOPS

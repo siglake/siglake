@@ -2755,6 +2755,14 @@ mod tests {
             first.await.unwrap().unwrap_err();
             assert_eq!(sent.counted(), (2, 1, 0));
 
+            // Given up by its sender: when that is done the store has let
+            // go of the upload, and not at some time after.
+            let (store, sent) = Sent::over(u64::MAX);
+            let mut upload = Upload::begin(&store, &store.key("given up"), 1024).await.unwrap();
+            upload.put(bytes.slice(..1024));
+            upload.abort().await;
+            assert_eq!(sent.counted(), (1, 0, 1), "an upload was not given up by the time its sender had given it up");
+
             // Parts that never arrive: given up after their bound.
             let (store, sent) = Sent::over(u64::MAX);
             sent.slow_ms.store(3_600_000, Relaxed);

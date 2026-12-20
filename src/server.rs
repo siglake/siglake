@@ -2488,6 +2488,17 @@ mod tests {
         Request::get(format!("http://{addr}/")).header("host", addr.to_string()).body(Empty::new()).unwrap()
     }
 
+    /// A server bounds the stored bytes a merged file has sources of as
+    /// `--merge-max-file-gib` says: 128 GiB unless told, and none at 0.
+    #[test]
+    fn a_server_bounds_a_merged_files_bytes_as_its_flag_says() {
+        use clap::Parser;
+        let policy = |flags: &[&str]| Asked::parse_from(["serve"].iter().chain(flags).copied()).serve.engine.merge_policy();
+        assert_eq!(policy(&[]).max_file_bytes, 128 << 30);
+        assert_eq!(policy(&["--merge-max-file-gib", "0.5"]).max_file_bytes, 1 << 29);
+        assert_eq!(policy(&["--merge-max-file-gib", "0"]).max_file_bytes, 0);
+    }
+
     #[derive(clap::Parser)]
     struct Asked {
         #[command(flatten)]

@@ -1060,6 +1060,24 @@ fn size_of(data: &Bytes, index: &Option<Bytes>) -> u64 {
 mod tests {
     use super::*;
 
+    /// A table that is closed waits for the work on old files it has ended
+    /// to say that it is done, [`END_WITHIN`] and no longer; and then for
+    /// the uploads nothing waits for, as long again at the most.
+    #[tokio::test(start_paused = true)]
+    async fn a_table_that_is_closed_waits_a_bounded_time_for_the_work_it_ends() {
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///closed".to_string(), pointer: None, again: None };
+        let mut table = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        let cfg = MergeConfig { policy: Policy::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let mut merger = Merger::new(cfg, store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+        // Work that never says it is done.
+        merger.under_way = 1;
+        let began = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(3600), merger.end(&mut table)).await.expect("a table was not closed, for work that did not say it was done");
+        let waited = began.elapsed();
+        assert!(waited >= END_WITHIN && waited <= 2 * END_WITHIN + Duration::from_secs(1), "{waited:?}");
+        merger.under_way = 0;
+    }
+
     /// A merge that failed waits half a second, twice as long after each
     /// time more and five minutes at the most; and the log says what it
     /// was, how many times it has failed and when it is tried next, and
