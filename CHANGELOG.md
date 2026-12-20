@@ -174,9 +174,16 @@
   next, and after five failures in the same way that it will not go
   through until what it fails for is mended. Nothing is given up for
   good. `siglake_merges_waiting_after_failure` (and
-  `merges_waiting_after_failure` in a compactor's report and the
+  `merges_waiting_after_failure` in the
   statistics) is how many merges wait so, and `siglake loadgen
-  --wait-merged` takes a table with one for a table not yet at rest. Its
+  --wait-merged` takes a table with one for a table not yet at rest. A
+  compactor's report names each merge that had failed and not gone
+  through when it stopped (`merges_owed`) and says how many of them still
+  waited (`merges_waiting_after_failure`). One told to stop when it has
+  nothing to do (`--until-idle-secs`, for a measurement) takes a merge
+  that waits so for work it has, however long the wait; once every such
+  merge has failed five times running in the same way it stops all the
+  same, with a status that is not zero. Its
   cost: merges that failed while a store was away begin again up to five
   minutes after it is back, where it was half a minute. In 1.0.0 and
   1.0.1.

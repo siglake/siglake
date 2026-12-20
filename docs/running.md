@@ -1463,9 +1463,16 @@ request the client has given up on.
   The cost of the longer wait: merges that failed while a store was away
   for some minutes begin again up to five minutes after it is back,
   where it was half a minute.
-- **A compactor** does the same with its merges, and its report has
-  `merges_waiting_after_failure` beside `merge_failures`. What its upkeep
-  could not delete it says and tries at its next look.
+- **A compactor** does the same with its merges. Its report, beside
+  `merge_failures`, names each merge that had failed and not gone through
+  when it stopped (`merges_owed`: what it was, the first of its files, how
+  many times it failed running and how many of those in the same way) and
+  says how many of them still waited (`merges_waiting_after_failure`).
+  One told to stop when it has nothing to do (`--until-idle-secs`, for a
+  measurement) does not stop while such a merge waits; once every one of
+  them has failed five times running in the same way it stops all the
+  same, and its status is not zero. What its upkeep could not delete it
+  says and tries at its next look.
 - **A reader** tells a question whose read failed to ask again: 503 with
   the kind `store` and `Retry-After: 1`. Nothing of the failure is kept,
   and the next question reads anew.

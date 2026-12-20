@@ -77,7 +77,7 @@ use crate::batch::{Partition, Shape};
 use crate::iceberg::{writer_name, Table, TableOptions};
 use crate::merge::Policy;
 use crate::catalog::{Catalog, TableName};
-use crate::merger::{MergeConfig, Merger, Places, Scope};
+use crate::merger::{MergeConfig, Merger, Owed, Places, Scope};
 use crate::metrics::{memory_bytes, prometheus, unix_ms, Metrics, Part};
 use crate::sink::{SinkSpec, Store};
 use crate::upkeep::UpkeepConfig;
@@ -239,6 +239,10 @@ pub struct CompactArgs {
     /// Stop once this many seconds have passed with no new version of the
     /// table from another writer, no merge ended and nothing due: for a
     /// measurement. Without it the compactor runs until it is told to stop.
+    /// A merge that failed and waits to be made again is due, however long
+    /// its wait. Once every such merge has failed five times running in
+    /// the same way the compactor stops all the same: its report names
+    /// them (`merges_owed`) and its status is not zero.
     #[arg(long)]
     pub until_idle_secs: Option<f64>,
 }
@@ -286,6 +290,11 @@ pub fn run_compact(args: CompactArgs) -> Result<()> {
         }
     }))?;
     println!("{report}");
+    // One that stopped by itself with merges owed says so by its status.
+    if report["ended_owing"].as_bool() == Some(true) {
+        let owed = report["merges_owed"].as_array().map_or(0, Vec::len);
+        bail!("the compactor stops with {owed} merges owed that failed {} times or more running in the same way: its report names them (merges_owed)", crate::merger::ALIKE_PLAIN);
+    }
     Ok(())
 }
 
@@ -301,7 +310,6 @@ fn done(metrics: &Metrics) -> serde_json::Map<String, serde_json::Value> {
         ("left_merges", count(&metrics.left_merges)),
         ("merge_commits", count(&metrics.merge_commits)),
         ("merge_failures", count(&metrics.merge_failures)),
-        ("merges_waiting_after_failure", count(&metrics.merges_waiting_after_failure)),
         ("merges_bound_by_bytes", count(&metrics.merges_bound_by_bytes)),
         ("commit_conflicts", count(&metrics.commit_conflicts)),
         ("upkeep_runs", count(&metrics.upkeep_runs)),
@@ -555,6 +563,21 @@ pub async fn compact_namespaces(catalog: Arc<Catalog>, args: &CompactArgs, metri
     report.insert("table_failures".into(), json!(works.failures));
     report.insert("rows".into(), json!(reports.iter().filter(|table| table.get("handed_to").is_none()).filter_map(|table| table["rows"].as_u64()).sum::<u64>()));
     report.extend(done(&metrics));
+    // What each table was still owed when its work ended: the merges that
+    // had failed and not gone through since, each with its table's name.
+    report.insert("merges_waiting_after_failure".into(), json!(reports.iter().filter_map(|table| table["merges_waiting_after_failure"].as_u64()).sum::<u64>()));
+    let owed: Vec<serde_json::Value> = reports
+        .iter()
+        .flat_map(|table| {
+            table["merges_owed"].as_array().into_iter().flatten().map(|owed| {
+                let mut owed = owed.clone();
+                owed["table"] = table["name"].clone();
+                owed
+            })
+        })
+        .collect();
+    report.insert("merges_owed".into(), json!(owed));
+    report.insert("ended_owing".into(), json!(reports.iter().any(|table| table["ended_owing"].as_bool() == Some(true))));
     report.insert("of_tables".into(), json!(reports));
     Ok(report.into())
 }
@@ -711,6 +734,9 @@ async fn compact_table(
     // Set once the table is another compactor's: what is under way is
     // finished, and nothing more begun.
     let mut leaving = false;
+    // Set where the compactor stops by itself (`--until-idle-secs`) with
+    // merges owed that being tried again will not mend.
+    let mut ended_owing = false;
     let kept = Kept(Part::default(), metrics.clone());
     let (mut unread, mut unkept) = (Unasked::default(), Unasked::default());
     loop {
@@ -772,7 +798,18 @@ async fn compact_table(
         if let Some(idle) = args.until_idle_secs {
             let idle = Duration::from_secs_f64(idle);
             if merger.idle() && metrics.old_rows_waiting.load(Relaxed) == 0 && news.elapsed() >= idle && ended.elapsed() >= idle {
-                break;
+                // A merge that failed and has not gone through since is
+                // owed, and under way to nobody while it waits: it is made
+                // again when its wait is over, and that is waited for
+                // here, however long. One that has failed so many times in
+                // the same way is not mended by being tried again, and
+                // does not keep a compactor for ever: once every merge
+                // owed is such, this stops and says what it leaves owed.
+                let owed = merger.owed();
+                if owed.iter().all(Owed::plain) {
+                    ended_owing = !owed.is_empty();
+                    break;
+                }
             }
         }
         tokio::select! {
@@ -801,6 +838,12 @@ async fn compact_table(
     // names.
     merger.drain(&mut table).await;
     merger.end(&mut table).await;
+    // What the table is owed as this goes, read while there is a merger to
+    // say it: its figures leave the process's counts with it.
+    let (waiting_after, owed): (u64, Vec<serde_json::Value>) = (merger.waiting_after(), merger.owed().iter().map(Owed::said).collect());
+    if ended_owing {
+        eprintln!("compactor {name} stops with {} merges of the table{called} owed, which will not go through until what they fail for is mended", owed.len());
+    }
     if let Some(look) = look_over {
         let _ = look.await;
     }
@@ -821,6 +864,9 @@ async fn compact_table(
         "looks": looks,
         "version": table.version(),
         "rows": table.total_rows(),
+        "merges_waiting_after_failure": waiting_after,
+        "merges_owed": owed,
+        "ended_owing": ended_owing,
     }))
 }
 
@@ -919,6 +965,55 @@ mod tests {
     struct Cli {
         #[command(flatten)]
         args: CompactArgs,
+    }
+
+    /// A merge that failed and waits to be made again is owed: a
+    /// compactor told to stop when it has nothing to do does not stop
+    /// while such a merge waits, however much longer than its idle time
+    /// the wait is. A merge that cannot go through does not keep it for
+    /// ever either: once every merge owed has failed five times running in
+    /// the same way it stops, its report names what it leaves owed and
+    /// how many of them still wait, and its status is not zero.
+    #[test]
+    fn a_compactor_does_not_stop_as_idle_while_a_merge_is_owed() {
+        let dir = std::env::temp_dir().join(format!("siglake-compact-owed-{}", uuid::Uuid::now_v7().simple()));
+        let location = format!("file://{}", dir.display());
+        let spec: SinkSpec = location.parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        // Four commits of one small file each, and none of the files is
+        // there: their merge is due, and fails the same way each time.
+        runtime.block_on(async {
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            for commit in 0..4i64 {
+                let file = crate::iceberg::DataFile {
+                    path: store.url_for(&format!("data/gone-{commit}.parquet")),
+                    size: 4096,
+                    rows: 1000,
+                    min_ts_ns: commit * 1_000_000_000,
+                    max_ts_ns: commit * 1_000_000_000 + 999,
+                    sorted: true,
+                    day: None,
+                    stats: None,
+                    index: None,
+                    index_blob: None,
+                };
+                table.append(&[file], None).await.unwrap();
+            }
+        });
+        // Idle for 50 ms is over long before the merge's third wait is.
+        let args = Cli::parse_from(["x", "--table", &location, "--name", "c1", "--take", "all", "--merge-factor", "2", "--max-merge-factor", "4", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"]).args;
+        let report = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), compact(store.clone(), &args, Arc::new(Metrics::default()))).await }).expect("the compactor did not stop").unwrap();
+        let owed = report["merges_owed"].as_array().unwrap();
+        assert_eq!((owed.len(), report["ended_owing"].as_bool(), report["merges_waiting_after_failure"].as_u64(), report["merges"].as_u64()), (1, Some(true), Some(1), Some(0)), "{report}");
+        assert!(report["merge_failures"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN), "{report}");
+        assert!(owed[0]["alike"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN) && owed[0]["failures"].as_u64() == report["merge_failures"].as_u64(), "{report}");
+        assert_eq!((owed[0]["what"].as_str(), owed[0]["commits"].as_u64()), (Some("a merge"), Some(4)), "{report}");
+        assert!(owed[0]["first_file"].as_str().unwrap().contains("data/gone-") && owed[0]["way"].as_str().unwrap().starts_with("the store's"), "{report}");
+        // The command itself: its status is not zero.
+        let stopped = run_compact(args).unwrap_err();
+        assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A compactor started on a table nobody writes to, with nothing due,

@@ -197,7 +197,7 @@ pub(crate) const AFTER_FAILURES_MOST: Duration = Duration::from_secs(300);
 
 /// After how many failures in the same way, one after another, the log
 /// says of a merge that it will not go through by itself.
-const ALIKE_PLAIN: u32 = 5;
+pub(crate) const ALIKE_PLAIN: u32 = 5;
 
 /// How long a merge that has failed `failures` times running waits.
 fn wait_after(failures: u32) -> Duration {
@@ -216,6 +216,36 @@ struct Failed {
     way: String,
     /// When a merge may take the commit again.
     not_before: Instant,
+    /// What the merge was, and the first of its files.
+    what: &'static str,
+    first: String,
+}
+
+/// A merge that failed and has not gone through since: one its table is
+/// owed, whether it still waits or is due again.
+#[derive(Clone, Debug)]
+pub(crate) struct Owed {
+    pub(crate) what: &'static str,
+    /// The first of its files, and how many commits it was of.
+    pub(crate) first: String,
+    pub(crate) commits: usize,
+    /// How many times running it has failed, how many of the last in the
+    /// same way, and that way.
+    pub(crate) failures: u32,
+    pub(crate) alike: u32,
+    pub(crate) way: String,
+}
+
+impl Owed {
+    /// Whether it has failed in the same way so many times that being
+    /// tried again will not mend it ([`ALIKE_PLAIN`]).
+    pub(crate) fn plain(&self) -> bool {
+        self.alike >= ALIKE_PLAIN
+    }
+
+    pub(crate) fn said(&self) -> serde_json::Value {
+        serde_json::json!({"what": self.what, "first_file": self.first, "commits": self.commits, "failures": self.failures, "alike": self.alike, "way": self.way})
+    }
 }
 
 /// The way a merge failed, to tell a failure like the last from another:
@@ -415,7 +445,7 @@ impl Merger {
         };
         let wait = wait_after(failures);
         self.failed += 1;
-        let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait };
+        let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait, what: tried.what, first: tried.first.clone() };
         eprintln!("{}", said_of(tried, did, &failed, wait, err));
         for path in &tried.manifests {
             self.after.insert(path.clone(), failed.clone());
@@ -431,9 +461,21 @@ impl Merger {
         held
     }
 
+    /// The merges that failed and have not gone through since, in the
+    /// order they last failed: those that still wait, and those whose wait
+    /// is over and that the next plan takes up again.
+    pub(crate) fn owed(&self) -> Vec<Owed> {
+        let mut merges: std::collections::BTreeMap<u64, Owed> = std::collections::BTreeMap::new();
+        for failed in self.after.values() {
+            let Failed { merge, failures, alike, way, what, first, .. } = failed;
+            merges.entry(*merge).or_insert_with(|| Owed { what, first: first.clone(), commits: 0, failures: *failures, alike: *alike, way: way.clone() }).commits += 1;
+        }
+        merges.into_values().collect()
+    }
+
     /// The merges that failed and still wait: not begun again, and not
     /// yet to be.
-    fn waiting_after(&self) -> u64 {
+    pub(crate) fn waiting_after(&self) -> u64 {
         if self.after.is_empty() {
             return 0;
         }
@@ -991,7 +1033,7 @@ mod tests {
         assert_ne!(way_of(&anyhow::anyhow!("row group 12 is short")), way_of(&anyhow::anyhow!("no room")));
 
         let tried = Tried { what: "a merge of old files", manifests: vec!["m1".into(), "m2".into()], files: 4, rows: 16_000, first: "s3://b/t/data/a-7.parquet".into() };
-        let failed = |failures, alike| Failed { merge: 1, failures, alike, way: way_of(&not_there()), not_before: Instant::now() };
+        let failed = |failures, alike| Failed { merge: 1, failures, alike, way: way_of(&not_there()), not_before: Instant::now(), what: "a merge", first: String::new() };
         let first = said_of(&tried, "failed", &failed(1, 1), wait_after(1), &not_there());
         assert!(first.starts_with("a merge of old files failed, for the first time, and is tried again in 0.0 s; the table's other merges go on (4 files of 2 commits, 16000 rows, the first s3://b/t/data/a-7.parquet): reading a source"), "{first}");
         let third = said_of(&tried, "failed", &failed(3, 2), Duration::from_secs(2), &not_there());
