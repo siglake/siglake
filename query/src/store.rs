@@ -47,6 +47,9 @@ pub struct Reads {
     /// came to give them their times later than the pace's first burst
     /// makes up for ([`Pace`]), as on threads that are all busy.
     pub pace_late_ns: AtomicU64,
+    /// The most askers that had reads waiting at one pace at once
+    /// ([`Asking`]), those that say nothing being one.
+    pub pace_questions_most: AtomicU64,
     /// The runtime the questions are answered on, where the reader has
     /// said ([`crate::Engine::answers_on`]): what works for every
     /// question's reads runs there, on whichever runtime a read came
@@ -518,7 +521,17 @@ pub struct Counted {
 /// A task that comes to give times later than the burst makes up for
 /// leaves the pace unused for the time between, where each read once took
 /// its own time as it came. That time is counted
-/// ([`Reads::pace_late_ns`]).
+/// ([`Reads::pace_late_ns`]) and is not made up. A read that comes could
+/// give the waiting reads their times itself. That was measured, twice
+/// each way, on a reader asked for more than it can do: it answered fewer
+/// short questions, with about twice the reads under way at the store.
+/// As that is read, the task run late on busy threads is the pace going
+/// no faster than the threads take what was read, and the reads it holds
+/// back wait here, where a read of each question goes in turn, and not at
+/// the store, where none does.
+///
+/// The pace's time is the runtime's ([`tokio::time::Instant`]): the
+/// machine's, but where a test steps it.
 #[derive(Debug)]
 struct Pace {
     bytes_a_second: f64,
@@ -539,17 +552,17 @@ const AHEAD: Duration = Duration::from_millis(5);
 #[derive(Debug)]
 struct Paced {
     /// When the bytes given a time so far have all had their turn.
-    at: Instant,
+    at: tokio::time::Instant,
     /// The reads that wait for a time, by whose they are ([`Asking`]; 0 for
     /// those that say nothing), in the order the questions' turns come.
-    waiting: std::collections::VecDeque<(usize, std::collections::VecDeque<(u64, tokio::sync::oneshot::Sender<Instant>)>)>,
-    /// Whether a task is giving them their times ([`Pace::turns`]).
+    waiting: std::collections::VecDeque<(usize, std::collections::VecDeque<(u64, tokio::sync::oneshot::Sender<tokio::time::Instant>)>)>,
+    /// Whether a task is giving them their times ([`Giving::turns`]).
     turning: bool,
 }
 
 impl Paced {
     /// The time of a read of `bytes`, which is the next to be sent.
-    fn next(&mut self, bytes: u64, now: Instant, pace: &Pace) -> Instant {
+    fn next(&mut self, bytes: u64, now: tokio::time::Instant, pace: &Pace) -> tokio::time::Instant {
         let at = self.at.max(now.checked_sub(pace.burst).unwrap_or(now));
         self.at = at + Duration::from_secs_f64(bytes as f64 / pace.bytes_a_second);
         at
@@ -558,7 +571,7 @@ impl Paced {
     /// The read whose turn it is: the first of the question at the head,
     /// which goes to the back with what it has left. One whose asker has
     /// stopped waiting is passed.
-    fn turn(&mut self) -> Option<(u64, tokio::sync::oneshot::Sender<Instant>)> {
+    fn turn(&mut self) -> Option<(u64, tokio::sync::oneshot::Sender<tokio::time::Instant>)> {
         loop {
             let (whose, mut reads) = self.waiting.pop_front()?;
             while reads.front().is_some_and(|(_, told)| told.is_closed()) {
@@ -571,6 +584,26 @@ impl Paced {
             return Some(read);
         }
     }
+
+    /// Give the reads that wait their times, a read of each question in
+    /// turn, no further ahead of `now` than [`AHEAD`], by the task that
+    /// does so ([`Giving`]). When the next is to be given its time, and
+    /// `None` when none is left waiting.
+    fn gives(&mut self, now: tokio::time::Instant, pace: &Pace) -> Option<tokio::time::Instant> {
+        // Come later than the burst makes up for: the pace stood still
+        // that long with these waiting.
+        if let Some(late) = now.checked_sub(pace.burst).and_then(|from| from.checked_duration_since(self.at)) {
+            pace.reads.pace_late_ns.fetch_add(late.as_nanos() as u64, Relaxed);
+        }
+        loop {
+            if self.at > now + AHEAD {
+                return Some(self.at - AHEAD);
+            }
+            let (bytes, tell) = self.turn()?;
+            let at = self.next(bytes, now, pace);
+            let _ = tell.send(at);
+        }
+    }
 }
 
 impl Pace {
@@ -578,7 +611,7 @@ impl Pace {
         Arc::new(Pace {
             bytes_a_second: bytes_a_second as f64,
             burst: Duration::from_secs_f64(burst as f64 / bytes_a_second as f64),
-            line: Mutex::new(Paced { at: Instant::now(), waiting: Default::default(), turning: false }),
+            line: Mutex::new(Paced { at: tokio::time::Instant::now(), waiting: Default::default(), turning: false }),
             home_gone: Default::default(),
             reads,
         })
@@ -600,7 +633,7 @@ impl Pace {
     /// Wait until a read of `bytes` for the question `whose` may be sent.
     /// How long that was.
     async fn turn(self: &Arc<Self>, bytes: u64, whose: usize) -> Duration {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         let (told, give) = {
             let mut line = self.line.lock().expect("pace");
             if line.waiting.is_empty() && line.at <= now + AHEAD {
@@ -609,7 +642,10 @@ impl Pace {
                 let (tell, told) = tokio::sync::oneshot::channel();
                 match line.waiting.iter_mut().find(|(of, _)| *of == whose) {
                     Some((_, reads)) => reads.push_back((bytes, tell)),
-                    None => line.waiting.push_back((whose, [(bytes, tell)].into())),
+                    None => {
+                        line.waiting.push_back((whose, [(bytes, tell)].into()));
+                        self.reads.pace_questions_most.fetch_max(line.waiting.len() as u64, Relaxed);
+                    }
                 }
                 (Err(told), !std::mem::replace(&mut line.turning, true))
             }
@@ -626,7 +662,7 @@ impl Pace {
         if at <= now {
             return Duration::ZERO;
         }
-        tokio::time::sleep_until(at.into()).await;
+        tokio::time::sleep_until(at).await;
         now.elapsed()
     }
 
@@ -654,26 +690,16 @@ impl Giving {
         loop {
             let until = {
                 let mut line = self.pace.line.lock().expect("pace");
-                let now = Instant::now();
-                // Come later than the burst makes up for: the pace stood
-                // still that long with these waiting.
-                if let Some(late) = now.checked_sub(self.pace.burst).and_then(|from| from.checked_duration_since(line.at)) {
-                    self.pace.reads.pace_late_ns.fetch_add(late.as_nanos() as u64, Relaxed);
-                }
-                loop {
-                    if line.at > now + AHEAD {
-                        break line.at - AHEAD;
-                    }
-                    let Some((bytes, tell)) = line.turn() else {
+                match line.gives(tokio::time::Instant::now(), &self.pace) {
+                    Some(until) => until,
+                    None => {
                         line.turning = false;
                         self.done = true;
                         return;
-                    };
-                    let at = line.next(bytes, now, &self.pace);
-                    let _ = tell.send(at);
+                    }
                 }
             };
-            tokio::time::sleep_until(until.into()).await;
+            tokio::time::sleep_until(until).await;
         }
     }
 }
@@ -687,7 +713,7 @@ impl Drop for Giving {
             self.pace.home_gone.store(true, Relaxed);
         }
         let mut line = self.pace.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         while let Some((bytes, tell)) = line.turn() {
             let at = line.next(bytes, now, &self.pace);
             let _ = tell.send(at);
@@ -1168,11 +1194,16 @@ mod tests {
     }
 
     /// A megabyte a second: a question asks for half a second of reads at
-    /// once, and another's read of a few bytes comes after them.
-    #[tokio::test]
+    /// once, and another's read of a few bytes comes after them. On a
+    /// clock that is stepped, as are the other tests of a pace on one
+    /// runtime: the times are the ones the pace gives, to the millisecond
+    /// the runtime's timers go by, whatever the machine is doing.
+    #[tokio::test(start_paused = true)]
     async fn reads_that_wait_at_the_pace_take_turns_by_question() {
-        let pace = Pace::new(1 << 20, 0, Arc::default());
-        let began = Instant::now();
+        let ms = Duration::from_millis;
+        let reads = Arc::new(Reads::default());
+        let pace = Pace::new(1 << 20, 0, reads.clone());
+        let began = tokio::time::Instant::now();
         let asked = |bytes: u64, whose: usize| {
             let pace = pace.clone();
             tokio::spawn(async move {
@@ -1181,38 +1212,45 @@ mod tests {
             })
         };
         let many: Vec<_> = (0..10).map(|_| asked(50 << 10, 1)).collect();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(ms(20)).await;
         let (other, said_nothing) = (asked(1 << 10, 2), asked(1 << 10, 0));
         let (other, said_nothing) = (other.await.unwrap(), said_nothing.await.unwrap());
-        // Each behind one read of the first question at the most, and not behind all ten.
-        assert!(other < Duration::from_millis(250) && said_nothing < Duration::from_millis(250), "{other:?} {said_nothing:?}");
-        // The ten are sent in the half second they take at the pace, no sooner.
+        // Each behind the two reads of the first question that had their
+        // times when it came, 49 ms of the pace each, and not behind all
+        // ten: the one is sent at 98 ms, and the other behind its
+        // kilobyte.
+        assert!(other >= ms(95) && other <= ms(100) && said_nothing >= other && said_nothing <= ms(101), "{other:?} {said_nothing:?}");
+        // Three askers' reads waited at once, the one that says nothing among them.
+        assert_eq!(reads.pace_questions_most.load(Relaxed), 3);
+        // The ten are sent in the 441 ms that nine of them and the two
+        // kilobytes take at the pace, no sooner and no later.
         let mut last = Duration::ZERO;
         for sent in many {
             last = last.max(sent.await.unwrap());
         }
-        assert!(last >= Duration::from_millis(430) && last < Duration::from_millis(900), "{last:?}");
+        assert!(last >= ms(440) && last <= ms(445), "{last:?}");
         // With nothing waiting, a read goes at once and no task is left giving turns.
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::sleep(ms(60)).await;
         assert_eq!(pace.turn(1 << 10, 3).await, Duration::ZERO);
         assert!(!pace.line.lock().unwrap().turning);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_read_that_stops_waiting_at_the_pace_takes_no_turn() {
+        let ms = Duration::from_millis;
         let pace = Pace::new(1 << 20, 0, Arc::default());
-        // A second of the line, and behind it a read let go of before its turn.
+        // A fifth of a second of the line, and behind it a read let go of before its turn.
         assert_eq!(pace.turn(200 << 10, 1).await, Duration::ZERO);
         let let_go = tokio::spawn({
             let pace = pace.clone();
             async move { pace.turn(800 << 10, 1).await }
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(ms(20)).await;
         let_go.abort();
-        let began = Instant::now();
-        // The next waits for what was sent, and not for what was let go of.
-        pace.turn(1 << 10, 2).await;
-        assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+        // The next waits for what was sent, which has 175 ms of its 195
+        // left, and not for what was let go of, which is 781 ms more.
+        let waited = pace.turn(1 << 10, 2).await;
+        assert!(waited >= ms(170) && waited <= ms(180), "{waited:?}");
     }
 
     /// A runtime of one thread, as the reader's or a question's own.
@@ -1232,7 +1270,7 @@ mod tests {
         // thread does nothing more: as threads the processor is not given
         // to do.
         let waiting: Vec<_> = first.block_on(async {
-            let waiting: Vec<_> = (0..4).map(|_| tokio::spawn({
+            let waiting: Vec<_> = (0..40).map(|_| tokio::spawn({
                 let pace = pace.clone();
                 async move { pace.turn(100 << 10, 1).await }
             })).collect();
@@ -1241,9 +1279,13 @@ mod tests {
         });
         assert!(pace.line.lock().unwrap().turning);
         // A read that comes on the second has its time all the same,
-        // behind one read of the question that waits and no more.
+        // behind one read of the question that waits and no more: two
+        // tenths of a second, where the forty take four seconds. These
+        // two tests are of two runtimes, and a stepped clock is one
+        // runtime's: they go by the machine's, and what they wait for is
+        // either there in a fraction of the time they allow or never.
         let waited = second.block_on(async { tokio::time::timeout(Duration::from_secs(5), pace.turn(1 << 10, 2)).await }).expect("a time for the read");
-        assert!(waited < Duration::from_millis(400), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
         assert!(!pace.home_gone.load(Relaxed));
         drop(waiting);
     }
@@ -1266,12 +1308,12 @@ mod tests {
         drop(first);
         drop(ends);
         let waited = second.block_on(async { tokio::time::timeout(Duration::from_secs(5), read).await }).expect("a time for the read whose runtime is there").unwrap();
-        assert!(waited < Duration::from_millis(400), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
         assert!(!pace.line.lock().unwrap().turning);
         // The next that waits has its time from a runtime that is there.
         let (_sent, next) = (asked(&second, 200 << 10, 2), asked(&second, 1 << 10, 3));
         let waited = second.block_on(async { tokio::time::timeout(Duration::from_secs(5), next).await }).expect("a time for the next read").unwrap();
-        assert!(waited < Duration::from_millis(600), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
 
         // The same where the reader said which runtime, and that one has
         // ended: the task it will not run gives the times as it is let go.
@@ -1285,7 +1327,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), pace.turn(1 << 10, 1)).await
         });
         let waited = waited.expect("a time for the read though home has ended");
-        assert!(waited > Duration::from_millis(50) && waited < Duration::from_millis(400), "{waited:?}");
+        assert!(waited > Duration::from_millis(50) && waited < Duration::from_secs(2), "{waited:?}");
         assert!(pace.home_gone.load(Relaxed) && !pace.line.lock().unwrap().turning);
         // And then from the runtime the read is on.
         let waited = second.block_on(async {
@@ -1293,11 +1335,12 @@ mod tests {
             assert_eq!(pace.turn(100 << 10, 1).await, Duration::ZERO);
             tokio::time::timeout(Duration::from_secs(5), pace.turn(1 << 10, 1)).await
         });
-        assert!(waited.expect("a time from the runtime that is there") < Duration::from_millis(400));
+        assert!(waited.expect("a time from the runtime that is there") < Duration::from_secs(2));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_task_that_gives_the_times_late_is_counted() {
+        let ms = Duration::from_millis;
         // A megabyte a second, and a tenth of a second of it at once.
         let reads = Arc::new(Reads::default());
         let pace = Pace::new(1 << 20, 100 << 10, reads.clone());
@@ -1307,33 +1350,43 @@ mod tests {
             let pace = pace.clone();
             async move { pace.turn(1 << 10, 1).await }
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(ms(20)).await;
         assert!(pace.line.lock().unwrap().turning);
-        // The thread does something else for half a second: the task that
-        // gives the read its time comes two tenths late, of which the
-        // burst makes up for one.
-        std::thread::sleep(Duration::from_millis(500));
+        // Half a second goes by in which nothing is run, as on threads
+        // that do something else: the task that gives the read its time
+        // comes at 520 ms where the line stood at 293, which is 227 ms
+        // late, and the burst makes up for 98 of them.
+        tokio::time::advance(ms(500)).await;
         let waited = waits.await.unwrap();
         let late = Duration::from_nanos(reads.pace_late_ns.load(Relaxed));
-        assert!(waited >= Duration::from_millis(400), "{waited:?}");
-        assert!(late > Duration::from_millis(60) && late < Duration::from_millis(250), "{late:?}");
+        assert!(waited >= ms(515) && waited <= ms(525), "{waited:?}");
+        assert!(late >= ms(125) && late <= ms(135), "{late:?}");
         // In time, nothing is counted.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(ms(20)).await;
         assert_eq!(pace.turn(300 << 10, 1).await, Duration::ZERO);
-        assert!(pace.turn(1 << 10, 1).await > Duration::from_millis(50));
+        let waited = pace.turn(1 << 10, 1).await;
+        assert!(waited >= ms(190) && waited <= ms(200), "{waited:?}");
         assert_eq!(Duration::from_nanos(reads.pace_late_ns.load(Relaxed)), late);
     }
 
-    #[tokio::test]
+    /// A megabyte a second, and three askers: two questions and one that
+    /// says nothing.
+    #[tokio::test(start_paused = true)]
     async fn a_read_says_whose_it_is_and_is_read_as_before() {
         let (inner, key) = (InMemory::new(), Path::from("a"));
-        inner.put(&key, PutPayload::from_static(b"0123456789")).await.unwrap();
+        inner.put(&key, PutPayload::from(vec![7u8; 300 << 10])).await.unwrap();
         let reads = Arc::new(Reads::default());
-        let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 30), 1 << 20));
-        let asking = Asking::new(counted.clone(), Arc::new("a question"));
-        assert_eq!(&asking.get_range(&key, 2..6).await.unwrap()[..], b"2345");
-        assert_eq!(&counted.get_range(&key, 0..3).await.unwrap()[..], b"012");
-        assert_eq!((reads.gets.load(Relaxed), reads.bytes.load(Relaxed)), (2, 7));
+        let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 20), 0));
+        let (one, other) = (Asking::new(counted.clone(), Arc::new("a question")), Asking::new(counted.clone(), Arc::new("another")));
+        // A fifth of a second of the pace is taken by a read of the one
+        // question, and behind it wait a read of each and one of neither.
+        assert_eq!(one.get_range(&key, 0..200 << 10).await.unwrap().len(), 200 << 10);
+        let (first, second, neither) = tokio::join!(one.get_range(&key, 0..100 << 10), other.get_range(&key, 2..6), counted.get_range(&key, 0..3));
+        assert_eq!((first.unwrap().len(), &second.unwrap()[..], &neither.unwrap()[..]), (100 << 10, &[7u8; 4][..], &[7u8; 3][..]));
+        assert_eq!((reads.gets.load(Relaxed), reads.bytes.load(Relaxed)), (4, (300 << 10) + 7));
+        // The pace was told whose each was: three askers' reads waited at
+        // it at once, where reads that say nothing are one asker's.
+        assert_eq!(reads.pace_questions_most.load(Relaxed), 3);
     }
 
     #[tokio::test]
