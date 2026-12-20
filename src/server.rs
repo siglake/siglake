@@ -742,9 +742,17 @@ static CATALOG_AWAY_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 /// The tables whose opening fails at its first line, for a reason of the
 /// table's own: for the tests of a look that goes on past a table it
 /// cannot open. Such a table has failed before another's opening has got
-/// anywhere, however fast the machine.
+/// anywhere, however fast the machine. Each by the directory of its
+/// server's log and its name: a test's own, so that no other test's
+/// table of that name fails by it.
 #[cfg(test)]
-static OPENING_FAILS_FOR: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static OPENING_FAILS_FOR: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The servers, each by the directory of its log, that find the catalog
+/// away where they ask it before they say they are ready: for the tests
+/// of what a server does while it waits for the catalog.
+#[cfg(test)]
+static CATALOG_UNREACHED_AT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// A table that a look at the log's tables could not open.
 struct Unopened {
@@ -856,8 +864,10 @@ impl Tables {
             return Err(anyhow::Error::new(crate::catalog::Away::said("the catalog was made to be away")).context(format!("ask the catalog for the table {name}")));
         }
         #[cfg(test)]
-        if OPENING_FAILS_FOR.lock().expect("the tables whose opening is made to fail").iter().any(|table| table == &name.to_string()) {
-            anyhow::bail!("the opening of the table {name} was made to fail");
+        if let Some((dir, _)) = &self.wal {
+            if OPENING_FAILS_FOR.lock().expect("the tables whose opening is made to fail").iter().any(|(log, table)| log == dir && table == &name.to_string()) {
+                anyhow::bail!("the opening of the table {name} was made to fail");
+            }
         }
         let args = self.settings_as_made(name, signal)?;
         let wal_dir = self.wal_dir(name);
@@ -1069,31 +1079,48 @@ impl Tables {
         first
     }
 
+    /// One pass at being ready ([`Tables::make_ready`]): a look at the
+    /// tables with rows left in the log, and then the catalog asked,
+    /// where there is one. `looked` says that the look was made just now,
+    /// by the start itself, and says so of no later pass. The look is
+    /// made at every pass after that one, and not only until a look has
+    /// found every table open: while a server waits for the catalog its
+    /// tables are closed for want of requests, a close fails with the
+    /// catalog away, and the rows it was to commit are in the log with
+    /// the table in nobody's hands. Where no table has rows left a look
+    /// is a listing of the log's tables.
+    fn pass(&self, looked: &mut bool) -> Result<()> {
+        if !std::mem::take(looked) {
+            self.reopen(false)?;
+        }
+        #[cfg(test)]
+        if let Some((dir, _)) = &self.wal {
+            if CATALOG_UNREACHED_AT.lock().expect("the servers made to find the catalog away").iter().any(|log| log == dir) {
+                return Err(anyhow::Error::new(crate::catalog::Away::said("the catalog was made to be away")));
+            }
+        }
+        if let Some(catalog) = crate::catalog::Catalog::from_env()? {
+            tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(catalog.reached())?;
+        }
+        Ok(())
+    }
+
     /// What a server of several tables does before it says it is ready
-    /// (`/readyz`): the tables an earlier run left rows of are opened,
-    /// unless they were (`reopened`), and with a catalog, it has answered.
+    /// (`/readyz`): at one pass ([`Tables::pass`]) the tables an earlier
+    /// run left rows of are open and, with a catalog, it has answered.
+    /// `looked` says that the start has made the first pass's look itself.
     /// A server started while the catalog is away can open no table, and
     /// every request it is sent is told to send again: it is alive, and
     /// looks again each second, and whatever sends by what is ready sends
     /// to the servers that were there before.
-    fn make_ready(tables: std::sync::Weak<Tables>, mut reopened: bool) {
+    fn make_ready(tables: std::sync::Weak<Tables>, mut looked: bool) {
         let mut said = false;
         loop {
             let Some(tables) = tables.upgrade() else { return };
             if tables.told.lock().expect("the closer of tables").leaving {
                 return;
             }
-            let mut look = || -> Result<()> {
-                if !reopened {
-                    tables.reopen(false)?;
-                    reopened = true;
-                }
-                if let Some(catalog) = crate::catalog::Catalog::from_env()? {
-                    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(catalog.reached())?;
-                }
-                Ok(())
-            };
-            match look() {
+            match tables.pass(&mut looked) {
                 Ok(()) => {
                     tables.ready.store(true, Relaxed);
                     if said {
@@ -3897,7 +3924,7 @@ mod tests {
         for n in 0..OTHERS {
             put(&format!("acme.t{n:02}"), 2);
         }
-        OPENING_FAILS_FOR.lock().unwrap().push("acme.a".to_string());
+        OPENING_FAILS_FOR.lock().unwrap().push((wal.clone(), "acme.a".to_string()));
         let failures = || tables.unopened.lock().unwrap().get("acme.a").map(|before| before.failures);
         let not_before = || tables.unopened.lock().unwrap().get("acme.a").unwrap().not_before;
         // The looks go by this clock, and not by how fast they are run.
@@ -3927,7 +3954,7 @@ mod tests {
         assert_eq!(failures(), Some(2));
         // It fails no longer: the look after the wait opens the table,
         // with its rows once, and forgets that it could not.
-        OPENING_FAILS_FOR.lock().unwrap().retain(|table| table != "acme.a");
+        OPENING_FAILS_FOR.lock().unwrap().retain(|(log, _)| log != &wal);
         now.set(not_before());
         look().unwrap();
         assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed), failures()), (OTHERS + 1, 3 + 2 * OTHERS as u64, None));
@@ -4031,6 +4058,53 @@ mod tests {
         for (table, rows) in [("asked_for", 3), ("other", 5)] {
             assert_eq!(rows_at(&dir.join(format!("root/acme/{table}"))), Some(rows));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_look_is_made_at_every_pass_until_the_server_is_ready_and_not_only_until_one_finds_every_table_open() {
+        use clap::Parser;
+        let dir = scratch("look-at-every-pass");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        // The server's own passes are over: it is ready, with no table.
+        let began = Instant::now();
+        while !tables.ready.load(Relaxed) {
+            assert!(began.elapsed() < Duration::from_secs(60), "not ready");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The passes of a server whose start made its look, and found
+        // every table open, and that waits for the catalog since: the
+        // first makes no second look, and is not ready.
+        CATALOG_UNREACHED_AT.lock().unwrap().push(wal.clone());
+        let mut looked = true;
+        let err = format!("{:#}", tables.pass(&mut looked).err().expect("the catalog is away"));
+        assert!(err.contains("the catalog was made to be away"), "{err}");
+        // While it waits a table comes to have rows in the log and to be
+        // in nobody's hands, as one does that was closed for want of
+        // requests where the close failed.
+        let file = wal.join("tables").join("acme.closed").join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        // The catalog answers. The pass that finds it so has looked
+        // first: the table is open and its rows are read before the
+        // server is ready. A pass that looked no more once a look had
+        // found every table open were ready with three acknowledged rows
+        // in the log and no table to commit them.
+        CATALOG_UNREACHED_AT.lock().unwrap().retain(|log| log != &wal);
+        tables.pass(&mut looked).unwrap();
+        assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed)), (1, 3));
+        drop(shards);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/closed")), Some(3));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
