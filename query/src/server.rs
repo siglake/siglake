@@ -2918,9 +2918,21 @@ mod tests {
         let lanes = crate::lanes::Settings { long_bytes: 1 << 20, threads: 2, ..Default::default() };
         let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), at)], &crate::Options { questions_memory_bytes: 8 << 20, lanes, ..crate::Options::default() }, None).unwrap());
         let endpoint = Endpoint::new(engine.clone(), None, true, Limits { rows: None, ..Limits::default() });
+        // Which threads a question is read on: a function says the name
+        // of the thread it is called on, each time it is called for rows.
+        let read_on: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> = Arc::default();
+        let says = {
+            let read_on = read_on.clone();
+            move |values: &[datafusion::logical_expr::ColumnarValue]| -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+                read_on.lock().unwrap().insert(std::thread::current().name().unwrap_or("a thread without a name").to_string());
+                Ok(values[0].clone())
+            }
+        };
+        let int = arrow::datatypes::DataType::Int64;
+        engine.ctx.register_udf(datafusion::logical_expr::create_udf("read_on", vec![int.clone()], int, datafusion::logical_expr::Volatility::Volatile, Arc::new(says)));
         // Long by what its scan may read, and a half of it that needs more
         // than a question may hold.
-        let long = r#"{"query": "select count(*) as n from logs where log_attributes['prompt'] like '%abc%' union all select count(distinct value % 50000000) as n from generate_series(1, 50000000)"}"#;
+        let long = r#"{"query": "select count(*) as n from logs where log_attributes['prompt'] like '%abc%' union all select count(distinct read_on(value) % 50000000) as n from generate_series(1, 50000000)"}"#;
         const ROUNDS: u64 = 5;
         for round in 0..ROUNDS {
             let asked = Instant::now();
@@ -2933,8 +2945,13 @@ mod tests {
             assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "round {round}: {reply}");
             given_back(&endpoint).await;
         }
-        // Each was a long question, and no wait was given up.
+        // Each was a long question, and each was read on the long
+        // questions' threads and on no other: a question may be long, and
+        // counted so, and read on the reader's threads all the same, as
+        // one that is long only by what it has read is.
         assert_eq!(engine.lanes().counted.long_by.iter().map(|long| long.load(Relaxed)).sum::<u64>(), ROUNDS);
+        assert_eq!(read_on.lock().unwrap().iter().map(String::as_str).collect::<Vec<_>>(), ["siglake-long"]);
+        // And no wait was given up.
         settled(&endpoint).await;
         let waited = engine.memory_waited();
         assert_eq!((engine.questions_memory_returning(), waited.not_back), (0, 0), "{waited:?}");
