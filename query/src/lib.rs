@@ -24,6 +24,7 @@ pub mod parquet_io;
 pub mod program;
 pub mod provider;
 pub mod server;
+pub mod shared;
 pub mod short;
 pub mod soon;
 pub mod store;

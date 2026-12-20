@@ -659,7 +659,23 @@ impl LogsTable {
     /// footer says where its row groups begin, and the index's answer is cut
     /// there.
     async fn units(&self, files: Vec<(File, Option<Bitmap>)>) -> Result<Vec<Unit>> {
-        Ok(self.placed_units(files, None).await?.0.into_iter().map(|(_, unit)| unit).collect())
+        self.units_of(files, None).await
+    }
+
+    /// [`LogsTable::units`], of the row groups that are `of`'s where a part
+    /// of the table is given ([`crate::shared`]).
+    async fn units_of(&self, files: Vec<(File, Option<Bitmap>)>, of: Option<Arc<crate::shared::Part>>) -> Result<Vec<Unit>> {
+        Ok(self.placed_units(files, None, of).await?.0.into_iter().map(|(_, unit)| unit).collect())
+    }
+
+    /// The part of this table the question planned in `state` is of, when
+    /// it is of a part ([`crate::shared`]): told from every file of the
+    /// version held.
+    fn part(&self, state: &dyn Session, loaded: &Loaded) -> Result<Option<Arc<crate::shared::Part>>> {
+        match crate::shared::Share::of(state) {
+            Some(share) => Ok(Some(Arc::new(share.table(&self.store.url, loaded.version, loaded.files.iter().map(|file| &file.key))?))),
+            None => Ok(None),
+        }
     }
 
     /// Each of `units` with the pages of its times, where its file's footer
@@ -684,15 +700,27 @@ impl LogsTable {
     /// rows counted, so that a file of many days costs a question about one
     /// of them that day's rows and not the file's. Such a unit says
     /// [`RowGroupAccess::Skip`] and is for its count alone. Without a
-    /// range every row group is one the range ends within.
-    async fn placed_units(&self, files: Vec<(File, Option<Bitmap>)>, placing: Option<(TimeRange, i64, bool)>) -> Result<(Vec<(Place, Unit)>, u64)> {
+    /// range every row group is one the range ends within. With `of`, a
+    /// part of the table ([`crate::shared`]), the row groups that are not
+    /// the part's are left out, and are not counted either.
+    async fn placed_units(&self, files: Vec<(File, Option<Bitmap>)>, placing: Option<(TimeRange, i64, bool)>, of: Option<Arc<crate::shared::Part>>) -> Result<(Vec<(Place, Unit)>, u64)> {
         let lookups = self.options.lookups.max(1);
         let per_file: Vec<(Vec<(Place, Unit)>, u64)> = in_order(futures::stream::iter(files.into_iter().map(|(file, chosen)| {
-            let (footers, store) = (self.footers.clone(), self.store.store.clone());
+            let (footers, store, of) = (self.footers.clone(), self.store.store.clone(), of.clone());
             async move {
                 tokio::spawn(async move {
                     let footer = footers.get(store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
                     let sizes: Vec<u64> = footer.row_groups().iter().map(|group| group.num_rows() as u64).collect();
+                    // The row groups that are the part's, each by the row it begins at.
+                    let mut at = 0u64;
+                    let held: Vec<bool> = sizes
+                        .iter()
+                        .map(|rows| {
+                            let held = of.as_ref().is_none_or(|part| part.holds(&file.key, file.size, file.rows, at));
+                            at += rows;
+                            held
+                        })
+                        .collect();
                     // Between which times each row group's rows lie, where its footer says.
                     let time = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
                     let times: Vec<Option<(i64, i64)>> = footer
@@ -709,7 +737,7 @@ impl LogsTable {
                     let file = Arc::new(file);
                     let mut outside = 0u64;
                     let mut units: Vec<(Place, Unit)> = Vec::new();
-                    for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(_, (_, rows))| *rows > 0) {
+                    for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(row_group, (_, rows))| *rows > 0 && held[*row_group]) {
                         match places[row_group] {
                             Place::Outside => outside += 1,
                             place => units.push((place, Unit { file: file.clone(), row_groups: sizes.len(), row_group, access, rows, times: times[row_group] })),
@@ -1069,6 +1097,12 @@ impl LogsTable {
         let (mut inside, mut cut): (Vec<File>, Vec<File>) = (Vec::new(), Vec::new());
         for file in loaded.files.iter().filter(|f| time.overlaps(f)) {
             if time.holds(file) { &mut inside } else { &mut cut }.push(file.clone());
+        }
+        // Of a part of the table ([`crate::shared`]): rows are counted file
+        // by file, so of the files the part owns.
+        if let Some(part) = self.part(state, &loaded)? {
+            inside.retain(|file| part.owns(&file.key));
+            cut.retain(|file| part.owns(&file.key));
         }
         self.work.files_in_range.fetch_add((inside.len() + cut.len()) as u64, Relaxed);
         self.work.files_asked.fetch_add((inside.len() + if *question == Node::True { 0 } else { cut.len() }) as u64, Relaxed);
@@ -2389,6 +2423,13 @@ impl LogsTable {
         for file in loaded.files.iter().filter(|f| time.overlaps(f)) {
             if time.holds(file) { &mut inside } else { &mut cut }.push(file.clone());
         }
+        // Of a part of the table ([`crate::shared`]): the files a row group
+        // of the part may be in, and nothing is asked of any other.
+        let part = self.part(state, &loaded)?;
+        if let Some(part) = &part {
+            inside.retain(|file| part.reaches(&file.key, file.size));
+            cut.retain(|file| part.reaches(&file.key, file.size));
+        }
         self.work.files_in_range.fetch_add((inside.len() + cut.len()) as u64, Relaxed);
 
         // Rows asked for by the column the files list their rows by: each
@@ -2412,6 +2453,15 @@ impl LogsTable {
         // when every row the scan returns is one the query would keep.
         let newest = newest.filter(|_| all_exact && column_filters.is_empty() && !count_only);
         let enough = if count_only { None } else { limit.map(|n| n as u64) };
+        // Of a part of the table: a scan that reads rows to their end is of
+        // the part's row groups, in whatever file they are. What is counted,
+        // and a scan that stops when it has rows enough, is told of files as
+        // wholes, so it is of the files the part owns.
+        let by_row_groups = part.clone().filter(|_| !count_only && enough.is_none() && newest.is_none());
+        if let Some(part) = part.as_ref().filter(|_| by_row_groups.is_none()) {
+            inside.retain(|file| part.owns(&file.key));
+            cut.retain(|file| part.owns(&file.key));
+        }
         // A question asked of every file in the time range goes through the
         // table's term packs, where they hold what it needs. One that stops
         // at the first files with enough rows asks those files themselves.
@@ -2643,7 +2693,7 @@ impl LogsTable {
             if !files.is_empty() {
                 self.work.files_to_read.fetch_add(files.len() as u64, Relaxed);
                 let reading = Instant::now();
-                units = self.units(files).await?;
+                units = self.units_of(files, by_row_groups.clone()).await?;
                 self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
             }
             filled = limit.is_some_and(|limit| rows_in(&units) >= limit as u64);
@@ -2659,7 +2709,7 @@ impl LogsTable {
             self.work.files_to_read.fetch_add(cut.len() as u64, Relaxed);
             let reading = Instant::now();
             let unit_ns = self.time_unit_ns().filter(|_| self.options.row_group_times);
-            let (placed, outside) = self.placed_units(cut, unit_ns.map(|unit_ns| (time, unit_ns, count_only))).await?;
+            let (placed, outside) = self.placed_units(cut, unit_ns.map(|unit_ns| (time, unit_ns, count_only)), by_row_groups.clone()).await?;
             self.work.row_groups_out_of_range.fetch_add(outside, Relaxed);
             for (place, unit) in placed {
                 match place {
@@ -2685,11 +2735,16 @@ impl LogsTable {
         if !by_keys.is_empty() && !filled {
             self.work.files_to_read.fetch_add(by_keys.len() as u64, Relaxed);
             let reading = Instant::now();
-            keyed_units = self.units(by_keys).await?;
+            keyed_units = self.units_of(by_keys, by_row_groups.clone()).await?;
             self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
         }
         if count_only {
-            plans.push(Arc::new(RowCountExec::new(projected.clone(), counted)));
+            // Of a part the count is not said to be exact: said so, a
+            // count of every row is put in the plan in the aggregate's
+            // place, and a number in a plan is nothing the parts of a
+            // question are added up from.
+            let counted = RowCountExec::new(projected.clone(), counted);
+            plans.push(Arc::new(if part.is_some() { counted.of_a_part() } else { counted }));
         } else {
             // The latest rows, or the earliest: the row groups that reach
             // them. A merged file's row groups are the files ingest wrote,
@@ -2726,7 +2781,8 @@ impl LogsTable {
                 // Every row of the table, with nothing asked of them: how
                 // many they are and between which times they lie is known
                 // from the list of the table's files.
-                let every = filters.is_empty() && limit.is_none() && newest.is_none() && checked.is_empty() && keyed_units.is_empty();
+                // Not of a part of the table: what a part says exactly is put in its plan, as above.
+                let every = part.is_none() && filters.is_empty() && limit.is_none() && newest.is_none() && checked.is_empty() && keyed_units.is_empty();
                 let all_rows = loaded.files.iter().map(|file| file.rows).sum::<u64>();
                 let said = (every && rows_in(&units) == all_rows).then(|| {
                     let times = loaded.files.iter().filter(|file| file.rows > 0).fold((i64::MAX, i64::MIN), |(first, last), file| (first.min(file.min_ts_ns), last.max(file.max_ts_ns)));
@@ -2749,6 +2805,11 @@ impl LogsTable {
             plans.push(self.read_units_holding(state, keyed_units, wanted, &holding, &column_filters)?);
         }
         Ok(match plans.len() {
+            // Of a part, nothing to read is not said to be no rows exactly
+            // either: this part's plan would then be made without the
+            // steps the other parts' plans have, and the parts of a
+            // question are put together step for step.
+            0 if part.is_some() => Arc::new(RowCountExec::new(projected, 0).of_a_part()),
             0 => Arc::new(EmptyExec::new(projected)),
             1 => plans.pop().expect("one plan"),
             _ => UnionExec::try_new(plans)?,
@@ -2762,6 +2823,8 @@ impl LogsTable {
 pub struct RowCountExec {
     schema: SchemaRef,
     rows: u64,
+    /// The rows are those of a part of the table ([`crate::shared`]).
+    of_a_part: bool,
     properties: Arc<PlanProperties>,
 }
 
@@ -2771,7 +2834,13 @@ const COUNT_BATCH_ROWS: u64 = 1 << 20;
 impl RowCountExec {
     pub fn new(schema: SchemaRef, rows: u64) -> Self {
         let properties = PlanProperties::new(EquivalenceProperties::new(schema.clone()), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded);
-        RowCountExec { schema, rows, properties: Arc::new(properties) }
+        RowCountExec { schema, rows, of_a_part: false, properties: Arc::new(properties) }
+    }
+
+    /// The same, of a part of the table: how many rows it gives is then
+    /// said as a figure that is not exact.
+    fn of_a_part(self) -> Self {
+        RowCountExec { of_a_part: true, ..self }
     }
 }
 
@@ -2815,7 +2884,7 @@ impl ExecutionPlan for RowCountExec {
     fn partition_statistics(&self, _partition: Option<usize>) -> Result<Arc<Statistics>> {
         // Exact, so that a plain count(*) is answered without running this.
         let mut statistics = Statistics::new_unknown(&self.schema);
-        statistics.num_rows = Precision::Exact(self.rows as usize);
+        statistics.num_rows = if self.of_a_part { Precision::Inexact(self.rows as usize) } else { Precision::Exact(self.rows as usize) };
         Ok(Arc::new(statistics))
     }
 }
