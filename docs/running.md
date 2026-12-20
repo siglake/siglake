@@ -1038,13 +1038,20 @@ client gives the upload up itself: whatever was sending it waits for the
 store's answer to that for as long as the client allows a request, and
 where the store does not take the giving up either, it is told that
 refusal in place of the failure, and no line of the log says that the
-upload could not be given up. A merge of old files that is under way
+upload could not be given up. The refusal is then what is judged, too:
+whether the store pushed back, and for a merge the way it failed, are read
+from it and not from the failure before it. An ending the store did not
+answer, whose giving up it then answers with a 404, puts nothing in turns,
+and counts for its merge as the way "no such object" among the five alike.
+A merge of old files that is under way
 when its server or compactor is told to stop is not waited for: it is ended
 where it is. The program waits up to 20 s for such merges to end, puts one
 that had just ended in the table, which takes what a commit takes, and then
 waits up to 20 s more for what they were sending to be given up. A server
 does both for each table as it closes it, and a compactor waits for the
-uploads once, as it ends. A table that a server closes while it goes on, as
+uploads once, as it ends. A server that does not merge has the second wait
+alone, for a file of rows it was giving up as the table was closed. A table
+that a server closes while it goes on, as
 it does one that has been idle, waits for its own uploads that nothing
 waits for any more and for no other table's: where it has none it waits
 for nothing, and where the 20 s were not enough its line in the log says
@@ -1509,7 +1516,8 @@ request the client has given up on.
   itself. Once it has given up on one that the store refused for having
   too much or failed on its own side (429, 408, a 5xx other than 501 and
   505, or S3's refusal of an upload's ending inside a 200), or that got no
-  answer (no connection, none in time, or one cut off), one upload is
+  answer (no connection, none in time, or one cut off, which an answer
+  that breaks off as it is read is too), one upload is
   tried at a time, 200 ms after the last that was pushed back and twice as
   long after each one more, five seconds at the most, until one that is
   tried in its turn goes through. Then the rest go on together, and the
@@ -1518,7 +1526,11 @@ request the client has given up on.
   nothing: a store that has too much takes some of what it is sent at
   once and refuses the rest. A request the store calls wrong (400) or
   does not have (501, 505), or refuses for a condition, a permission or a
-  missing object, is tried again by itself and puts nothing in turns. A merge that fails leaves its sources as they were
+  missing object, is tried again by itself and puts nothing in turns. So
+  is a refusal inside a 200 under another code than the two S3 has for
+  it there (InternalError, SlowDown): the store's client cannot read it
+  as the answer, and ends with it as a request refused, with no status.
+  A merge that fails leaves its sources as they were
   and is made again after a wait of its own: half a second after it first
   fails, twice as long after each time more, five minutes at the most, so
   that a store that refuses everything at once is not asked for the same
@@ -1556,7 +1568,10 @@ request the client has given up on.
   whatever it said each time), a request the store refused for itself,
   by its kind, or what the merge itself said. A compactor that no longer
   keeps its table plans nothing and owes nothing: the merges it had
-  failed at are the keeper's to make.
+  failed at are the keeper's to make. A merge it had under way as it
+  stopped keeping the table is put in the table if it goes through; if
+  it fails after, the log says that it is the keeper's to make, and this
+  compactor neither tries it again nor owes it.
   One told to stop when it has nothing to do (`--until-idle-secs`, for a
   measurement) does not stop while such a merge waits; once every one of
   them has failed five times running in the same way it stops all the

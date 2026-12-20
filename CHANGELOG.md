@@ -214,13 +214,20 @@
   store's client gives the upload up itself. What was sending it then
   waits for the store's answer for as long as the client allows a
   request, and where the store does not take the giving up either, it is
-  told that refusal in place of the failure. A server or compactor that
+  told that refusal in place of the failure. The refusal is then what is
+  judged as well: whether the store pushed back, and the way a merge
+  failed, are read from it and not from the failure before it. An ending
+  the store did not answer, whose giving up it then answers with a 404,
+  puts nothing in turns, and counts for its merge as the way "no such
+  object" among the five alike. A server or compactor that
   stops ends its merges of old files where they are: it waits up to 20 s
   for them to end, and then up to 20 s for what they were sending to be
   given up, a server for each table as it closes it and a compactor once,
   as it ends. A table that a server closes while it goes on waits so for
   its own uploads and for no other table's, says how many it leaves where
-  the 20 s were not enough, and waits for nothing where it has none. An
+  the 20 s were not enough, and waits for nothing where it has none. A
+  server that does not merge waits so as well, for a file of rows it was
+  giving up as the table was closed. An
   upload whose sender goes while it is being ended is ended by itself. A
   command
   that ends by itself waits those 20 s too, failed or not: `siglake merge`
@@ -264,7 +271,9 @@
   compactor too; a request the store refuses for itself is another, by
   its kind, and the report says of each merge which it was (`way`). A
   compactor that no longer keeps its table plans nothing and owes
-  nothing: those merges are the keeper's. Its
+  nothing: those merges are the keeper's, and so is one it had under way
+  as it stopped keeping the table, where that fails after; the log then
+  says so, and not that it is tried again. Its
   cost: merges that failed while a store was away begin again up to five
   minutes after it is back, where it was half a minute. In 1.0.0 and
   1.0.1.
@@ -295,7 +304,8 @@
   Once the client has given up on a request that the store refused for
   having too much or failed on its own side (429, 408, a 5xx other than
   501 and 505, or S3's refusal of an upload's ending inside a 200), or
-  that got no answer (no connection, none in time, or one cut off), the
+  that got no answer (no connection, none in time, or one cut off, an
+  answer that breaks off as it is read among them), the
   uploads to that bucket now go one at a time, 200 ms after the last that
   was pushed back and twice as long after each one more, five seconds at
   the most, until one tried in its turn goes through; then they go on
@@ -304,7 +314,10 @@
   of what it is sent at once. Files of rows and the files of a commit
   alike. A request the store calls wrong (400) or does not have (501,
   505), or refuses for a condition, a permission or a missing object,
-  puts nothing in turns. While the store takes what it is sent nothing
+  puts nothing in turns; nor does a refusal inside a 200 under another
+  code than the two S3 has for it there (InternalError, SlowDown), which
+  the store's client cannot read as the answer and ends with as a
+  request refused. While the store takes what it is sent nothing
   waits; after it has pushed back, an upload waits for the try before it.
 
 - **One server to a log's directory.** Nothing stopped a second server

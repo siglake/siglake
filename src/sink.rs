@@ -1931,7 +1931,13 @@ fn not_given_up(err: &object_store::Error) {
 }
 
 /// How long the parts of an upload that are on their way are waited for
-/// before it is given up.
+/// before it is given up. As long as their sender waits
+/// ([`SENDER_WAITS`]) in the program, where a sender whose parts never
+/// arrive goes on as the giving up is asked for. Under test the parts
+/// have 1 s and the sender 2 s, and the tests tell by that which of the
+/// two ended a wait: so a giving up answered while its sender still
+/// waits, for parts that never arrive, is seen under test and not in
+/// the program.
 const PARTS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 /// How long a sender waits for its upload to be given up: for its parts
@@ -2038,8 +2044,13 @@ impl Upload {
     /// which the client allows what it allows a request; and where the
     /// store does not take the giving up either, the sender is told that
     /// refusal in place of the failure, and nothing else says that the
-    /// upload could not be given up. Held to the sender's bound it would
-    /// be by parts sent by code of our own, which this is not.
+    /// upload could not be given up. That refusal is then what is judged
+    /// in the failure's place: whether the store pushed back
+    /// ([`pushes_back`]), and for a merge the way it failed. An ending
+    /// that got no answer, whose giving up the store answers with a 404,
+    /// takes no turns and is the way "no such object" toward the five
+    /// alike. Held to the sender's bound, and told as what it was, it
+    /// would be by parts sent by code of our own, which this is not.
     ///
     /// On a task of its own, so that a sender cancelled here leaves an
     /// object or nothing, and not parts.
@@ -2233,8 +2244,12 @@ fn pause_after(pushed: u32) -> Duration {
 /// request as one too many (429) or failed it on its own side (5xx, 408),
 /// as often as its client sent it; or there was no answer: no connection
 /// (the store's name not found, the connection or its TLS refused), none
-/// in time, or one cut off. A fault put in to try the programs
-/// ([`crate::faults`]) stands for these and counts.
+/// in time, or one cut off. An answer that breaks off while the client
+/// reads it is one cut off: the client reads the answer to an upload's
+/// ending whole before it knows what it is, gives up at once where that
+/// fails, and gives the failure the kind of what ended the connection. A
+/// fault put in to try the programs ([`crate::faults`]) stands for these
+/// and counts.
 ///
 /// Two of the 5xx are answers to the request itself, as a 400 is, and do
 /// not count: 501, a request the store does not have, and 505, a version
@@ -2242,7 +2257,11 @@ fn pause_after(pushed: u32) -> Duration {
 /// little the store has to do. And one refusal comes inside a 200: S3
 /// answers the ending of an upload so where it has too much or fails as
 /// it puts the parts together. The client takes that for a 5xx and sends
-/// the ending again; what it gives up with counts.
+/// the ending again; what it gives up with counts. It looks for two
+/// codes there, InternalError and SlowDown. A refusal inside a 200 under
+/// any other it takes for the ending's answer, cannot read it as one,
+/// and ends with that: a request refused for itself, with no status and
+/// no kind, which does not count.
 ///
 /// The store's client ends all of these with its one error for whatever
 /// has no kind of its own, and so it ends a request the store calls wrong
