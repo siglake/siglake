@@ -2894,6 +2894,14 @@ mod tests {
     /// `SIGLAKE_PARTS_MOST_SECONDS` (300) is not held to anything, nor is
     /// one given up for needing more memory than `SIGLAKE_PARTS_MOST_BYTES`
     /// (no most, unless told), which is what the questions may hold.
+    ///
+    /// With `SIGLAKE_PARTS_WHOLE_AT`, the location of a table at rest that
+    /// is the table as it was at an earlier version (that version being its
+    /// newest): the whole plan is of that table, by a reader of its own, and
+    /// the parts are planned of the table itself, which their reader holds
+    /// at a later version, each told the earlier one. A line then says the
+    /// version the parts were told (`at`) and the one their reader holds
+    /// (`held`).
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "reads the table SIGLAKE_PARTS_TABLE names"]
     async fn the_parts_of_questions_of_a_table_that_is_there_answer_as_the_whole_plan() {
@@ -2908,6 +2916,7 @@ mod tests {
         let mut out = said("SIGLAKE_PARTS_OUT").map(|out| std::fs::OpenOptions::new().create(true).append(true).open(out).unwrap());
         let bytes: usize = said("SIGLAKE_PARTS_MOST_BYTES").map_or(0, |most| most.parse().expect("SIGLAKE_PARTS_MOST_BYTES: bytes"));
         let engine = Engine::with_catalog(&[(name.to_string(), location.to_string())], &Options { questions_memory_bytes: bytes, ..Options::default() }, None).unwrap();
+        let earlier = said("SIGLAKE_PARTS_WHOLE_AT").map(|location| Engine::with_catalog(&[(name.to_string(), location)], &Options { questions_memory_bytes: bytes, ..Options::default() }, None).unwrap());
         let mut differing = Vec::new();
         for question in &questions {
             let (id, sql) = (question["id"].as_str().expect("a question's id"), question["sql"].as_str().expect("a question's sql"));
@@ -2918,23 +2927,43 @@ mod tests {
             let ended = async {
                 engine.load_named(sql).await.map_err(|err| format!("{err:#}"))?;
                 let frame = engine.asked(sql, None).await.map_err(|err| err.to_string())?;
-                let (question, whole) = planned_of(&frame, None).await.map_err(|err| err.to_string())?;
-                // Every part is asked at the instant the whole plan was, and at the versions the first read.
-                let asked_at: SystemTime = frame.clone().into_parts().0.execution_props().query_execution_start_time.map_or_else(SystemTime::now, SystemTime::from);
+                // The whole plan: this reader's own, or the plan of the reader of the table as it was.
+                let (of_whole, whole_frame) = match &earlier {
+                    Some(earlier) => {
+                        earlier.load_named(sql).await.map_err(|err| format!("{err:#}"))?;
+                        (earlier, earlier.asked(sql, None).await.map_err(|err| err.to_string())?)
+                    }
+                    None => (&engine, frame.clone()),
+                };
+                let (question, whole) = planned_of(&whole_frame, None).await.map_err(|err| err.to_string())?;
+                // Every part is asked at the instant the whole plan was, and at the versions the first
+                // read: or, of the table as it was, at the version that one is at.
+                let asked_at: SystemTime = whole_frame.clone().into_parts().0.execution_props().query_execution_start_time.map_or_else(SystemTime::now, SystemTime::from);
                 let first = Share::new(0, 1, asked_at, BTreeMap::new()).map_err(|err| err.to_string())?;
                 planned_of(&frame, Some(&first)).await.map_err(|err| err.to_string())?;
-                let told = first.versions();
+                let told = match &earlier {
+                    Some(earlier) => {
+                        let (at, held) = (earlier.tables()[0].1.snapshot().expect("the table as it was, read").0, engine.tables()[0].1.snapshot().expect("the table, read").0);
+                        (line["at"], line["held"]) = (at.into(), held.into());
+                        first.versions().into_keys().map(|table| (table, at)).collect()
+                    }
+                    None => first.versions(),
+                };
                 let mut plans = Vec::new();
+                let mut terms = String::new();
                 for of in [1usize, 2, 3, 7] {
                     let shares: Vec<Arc<Share>> = (0..of).map(|at| Share::new(at, of, asked_at, told.clone())).collect::<Result<_>>().map_err(|err| err.to_string())?;
                     plans.push((of, in_parts(&frame, &shares, of % 2 == 1).await.map_err(|err| err.to_string())?));
+                    if of == 1 {
+                        terms = shares[0].terms();
+                    }
                 }
                 let cuts: Vec<Option<(Kind, &str)>> = plans.iter().map(|(_, cut)| cut.as_ref().map(|(kind, reads, _)| (*kind, reads.as_str()))).collect();
                 if cuts.iter().any(|cut| *cut != cuts[0]) {
                     return Err(format!("cut otherwise as more parts or fewer: {cuts:?}"));
                 }
                 match cuts[0] {
-                    Some((kind, reads)) => (line["cut"], line["reads"], line["terms"]) = (kind.to_string().into(), reads.into(), first.terms().into()),
+                    Some((kind, reads)) => (line["cut"], line["reads"], line["terms"]) = (kind.to_string().into(), reads.into(), terms.into()),
                     None => line["cut"] = "none".into(),
                 }
                 let (order, kept) = order_of(&question);
@@ -2943,7 +2972,7 @@ mod tests {
                     _ => Vec::new(),
                 };
                 // The whole plan is run where there is no cut too: its rows are then all there is to say.
-                let whole = match gave(whole, engine.ctx.task_ctx(), &keys, most, within).await {
+                let whole = match gave(whole, of_whole.ctx.task_ctx(), &keys, most, within).await {
                     Ok(whole) => whole,
                     Err(why) => {
                         line["whole"] = serde_json::json!({"failed": why});
@@ -2990,5 +3019,42 @@ mod tests {
             }
         }
         assert!(differing.is_empty(), "{} of the questions were not answered in parts as whole:\n{}", differing.len(), differing.join("\n"));
+    }
+
+    /// What it costs a reader to read a version of a table that is there
+    /// already beside the one it holds, READ ONLY. `SIGLAKE_PARTS_TABLE` is
+    /// the table, as `name=location`, and `SIGLAKE_PARTS_VERSION` the
+    /// version. A line of JSON is printed: the seconds and the requests of
+    /// the reader's own first read of the table; of a part planned at the
+    /// version the reader holds, which ranks that version's files; of the
+    /// first part planned at the version told, which reads its list and
+    /// ranks its files; and of a second, which does neither. With the terms
+    /// of each, which say how many files the version lists.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "reads the table SIGLAKE_PARTS_TABLE names"]
+    async fn what_a_version_read_beside_the_one_held_costs() {
+        let said = |name: &str| std::env::var(name).ok().filter(|said| !said.trim().is_empty());
+        let table = said("SIGLAKE_PARTS_TABLE").expect("SIGLAKE_PARTS_TABLE: the table, as name=location");
+        let (name, location) = table.split_once('=').expect("SIGLAKE_PARTS_TABLE: name=location");
+        let version: u64 = said("SIGLAKE_PARTS_VERSION").expect("SIGLAKE_PARTS_VERSION: a version").parse().expect("SIGLAKE_PARTS_VERSION: a version");
+        let engine = Engine::with_catalog(&[(name.to_string(), location.to_string())], &Options::default(), None).unwrap();
+        let logs = engine.tables()[0].1.clone();
+        let (started, before) = (Instant::now(), engine.reads.snapshot());
+        logs.load().await.unwrap();
+        let mut line = serde_json::json!({"table": location, "own_read": {"seconds": started.elapsed().as_secs_f64(), "requests": engine.reads.snapshot().0 - before.0, "bytes": engine.reads.snapshot().1 - before.1}});
+        let held = logs.snapshot().unwrap().0;
+        (line["held"], line["told"]) = (held.into(), version.into());
+        let own = Share::new(0, 4, SystemTime::now(), BTreeMap::new()).unwrap();
+        let started = Instant::now();
+        logs.part_of(&own).await.unwrap();
+        line["a_part_at_the_version_held"] = serde_json::json!({"seconds": started.elapsed().as_secs_f64(), "terms": own.terms()});
+        let named = own.versions().into_keys().next().unwrap();
+        for what in ["the_first_part_at_the_version_told", "the_second"] {
+            let share = Share::new(1, 4, SystemTime::now(), BTreeMap::from([(named.clone(), version)])).unwrap();
+            let (started, before) = (Instant::now(), engine.reads.snapshot());
+            logs.part_of(&share).await.unwrap();
+            line[what] = serde_json::json!({"seconds": started.elapsed().as_secs_f64(), "requests": engine.reads.snapshot().0 - before.0, "bytes": engine.reads.snapshot().1 - before.1, "terms": share.terms()});
+        }
+        println!("{line}");
     }
 }
