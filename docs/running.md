@@ -850,69 +850,178 @@ them waiting at any time, and a question about one row group stood behind
 them all. From 1.0.2 each is waited for by turns, a question at a time.
 Nothing is set to have it and nothing turns it off.
 
-- **The scans' room.** Of the row groups that wait, the next read is one of
-  the question that holds the least of the room, and of that question's the
-  one that came first. A question that has had a row group waiting for half
-  a second and was given no room meanwhile has the next turn whatever it
-  holds, so a question that holds much is read a row group every half
-  second at the least. The row group whose turn it is waits for the room it
-  needs and none passes it, unless it needs more than the room less what
-  its own question holds: only its own question can then give it room, and
-  the others are read meanwhile.
-- **A table's pace.** Reads are sent as they come while the pace is not
-  behind. Those that have to wait are sent a read of each question in turn,
-  so a question that asks for gigabytes at once, as one answered through an
-  index does while its plan is made, is not in front of another question's
-  read of a megabyte for seconds. The bytes asked of the store in a second
-  are the same.
+### The scans' room
 
-What it buys, measured on a reader of 16 processors and 62 GiB with ten
-short questions a second asked beside long ones (eight kinds of short
-question, of logs, metrics and traces; 800 counted in each row but the
-last):
+While there is room and no row group waits, a row group takes its room as
+it comes, as it did. The row groups that wait are given room by these
+rules:
+
+- A question's own row groups have their room in the order they came. A
+  question that asks alone is read as it was through 1.0.1.
+- Of the questions that wait, the turn is first that of one passed over:
+  a question whose row group has waited half a second with none of its
+  row groups given room meanwhile, the one passed over the longest first.
+  Then it is that of the question that holds the least of the room, and
+  of those that hold as much, the one given room the longest ago.
+- The row group whose turn it is has its room if there is room for it. If
+  there is not, it waits, and no question after it in the turns is given
+  room: one that needs much is not kept waiting by many that need little.
+- That holds while room is being given back. When none has been given
+  back for half a second while such a row group waits, the room held at
+  that moment is taken to be stuck, each piece of it until it is given
+  back: its askers have stopped taking rows, or read slower than that. A
+  row group that needs some of the stuck room keeps its place in the
+  turns and is passed by those there is room for.
+- A row group that needs more than the room less what its own question
+  holds can be given room by its own question alone. It is in no other
+  question's way.
+
+What the rules come to:
+
+- **A question that holds nothing of the room** has ahead of it, when its
+  row group comes to wait, one row group at the most of each other
+  question that waits. If there is room for its row group then, it has
+  it. If there is not, no question is given room for another row group
+  until there is, and it waits for row groups that are being read to be
+  let go. That takes as long as the slowest of them takes to read and
+  hand on, which is no time the room can bound.
+- **A question that holds room** is passed by questions that hold less
+  for half a second at the most, and then has ahead of it one row group
+  at the most of each question passed over before it.
+- **A row group there is room for** waits behind one there is no room for
+  half a second after room was last given back, and no longer, whoever
+  holds the rest and whether or not they ever let go of it. An asker that
+  has stopped reading its answer keeps no other question's row group
+  that fits waiting longer than that. Each time some of the stuck room
+  is given back, the row group that needs it may again be one that none
+  passes, for half a second more at the most.
+
+A turn that time alone brings is taken when it falls due, whether or not
+anything else asks for room or gives some back then.
+
+### A table's pace
+
+Reads are sent as they come while the pace is not behind. Those that have
+to wait are given their times a read of each question in turn, so a
+question that asks for gigabytes at once, as one answered through an
+index does while its plan is made, is not in front of another question's
+read of a megabyte for seconds. A read that comes while others wait is
+behind the reads that have their times already, which are no further
+ahead than five milliseconds and the read that crosses that, and behind
+one read of each other question that waits, of whatever size. It waits
+for those bytes at the rate, and for the task that gives the waiting
+reads their times to be run. Where that task is run on time the bytes
+asked of the store in a second are the same. On a reader whose threads
+are all busy it is run late, and the reader asks less of the store than
+its rate allows: what that came to is under "What the turns do not do".
+
+### What was measured
+
+One reader on a machine of 16 processors and 62 GiB, its scans' room 14.9
+GiB, read tables of logs (ten billion records), metrics (ten billion
+points) and traces from an object store in its region, and a second
+machine asked. The short questions came ten a second for ninety seconds,
+eight kinds in turn: the latest hundred records holding a word, records by
+severity over two minutes and a table's tail; one metric's points over
+five minutes and a mean by minute over fifteen; the spans of one run, a
+service's latest spans and model calls by model over an hour. The stream
+did not wait for answers, a question's time was counted from when it was
+due, and the first ten seconds were left out, so 800 were counted in each
+row but the last. Beside them long questions were asked again and again,
+each by one asker unless said:
 
 | beside the short questions | through 1.0.1 | with the turns |
 |---|---|---|
-| one search of long text (96 s alone) | 721 answered, at a median of 6.2 s | 800, at 0.36 s |
-| two such searches | 350, at 12.7 s | 800, at 0.37 s |
-| one such search on a reader held to 8 GiB | 59, at 59 s | 800, at 0.18 s |
-| a question answered through an index while its plan is made, asked again and again | 800, nine in ten within 12.6 s | 800, nine in ten within 0.76 s |
-| a mix made to break the reader, for fifteen minutes | 21 to 28 in a hundred answered, at 19 to 22 s | 64 to 67 in a hundred, at 4.4 to 4.9 s |
+| nothing | 800 answered, at a median of 0.19 s | 800, at 0.24 s |
+| a search of long text (117 GB read of the store, 97 s alone) | 702, at 6.4 s | 800, at 0.45 s |
+| two such searches | 347, at 13.1 s | 800, at 0.47 s |
+| four such searches | 165, at 27.2 s | 800, at 0.48 s |
+| one such search on a reader held to 8 GiB | 52, at 61 s | 800, at 0.25 s |
+| a question answered through an index while its plan is made | 800, nine in ten within 12.4 s | 800, nine in ten within 0.78 s |
+| one metric's points of ten billion (40 GB read, 32 s alone) | 800, at 0.44 s | 800, at 0.41 s |
+| a mix made to break the reader, for fifteen minutes (9,000 short questions) | 2,274 answered, at 21.8 s | 6,714, at 4.5 s |
 
-What it costs, on the same machine:
+The mix is the same stream beside six askers of long questions and more
+that arrive two and eight together: searches whose askers leave before
+the answer, a search with a time limit of its own, a grouping of ten
+billion rows that is refused for memory again and again, and the metric
+and the index question in turn. It asks more than the reader can do.
+Its short questions are those of the fifteen minutes it asks, and not of
+the minutes after in which the long questions under way end. Within ten
+seconds 120 of the 9,000 were answered through 1.0.1, and 5,664 with the
+turns; within thirty seconds 1,907, and 6,683.
 
-- A long question takes as long alone as it did (the search: 95.8 s, and
-  96.0 and 96.3 s). Beside short questions it is the one that waits: the
-  search took 105 s on both readers in one run and 157 s against 143 s in
-  another, and two at once 205 and 208 s against 198 and 199 s.
+Each row is one run, the two columns on one day and the same machines,
+the right-hand one of this reader with nothing set. Runs of the mix
+differ: three of the turns on earlier builds answered 5,865, 6,001 and
+6,168. One of the eight kinds, a service's latest spans, is slower in
+this reader than through 1.0.1 whatever is beside it: 0.42 s against
+0.14 s with nothing beside it. It is not of the turns, which on 1.0.1's
+reader answered that kind at 0.15 s: it came with a change of 1.0.2 to
+how a table's latest rows are read, and it is in every figure of the
+right-hand column. The seven other kinds, with nothing beside them,
+were answered at a median of 0.21 s against 0.24 s.
+
+What the turns cost, on the same machines:
+
+- A long question takes as long as it did. The search alone took 95.5 s
+  against 95.9 and 96.2 s in two runs. Beside the short questions it took
+  102 s against 108 s, and two at once 196 s each against 201 and 204 s.
 - A reader that is asked for more than it can do holds more, because more
-  of its questions get further. Under the mix made to break it the most
-  the reader held was 48.1 to 56.6 GiB against 41.2 to 42.0 GiB, of 62;
-  in one run of forty minutes it reached 58.4 GiB, past the mark at which
-  questions that ask for more are given up (`--memory-full-mib`). With
-  the short questions alone and beside one search it holds what it did
-  (4.4 GiB, and 20.9 against 21.9 GiB).
+  of its questions get further. Under the mix the most the reader held
+  was 53.6 GiB against 46.3 GiB, of 62 (52.4 to 54.4 GiB in the three
+  earlier runs). With the short questions alone it holds what it did
+  (4.4 GiB), and beside one search no more (20.0 GiB against 23.0).
+- Where one question asks alone nothing is added but a count: its row
+  groups take their room without the line, as they did.
 
-What the turns do not do:
+### What the turns do not do
 
 - They make no room. A reader whose room is full of what long questions
   read answers the short ones sooner and no more questions in all: under
-  the mix above it still tells a third of the short ones to come back
-  (503, `busy`).
+  the mix above it still tells nearly a quarter of the short ones to
+  come back (503, `busy`).
 - They do not order the processors. Beside questions that group or sort
   billions of rows a short question is slower by what the processors are
   short of, as before.
+- They cannot tell an asker that has stopped from row groups that each
+  take longer than half a second to read. Where the only row groups being
+  read are that slow, and none is let go in half a second, a row group
+  that waits for the room they hold is passed by those there is room
+  for, and again each time, for as long as such come. So a question that
+  holds nothing can be passed there. No rule waits for a slow asker
+  without waiting as long for one that has stopped.
 - A question whose asker reads its answer slowly keeps the room of the row
-  groups its streams have open until it ends or runs out of time. With
-  nothing else asking it may come to hold all the room, and what comes then
-  waits for it, as through 1.0.1.
-- Where the room is so full that every question waits longer than the half
-  second for each row group, the turn is that of the question given room
-  the longest ago, and a question that comes holding nothing waits its half
-  second with the rest.
-- A search of thousands of row groups that questions holding less keep
-  passing is read two row groups a second at the least, which can be
-  slower than its time limit allows (`--max-seconds`).
+  groups its streams have open until it ends or runs out of time
+  (`--max-seconds`). With nothing else asking it may come to hold all the
+  room. Nothing takes room from a question that holds it: what comes
+  then is read in the room that is left, and waits where none is.
+- A long question that questions holding less keep passing has a turn
+  every half second, and its turn is one row group: a search of
+  thousands of row groups beside a steady stream of short questions can
+  be slower than its time limit allows.
+- The turns are of the room and of the pace, and of nothing between. A
+  file's footer that two questions need is read once, by the question
+  that asked first and in that question's turn: the other waits for that
+  read, behind whatever the first has waiting at the pace. In fifteen
+  minutes of the mix above the reader read some 590 footers among more
+  than a million reads of the store.
+- The reads that wait at a pace are given their times by one task. On a
+  reader whose threads are all busy that task runs late, and the pace
+  stands unused until it runs: 545 seconds, summed over the three
+  tables, in the mix above. `pace_late_us` at `/stats` counts that time.
+  Having a read that comes give the waiting reads their times was
+  measured against it with the turns on 1.0.1's reader, twice each in
+  turn. The pace then stood unused 101 and 134 seconds against 419 and
+  392, about twice as many reads were under way at the store at once,
+  and fewer of the 9,000 short questions were answered: 5,697 and 5,926
+  against 6,001 and 6,168, and fewer within
+  every time counted from one second up. The two runs of either way
+  differ by nearly as much as the ways do, so that is no gain to count
+  on; it is why the task alone gives the times. As that is read, a pace
+  held back by busy threads keeps reads waiting in its own line, where a
+  read of each question goes in turn, and not at the store, where none
+  does.
 - Past the memory mark (`--memory-high-mib`) row groups go on one at a
   time in the order they came, whoever asked.
 
@@ -925,6 +1034,9 @@ much of the room no row group has been given; `_waited_row_groups` and
 because the reader's threads were too busy to give them their times: a
 reader where that grows is short of processors, and reads less of the store
 than its rate allows.
+`pace_wait_us` is the wait that was, with the timer's rounding to the
+millisecond in it; 1.0.1 counted the wait that was meant, so the two are
+not to be set beside each other.
 
 ## What to watch
 

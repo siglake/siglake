@@ -178,35 +178,48 @@
   hundred row groups waiting for room at any time, a question answered
   through an index asks for gigabytes while its plan is made, and a
   question about one row group stood behind all of it. The row groups
-  that wait for room now go by question, the one whose question holds the
-  least of the room first, and a question given no room for half a second
-  has the next turn whatever it holds; the reads that wait for a table's
-  rate are sent a read of each question in turn. Nothing is set to have
-  it. On a reader of 16 processors and 62 GiB with ten short questions a
-  second: beside one search of long text 721 of 800 were answered, at a
-  median of 6.2 s, and all 800 are, at 0.36 s; beside two, 350 at 12.7 s
-  and 800 at 0.37 s; on a reader held to 8 GiB, 59 and 800; beside a question
-  answered through an index, asked again and again, nine in ten were answered within
-  12.6 s and are within 0.76 s. The search takes as long alone as it did
-  (95.8 s, and 96.0 and 96.3), and beside the short questions it is the
-  one that waits (two at once 205 and 208 s against 198 and 199). A
-  reader asked for more than it can do holds more, because more of its
-  questions get further: under a mix made to break it it answered 64 to
-  67 in a hundred of the short questions against 21 to 28 and held 48.1
-  to 56.6 GiB at the most against 41.2 to 42.0. What the turns are, what
-  they do not do and what to watch are in
+  that wait for room now go by question: the one whose question holds the
+  least of the room first, a question passed over for half a second
+  before that, and a question's own in the order they came. The reads
+  that wait for a table's rate are sent a read of each question in turn,
+  by one task: on a reader whose threads are all busy it runs late, and
+  the reader then asks less of the store than its rate allows. Nothing
+  is set to have it, and a question that asks alone is read as it was.
+  On a reader of 16 processors and 62 GiB with ten short
+  questions a second: beside one search of long text 702 of 800 were
+  answered, at a median of 6.4 s, and all 800 are, at 0.45 s; beside two,
+  347 at 13.1 s and 800 at 0.47 s; on a reader held to 8 GiB, 52 and 800;
+  beside a question answered through an index, nine in ten were answered
+  within 12.4 s and are within 0.78 s. The search takes as long as it did
+  (95.5 s alone against 95.9; beside the short questions 102 s against
+  108). A reader asked for more than it can do holds more, because more
+  of its questions get further: under a mix made to break it it answered
+  6,714 of 9,000 short questions against 2,274 (5,664 within ten seconds
+  against 120), and held 53.6 GiB at the most against 46.3. What is
+  promised of a turn, in row groups of
+  other questions and in time, what is not, and what to watch are in
   [running.md](docs/running.md#long-questions-beside-short-ones).
-- **A plan says what its scans are planned to read.** The last line of
-  `EXPLAIN` and of `/api/v1/explain` is `planned:` with the files, row
-  groups, rows and bytes the tables' lists, indexes and footers leave to
-  read, before any row is. A question's `stats` say the bytes of each
-  table as `bytes_to_read`, beside the three they said.
+- **The explain endpoint says what a plan's scans are planned to read.**
+  The reply of `/api/v1/explain` ends with a line `planned:` that has the
+  files, row groups, rows and bytes the tables' lists, indexes and
+  footers leave to read, before any row is. It is counted to the plan
+  itself, so nothing of a question planned at the same moment is in it.
+  A question's `stats` say the bytes of each table as `bytes_to_read`,
+  beside the three they said, and the four are the question's own count
+  as well: a question that ran beside others has nothing of theirs in
+  them, and one begun again because its table had moved on says the plan
+  it was answered by. What each figure is, where it is more than will be
+  read and where it has been read already are in
+  [sql-endpoint.md](docs/sql-endpoint.md#asking).
 - **Two more lines at `/metrics` and one at `/stats`.**
   `siglake_query_scans_waiting_row_groups` and
   `siglake_query_scans_memory_free_bytes` are the row groups that wait for
   the scans' room now and what of the room none has been given.
   `pace_late_us` is how long a table's rate stood unused with reads
   waiting for it because the reader's threads were too busy to send them.
+  `pace_wait_us` now counts the wait that was and not the wait that was
+  meant, so it has the timer's rounding to the millisecond in it: its
+  figures are not to be set beside 1.0.1's.
 
 - **A merged file's sources come to 128 GiB of stored bytes at the most.**
   The targets of a merge are in rows (`--merge-target-rows`,
@@ -482,15 +495,17 @@
   held to a bound, the greater of this server's limits and 1 GiB, since
   nothing but its own bytes says that a server took it ("A log that is
   damaged" in docs/running.md).
-- **A row group that could only be given room by its own question kept
-  every question waiting.** A row group that needs more of the scans' room
-  than is left beside what its own question holds waited at the head of
-  the line for room no other question could give it, and none passed it.
-  Where the question's asker had stopped reading its answer, so that
-  nothing of the question's was let go, no question's scan read anything
-  until that one ended or ran out of time. Such a row group now waits for
-  its own question and the others are read meanwhile; once its question
-  has let go of enough it has its turn, and none passes it then.
+- **An asker that stopped reading its answer could keep every question's
+  scans waiting.** A row group that waits for room is passed by none, so
+  that one that needs much is not kept waiting by many that need little.
+  Where the room it waited for was held by questions whose askers had
+  stopped taking rows, it was never given back, and no question's scan
+  read anything until those ended or ran out of time. Now, when nothing
+  has been given back for half a second while such a row group waits, the
+  room held is taken to be stuck until it is given back, and the row
+  groups there is room for are read meanwhile. A row group that only its
+  own question can give room to waits for that question and is in no
+  other's way.
 - **A question asked the moment another was given up for memory is not
   given up for what that one held.** A reader told its asker that a
   question needed more memory than questions may hold (507) while the
