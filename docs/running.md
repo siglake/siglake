@@ -788,7 +788,7 @@ For `siglake ingest`:
 |---|---|---|
 | `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed. |
 | `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, before it is written, which is faster on a slow disk and can lose the last requests acknowledged, at a kill as well as at a loss of power. |
-| `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
+| `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
 | `--order` | `service-severity-body` | The order of rows in a file. The default puts rows whose text begins alike together: an index a third smaller and questions that read less, for about 8% of the ingest rate. |
 | `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
@@ -1947,14 +1947,18 @@ of three things, each left out of what is replayed, counted, and said at
 the start in a line of its own:
 
 - a request cut short: the request a stopped server was in the middle of
-  writing. Where every request before it follows on the one before, from
-  the file's first byte, the start asks no more of it and looks for
-  nothing inside it: those bytes are one sender's;
+  writing, whose beginning says a length that reaches past the file's
+  end. It is that where no whole request lies after its beginning, and
+  the start looks for one, since a length that damage changed begins the
+  same way ("What a file does not say", below);
 - bytes the file system never wrote: after a loss of power a file can
   have its new length, and blocks set aside for it that were never
   written and read as nothing. The start asks the file system which
   bytes of the file it wrote, and reads the file as ending where they
-  end;
+  end. Never inside a request that is whole with them: a request can end
+  in bytes of nothing, and a file that was copied with its blocks of
+  nothing left out (`rsync -S`, `cp --sparse=always`, `tar -S`) has them
+  in a block that was never written;
 - a length without its bytes: nothing, from the end of the file's last
   whole request to the file's end, that begins inside a block of the
   file system, not at a block's first byte, and lies wholly inside that
@@ -1965,7 +1969,14 @@ the start in a line of its own:
 Where the log is synced (`--wal-sync data`, the default) nothing in a
 torn end was acknowledged: a sync of a file returns only once the file's
 bytes are written and its blocks are marked as written, so an
-acknowledged request lies in no bytes that never were. A server told
+acknowledged request lies in no bytes that never were. What that rests
+on is not the same for the two ends of a loss of power. That ext4 gives
+a file its length before the bytes where a write ends inside a block
+already written, we read in its source (`ext4_da_do_write_end` and
+`ext4_da_should_update_i_disksize` in fs/ext4/inode.c, Linux 6.18). That
+a sync returns only once the blocks it wrote are marked as written, on
+ext4 and on XFS, we did not read in either's source: it is what the
+measurement below found at every point it tried, and rests on that. A server told
 `--wal-sync none` answers a request once it is handed to the log's
 writer, before it is written at all: a kill, and not only a loss of
 power, can take requests it had acknowledged, whole or cut short. A file
@@ -1973,7 +1984,8 @@ that holds no whole request and no damage, nothing at all or a torn end
 alone, is deleted, and the start says how many were.
 
 Everything else that is no whole request is damage: bytes with a whole
-request after them; bytes at the end of a file that are none of the
+request after them, the beginning of a request that reaches past the
+file's end among them; bytes at the end of a file that are none of the
 three (a request all of whose bytes are there and whose checksum does not
 hold, bytes that are no request's beginning, a block of nothing that was
 written, nothing that begins with a block or runs past one); and a
@@ -2051,6 +2063,16 @@ are written: a file there also ends in bytes never written, or in a
 length without its bytes. A start reads all three as torn ends, says
 each, and stops for none.
 
+A file system that can show a file blocks it never wrote, after a loss
+of power, is unfit for the log: ext4 mounted `data=writeback` is one.
+What such blocks hold is what was there before, and where that is a
+file of a log that was deleted, the table's own or another table's, a
+start can find whole requests in it and replay them: rows a second time,
+or in a table they were never sent to, with damage said. Nothing in a
+request says which file it was written to. ext4 as `mkfs` and `mount`
+give it (`data=ordered`) and XFS show a file no such blocks, and those
+two are what was measured.
+
 Which bytes a file system never wrote only the file system can say, and
 not every one does. The start asks with `FIEMAP`, on Linux. ext4 and XFS
 answer it, and those two are what we tried it on; tmpfs refuses it, a
@@ -2101,17 +2123,21 @@ one record of each, one kernel, and a disk that keeps what it says it has
 flushed.
 
 What a file does not say. A header changed so that its request reaches
-past the file's end reads as a request cut short: a bit of its length, or
-the one that says a key follows. That is so at any request of a file and
-not only at its last. The start takes it for the request the server was
-writing, asks nothing of what lies after it, and the whole requests after
-it in that file are not replayed and not said: a torn end, counted as
-one, the file not kept, and no stop for a server told to stop. One thing
-narrows it: a length of more than 1 GiB, or of more than this server's
-`--max-body-mb` and `--max-grpc-message-mb` where those are more, is no
-request a server logs, and is damage, looked past as other damage is. A
-file whose end is gone, with part of its last request, reads as a torn
-end as well. Every other bit of a file, changed, is found.
+past the file's end begins as a request cut short does: a bit of its
+length, or the one that says a key follows. One bit does that to any
+request of a file, and the requests after it were acknowledged. So the
+start looks past such a header as it looks past other bytes that are no
+request, and where a whole request lies after it, it is damage: said,
+the file kept and counted, the requests found after it replayed, and a
+stop for a server told to stop. What the file still does not say is the
+same change in the last request of a file, or in one after which no
+request is whole: that reads as the request cut short it looks like, a
+torn end, and the request is not replayed and not said. A length of more
+than 1 GiB, or of more than this server's `--max-body-mb` and
+`--max-grpc-message-mb` where those are more, is no request a server
+logs, and is damage wherever it stands. A file whose end is gone, with
+part of its last request, reads as a torn end as well. Every other bit
+of a file, changed, is found.
 
 And a length without its bytes is also what a disk leaves that loses a
 write it had said was done, where that write filled out a block already
@@ -2124,40 +2150,84 @@ What the bytes of a request can and cannot make a start do. A request's
 bytes are its sender's: a request sent plain that does not compress is
 logged as it was sent, and one its sender compressed as the sender
 compressed it. They can hold what passes for a request of the log, with
-its length and its checksum. By themselves they make a start do nothing:
-a file is read request after request from its first byte, by the lengths
-the server wrote, nothing inside a request is looked at, and a server
-killed in the middle of writing such a request leaves a request cut
-short like any other.
+its length and its checksum. In a file that is whole they make a start
+do nothing: a file is read request after request from its first byte, by
+the lengths the server wrote, and nothing inside a whole request is
+looked at.
 
-Only after bytes that are no request, which damage leaves and a sender
-cannot, does the start look at every byte for the next whole request, by
-its length, its checksum and what a request begins with. Where the
-damage fell on a request of that sender's, bytes inside the request that
-pass for a request are found so. Whatever is found after damage, in that
-file, is held to what a server takes from a sender: the greater of this
-server's limits (`--max-decompressed-mb`, `--max-body-mb`,
-`--max-grpc-message-mb`) and 1 GiB once decompressed, and the greater of
-`--max-request-rows` and 1,048,576 rows. One that says more is not
-replayed, and is said with the damage. Within those bounds it is replayed
-as rows into the table the file is the log of, and the key it bears is
-remembered as any other. A sender can have nothing replayed so into a
-table that it could not have sent there itself; and to have another
-sender's request taken for a repeat it would need that request's bytes
-and the name of the table's log, which is written in the table's commits
-and given to no sender. Nothing a request says of itself, found or not,
-has a start ask the machine for memory in a way the machine cannot
-refuse: a request that names more than there is does not read back, and
-the start goes on.
+One thing they can do. A server killed in the middle of writing such a
+request leaves a request cut short with a whole request inside it, and
+that is not told from a request whose length damage changed, with
+acknowledged requests after it. The start reads it as that: it says
+damage, and that whoever sends a request can bring this about and that
+nothing acknowledged is known to be lost; it keeps the file and counts
+it; it replays what it found, under the bounds below; and a server told
+`--wal-stop-at-damage` stops. So whoever may send to a server can, with
+a request made for it and a kill or a loss of power that falls inside
+the write of that request, have the next start say damage where there is
+none, and stop it where it was told to stop at damage. It costs no
+acknowledged row. The other way round, reading every such end as a torn
+end, lost every acknowledged request behind one changed bit without a
+word, and that is the worse of the two.
+
+After bytes that are no request the start looks at every byte for the
+next whole request, by its length, its checksum and what a request
+begins with. Where the damage fell on a request of such a sender's,
+bytes inside the request that pass for a request are found so. Whatever
+is found after damage, in that file, is held to what a server takes from
+a sender: the greater of this server's limits (`--max-decompressed-mb`,
+`--max-body-mb`, `--max-grpc-message-mb`) and 1 GiB once decompressed,
+and the greater of `--max-request-rows` and 1,048,576 rows. One that
+says more is not replayed, and is said with the damage. And what is
+found in one file is held together to what a server lets one file come
+to: that bound of one request and `--segment-mb` more, decompressed, and
+the rows of two requests. A server never wrote more into a file; bytes
+made for it can hold hundreds of requests that each decompress to the
+most one may, and a start holds a file's requests in memory together.
+The first found request that would pass that, and every found request
+after it in the file, is left out and said, in one line with how many
+they are. Within those bounds a found request is replayed as rows into
+the table the file is the log of, and the key it bears is remembered as
+any other. A sender can have nothing replayed so into a table that it
+could not have sent there itself; and to have another sender's request
+taken for a repeat it would need that request's bytes and the name of
+the table's log, which is written in the table's commits and given to
+no sender. The file is kept as it was found, and a line says so, before
+anything found in it is decompressed. Nothing a request says of itself,
+found or not, has a start ask the machine for memory in a way the
+machine cannot refuse: a request that names more than there is does not
+read back, and the start goes on, with that request left out and, where
+a file's found requests come to more together than a file holds, with
+those.
 
 What the looking costs is bounded for each file: the bytes summed for
 checksums that do not hold are counted, and past sixteen times the
 file's length and 64 MiB the start stops looking, says that the file
 was not looked through to its end, keeps it, and replays what it had
-found. What the looking misses: a plain request that begins with a field
-no export request has, and a zstd request that begins with a skippable
-frame, are read where they follow a whole request and are not found
-after damage. They are then part of what is left out, and said so.
+found; a server told `--wal-stop-at-damage` stops there. A request cut
+short is looked through in the same way and under the same bound, and
+a long one can use the bound up with no damage and nobody's doing:
+bytes as good as random, which a compressed request's are, pass for the
+beginning of a request about once in 2^47 places for each byte that is
+left of the file, and each such place costs a checksum over half of what
+is left, on average. For a request cut short after R bytes that comes to
+about R^3 / (3 x 2^48) bytes summed: 1.3 MiB at 10 MiB, 340 MiB at 64 MiB
+and 2.7 GiB at 128 MiB, against a bound of 1,088 MiB at 64 MiB and
+2,112 MiB at 128 MiB for a file that holds nothing else. Measured on three stretches of such bytes at each
+length, on one core of an arm64 machine: at 10 MiB between nothing and
+1.5 MiB were summed, in 0.02 s; at 64 MiB 314 to 462 MiB, in 0.12 to
+0.13 s; at 128 MiB the bound was used up in all three, after 0.16 to
+0.18 s. So a server that takes bodies of 10 MiB,
+the default, does not meet it; one told to take bodies of about 100 MiB
+and more (`--max-body-mb`, `--max-grpc-message-mb`) can, where it is
+killed in the middle of writing such a request: the start then says
+that the file was not looked through to its end and that those bytes may
+be damage, keeps the file, and stops if it was told to stop at damage,
+with no acknowledged row lost. What the looking misses: a plain request
+that begins with a field no export request has, and a zstd request that
+begins with a skippable frame, are read where they follow a whole
+request and are not found after damage. They are then part of what is
+left out, and said so.
 
 The log of a table that requests name is read the same way, at a start
 and where the table's log is read later, because the catalog was away when
@@ -2170,9 +2240,17 @@ send again, takes requests for its other tables and opens those of them
 that have rows left in the log, until it is started again without the
 flag or with the log looked into. A table that cannot be opened for
 another reason, a file of its log that the disk gives an error for, is
-tried again after a wait, twice as long after each time that fails and
-up to half a minute; the other tables are opened meanwhile, and the
-server is not ready until that one is.
+left alone for a wait by the look that found it so, and tried again by
+the look that comes after the wait: one second, and twice as long after
+each look that fails for a reason of the table's own, up to half a
+minute. Where the opening failed because the catalog was away or the
+store did not answer, as far as the failure says so, the wait stays one
+second however often it fails: that is what the look is for. The wait
+is the look's alone, and the look is made only until the server is
+ready: a request that names such a table has it opened at once, whatever
+the look last found. The other tables are opened meanwhile, and the
+server is not ready until that one is, nor while a request is opening a
+table that has rows left in the log.
 
 `scripts/log_guard_check.sh` asks both of the program: a second server
 beside a first, a start after a kill, starts on a request cut short at
@@ -2181,11 +2259,12 @@ in a request in the middle of a file, in the last request of a file and
 in a file of one request, and a stretch of nothing in the middle of a
 file), each by a server told to stop and by one that goes on, whose kept
 file it compares byte for byte. It also asks what the bytes of a request
-can do (a request cut short that holds a whole request, and a request
-found after damage that says it holds 2^62 bytes) and what a loss of
-power leaves (blocks set aside at a file's end and never written, which
-needs a file system that does that and says so, and a file nine bytes
-longer, of nothing), each of which a server told to stop is to start on.
+can do (a request cut short that holds a whole request, which is damage
+that a sender can bring about and is said as that, and a request found
+after damage that says it holds 2^62 bytes) and what a loss of power
+leaves (blocks set aside at a file's end and never written, which needs
+a file system that does that and says so, and a file nine bytes longer,
+of nothing), each of which a server told to stop is to start on.
 
 ## Moving from 1.0.0
 
