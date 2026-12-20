@@ -227,7 +227,9 @@
   its own uploads and for no other table's, says how many it leaves where
   the 20 s were not enough, and waits for nothing where it has none. A
   server that does not merge waits so as well, for a file of rows it was
-  giving up as the table was closed. An
+  giving up as the table was closed; and a request that names a table
+  being closed waits behind that too, as it did on a server that merges.
+  An
   upload whose sender goes while it is being ended is ended by itself. A
   command
   that ends by itself waits those 20 s too, failed or not: `siglake merge`
@@ -271,9 +273,12 @@
   compactor too; a request the store refuses for itself is another, by
   its kind, and the report says of each merge which it was (`way`). A
   compactor that no longer keeps its table plans nothing and owes
-  nothing: those merges are the keeper's, and so is one it had under way
-  as it stopped keeping the table, where that fails after; the log then
-  says so, and not that it is tried again. Its
+  nothing: the commits of those merges are left to whoever plans them
+  next. So are those of a merge that fails once its compactor no longer
+  keeps the table, of which the log says that it is not tried again
+  here. It says the same, where it said "tried again", of a merge that
+  fails as a compactor hands its table to another or as a server closes
+  the table. Its
   cost: merges that failed while a store was away begin again up to five
   minutes after it is back, where it was half a minute. In 1.0.0 and
   1.0.1.

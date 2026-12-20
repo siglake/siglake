@@ -1056,7 +1056,12 @@ it does one that has been idle, waits for its own uploads that nothing
 waits for any more and for no other table's: where it has none it waits
 for nothing, and where the 20 s were not enough its line in the log says
 how many it leaves to go on by themselves. Only a program that ends says
-that uploads are left to the store. A command
+that uploads are left to the store. The wait is part of the close, and a
+request that names a table being closed waits for the close. Tables that
+are due together are closed one after another: such a request is held up
+to 20 s longer for its own table, and for each table closed before it,
+where the store has not answered a giving up, whether the server merges
+or not. A command
 that ends by itself (`siglake merge`, `siglake pack`) waits those 20 s as
 well, whether it failed or not: `siglake merge` works on several groups of
 commits at once and lets go of the others at the first that fails. A file a
@@ -1064,8 +1069,12 @@ merge had already stored whole is cleared with the other files no version
 names. No look over the store finds parts that are not objects, and nothing
 lists an upload's parts once it was given up: a process that is killed
 gives nothing up, and a part that lands in the store after its upload was
-given up stays. Give the bucket a rule that clears unfinished uploads (in
-S3, `AbortIncompleteMultipartUpload`) all the same.
+given up stays. A table that a server was still opening when it was told to
+leave is not closed either: what it had begun to send of the rows it read
+back from its log is cut where it is as the server ends, and those rows
+are read from the log again at the next start. Give the bucket a rule that
+clears unfinished uploads (in S3, `AbortIncompleteMultipartUpload`) all the
+same.
 
 A merge copies its sources' row groups as they are. Only small ones that
 follow one another are read and written again, as larger ones in the order
@@ -1567,11 +1576,14 @@ request the client has given up on.
   (it had too much, failed on its own side or gave no answer: one way,
   whatever it said each time), a request the store refused for itself,
   by its kind, or what the merge itself said. A compactor that no longer
-  keeps its table plans nothing and owes nothing: the merges it had
-  failed at are the keeper's to make. A merge it had under way as it
-  stopped keeping the table is put in the table if it goes through; if
-  it fails after, the log says that it is the keeper's to make, and this
-  compactor neither tries it again nor owes it.
+  keeps its table plans nothing and owes nothing: the commits of the
+  merges it had failed at are left to whoever plans them next, the
+  table's keeper where they are among what it takes. A merge it had
+  under way is put in the table if it goes through; if it fails once
+  the compactor no longer keeps the table, the log says that it is not
+  tried again here, and the compactor does not owe it. A merge that
+  fails as a compactor hands its table to another, or as a server closes
+  the table, is not tried again there either, and the log says so.
   One told to stop when it has nothing to do (`--until-idle-secs`, for a
   measurement) does not stop while such a merge waits; once every one of
   them has failed five times running in the same way it stops all the
