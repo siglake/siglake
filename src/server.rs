@@ -2375,6 +2375,13 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
 }
 
 pub fn run_serve(mut args: ServeArgs) -> Result<()> {
+    // Before anything of the log is read or deleted, and until the last
+    // commit of this run has let go of what it covers: this server alone
+    // has the log's directory.
+    let _held = match args.wal() {
+        Some(dir) => crate::wal::hold_dir(dir)?,
+        None => None,
+    };
     // How much of the log may be behind rows not yet committed, where
     // nobody said: half of the disk the log is on.
     if let (None, Some(disk)) = (args.engine.max_uncommitted_mb, args.wal().and_then(|dir| crate::wal::disk_bytes(dir))) {

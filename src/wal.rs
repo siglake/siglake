@@ -35,6 +35,8 @@
 //! of the encoding's byte that says so, and a server that starts remembers
 //! what its log holds. The keys of the segments a commit lets go of are kept
 //! beside the log first ([`crate::seen::keep`]).
+//!
+//! One server has a log's directory at a time ([`hold_dir`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -613,6 +615,51 @@ pub fn log_name(wal_dir: &Path) -> Result<String> {
     Ok(name)
 }
 
+/// A server's hold on the directory of its log, for as long as it runs.
+///
+/// Two servers on one directory would each read the other's segments back
+/// as an earlier run's, commit their rows a second time and delete the
+/// files the other still writes. The hold is a lock of the kernel's on a
+/// file in the directory (`flock`), which goes when the process that has it
+/// ends, however it ends: nothing is left to clear after a kill, and the
+/// file's being there says nothing.
+pub struct Held {
+    _file: File,
+}
+
+/// The file in a log's directory that a server's hold is on. It holds the
+/// number of the process that has it, for the line another start prints.
+const HELD_FILE: &str = "held";
+
+/// Take the log's directory `wal_dir` for this process, before anything in
+/// it is read, written or deleted. An error where another process has it.
+/// `None`, with a line that says so, where the file system the directory is
+/// on takes no such lock: the start goes on without the hold, as every
+/// start did before there was one.
+pub fn hold_dir(wal_dir: &Path) -> Result<Option<Held>> {
+    std::fs::create_dir_all(wal_dir).with_context(|| format!("create {}", wal_dir.display()))?;
+    let path = wal_dir.join(HELD_FILE);
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).with_context(|| format!("open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let by = std::fs::read_to_string(&path).ok().map(|said| said.trim().to_string()).filter(|said| !said.is_empty() && said.bytes().all(|b| b.is_ascii_digit()));
+            bail!(
+                "another server holds the log in {}{}: two servers on one log would each read the other's requests back as an earlier run's and delete the files the other writes. Give each server a --wal-dir of its own",
+                wal_dir.display(),
+                by.map(|pid| format!(" (process {pid}, as that server counts processes)")).unwrap_or_default()
+            );
+        }
+        Err(std::fs::TryLockError::Error(err)) => {
+            eprintln!("the log's directory {} could not be held against a second server, and is used without that: {err}", wal_dir.display());
+            return Ok(None);
+        }
+    }
+    // Not what the hold rests on: only what another start says of it.
+    let _ = file.set_len(0).and_then(|()| file.write_all(format!("{}\n", std::process::id()).as_bytes()));
+    Ok(Some(Held { _file: file }))
+}
+
 /// A segment file's place in its log: its shard, and the start and the
 /// number its name bears.
 pub type SegmentName = (u32, u64, u64);
@@ -1086,6 +1133,29 @@ mod tests {
         // Nothing to name, and what is not a record.
         assert_eq!(record(5, Vec::<PathBuf>::new()), "5|");
         assert!(recorded("5|").is_empty() && recorded("").is_empty() && recorded("not a record").is_empty() && recorded("5|0/x:1;;1/2:a-b,3").len() == 1);
+    }
+
+    #[test]
+    fn one_server_has_a_logs_directory_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-held-{}", uuid::Uuid::now_v7().simple()));
+        // The directory is made for the first that asks, and is its own.
+        let first = hold_dir(&dir).unwrap().expect("a file system that takes the lock");
+        // A second is refused, and told which directory and whose: another
+        // open of the file is to the kernel what another server's is.
+        let err = format!("{:#}", hold_dir(&dir).err().expect("a second hold"));
+        assert!(err.contains(&format!("another server holds the log in {}", dir.display())), "{err}");
+        assert!(err.contains(&format!("(process {}, ", std::process::id())), "{err}");
+        assert!(err.contains("--wal-dir of its own"), "{err}");
+        // Nothing of a log is in it but the file the hold is on, which a
+        // start does not take for a shard's directory or a segment.
+        assert_eq!(left(&dir, &HashSet::new()).unwrap(), (Vec::new(), 0));
+        // It goes with whoever had it, and the file that stays says nothing.
+        drop(first);
+        assert!(dir.join(HELD_FILE).exists());
+        let again = hold_dir(&dir).unwrap();
+        assert!(again.is_some());
+        drop(again);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
