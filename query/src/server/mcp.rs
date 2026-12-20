@@ -50,7 +50,7 @@ use siglake_client::http::{Client, Fault, Handed, Takes};
 use siglake_client::mcp::{batch_as_written, id_as_written, is_an_id, no_handshake, supported, version_required, Limits, Server, CAPABILITIES_KEY, LEGACY, MODERN, VERSION_KEY};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{body_within, denied, discard, handle, task_ended, unanswered, Body, Closing, Cut, Endpoint, InParts};
+use super::{body_within, denied, discard, handle, task_ended, unanswered, Body, Closing, Cut, Endpoint, InParts, LATE};
 
 /// The path the protocol is asked at.
 pub const PATH: &str = "/mcp";
@@ -645,10 +645,11 @@ struct Course {
     away: AtomicBool,
     /// When the door takes back an answering that is carried on elsewhere:
     /// when the time of the question whose answer is being read is over,
-    /// by the threads that take requests ([`InParts`]); when the time of a
-    /// call whose reply came whole is over; and at once when the answering
-    /// asks to come home ([`Course::home`]). None while the reader is
-    /// being asked, and none for a question that has no time.
+    /// by the threads that take requests ([`InParts`]); a moment after it
+    /// was given there with bytes that are already made
+    /// ([`Endpoint::left_until`]); and at once when the answering asks to
+    /// come home ([`Course::home`]). None while the reader is being asked,
+    /// and none for a question that has no time.
     due: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     /// The latest such time of the request's questions.
     latest: Mutex<Option<tokio::time::Instant>>,
@@ -715,9 +716,12 @@ impl Course {
         self.goes(due).await
     }
 
-    /// A reply that is whole and long has come, for a call whose time is
-    /// over at `due`. No question's time is that: the answer made of it is
-    /// to be taken as one that asked no question is.
+    /// Bytes that are already made are to be read or put together: a
+    /// reply that came whole and is long, or answers that are long
+    /// together. The door takes the answering back at `due`
+    /// ([`Endpoint::left_until`]). No question's time is that: an answer
+    /// made of a whole reply is to be taken as one that asked no question
+    /// is.
     async fn whole(&self, due: Option<tokio::time::Instant>) {
         self.goes(due).await
     }
@@ -817,7 +821,6 @@ fn asks_itself(endpoint: Arc<Endpoint>, ways: Ways, course: Arc<Course>) -> Take
                         #[cfg(test)]
                         endpoint.ran_on.lock().expect("a test's threads").push(format!("an asking {}", course.place()));
                         course.asks();
-                        let asked_at = tokio::time::Instant::now();
                         let response = match endpoint.taken(handle(endpoint.clone(), request)).await {
                             Ok(Ok(response)) => response,
                             Ok(Err(never)) => match never {},
@@ -826,11 +829,10 @@ fn asks_itself(endpoint: Arc<Endpoint>, ways: Ways, course: Arc<Course>) -> Take
                         match response.extensions().get::<InParts>().copied() {
                             Some(InParts(due)) => course.in_parts(due).await,
                             // Whole, and longer than a tool is given at a
-                            // time: a plan, or the list of tables. Its
-                            // call has the time a call has unless it says
-                            // ([`Limits::seconds`]), which neither tool
-                            // lets it say.
-                            None if hyper::body::Body::size_hint(response.body()).lower() > PIECE as u64 => course.whole(asked_at.checked_add(Duration::from_secs(endpoint.mcp.settings().limits.seconds))).await,
+                            // time: a plan, or the list of tables. Read
+                            // where questions are answered, and here where
+                            // no thread there is free for it.
+                            None if hyper::body::Body::size_hint(response.body()).lower() > PIECE as u64 => course.whole(endpoint.left_until()).await,
                             None => {}
                         }
                         response
@@ -1241,6 +1243,26 @@ fn boxed<A: Future<Output = Response<Body>> + Send + 'static>(answering: A) -> A
     Box::pin(answering)
 }
 
+impl Endpoint {
+    /// When the door takes back an answering it has had carried out with
+    /// bytes that are already made: a whole reply that is long, to be
+    /// read, or answers that are long together, to be put together.
+    /// [`LATE`] from now. Nothing of a question is waited for there, so
+    /// nothing waits there for a question's time: where a thread that
+    /// answers questions is free it has done the work within that, and
+    /// where none is the door does it itself a tenth of a second later,
+    /// as it did all such work before it had any of it carried out. A
+    /// call's time would have a request wait that long for a copy while
+    /// those threads were taken, every call of it told in its own time
+    /// and the reply sent that much after.
+    fn left_until(&self) -> Option<tokio::time::Instant> {
+        let late = LATE;
+        #[cfg(test)]
+        let late = self.left_there.lock().expect("a test's time").unwrap_or(late);
+        tokio::time::Instant::now().checked_add(late)
+    }
+}
+
 /// The answering of a request that is through the door, wherever it is
 /// carried on.
 type Answering = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
@@ -1283,13 +1305,14 @@ type Answering = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
 /// made, two at the most, and the line that says why, so that is the most
 /// of an answer's rows that is ever read on a thread that takes requests,
 /// once a call, and a call whose rows were all read in time is given its
-/// answer and not told otherwise. A whole reply is no question's and has
-/// no time of the reader's once it is made: it is taken back when the
-/// time a call has unless it says is over, counted from when the reader
-/// was asked, and is then read here, whole where the threads questions
-/// are answered on had not come to it; so the call is answered though
-/// they never do. The answering is let go of with the request, on
-/// whichever threads it is, as a question's work is.
+/// answer and not told otherwise. A whole reply, and answers to be put
+/// together, are bytes already made and no question's: the answering is
+/// taken back a tenth of a second after it was given there with them
+/// ([`Endpoint::left_until`]), and they are then read or put together
+/// here, whole where the threads questions are answered on had not come
+/// to them. So no call waits for those threads for what asks nothing of
+/// them. The answering is let go of with the request, on whichever
+/// threads it is, as a question's work is.
 async fn carried(endpoint: &Endpoint, mut answering: Answering, course: Arc<Course>) -> Response<Body> {
     let mut due = course.due.subscribe();
     loop {
@@ -1446,11 +1469,12 @@ async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Op
     // copy of every answer in one turn, of as many answers as a batch
     // holds messages and each as long as a call may ask. Where the last
     // message left the answering at the door it is carried out for that,
-    // and taken back as such a reply is: when the time a call has unless
-    // it says is over, counted from now.
+    // and taken back as such a reply is, a tenth of a second after: with
+    // no thread there free for it the answers are put together here, as
+    // they were before any were put together there, and their request
+    // has waited that tenth of a second and no call's time.
     if answers.iter().map(String::len).sum::<usize>() > PIECE {
-        let due = tokio::time::Instant::now().checked_add(Duration::from_secs(endpoint.mcp.settings().limits.seconds));
-        course.whole(due).await;
+        course.whole(endpoint.left_until()).await;
     }
     #[cfg(test)]
     endpoint.ran_on.lock().expect("a test's threads").push(format!("the putting together {}", course.place()));
@@ -2913,43 +2937,56 @@ mod tests {
     /// second call's question is under way. That call has three seconds,
     /// within which the threads are to be taken: hundredths of a second on
     /// this machine. Every other wait is for something to come.
+    ///
+    /// Twice: with answers that are short together, and with answers that
+    /// are long together, which the door gives to the threads questions
+    /// are answered on to be put together. None of those is free, and the
+    /// door has the answers back a tenth of a second after and puts them
+    /// together itself. The reply is to be in hand within ten seconds of
+    /// the second call's time, a hundred times that tenth: were the
+    /// answers left there for the time a call has, thirty seconds, it
+    /// would not be.
     #[test]
     fn the_later_messages_of_a_batch_are_answered_in_time_while_questions_have_every_thread() {
-        let endpoint = endpoint(Readers::default());
-        // The rows of the second call's question do not come.
-        *endpoint.reading_waits.lock().unwrap() = Some(("rows that do not come", 0));
-        let (at, questions) = served(endpoint.clone(), 2);
-        let ran_on = |what: &str| endpoint.ran_on.lock().unwrap().iter().filter(|ran| ran.starts_with(what)).cloned().collect::<Vec<_>>();
-        let a_call = |id: u64, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "query_sql", "arguments": arguments}});
-        let batch = json!([
-            a_call(1, json!({"sql": "select 1 as one"})),
-            a_call(2, json!({"sql": "select 2 as two /* rows that do not come */", "timeout_seconds": 3})),
-            {"jsonrpc": "2.0", "id": 3, "method": "ping"},
-        ])
-        .to_string();
-        let began = Instant::now();
-        let asking = std::thread::spawn(move || over_the_wire(at, posted(&[], &batch)));
-        // The first call's answer was read where questions are answered, and the second call's question is under way: the third piece of work there is the reading of its rows.
-        until("the second call's question is under way", Duration::from_secs(2), || endpoint.work_run.load(Relaxed) == 3 && under_way(at, 1));
-        // Then every one of those threads is taken, and stays so until the batch has been answered.
-        let taken = every_thread_taken(&questions, 2);
-        taken_in_time(began, Duration::from_secs(3), "the batch's second call has");
-        let (status, said) = parted(&asking.join().unwrap());
-        let waited = began.elapsed();
-        let said: Value = serde_json::from_str(&said).unwrap_or_default();
-        // The second call is told that its time is over, when it is over; and the message after it is answered.
-        assert!(status == 200 && said.as_array().map(Vec::len) == Some(3), "{status} after {waited:?}: {said}");
-        assert!(said[0]["result"]["isError"] == false && said[1]["result"]["isError"] == true && text_of(&said[1])["kind"] == "time", "{said}");
-        assert_eq!(said[2], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
-        assert!((Duration::from_secs(3)..Duration::from_secs(20)).contains(&waited), "{waited:?}");
-        assert!(says(at, "siglake_query_questions_out_of_time 1"), "{}", over_the_wire(at, get("/metrics")));
-        // Each of the three was begun at the door, and each call's asking of the reader made from it.
-        assert_eq!((ran_on("a message"), ran_on("an asking")), (vec!["a message at the door".to_string(); 3], vec!["an asking at the door".to_string(); 2]));
-        // Their answers are short together, and were put together there.
-        assert_eq!(ran_on("the putting together"), ["the putting together at the door"]);
-        drop(taken);
-        until("the question is let go of", Duration::from_secs(10), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
-        questions.shutdown_timeout(Duration::from_secs(2));
+        let firsts = [("short", json!({"sql": "select 1 as one"})), ("long", json!({"sql": "select repeat('x', 1000) as s from generate_series(1, 200)", "max_rows": 200, "max_bytes": 1 << 20}))];
+        for (answers, first) in firsts {
+            let endpoint = endpoint(Readers::default());
+            // The rows of the second call's question do not come.
+            *endpoint.reading_waits.lock().unwrap() = Some(("rows that do not come", 0));
+            let (at, questions) = served(endpoint.clone(), 2);
+            let ran_on = |what: &str| endpoint.ran_on.lock().unwrap().iter().filter(|ran| ran.starts_with(what)).cloned().collect::<Vec<_>>();
+            let a_call = |id: u64, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "query_sql", "arguments": arguments}});
+            let batch = json!([
+                a_call(1, first),
+                a_call(2, json!({"sql": "select 2 as two /* rows that do not come */", "timeout_seconds": 3})),
+                {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+            ])
+            .to_string();
+            let began = Instant::now();
+            let asking = std::thread::spawn(move || over_the_wire(at, posted(&[], &batch)));
+            // The first call's answer was read where questions are answered, and the second call's question is under way: the third piece of work there is the reading of its rows.
+            until("the second call's question is under way", Duration::from_secs(2), || endpoint.work_run.load(Relaxed) == 3 && under_way(at, 1));
+            // Then every one of those threads is taken, and stays so until the batch has been answered.
+            let taken = every_thread_taken(&questions, 2);
+            taken_in_time(began, Duration::from_secs(3), "the batch's second call has");
+            let (status, reply) = parted(&asking.join().unwrap());
+            let waited = began.elapsed();
+            let said: Value = serde_json::from_str(&reply).unwrap_or_default();
+            // The second call is told that its time is over, when it is over; and the message after it is answered.
+            assert!(status == 200 && said.as_array().map(Vec::len) == Some(3), "{answers}: {status} after {waited:?}: {} bytes", reply.len());
+            assert!(said[0]["result"]["isError"] == false && said[1]["result"]["isError"] == true && text_of(&said[1])["kind"] == "time", "{answers}: {} and {}", said[0]["result"]["isError"], said[1]);
+            assert_eq!(said[2], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+            assert_eq!(reply.len() > 2 * PIECE, answers == "long", "{} bytes", reply.len());
+            assert!((Duration::from_secs(3)..Duration::from_secs(13)).contains(&waited), "{answers}: {waited:?}");
+            assert!(says(at, "siglake_query_questions_out_of_time 1"), "{}", over_the_wire(at, get("/metrics")));
+            // Each of the three was begun at the door, and each call's asking of the reader made from it.
+            assert_eq!((ran_on("a message"), ran_on("an asking")), (vec!["a message at the door".to_string(); 3], vec!["an asking at the door".to_string(); 2]), "{answers}");
+            // Their answers were put together there: short ones as they always are, and long ones because no thread was free for them.
+            assert_eq!(ran_on("the putting together"), ["the putting together at the door"], "{answers}");
+            drop(taken);
+            until("the question is let go of", Duration::from_secs(10), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
+            questions.shutdown_timeout(Duration::from_secs(2));
+        }
     }
 
     /// A tool that asks the reader again after an answer in parts had its
@@ -2981,15 +3018,22 @@ mod tests {
 
     /// A reply that comes whole, as a plan and the list of tables do: a long
     /// one has the answering carried where questions are answered, to be
-    /// taken back when its call's time is over, and a short one is read
-    /// where its request was taken.
+    /// taken back a moment after, and a short one is read where its request
+    /// was taken. The moment is a tenth of a second. Here it is made a
+    /// minute, so that no stall of the machine has the door take back what
+    /// the test says is read there; that it is otherwise a tenth of a
+    /// second from when it is asked for is held first.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_whole_reply_that_is_long_is_read_where_questions_are_answered_until_its_calls_time_is_over() {
+    async fn a_whole_reply_that_is_long_is_read_where_questions_are_answered_and_taken_back_a_moment_after() {
         let endpoint = endpoint(Readers::default());
+        let (before, left_until, after) = (tokio::time::Instant::now(), endpoint.left_until().unwrap(), tokio::time::Instant::now());
+        assert!((before + LATE..=after + LATE).contains(&left_until) && LATE == Duration::from_millis(100));
+        let time = Duration::from_secs(60);
+        *endpoint.left_there.lock().unwrap() = Some(time);
         let course = Arc::new(Course::new());
         let takes = asks_itself(endpoint.clone(), Ways::default(), course.clone());
         let plan = |literal: usize| Request::post("/api/v1/explain").body(Full::new(Bytes::from(json!({"query": format!("select '{}' as x", "x".repeat(literal))}).to_string()))).unwrap();
-        let (places, time) = (course.clone(), Duration::from_secs(endpoint.mcp.settings().limits.seconds));
+        let places = course.clone();
         let answering: Answering = Box::pin(async move {
             let mut were = Vec::new();
             for literal in [2 * PIECE, 16, 3 * PIECE] {
@@ -2997,9 +3041,9 @@ mod tests {
                 let reply = takes(plan(literal)).await;
                 let answered_at = tokio::time::Instant::now();
                 assert_eq!(reply.status(), StatusCode::OK);
-                // When the door would take the answering back: at the end of the time a call has unless it says, counted from its asking.
+                // When the door would take the answering back: the moment after the reply came, which was between the asking and the answer.
                 let back = match *places.due.borrow() {
-                    Some(at) if (asked_at + time..=answered_at + time).contains(&at) => "until its call's time is over",
+                    Some(at) if (asked_at + time..=answered_at + time).contains(&at) => "for the moment it is left there",
                     Some(_) => "until some other time",
                     None => "with no time",
                 };
@@ -3009,7 +3053,7 @@ mod tests {
             said(StatusCode::OK, were.join("; "), Vec::new(), None)
         });
         let response = tokio::time::timeout(Duration::from_secs(20), carried(&endpoint, answering, course)).await.expect("an answering that asked to come home was not taken back");
-        assert_eq!(whole(response).await, "away until its call's time is over, long; at the door with no time, short; away until its call's time is over, long");
+        assert_eq!(whole(response).await, "away for the moment it is left there, long; at the door with no time, short; away for the moment it is left there, long");
         // Each was asked from the door, the two after one whose reply had been read elsewhere among them.
         let askings: Vec<String> = endpoint.ran_on.lock().unwrap().iter().filter(|ran| ran.starts_with("an asking")).cloned().collect();
         assert_eq!(askings, ["an asking at the door"; 3]);
@@ -3077,6 +3121,9 @@ mod tests {
     #[test]
     fn a_tools_request_is_taken_and_watched_where_requests_are_and_its_answer_read_where_questions_are() {
         let endpoint = endpoint(Readers { at_once: Some(4), ..Readers::default() });
+        // What is given to the threads questions are answered on with bytes already made is left there a minute, and not the tenth of
+        // a second it is: those threads are free here, and no stall of the machine is to have the door do what this test says they do.
+        *endpoint.left_there.lock().unwrap() = Some(Duration::from_secs(60));
         let (at, questions) = served(endpoint.clone(), 2);
         let run = || endpoint.work_run.load(Relaxed);
         let ran_on = |what: &str| endpoint.ran_on.lock().unwrap().iter().filter(|ran| ran.starts_with(what)).cloned().collect::<Vec<_>>();

@@ -1108,6 +1108,12 @@ pub struct Endpoint {
     /// of a question whose rows are slow to come, and of its answer.
     #[cfg(test)]
     reading_waits: std::sync::Mutex<Option<(&'static str, usize)>>,
+    /// How long an answering is left where questions are answered with
+    /// bytes that are already made, where a test would have it longer
+    /// than it is ([`mcp`]): for tests of where such bytes are read while
+    /// those threads are free, which no stall of the machine is to fail.
+    #[cfg(test)]
+    left_there: std::sync::Mutex<Option<Duration>>,
 }
 
 impl Endpoint {
@@ -1134,6 +1140,8 @@ impl Endpoint {
             ran_on: Arc::default(),
             #[cfg(test)]
             reading_waits: std::sync::Mutex::default(),
+            #[cfg(test)]
+            left_there: std::sync::Mutex::default(),
         })
     }
 

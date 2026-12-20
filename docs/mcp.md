@@ -367,7 +367,9 @@ is, within a tenth of a second of it, whatever the threads questions are
 answered on are doing: its time is kept where requests are taken. That
 is so of each call of a request that holds several: each is asked, and
 what the reader first says of it is read, where requests are taken, and
-the message after it is begun there.
+the message after it is begun there; and their answers wait no more than
+a tenth of a second for those threads before they are put together where
+requests are taken.
 
 A call that finds every place taken asks again as `siglake mcp` does,
 twice, each time after the second the reader tells it to wait
@@ -458,16 +460,15 @@ goes to its connection in pieces of 64 KiB, one each time the connection
 asks (which over HTTP/1.1 may be twice in a turn of its task). A plan or
 a list of tables longer than 64 KiB goes the same way, though the reader
 sends it whole: it is read, and a plan written out twice, on the threads
-questions are answered on, and is taken back when the time a call has
-unless it says is over, to be read where requests are taken if it has
-not been read by then. The answers of a request that holds several
+questions are answered on. The answers of a request that holds several
 calls, where they are longer than 64 KiB together, are put together
-there as well, and taken back in the same way, the time counted from
-when the last of them was made. Where every one of those threads stays
-taken, that is what it costs: a call whose plan or list is long, and a
-request of several calls whose answers are long together, is answered up
-to that time later. So what calls are answered does not keep other
-requests from being taken. Measured on 16 processors
+there as well. Neither is a question, and neither waits for those
+threads as one does: a tenth of a second after it was given to them it
+is taken back, and what is left of it is done where requests are taken.
+So what calls are answered does not keep other requests from being taken
+while a thread that answers questions is free, and with none free a
+call's answer waits a tenth of a second for one and no longer. Measured
+on 16 processors
 with the askers on the same machine, each asking for the most bytes as
 fast as it was answered: 64 askers were answered 2,190 calls a second
 with 11.9 processors busy in the reader, where the same question asked
