@@ -1473,7 +1473,10 @@ request the client has given up on.
   did not take because another writer had taken one of its commits
   meanwhile is not made again as it was, and its line says that: its other
   commits wait as after any failure and are then put together with what
-  is beside them. Each failure is a line in the
+  is beside them. What several merges made goes to the table in one
+  change, which the table refuses whole when it misses a commit of any:
+  each merge of them that lost a commit has that line, and the others,
+  which lost none, are said to be tried again and are. Each failure is a line in the
   log that says what failed (which kind of merge, its files, commits and
   rows, and the first file), how many times running, when it is tried
   next, and what the store or the merge said. After five failures in the

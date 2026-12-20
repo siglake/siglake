@@ -186,7 +186,8 @@
   through until what it fails for is mended. Nothing is given up for
   good. A merge whose files the table did not take because another writer
   had taken one of its commits is said to be that, and not to be tried
-  again; and once the wait of a merge that failed is over and no merge is
+  again, each such merge of those that went to the table together; and
+  once the wait of a merge that failed is over and no merge is
   made of its commits any more, nothing of it waits or is owed.
   `siglake_merges_waiting_after_failure` (and
   `merges_waiting_after_failure` in the

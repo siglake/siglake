@@ -2784,9 +2784,13 @@ impl Table {
         let mut aggregate_ns = 0u64;
         loop {
             let base = &self.state;
-            if let Some(gone) = gone.iter().find(|m| !base.manifests.iter().any(|b| b.path == m.path)) {
+            // Every one that is missing, and not the first alone: the
+            // change may be of several merges, each of which is to know
+            // whether it lost a commit.
+            let taken: Vec<String> = gone.iter().filter(|m| !base.manifests.iter().any(|b| b.path == m.path)).map(|m| m.path.clone()).collect();
+            if !taken.is_empty() {
                 discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
-                return Err(anyhow::Error::new(Taken(gone.path.clone())));
+                return Err(anyhow::Error::new(Taken(taken)));
             }
             let sequence_number = base.i64_field("last-sequence-number") + 1;
             let parent = base.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64());
@@ -3663,15 +3667,19 @@ async fn other_keeping(store: &Store) -> Result<Option<&'static str>> {
 }
 
 /// What a change of a table's files fails with when another writer has
-/// taken out of the table one of the commits it was to take out: that
-/// commit's manifest. What was to go in their place is not put there by
-/// being tried again.
+/// taken out of the table commits it was to take out: the manifests of
+/// those commits, every one of them. What was to go in their place is not
+/// put there by being tried again.
 #[derive(Debug)]
-pub(crate) struct Taken(pub(crate) String);
+pub(crate) struct Taken(pub(crate) Vec<String>);
 
 impl std::fmt::Display for Taken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "manifest {} is no longer part of the table: another writer has replaced its files", self.0)
+        let first = self.0.first().map_or("", String::as_str);
+        match self.0.len() {
+            0 | 1 => write!(f, "manifest {first} is no longer part of the table: another writer has replaced its files"),
+            all => write!(f, "manifest {first} and {} more are no longer part of the table: another writer has replaced their files", all - 1),
+        }
     }
 }
 

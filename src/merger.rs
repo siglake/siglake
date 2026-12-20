@@ -314,12 +314,13 @@ impl Tried {
 /// writer took meanwhile ([`crate::iceberg::Taken`]) it does not say that
 /// it is tried again: that merge is not made again as it was, and what
 /// is left of its commits is planned with what is beside it after the
-/// wait.
+/// wait. Several merges go to the table in one change, and each of them
+/// that lost a commit is told so, whichever the table missed first.
 fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyhow::Error) -> String {
     let Tried { what, manifests, files, rows, first } = tried;
     let of = format!("{files} files of {} commits, {rows} rows, the first {first}", manifests.len());
     let (times, wait) = (failed.failures, wait.as_secs_f64());
-    if err.downcast_ref::<crate::iceberg::Taken>().is_some_and(|taken| manifests.contains(&taken.0)) {
+    if err.downcast_ref::<crate::iceberg::Taken>().is_some_and(|taken| taken.0.iter().any(|gone| manifests.contains(gone))) {
         let times = if times == 1 { String::new() } else { format!(", {times} times running") };
         return format!(
             "{what} {did}{times}: another writer has taken a commit of it out of the table, so it is not made again as it was. Its other commits are planned again in {wait:.1} s, with what is beside them then; the table's other merges go on ({of}): {err:#}"
@@ -1236,12 +1237,17 @@ mod tests {
         // A commit of it taken by another writer: it is not tried again
         // as it was. A commit of another merge taken: this one is.
         let unput = "could not put what it made in its sources' place";
-        let taken = |manifest: &str| anyhow::Error::new(crate::iceberg::Taken(manifest.to_owned()));
+        let taken = |manifest: &str| anyhow::Error::new(crate::iceberg::Taken(vec![manifest.to_owned()]));
         let lost = said_of(&tried, unput, &failed(1, 1), wait_after(1), &taken("m2"));
         assert!(lost.starts_with("a merge of old files could not put what it made in its sources' place: another writer has taken a commit of it out of the table, so it is not made again as it was. Its other commits are planned again in 0.0 s, with what is beside them then; the table's other merges go on (4 files of 2 commits,"), "{lost}");
         assert!(!lost.contains("tried again") && lost.ends_with("manifest m2 is no longer part of the table: another writer has replaced its files"), "{lost}");
         assert!(said_of(&tried, unput, &failed(3, 3), wait_after(3), &taken("m1")).contains("in its sources' place, 3 times running: another writer"));
         let beside = said_of(&tried, unput, &failed(1, 1), wait_after(1), &taken("m9"));
         assert!(beside.contains("in its sources' place, for the first time, and is tried again in 0.0 s;") && !beside.contains("not made again"), "{beside}");
+        // A commit of another merge and one of this taken, out of the one
+        // change that was to put both in the table: this one lost a
+        // commit too, though the table missed the other's first.
+        let both = said_of(&tried, unput, &failed(1, 1), wait_after(1), &anyhow::Error::new(crate::iceberg::Taken(vec!["m9".to_owned(), "m2".to_owned()])));
+        assert!(both.contains("so it is not made again as it was") && both.ends_with("manifest m9 and 1 more are no longer part of the table: another writer has replaced their files"), "{both}");
     }
 }

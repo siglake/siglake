@@ -7244,6 +7244,45 @@ mod tests {
         drop(merger);
         assert_eq!(count(&metrics.merges_waiting_after_failure), 0);
         std::fs::remove_dir_all(&dir).ok();
+
+        // Two merges under way at once, of four commits each, and what
+        // both made put to the table in one change. Another writer has
+        // taken a commit of each by then: each is told that it lost a
+        // commit, and neither that it is tried again, whichever of the
+        // two commits the table missed first.
+        let dir = std::env::temp_dir().join(format!("siglake-merge-taken-two-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        for n in 0..8 {
+            commit(&store, &mut table, n, true).await;
+        }
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 2, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        // As a compactor has them: as many merges of old files at once as
+        // it is told, whatever the processors are doing.
+        merger.take(crate::merger::Scope::All, 1 << 40);
+        merger.plan(&mut table).await;
+        assert_eq!(count(&metrics.old_merges_in_flight), 2);
+        other.refresh().await.unwrap();
+        let listed = other.list_files().await.unwrap();
+        let of_each = |file: &LiveFile| file.path.ends_with("ab-00-000001.parquet") || file.path.ends_with("ab-00-000005.parquet");
+        let taken: Vec<(ManifestRef, Vec<LiveFile>)> = other.manifests().iter().cloned().zip(listed.iter().map(|files| files.to_vec())).filter(|(_, files)| files.iter().any(of_each)).collect();
+        assert_eq!(taken.len(), 2);
+        other.drop_files(&taken).await.unwrap();
+        // Both have ended before either is put to the table.
+        let began = Instant::now();
+        while merger.finished().len() < 2 {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120), "the two merges did not end");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        merger.settle(&mut table, None).await;
+        assert!(merger.idle());
+        assert_eq!((count(&metrics.merge_failures), count(&metrics.old_merges), merger.failing()), (2, 0, vec![(1, 1), (1, 1)]));
+        assert!(merger.told.len() == 2 && merger.told.iter().all(|said| said.contains("another writer has taken a commit of it") && !said.contains("tried again")), "{:?}", merger.told);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Work on old files that is under way when its table is closed is
