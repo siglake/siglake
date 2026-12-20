@@ -1452,14 +1452,18 @@ request the client has given up on.
   bucket take turns. The store's client sends a request again by itself
   (after 100 ms, later each time, as often as it may), each request by
   itself. Once it has given up on one that the store refused for having
-  too much or failed on its own side (429, 408, 5xx), or that got no
+  too much or failed on its own side (429, 408, a 5xx other than 501 and
+  505, or S3's refusal of an upload's ending inside a 200), or that got no
   answer (no connection, none in time, or one cut off), one upload is
   tried at a time, 200 ms after the last that was pushed back and twice as
-  long after each one more, five seconds at the most, until one goes
-  through. Then the rest go on together, and the log says when this
-  begins and when it ends. A request the store calls wrong (400), or
-  refuses for a condition, a permission or a missing object, is tried
-  again by itself and puts nothing in turns. A merge that fails leaves its sources as they were
+  long after each one more, five seconds at the most, until one that is
+  tried in its turn goes through. Then the rest go on together, and the
+  log says when this begins and when it ends. An upload that was under
+  way before the store pushed back and goes through afterwards ends
+  nothing: a store that has too much takes some of what it is sent at
+  once and refuses the rest. A request the store calls wrong (400) or
+  does not have (501, 505), or refuses for a condition, a permission or a
+  missing object, is tried again by itself and puts nothing in turns. A merge that fails leaves its sources as they were
   and is made again after a wait of its own: half a second after it first
   fails, twice as long after each time more, five minutes at the most, so
   that a store that refuses everything at once is not asked for the same

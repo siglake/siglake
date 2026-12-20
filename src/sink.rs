@@ -2169,10 +2169,15 @@ async fn put_until_stored(store: &Store, key: &StorePath, bytes: &Bytes, thresho
 /// that was saying it had too much.
 ///
 /// So the uploads to one store take turns while it pushes back. From a
-/// try that the client gave up on until a try goes through, one upload is
-/// tried at a time, 200 ms after the last and twice as long after each
-/// that fails, five seconds at the most. The first that goes through lets
-/// the rest go on together. While the store takes what it is sent
+/// try that the client gave up on until a try made in its turn goes
+/// through, one upload is tried at a time, 200 ms after the last and twice
+/// as long after each that fails, five seconds at the most. The first of
+/// those that goes through lets the rest go on together. A try begun
+/// before the store pushed back, which goes through afterwards, is no
+/// such sign and ends nothing: a store that has too much takes some of
+/// what it is sent at once and refuses the rest, so tries that were under
+/// way beside the one it refused go through as a rule, and would end the
+/// turns as they began. While the store takes what it is sent
 /// nothing waits; after it has pushed back, an upload waits for the try
 /// before it, and for no more than that once the wait since the last
 /// refusal is over.
@@ -2219,6 +2224,14 @@ fn pause_after(pushed: u32) -> Duration {
 /// in time, or one cut off. A fault put in to try the programs
 /// ([`crate::faults`]) stands for these and counts.
 ///
+/// Two of the 5xx are answers to the request itself, as a 400 is, and do
+/// not count: 501, a request the store does not have, and 505, a version
+/// of HTTP it does not speak. Sent again they are refused again, however
+/// little the store has to do. And one refusal comes inside a 200: S3
+/// answers the ending of an upload so where it has too much or fails as
+/// it puts the parts together. The client takes that for a 5xx and sends
+/// the ending again; what it gives up with counts.
+///
 /// The store's client ends all of these with its one error for whatever
 /// has no kind of its own, and so it ends a request the store calls wrong
 /// (400). Inside that error is the client's own, which has no name
@@ -2238,13 +2251,22 @@ pub(crate) fn pushes_back(err: &anyhow::Error) -> bool {
         if let Some(http) = cause.downcast_ref::<HttpError>() {
             return matches!(http.kind(), HttpErrorKind::Connect | HttpErrorKind::Request | HttpErrorKind::Timeout | HttpErrorKind::Interrupted);
         }
-        if let Some(status) = status_said(&cause.to_string()) {
-            return status == 429 || status == 408 || (500..600).contains(&status);
+        let said = cause.to_string();
+        if let Some(status) = status_said(&said) {
+            return status == 429 || status == 408 || ((500..600).contains(&status) && status != 501 && status != 505);
+        }
+        if said.contains(REFUSED_IN_A_200) {
+            return true;
         }
         under = cause.source();
     }
     false
 }
+
+/// The client's words for a refusal that came inside a 200, after it has
+/// sent the request again as often as it may: "Server returned error
+/// response: <Error><Code>InternalError</Code>...".
+const REFUSED_IN_A_200: &str = "Server returned error response: ";
 
 /// The status a try was refused with, where the store's client ended with
 /// one to which it gives no kind of its own.
@@ -2305,7 +2327,7 @@ impl Pace {
             if went.as_ref().is_err_and(pushes_back) {
                 self.pushed_back();
                 if self.pushed.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
-                    eprintln!("{} pushes back: uploads to it are tried one at a time until one goes through", self.of);
+                    eprintln!("{} pushes back: uploads to it are tried one at a time, until one that is tried so goes through", self.of);
                 }
             }
             return went;
@@ -2648,7 +2670,10 @@ pub(crate) mod tests {
                 }
             })
         };
-        let client = |port: u16| -> Arc<dyn ObjectStore> {
+        // An answer that comes is waited for as long as it takes, on
+        // however busy a machine; only the request that is to have none
+        // is given a short time for it.
+        let client = |port: u16, within: Duration| -> Arc<dyn ObjectStore> {
             Arc::new(
                 AmazonS3Builder::new()
                     .with_endpoint(format!("http://127.0.0.1:{port}"))
@@ -2657,28 +2682,54 @@ pub(crate) mod tests {
                     .with_access_key_id("none")
                     .with_secret_access_key("none")
                     .with_retry(RetryConfig { max_retries: 0, ..Default::default() })
-                    .with_client_options(ClientOptions::new().with_allow_http(true).with_timeout(Duration::from_millis(500)))
+                    .with_client_options(ClientOptions::new().with_allow_http(true).with_timeout(within))
                     .build()
                     .unwrap(),
             )
         };
-        let (store, name) = (client(port), StorePath::from("table/data/a.parquet"));
+        let (store, name) = (client(port, Duration::from_secs(600)), StorePath::from("table/data/a.parquet"));
         let put = |store: Arc<dyn ObjectStore>| {
             let name = name.clone();
             async move { store.put(&name, PutPayload::from(Bytes::from_static(b"rows"))).await.map(|_| ()).map_err(anyhow::Error::new) }
         };
-        for (status, pushes) in [("503 Service Unavailable", true), ("500 Internal Server Error", true), ("429 Too Many Requests", true), ("408 Request Timeout", true), ("400 Bad Request", false), ("403 Forbidden", false), ("404 Not Found", false), ("409 Conflict", false), ("412 Precondition Failed", false)] {
+        let statuses = [
+            ("503 Service Unavailable", true),
+            ("500 Internal Server Error", true),
+            ("502 Bad Gateway", true),
+            ("429 Too Many Requests", true),
+            ("408 Request Timeout", true),
+            ("501 Not Implemented", false),
+            ("505 HTTP Version Not Supported", false),
+            ("400 Bad Request", false),
+            ("403 Forbidden", false),
+            ("404 Not Found", false),
+            ("409 Conflict", false),
+            ("412 Precondition Failed", false),
+        ];
+        for (status, pushes) in statuses {
             let answer: &'static str = format!("HTTP/1.1 {status}\r\ncontent-length: 4\r\n\r\nwhy?").leak();
             answers.lock().unwrap().push_back(Some(answer));
             let err = put(store.clone()).await.unwrap_err();
             assert_eq!(pushes_back(&err), pushes, "{status}: {err:#}");
         }
         // Taken.
-        answers.lock().unwrap().push_back(Some("HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"abc\"\r\n\r\n"));
+        let taken = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"abc\"\r\n\r\n";
+        answers.lock().unwrap().push_back(Some(taken));
         put(store.clone()).await.unwrap();
+        // The ending of an upload refused inside a 200, as S3 refuses it
+        // where it has too much: the upload begun and a part of it taken,
+        // and then that answer to its ending.
+        let with = |body: &str| -> &'static str { format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len()).leak() };
+        let begun = with("<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>table/data/a.parquet</Key><UploadId>one</UploadId></InitiateMultipartUploadResult>");
+        let refused = with("<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>");
+        answers.lock().unwrap().extend([Some(begun), Some(taken), Some(refused)]);
+        let mut upload = store.put_multipart(&name).await.unwrap();
+        upload.put_part(PutPayload::from(Bytes::from_static(b"rows"))).await.unwrap();
+        let err = anyhow::Error::new(upload.complete().await.unwrap_err());
+        assert!(pushes_back(&err) && format!("{err:#}").contains(REFUSED_IN_A_200), "an ending refused inside a 200: {err:#}");
         // No answer in time, and nobody there.
         answers.lock().unwrap().push_back(None);
-        let err = put(store.clone()).await.unwrap_err();
+        let err = put(client(port, Duration::from_millis(300))).await.unwrap_err();
         assert!(pushes_back(&err), "no answer: {err:#}");
         server.abort();
         let _ = server.await;
@@ -2686,7 +2737,7 @@ pub(crate) mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
         };
-        let err = put(client(nobody)).await.unwrap_err();
+        let err = put(client(nobody, Duration::from_secs(600))).await.unwrap_err();
         assert!(pushes_back(&err), "nobody there: {err:#}");
     }
 
