@@ -153,6 +153,15 @@
   cost: merges that failed while a store was away begin again up to five
   minutes after it is back, where it was half a minute. In 1.0.0 and
   1.0.1.
+- **What a merge made again in the largest parts holds is counted.** A
+  merged file that comes to more than its 10,000 parts hold is made again
+  in parts of 524 MiB, and its merge then holds 2.1 GiB where its plan
+  had counted 160 MiB: the merges of old files begun beside it were
+  planned as if it held the less. No plan can say which merge will be
+  made again, so the merge counts what more it holds when it is, for as
+  long as it lasts, with what the merges of old files need together: no
+  other begins that does not fit beside it. Those already under way are
+  not stopped. In 1.0.1.
 
 ## 1.0.1, 20 December 2026
 

@@ -1252,6 +1252,41 @@ impl std::fmt::Display for Outgrown {
 
 impl std::error::Error for Outgrown {}
 
+tokio::task_local! {
+    /// What the merges of old files under way are counted to need together
+    /// ([`crate::merger::need_of`]), on the task of each of them.
+    pub(crate) static NEEDED: Arc<std::sync::atomic::AtomicU64>;
+}
+
+/// What a merge made again in larger parts holds beyond what its plan
+/// counted for it ([`Streaming::regrown`]): up to four parts of 524.3 MiB
+/// where the plan had six of 16 MiB. No plan can say which merge will
+/// outgrow its parts, so it is counted when it happens, with what the
+/// merges of old files need together and for as long as the merge lasts:
+/// no other begins into the memory this one has taken. Those already
+/// under way are not stopped. Of a merge nobody counts, nothing.
+struct More(Option<(Arc<std::sync::atomic::AtomicU64>, u64)>);
+
+impl More {
+    fn than(planned: &Streaming, larger: &Streaming, indexes: &[u64]) -> More {
+        let held = |how: &Streaming| how.held_bytes().saturating_add(how.index_held_bytes(indexes.iter().copied()));
+        let more = held(larger).saturating_sub(held(planned));
+        let counted = NEEDED.try_with(|needed| {
+            needed.fetch_add(more, std::sync::atomic::Ordering::Relaxed);
+            (needed.clone(), more)
+        });
+        More(counted.ok())
+    }
+}
+
+impl Drop for More {
+    fn drop(&mut self) {
+        if let Some((needed, more)) = &self.0 {
+            needed.fetch_sub(*more, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 impl Streaming {
     /// These settings for a merge whose sources are `data` stored bytes and
     /// their indexes `index`: the same, with the parts the merged file and
@@ -1768,6 +1803,8 @@ async fn merge_streamed_told(store: &Store, sources: Vec<MergeSource>, shape: Sh
         Err(err) => match err.downcast_ref::<Outgrown>().and_then(|outgrown| how.regrown(*outgrown)) {
             Some(larger) => {
                 eprintln!("a merge is made again in larger parts: {err:#}");
+                let indexes: Vec<u64> = sources.iter().filter_map(|source| source.file.index.as_ref().map(|index| index.size)).collect();
+                let _more = More::than(&how, &larger, &indexes);
                 merge_streamed_in(store, sources, shape, column_stats, fetches, &larger, copying).await
             }
             None => Err(err),
@@ -6008,12 +6045,15 @@ mod tests {
         /// The uploads begun, and the parts they have been given.
         begun: std::sync::atomic::AtomicU64,
         given: Arc<std::sync::atomic::AtomicU64>,
+        /// What the merges of old files were counted to need together when
+        /// each upload was begun, on the task that began it ([`NEEDED`]).
+        needed: std::sync::Mutex<Vec<Option<u64>>>,
     }
 
     impl Parted {
         /// `store` with its objects behind such a store, and that store.
         fn over(store: &Store) -> (Store, Arc<Parted>) {
-            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), begun: Default::default(), given: Default::default() });
+            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), begun: Default::default(), given: Default::default(), needed: Default::default() });
             (Store { store: parted.clone(), ..store.clone() }, parted)
         }
 
@@ -6046,6 +6086,7 @@ mod tests {
         async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             let upload = self.inner.put_multipart_opts(location, opts).await?;
             self.begun.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.needed.lock().unwrap().push(NEEDED.try_with(|needed| needed.load(std::sync::atomic::Ordering::Relaxed)).ok());
             Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone(), given: self.given.clone() }))
         }
 
@@ -6299,7 +6340,16 @@ mod tests {
             assert!(matches!(went_on.as_slice(), [(_, _, false)]), "{went_on:?}");
             assert_eq!((files(), parted.refused()), ((0, 0), 0));
 
-            let merged = merge_streamed_told(&store, said_small(), Shape::Otel, true, 4, &how, Copying::None).await.unwrap();
+            // Made again, it holds four of the largest parts where it was
+            // counted to hold five of its own: that much more is counted
+            // with what the merges of old files need together while it
+            // is made again, and no longer.
+            let needed = Arc::new(std::sync::atomic::AtomicU64::new(7));
+            parted.needed.lock().unwrap().clear();
+            let merged = NEEDED.scope(needed.clone(), merge_streamed_told(&store, said_small(), Shape::Otel, true, 4, &how, Copying::None)).await.unwrap();
+            let more = 4 * enough - 5 * if of_file { small } else { small_index } as u64;
+            assert_eq!(*parted.needed.lock().unwrap(), [Some(7), Some(7), Some(7 + more), Some(7 + more)]);
+            assert_eq!(needed.load(std::sync::atomic::Ordering::Relaxed), 7);
             assert!(fetch(&store, &merged.file.path).await.unwrap() == whole.data);
             let index = merged.file.index.as_ref().expect("an index");
             assert!(fetch(&store, &index.path).await.unwrap().as_ref() == whole_index.as_slice());
@@ -6510,6 +6560,11 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert_eq!((parted.begun.load(Relaxed), parted.ended()), (2, (vec![], vec![])));
+        // The merge's task has what the merges of old files are counted
+        // to need together, which is this one's need: a merge made again
+        // in larger parts adds there what more it holds.
+        let needed = parted.needed.lock().unwrap().clone();
+        assert!(matches!(needed.as_slice(), [Some(file), Some(index)] if file == index && *file >= Streaming::default().held_bytes()), "{needed:?}");
         // The table is closed. The merge is not waited for, as it never
         // was, and is ended where it is. The store answers again a moment
         // later: by then nothing is left of the merge to take an answer

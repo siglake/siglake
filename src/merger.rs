@@ -631,13 +631,13 @@ impl Merger {
             outputs.iter().map(|sources| task.old.then(|| NoPlace::new(&self.metrics, sources.iter().map(|source| source.file.rows).sum()))).collect();
         let (store, shape, column_stats, fetches) = (self.store.clone(), self.shape, self.column_stats, self.cfg.fetches.max(1));
         let (slots, done) = (if task.old { self.old_slot.clone() } else { self.slots.clone() }, self.done_tx.clone());
-        let (leaving, stopping, old) = (self.leaving.subscribe(), self.stopping.subscribe(), task.old);
+        let (leaving, stopping, old, needed) = (self.leaving.subscribe(), self.stopping.subscribe(), task.old, self.old_need_all.clone());
         // A fold writes its sources' rows again, and what it makes is as
         // many files as their days ask for.
         let fold = if task.fold { self.cfg.fold.clone() } else { None };
         self.cfg.runtime.spawn(async move {
             let merged = try_join_all(outputs.into_iter().zip(waiting).map(|(sources, waiting)| {
-                let (store, slots, mut leaving, mut stopping, fold) = (store.clone(), slots.clone(), leaving.clone(), stopping.clone(), fold.clone());
+                let (store, slots, mut leaving, mut stopping, fold, needed) = (store.clone(), slots.clone(), leaving.clone(), stopping.clone(), fold.clone(), needed.clone());
                 async move {
                     // A place that is free is taken, leaving or not.
                     let _slot = tokio::select! {
@@ -656,6 +656,10 @@ impl Merger {
                     if !old {
                         return merge.await;
                     }
+                    // What the merges of old files need together is on
+                    // the task of each: one that is made again in larger
+                    // parts counts there what more it holds.
+                    let merge = crate::merge::NEEDED.scope(needed, merge);
                     // Work on old files is not waited for by a table that
                     // is being closed. It is ended where it is: let go of
                     // here, and with it what it was sending, which is
@@ -911,7 +915,10 @@ impl Drop for NoPlace {
 /// for each file it makes: of the rows and of the indexes what a merge that
 /// reads them a part at a time holds ([`crate::merge::Streaming`]): the
 /// same whatever the size of the file, until the file is so large that it
-/// is sent in larger parts ([`crate::merge::Streaming::sized`]).
+/// is sent in larger parts ([`crate::merge::Streaming::sized`]). A merge
+/// whose file outgrows its parts and is made again in the largest holds
+/// more than this, which no plan can say of it beforehand: it counts
+/// that itself, when it happens ([`crate::merge::NEEDED`]).
 pub(crate) fn need_of(task: &Task) -> u64 {
     // A fold holds the file it is building and the row group it reads,
     // whatever its sources hold: see [`crate::fold`].

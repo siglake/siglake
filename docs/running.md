@@ -943,7 +943,14 @@ over 78 GiB goes in larger parts, each a ten-thousandth of twice its
 sources' bytes, and in fewer at once, two at the least: the merge then has
 64 MiB and four such parts on their way, which is 146 MiB for sources of
 100 GiB, 310 MiB for 300 GiB, 903 MiB for 1 TiB, and 2.1 GiB at the most,
-for the largest object a store takes. A source's index of 4 MiB or less is
+for the largest object a store takes. A file that comes to more than its
+parts hold all the same, which is more than twice its sources, is made
+again in the largest parts, and its merge holds those 2.1 GiB while it
+is. No plan can say beforehand which merge that will be, so it is counted
+when it happens: from then until that merge ends, no other merge of old
+files begins that does not fit beside it in what such merges may need
+together (`--memory-share` of a compactor), and those already under way
+go on. A source's index of 4 MiB or less is
 fetched whole; of a larger one a few steps of each section are at hand,
 and the sections of the merged index that wait their turn are put by under
 `--scratch-dir`.
