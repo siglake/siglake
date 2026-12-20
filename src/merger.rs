@@ -147,6 +147,9 @@ pub(crate) struct Merger {
     /// Said once the table is being closed: a merge still waiting for its
     /// place then gives up ([`Left`]).
     leaving: tokio::sync::watch::Sender<bool>,
+    /// Said while the work on old files under way is being ended where it
+    /// is ([`Merger::end`], [`Stopped`]).
+    stopping: tokio::sync::watch::Sender<bool>,
 }
 
 /// What a merge ends with that was still waiting for its place when its
@@ -165,6 +168,26 @@ impl std::fmt::Display for Left {
 
 impl std::error::Error for Left {}
 
+/// What work on old files ends with that was ended where it was, by a
+/// server that is ending or a table being closed ([`Merger::end`]). What
+/// it had begun to send is given up in the store, its commits are as they
+/// were, and nothing has failed.
+#[derive(Debug)]
+pub(crate) struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the merge was ended where it was, with its table being closed")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// How long a table being closed waits for the work on old files it ends
+/// where it is, and then for what that had begun to send to be given up in
+/// the store.
+const END_WITHIN: Duration = Duration::from_secs(20);
+
 /// How long no merge begins after one that failed, and after several in a
 /// row the most it becomes.
 const AFTER_FAILURE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
@@ -181,7 +204,7 @@ impl Merger {
         // Until it has looked twice the server takes every processor for
         // busy: a merge of old files more begins once it has seen otherwise.
         let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, failures: 0, not_before: None, leaving: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, failures: 0, not_before: None, leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -467,24 +490,39 @@ impl Merger {
             outputs.iter().map(|sources| task.old.then(|| NoPlace::new(&self.metrics, sources.iter().map(|source| source.file.rows).sum()))).collect();
         let (store, shape, column_stats, fetches) = (self.store.clone(), self.shape, self.column_stats, self.cfg.fetches.max(1));
         let (slots, done) = (if task.old { self.old_slot.clone() } else { self.slots.clone() }, self.done_tx.clone());
-        let leaving = self.leaving.subscribe();
+        let (leaving, stopping, old) = (self.leaving.subscribe(), self.stopping.subscribe(), task.old);
         // A fold writes its sources' rows again, and what it makes is as
         // many files as their days ask for.
         let fold = if task.fold { self.cfg.fold.clone() } else { None };
         self.cfg.runtime.spawn(async move {
             let merged = try_join_all(outputs.into_iter().zip(waiting).map(|(sources, waiting)| {
-                let (store, slots, mut leaving, fold) = (store.clone(), slots.clone(), leaving.clone(), fold.clone());
+                let (store, slots, mut leaving, mut stopping, fold) = (store.clone(), slots.clone(), leaving.clone(), stopping.clone(), fold.clone());
                 async move {
                     // A place that is free is taken, leaving or not.
                     let _slot = tokio::select! {
                         biased;
                         slot = slots.acquire_owned() => slot?,
                         _ = leaving.wait_for(|leaving| *leaving) => return Err(anyhow::Error::new(Left)),
+                        _ = stopping.wait_for(|stopping| *stopping), if old => return Err(anyhow::Error::new(Stopped)),
                     };
                     drop(waiting);
-                    match fold {
-                        Some(how) => crate::fold::fold_files(&store, sources, shape, column_stats, &how).await,
-                        None => Ok(vec![merge_files(&store, sources, shape, column_stats, fetches).await?]),
+                    let merge = async {
+                        match fold {
+                            Some(how) => crate::fold::fold_files(&store, sources, shape, column_stats, &how).await,
+                            None => Ok(vec![merge_files(&store, sources, shape, column_stats, fetches).await?]),
+                        }
+                    };
+                    if !old {
+                        return merge.await;
+                    }
+                    // Work on old files is not waited for by a table that
+                    // is being closed. It is ended where it is: let go of
+                    // here, and with it what it was sending, which is
+                    // then given up in the store ([`crate::sink::Upload`]).
+                    tokio::select! {
+                        biased;
+                        merged = merge => merged,
+                        _ = stopping.wait_for(|stopping| *stopping) => Err(anyhow::Error::new(Stopped)),
                     }
                 }
             }))
@@ -551,7 +589,7 @@ impl Merger {
                     }
                 }
                 // Given up for the table being closed: nothing failed.
-                Err(err) if err.is::<Left>() => {}
+                Err(err) if err.is::<Left>() || err.is::<Stopped>() => {}
                 Err(err) => {
                     // Its commits are free again, and a plan takes them
                     // after a while.
@@ -602,13 +640,37 @@ impl Merger {
 
     /// Wait for the merges under way and put their files in the table. No
     /// new merge begins. A merge of old files is not waited for: a server
-    /// that is stopping leaves it, and what it had stored is cleared with
-    /// the other files no version names.
+    /// that is stopping ends it where it is ([`Merger::end`]).
     pub(crate) async fn drain(&mut self, table: &mut Table) {
         while self.under_way > self.old_under_way {
             let Ok(first) = self.done_rx.recv_async().await else { break };
             self.settle(table, Some(first)).await;
             self.gauges();
+        }
+    }
+
+    /// The table is being closed, after [`Merger::drain`]: the work on old
+    /// files still under way is ended where it is ([`Stopped`]). Left to
+    /// itself it went on with nobody to take what it made, or was cut off
+    /// with its process; either way the parts it had sent of a file stayed
+    /// in the store, which keeps the parts of an upload that is neither
+    /// ended nor given up, and no look over the store finds them. So each
+    /// is let go of, what it was sending is given up, and that is waited
+    /// for: a moment, and no longer than [`END_WITHIN`] in all. One that
+    /// had just ended is put in the table.
+    pub(crate) async fn end(&mut self, table: &mut Table) {
+        if self.under_way > 0 {
+            self.stopping.send_replace(true);
+            let by = tokio::time::Instant::now() + END_WITHIN;
+            while self.under_way > 0 {
+                let Ok(Ok(first)) = tokio::time::timeout_at(by, self.done_rx.recv_async()).await else { break };
+                self.settle(table, Some(first)).await;
+                self.gauges();
+            }
+            self.stopping.send_replace(false);
+        }
+        if !crate::sink::Upload::settled(END_WITHIN).await {
+            eprintln!("uploads that were being given up are left to the store: they had not ended after {} s", END_WITHIN.as_secs());
         }
     }
 

@@ -540,9 +540,12 @@ pub fn spawn_committer(
         // The last commit is made. Merges under way are finished and put
         // in the table: what they have stored is not left unnamed. One
         // that still waits for its place has stored nothing, and is left.
+        // Work on old files is ended where it is, and what it was sending
+        // given up in the store.
         if let (Some(merger), Some(table)) = (merger.as_mut(), table.as_mut()) {
             merger.leave();
             merger.drain(table).await;
+            merger.end(table).await;
         }
         // A look over the store that is under way ends before the server does.
         if let Some(look) = upkeep {

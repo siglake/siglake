@@ -33,7 +33,7 @@ use bytes::{Buf, Bytes};
 use futures_util::future::{BoxFuture, FutureExt};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use object_store::path::Path as StorePath;
-use object_store::{ObjectStoreExt, WriteMultipart};
+use object_store::ObjectStoreExt;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::arrow_writer::{compute_leaves, ArrowColumnWriter, ArrowRowGroupWriterFactory};
 use parquet::column::writer::ColumnCloseResult;
@@ -50,7 +50,7 @@ use crate::iceberg::{ColumnStats, DataFile, IndexFile, LiveFile, ManifestRef, Ta
 use crate::index::{self, ColumnCounts, Positions, Seg3Builder, GROUP_COUNTS_KEY, GROUP_COUNT_CAP, SEG2_BLOB_TYPE, SEG3_BLOB_TYPE, SEG4_BLOB_TYPE, TIME_BUCKETS_KEY};
 use crate::keys::{BuiltKeys, KeysOf, MergedKeys, Tape, KEYS_BLOB_TYPE, KEYS_TABLE_BLOB_TYPE};
 use crate::seg2::{Directory, Entry, Group, Place, PositionsPlace, Terms, Trailer, TRAILER_LEN};
-use crate::sink::{put_multipart, SinkSpec, Store};
+use crate::sink::{put_multipart, SinkSpec, Store, Upload};
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct MergeArgs {
@@ -1711,18 +1711,17 @@ impl Write for PartSink {
 /// it. Taken before, it was a part held here beside the one waiting, the
 /// one being filled and those on their way: one more than a merge is
 /// counted to hold ([`Streaming::held_bytes`]).
-async fn put_parts(store: &Store, key: &StorePath, mut parts: mpsc::Receiver<Bytes>, part_bytes: usize, uploads: usize) -> Result<WriteMultipart> {
-    let upload = store.store.put_multipart(key).await?;
-    let mut writer = WriteMultipart::new_with_chunk_size(upload, part_bytes);
+///
+/// An upload that a part fails in is given up here, and one let go of
+/// unended, as when the merge is, by a task of its own ([`Upload`]).
+async fn put_parts(store: &Store, key: &StorePath, mut parts: mpsc::Receiver<Bytes>, part_bytes: usize, uploads: usize) -> Result<Upload> {
+    let mut upload = Upload::begin(store, key, part_bytes).await?;
     loop {
-        if let Err(err) = writer.wait_for_capacity(uploads).await {
-            let _ = writer.abort().await;
-            return Err(err.into());
-        }
+        upload.room(uploads).await?;
         let Some(part) = parts.recv().await else { break };
-        writer.put(part);
+        upload.put(part);
     }
-    Ok(writer)
+    Ok(upload)
 }
 
 /// Merge `sources` without holding their rows, and store the merged file
@@ -1959,10 +1958,10 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     if let Some(err) = failed {
         // What was begun in the store is given up.
         if let Some(upload) = upload {
-            let _ = upload.abort().await;
+            upload.abort().await;
         }
         if let Some(Some(index_upload)) = index_upload {
-            let _ = index_upload.abort().await;
+            index_upload.abort().await;
         }
         let outgrown = Outgrown { data: outgrown.load(std::sync::atomic::Ordering::Relaxed), index: index_outgrown.load(std::sync::atomic::Ordering::Relaxed) };
         return Err(match (wants_copy, outgrown.data || outgrown.index) {
@@ -1977,14 +1976,14 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         // The index first: a data file in the store is one whose index is.
         (Some(index_upload), Some(sent)) => {
             if let Err(err) = index_upload.finish().await {
-                let _ = upload.abort().await;
+                upload.abort().await;
                 return Err(err).with_context(|| format!("store {index_path}"));
             }
             (Some(IndexFile { path: store.url_for(&index_path), size: sent.size, tail: sent.tail }), sent.size, sent.terms)
         }
         (Some(index_upload), None) => {
-            let _ = index_upload.abort().await;
-            let _ = upload.abort().await;
+            index_upload.abort().await;
+            upload.abort().await;
             bail!("the merge made no index of {index_path}");
         }
         (None, _) => (None, 0, 0),
@@ -6006,12 +6005,15 @@ mod tests {
         refused: Arc<std::sync::atomic::AtomicU64>,
         /// While this says false no part lands: each stays on its way.
         open: Arc<tokio::sync::watch::Sender<bool>>,
+        /// The uploads begun, and the parts they have been given.
+        begun: std::sync::atomic::AtomicU64,
+        given: Arc<std::sync::atomic::AtomicU64>,
     }
 
     impl Parted {
         /// `store` with its objects behind such a store, and that store.
         fn over(store: &Store) -> (Store, Arc<Parted>) {
-            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0) });
+            let parted = Arc::new(Parted { inner: store.store.clone(), ended: Default::default(), refused: Default::default(), open: Arc::new(tokio::sync::watch::channel(true).0), begun: Default::default(), given: Default::default() });
             (Store { store: parted.clone(), ..store.clone() }, parted)
         }
 
@@ -6043,7 +6045,8 @@ mod tests {
 
         async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             let upload = self.inner.put_multipart_opts(location, opts).await?;
-            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone() }))
+            self.begun.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(Box::new(PartedUpload { upload, of: format!("/{location}"), parts: 0, largest: 0, ended: self.ended.clone(), refused: self.refused.clone(), open: self.open.clone(), given: self.given.clone() }))
         }
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
@@ -6076,6 +6079,7 @@ mod tests {
         ended: Arc<std::sync::Mutex<Vec<(String, u64, usize, bool)>>>,
         refused: Arc<std::sync::atomic::AtomicU64>,
         open: Arc<tokio::sync::watch::Sender<bool>>,
+        given: Arc<std::sync::atomic::AtomicU64>,
     }
 
     #[async_trait::async_trait]
@@ -6087,6 +6091,7 @@ mod tests {
                 return Box::pin(async move { Err(refused) });
             }
             self.parts += 1;
+            self.given.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.largest = self.largest.max(data.content_length());
             let (part, mut open) = (self.upload.put_part(data), self.open.subscribe());
             Box::pin(async move {
@@ -6358,6 +6363,89 @@ mod tests {
             writer.join().unwrap().unwrap();
             assert_eq!(parted.ended().0, [(all, part_bytes, true)]);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Work on old files that is under way when its table is closed is
+    /// ended where it is, and what it was sending is given up in the
+    /// store: no upload is left there with parts and no end. Nothing has
+    /// failed, and the table is as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_of_old_files_ended_with_its_table_gives_up_what_it_was_sending() {
+        use crate::merger::{MergeConfig, Merger};
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("siglake-merge-ended-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let (store, parted) = Parted::over(&Store::open(&spec, "us-west-2").unwrap().unwrap());
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Four commits of one file of four thousand rows: old files, of
+        // which a merge of old files makes one.
+        for commit in 0..4usize {
+            let source = source(&batch(commit * 10_000, 4000), "time-buckets,group-counts,seg3");
+            let name = format!("ab-00-{commit:06}");
+            let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            let sidecar = source.index.clone().unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            let file = DataFile {
+                path: store.url_for(&data),
+                size: source.data.len() as u64,
+                rows: source.file.rows,
+                min_ts_ns: source.file.min_ts_ns,
+                max_ts_ns: source.file.max_ts_ns,
+                sorted: true,
+                day: None,
+                stats: None,
+                index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                index_blob: None,
+            };
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        // No part lands: the merge stays at its sending, the file's upload
+        // and the index's both begun, and the index's, which is ended
+        // first, given its part.
+        parted.open.send_replace(false);
+        merger.plan(&mut table).await;
+        assert_eq!((metrics.old_merges_in_flight.load(Relaxed), metrics.merges_in_flight.load(Relaxed)), (1, 0));
+        let began = Instant::now();
+        while parted.begun.load(Relaxed) < 2 || parted.given.load(Relaxed) < 1 {
+            assert!(began.elapsed() < std::time::Duration::from_secs(20), "the merge sent nothing");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!((parted.begun.load(Relaxed), parted.ended()), (2, (vec![], vec![])));
+        // The table is closed. The merge is not waited for, as it never
+        // was, and is ended where it is. The store answers again a moment
+        // later: by then nothing is left of the merge to take an answer
+        // but what ends or gives up its uploads.
+        let open = parted.open.clone();
+        let answers = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            open.send_replace(true);
+        });
+        merger.drain(&mut table).await;
+        assert!(!merger.idle());
+        tokio::time::timeout(std::time::Duration::from_secs(15), merger.end(&mut table)).await.expect("the merge of old files was not ended");
+        answers.await.unwrap();
+        assert!(merger.idle());
+        assert_eq!((metrics.old_merges_in_flight.load(Relaxed), metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (0, 0, 0));
+        // Every upload begun has ended or been given up: the file's, which
+        // the merge held when it was let go of, was given up, and the
+        // index's, which was being ended, was ended by itself.
+        let (files, indexes) = parted.ended();
+        assert_eq!((files.len(), indexes.len()), (1, 1), "{files:?} {indexes:?}");
+        assert!(!files[0].2 && indexes[0].2, "{files:?} {indexes:?}");
+        let rows: Vec<u64> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| f.rows)).collect();
+        assert_eq!(rows, [4000; 4]);
+        // And the merger is as good as before: the same merge, asked for
+        // again, is made.
+        merger.plan(&mut table).await;
+        merger.drain_all(&mut table).await;
+        assert_eq!((metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (1, 0));
         std::fs::remove_dir_all(&dir).ok();
     }
 

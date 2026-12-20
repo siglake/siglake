@@ -115,6 +115,25 @@
   0.89, and a rare word's 0.43 to 0.54 s, 0.43 to 0.48 and 0.45 to 0.48.
   Scans under no such sort have the streams they had.
 
+### Fixed
+
+- **An upload in parts that will not be ended is given up in the store.** A
+  store keeps the parts of an upload that is neither ended nor given up, in
+  no listing and charged for, until a rule of the bucket clears them. Three
+  ways left such parts behind. A file of rows, a manifest or a merge of
+  files held in memory that was sent in parts and had one of them refused
+  let go of that upload as it was, and began another. A merge of old files
+  under way when its server or its compactor was told to stop was left with
+  its process. And whatever was cancelled in the middle of sending left its
+  upload where it stood. Now each is given up: at the failure of a part,
+  and by a task of its own when what was sending it is let go of. A server
+  or compactor that stops ends its merges of old files where they are and
+  waits, up to 20 s, for what they were sending to be given up; an upload
+  whose sender goes while it is being ended is ended by itself. A process
+  that is killed still leaves its uploads behind: a bucket wants its rule
+  for unfinished uploads all the same (see "What a compactor holds" in
+  [running.md](docs/running.md)). In 1.0.0 and 1.0.1.
+
 ## 1.0.1, 20 December 2026
 
 What 1.0.0's notes planned for 1.0.1, and what was found and mended on the

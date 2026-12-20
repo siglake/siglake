@@ -1733,23 +1733,330 @@ impl Uploader {
     }
 }
 
+/// An object on its way to the store in parts.
+///
+/// A store keeps the parts of an upload that is neither ended nor given
+/// up, and charges for them, until a rule of the bucket clears them, or
+/// for good where there is none. So an upload that will not be ended is
+/// given up, however that comes about:
+///
+/// - a part fails ([`Upload::room`], [`Upload::finish`]): given up before
+///   its sender hears of the failure;
+/// - its sender gives it up ([`Upload::abort`]);
+/// - it is let go of unended, as by a task that is cancelled or a merge
+///   that a stopping server ends where it is: a task of its own gives it
+///   up, and [`Upload::settled`] waits for those;
+/// - its sender is cancelled while it is being ended: the ending goes on
+///   by itself, and the object is in the store or the upload given up.
+///
+/// What is left is a process that is killed, or that ends before those
+/// tasks have: for that a bucket wants its rule all the same.
+pub(crate) struct Upload {
+    writer: Option<WriteMultipart>,
+}
+
+/// The uploads that tasks of their own are ending or giving up, and what
+/// is told when there are none.
+static SETTLING: AtomicUsize = AtomicUsize::new(0);
+static SETTLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// One of them, for as long as its task has it.
+struct Settling;
+
+impl Settling {
+    fn new() -> Settling {
+        SETTLING.fetch_add(1, Relaxed);
+        Settling
+    }
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        if SETTLING.fetch_sub(1, Relaxed) == 1 {
+            SETTLED.notify_waiters();
+        }
+    }
+}
+
+/// Said when a store does not take an upload's cancelling.
+fn not_given_up(err: &object_store::Error) {
+    eprintln!("an upload that was given up could not be cancelled in the store, which keeps its parts until a rule of the bucket clears them: {err:#}");
+}
+
+impl Upload {
+    /// Begin sending the object `key` in parts of `part_bytes`.
+    pub(crate) async fn begin(store: &Store, key: &StorePath, part_bytes: usize) -> Result<Upload> {
+        let upload = store.store.put_multipart(key).await?;
+        Ok(Upload { writer: Some(WriteMultipart::new_with_chunk_size(upload, part_bytes)) })
+    }
+
+    /// Wait until fewer than `uploads` parts are on their way. A part that
+    /// has failed is said here, and the upload is given up first.
+    pub(crate) async fn room(&mut self, uploads: usize) -> Result<()> {
+        let Some(writer) = self.writer.as_mut() else { bail!("the upload was given up") };
+        if let Err(err) = writer.wait_for_capacity(uploads).await {
+            self.give_up().await;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Send `part` once there is room for it ([`Upload::room`]).
+    pub(crate) fn put(&mut self, part: Bytes) {
+        if let Some(writer) = self.writer.as_mut() {
+            writer.put(part);
+        }
+    }
+
+    /// End the upload: the object is in the store when this says so. Where
+    /// a part or the ending fails the client gives the upload up itself.
+    /// On a task of its own, so that a sender cancelled here leaves an
+    /// object or nothing, and not parts.
+    pub(crate) async fn finish(mut self) -> Result<()> {
+        let Some(writer) = self.writer.take() else { bail!("the upload was given up") };
+        let settling = Settling::new();
+        let ended = tokio::spawn(async move {
+            let ended = writer.finish().await;
+            drop(settling);
+            ended
+        });
+        ended.await.context("the upload stopped")??;
+        Ok(())
+    }
+
+    /// Give the upload up: the store lets go of its parts.
+    pub(crate) async fn abort(mut self) {
+        self.give_up().await;
+    }
+
+    async fn give_up(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            if let Err(err) = writer.abort().await {
+                not_given_up(&err);
+            }
+        }
+    }
+
+    /// Wait, `within` at the most, until no upload is being ended or given
+    /// up by a task of its own: whether there is none. What a process
+    /// does before it ends, so that it leaves no parts behind.
+    pub(crate) async fn settled(within: Duration) -> bool {
+        let none = async {
+            loop {
+                // Listening before the look, so that the last one's end
+                // between the look and the wait is not missed.
+                let told = SETTLED.notified();
+                tokio::pin!(told);
+                told.as_mut().enable();
+                if SETTLING.load(Relaxed) == 0 {
+                    return;
+                }
+                told.await;
+            }
+        };
+        tokio::time::timeout(within, none).await.is_ok()
+    }
+}
+
+impl Drop for Upload {
+    /// Let go of unended: given up by a task of its own, where there is a
+    /// runtime to give it one.
+    fn drop(&mut self) {
+        let Some(writer) = self.writer.take() else { return };
+        let Ok(runtime) = Handle::try_current() else { return };
+        let settling = Settling::new();
+        runtime.spawn(async move {
+            if let Err(err) = writer.abort().await {
+                not_given_up(&err);
+            }
+            drop(settling);
+        });
+    }
+}
+
+/// Send `bytes` as the object `key` in parts of `part_bytes`, `concurrency`
+/// of them at once. Nothing of it is left in the store when it fails.
 pub(crate) async fn put_multipart(store: &Store, key: &StorePath, bytes: Bytes, part_bytes: usize, concurrency: usize) -> Result<()> {
-    let upload = store.store.put_multipart(key).await?;
-    let mut writer = WriteMultipart::new_with_chunk_size(upload, part_bytes);
+    let mut upload = Upload::begin(store, key, part_bytes).await?;
     let mut offset = 0;
     while offset < bytes.len() {
         let end = (offset + part_bytes).min(bytes.len());
-        writer.wait_for_capacity(concurrency).await?;
-        writer.put(bytes.slice(offset..end));
+        upload.room(concurrency).await?;
+        upload.put(bytes.slice(offset..end));
         offset = end;
     }
-    writer.finish().await?;
-    Ok(())
+    upload.finish().await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store that counts the uploads in parts begun in it, ended and
+    /// given up, refuses every part of an upload from the one numbered
+    /// `fails_from` on, and holds the ending of an upload while `held`
+    /// says so.
+    #[derive(Debug)]
+    struct Sent {
+        inner: Arc<dyn ObjectStore>,
+        fails_from: u64,
+        begun: Arc<AtomicU64>,
+        ended: Arc<AtomicU64>,
+        given_up: Arc<AtomicU64>,
+        held: Arc<tokio::sync::watch::Sender<bool>>,
+    }
+
+    impl Sent {
+        fn over(fails_from: u64) -> (Store, Arc<Sent>) {
+            let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0) });
+            (Store { store: sent.clone(), prefix: String::new(), url: "memory:///sent".into(), pointer: None, again: None }, sent)
+        }
+
+        /// The uploads begun, ended and given up.
+        fn counted(&self) -> (u64, u64, u64) {
+            (self.begun.load(Relaxed), self.ended.load(Relaxed), self.given_up.load(Relaxed))
+        }
+    }
+
+    impl std::fmt::Display for Sent {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "sent({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Sent {
+        async fn put_opts(&self, location: &StorePath, payload: PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            let upload = self.inner.put_multipart_opts(location, opts).await?;
+            self.begun.fetch_add(1, Relaxed);
+            Ok(Box::new(SentUpload { upload, parts: 0, fails_from: self.fails_from, ended: self.ended.clone(), given_up: self.given_up.clone(), held: self.held.clone() }))
+        }
+
+        async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(&self, locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &StorePath, to: &StorePath, options: object_store::CopyOptions) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct SentUpload {
+        upload: Box<dyn object_store::MultipartUpload>,
+        parts: u64,
+        fails_from: u64,
+        ended: Arc<AtomicU64>,
+        given_up: Arc<AtomicU64>,
+        held: Arc<tokio::sync::watch::Sender<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::MultipartUpload for SentUpload {
+        fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+            self.parts += 1;
+            if self.parts >= self.fails_from {
+                let refused = object_store::Error::Generic { store: "sent", source: format!("Server returned non-2xx status code: 503 Service Unavailable: part {}", self.parts).into() };
+                return Box::pin(async move { Err(refused) });
+            }
+            self.upload.put_part(data)
+        }
+
+        async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+            let mut held = self.held.subscribe();
+            let _ = held.wait_for(|held| !*held).await;
+            let put = self.upload.complete().await?;
+            self.ended.fetch_add(1, Relaxed);
+            Ok(put)
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.given_up.fetch_add(1, Relaxed);
+            self.upload.abort().await
+        }
+    }
+
+    /// An upload in parts that will not be ended is given up in the store,
+    /// which else keeps its parts: when one of its parts fails, when it is
+    /// let go of unended, and when its sender gives it up. One whose
+    /// sender is cancelled while it is being ended is ended all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_that_is_not_ended_is_given_up() {
+        use futures_util::TryStreamExt;
+        let bytes = Bytes::from(vec![7u8; 5 * 1024]);
+        // What tasks of their own do is waited for by what this store
+        // counts: other tests' uploads settle beside this one's.
+        async fn comes_to(sent: &Sent, counted: (u64, u64, u64)) {
+            let began = Instant::now();
+            while sent.counted() != counted {
+                assert!(began.elapsed() < Duration::from_secs(10), "{:?}, not {counted:?}", sent.counted());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        let listed = |store: Store| async move { store.store.list(None).try_collect::<Vec<_>>().await.unwrap().len() };
+
+        // Whole: begun and ended, and the object is there.
+        let (store, sent) = Sent::over(u64::MAX);
+        put_multipart(&store, &store.key("whole"), bytes.clone(), 1024, 2).await.unwrap();
+        assert_eq!((sent.counted(), listed(store.clone()).await), ((1, 1, 0), 1));
+
+        // Its third part refused, while its sender still has parts to send
+        // and then at its end: given up, and nothing of it is there.
+        for parts in [5usize, 3] {
+            let (store, sent) = Sent::over(3);
+            let failed = put_multipart(&store, &store.key("refused"), bytes.slice(..parts * 1024), 1024, 1).await.unwrap_err();
+            assert!(format!("{failed:#}").contains("503"), "{failed:#}");
+            assert_eq!((sent.counted(), listed(store.clone()).await), ((1, 0, 1), 0), "{parts} parts");
+        }
+
+        // Let go of unended, as by a task that is cancelled: given up by a
+        // task of its own, which is waited for.
+        let (store, sent) = Sent::over(u64::MAX);
+        let mut upload = Upload::begin(&store, &store.key("let-go"), 1024).await.unwrap();
+        upload.room(2).await.unwrap();
+        upload.put(bytes.slice(..1024));
+        drop(upload);
+        comes_to(&sent, (1, 0, 1)).await;
+        assert_eq!(listed(store.clone()).await, 0);
+
+        // Given up by its sender.
+        let (store, sent) = Sent::over(u64::MAX);
+        let mut upload = Upload::begin(&store, &store.key("given-up"), 1024).await.unwrap();
+        upload.put(bytes.slice(..1024));
+        upload.abort().await;
+        assert_eq!((sent.counted(), listed(store.clone()).await), ((1, 0, 1), 0));
+
+        // Its sender cancelled while it is being ended: the ending goes on,
+        // and the object is there.
+        let (store, sent) = Sent::over(u64::MAX);
+        sent.held.send_replace(true);
+        let mut upload = Upload::begin(&store, &store.key("ended-alone"), 1024).await.unwrap();
+        upload.put(bytes.slice(..1024));
+        let sender = tokio::spawn(upload.finish());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sender.abort();
+        assert!(sender.await.unwrap_err().is_cancelled());
+        assert!(!Upload::settled(Duration::from_millis(100)).await, "an upload still being ended was not waited for");
+        sent.held.send_replace(false);
+        comes_to(&sent, (1, 1, 0)).await;
+        assert_eq!(listed(store.clone()).await, 1);
+    }
 
     #[test]
     fn a_place_in_a_bucket_is_told_by_its_scheme() {

@@ -785,9 +785,11 @@ async fn compact_table(
         }
     }
     // The merges of fresh commits under way are finished. One of old files
-    // is left: what it had stored is cleared with the other files no
-    // version names.
+    // is ended where it is, and what it was sending given up in the store:
+    // a file it had stored whole is cleared with the other files no version
+    // names.
     merger.drain(&mut table).await;
+    merger.end(&mut table).await;
     if let Some(look) = look_over {
         let _ = look.await;
     }
