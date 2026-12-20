@@ -281,9 +281,14 @@ pub fn committed_bytes() -> u64 {
 }
 
 unsafe extern "C" {
+    /// The calling thread made known to the allocator, as its first
+    /// allocation makes it: nothing more for a thread that is known
+    /// (`mimalloc.h`).
+    fn mi_thread_init();
     /// The calling thread's free pages back to where every thread can take
     /// them from, and with `force` what waits to go back to the system
-    /// given back now (`mimalloc.h`).
+    /// given back now (`mimalloc.h`). Nothing at all where the calling
+    /// thread is not known to the allocator.
     fn mi_collect(force: bool);
     /// The allocator's counters as JSON, in a block of its own to be freed
     /// with `mi_free` (`mimalloc-stats.h`).
@@ -307,9 +312,30 @@ pub fn allocator() -> String {
 /// give back to the system what waits to be. Returns what it said it held
 /// before and after. For finding out whose the memory is that is neither
 /// live nor given back: the calling thread's, or every thread's.
+///
+/// Whichever thread calls. One that has allocated nothing yet, as a
+/// thread just started for work that blocks may be, is not known to the
+/// allocator, which then does nothing at all for it: so the thread is
+/// made known first. What is given back is the calling thread's own free
+/// pages and the room that was freed whole and has gone back to the
+/// allocator's arenas, whichever thread freed it; what is free inside a
+/// page another thread has in use stays with that thread. And the arenas
+/// are gone through by one thread at a time: a call that comes while
+/// another thread does so passes them over, and gives back nothing of
+/// theirs.
+///
+/// The two figures returned do not show what was given back where the
+/// allocator gives back by telling the system that it does not need the
+/// pages and goes on counting them as committed, as it does on Linux:
+/// they are equal there. What the process holds resident shows it, and
+/// the allocator's count of what it has given back ([`allocator`],
+/// `purged`).
 pub fn collect() -> (u64, u64) {
     let before = committed_bytes();
-    unsafe { mi_collect(true) };
+    unsafe {
+        mi_thread_init();
+        mi_collect(true);
+    }
     (before, committed_bytes())
 }
 
@@ -377,5 +403,40 @@ mod tests {
         assert!(sites(8).lines().next().unwrap().contains(": 0 bytes in 0 blocks"), "{}", sites(8));
         SITES_FROM.store(usize::MAX, Relaxed);
         ON.store(false, Relaxed);
+    }
+
+    #[test]
+    fn a_thread_that_has_allocated_nothing_has_the_allocator_give_back_what_another_freed() {
+        // The tests' own allocator is the system's: nothing is asked of
+        // this one but by hand, so a thread started here is one it does
+        // not know. (Not through `Counted`: the test beside this one
+        // counts what is asked of that.)
+        let from_system = mimalloc::MiMalloc;
+        let layout = Layout::from_size_align(1 << 20, 8).unwrap();
+        // The bytes the allocator says it has given back to the system
+        // since the program began. (What it counts as committed does not
+        // fall when it gives back: see [`collect`].)
+        let given_back = || -> u64 {
+            let said = allocator();
+            let count = said.split("\"purged\":").nth(1).unwrap_or_else(|| panic!("no count of what was given back in {said}"));
+            count.trim_start().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap_or_else(|_| panic!("no count of what was given back in {said}"))
+        };
+        // 256 MiB taken, written and freed whole by this thread: the
+        // allocator's for a second yet, before it gives them back itself.
+        let blocks: Vec<usize> = (0..256)
+            .map(|_| unsafe {
+                let block = from_system.alloc(layout);
+                assert!(!block.is_null());
+                std::ptr::write_bytes(block, 1, 1 << 20);
+                block as usize
+            })
+            .collect();
+        let before = given_back();
+        for block in blocks {
+            unsafe { from_system.dealloc(block as *mut u8, layout) };
+        }
+        std::thread::spawn(collect).join().unwrap();
+        let after = given_back();
+        assert!(after >= before + (128 << 20), "asked by a thread it did not know, the allocator had given back {before} bytes before and {after} after");
     }
 }
