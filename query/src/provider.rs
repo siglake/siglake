@@ -711,16 +711,19 @@ impl LogsTable {
                 tokio::spawn(async move {
                     let footer = footers.get(store.as_ref(), &file.key, file.size).await.with_context(|| format!("read the footer of {}", file.key))?;
                     let sizes: Vec<u64> = footer.row_groups().iter().map(|group| group.num_rows() as u64).collect();
-                    // The row groups that are the part's, each by the row it begins at.
-                    let mut at = 0u64;
-                    let held: Vec<bool> = sizes
-                        .iter()
-                        .map(|rows| {
-                            let held = of.as_ref().is_none_or(|part| part.holds(&file.key, file.size, file.rows, at));
-                            at += rows;
-                            held
-                        })
-                        .collect();
+                    // The row groups that are the part's, each by the row it
+                    // begins at: told only where the scan is of a part.
+                    let held: Option<Vec<bool>> = of.as_ref().map(|part| {
+                        let mut at = 0u64;
+                        sizes
+                            .iter()
+                            .map(|rows| {
+                                let held = part.holds(&file.key, file.size, file.rows, at);
+                                at += rows;
+                                held
+                            })
+                            .collect()
+                    });
                     // Between which times each row group's rows lie, where its footer says.
                     let time = footer.file_metadata().schema_descr().columns().iter().position(|column| column.path().string() == col::TIMESTAMP);
                     let times: Vec<Option<(i64, i64)>> = footer
@@ -737,7 +740,7 @@ impl LogsTable {
                     let file = Arc::new(file);
                     let mut outside = 0u64;
                     let mut units: Vec<(Place, Unit)> = Vec::new();
-                    for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(row_group, (_, rows))| *rows > 0 && held[*row_group]) {
+                    for (row_group, (access, rows)) in accesses.into_iter().enumerate().filter(|(row_group, (_, rows))| *rows > 0 && held.as_ref().is_none_or(|held| held[*row_group])) {
                         match places[row_group] {
                             Place::Outside => outside += 1,
                             place => units.push((place, Unit { file: file.clone(), row_groups: sizes.len(), row_group, access, rows, times: times[row_group] })),
