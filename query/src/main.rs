@@ -365,6 +365,27 @@ enum Command {
         /// `siglake_query_questions_under_way` is what to scale on.
         #[arg(long)]
         max_questions: Option<u64>,
+        /// Do not answer the Model Context Protocol. Without this the
+        /// reader answers it itself at `/mcp` (POST), to whoever it would
+        /// answer a question: the same token, held to the same workspaces,
+        /// and every call of a tool one of the reader's questions.
+        #[arg(long)]
+        no_mcp: bool,
+        /// An origin whose pages may ask at `/mcp`, as a browser names it
+        /// (`https://app.example.com`); may be given more than once. A
+        /// request that names an origin not given here is refused (403).
+        /// One that names none is answered: an agent's client names none.
+        #[arg(long, value_name = "ORIGIN")]
+        mcp_origin: Vec<String>,
+        /// The most rows a call at `/mcp` may ask for in its answer. Told
+        /// nothing, a call is answered 100.
+        #[arg(long, default_value_t = 10_000)]
+        mcp_max_rows: u64,
+        /// The most bytes of rows a call at `/mcp` may ask for in its
+        /// answer, which the reader holds whole until it is sent, about
+        /// three times over. Told nothing, a call is answered 32,768.
+        #[arg(long, default_value_t = 1 << 20, value_parser = clap::value_parser!(u64).range(1..))]
+        mcp_max_bytes: u64,
     },
     /// Run one query and print its reply.
     Sql {
@@ -498,7 +519,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions, no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -533,6 +554,9 @@ fn main() -> Result<()> {
                 None => eprintln!("any number of questions are answered at once"),
                 Some(most) => eprintln!("{most} questions are answered at once, and one more is told to come back"),
             }
+            if !no_mcp {
+                eprintln!("the Model Context Protocol is answered at /mcp, to whoever a question is answered");
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build()?;
             let served = runtime.block_on(async {
                 if store_check {
@@ -545,7 +569,9 @@ fn main() -> Result<()> {
                 if follow_ms > 0 {
                     engine.follow(std::time::Duration::from_millis(follow_ms));
                 }
-                siglake_query::server::serve(siglake_query::server::Endpoint::new(engine.clone(), tokens, ready_unread, limits), listen).await
+                let endpoint = siglake_query::server::Endpoint::new(engine.clone(), tokens, ready_unread, limits);
+                endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes, limits.time));
+                siglake_query::server::serve(endpoint, listen).await
             });
             if served.is_ok() {
                 // Told to end, and the answers under way have been sent:

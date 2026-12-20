@@ -20,6 +20,11 @@ path = "src/main.rs"
 
 [dependencies]
 siglake = { path = ".." }
+# The reader answers the Model Context Protocol itself (src/server/mcp.rs)
+# with the code `siglake mcp` answers it with, so that a model is told the
+# same by either: the tools, their schemas and the text of an answer are
+# the client's. The crate is in this build already, through `siglake`.
+siglake-client = { path = "../client" }
 ahash = "0.8"
 anyhow = "1"
 arrow = { version = "60", default-features = false, features = ["ipc", "json"] }

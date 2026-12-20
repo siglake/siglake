@@ -3336,6 +3336,7 @@ dependencies = [
  "serde",
  "serde_json",
  "siglake",
+ "siglake-client",
  "tokio",
  "zstd 0.13.6",
 ]

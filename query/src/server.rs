@@ -111,6 +111,8 @@ use tokio::net::TcpListener;
 use crate::forms::{Form, Written};
 use crate::{Engine, Unanswered, Within};
 
+pub mod mcp;
+
 /// The seconds the buckets of `siglake_query_question_seconds` end at.
 const WITHIN_SECS: [f64; 12] = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0];
 
@@ -1048,6 +1050,8 @@ pub struct Endpoint {
     pub tokens: Option<Arc<Tokens>>,
     pub ready_unread: bool,
     pub limits: Limits,
+    /// What the Model Context Protocol is answered with ([`mcp`]).
+    pub mcp: mcp::Desk,
     /// The threads questions are answered on, once the endpoint is served
     /// ([`serve`]): the ones it was started on.
     questions: OnceLock<tokio::runtime::Handle>,
@@ -1080,6 +1084,7 @@ impl Endpoint {
             tokens,
             ready_unread,
             limits,
+            mcp: mcp::Desk::default(),
             questions: OnceLock::new(),
             diagnosing: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
@@ -1147,7 +1152,7 @@ where
         // tables, which are for whoever may be told of every workspace.
         (&Method::GET, "/metrics") => {
             let tables = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())).is_ok();
-            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables))
+            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.mcp.counted(&endpoint))
         }
         (&Method::GET, "/held") => diagnosed(&endpoint, "application/json", move || engine.held().to_string()).await,
         (&Method::GET, "/heap") => diagnosed(&endpoint, "text/plain", || siglake::heap::sites(80)).await,
@@ -1310,6 +1315,7 @@ where
                 Err(err) => task_ended(err),
             }
         }
+        (_, mcp::PATH) if endpoint.mcp.served() => mcp::answer(endpoint.clone(), request.map(|body| body.map_err(Into::into).boxed_unsync())).await,
         _ => unanswered(StatusCode::NOT_FOUND, "request", "not found"),
     })
 }
@@ -1418,7 +1424,7 @@ mod tests {
     use serde_json::Value;
 
     /// A reader of no table: what is asked of it here is asked of rows SQL makes itself.
-    fn endpoint(limits: Limits) -> Arc<Endpoint> {
+    pub(super) fn endpoint(limits: Limits) -> Arc<Endpoint> {
         endpoint_of(limits, crate::Options::default())
     }
 
@@ -1427,7 +1433,7 @@ mod tests {
         Endpoint::new(Arc::new(engine), None, true, limits)
     }
 
-    async fn sent(endpoint: &Arc<Endpoint>, request: hyper::http::request::Builder, body: &str) -> (StatusCode, String) {
+    pub(super) async fn sent(endpoint: &Arc<Endpoint>, request: hyper::http::request::Builder, body: &str) -> (StatusCode, String) {
         let response = handle(endpoint.clone(), request.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await.unwrap();
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -1926,7 +1932,7 @@ mod tests {
     }
 
     /// `endpoint` served, its questions answered on `threads` threads.
-    fn served(endpoint: Arc<Endpoint>, threads: usize) -> (SocketAddr, tokio::runtime::Runtime) {
+    pub(super) fn served(endpoint: Arc<Endpoint>, threads: usize) -> (SocketAddr, tokio::runtime::Runtime) {
         let questions = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().unwrap();
         let (bound, at) = tokio::sync::oneshot::channel();
         questions.spawn(serve_and_say(endpoint, "127.0.0.1:0".parse().unwrap(), Some(bound)));
@@ -1965,7 +1971,7 @@ mod tests {
     }
 
     /// What is sent back to `request` on a connection of its own, to its end.
-    fn over_the_wire(at: SocketAddr, request: String) -> String {
+    pub(super) fn over_the_wire(at: SocketAddr, request: String) -> String {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(at).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
@@ -1975,11 +1981,11 @@ mod tests {
         String::from_utf8_lossy(&reply).into_owned()
     }
 
-    fn get(path: &str) -> String {
+    pub(super) fn get(path: &str) -> String {
         format!("GET {path} HTTP/1.1\r\nhost: reader\r\nconnection: close\r\n\r\n")
     }
 
-    fn post(accept: &str, body: &str) -> String {
+    pub(super) fn post(accept: &str, body: &str) -> String {
         format!("POST /api/v1/sql HTTP/1.1\r\nhost: reader\r\nconnection: close\r\naccept: {accept}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
     }
 
@@ -2011,7 +2017,7 @@ mod tests {
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 
-    fn under_way(at: SocketAddr, questions: u64) -> bool {
+    pub(super) fn under_way(at: SocketAddr, questions: u64) -> bool {
         over_the_wire(at, get("/metrics")).contains(&format!("siglake_query_questions_under_way {questions}\n"))
     }
 
