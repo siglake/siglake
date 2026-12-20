@@ -135,8 +135,23 @@ pub(crate) const FRAME_HEADER: usize = 9;
 /// The bit of a frame's encoding byte that says the request's key follows
 /// its body.
 const KEYED: u8 = 0x80;
-/// Largest body a recovered frame may inflate to.
-const RECOVER_LIMIT: usize = 1 << 30;
+/// What a logged request may decompress to where it is read back: no bound
+/// of the start's own. A frame whole by its checksum was taken by a server
+/// within the bound that server was told (`--max-decompressed-mb`), which
+/// is not this start's to know and may have been more than this server is
+/// told: a request that was acknowledged is not left out for its size. This
+/// is only more than any machine holds.
+///
+/// What bounds the memory of reading one back is the request itself
+/// ([`inflate`]). A body that says how many bytes it decompresses to is
+/// given exactly that many, and fails if it holds more: a gzip member says
+/// so in its last four bytes, so under 4 GiB, and a zstd frame in its
+/// header. That figure is what the server that took the request held to
+/// its bound before it logged it. A zstd frame that does not say grows as
+/// it is decompressed, to what that server decompressed it to and no
+/// further, with a window of 128 MiB at the most. A plain body is the
+/// frame's own bytes, which a frame's length holds under 4 GiB.
+const RECOVER_LIMIT: usize = usize::MAX >> 1;
 /// Appends handled per sync at most, so one burst cannot delay acks without
 /// bound.
 const MAX_GROUP: usize = 512;
@@ -1024,9 +1039,8 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, past_damage: bool) -> 
         // Whole by its checksum, so written whole, by a server that had
         // counted its rows: one that does not read back is no torn write.
         let whole = match inflate(frame.encoding, data.slice(frame.body.clone()), RECOVER_LIMIT) {
-            Ok(payload) => shape.count_rows(&payload).map(|n| (payload, n)).map_err(|_| "its rows cannot be counted".to_string()),
-            Err(crate::wire::InflateError::Corrupt) => Err("it does not decompress".to_string()),
-            Err(crate::wire::InflateError::TooLarge) => Err(format!("it decompresses to more than {} MiB", RECOVER_LIMIT >> 20)),
+            Ok(payload) => shape.count_rows(&payload).map(|n| (payload, n)).map_err(|_| "its rows cannot be counted"),
+            Err(_) => Err("it does not decompress"),
         };
         match whole {
             Ok((payload, n)) => {
@@ -1504,6 +1518,45 @@ mod tests {
         let read = read_back(&path, shape, true).unwrap();
         assert_eq!((read.torn, read.past, read.deleted), (0, no_request.len() as u64, false));
         assert_eq!(read.segment.unwrap().payloads, vec![a]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// More than three gibibytes of memory for some seconds: run by name
+    /// (`cargo test --release -- --ignored however_large`).
+    #[test]
+    #[ignore = "takes more than 3 GiB of memory"]
+    fn a_request_is_read_back_however_large_it_decompresses() {
+        fn field(number: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(body.len() + 11);
+            out.push(number << 3 | 2);
+            let mut n = body.len();
+            while n >= 0x80 {
+                out.push((n & 0x7f) as u8 | 0x80);
+                n >>= 7;
+            }
+            out.push(n as u8);
+            out.extend_from_slice(body);
+            out
+        }
+        // One log record whose body is a little more than a gibibyte of
+        // one letter: a server told it may take as much takes it, and
+        // keeps it in the log as its sender compressed it.
+        let mut large = vec![b'a'; (1 << 30) + (1 << 20)];
+        for number in [1, 5, 2, 2, 1] {
+            large = field(number, &large);
+        }
+        assert_eq!(crate::batch::Shape::Otel.count_rows(&large).unwrap(), 1);
+        let zipped = crate::bench::compress(Encoding::Zstd, &large).unwrap();
+        let bytes = large.len();
+        drop(large);
+        let (before, after) = (request(20), request(30));
+        let (dir, path) = file_of("large", &[&frame_of(&before, Encoding::Identity, None), &frame_of(&zipped, Encoding::Zstd, Some([3; 16])), &frame_of(&after, Encoding::Identity, None)]);
+        // It is read back, and so is the request after it.
+        let read = read_back(&path, crate::batch::Shape::Otel, false).unwrap();
+        assert_eq!((read.torn, read.past, read.deleted), (0, 0, false));
+        let segment = read.segment.unwrap();
+        assert_eq!((segment.payloads.len(), segment.records, segment.keys), (3, 51, vec![[3; 16]]));
+        assert_eq!(segment.payloads[1].len(), bytes);
         std::fs::remove_dir_all(&dir).ok();
     }
 

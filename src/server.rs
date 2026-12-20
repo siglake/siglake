@@ -3556,6 +3556,46 @@ mod tests {
     }
 
     #[test]
+    fn a_request_taken_under_a_larger_limit_is_read_back_by_a_server_told_a_smaller_one() {
+        let dir = scratch("limit-between");
+        let (wal, left) = (dir.join("wal"), dir.join("left"));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // As a request that arrives compressed is decompressed and taken.
+        let send = |shard: &Arc<Shard>, wire: &Bytes| -> Result<(), StatusCode> {
+            let payload = decompress(Encoding::Zstd, wire.clone(), shard.limits.decompressed).map_err(|Refusal(status, _)| status)?;
+            rt.block_on(take(shard, Addressed::logs(None), wire.clone(), Encoding::Zstd, payload)).map(|_| ()).map_err(|Refusal(status, _)| status)
+        };
+        // A hundred thousand rows: more than two mebibytes decompressed.
+        let plain = logs(100_000);
+        assert!(plain.len() > 2 << 20 && plain.len() < 8 << 20);
+        let zipped = Bytes::from(crate::bench::compress(Encoding::Zstd, &plain).unwrap());
+        // A server told it may take eight mebibytes a request takes it.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", wal.to_str().unwrap(), "--max-decompressed-mb", "8"]);
+        assert_eq!(send(&shard, &zipped), Ok(()));
+        assert_eq!(metrics.records_in.load(Relaxed), 100_000);
+        // What a kill would leave now: the request acknowledged, in the
+        // log and in no commit.
+        for file in walkdir(&wal) {
+            let to = left.join(file.strip_prefix(&wal).unwrap());
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&file, &to).unwrap();
+        }
+        rt.block_on(shard.seal_now());
+        drop(shard);
+        engine.shutdown().unwrap();
+        // The server started on that log is told one mebibyte: the limit
+        // is for what it takes, and what was acknowledged is read back.
+        let (metrics, engine, _, shard) = begun(&["--sink", "null", "--wal-dir", left.to_str().unwrap(), "--max-decompressed-mb", "1"]);
+        assert_eq!(metrics.records_in.load(Relaxed), 100_000);
+        assert_eq!(send(&shard, &zipped), Err(StatusCode::PAYLOAD_TOO_LARGE));
+        assert_eq!(metrics.records_in.load(Relaxed), 100_000);
+        rt.block_on(shard.seal_now());
+        drop(shard);
+        engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_server_of_one_table_takes_no_request_that_names_one() {
         let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal"]);
         assert!(tables.is_none());

@@ -316,6 +316,19 @@
   file does not say, damage at its very end and what a loss of power in
   the middle of a write can leave, is in docs/running.md, "A log that is
   damaged". `scripts/log_guard_check.sh` asks both mends of the program.
+- **A request is read back from the log however large it decompresses.**
+  A start read a logged request back only if it decompressed to 1 GiB or
+  less, whatever the server that took it had been told. It takes three
+  things together, and the defaults cannot reach it, since a server takes
+  256 MiB decompressed at the most unless told otherwise: a server told
+  more than 1024 with `--max-decompressed-mb` (or, for a request sent
+  plain, with `--max-body-mb`), a request that decompresses to more than
+  1 GiB, and a kill before that request's segment was committed. The start
+  after it then read the segment's file up to that request and no
+  further, without a word: the request and every acknowledged request
+  after it in the file were not replayed. A start has no bound of its own
+  now: a request in the log was taken within the bound its server was
+  told, and is read back by a server told less.
 
 ## 1.0.1, 20 December 2026
 
