@@ -1694,9 +1694,17 @@ impl TermRows<'_> {
                 let mut count = 0u64;
                 if u64::from(self.first_row) + u64::from(self.n_rows) <= set.len() as u64 * 64 {
                     // The set has a word for every row of the row group, and a walk gives no row
-                    // but the row group's: each row's word is read as it stands. Asked at every
-                    // row whether the set has its word, a row took a branch, and what a count
-                    // cost followed where a build laid this function.
+                    // but the row group's: of differences because each row is held to the row
+                    // group as it is read; of a bit a row, which comes here where the row group
+                    // begins off a word's first row, only because `Entry::open_rows` lets no
+                    // bitmap through that is longer than its row group or has a bit past its end.
+                    // So no row is asked whether the set reaches it: its word is read by index,
+                    // and its bit added to the count. The index is checked as any is, at every
+                    // row, and a row past the set would stop the program; the count hangs on no
+                    // answer of that check. Asked at every row whether the set had its word, what
+                    // a count cost followed where a build laid this function.
+                    #[cfg(test)]
+                    COUNTS_BY_INDEX.with(|counts| counts.set(counts.get() + 1));
                     self.for_each(|row| count += set[(row / 64) as usize] >> (row % 64) & 1)?;
                 } else {
                     // A row past the set's end is in none of its words.
@@ -1828,14 +1836,28 @@ impl Entry {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For the tests alone, which nothing a walk gives can tell it: how many
+    /// times a walk on this thread took eight rows at once.
+    static EIGHTS_TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// For the tests alone: how many counts on this thread read their set's
+    /// words by index ([`TermRows::count_in`]).
+    static COUNTS_BY_INDEX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether a term's rows are walked eight at a time ([`for_each_row`]): where
 /// its postings have fewer bytes past one a row than an eighth of its rows.
 /// A row 128 rows or more after the one before it takes two bytes or more,
 /// so a term has no more such rows than it has such bytes: here fewer than
 /// one row in eight. Asking for eight rows costs every row that is not one
-/// of eight more than taking it by itself does; under that line eight are
-/// found often enough to pay for the asking, and a term over it is not
-/// asked.
+/// of eight more than taking it by itself does, eight instructions or so,
+/// and a term over the line is not asked. Under it the asking mostly pays,
+/// and not always: the worst is a term just under the line whose rows a
+/// byte apart come seven or fewer at a time between longer differences. It
+/// is asked at nearly every row and eight are hardly ever there: a row of
+/// it costs 30.8 instructions where it cost 22.8, and 4.3 cycles where it
+/// cost 2.7 in the build that was measured.
 fn mostly_a_byte_apart(postings: &[u8], rows: u32) -> bool {
     postings.len().saturating_sub(rows as usize) < rows as usize / 8
 }
@@ -1853,7 +1875,9 @@ fn mostly_a_byte_apart(postings: &[u8], rows: u32) -> bool {
 /// end. Any other row of such a term is taken by itself, as is every row of
 /// any other term, which is how every row was taken. Taken so, a row is two
 /// branches, and what a walk costs follows where a build happens to lay
-/// them; of eight rows at once one branch is taken.
+/// them. Eight rows at once are asked for together, and nothing is asked of
+/// each: that eight rows are left, that eight bytes are, that none of them
+/// continues a difference, and that the eighth row is within the row group.
 #[inline]
 pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut f: impl FnMut(u32)) -> Result<()> {
     // Set in a byte that is not the last of its difference.
@@ -1891,6 +1915,8 @@ pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut
                 if u64::from_le_bytes(*eight) & CONTINUES == 0 {
                     let eighth = u64::from(row) + eight.iter().map(|byte| u64::from(*byte)).sum::<u64>();
                     if eighth < u64::from(n_rows) {
+                        #[cfg(test)]
+                        EIGHTS_TAKEN.with(|taken| taken.set(taken.get() + 1));
                         for byte in eight {
                             row += u32::from(*byte);
                             f(first_row + row);
@@ -2587,22 +2613,60 @@ mod tests {
         }
     }
 
+    /// What `f` gave, and how many times it added to a count kept for the
+    /// tests: [`EIGHTS_TAKEN`] or [`COUNTS_BY_INDEX`].
+    fn times<T>(count: &'static std::thread::LocalKey<std::cell::Cell<u64>>, f: impl FnOnce() -> T) -> (T, u64) {
+        count.with(|count| count.set(0));
+        let given = f();
+        (given, count.with(|count| count.get()))
+    }
+
+    /// Where a walk of these postings must take eight rows at once: which of
+    /// the term's rows, counted from none, is the first of each eight. Told
+    /// from where each difference begins and from how many rows the walk of
+    /// a row at a turn gave: at a row with eight rows or more left whose
+    /// eight differences are a byte each, the eighth of them a row that walk
+    /// gave and so within the row group, eight are taken and the walk goes on
+    /// after them; at any other row, one. Nowhere in a term that is not
+    /// walked by eights.
+    fn eights_in(postings: &[u8], rows: u32, given: usize) -> Vec<usize> {
+        let mut eights = Vec::new();
+        if !mostly_a_byte_apart(postings, rows) {
+            return eights;
+        }
+        let begins: Vec<usize> = std::iter::once(0).chain(postings.iter().enumerate().filter(|(_, byte)| **byte < 0x80).map(|(at, _)| at + 1)).collect();
+        let mut at = 0usize;
+        while at < given {
+            if rows as usize - at >= 8 && given - at >= 8 && begins.get(at + 8) == Some(&(begins[at] + 8)) {
+                eights.push(at);
+                at += 8;
+            } else {
+                at += 1;
+            }
+        }
+        eights
+    }
+
     /// Both walks over the same postings: the rows each gave, in the order
-    /// given, and how each ended, which must be the same. Then the term's
-    /// rows counted in a set, held to the rows the walk of one row at a turn
-    /// gave that are in it: a set of no words, of the words up to the middle
-    /// row's, of those before the last row's, of a word more than the last
-    /// row's, and of the row group's words and no more; each with every bit
-    /// and with every other one. Says how many rows, and the error if the
-    /// walk ended in one.
+    /// given, and how each ended, which must be the same; and eight rows
+    /// taken at once as many times as the postings say they must be
+    /// (`eights_in`). Then the term's rows counted in a set, held to the rows
+    /// the walk of one row at a turn gave that are in it: a set of no words,
+    /// of the words up to the middle row's, of those before the last row's,
+    /// of a word more than the last row's, and of the row group's words and
+    /// no more; each with every bit and with every other one; the set's
+    /// words read by index where it has one for every row of the row group,
+    /// and only there. Says how many rows, and the error if the walk ended in
+    /// one.
     fn walks_alike(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, old: &mut Vec<u32>, new: &mut Vec<u32>) -> (usize, Option<String>) {
         static EVERY: [u64; 2_048] = [u64::MAX; 2_048];
         static OTHER: [u64; 2_048] = [0x5555_5555_5555_5555; 2_048];
         old.clear();
         new.clear();
         let was = for_each_row_one_by_one(postings, rows, first_row, n_rows, |row| old.push(row)).err().map(|err| format!("{err:#}"));
-        let is = for_each_row(postings, rows, first_row, n_rows, |row| new.push(row)).err().map(|err| format!("{err:#}"));
+        let (is, taken) = times(&EIGHTS_TAKEN, || for_each_row(postings, rows, first_row, n_rows, |row| new.push(row)).err().map(|err| format!("{err:#}")));
         assert!(old == new && was == is, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}: one by one {} rows and {was:?}, by eights {} rows and {is:?}", old.len(), new.len());
+        assert_eq!(taken, eights_in(postings, rows, old.len()).len() as u64, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}: the times eight rows were taken at once");
         let term = TermRows { rows, first_row, n_rows, bitmap: false, raw: Cow::Borrowed(postings) };
         let words = |row: Option<&u32>| row.map_or(0, |row| (row / 64) as usize + 1);
         let of_group = (u64::from(first_row) + u64::from(n_rows)).div_ceil(64) as usize;
@@ -2611,8 +2675,10 @@ mod tests {
                 // A row past the set's end is in none of its words.
                 let set = &of[..len.min(of.len())];
                 let counted = old.iter().filter(|&&row| set.get((row / 64) as usize).is_some_and(|word| word >> (row % 64) & 1 == 1)).count() as u64;
-                let said = term.count_in(set).map_err(|err| format!("{err:#}"));
+                let (said, by_index) = times(&COUNTS_BY_INDEX, || term.count_in(set).map_err(|err| format!("{err:#}")));
                 assert_eq!(said, was.clone().map_or(Ok(counted), Err), "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, counted in a set of {} words", set.len());
+                let reaches = u64::from(first_row) + u64::from(n_rows) <= set.len() as u64 * 64;
+                assert_eq!(by_index, u64::from(reaches), "{rows} rows from row {first_row} in a row group of {n_rows}, counted in a set of {} words: the counts that read it by index", set.len());
             }
         }
         (new.len(), is)
@@ -2715,6 +2781,74 @@ mod tests {
     }
 
     #[test]
+    fn eight_rows_are_taken_at_once_wherever_they_can_be() {
+        // What the rows a walk gives cannot tell: that the walk by eights is the road taken. Whether a
+        // walk ended well, and the times it took eight rows at once. Of rows a byte apart, every eight.
+        let eights = |postings: &[u8], rows: u32, n_rows: u32| times(&EIGHTS_TAKEN, || for_each_row(postings, rows, 0, n_rows, |_| ()).is_ok());
+        for (rows, taken) in [(0u32, 0u64), (7, 0), (8, 1), (15, 1), (16, 2), (63, 7), (64, 8), (1_000, 125)] {
+            assert_eq!(eights(&vec![1; rows as usize], rows, rows + 1), (true, taken), "{rows} rows a byte apart");
+        }
+        // The eighth row is one past the row group: not taken as one of eight, and the walk ends at it.
+        // So the second eight of sixteen, after the first were taken.
+        assert_eq!(eights(&[1; 8], 8, 8), (false, 0));
+        assert_eq!(eights(&[1; 16], 16, 16), (false, 1));
+        // Sixteen rows are said and twelve bytes are there: the first eight, and no eight of four bytes.
+        assert_eq!(eights(&[1; 12], 16, 1_000), (false, 1));
+        // A difference of two bytes after eight rows: the eight before it, the eight after it, and the
+        // last seven one by one.
+        let mut postings = vec![1u8; 8];
+        postings.extend([0x80, 0x01]);
+        postings.extend([1u8; 15]);
+        assert_eq!(eights(&postings, 24, 1_000), (true, 2));
+        // A term with as many longer differences as an eighth of its rows is walked a row at a turn:
+        // none, though its first eight rows are a byte apart.
+        let mut postings = vec![1u8; 14];
+        postings.extend([0x80, 0x01, 0x80, 0x01]);
+        assert!(!mostly_a_byte_apart(&postings, 16));
+        assert_eq!(eights(&postings, 16, 1_000), (true, 0));
+    }
+
+    #[test]
+    fn a_set_that_reaches_the_row_group_is_read_by_index() {
+        // What a count cannot tell: which way its set was read. The count, and the counts that read
+        // the set by index: one where the set has a word for every row of the row group, counted from
+        // the file's first row; none where it is a word shorter, and the rows past it are in none.
+        let by_index = |term: &TermRows, set: &[u64]| times(&COUNTS_BY_INDEX, || term.count_in(set).unwrap());
+        let postings = [1u8; 100];
+        for (first_row, n_rows, words) in [(0u32, 101u32, 2usize), (27, 101, 2), (28, 101, 3), (0, 128, 2), (0, 129, 3), (64, 101, 3)] {
+            let term = TermRows { rows: 100, first_row, n_rows, bitmap: false, raw: Cow::Borrowed(&postings) };
+            assert_eq!(by_index(&term, &vec![u64::MAX; words]), (100, 1), "from row {first_row}, a row group of {n_rows}, a set of {words} words");
+            let within = (1..=100u32).filter(|row| (first_row + row) / 64 < words as u32 - 1).count() as u64;
+            assert_eq!(by_index(&term, &vec![u64::MAX; words - 1]), (within, 0), "from row {first_row}, a row group of {n_rows}, a set of a word fewer than {words}");
+        }
+        // A bit a row, in a row group that begins off a word's first row: rows 8, 10 and 23. By index
+        // too where the set reaches the row group; one that begins on a word's first row is counted a
+        // word at a time, and no row's word is read by index.
+        let bits = [0b0000_0101u8, 0b1000_0000];
+        let term = TermRows { rows: 3, first_row: 8, n_rows: 16, bitmap: true, raw: Cow::Borrowed(&bits) };
+        assert_eq!(by_index(&term, &[1 << 10 | 1 << 23 | 1 << 24]), (2, 1));
+        assert_eq!(by_index(&term, &[]), (0, 0));
+        let term = TermRows { rows: 3, first_row: 64, n_rows: 16, bitmap: true, raw: Cow::Borrowed(&bits) };
+        assert_eq!(by_index(&term, &[0, 1 << 2 | 1 << 15 | 1 << 16]), (2, 0));
+        // The largest difference a term may hold, in a row group of as many rows as one may have: 40
+        // rows a byte apart, then the row 20 before the last a row may be, and twelve more a byte
+        // apart. The set that reaches them has 1 << 26 words; it is asked for as zeroes and only the
+        // words written and read here are ever touched. Five of the six rows set are the term's.
+        let mut postings = vec![1u8; 40];
+        difference(&mut postings, u32::MAX - 60, 1);
+        postings.extend([1u8; 12]);
+        let term = TermRows { rows: 53, first_row: 0, n_rows: u32::MAX, bitmap: false, raw: Cow::Borrowed(&postings) };
+        let mut set = vec![0u64; 1 << 26];
+        for row in [2u32, 40, u32::MAX - 20, u32::MAX - 9, u32::MAX - 8, u32::MAX - 7] {
+            set[(row / 64) as usize] |= 1 << (row % 64);
+        }
+        assert_eq!(by_index(&term, &set), (5, 1));
+        // A word shorter, the set does not reach the row group: the term's last thirteen rows are
+        // past it, and each is asked for, not read.
+        assert_eq!(by_index(&term, &set[..set.len() - 1]), (2, 0));
+    }
+
+    #[test]
     fn rows_taken_eight_at_a_time_only_where_few_are_further_apart() {
         // Fewer bytes past one a row than an eighth of the rows: a term of fewer than eight rows
         // never, one of eight to fifteen only with a byte for every row, one of sixteen with one more.
@@ -2782,9 +2916,12 @@ mod tests {
 
     #[test]
     fn rows_taken_eight_at_a_time_are_the_rows_taken_one_by_one_of_any_postings() {
+        // Slow where `RUST_BACKTRACE` is set: an error then keeps where it was made, which it learns
+        // by walking the stack, and a turn here that ends in an error makes a dozen (the two walks,
+        // and a count in each of ten sets). Minutes so, seconds without; CI does not set it.
         let mut next = by_chance(0x9e37_79b9_7f4a_7c15);
         let (mut old, mut new, mut postings) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut well, mut by_eights, mut with_longer) = (0u32, 0u32, 0u32);
+        let (mut well, mut by_eights, mut with_longer, mut taken) = (0u32, 0u32, 0u32, 0u64);
         for _ in 0..3_000_000 {
             let (rows, first_row, n_rows) = postings_by_chance(&mut next, &mut postings);
             let (given, end) = walks_alike(&postings, rows, first_row, n_rows, &mut old, &mut new);
@@ -2792,12 +2929,15 @@ mod tests {
             well += u32::from(end.is_none());
             by_eights += u32::from(eights);
             with_longer += u32::from(eights && postings.len() > rows as usize);
+            taken += eights_in(&postings, rows, given).len() as u64;
         }
         // A good share end well; of those a good share are walked by eights, and of those a good
         // share have a difference of more than a byte among them: it is not errors alone, nor terms
         // walked a row at a turn alone, nor rows a byte apart alone, that the two walks were held
-        // to one another over.
+        // to one another over. And eight rows were taken at once many times: as many as the
+        // postings said they must be, turn by turn (`walks_alike`).
         assert!(well > 800_000 && by_eights > 300_000 && with_longer > 120_000, "{well} ended well, {by_eights} of them walked by eights, {with_longer} of those with a longer difference");
+        assert!(taken > 2_400_000, "eight rows were taken at once {taken} times");
     }
 
     #[test]

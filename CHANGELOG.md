@@ -125,11 +125,13 @@
   apart (its list has fewer bytes past one a row than an eighth of its rows)
   is now walked eight rows at a time: where the next eight bytes are eight
   whole differences and the eighth row is within the row group, the eight
-  are taken with one branch among them, and chosen rows that reach to the
-  row group's end are read without being asked at each row. Any other row is
-  taken by itself, and every row of any other value, as all were, and a list
-  that is wrong is refused with the same words at the same row. The rows of
-  a word a filter asks for are walked the same way.
+  are taken on that one asking, with nothing asked of each; and where the
+  chosen rows reach to the row group's end, whether they reach a row is
+  settled once for the row group and no longer an answer the count waits
+  for at each row. Any other row is taken by itself, and every row of any
+  other value, as all were, and a list that is wrong is refused with the
+  same words at the same row. The rows of a word a filter asks for are
+  walked the same way.
 
   On a machine of sixteen processors, each asked again of a reader that
   keeps what it has read and each with the same rows: of a billion rows of
@@ -141,9 +143,14 @@
   the count by service of the rows that hold a word took 174 to 177 ms, and
   192 where a build laid the walk badly, and takes 163 to 164; the count of
   the rows that hold a phrase and a word took 88 ms and takes 85 to 86. A
-  value whose rows are further apart costs what it cost: counted over lists
-  made for it, rows two bytes apart take the 28 instructions a row they
-  took, where rows a byte apart take 13 and took 22.
+  value most of whose rows are further apart costs what it cost: counted
+  over lists made for it, rows two bytes apart take the 28 instructions a
+  row they took, where rows a byte apart take 13 and took 22. One kind of
+  value costs more than it did: one just under the line whose rows a byte
+  apart come seven or fewer at a time between rows further apart. Eight are
+  asked for at nearly every row of it and hardly ever found, and a row
+  costs 30.8 instructions where it cost 22.8: 4.3 cycles of a processor
+  where it cost 2.7, in the build that was measured.
 
 - **The latest few rows the indexes chose are looked for by 32 streams, and
   not by 128.** Under a sort that keeps a few rows by the table's time
