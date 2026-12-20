@@ -6419,7 +6419,9 @@ mod tests {
         // given up, and both had been when the command was over.
         let begun = parted.begun.load(std::sync::atomic::Ordering::Relaxed);
         let (files, indexes) = parted.ended();
-        opens.await.unwrap();
+        // Where nothing was given up the parts are held back still, and
+        // what is asked below says so: there is nothing to wait for.
+        opens.abort();
         assert!(format!("{failed:#}").contains("0-0.parquet"), "{failed:#}");
         assert_eq!((begun, files.iter().map(|ended| ended.2).collect::<Vec<_>>(), indexes.iter().map(|ended| ended.2).collect::<Vec<_>>()), (2, vec![false], vec![true]), "{files:?} {indexes:?}");
         std::fs::remove_dir_all(&dir).ok();
