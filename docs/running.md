@@ -887,7 +887,7 @@ For `siglake query`:
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
-| `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507), and past which a question is told that it failed only once the allocator has handed back what was freed. 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
+| `--memory-full-mib` | fifteen sixteenths of the reader's memory | The memory the reader holds past which a question that asks for more is given up (507), and past which the reader has its allocator hand back what was freed whole before a question is told that it failed: the reply waits for that, not past the question's own time, and the allocator is not asked within a second of the last asking, nor for an asker who has gone. 0: no such mark, and a reader that holds more than it counts is killed at its limit. |
 
 ## Long questions beside short ones
 
@@ -1623,19 +1623,34 @@ later in a reader with nothing to do than in one at work. Until it has,
 the reader holds that memory still, and a reader past the second mark
 gives up what asks for memory with nothing counted to any question. So
 where the reader is past that mark when a question is to be told that it
-was given up or failed, it has the allocator hand back what it holds
-free before the reply is sent, and its log says what the reader held
-before and after and how long that took. The reply waits for it, no
-later than the question's own time. On a machine of sixteen processors
+was given up or failed, it has the allocator hand back the room it
+holds that was freed whole before the reply is sent, and its log says
+what the reader held before and after and how long that took. The reply
+waits for it, no later than the question's own time. What is handed
+back is the room that emptied and went back to the allocator, whichever
+thread freed it; what is free inside room that a thread still has in
+use stays with that thread until it empties. On a machine of sixteen
+processors
 that was 0.4 s (0.3 to 0.5) where 18.8 GiB were handed back and 0.6 s
 (0.4 to 0.7) where 31.5 GiB were; a question of two seconds asked the
 moment the reply arrived was given up by the mark in 9 of 40 without it
-and in none of 40 with it. The allocator is asked one at a time, off
-the threads that answer questions, and no more than once a second:
-replies that fail
-while it is asked wait for that asking, those that fail in the rest of
-the second are sent at once, so a reader that gives up many questions a
-second pays for one asking a second. An asking costs also where there
+and in none of 40 with it. The allocator is asked (`mi_collect`,
+forced) one at a time, on a thread of its own from those the reader
+keeps for work that blocks, and not again until a second after the last
+asking ended.
+Replies that fail while it is asked wait for that asking and make none
+of their own after it; those that fail in the second after it are sent
+at once. So a reader that gives up many questions a second pays for one
+asking, then a second without. A reply whose question has no time of
+its own waits for the asking under way to its end, which nothing else
+bounds. An asking may hand back next to nothing: the allocator lets one
+thread at a time go through the room it holds, and an asking that comes
+while another thread does so passes that room over. The line in the log
+shows it, with nearly the same figure before and after, and no other
+asking is made for a second. These figures are of a reader with one
+asker: neither a reader
+that gives up many questions a second nor what an asking costs the
+questions at work at the time is measured. An asking costs also where there
 is little to hand back because the reader is past the mark for what its
 questions hold: about a tenth of a second, 0.2 s at the most, with
 20 GiB held. A question that ends well with the reader past the mark is

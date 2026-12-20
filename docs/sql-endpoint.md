@@ -470,11 +470,18 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   allocator's before it is the system's again. So a reader that is past
   the mark of its whole memory (`--memory-full-mib`) when a question is
   to be told that it was given up or failed has its allocator hand back
-  what it holds free first, and the reply waits for that too, no later
+  the room it holds that was freed whole first, and the reply waits for
+  that too, no later
   than the question's own time: 0.3 to 0.5 s where 18.8 GiB were handed
   back and 0.4 to 0.7 s where 31.5 GiB were, on a machine of sixteen
-  processors. It is asked one at a time and no more than once a second,
-  so replies that fail together wait for one asking. An answer is not
+  processors. It is asked one at a time, on a thread of its own, and
+  not again until a second after the last asking ended: replies that
+  fail while it is asked wait for that asking and make none of their own
+  after it, and one whose question has no time of its own waits for it
+  to its end, which nothing else bounds. An asking may hand back next
+  to nothing, where another thread is going through the allocator's
+  room at that moment. What an asking costs the questions at work at
+  the time is not measured. An answer is not
   held for it, nor is a question begun again: after those a reader may
   be past the mark for some seconds still, and gives up what asks for
   memory then ([what a reader holds](running.md#what-a-reader-holds)).
