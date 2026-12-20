@@ -1286,10 +1286,19 @@ does not take a reader out for one asker's question.
   still 30 s after the reader let go of them. A reply waits for what its
   question holds and for the steps of its plan that are there still,
   which may yet take memory; it does not wait for a task of the plan
-  that has built no step yet when the others have ended. What such a
-  task takes without asking, as a sort's merge and two kinds of join
-  do, shows in `siglake_query_questions_memory_returning_bytes` until
-  the task ends, and a question asked meanwhile may be given up for it
+  of which no step is registered when the others have ended. On a
+  reader with a most such a task takes nothing: what its steps ask for
+  is refused, and every step asks first. On a reader with no most, the
+  join of two sorted sides built so late takes the room of its keys
+  without asking as it writes its rows out. That, and whatever a step
+  takes after its reply has stopped waiting for it, shows in
+  `siglake_query_questions_memory_returning_bytes` until the step ends:
+  a question let go of is kept count of for 30 s, and for as long after
+  as it holds something or a step of it is registered. It is counted in
+  `_not_back` the first time it is seen held 30 s or more after the
+  let-go. On a reader with a most, what is on its way back is within
+  the most all the while, and a question asked meanwhile may be given
+  up for it
   ([what a question may take](sql-endpoint.md#what-a-question-may-take)).
   For its memory:
   `siglake_query_scans_memory_bytes` beside `_limit_bytes` and

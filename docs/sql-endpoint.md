@@ -402,17 +402,43 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   later than the question's own time and 30 s at the most, counted from
   when the reply first waits. It holds for what a step was asking for at
   the moment the reader let go: that is counted to the question before
-  it is given. And it holds for a step that holds nothing and may yet
-  take memory without asking, as a sort's merge, the join of two sorted
-  sides and the nested loop join do: a step is known to the question's
-  count from when its task builds it until it ends. What the wait does
-  not hold for is a task of the plan that has built no step yet when
-  every other has ended, one that came late to its thread. What the
-  steps it builds then ask for is refused. What they take without asking
-  is not: it is counted as on its way back until that task ends, which
-  is when it next gives up its thread, and nothing else bounds how long
-  that is. No run has shown it. Past either the reply
-  is sent, the reader's log says so, and what the question holds still
+  it is given. And it holds for a step that holds nothing and is there
+  still, since it may yet take: a step is known to the question's
+  count from when it is registered there, which is when its task builds
+  it, until it ends. What the wait does not hold for is a task of the
+  plan of which no step is registered when the wait looks, every other
+  having ended: one that came late to its thread and has built none yet,
+  or one whose earlier steps have all ended. What the steps it builds
+  then ask for is refused, and on a reader with a most
+  (`--questions-memory-mib`, as it has unless told otherwise) nothing
+  more can happen: every step asks before it first takes. A sort asks
+  for its first rows and ends at the refusal with nothing in hand (it
+  takes without asking only for rows it was given room for before, as it
+  writes them out). The nested loop join ends at the refusal, since it
+  turns to temporary files only where memory is exhausted, which a
+  let-go is not. The join of two sorted sides takes without asking only
+  after an asking was refused and only where temporary files may be
+  written, which they may not on a reader with a most. On a reader with
+  no most (`--questions-memory-mib 0`),
+  which writes temporary files, that join, built so late, writes out the
+  rows it was refused room for and takes the room of their keys without
+  asking: that is counted as on its way back until the join's task ends,
+  which is when the task next gives up its thread, and nothing else
+  bounds how long that is. The reader keeps count of a question it has
+  let go of for 30 s, and past that for as long as the question holds
+  something or a step of it is registered: so what a step takes after a
+  reply has stopped waiting for it is on its way back all the same,
+  however long after. (Past that count is only a step built later
+  still: more than 30 s after its question was let go of, and after a
+  look that found the question holding nothing and no step of it
+  registered. What such a step takes is in what the questions hold and
+  in no count of what is on its way back.
+  And a lookup in a table's index that is under way when its question
+  is let go of is not ended as the plan's tasks are: it runs to its own
+  end, or to where it next asks for room and is refused. It takes
+  nothing without asking.) Past either the reply
+  is sent, the reader's log says which it waited for, memory or steps
+  that hold none, and what the question holds still
   is on its way back. Why there is no answer is told as it was found,
   also where the wait ran to the end of the question's time: a question
   given up for memory is told so (507), not that its time is over. While

@@ -544,10 +544,11 @@
   question's own time, and 30 s at the most. The wait holds for what a
   step of the plan was asking for as the reader let go, and for a step
   that holds nothing and may yet take without asking. It does not hold
-  for a task that has built no step yet when every other has ended: what
-  its steps ask for is refused, and what they take without asking is
-  counted as on its way back
-  ([which steps take so](docs/sql-endpoint.md#what-a-question-may-take)).
+  for a task of which no step is registered when every other has ended:
+  what its steps ask for is refused, which on a reader with a most is
+  all they can do, and what one takes without asking on a reader with
+  no most is counted as on its way back for as long as it is held
+  ([which step takes so](docs/sql-endpoint.md#what-a-question-may-take)).
   It is told why as it was
   found, also where that wait ran to the end of its time, and until it is
   told it holds its place among the questions answered at once
