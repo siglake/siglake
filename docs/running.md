@@ -832,7 +832,7 @@ For `siglake query`:
 | `--mcp-origin` | none | An origin whose pages may ask at `/mcp`, as a browser names it; may be given more than once. A request that names another is refused (403), whatever its method, and one that names none, as an agent's client does, is answered. One of `http` or `https` written with its scheme's own port (`:80`, `:443`) is taken without it, as a browser sends it. What is no origin (one with a path, or without a scheme or a host, or with a port that is no number) is refused when the reader starts. |
 | `--mcp-max-rows` | 10,000 | The most rows a call at `/mcp` may ask for; it is answered 100 unless it says. |
 | `--mcp-max-bytes` | 1 MiB | The most bytes of rows a call at `/mcp` may ask for; it is answered 32,768 unless it says. The reader holds an answer whole until it is sent: its rows 2.0 times over, and up to 3.0 where they are full of what JSON escapes; more while it is made ([mcp.md](mcp.md#what-a-call-may-take)). |
-| `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). A question that failed while it held memory keeps its place until that is given back, which its reply waits for ([what a question may take](sql-endpoint.md#what-a-question-may-take)). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
+| `--max-questions` | four a thread | Questions answered at once; one more is told to come back (503, `Retry-After: 1`). A question that failed keeps its place while its reply waits for what it held to be given back and for the steps of its plan that are there still to end ([what a question may take](sql-endpoint.md#what-a-question-may-take)). Unless told, four for each thread the reader answers with (64 on 16 processors), past which the answers a second fall and every answer waits longer; 0 is no most. |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits. 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
@@ -926,7 +926,15 @@ does not take a reader out for one asker's question.
   and the questions begun again for a table that had moved on that waited
   so before they began again; and
   `siglake_query_questions_memory_not_back` the questions that held memory
-  still 30 s after the reader let go of them. For its memory:
+  still 30 s after the reader let go of them. A reply waits for what its
+  question holds and for the steps of its plan that are there still,
+  which may yet take memory; it does not wait for a task of the plan
+  that has built no step yet when the others have ended. What such a
+  task takes without asking, as a sort's merge and two kinds of join
+  do, shows in `siglake_query_questions_memory_returning_bytes` until
+  the task ends, and a question asked meanwhile may be given up for it
+  ([what a question may take](sql-endpoint.md#what-a-question-may-take)).
+  For its memory:
   `siglake_query_scans_memory_bytes` beside `_limit_bytes` and
   `_peak_bytes`, `siglake_query_scans_waited_row_groups` and `_waited_s`
   (row groups that waited for room), `siglake_query_scans_eased_row_groups`

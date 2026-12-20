@@ -439,7 +439,14 @@
   in its turn, as could the next after it. Now the reply to a question
   given up for memory, or that failed for any reason but its time, waits
   until what the question held has been given back: no later than the
-  question's own time, and 30 s at the most. It is told why as it was
+  question's own time, and 30 s at the most. The wait holds for what a
+  step of the plan was asking for as the reader let go, and for a step
+  that holds nothing and may yet take without asking. It does not hold
+  for a task that has built no step yet when every other has ended: what
+  its steps ask for is refused, and what they take without asking is
+  counted as on its way back
+  ([which steps take so](docs/sql-endpoint.md#what-a-question-may-take)).
+  It is told why as it was
   found, also where that wait ran to the end of its time, and until it is
   told it holds its place among the questions answered at once
   (`--max-questions`), and one told at the end of its time until its work

@@ -323,11 +323,23 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   end, which is after the reader has let go of it and not at once: with
   tens of GiB held, seconds. The reply to a question given up for
   memory, or that failed for any reason but its time, waits for that
-  where the question holds memory: so that what is asked the moment the
-  reply arrives is not given up for memory the question before it was
-  still counted to hold. The wait is for as long as the question's tasks
-  take to end, no later than the question's own time and 30 s at the
-  most, counted from when the reply first waits. Past either the reply
+  where the question holds memory, or a step of its plan is there still
+  that holds none: so that what is asked the moment the reply arrives is
+  not given up for memory the question before it was still counted to
+  hold. The wait is for as long as the question's tasks take to end, no
+  later than the question's own time and 30 s at the most, counted from
+  when the reply first waits. It holds for what a step was asking for at
+  the moment the reader let go: that is counted to the question before
+  it is given. And it holds for a step that holds nothing and may yet
+  take memory without asking, as a sort's merge, the join of two sorted
+  sides and the nested loop join do: a step is known to the question's
+  count from when its task builds it until it ends. What the wait does
+  not hold for is a task of the plan that has built no step yet when
+  every other has ended, one that came late to its thread. What the
+  steps it builds then ask for is refused. What they take without asking
+  is not: it is counted as on its way back until that task ends, which
+  is when it next gives up its thread, and nothing else bounds how long
+  that is. No run has shown it. Past either the reply
   is sent, the reader's log says so, and what the question holds still
   is on its way back. Why there is no answer is told as it was found,
   also where the wait ran to the end of the question's time: a question
@@ -817,7 +829,9 @@ counted.
 `questions_memory_not_back` the questions that held memory still 30 s
 after the reader let go of them, each of which the reader's log says
 once: tasks that do not end. They are seen by the reply that waited so
-long, by the next question to begin, or when `/metrics` is read.
+long, by the next question to begin, or when `/metrics` is read. A reply
+that waited 30 s for steps that hold no memory says so in the log as
+well, and is not counted here.
 
 ## Not there yet
 
