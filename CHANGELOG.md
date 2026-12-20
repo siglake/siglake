@@ -643,16 +643,29 @@
   one whose asker has gone has no reply, and an answer cut at its most
   rows is not kept from its asker: what those hold is given back in the
   seconds after, and a question that arrives in those seconds may still be
-  given up for it. Nor is the mark of the reader's whole memory
-  (`--memory-full-mib`) changed: a reader past it gives up what asks for
-  memory until its allocator has handed on what was freed, which may be
-  seconds after the reply to the question that brought it there. On a
-  machine of sixteen processors, a question given up at 30 GiB and one of
+  given up for it. On a machine of sixteen processors, a question
+  given up at 30 GiB and one of
   two seconds asked the moment its reply arrived: the second was given up
   in 16 of 40 before and in none of 40 now, and the first's reply comes
   0.9 s (0.4 to 1.8) later; after a question out of its time or whose
   asker went with over 28 GiB held, in 17 of 80 before and in none of 80
-  now. A question given up for memory is counted so (`_out_of_memory`)
+  now. The same was so at the mark of the reader's whole memory
+  (`--memory-full-mib`), past which a reader gives up what asks for
+  memory: what a failed question held is its allocator's before it is
+  the system's again, and the reader stayed past the mark for seconds
+  after the reply. Now a reader past that mark when a question is to be
+  told that it was given up or failed has its allocator hand back what
+  it holds free first, one asking at a time and no more than once a
+  second, and the reply waits for that within the question's own time.
+  On the same machine, a question given up at a mark of 19.5 GiB and one
+  of two seconds asked the moment its reply arrived: the second was
+  given up by the mark in 9 of 40 before and in none of 40 now, and
+  where the reader was past the mark the first's reply comes 0.4 s (0.3
+  to 0.5) later, 0.6 s (0.4 to 0.7) where 31.5 GiB were handed back. An
+  answer is not held for it: what is asked the moment after an answer
+  that left the reader past the mark may still be given up by it
+  ([what a reader holds](docs/running.md#what-a-reader-holds)).
+  A question given up for memory is counted so (`_out_of_memory`)
   when the reader knows it, also where its asker goes before the reply. In
   1.0.0 and 1.0.1. `/metrics` says what is on its way back and what waited
   for it (`siglake_query_questions_memory_returning_bytes`,

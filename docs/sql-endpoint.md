@@ -457,9 +457,17 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   question whose reading before has not given back what it held when
   that time is over is out of time (504). A question with no time may so
   wait 30 s before it begins again and 30 s more for its reply. Either
-  wait is for what is counted: a reader past the mark of its whole
-  memory may be past it still when the reply is sent, until its
-  allocator has handed on what was freed, and gives up what asks for
+  wait is for what is counted, and what a question gives back is its
+  allocator's before it is the system's again. So a reader that is past
+  the mark of its whole memory (`--memory-full-mib`) when a question is
+  to be told that it was given up or failed has its allocator hand back
+  what it holds free first, and the reply waits for that too, no later
+  than the question's own time: 0.3 to 0.5 s where 18.8 GiB were handed
+  back and 0.4 to 0.7 s where 31.5 GiB were, on a machine of sixteen
+  processors. It is asked one at a time and no more than once a second,
+  so replies that fail together wait for one asking. An answer is not
+  held for it, nor is a question begun again: after those a reader may
+  be past the mark for some seconds still, and gives up what asks for
   memory then ([what a reader holds](running.md#what-a-reader-holds)).
   An answer sent as its rows are read that fails after rows of it were
   sent says so in its last line, which comes that much later. A question
