@@ -2074,8 +2074,14 @@ crash", and that it "can potentially leave stale data exposed in
 recently written files". On a log's disk what is stale is mostly a file
 of a log that was deleted, the table's own or another table's, and a
 start can find whole requests in it and replay them: rows a second time,
-or in a table they were never sent to, with damage said. Nothing in a
-request says which file it was written to. What we measured is ext4 as
+or in a table they were never sent to. Mostly damage is said with that,
+since the stale bytes seldom begin where the file's own end. Not always:
+where the file's own requests end at the end of a block, and the stale
+block after it begins with a request, as the first block of a deleted
+file of a log does, that request is read as the next of the file, the
+server's own writing, and nothing is said. Nothing in a request says
+which file it was written to. Such a mount is unfit either way. What we
+measured is ext4 as
 `mkfs` and `mount` give it, which is `data=ordered`, and XFS: at the
 3,597 points below no start said damage and no table had a row twice or
 one it was not sent, which bytes of another file at a file's end would
@@ -2130,6 +2136,17 @@ that had been acknowledged or have one twice. This is two file systems,
 one record of each, one kernel, and a disk that keeps what it says it has
 flushed.
 
+The starts counted here were made by the program as it stood before its
+last changes to this reading: that a found request which is refused
+takes of its file's room (below), and that a table being closed is not
+taken for open by the look at the tables. The points were not started on
+again after them, and by reading neither changes a start at any of them.
+No start at the 3,597 points said damage, and a request is a found one
+only behind damage that is said, so none was found; a request that was
+not found is read back to the same bytes as before. And a start looks at
+the tables that requests name before it takes a request, when no table
+is open yet and none is being closed.
+
 What a file does not say. A header changed so that its request reaches
 past the file's end begins as a request cut short does: a bit of its
 length, or the one that says a key follows. One bit does that to any
@@ -2140,7 +2157,11 @@ the file kept and counted, the requests found after it replayed, and a
 stop for a server told to stop. What the file still does not say is the
 same change in the last request of a file, or in one after which no
 request is whole: that reads as the request cut short it looks like, a
-torn end, and the request is not replayed and not said. A length of more
+torn end, and the request is not replayed and not said. Nor does it say
+the same change in a request after which requests are whole, where none
+of them is one the start finds by looking ("What the looking misses",
+below): that reads as a torn end too, and those requests, which were
+acknowledged, are left out without a word. A length of more
 than 1 GiB, or of more than this server's `--max-body-mb` and
 `--max-grpc-message-mb` where those are more, is no request a server
 logs, and is damage wherever it stands. A file whose end is gone, with
@@ -2192,9 +2213,20 @@ to: that bound of one request and `--segment-mb` more, decompressed, and
 the rows of two requests. A server never wrote more into a file; bytes
 made for it can hold hundreds of requests that each decompress to the
 most one may, and a start holds a file's requests in memory together.
-The first found request that would pass that, and every found request
-after it in the file, is left out and said, in one line with how many
-they are. Within those bounds a found request is replayed as rows into
+That room bounds what a start decompresses of the found requests of one
+file, and not only what it keeps of them: a found request that is
+decompressed and then refused, for its rows, as too large, or because it
+breaks off, takes of the room what one that is replayed takes. One that
+is refused by what it says of itself, before any of it is decompressed,
+takes nothing. Were it only the replayed ones that took room, bytes made
+for it would have a start decompress hundreds of times that room for one
+file, one request after another, and keep none of it. The first found
+request that would pass the room, and every found request after it in
+the file, is left out and said, in one line with how many they are. That
+has a cost: behind found requests that were decompressed and refused,
+true ones found in the same file are left out sooner than their own
+bytes would have them, said, with the file kept. Within those bounds a
+found request is replayed as rows into
 the table the file is the log of, and the key it bears is remembered as
 any other. A sender can have nothing replayed so into a table that it
 could not have sent there itself; and to have another sender's request
@@ -2207,6 +2239,21 @@ machine cannot refuse: a request that names more than there is does not
 read back, and the start goes on, with that request left out and, where
 a file's found requests come to more together than a file holds, with
 those.
+
+What found requests truly hold is another matter, and the bound on it is
+not small. It is no less than 1 GiB for one request whatever this server
+is told, since the file may have been written by a server told more,
+whose requests this one is to read back. So the found requests of one
+file can hold 1,056 MiB at once at the defaults (1 GiB, and the 32 MiB
+of `--segment-mb`), where the files a server wrote itself hold 288 MiB
+(`--max-decompressed-mb` and `--segment-mb`). That holds only for bytes
+made for it: true requests found behind damage hold what a server took.
+A machine with that much to spare starts as said above. One with less
+is killed for memory at every start that reads such a file. The file is
+under `damaged` by then, whole, and the last line the start printed
+names it and says that the requests found after its damage are read back
+next. A start told `--wal-stop-at-damage` decompresses nothing that was
+found: it says the damage and stops.
 
 What the looking costs is bounded for each file: the bytes summed for
 checksums that do not hold are counted, and past sixteen times the
@@ -2225,17 +2272,46 @@ and 2.7 GiB at 128 MiB, against a bound of 1,088 MiB at 64 MiB and
 three stretches of such bytes at each length, on one core of an arm64
 machine: at 10 MiB between nothing and 1.5 MiB were summed, in 0.02 s;
 at 64 MiB 314 to 462 MiB, in 0.12 to 0.13 s; at 128 MiB the bound was
-used up in all three, after 0.16 to 0.19 s. So a server that takes
-bodies of 10 MiB, the default, does not meet it; one told to take bodies
-of about 100 MiB and more (`--max-body-mb`, `--max-grpc-message-mb`)
-can, where it is killed in the middle of writing such a request: the
-start then says that the file was not looked through to its end and that
-those bytes may be damage, keeps the file, and stops if it was told to
-stop at damage, with no acknowledged row lost. What the looking misses:
-a plain request that begins with a field no export request has, and a
-zstd request that begins with a skippable frame, are read where they
-follow a whole request and are not found after damage. They are then
-part of what is left out, and said so.
+used up in all three, after 0.16 to 0.19 s. So with such bytes a
+server that takes bodies of 10 MiB, the default, does not meet it; one
+told to take bodies of about 100 MiB and more (`--max-body-mb`,
+`--max-grpc-message-mb`) can, where it is killed in the middle of
+writing such a request.
+
+Bytes made for it meet it far sooner. In a request cut short whose
+bytes are what passes for the beginning of a request, over and over,
+each saying a plain request half as long as the whole, every such place
+in its first half costs a checksum over half of it: with a place every
+ten bytes that is the square of its length over forty, summed in vain,
+and in a file that holds little else the bound is used up by 64 KiB of
+them and not by 32 KiB (a test of the program's holds both). The places
+can stand closer than ten bytes, and the bound grows with the file, so
+it is some tens of KiB to a few hundred. A sender can put such bytes
+into a request that is in order otherwise, compressed by itself in a
+way that leaves them as they are, and it takes a kill or a loss of
+power in the middle of writing that request.
+
+The cost is the same in both cases: the start says that the file was not
+looked through to its end and that those bytes may be damage, keeps the
+file, and stops if it was told to stop at damage, with no acknowledged
+row lost.
+
+What the looking misses: a plain request that begins with a field no
+export request has, and a zstd request that begins with a skippable
+frame, are read where they follow a whole request and are not found
+after damage. Behind damage that is said they are part of what is left
+out, and said so. Behind a header whose length a changed bit made reach
+past the file's end it is worse, where every request after that header
+is of these two kinds: none is found, so nothing whole lies after the
+header, the file reads as ending in a request cut short, and nothing is
+said, with those requests acknowledged and left out. That is a loss
+without a word. It takes a changed bit in the length of a request and a
+file whose later requests all begin so, which the requests of no
+exporter we know do; its odds are small, and it is there. What would end
+it is a checksum of the header's own, which the files of the log do not
+have in this form: a header that is whole by its own sum, with a request
+the file does not hold, is a torn end, and one that is not whole is
+damage, whatever lies after it.
 
 The log of a table that requests name is read the same way, at a start
 and where the table's log is read later, because the catalog was away when
@@ -2252,13 +2328,20 @@ left alone for a wait by the look that found it so, and tried again by
 the look that comes after the wait: one second, and twice as long after
 each look that fails for a reason of the table's own, up to half a
 minute. Where the opening failed because the catalog was away or the
-store did not answer, as far as the failure says so, the wait stays one
-second however often it fails: that is what the look is for. The wait
+store did not answer, as far as the failure says so, the wait does not
+grow, however often it fails so: it is one second for a table that has
+not failed for a reason of its own, and for one that has, what those
+failures had brought it to. That is what the look is for. The wait
 is the look's alone, and the look is made only until the server is
 ready: a request that names such a table has it opened at once, whatever
 the look last found. The other tables are opened meanwhile, and the
 server is not ready until that one is, nor while a request is opening a
-table that has rows left in the log.
+table that has rows left in the log, nor while such a table is being
+closed for want of requests, until it is closed: a close that fails
+leaves its last rows in the log. Once the server is ready no look is
+made. A table whose close fails after that has those rows in the log
+until a request names it or the server is started again, and the line
+the server prints of the close says so.
 
 `scripts/log_guard_check.sh` asks both of the program: a second server
 beside a first, a start after a kill, starts on a request cut short at

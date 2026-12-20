@@ -364,10 +364,12 @@
   The keys kept beside the log for a file that is let go of are those of
   the requests that read back, and of no others. The requests found
   after damage are held to what a server takes in one request, and those
-  of one file together to what a server lets a file come to; what would
-  pass that is left out and said. What a request's bytes
-  can and cannot make a start do, what a start cannot tell (a length
-  changed in the last request of a file, and a disk
+  of one file together to what a server lets a file come to, in what a
+  start decompresses of them, refused or replayed, and not only in what
+  it keeps; what would pass that is left out and said. What a request's
+  bytes can and cannot make a start do, what a start cannot tell (a
+  length changed in the last request of a file, or in one behind which
+  the start finds no request by looking, and a disk
   that loses a write it had said was done), what the look for requests
   after damage costs and where a long request cut short can use that up,
   what was measured of a loss
@@ -391,10 +393,11 @@
   to every other table, in the order of their names, and a table that
   could not be opened is left alone before it is tried again, twice as
   long after each look that fails for a reason of the table's own and up
-  to half a minute, and one second however often where the catalog was
-  away or the store did not answer. The server is not ready while one is
-  not open, as before, and no longer says it is while a request is
-  opening a table that has rows left in the log.
+  to half a minute; a look that fails because the catalog was away or the
+  store did not answer does not lengthen the wait. The server is not
+  ready while one is not open, as before, and no longer says it is while
+  a request is opening a table that has rows left in the log, or while
+  such a table is being closed for want of requests.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
