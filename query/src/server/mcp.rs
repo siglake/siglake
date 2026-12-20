@@ -38,7 +38,7 @@ use siglake_client::http::{Client, Fault, Handed, Takes};
 use siglake_client::mcp::{batch_as_written, id_as_written, supported, Limits, Server, LEGACY, MODERN, VERSION_KEY};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{body_within, denied, discard, handle, unanswered, Body, Closing, Cut, Endpoint};
+use super::{body_within, denied, discard, handle, task_ended, unanswered, Body, Closing, Cut, Endpoint};
 
 /// The path the protocol is asked at.
 pub const PATH: &str = "/mcp";
@@ -802,7 +802,18 @@ async fn answered(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Response
         }
     };
     let asker = Asker { closing: parts.extensions.get::<Closing>().cloned().map(|closing| (closing, parts.version >= hyper::Version::HTTP_2)), takes_within: endpoint.limits.taken };
-    messages(endpoint.clone(), headers, authorization, body, asker).await
+    // Answered on the threads questions are answered on, as what it asks
+    // is, and not on the few a request is taken on: an answer is read as
+    // JSON and written as JSON twice over, a few thousandths of a second
+    // of a processor for one of the most bytes a call may ask, and that
+    // many calls at once would have every other request wait to be taken
+    // behind them (measured: one waited 73 ms where it waits a quarter of
+    // one beside the same questions asked at the reader's own address).
+    // Let go of with the request, as a question's work is.
+    match endpoint.begin(messages(endpoint.clone(), headers, authorization, body, asker)).await {
+        Ok(response) => response,
+        Err(err) => task_ended(err),
+    }
 }
 
 /// Answer the messages of a request that is through the door: one, or the
@@ -870,7 +881,7 @@ mod tests {
     use hyper::body::Body as _;
     use siglake::tokens::Tokens;
 
-    use super::super::tests::{endpoint, get, over_the_wire, post, sent, served, under_way};
+    use super::super::tests::{endpoint, every_thread_taken, get, over_the_wire, post, sent, served, under_way};
     use super::super::Limits as Readers;
     use super::*;
     use crate::Engine;
@@ -1837,6 +1848,35 @@ mod tests {
         });
         // Each was a question, and ended as one whose asker went does.
         assert!(says(at, "siglake_query_questions 2") && says(at, "siglake_query_questions_failed 2") && says(at, "siglake_query_mcp_answers_on_their_way 0"), "{}", over_the_wire(at, get("/metrics")));
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_request_is_answered_on_the_threads_questions_are_answered_on() {
+        use std::io::Write;
+        let endpoint = endpoint(Readers::default());
+        let (at, questions) = served(endpoint.clone(), 2);
+        let run = || endpoint.work_run.load(Relaxed);
+        let list = || posted(&[], &legacy("tools/list", json!({})).1);
+        // What asks the reader nothing is work begun on those threads all the same: one piece of it.
+        assert!(over_the_wire(at, list()).starts_with("HTTP/1.1 200"));
+        assert_eq!(run(), 1);
+        // With every one of those threads taken it waits for one,
+        let taken = every_thread_taken(&questions, 2);
+        let mut asker = std::net::TcpStream::connect(at).unwrap();
+        asker.write_all(list().as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(run(), 1);
+        // while the reader takes requests as it did, and turns away at the door what it turns away there.
+        assert!(over_the_wire(at, get("/api/v1/version")).starts_with("HTTP/1.1 200"));
+        assert!(over_the_wire(at, get(PATH)).starts_with("HTTP/1.1 405"));
+        assert_eq!(run(), 1);
+        // Given a thread, it is answered.
+        drop(taken);
+        let mut reply = String::new();
+        asker.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        std::io::Read::read_to_string(&mut asker, &mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200") && run() == 2, "{reply}");
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 

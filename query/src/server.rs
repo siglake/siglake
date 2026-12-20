@@ -1942,7 +1942,7 @@ mod tests {
     /// The threads taken by [`every_thread_taken`], given back when this is
     /// let go of: also by a test that ends early, whose threads would not
     /// end otherwise.
-    struct Taken(Arc<std::sync::atomic::AtomicBool>);
+    pub(super) struct Taken(Arc<std::sync::atomic::AtomicBool>);
 
     impl Drop for Taken {
         fn drop(&mut self) {
@@ -1952,7 +1952,7 @@ mod tests {
 
     /// Every one of `threads` threads taken by work that does not give it
     /// up until what is returned is let go of.
-    fn every_thread_taken(questions: &tokio::runtime::Runtime, threads: usize) -> Taken {
+    pub(super) fn every_thread_taken(questions: &tokio::runtime::Runtime, threads: usize) -> Taken {
         let taken = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let begun = Arc::new(AtomicU64::new(0));
         for _ in 0..threads {
