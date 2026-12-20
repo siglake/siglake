@@ -1077,30 +1077,41 @@ mod tests {
     /// ends: its own merges of old files are ended where they are as it
     /// stops, and what they were sending is given up by tasks begun only
     /// then. Here it is an upload let go of before the compactor begins,
-    /// with a part on its way that never lands: it is given up when the
-    /// wait for its parts has run out, by a clock that stands still while
-    /// anything is at work. The compactor's own work takes none of that
-    /// clock's time, and that is asked first, with the upload let go of
-    /// already: so a command after which the upload has been given up has
-    /// waited for it, on however slow a machine.
+    /// into a store that answers nothing to its giving up, so that nothing
+    /// ends it while the wait lasts. By a clock that stands still while
+    /// anything is at work the compactor's own work takes no time, which
+    /// is asked first, with the upload let go of already; and the command,
+    /// which is that work and the wait, takes the wait's 20 s.
+    ///
+    /// How long it took is asked, and not whether the upload had been
+    /// given up when it was over. A command waits first for the names
+    /// that commits write again, of its whole process, 2 s at the most
+    /// under test: where a test beside this one has such a write put off,
+    /// that wait runs on by this clock and brings a giving up about by
+    /// itself, with no wait for uploads at all.
     #[tokio::test(start_paused = true)]
     async fn a_compactor_that_ends_waits_for_the_uploads_nothing_waits_for() {
         let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///compact-ends".to_string(), pointer: None, again: None };
         Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
-        let (slow, sent) = crate::sink::tests::Sent::over(u64::MAX);
+        let (silent, sent) = crate::sink::tests::Sent::over(u64::MAX);
+        sent.silent.store(true, Relaxed);
         sent.slow_ms.store(3_600_000, Relaxed);
-        let mut upload = crate::sink::Upload::begin(&slow, &slow.key("data/let-go.parquet"), 1024).await.unwrap();
+        let mut upload = crate::sink::Upload::begin(&silent, &silent.key("data/let-go.parquet"), 1024).await.unwrap();
         upload.put(Bytes::from(vec![7u8; 1024]));
         drop(upload);
         // The store is given, and the table's name is for the report.
         let args = Cli::parse_from(["x", "--table", "file:///nowhere/compact-ends", "--name", "c1", "--look-secs", "0.02", "--until-idle-secs", "0", "--upkeep=false"]).args;
-        // The compactor's work by itself: over before the upload is given
-        // up.
+        // The compactor's work by itself.
+        let began = tokio::time::Instant::now();
         compact(store.clone(), &args, Arc::new(Metrics::default())).await.unwrap();
-        assert_eq!(sent.counted(), (1, 0, 0), "the compactor's own work took time by a clock that stands still");
-        // The command is that work again, and then the wait.
+        assert!(began.elapsed() < std::time::Duration::from_secs(1), "the compactor's own work took {:?} by a clock that stands still", began.elapsed());
+        // The command is that work again, and then the waits: the one for
+        // uploads its whole 20 s, and the one before it 2 s at the most.
+        let began = tokio::time::Instant::now();
         compact_command(Some(store), &args, Arc::new(Metrics::default())).await.unwrap();
-        assert_eq!(sent.counted(), (1, 0, 1), "the compactor was over before an upload of its process had been given up");
+        let took = began.elapsed();
+        assert!(took >= std::time::Duration::from_secs(20) && took < std::time::Duration::from_secs(23), "the compactor was over {took:?} on, with an upload of its process still being given up");
+        assert_eq!(sent.counted(), (1, 0, 0));
     }
 
     /// A compactor started on a table nobody writes to, with nothing due,

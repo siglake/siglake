@@ -1457,17 +1457,24 @@ mod tests {
 
     /// The command waits, before it ends, for the uploads of its process
     /// that nothing waits for any more, as each command does. Here it is
-    /// an upload let go of before the command begins, with a part on its
-    /// way that never lands: it is given up when the wait for its parts
-    /// has run out, by a clock that stands still while anything is at
-    /// work. The command's own work takes none of that clock's time, and
-    /// that is asked first, with the upload let go of already: so a
-    /// command after which the upload has been given up has waited for
-    /// it, on however slow a machine.
+    /// an upload let go of before the command begins, into a store that
+    /// answers nothing to its giving up, so that nothing ends it while the
+    /// wait lasts. By a clock that stands still while anything is at work
+    /// the command's own work takes no time, which is asked first, with
+    /// the upload let go of already; and the command, which is that work
+    /// and the wait, takes the wait's 20 s.
+    ///
+    /// How long it took is asked, and not whether the upload had been
+    /// given up when it was over. A command waits first for the names
+    /// that commits write again, of its whole process, 2 s at the most
+    /// under test: where a test beside this one has such a write put off,
+    /// that wait runs on by this clock and brings a giving up about by
+    /// itself, with no wait for uploads at all.
     #[tokio::test(start_paused = true)]
     async fn a_pack_command_that_ends_waits_for_the_uploads_nothing_waits_for() {
         use clap::Parser;
         use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
 
         #[derive(clap::Parser)]
         struct Cli {
@@ -1476,23 +1483,29 @@ mod tests {
         }
         let store = Store { store: std::sync::Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///pack-ends".to_string(), pointer: None, again: None };
         Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
-        let (slow, sent) = crate::sink::tests::Sent::over(u64::MAX);
+        let (silent, sent) = crate::sink::tests::Sent::over(u64::MAX);
+        sent.silent.store(true, Relaxed);
         sent.slow_ms.store(3_600_000, Relaxed);
-        let mut upload = crate::sink::Upload::begin(&slow, &slow.key("index/let-go.ktp"), 1024).await.unwrap();
+        let mut upload = crate::sink::Upload::begin(&silent, &silent.key("index/let-go.ktp"), 1024).await.unwrap();
         upload.put(Bytes::from(vec![7u8; 1024]));
         drop(upload);
         // The store is given, and the table's name is for the report.
         let args = Cli::parse_from(["pack", "--table", "file:///nowhere/pack-ends"]).args;
-        // A table with no file gets no pack, and the command's work fails.
-        // By itself it is over before the upload is given up.
+        // A table with no file gets no pack, and the command's work
+        // fails. By itself:
+        let began = tokio::time::Instant::now();
         let failed = pack_table(store.clone(), &args).await.unwrap_err();
         assert!(format!("{failed:#}").contains("no file of"), "{failed:#}");
-        assert_eq!(sent.counted(), (1, 0, 0), "the command's own work took time by a clock that stands still");
-        // The command is that work again, and then the wait, failed or
-        // not.
+        assert!(began.elapsed() < Duration::from_secs(1), "the command's own work took {:?} by a clock that stands still", began.elapsed());
+        // The command is that work again, and then the waits, failed or
+        // not: the one for uploads its whole 20 s, and the one before it
+        // 2 s at the most.
+        let began = tokio::time::Instant::now();
         let failed = pack_command(store, &args).await.unwrap_err();
+        let took = began.elapsed();
         assert!(format!("{failed:#}").contains("no file of"), "{failed:#}");
-        assert_eq!(sent.counted(), (1, 0, 1), "the command was over before an upload of its process had been given up");
+        assert!(took >= Duration::from_secs(20) && took < Duration::from_secs(23), "the command was over {took:?} on, with an upload of its process still being given up");
+        assert_eq!(sent.counted(), (1, 0, 0));
     }
 
     /// A table of fewer files than a reader would go to a pack for gets
