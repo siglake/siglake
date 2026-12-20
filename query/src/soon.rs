@@ -55,8 +55,8 @@ use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileScanC
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
 use datafusion::logical_expr::Operator;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-use datafusion::physical_expr::utils::{conjunction, split_conjunction};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal};
+use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conjunction};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -88,9 +88,12 @@ impl PhysicalOptimizerRule for KeptSoon {
             // The scans by time under the sort are one question's: their
             // streams are counted together.
             let mut scans = Vec::new();
-            scans_by_time(sort.input(), key, &mut scans);
+            scans_by_time(sort.input(), key, false, &mut scans);
             let mut streams = streams_for_a_few(&scans, kept).into_iter();
             let input = soon(sort.input().clone(), key, first.options.descending, &mut streams)?;
+            // The two walks come to the same scans: a count left over, or
+            // one wanting, is a scan read by streams meant for another.
+            walks_agree(streams.next().is_none(), "more scans by time were counted under a sort than were come to");
             if Arc::ptr_eq(&input, sort.input()) {
                 return Ok(Transformed::no(node));
             }
@@ -105,6 +108,18 @@ impl PhysicalOptimizerRule for KeptSoon {
 
     fn schema_check(&self) -> bool {
         true
+    }
+}
+
+/// The scans by time under a sort are walked twice, to count their streams
+/// together ([`scans_by_time`]) and to give each its count ([`soon`]), and
+/// the two are to come to the same scans in the same order. Where they do
+/// not, a test fails, and a build that checks itself; a release goes on,
+/// and the scan the count did not come to keeps its plan: what is wrong is
+/// then how soon an answer comes and not the answer.
+fn walks_agree(agree: bool, how_not: &str) {
+    if cfg!(any(test, debug_assertions)) {
+        assert!(agree, "{how_not}");
     }
 }
 
@@ -152,35 +167,48 @@ fn key_below(node: &Arc<dyn ExecutionPlan>, key: Option<usize>) -> Option<Option
 }
 
 /// A scan that [`settled`] reads in the order of its row groups' times: the
-/// streams it was planned with, its row groups, and how many rows it says
-/// it gives at the most, where it says.
+/// streams it was planned with, its row groups, how many rows it says it
+/// gives at the most, where it says, and whether its rows are read for
+/// something asked of them that is not their time: a comparison the scan
+/// checks, or a filter over it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ByTime {
     streams: usize,
     row_groups: usize,
     rows: Option<usize>,
+    checked: bool,
 }
 
 /// The scans by time under `node`, in the order [`soon`] comes to them. A
 /// question the table answers by more than one scan has them all here: the
 /// row groups its time range holds whole, the ones the range ends within,
 /// and the ones a file's keys name.
-fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, found: &mut Vec<ByTime>) {
+fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bool, found: &mut Vec<ByTime>) {
     if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
         if let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() {
             let files = row_groups(config);
             if read_by_time(source, key, &files) {
                 let rows = config.statistics().num_rows.get_value().copied();
-                found.push(ByTime { streams: config.file_groups.len(), row_groups: files.len(), rows });
+                found.push(ByTime { streams: config.file_groups.len(), row_groups: files.len(), rows, checked: filtered || asks_of_rows(source) });
             }
         }
         return;
     }
     if let Some(below) = key_below(node, key) {
+        let filtered = filtered || node.is::<FilterExec>();
         for child in node.children() {
-            scans_by_time(child, below, found);
+            scans_by_time(child, below, filtered, found);
         }
     }
+}
+
+/// Whether a scan asks something of its rows besides their time: a
+/// comparison the table's indexes did not answer, which each row is read
+/// for. The sort's own word of what it still wants is not one, whatever
+/// its keys.
+fn asks_of_rows(source: &ParquetSource) -> bool {
+    let Some(asked) = source.filter() else { return false };
+    split_conjunction(&asked).into_iter().any(|part| !part.is::<DynamicFilterPhysicalExpr>() && collect_columns(part).iter().any(|column| !crate::newest::is_a_time(column.name())))
 }
 
 /// The row groups of a table's scan, each given as a file of its own.
@@ -213,7 +241,9 @@ fn settled(scan: &DataSourceExec, key: Option<usize>, latest: bool, streams: &mu
         told = told.with_source(Arc::new(source.with_predicate(asked)));
     }
     if by_time {
-        let streams = streams.next().unwrap_or(config.file_groups.len()).max(1);
+        let counted = streams.next();
+        walks_agree(counted.is_some(), "a scan by time was come to under a sort that was not counted");
+        let streams = counted.unwrap_or(config.file_groups.len()).max(1);
         told = told.with_file_groups(runs(in_order(files, latest), streams));
     }
     Some(Arc::new(scan.clone().with_data_source(Arc::new(told.build()))))
@@ -293,8 +323,10 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
 /// is left, the hundred latest rows that hold a common word lie in the
 /// first few row groups, and those of a rare word in nearly every one.
 ///
-/// What was measured, a later asking with nothing of the data kept, by
-/// 128 streams (a stream for each row group, up to 128) and by 32:
+/// What was measured of rows the table chose by its indexes, a later
+/// asking with nothing of the data kept, by 128 streams (a stream for each
+/// row group, up to 128) and by 32, of the reader before this rule told of
+/// each count:
 ///
 /// * On sixteen processors, 41 row groups, 35 of which reach as late as
 ///   the hundredth row, a rare word in a billion rows: 217 ms by a stream
@@ -303,9 +335,12 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
 ///   billion rows. Of a common word, 525 ms by 128 streams and 379 by 32
 ///   (57 row groups, 272 MiB read and 143), 866 and 393 (150 row groups,
 ///   682 MiB and 138). Of a rare one, 501 ms and 448 (71 row groups, 243
-///   MiB and 167). Of one service's rows, 12,000 in 208 row groups, the
-///   same within what two askings differ by: 0.32 to 0.34 s, and 0.28 to
-///   0.34 (55 MiB and 17).
+///   MiB and 167); asked again, of the reader before the rule and of the
+///   one with it, the same question took 0.44 to 0.49 s and 0.40 to 0.41
+///   (239 to 243 MiB, and 140 to 149), which are the figures the
+///   changelog gives. Of one service's rows, 12,000 in 208 row groups,
+///   the same within what two askings differ by: 0.32 to 0.34 s, and 0.28
+///   to 0.34 (55 MiB and 17).
 /// * Held to eight processors, 16 streams, 32 and a stream each came in
 ///   the same order as on sixteen.
 /// * On 32 processors, the same three tables by 32 streams, 64, 128 and
@@ -317,67 +352,133 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
 ///   the one question a stream each answered sooner. And of a billion
 ///   rows and of fewer, 13 to 41 row groups, no count differed from
 ///   another by more than two askings do.
+/// * On 64 processors, the same three tables by 32 streams, 64 and 128.
+///   Of a common word, 369 to 375 ms, 517 to 557 and 823 to 891 (140 to
+///   156 MiB, 315 to 342 and 719 to 723). Of a rare one, 434 to 537 ms,
+///   433 to 481 and 447 to 476.
 /// * A sort that keeps a hundred thousand rows, on sixteen processors. Of
-///   a word with a comparison beside it that the table cannot answer,
-///   1,908 row groups of a billion rows: 5.6 s by 128 streams and 1.9 s by
-///   32. Of a common word in ten billion rows: 1.31 s and 0.62. Of a rare
-///   word that 50,565 rows hold, in 117 row groups: 410 ms by 128 streams
-///   and 506 by 32. Of one that 100,139 rows hold, in 255 row groups: 846
-///   ms and 1,020.
-/// * A question with two scans, on sixteen processors: the hundred latest
-///   rows since a time inside a file, of a word with a comparison beside
-///   it. Of ten billion rows, 279 row groups: 1.36 s by 128 streams a
-///   scan, 0.51 s by 32 a scan and 0.32 s by 32 between the two (1,155 MiB
-///   read, 339 and 167). Of a billion, 63 row groups: 0.47 s by a stream
-///   for each row group and 0.28 s by 32 between the two (355 MiB and
-///   169).
+///   a common word in ten billion rows: 1.31 s by 128 streams and 0.62 by
+///   32. Of a rare word that 50,565 rows hold, in 117 row groups: 410 ms
+///   by 128 streams and 506 by 32. Of one that 100,139 rows hold, in 255
+///   row groups: 846 ms and 1,020.
 ///
-/// What a stream waits for is the store, and a machine of more processors
-/// or of fewer wants the same streams: so such scans have [`FEW_STREAMS`]
-/// between them, whatever the reader's threads. Three kinds of sort keep
-/// the streams their scans were planned with, which is the plan they had
-/// before there was this rule:
+/// What a stream waits for there is the store, and a machine of more
+/// processors or of fewer wants the same streams: so the scans of rows the
+/// table chose have [`FEW_STREAMS`] between them, whatever the reader's
+/// threads.
+///
+/// A scan that checks its rows is left the streams it was planned with,
+/// and takes no part in the few: one given a comparison the table's
+/// indexes did not answer, which each row is read for, and one under a
+/// filter. Whether the rows that pass lie in its first row groups or in
+/// none of them is not known before they are read, and the two want
+/// opposite counts. By 32 streams, 64 and 128, of the reader before this
+/// rule, the same on sixteen processors as on 64:
+///
+/// * Rows found early: the hundred latest of a common word with a
+///   comparison of the text beside it, in 1,908 row groups of a billion
+///   rows, 0.29 to 0.30 s, 0.44 to 0.47 and 0.77 to 0.85 (180 MiB read,
+///   369 and 750); in 19,692 row groups of ten billion, 0.85 to 1.08 s,
+///   1.05 to 1.09 and 1.39 to 1.63. A hundred thousand of them, of a
+///   billion rows: 1.9 s, 3.4 and 5.6.
+/// * Rows that are not there: a comparison of the text that no row
+///   passes, so that every row group is read. Of a billion rows, 7.7 GiB
+///   in 1,983 row groups: 9.4 to 10.1 s, 6.6 and 6.5 to 6.6. Of ten
+///   billion, 76.6 GiB: 105 to 113 s, 65 and 64, which is the 1,200 MiB a
+///   second the reader holds itself to, and 32 streams do not reach it.
+///   The same of the service's name, a column of few bytes that is one
+///   small request a row group: of a billion rows 3.8 to 3.9 s, 1.1 to
+///   1.2 and 0.6 to 0.9; of ten billion, on sixteen processors, 63 s, 31
+///   and 15.
+/// * Spans with long text, of a word no call holds, 109 GiB in 1,899 row
+///   groups: 94 s by each count on 64 processors, and 102 s by 32 and 101
+///   by 128 on sixteen.
+///
+/// The few would save such a question half a second where its rows are
+/// found early, and near four seconds of a hundred thousand rows; they
+/// would cost it three seconds to 48 where its rows are not there, on
+/// sixteen processors as on 64, and 64 streams in their place would
+/// still cost the service's name of ten billion rows 16 s. A search for
+/// what is rare or not there is an ordinary one, so it is read as it was
+/// before there was this rule.
+///
+/// Of the other scans, two kinds of sort keep the streams they were
+/// planned with, which is the plan they had before there was this rule:
 ///
 /// * One whose scans have no more than half as many row groups again as
 ///   the few. Between 41 row groups and 57 nothing was measured: half as
 ///   many again is a count between the two and no more than that.
-/// * One that keeps as many rows as its scans give at the most, or more:
+/// * One that keeps as many rows as its scans are given to read, or more:
 ///   it keeps every row, so no row group is begun for nothing. That is
-///   the sort of 50,565 rows above. One that keeps all but a few of the
-///   rows is not told from one that keeps a few of them, and is held to
-///   the few streams, as the sort of 100,139 rows was; how many rows a
-///   sort keeps does not say which it is, since the hundred thousand
-///   latest of a common word are still in the first row groups.
-/// * One whose scans were planned with fewer streams than the few.
+///   the sort of 50,565 rows above. What a scan is given is what the
+///   table chose for it, before the scan asks a row its time: every row
+///   of a row group a range ends within is counted. (A scan that checks
+///   its rows keeps its plan whatever the sort keeps.) One that keeps all
+///   but a few of the rows is not told from one that keeps a few of
+///   them, and is held to the few streams, as the sort of 100,139 rows
+///   was; how many rows a sort keeps does not say which it is, since the
+///   hundred thousand latest of a common word are still in the first row
+///   groups.
 ///
 /// The few are for a sort and not for each of its scans: a question that
 /// bounds the time inside a file is answered by two scans, of the row
 /// groups its range holds whole and of those it ends within, and one that
-/// asks for an attribute a file's keys name by a third. Each scan has one
-/// stream and the rest are dealt by their row groups, the stream left
-/// over to the scan furthest from a whole one, and no scan has more than
-/// it was planned with.
+/// asks for an attribute a file's keys name by a third, which checks the
+/// rows those keys name and so keeps its plan. Each scan has one stream
+/// and the rest are dealt by their row groups, the stream left over to
+/// the scan furthest from a whole one. A scan planned with no more than
+/// its share keeps its plan, and what it leaves of the share is dealt
+/// among the others in the same way, so that the few are all had where
+/// the scans were planned with more, and scans planned with no more than
+/// the few between them all keep their plan. As many scans as the few,
+/// and more, have a stream each: a sort over a union of that many selects
+/// is how they come about.
 fn streams_for_a_few(scans: &[ByTime], kept: usize) -> Vec<usize> {
     let planned: Vec<usize> = scans.iter().map(|scan| scan.streams.max(1)).collect();
-    let row_groups: usize = scans.iter().map(|scan| scan.row_groups).sum();
+    // The scans the few are for: those whose rows are not read to be checked.
+    let mut cut: Vec<usize> = (0..scans.len()).filter(|&scan| !scans[scan].checked).collect();
+    let row_groups: usize = cut.iter().map(|&scan| scans[scan].row_groups).sum();
     let rows: Option<usize> = scans.iter().map(|scan| scan.rows).sum();
-    if row_groups <= FEW_STREAMS + FEW_STREAMS / 2 || rows.is_some_and(|rows| rows <= kept) || scans.len() > FEW_STREAMS {
+    if row_groups <= FEW_STREAMS + FEW_STREAMS / 2 || rows.is_some_and(|rows| rows <= kept) {
         return planned;
     }
-    let rest = FEW_STREAMS - scans.len();
-    let shares: Vec<(usize, usize)> = scans.iter().map(|scan| (rest * scan.row_groups / row_groups, rest * scan.row_groups % row_groups)).collect();
-    let mut dealt: Vec<usize> = shares.iter().map(|&(whole, _)| 1 + whole).collect();
-    let over = rest - shares.iter().map(|&(whole, _)| whole).sum::<usize>();
-    let mut furthest: Vec<usize> = (0..scans.len()).collect();
-    furthest.sort_by_key(|&scan| std::cmp::Reverse(shares[scan].1));
-    for scan in furthest.into_iter().take(over) {
-        dealt[scan] += 1;
+    let mut dealt = planned.clone();
+    if cut.len() >= FEW_STREAMS {
+        for scan in cut {
+            dealt[scan] = 1;
+        }
+        return dealt;
     }
-    dealt.into_iter().zip(planned).map(|(dealt, planned)| dealt.min(planned)).collect()
+    // The streams there still are for the scans still to be dealt to.
+    let mut left = FEW_STREAMS;
+    loop {
+        // A stream each, and the rest by their row groups.
+        let rest = left - cut.len();
+        let among = cut.iter().map(|&scan| scans[scan].row_groups).sum::<usize>().max(1);
+        let shares: Vec<(usize, usize)> = cut.iter().map(|&scan| (rest * scans[scan].row_groups / among, rest * scans[scan].row_groups % among)).collect();
+        let mut share: Vec<usize> = shares.iter().map(|&(whole, _)| 1 + whole).collect();
+        let over = rest - shares.iter().map(|&(whole, _)| whole).sum::<usize>();
+        let mut furthest: Vec<usize> = (0..cut.len()).collect();
+        furthest.sort_by_key(|&at| std::cmp::Reverse(shares[at].1));
+        for at in furthest.into_iter().take(over) {
+            share[at] += 1;
+        }
+        // A scan planned with no more than its share keeps its plan, and
+        // what it leaves of the share is dealt among the others.
+        let (kept_whole, still): (Vec<(usize, usize)>, Vec<(usize, usize)>) = cut.iter().copied().zip(share).partition(|&(scan, share)| planned[scan] <= share);
+        if kept_whole.is_empty() {
+            for (scan, share) in still {
+                dealt[scan] = share;
+            }
+            return dealt;
+        }
+        left -= kept_whole.iter().map(|&(scan, _)| planned[scan]).sum::<usize>();
+        cut = still.into_iter().map(|(scan, _)| scan).collect();
+    }
 }
 
 /// The streams of the scans under a sort that keeps a few rows, all of
-/// them together. See [`streams_for_a_few`].
+/// them together that do not check their rows. See [`streams_for_a_few`].
 const FEW_STREAMS: usize = 32;
 
 /// `files`, each a row group, in the order a sort wants them that keeps the
@@ -415,9 +516,11 @@ mod tests {
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::prelude::SessionContext;
     use siglake::batch::Shape;
+    use siglake::iceberg::TableOptions;
+    use siglake::index::Attributes;
     use siglake::parquet_out::ParquetOptions;
 
-    use crate::short::tests::{asked_with, made, noise, put_as, records};
+    use crate::short::tests::{asked_with, made, made_as, noise, put_as, put_with, records, records_at};
     use crate::Options;
 
     /// A directory of a test's own, empty when the test begins and removed
@@ -560,7 +663,7 @@ mod tests {
 
     /// A scan as the rule counts it, that says how many rows it gives.
     fn scan(streams: usize, row_groups: usize, rows: usize) -> ByTime {
-        ByTime { streams, row_groups, rows: Some(rows) }
+        ByTime { streams, row_groups, rows: Some(rows), checked: false }
     }
 
     #[test]
@@ -583,27 +686,54 @@ mod tests {
         assert_eq!(streams_for_a_few(&[scan(117, 117, 50_565)], 50_565), [117]);
         assert_eq!(streams_for_a_few(&[scan(117, 117, 50_565)], 50_564), [32]);
         // A scan that does not say its rows may give any number of them.
-        assert_eq!(streams_for_a_few(&[ByTime { streams: 117, row_groups: 117, rows: None }], usize::MAX), [32]);
-        assert_eq!(streams_for_a_few(&[scan(100, 100, 10), ByTime { streams: 100, row_groups: 100, rows: None }], 1_000), [16, 16]);
+        assert_eq!(streams_for_a_few(&[ByTime { streams: 117, row_groups: 117, rows: None, checked: false }], usize::MAX), [32]);
+        assert_eq!(streams_for_a_few(&[scan(100, 100, 10), ByTime { streams: 100, row_groups: 100, rows: None, checked: false }], 1_000), [16, 16]);
 
         // Two scans of one sort, and three: 32 between them, by their row groups.
         assert_eq!(streams_for_a_few(&[scan(79, 79, 3_950), scan(2, 2, 100)], 5), [30, 2]);
         assert_eq!(streams_for_a_few(&[scan(128, 204, 1_000_000), scan(128, 135, 1_000_000)], 100), [19, 13]);
         assert_eq!(streams_for_a_few(&[scan(128, 1_000, 1_000_000), scan(1, 1, 50), scan(1, 1, 50)], 100), [30, 1, 1]);
         assert_eq!(streams_for_a_few(&[scan(100, 100, 100_000), scan(100, 100, 100_000), scan(100, 100, 100_000)], 100), [11, 11, 10]);
-        // No scan has more than it was planned with, and what it leaves is not dealt again.
-        assert_eq!(streams_for_a_few(&[scan(5, 500, 1_000_000), scan(128, 500, 1_000_000)], 100), [5, 16]);
+        // No scan has more than it was planned with, and what it leaves of its share the others have.
+        assert_eq!(streams_for_a_few(&[scan(5, 500, 1_000_000), scan(128, 500, 1_000_000)], 100), [5, 27]);
+        assert_eq!(streams_for_a_few(&[scan(2, 300, 1_000_000), scan(128, 300, 1_000_000), scan(128, 100, 1_000_000)], 100), [2, 22, 8]);
+        assert_eq!(streams_for_a_few(&[scan(128, 300, 1_000_000), scan(3, 300, 1_000_000), scan(4, 100, 1_000_000)], 100), [25, 3, 4]);
+        // Scans planned with no more than 32 between them keep their plan, and with one more they do not.
+        assert_eq!(streams_for_a_few(&[scan(5, 5, 1_000_000), scan(20, 500, 1_000_000)], 100), [5, 20]);
+        assert_eq!(streams_for_a_few(&[scan(12, 500, 1_000_000), scan(20, 500, 1_000_000)], 100), [12, 20]);
+        assert_eq!(streams_for_a_few(&[scan(13, 500, 1_000_000), scan(20, 500, 1_000_000)], 100), [13, 19]);
+        // As many scans as 32 and more have a stream each; fewer have one each and the rest by their row groups.
+        assert_eq!(streams_for_a_few(&[scan(4, 10, 1_000_000); 33], 100), [1; 33]);
+        assert_eq!(streams_for_a_few(&[scan(4, 10, 1_000_000); 32], 100), [1; 32]);
+        assert_eq!(streams_for_a_few(&[scan(4, 10, 1_000_000); 31], 100).iter().sum::<usize>(), 32);
+        assert_eq!(streams_for_a_few(&[scan(1, 1, 1_000_000); 49], 100), [1; 49]);
+        assert_eq!(streams_for_a_few(&[scan(2, 1, 1_000_000); 40], 100), [2; 40]);
+        // A scan whose rows are read to be checked keeps its plan, whatever its row groups and whatever
+        // the sort keeps short of every row; and the scans beside it have the 32 between them.
+        let checked = |streams, row_groups| ByTime { checked: true, ..scan(streams, row_groups, 1_000_000) };
+        assert_eq!(streams_for_a_few(&[checked(128, 1_000)], 100), [128]);
+        assert_eq!(streams_for_a_few(&[checked(128, 1_000)], 999_999), [128]);
+        assert_eq!(streams_for_a_few(&[checked(128, 1_000), checked(100, 100)], 100), [128, 100]);
+        assert_eq!(streams_for_a_few(&[scan(128, 1_000, 1_000_000), checked(128, 3_000)], 100), [32, 128]);
+        assert_eq!(streams_for_a_few(&[scan(79, 79, 3_950), scan(2, 2, 100), checked(60, 60)], 5), [30, 2, 60]);
+        assert_eq!(streams_for_a_few(&[checked(60, 60), scan(128, 204, 1_000_000), checked(1, 1), scan(128, 135, 1_000_000)], 100), [60, 19, 1, 13]);
+        assert_eq!(streams_for_a_few(&[scan(48, 48, 1_000_000), checked(128, 1_000)], 100), [48, 128]);
+        assert_eq!(streams_for_a_few(&[scan(49, 49, 1_000_000), checked(128, 1_000)], 100), [32, 128]);
         // Their row groups are counted together: 30 and 30 are more than half as many again as 32,
         // 24 and 24 are not; and so are their rows.
         assert_eq!(streams_for_a_few(&[scan(30, 30, 1_000_000), scan(30, 30, 1_000_000)], 100), [16, 16]);
         assert_eq!(streams_for_a_few(&[scan(24, 24, 1_000_000), scan(24, 24, 1_000_000)], 100), [24, 24]);
         assert_eq!(streams_for_a_few(&[scan(60, 60, 600), scan(40, 40, 400)], 1_000), [60, 40]);
         assert_eq!(streams_for_a_few(&[scan(60, 60, 600), scan(40, 40, 401)], 1_000), [19, 13]);
-        // Whatever is dealt, it is 32 where every scan was planned with its share or more.
+        // Whatever is dealt, it is 32 where the scans were planned with more between them, and no scan
+        // has more than its plan or less than one.
         for (first, second, third) in [(1, 1, 98), (1, 50, 50), (33, 33, 34), (7, 500, 2_000), (90, 5, 5)] {
-            let dealt = streams_for_a_few(&[scan(128, first, 1_000_000), scan(128, second, 1_000_000), scan(128, third, 1_000_000)], 100);
-            assert_eq!(dealt.iter().sum::<usize>(), 32, "{first}, {second} and {third} row groups: {dealt:?}");
-            assert!(dealt.iter().all(|&streams| streams >= 1), "{dealt:?}");
+            for plans in [[128, 128, 128], [1, 128, 128], [3, 40, 2], [128, 2, 9], [11, 11, 11]] {
+                let scans = [scan(plans[0], first, 1_000_000), scan(plans[1], second, 1_000_000), scan(plans[2], third, 1_000_000)];
+                let dealt = streams_for_a_few(&scans, 100);
+                assert_eq!(dealt.iter().sum::<usize>(), 32, "{first}, {second} and {third} row groups planned with {plans:?}: {dealt:?}");
+                assert!(dealt.iter().zip(plans).all(|(&streams, planned)| (1..=planned).contains(&streams)), "{plans:?}: {dealt:?}");
+            }
         }
     }
 
@@ -621,12 +751,13 @@ mod tests {
     }
 
     /// A file of 256 row groups, and a scan told to read it by as many
-    /// streams. Every stream begins a row group before the sort has said
-    /// anything: with a stream a row group the whole file was read for the
-    /// five latest rows, which the last row group holds. The plan has 32
-    /// streams, and under half the file is read. And it has 32 whatever
-    /// threads the reader has, which are not the machine's processors
-    /// where it was told another count.
+    /// streams, by a reader that leaves every row group to the sort (the
+    /// table leaves none out). Every stream begins a row group before the
+    /// sort has said anything: with a stream a row group the whole file was
+    /// read for the five latest rows, which the last row group holds. The
+    /// plan has 32 streams, and under half the file is read. It has 32
+    /// whatever threads the reader has. And a scan that checks each row it
+    /// reads has the streams it was told of.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_latest_rows_are_not_looked_for_by_a_stream_for_every_row_group() {
         const ROW_GROUPS: usize = 256;
@@ -634,71 +765,68 @@ mod tests {
         let dir = Scratch::new("streams");
         let (at, store, mut table) = made(&dir.0, "logs").await;
         put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
-        let options = Options { scan_partitions: ROW_GROUPS, ..Options::default() };
-        let chosen = |row: &usize| noise(*row, 2_400).contains("abc");
+        let options = Options { scan_partitions: ROW_GROUPS, target_partitions: 16, newest_first: false, ..Options::default() };
         let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
         let holds = "log_attributes['prompt'] like '%abc%'";
 
+        // The long text of every row.
         let (_, every) = asked_with(&at, "logs", &format!("select count(*) as n from logs where {holds}"), &options).await;
         let every = every["bytes"].as_u64().unwrap();
-        let latest: Vec<i64> = (0..ROWS).rev().filter(chosen).take(5).map(time).collect();
-        assert!(latest[4] > time(ROWS - 50), "the five latest are in the last row group");
-        let sql = format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc limit 5");
-        let (found, took) = asked_with(&at, "logs", &sql, &options).await;
-        let found: Vec<i64> = serde_json::from_str::<serde_json::Value>(&found).unwrap().as_array().unwrap().iter().map(|row| row["timestamp_ns"].as_i64().unwrap()).collect();
-        assert_eq!(found, latest);
+        let sql = "select timestamp_ns, log_attributes['prompt'] as prompt from logs order by timestamp_ns desc limit 5";
+        let (found, took) = asked_with(&at, "logs", sql, &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), (ROWS - 5..ROWS).rev().map(time).collect::<Vec<i64>>());
         let bytes = took["bytes"].as_u64().unwrap();
         assert!(bytes * 2 < every, "{bytes} bytes read by {ROW_GROUPS} streams told of, {every} for every row");
         for threads in [1, 8, 16, 40, 64] {
-            let plan = planned(&at, &sql, &Options { target_partitions: threads, ..options.clone() }).await;
+            let plan = planned(&at, sql, &Options { target_partitions: threads, ..options.clone() }).await;
             assert_eq!(streams_of(&plan), [32], "{threads} threads: {plan}");
         }
+        // A scan that checks the letters of each row it reads: the streams it was told of, whatever the threads.
+        for threads in [1, 16, 64] {
+            let sql = format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc limit 5");
+            let plan = planned(&at, &sql, &Options { target_partitions: threads, ..options.clone() }).await;
+            assert_eq!(streams_of(&plan), [ROW_GROUPS], "{threads} threads: {plan}");
+        }
         // Under a sort that keeps every row, and under none, the streams the scan was told of.
-        for sql in [format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc"), format!("select timestamp_ns from logs where {holds}")] {
-            let plan = planned(&at, &sql, &options).await;
+        for sql in ["select timestamp_ns from logs order by timestamp_ns desc", "select timestamp_ns from logs"] {
+            let plan = planned(&at, sql, &options).await;
             assert_eq!(streams_of(&plan), [ROW_GROUPS], "{sql}: {plan}");
         }
     }
 
-    /// The streams of a scan, as its plan says them, by its row groups.
-    /// Under a sort that keeps the five latest rows or the five earliest:
-    /// a stream for each of 48 row groups, and 32 for 49. And the five rows
-    /// are the same by either count of streams.
+    /// The streams of a scan, as its plan says them, by its row groups, by
+    /// a reader that leaves every row group to the sort. Under a sort that
+    /// keeps the five latest rows or the five earliest: a stream for each
+    /// of 48 row groups, and 32 for 49. And the five rows are the same by
+    /// either count of streams.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_scan_for_a_few_rows_has_a_stream_for_each_of_few_more_row_groups() {
-        let chosen = |row: &usize| noise(*row, 2_400).contains("abc");
         let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
-        let holds = "log_attributes['prompt'] like '%abc%'";
         for (row_groups, streams) in [(48, 48), (49, 32)] {
             let rows = 50 * row_groups;
             let dir = Scratch::new(&format!("few-more-{row_groups}"));
             let (at, store, mut table) = made(&dir.0, "logs").await;
             put_as(&store, &mut table, "f0", &records(0, rows, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
-            let options = Options { scan_partitions: 128, ..Options::default() };
+            let options = Options { scan_partitions: 128, target_partitions: 16, newest_first: false, ..Options::default() };
             for order in ["desc", "asc"] {
-                let sql = format!("select timestamp_ns from logs where {holds} order by timestamp_ns {order} limit 5");
+                let sql = format!("select timestamp_ns from logs order by timestamp_ns {order} limit 5");
                 let plan = planned(&at, &sql, &options).await;
                 assert_eq!(streams_of(&plan), [streams], "{row_groups} row groups, {order}: {plan}");
-                let mut wanted: Vec<i64> = (0..rows).filter(chosen).map(time).collect();
-                if order == "desc" {
-                    wanted.reverse();
-                }
-                wanted.truncate(5);
+                let wanted: Vec<i64> = if order == "desc" { (rows - 5..rows).rev().map(time).collect() } else { (0..5).map(time).collect() };
                 let (found, _) = asked_with(&at, "logs", &sql, &options).await;
-                let found: Vec<i64> = serde_json::from_str::<serde_json::Value>(&found).unwrap().as_array().unwrap().iter().map(|row| row["timestamp_ns"].as_i64().unwrap()).collect();
-                assert_eq!(found, wanted, "{sql}");
+                assert_eq!(column(&found, "timestamp_ns"), wanted, "{sql}");
             }
             // Told of fewer streams than 32, a scan has those under any sort.
-            let options = Options { scan_partitions: 5, ..Options::default() };
-            for sql in [format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc limit 5"), format!("select timestamp_ns from logs where {holds}")] {
-                let plan = planned(&at, &sql, &options).await;
+            let options = Options { scan_partitions: 5, newest_first: false, ..Options::default() };
+            for sql in ["select timestamp_ns from logs order by timestamp_ns desc limit 5", "select timestamp_ns from logs"] {
+                let plan = planned(&at, sql, &options).await;
                 assert_eq!(streams_of(&plan), [5], "{sql}: {plan}");
             }
         }
     }
 
     /// A file of a hundred row groups, of fifty rows each, by a reader told
-    /// of 128 streams.
+    /// of 128 streams that leaves every row group to the sort.
     ///
     /// A question that bounds the time inside row groups is answered by
     /// two scans, of the 79 row groups its range holds whole and of the
@@ -706,43 +834,170 @@ mod tests {
     /// where a stream for each row group was 79 and 2. The answer is the
     /// same rows.
     ///
-    /// And a sort that keeps as many rows as the scan gives, all 5,000 of
-    /// them, reads every row group whatever it is told: it has the streams
-    /// it was planned with, and one that keeps a row fewer has 32.
+    /// A sort that keeps as many rows as the scan is given to read, all
+    /// 5,000 of them, reads every row group whatever it is told: it has
+    /// the streams it was planned with, and one that keeps a row fewer has
+    /// 32.
+    ///
+    /// And a scan that checks each row it reads keeps its plan, whatever
+    /// the sort keeps: how many of the rows it is given pass, and where
+    /// they lie, is not known before they are read.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_scans_of_one_sort_share_the_few_streams_and_a_sort_that_keeps_every_row_has_its_own() {
         const ROWS: usize = 5_000;
         let dir = Scratch::new("shared");
         let (at, store, mut table) = made(&dir.0, "logs").await;
         put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
-        let options = Options { scan_partitions: 128, ..Options::default() };
-        let chosen = |row: &usize| noise(*row, 2_400).contains("abc");
+        let options = Options { scan_partitions: 128, target_partitions: 16, newest_first: false, ..Options::default() };
         let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
-        let holds = "log_attributes['prompt'] like '%abc%'";
 
         // From within the eleventh row group to within the ninety-first.
-        let (from, to) = (time(525) + 500, time(4_525) + 500);
+        let within = format!("timestamp_ns >= {} and timestamp_ns < {}", time(525) + 500, time(4_525) + 500);
         for order in ["desc", "asc"] {
-            let sql = format!("select timestamp_ns from logs where {holds} and timestamp_ns >= {from} and timestamp_ns < {to} order by timestamp_ns {order} limit 5");
+            let sql = format!("select timestamp_ns from logs where {within} order by timestamp_ns {order} limit 5");
             let plan = planned(&at, &sql, &options).await;
             assert_eq!(streams_of(&plan), [30, 2], "{order}: {plan}");
-            let mut wanted: Vec<i64> = (526..4_526).filter(chosen).map(time).collect();
+            let wanted: Vec<i64> = if order == "desc" { (4_521..4_526).rev().map(time).collect() } else { (526..531).map(time).collect() };
+            let (found, _) = asked_with(&at, "logs", &sql, &options).await;
+            assert_eq!(column(&found, "timestamp_ns"), wanted, "{sql}");
+        }
+        // Under no sort that keeps a few rows, the streams of each scan as it was planned.
+        let plan = planned(&at, &format!("select timestamp_ns from logs where {within}"), &options).await;
+        assert_eq!(streams_of(&plan), [79, 2], "{plan}");
+
+        for (kept, streams) in [(ROWS + 1, 100), (ROWS, 100), (ROWS - 1, 32), (100, 32)] {
+            let plan = planned(&at, &format!("select timestamp_ns from logs order by timestamp_ns desc limit {kept}"), &options).await;
+            assert_eq!(streams_of(&plan), [streams], "a sort that keeps {kept} rows of {ROWS}: {plan}");
+        }
+
+        // Nearly half the rows have the letters in their long text, which only reading it tells.
+        let holds = "log_attributes['prompt'] like '%abc%'";
+        for kept in [5, 2_000, ROWS - 1, ROWS] {
+            let plan = planned(&at, &format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc limit {kept}"), &options).await;
+            assert_eq!(streams_of(&plan), [100], "a sort that keeps {kept} of the rows a check passes: {plan}");
+        }
+        let plan = planned(&at, &format!("select timestamp_ns from logs where {holds} and {within} order by timestamp_ns desc limit 5"), &options).await;
+        assert_eq!(streams_of(&plan), [79, 2], "{plan}");
+    }
+
+    /// Rows the table chose by its indexes, or every row, are not read to
+    /// be checked: their scan has 32 streams whatever the reader's
+    /// threads, and one under a filter that reads each row has the streams
+    /// it was planned with. A hundred row groups
+    /// that each span the same fifty seconds, so that none ends before the
+    /// five latest rows of another and the table leaves none out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_the_table_chose_are_read_by_32_streams_whatever_the_threads() {
+        let dir = Scratch::new("unchecked");
+        let (at, store, mut table) = made(&dir.0, "logs").await;
+        let rows = records_at(0, 5_000, "prompt", |row| 1_700_000_000_000_000_000 + (row % 50) as i64 * 1_000_000_000);
+        put_as(&store, &mut table, "f0", &rows, Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        for threads in [1, 16, 40, 64] {
+            let options = Options { scan_partitions: 128, target_partitions: threads, ..Options::default() };
+            for sql in ["select timestamp_ns from logs order by timestamp_ns desc limit 5", "select timestamp_ns from logs where word_terms(body, 'answered') order by timestamp_ns desc limit 5"] {
+                let plan = planned(&at, sql, &options).await;
+                assert_eq!(streams_of(&plan), [32], "{threads} threads, {sql}: {plan}");
+            }
+            // And with a filter over the scan that reads each row, the streams it was planned with.
+            let plan = planned(&at, "select timestamp_ns from logs where length(body) > 0 order by timestamp_ns desc limit 5", &options).await;
+            assert_eq!(streams_of(&plan), [100], "{threads} threads: {plan}");
+        }
+    }
+
+    /// The times of an answer's rows under `name`, in their order.
+    fn column(rows: &str, name: &str) -> Vec<i64> {
+        serde_json::from_str::<serde_json::Value>(rows).unwrap().as_array().unwrap().iter().map(|row| row[name].as_i64().unwrap()).collect()
+    }
+
+    /// A sort over a union of selects has the scan of each under it, by a
+    /// reader that leaves every row group to the sort. Each here is of two
+    /// row groups and planned with two streams. Up to 24 of
+    /// them are of 48 row groups and keep their plan; 25 share the 32
+    /// streams, a stream each and the seven over to the first seven; and
+    /// 32 of them and 33 have a stream each, where 33 kept two each.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn as_many_scans_under_one_sort_as_there_are_streams_have_one_each() {
+        let dir = Scratch::new("many-scans");
+        let (at, store, mut table) = made(&dir.0, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, 100, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: 128, target_partitions: 16, newest_first: false, ..Options::default() };
+        let united = |selects: usize| format!("select timestamp_ns from ({}) order by timestamp_ns desc limit 5", vec!["select timestamp_ns from logs"; selects].join(" union all "));
+        let seven_over: Vec<usize> = [vec![2; 7], vec![1; 18]].concat();
+        for (selects, streams) in [(24, vec![2; 24]), (25, seven_over), (32, vec![1; 32]), (33, vec![1; 33])] {
+            let plan = planned(&at, &united(selects), &options).await;
+            assert_eq!(streams_of(&plan), streams, "{selects} selects: {plan}");
+        }
+        // Under no sort that keeps a few rows, each as it was planned.
+        let plan = planned(&at, &vec!["select timestamp_ns from logs"; 33].join(" union all "), &options).await;
+        assert_eq!(streams_of(&plan), vec![2; 33], "{plan}");
+        // And the rows are the same: the latest row, from each of five selects.
+        let (rows, _) = asked_with(&at, "logs", &united(33), &options).await;
+        assert_eq!(column(&rows, "timestamp_ns"), [1_700_000_000_000_000_000 + 99 * 1_000_000_000i64; 5]);
+    }
+
+    /// A question the table answers by three scans: the model's rows
+    /// since a time inside one row group and before a time inside another,
+    /// of a file whose index lists them, are the 79 row groups the range
+    /// holds whole and the two it ends within; and a second file, where
+    /// too few rows hold the model for it to be listed, is read by the rows
+    /// its keys name. Those rows are read to be checked, and their scan
+    /// keeps the one stream it was planned with; the other two have the 32
+    /// between them, 30 and two, where they were planned with 79 and two.
+    /// And the rows are the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn three_scans_of_one_sort_share_the_few_streams() {
+        const ROWS: usize = 5_000;
+        let dir = Scratch::new("three-scans");
+        let (at, store, mut table) = made_as(&dir.0, "logs", TableOptions { fields: true, attributes: Attributes::All, ..TableOptions::default() }).await;
+        let set = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,attributes";
+        let how = ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() };
+        put_with(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &how, set).await;
+        // Thirty rows of the same times as thirty of the first file's: ten hold the model.
+        put_with(&store, &mut table, "f1", &records(600, 30, "prompt"), Shape::Otel, true, &how, set).await;
+        let options = Options { scan_partitions: 128, target_partitions: 16, newest_first: false, ..Options::default() };
+        let chosen = |row: &usize| row % 3 == 1;
+        let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        let (from, to) = (time(525) + 500, time(4_525) + 500);
+        let asked = format!("select timestamp_ns from logs where log_attributes['model'] = 'm1' and timestamp_ns >= {from} and timestamp_ns < {to}");
+        let plan = planned(&at, &asked, &options).await;
+        assert_eq!(streams_of(&plan), [79, 2, 1], "{plan}");
+        for order in ["desc", "asc"] {
+            let sql = format!("{asked} order by timestamp_ns {order} limit 5");
+            let plan = planned(&at, &sql, &options).await;
+            assert_eq!(streams_of(&plan), [30, 2, 1], "{order}: {plan}");
+            let mut wanted: Vec<i64> = (526..4_526).chain(600..630).filter(chosen).map(time).collect();
+            wanted.sort();
             if order == "desc" {
                 wanted.reverse();
             }
             wanted.truncate(5);
-            let (found, _) = asked_with(&at, "logs", &sql, &options).await;
-            let found: Vec<i64> = serde_json::from_str::<serde_json::Value>(&found).unwrap().as_array().unwrap().iter().map(|row| row["timestamp_ns"].as_i64().unwrap()).collect();
-            assert_eq!(found, wanted, "{sql}");
+            let (rows, _) = asked_with(&at, "logs", &sql, &options).await;
+            assert_eq!(column(&rows, "timestamp_ns"), wanted, "{sql}");
         }
-        // Under no sort that keeps a few rows, the streams of each scan as it was planned.
-        let plan = planned(&at, &format!("select timestamp_ns from logs where {holds} and timestamp_ns >= {from} and timestamp_ns < {to}"), &options).await;
-        assert_eq!(streams_of(&plan), [79, 2], "{plan}");
+    }
 
-        for (kept, streams) in [(ROWS + 1, 100), (ROWS, 100), (ROWS - 1, 32), (100, 32)] {
-            let plan = planned(&at, &format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc limit {kept}"), &options).await;
-            assert_eq!(streams_of(&plan), [streams], "a sort that keeps {kept} rows of {ROWS}: {plan}");
-        }
+    /// Three selects under one sort, the second of which gives another
+    /// column where the others give the table's time: its scan is not one
+    /// the sort reads by time, and it keeps the 60 streams it was planned
+    /// with, between two that have the 32 between them. Each is come to
+    /// with its own count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_that_is_not_by_time_is_passed_over_between_two_that_are() {
+        const ROWS: usize = 3_000;
+        let dir = Scratch::new("between");
+        let (at, store, mut table) = made(&dir.0, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: 128, target_partitions: 16, newest_first: false, ..Options::default() };
+        let by = |column: &str| format!("select {column} as at from logs");
+        let united = format!("{} union all {} union all {}", by("timestamp_ns"), by("observed_timestamp_ns"), by("timestamp_ns"));
+        let plan = planned(&at, &format!("select at from ({united}) order by at desc limit 5"), &options).await;
+        assert_eq!(streams_of(&plan), [16, 60, 16], "{plan}");
+        let plan = planned(&at, &united, &options).await;
+        assert_eq!(streams_of(&plan), [60, 60, 60], "{plan}");
+        // The latest rows, from the two selects that give their times.
+        let latest: Vec<i64> = (0..ROWS).rev().take(3).map(|row| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000).collect();
+        let (rows, _) = asked_with(&at, "logs", &format!("select at from ({united}) order by at desc limit 5"), &options).await;
+        assert_eq!(column(&rows, "at"), [latest[0], latest[0], latest[1], latest[1], latest[2]]);
     }
 
     /// A comparison of time is answered by the times of row groups that lie

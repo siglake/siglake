@@ -493,11 +493,17 @@ pub(crate) mod tests {
     /// ([`crate::store::READ_BYTES`]), and nothing could be told from the
     /// bytes it read.
     pub(crate) fn records(first: usize, rows: usize, long: &str) -> RecordBatch {
+        records_at(first, rows, long, |i| 1_700_000_000_000_000_000 + i as i64 * 1_000_000_000)
+    }
+
+    /// The same rows, each at the time `at` gives its number, in
+    /// nanoseconds.
+    pub(crate) fn records_at(first: usize, rows: usize, long: &str, at: impl Fn(usize) -> i64) -> RecordBatch {
         const LONG: usize = 2_400;
         let mut b = LogBatchBuilder::new();
         for i in first..first + rows {
             b.log_typed.end_row();
-            b.push_timestamp(1_700_000_000_000_000_000 + i as i64 * 1_000_000_000);
+            b.push_timestamp(at(i));
             b.observed_ns.push(0);
             b.trace_id.push(&[(i % 250) as u8 + 1; 16]);
             b.span_id.push(&[]);
@@ -532,10 +538,15 @@ pub(crate) mod tests {
 
     /// The same, of spans or data points or log records.
     async fn made_of(dir: &std::path::Path, name: &str, shape: Shape) -> (String, Store, Table) {
+        made_as(dir, name, TableOptions { shape, ..TableOptions::default() }).await
+    }
+
+    /// A table as `options` say, new in `dir`.
+    pub(crate) async fn made_as(dir: &std::path::Path, name: &str, options: TableOptions) -> (String, Store, Table) {
         let location = format!("file://{}", dir.join(name).display());
         let spec: SinkSpec = location.parse().unwrap();
         let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
-        let table = Table::open_or_create(store.clone(), TableOptions { shape, ..TableOptions::default() }).await.unwrap();
+        let table = Table::open_or_create(store.clone(), options).await.unwrap();
         (location, store, table)
     }
 
@@ -553,7 +564,13 @@ pub(crate) mod tests {
 
     /// The same, in the row groups and pages `how` says.
     pub(crate) async fn put_as(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, shape: Shape, copies: bool, how: &ParquetOptions) {
-        let set: IndexSet = "time-buckets,group-counts,seg3,positions,fields,minutes".parse().unwrap();
+        put_with(store, table, name, rows, shape, copies, how, "time-buckets,group-counts,seg3,positions,fields,minutes").await
+    }
+
+    /// The same, with the index `set` names beside it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn put_with(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, shape: Shape, copies: bool, how: &ParquetOptions, set: &str) {
+        let set: IndexSet = set.parse().unwrap();
         let built = siglake::index::build(rows, shape, &set, how.row_group_rows, &mut Scratch::default()).unwrap();
         let props = writer_properties(how, shape).unwrap();
         let file = encode_as(rows, &props, 0, built.footer, copies).unwrap();
