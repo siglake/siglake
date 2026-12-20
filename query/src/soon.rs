@@ -161,7 +161,8 @@ fn settled(scan: &DataSourceExec, key: Option<usize>, latest: bool) -> Option<Ar
     }
     if by_time {
         let processors = std::thread::available_parallelism().map_or(8, |n| n.get());
-        told = told.with_file_groups(runs(in_order(files, latest), streams_for_a_few(config.file_groups.len(), processors)));
+        let streams = streams_for_a_few(config.file_groups.len(), files.len(), processors);
+        told = told.with_file_groups(runs(in_order(files, latest), streams));
     }
     Some(Arc::new(scan.clone().with_data_source(Arc::new(told.build()))))
 }
@@ -229,16 +230,49 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
 }
 
 /// How many streams read a scan under a sort that keeps a few rows by the
-/// table's time, of the `streams` the scan has on a machine of `processors`.
+/// table's time: of the `streams` the scan was planned with, for its
+/// `row_groups`, on a machine of `processors`.
 ///
 /// Every stream begins a row group before the sort has said anything, and
-/// what they begin is read whole: with 128 streams and room for them all
-/// that was 195 row groups of long text for twenty rows that the first few
-/// held. Two streams a processor are as many as read a table at the rate
-/// the processors decode it, so such a scan has no more.
-fn streams_for_a_few(streams: usize, processors: usize) -> usize {
-    streams.min(2 * processors.max(1)).max(1)
+/// what is begun is read as it was chosen. A row group begun for nothing
+/// is bytes and requests the answer waits behind, and one that has to be
+/// read and waits for a stream is a round of reads more. Which of the two
+/// a row group is, the plan does not know. The table has by then left out
+/// what the times of files, of row groups and of pages rule out; of what
+/// is left, the hundred latest rows that hold a common word lie in the
+/// first few row groups, and those of a rare word in nearly every one.
+///
+/// What was measured, a later asking on sixteen processors with nothing of
+/// the data kept, by 128 streams (a stream for each row group, up to 128)
+/// and by 32:
+///
+/// * 41 row groups, 35 of which reach as late as the hundredth row, a
+///   rare word in a billion rows: 217 ms by a stream each, 253 ms by 32
+///   streams, 321 ms by 16.
+/// * 57 row groups and more, as far as 209, of three tables of ten billion
+///   rows: 32 streams were the faster for every question asked, of a common
+///   word (525 ms to 379 of 57 row groups, 866 to 393 of 150) and of a
+///   rare one (501 to 448 of 71), and read a half to a fifth of the bytes.
+/// * Held to eight processors, 16 streams, 32 and a stream each came in
+///   the same order as on sixteen: what a stream waits for is the store,
+///   and a machine of fewer processors wants no fewer streams.
+///
+/// So such a scan has [`FEW_STREAMS`], or two a processor where that is
+/// more: nothing was measured on more than sixteen processors, and there
+/// it is the two a processor that read a table as fast as its processors
+/// decode it. And a scan of no more than half as many row groups again
+/// has the streams it was planned with, which is the plan it had before
+/// there was this rule. Between 41 row groups and 57 nothing was measured:
+/// half as many again is a count between the two and no more than that.
+fn streams_for_a_few(streams: usize, row_groups: usize, processors: usize) -> usize {
+    let few = FEW_STREAMS.max(2 * processors);
+    let wanted = if row_groups <= few + few / 2 { streams } else { streams.min(few) };
+    wanted.max(1)
 }
+
+/// The streams of a scan under a sort that keeps a few rows, on a machine
+/// of sixteen processors or fewer. See [`streams_for_a_few`].
+const FEW_STREAMS: usize = 32;
 
 /// `files`, each a row group, in the order a sort wants them that keeps the
 /// rows with the latest times, or the earliest: the row group that reaches
@@ -403,25 +437,53 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_for_a_few_rows_has_two_streams_a_processor_at_the_most() {
-        assert_eq!(streams_for_a_few(128, 16), 32);
-        assert_eq!(streams_for_a_few(32, 16), 32);
+    fn a_scan_for_a_few_rows_has_few_streams_unless_its_row_groups_are_few_more() {
+        // Thirty-two, or two a processor where that is more.
+        assert_eq!(streams_for_a_few(128, 1_000, 16), 32);
+        assert_eq!(streams_for_a_few(128, 1_000, 8), 32);
+        assert_eq!(streams_for_a_few(128, 1_000, 1), 32);
+        assert_eq!(streams_for_a_few(128, 1_000, 24), 48);
+        // Half as many row groups again keep the streams of the plan, and one more do not.
+        assert_eq!(streams_for_a_few(41, 41, 16), 41);
+        assert_eq!(streams_for_a_few(48, 48, 16), 48);
+        assert_eq!(streams_for_a_few(49, 49, 16), 32);
+        assert_eq!((streams_for_a_few(72, 72, 24), streams_for_a_few(73, 73, 24)), (72, 48));
         // A scan with fewer streams keeps them, and one is the least.
-        assert_eq!(streams_for_a_few(3, 16), 3);
-        assert_eq!(streams_for_a_few(128, 1), 2);
-        assert_eq!((streams_for_a_few(128, 0), streams_for_a_few(0, 16)), (2, 1));
+        assert_eq!(streams_for_a_few(3, 1_000, 16), 3);
+        assert_eq!(streams_for_a_few(3, 41, 16), 3);
+        assert_eq!((streams_for_a_few(128, 1_000, 0), streams_for_a_few(0, 16, 16), streams_for_a_few(0, 1_000, 16)), (32, 1, 1));
+        // Of half as many row groups again as the few, and of any fewer, a
+        // scan has the streams it was planned with, whatever they are.
+        for processors in [1, 8, 16, 24, 64] {
+            let few = streams_for_a_few(usize::MAX, usize::MAX, processors);
+            assert_eq!(few, 32_usize.max(2 * processors));
+            for row_groups in 0..=few + few / 2 {
+                for planned in [1, 5, few, row_groups.max(1), 128, 1_000] {
+                    assert_eq!(streams_for_a_few(planned, row_groups, processors), planned, "{row_groups} row groups, {planned} streams, {processors} processors");
+                }
+            }
+            assert_eq!(streams_for_a_few(few + few / 2 + 1, few + few / 2 + 1, processors), few);
+            assert_eq!(streams_for_a_few(5, few + few / 2 + 1, processors), 5);
+        }
     }
 
-    /// A file of eight row groups for each stream a scan for a few rows may
-    /// have, and a scan told to read it by as many streams as it has row
+    /// How many streams each scan of `plan` has, as the plan says it.
+    fn streams_of(plan: &str) -> Vec<usize> {
+        let said = plan.lines().filter(|line| line.contains("DataSourceExec")).map(|line| line.split_once("file_groups={").expect("a scan's file groups").1);
+        said.map(|groups| groups.split_once(" group").expect("how many groups").0.parse().expect("a count of groups")).collect()
+    }
+
+    /// A file of eight row groups for each stream a scan for a few rows
+    /// has, and a scan told to read it by as many streams as it has row
     /// groups. Every stream begins a row group before the sort has said
     /// anything: with a stream a row group the whole file was read for the
-    /// five latest rows, which the last row group holds. With two streams a
-    /// processor a quarter of it is begun.
+    /// five latest rows, which the last row group holds. The plan has the
+    /// few streams, and under half the file is read.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_latest_rows_are_not_looked_for_by_a_stream_for_every_row_group() {
         let processors = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let row_groups = 8 * streams_for_a_few(usize::MAX, processors);
+        let few = streams_for_a_few(usize::MAX, usize::MAX, processors);
+        let row_groups = 8 * few;
         let rows = 50 * row_groups;
         let dir = std::env::temp_dir().join(format!("siglake-soon-streams-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -442,7 +504,62 @@ mod tests {
         assert_eq!(found, latest);
         let bytes = took["bytes"].as_u64().unwrap();
         assert!(bytes * 2 < every, "{bytes} bytes read by {row_groups} streams told of, {every} for every row");
+        let engine = crate::Engine::with_catalog(&[("logs".to_string(), at.clone())], &options, None).unwrap();
+        engine.run("select count(*) from logs").await.unwrap();
+        let plan = engine.explain(&sql).await.unwrap();
+        assert_eq!(streams_of(&plan), [few], "{row_groups} row groups: {plan}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The streams of a scan, as its plan says them, by its row groups.
+    /// Under a sort that keeps the five latest rows or the five earliest:
+    /// a stream for each of half as many row groups again as the few, and
+    /// the few for one row group more. Under a sort that keeps every row,
+    /// and under none, the streams the scan was told of. And the five rows
+    /// are the same by either count of streams.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_for_a_few_rows_has_a_stream_for_each_of_few_more_row_groups() {
+        let processors = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let few = streams_for_a_few(usize::MAX, usize::MAX, processors);
+        let chosen = |row: &usize| noise(*row, 2_400).contains("abc");
+        let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        let holds = "log_attributes['prompt'] like '%abc%'";
+        for (row_groups, streams) in [(few + few / 2, few + few / 2), (few + few / 2 + 1, few)] {
+            let rows = 50 * row_groups;
+            let dir = std::env::temp_dir().join(format!("siglake-soon-few-more-{}-{row_groups}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (at, store, mut table) = made(&dir, "logs").await;
+            put_as(&store, &mut table, "f0", &records(0, rows, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+            let options = Options { scan_partitions: 4 * few, ..Options::default() };
+            let engine = crate::Engine::with_catalog(&[("logs".to_string(), at.clone())], &options, None).unwrap();
+            engine.run("select count(*) from logs").await.unwrap();
+            for order in ["desc", "asc"] {
+                let sql = format!("select timestamp_ns from logs where {holds} order by timestamp_ns {order} limit 5");
+                let plan = engine.explain(&sql).await.unwrap();
+                assert_eq!(streams_of(&plan), [streams], "{row_groups} row groups, {order}: {plan}");
+                let mut wanted: Vec<i64> = (0..rows).filter(chosen).map(time).collect();
+                if order == "desc" {
+                    wanted.reverse();
+                }
+                wanted.truncate(5);
+                let (found, _) = asked_with(&at, "logs", &sql, &options).await;
+                let found: Vec<i64> = serde_json::from_str::<serde_json::Value>(&found).unwrap().as_array().unwrap().iter().map(|row| row["timestamp_ns"].as_i64().unwrap()).collect();
+                assert_eq!(found, wanted, "{sql}");
+            }
+            for sql in [format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc"), format!("select timestamp_ns from logs where {holds}")] {
+                let plan = engine.explain(&sql).await.unwrap();
+                assert_eq!(streams_of(&plan), [row_groups], "{sql}: {plan}");
+            }
+            // Told of fewer streams than the few, a scan has those under any sort.
+            let options = Options { scan_partitions: 5, ..Options::default() };
+            let engine = crate::Engine::with_catalog(&[("logs".to_string(), at.clone())], &options, None).unwrap();
+            engine.run("select count(*) from logs").await.unwrap();
+            for sql in [format!("select timestamp_ns from logs where {holds} order by timestamp_ns desc limit 5"), format!("select timestamp_ns from logs where {holds}")] {
+                let plan = engine.explain(&sql).await.unwrap();
+                assert_eq!(streams_of(&plan), [5], "{sql}: {plan}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A comparison of time is answered by the times of row groups that lie
