@@ -673,7 +673,7 @@ impl LogsTable {
     /// version held.
     fn part(&self, state: &dyn Session, loaded: &Loaded) -> Result<Option<Arc<crate::shared::Part>>> {
         match crate::shared::Share::of(state) {
-            Some(share) => Ok(Some(Arc::new(share.table(&self.store.url, loaded.version, loaded.files.iter().map(|file| (&file.key, file.size, file.rows)))?))),
+            Some(share) => Ok(Some(Arc::new(share.table(&self.store.url, loaded.version, loaded.files.iter().map(|file| (&file.key, file.size, file.rows, file.min_ts_ns, file.max_ts_ns)))?))),
             None => Ok(None),
         }
     }
