@@ -2922,9 +2922,10 @@ mod tests {
     /// want of memory that is told only then, and what comes of the
     /// refusal that the let-go itself makes of what the question asks for
     /// next. That refusal is a failure and not want of memory, but a step
-    /// answers it in its own words, and a sort that may write to no disk
-    /// says that memory is exhausted. Whoever then says, at the question's
-    /// time, what its work knew says that the time is over.
+    /// may answer it in words of its own: a sort that may write to no disk
+    /// and has one batch in hand says that memory is exhausted. Whoever
+    /// then says, at the question's time, what its work knew says that the
+    /// time is over.
     #[tokio::test]
     async fn what_a_question_yields_after_the_reader_let_go_of_it_is_counted_as_nothing() {
         use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
@@ -2956,10 +2957,11 @@ mod tests {
         assert!(matches!(said, Unanswered::Time(_)), "{said:?}");
         assert_eq!(counted(&endpoint), (1, 1));
         // A question that holds a megabyte, with room for more, whose asker goes: what it asks for next is
-        // refused by the let-go. That refusal is a failure, not want of memory. A step answers it in its own
-        // words, though: a sort that may write to no disk says of any refusal that memory is exhausted, which
-        // by its kind is a question out of memory. Told after the let-go, and counted by whoever would have
-        // replied with it, it is counted as nothing all the same, and is kept for no one.
+        // refused by the let-go. That refusal is a failure, not want of memory. A step may answer it in words
+        // of its own, though: a sort that may write to no disk and has one batch in hand says that memory is
+        // exhausted (the step's own test holds that), which by its kind is a question out of memory. Told
+        // after the let-go, and counted by whoever would have replied with it, it is counted as nothing all
+        // the same, and is kept for no one.
         let (known, leave) = (Known::of(&endpoint), Arc::<crate::held::Leave>::default());
         let (refused, why) = crate::held::leaving(leave.clone(), async {
             let mine = endpoint.engine.mine();
