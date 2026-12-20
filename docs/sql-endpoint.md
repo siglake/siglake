@@ -393,14 +393,14 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   thread to thread writes each batch that comes to it in that time, and
   goes on, and a join of two sorted sides writes each batch of the side
   it holds that comes to it in that time, not what it held before. A
-  sort with one batch of rows in hand writes it and is then refused: a
-  test holds that. Of a sort with more in hand the rest is read from the
-  engine's code and was not run step by step: one that can merge what it
-  holds within the 10 MiB it keeps for merging writes those rows and is
-  then refused; one that holds more is refused where its merge first
-  asks past that workspace, before a row is merged, and writes nothing
-  (a sort asks for that workspace of its own first, and for the
-  question's count only past it); and one that had written before the
+  sort writes the rows it has in hand and is then refused: with one
+  batch in hand a test holds that, and run apart with 6 MiB and with 32
+  MiB in hand, of rows sorted by one column, it wrote all of them, in
+  one file. The rest is read from the engine's code and was not run step
+  by step: a sort merges what it has in hand before it writes it, in 10
+  MiB that it keeps for merging; where the merge needs more, it asks the
+  question's count for the rest and is refused there, before a row is
+  merged, and writes nothing; and a sort that had written before the
   reader let go, and is merging its files, may answer the refusal by
   merging fewer files at a time into new ones. The steps that group and
   count and the other joins write only when they are refused for want of
@@ -420,11 +420,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   at the let-go) and the question was counted to hold nothing by the
   next look, a tenth of a second after the one at the let-go. A join, a
   question that groups and one out of its time, let go of with 13 to 28
-  GiB held, wrote nothing, ten times each, nor did a sort let go of with
-  16 GiB in hand, thirty times; each of these was counted to hold
-  nothing 0.1 to 1.5 s after the let-go. These are what was seen in five
-  cases, not the most that a question may write or the longest that it
-  may take. 1.0.1 wrote nothing in any of these.
+  GiB held, wrote nothing, ten times each, nor did a sort by two columns
+  let go of with 16 GiB in hand, thirty times; each of these was counted
+  to hold nothing 0.1 to 1.5 s after the let-go. These are what was seen
+  in five cases, not the most that a question may write or the longest
+  that it may take. 1.0.1 wrote nothing in any of these.
   A reader has a most unless it is told to have none.
   Unless told, the most is half of the memory the reader may count on
   beside what it keeps between questions (`--storage-cache-mb`,
