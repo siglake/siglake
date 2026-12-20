@@ -19,13 +19,20 @@
 #              ended torn.
 #     nothing  the file ended in the middle of its first request: the start
 #              goes on with no rows and says one file was deleted.
-#     flipped  one byte of the third request is another: the start is to end
-#              by itself, name the file and `--wal-past-damage`, and leave
-#              the file's bytes as they were. Told to read past it, it
-#              starts with the 120 rows of the other four and says so.
+#     flipped  one byte of the third request is another. A server told
+#              `--wal-stop-at-damage` is to end by itself, name the file
+#              and the flag, leave the file's bytes as they were and keep
+#              nothing. A server told nothing is to start with the 120
+#              rows of the other four, say that the log is damaged in that
+#              file and that a request in the bytes it left out may have
+#              been acknowledged, keep the file as it was found under
+#              `damaged` in its `--wal-dir`, byte for byte, and count one
+#              file and its bytes on `/metrics`. Started once more it is to
+#              find nothing damaged, and to count what is kept still, which
+#              is there as it was.
 #     hole     the bytes from the middle of the second request to the middle
 #              of the fourth are nothing, as blocks never written read: the
-#              same, and 60 rows past it.
+#              same, and 60 rows.
 #
 # The line appended to /data/results/log-guard-check.jsonl has "same" true
 # when everything was as written. Its directory, /data/log-guard-<label>,
@@ -71,8 +78,15 @@ start_on() {  # <copy> [flags]: a server on that copy; says ready or its exit st
   local copy="$1"; shift
   serve "$A" "$W/$copy" "$@" > "$W/$copy.log" 2>&1 &
   local pid=$!
-  if ready "$A" $pid; then kill -TERM $pid 2> /dev/null; wait $pid 2> /dev/null; echo ready; else wait $pid 2> /dev/null; echo "ended $?"; fi
+  if ready "$A" $pid; then
+    # What it counts of damage, before it is stopped.
+    curl -s --max-time 5 "http://$A/metrics" | grep "^siglake_wal_damaged" > "$W/$copy.metrics"
+    kill -TERM $pid 2> /dev/null; wait $pid 2> /dev/null; echo ready
+  else
+    wait $pid 2> /dev/null; echo "ended $?"
+  fi
 }
+counted() { awk -v name="siglake_$2" '$1 == name { print int($2) }' "$1" | head -n 1; }
 python3 "$HERE/log_guard_check.py" cut "$(segment "$W/torn")" 4 12
 TORN="$(start_on torn)"; TORN_ROWS="$(rows_of "$W/torn.log")"
 TORN_SAID=false; grep -q "^1 wal segments ended torn" "$W/torn.log" && TORN_SAID=true
@@ -82,16 +96,27 @@ NOTHING_SAID=false; grep -q "^1 files of the log held no whole request and were 
 NOTHING_LEFT="$(find "$W/nothing" -name '*.wal' | wc -l)"
 
 # --- damage -------------------------------------------------------------------
-damaged() {  # <copy> <rows past it>: prints what was found as JSON fields
-  local copy="$1" file before refused said unchanged past rows past_said
-  file="$(segment "$W/$copy")"; before="$(sha256sum < "$file")"
-  refused="$(start_on "$copy")"
-  said=false; grep -q "the log is damaged in $file" "$W/$copy.log" && grep -q -- "--wal-past-damage" "$W/$copy.log" && said=true
+damaged() {  # <copy>: prints what was found as JSON fields
+  local copy="$1" file before size kept told stop_said unchanged none went rows said same files bytes kept_bytes after files_after kept_after still
+  file="$(segment "$W/$copy")"; before="$(sha256sum < "$file")"; size="$(stat -c %s "$file")"
+  kept="$W/$copy/damaged/$(basename "$(dirname "$file")")+$(basename "$file").kept"
+  # Told to stop at damage.
+  told="$(start_on "$copy" --wal-stop-at-damage)"
+  stop_said=false; grep -q "the log is damaged in $file" "$W/$copy.log" && grep -q -- "--wal-stop-at-damage" "$W/$copy.log" && stop_said=true
   unchanged=false; [[ -f "$file" && "$(sha256sum < "$file")" == "$before" ]] && unchanged=true
-  cp "$W/$copy.log" "$W/$copy.refused.log"
-  past="$(start_on "$copy" --wal-past-damage)"; rows="$(rows_of "$W/$copy.log")"
-  past_said=false; grep -q "^damage in 1 wal segments was read past" "$W/$copy.log" && past_said=true
-  echo "{\"start\":\"$refused\",\"said\":$said,\"file_unchanged\":$unchanged,\"told_to_read_past\":\"$past\",\"rows\":${rows:-null},\"said_past\":$past_said}"
+  none=false; [[ ! -e "$W/$copy/damaged" ]] && none=true
+  cp "$W/$copy.log" "$W/$copy.stopped.log"
+  # Told nothing: it goes on, and keeps the file as it found it.
+  went="$(start_on "$copy")"; rows="$(rows_of "$W/$copy.log")"
+  said=false; grep -q "^the log is damaged in $file: .*may have been acknowledged, and is not in the table.*kept as it was found at $kept" "$W/$copy.log" && said=true
+  same=false; [[ -f "$kept" && "$(sha256sum < "$kept")" == "$before" ]] && same=true
+  files="$(counted "$W/$copy.metrics" wal_damaged_files)"; bytes="$(counted "$W/$copy.metrics" wal_damaged_bytes)"; kept_bytes="$(counted "$W/$copy.metrics" wal_damaged_kept_bytes)"
+  cp "$W/$copy.log" "$W/$copy.went.log"
+  # Started once more: nothing is damaged now, and what was kept is there and counted still.
+  after="$(start_on "$copy")"
+  files_after="$(counted "$W/$copy.metrics" wal_damaged_files)"; kept_after="$(counted "$W/$copy.metrics" wal_damaged_kept_bytes)"
+  still=false; [[ -f "$kept" && "$(sha256sum < "$kept")" == "$before" && "$(find "$W/$copy/damaged" -type f | wc -l)" == 1 ]] && still=true
+  echo "{\"file_bytes\":$size,\"told_to_stop\":\"$told\",\"stop_said\":$stop_said,\"file_unchanged\":$unchanged,\"stop_kept_nothing\":$none,\"start\":\"$went\",\"rows\":${rows:-null},\"said\":$said,\"kept_as_found\":$same,\"damaged_files\":${files:-null},\"damaged_bytes\":${bytes:-null},\"kept_bytes\":${kept_bytes:-null},\"start_after\":\"$after\",\"damaged_files_after\":${files_after:-null},\"kept_bytes_after\":${kept_after:-null},\"kept_still\":$still}"
 }
 python3 "$HERE/log_guard_check.py" flip "$(segment "$W/flipped")" 2
 FLIPPED="$(damaged flipped)"
@@ -104,10 +129,14 @@ import json, sys, time
 yes = lambda said: said == "true"
 num = lambda said: int(said) if said else None
 flipped, hole = json.loads(flipped), json.loads(hole)
-def stopped(found, rows):
-    # Ended by itself with an error (not by the check's patience), said why, left the file, and read past it when told.
-    return found["start"].startswith("ended ") and found["start"] not in ("ended 0", "ended 124") and found["said"] and found["file_unchanged"] \
-        and found["told_to_read_past"] == "ready" and found["rows"] == rows and found["said_past"]
+def as_written(found, rows):
+    # Told to stop: ended by itself with an error (not by the check's patience), said why, left the file, kept nothing.
+    # Told nothing: started with the rows that can be read, said what it left out, kept the file as it was found and
+    # counted it; and the start after found nothing damaged, with what was kept there and counted still.
+    return found["told_to_stop"].startswith("ended ") and found["told_to_stop"] not in ("ended 0", "ended 124") and found["stop_said"] and found["file_unchanged"] and found["stop_kept_nothing"] \
+        and found["start"] == "ready" and found["rows"] == rows and found["said"] and found["kept_as_found"] \
+        and found["damaged_files"] == 1 and (found["damaged_bytes"] or 0) > 0 and found["kept_bytes"] == found["file_bytes"] \
+        and found["start_after"] == "ready" and found["damaged_files_after"] == 0 and found["kept_bytes_after"] == found["file_bytes"] and found["kept_still"]
 out = {
     "check": "log-guard", "label": label, "program": program, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     "second_server": {"exit": int(second_rc), "said_who_holds_it": yes(second_said)},
@@ -121,7 +150,7 @@ out["same"] = (out["second_server"]["exit"] not in (0, 124) and out["second_serv
     and out["after_a_kill"] == {"started": True, "rows_read_back": 150}
     and out["torn"] == {"start": "ready", "rows_read_back": 100, "said": True}
     and out["nothing_whole"] == {"start": "ready", "said": True, "files_left": 0}
-    and stopped(flipped, 120) and stopped(hole, 60))
+    and as_written(flipped, 120) and as_written(hole, 60))
 print(json.dumps(out))
 PY
 tail -n 1 "$R/log-guard-check.jsonl"

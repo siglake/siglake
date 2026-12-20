@@ -122,13 +122,18 @@ pub struct ServeArgs {
     /// until its file is committed, and is lost if the server stops first.
     #[arg(long)]
     pub no_wal: bool,
-    /// Start on a log that is damaged, where a start stops and says where:
-    /// every request that can be read is replayed, those after the damage
-    /// too, and the bytes that are no whole request are left out and
-    /// counted. What they held may have been acknowledged and is not in the
-    /// table. For one start: a server left with it never stops at damage.
+    /// Stop at damage in the log. A start that finds a file of its log
+    /// damaged (bytes that are no whole request with a whole request after
+    /// them, or a request whole by its checksum that does not read back)
+    /// goes on unless told this: it keeps the file as it found it under
+    /// `damaged` in --wal-dir, replays every request it can read, and says
+    /// what it left out, which may have been acknowledged and is not in
+    /// the table. With this the start ends there instead and says where,
+    /// with nothing replayed of the file and nothing deleted, and a table
+    /// whose log is found so later is not opened. For where a server that
+    /// takes nothing is the lesser harm.
     #[arg(long)]
-    pub wal_past_damage: bool,
+    pub wal_stop_at_damage: bool,
     /// The file of tokens: with it a request is taken
     /// only if it bears one of them (`Authorization: Bearer <token>`) that
     /// may send to the workspace the request is for. Default: the file the
@@ -664,9 +669,9 @@ struct Tables {
     /// The server's own settings, which every table is made with.
     template: EngineArgs,
     wal: Option<(PathBuf, WalSync)>,
-    /// Whether a table's log is read past damage when the table is opened
-    /// (`--wal-past-damage`).
-    past_damage: bool,
+    /// Whether the opening of a table stops at damage in its log
+    /// (`--wal-stop-at-damage`).
+    stop_at_damage: bool,
     /// The log writer thread of each ingest thread, where there is a log:
     /// it writes the logs of all the tables that thread takes requests for.
     wal_threads: Vec<WalThread>,
@@ -701,7 +706,8 @@ struct Tables {
     closer: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Whether the server says it is ready ([`Tables::make_ready`]).
     ready: AtomicBool,
-    /// The tables whose log was found damaged when the table was opened
+    /// Where the server stops at damage (`--wal-stop-at-damage`): the
+    /// tables whose log was found damaged when the table was opened
     /// ([`crate::wal::Damaged`]), each with what was said of it. A log is
     /// no better the next time it is read: such a table is not opened
     /// again, nor its log read again, by this run of the server.
@@ -815,8 +821,9 @@ impl Tables {
         // alone and which no sender knows.
         let seed = crate::seen::seed(log.as_deref().unwrap_or(&name.to_string()));
         let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared), Some(taken.mended.clone()))?;
-        if let Some(dir) = &wal_dir {
-            if let Err(err) = replay(&engine, dir, args.shape, &self.metrics, self.seen.as_deref(), self.past_damage) {
+        if let (Some(dir), Some((root, _))) = (&wal_dir, &self.wal) {
+            let at_damage = crate::wal::AtDamage { stop: self.stop_at_damage, root: root.clone() };
+            if let Err(err) = replay(&engine, dir, args.shape, &self.metrics, self.seen.as_deref(), &at_damage) {
                 if err.downcast_ref::<crate::wal::Damaged>().is_some() {
                     self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), format!("{err:#}"));
                 }
@@ -974,7 +981,7 @@ impl Tables {
                     // Not opened again, nor its log read again, for each
                     // request that names it.
                     if self.damaged.lock().expect("the logs found damaged").contains_key(&key) {
-                        return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this table's log is damaged, and the server has not opened the table: the server's log says where"));
+                        return Err(Refusal(StatusCode::SERVICE_UNAVAILABLE, "this table's log is damaged, and the server, told to stop at damage (--wal-stop-at-damage), has not opened the table: the server's log says where"));
                     }
                     // Before any table gives way to it: a name that is
                     // no table's takes no table's place.
@@ -1355,6 +1362,24 @@ pub fn run_retention(args: RetentionArgs) -> Result<()> {
     Ok(())
 }
 
+/// Read again, every `every`, how much is kept of damaged files under the
+/// log's directory `root` ([`crate::wal::damaged_kept_bytes`]), until
+/// `stop`: what a start counted there shows nothing once somebody has
+/// cleared it away, with no start between.
+fn watch_damaged(metrics: Arc<Metrics>, root: PathBuf, stop: Arc<AtomicBool>, every: Duration) -> Result<()> {
+    std::thread::Builder::new().name("damaged".into()).spawn(move || {
+        let mut looked = Instant::now();
+        while !stop.load(Relaxed) {
+            std::thread::sleep(every.min(Duration::from_secs(1)));
+            if looked.elapsed() >= every {
+                metrics.wal_damaged_kept_bytes.store(crate::wal::damaged_kept_bytes(&root), Relaxed);
+                looked = Instant::now();
+            }
+        }
+    })?;
+    Ok(())
+}
+
 /// Every file under `dir`.
 fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -1375,7 +1400,7 @@ fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
 /// Replay into `engine` what an earlier run acknowledged of its table and
 /// did not commit: the segments left in the log at `dir`, but for those the
 /// last commit before this start says it covers.
-fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, past_damage: bool) -> Result<()> {
+fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, at_damage: &crate::wal::AtDamage) -> Result<()> {
     let committed = engine.logged().map(crate::wal::recorded).unwrap_or_default();
     let (left, let_go) = crate::wal::left(dir, &committed)?;
     if let_go > 0 {
@@ -1394,15 +1419,21 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     let (sender, started) = (engine.sender(), std::time::Instant::now());
     let (mut segments, mut rows, mut bytes) = (0u64, 0u64, 0u64);
     // What of the log was not replayed, to be said: torn ends, the files
-    // that held nothing whole and were deleted, and damage read past.
-    let (mut torn, mut emptied, mut past) = ((0u64, 0u64), 0u64, (0u64, 0u64));
+    // that held nothing whole and were deleted, and, file by file, damage.
+    let (mut torn, mut emptied) = ((0u64, 0u64), 0u64);
     for path in &left {
-        let read = crate::wal::read_back(path, shape, past_damage)?;
+        let read = crate::wal::read_back(path, shape, at_damage)?;
         if read.torn > 0 {
             torn = (torn.0 + 1, torn.1 + read.torn);
         }
-        if read.past > 0 {
-            past = (past.0 + 1, past.1 + read.past);
+        if let Some(damage) = &read.damage {
+            // Said where it is found, and counted for as long as the
+            // server runs; what is kept of it is counted until somebody
+            // clears it, by the starts after this one too.
+            eprintln!("{}", damage.said(&at_damage.root));
+            metrics.wal_damaged_files.fetch_add(1, Relaxed);
+            metrics.wal_damaged_bytes.fetch_add(damage.bytes, Relaxed);
+            metrics.wal_damaged_kept_bytes.store(crate::wal::damaged_kept_bytes(&at_damage.root), Relaxed);
         }
         emptied += read.deleted as u64;
         let Some(segment) = read.segment else { continue };
@@ -1422,9 +1453,6 @@ fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, me
     }
     if emptied > 0 {
         eprintln!("{emptied} files of the log held no whole request and were deleted");
-    }
-    if past.0 > 0 {
-        eprintln!("damage in {} wal segments was read past (--wal-past-damage): {} bytes were not replayed, and what they held is not in the table", past.0, past.1);
     }
     Ok(())
 }
@@ -2325,7 +2353,10 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
     // Replay what an earlier run acknowledged but did not commit, before
     // taking new traffic.
     if let Some(dir) = args.wal() {
-        replay(&engine, dir, args.engine.shape, metrics, seen.as_deref(), args.wal_past_damage)?;
+        // What earlier starts kept of damaged files, and nobody has
+        // cleared: it shows for as long as it is there.
+        metrics.wal_damaged_kept_bytes.store(crate::wal::damaged_kept_bytes(dir), Relaxed);
+        replay(&engine, dir, args.engine.shape, metrics, seen.as_deref(), &crate::wal::AtDamage { stop: args.wal_stop_at_damage, root: dir.clone() })?;
     }
     // One log writer thread an ingest thread, for the server's own log and
     // for those of the tables its requests name.
@@ -2344,7 +2375,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
                 root: root.clone(),
                 template: args.engine.clone(),
                 wal: args.wal().map(|dir| (dir.clone(), args.wal_sync)),
-                past_damage: args.wal_past_damage,
+                stop_at_damage: args.wal_stop_at_damage,
                 wal_threads: wal_threads.clone(),
                 seen: seen.clone(),
                 max: args.max_tables,
@@ -2457,6 +2488,9 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
         None => None,
     };
     let reporter = spawn_reporter(metrics.clone(), Duration::from_secs(1), stats_log);
+    if let Some(dir) = args.wal() {
+        watch_damaged(metrics.clone(), dir.clone(), reporter.clone(), Duration::from_secs(30))?;
+    }
 
     let acceptor = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     acceptor.block_on(async {
@@ -3471,7 +3505,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_stops_at_damage_in_its_log_and_reads_past_it_when_told() {
+    fn a_start_goes_on_at_damage_in_its_log_and_keeps_the_file_and_stops_where_it_is_told_to() {
         use clap::Parser;
         let dir = scratch("log-damage");
         let wal = dir.join("wal");
@@ -3485,25 +3519,74 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &left).unwrap();
         let flags = ["serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--sink", "null", "--wal-dir", wal.to_str().unwrap()];
-        // The start stops, says which file and where, and leaves the file.
-        let asked = Asked::parse_from(flags);
-        let err = format!("{:#}", begin(&asked.serve, &Arc::new(Metrics::default())).err().expect("a start on a damaged log"));
+        let kept = wal.join(crate::wal::DAMAGED_DIR).join("shard-00+0000000000001-00000000.wal.kept");
+        // Told to stop at damage, the start stops, says which file and
+        // where, and leaves the file as it is: nothing is kept either.
+        let asked = Asked::parse_from(flags.iter().chain(&["--wal-stop-at-damage"]));
+        let err = format!("{:#}", begin(&asked.serve, &Arc::new(Metrics::default())).err().expect("a start told to stop on a damaged log"));
         assert!(err.contains(&format!("the log is damaged in {}", path.display())), "{err}");
         assert!(err.contains(&format!("the {} bytes from byte {} are no whole request", frames[1].len(), frames[0].len())), "{err}");
-        assert!(err.contains("--wal-past-damage"), "{err}");
+        assert!(err.contains("--wal-stop-at-damage"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), left);
-        // Told to read past it, it starts with the requests that can be read.
-        let asked = Asked::parse_from(flags.iter().chain(&["--wal-past-damage"]));
+        assert!(!wal.join(crate::wal::DAMAGED_DIR).exists());
+        // Told nothing, it goes on: the requests that can be read are
+        // replayed, the file is kept as it was found, and what was left
+        // out is counted where a scrape sees it.
+        let asked = Asked::parse_from(flags);
         let metrics = Arc::new(Metrics::default());
         let (engine, _, shards) = begin(&asked.serve, &metrics).unwrap();
         assert_eq!(metrics.records_in.load(Relaxed), 10);
+        let counted = |metrics: &Metrics| (metrics.wal_damaged_files.load(Relaxed), metrics.wal_damaged_bytes.load(Relaxed), metrics.wal_damaged_kept_bytes.load(Relaxed));
+        assert_eq!(counted(&metrics), (1, frames[1].len() as u64, left.len() as u64));
+        assert_eq!(std::fs::read(&kept).unwrap(), left);
+        let scrape = crate::metrics::prometheus(&metrics.snapshot());
+        assert!(scrape.contains("siglake_wal_damaged_files 1\n") && scrape.contains(&format!("siglake_wal_damaged_bytes {}\n", frames[1].len())), "{scrape}");
+        assert!(scrape.contains(&format!("siglake_wal_damaged_kept_bytes {}\n", left.len())), "{scrape}");
         drop(shards);
         engine.shutdown().unwrap();
+        // Its rows committed, the log has let go of the file. What was
+        // kept is there byte for byte, and the start after finds nothing
+        // damaged and counts what is kept still: it shows until somebody
+        // clears it away.
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), left);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, _, shards) = begin(&asked.serve, &metrics).unwrap();
+        assert_eq!((metrics.records_in.load(Relaxed), counted(&metrics)), (0, (0, 0, left.len() as u64)));
+        drop(shards);
+        engine.shutdown().unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), left);
+        assert_eq!(std::fs::read_dir(wal.join(crate::wal::DAMAGED_DIR)).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_named_tables_log_that_is_damaged_stops_the_start_and_is_read_once_where_it_is_found_later() {
+    fn what_is_kept_of_damaged_files_is_counted_until_it_is_cleared_away_with_no_start_between() {
+        let dir = scratch("damaged-watched");
+        let kept = dir.join(crate::wal::DAMAGED_DIR);
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("shard-00+0000000000001-00000000.wal.kept"), [7u8; 300]).unwrap();
+        let (metrics, stop) = (Arc::new(Metrics::default()), Arc::new(AtomicBool::new(false)));
+        watch_damaged(metrics.clone(), dir.clone(), stop.clone(), Duration::from_millis(5)).unwrap();
+        let shows = |bytes: u64| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while metrics.wal_damaged_kept_bytes.load(Relaxed) != bytes && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            metrics.wal_damaged_kept_bytes.load(Relaxed) == bytes
+        };
+        assert!(shows(300));
+        // Another is kept; then somebody clears them away.
+        std::fs::write(kept.join("shard-01+0000000000001-00000000.wal.kept"), [7u8; 50]).unwrap();
+        assert!(shows(350));
+        std::fs::remove_dir_all(&kept).unwrap();
+        assert!(shows(0));
+        stop.store(true, Relaxed);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_named_tables_log_that_is_damaged_is_gone_on_from_where_it_is_found_and_stops_a_server_told_to() {
         use clap::Parser;
         let dir = scratch("table-log-damage");
         let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
@@ -3512,7 +3595,9 @@ mod tests {
         let mut left = frames.concat();
         left[frames[0].len() + crate::wal::FRAME_HEADER + 4] ^= 0x20;
         let path = wal.join("tables/acme.logs/shard-00").join("0000000000001-00000000.wal");
+        let kept = wal.join(crate::wal::DAMAGED_DIR).join("tables+acme.logs+shard-00+0000000000001-00000000.wal.kept");
         let flags = ["serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()];
+        let strict: Vec<&str> = flags.iter().copied().chain(["--wal-stop-at-damage"]).collect();
         // A server that starts and finds the log there, as it does where
         // the catalog was away at its start: nobody has read the log yet.
         let asked = Asked::parse_from(flags);
@@ -3521,12 +3606,34 @@ mod tests {
         let (tables, shard) = (tables.unwrap(), shards.remove(0));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &left).unwrap();
-        // The first request that names the table has the log read: the
-        // table is not opened, and the sender is told to send again.
+        // The first request that names the table has the log read. The
+        // table is opened with what can be read of it, the request is
+        // taken, and the file is kept as it was found, under the server's
+        // directory and a name that says whose it was.
+        assert_eq!(give(&shard, &[(Some("acme.logs"), 2), (None, 4)]), vec![Ok(()), Ok(())]);
+        assert!(tables.damaged.lock().unwrap().is_empty());
+        assert_eq!(metrics.records_in.load(Relaxed), 10 + 2 + 4);
+        assert_eq!((metrics.wal_damaged_files.load(Relaxed), metrics.wal_damaged_bytes.load(Relaxed), metrics.wal_damaged_kept_bytes.load(Relaxed)), (1, frames[1].len() as u64, left.len() as u64));
+        assert_eq!(std::fs::read(&kept).unwrap(), left);
+        drop(shard);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(12));
+        assert_eq!(std::fs::read(&kept).unwrap(), left);
+        // The same of a server told to stop at damage, which starts with
+        // no log of that table to open it by: the table is not opened, and
+        // the sender is told to send again.
+        std::fs::remove_dir_all(wal.join("tables")).unwrap();
+        let asked = Asked::parse_from(&strict);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
+        let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &left).unwrap();
         assert_eq!(give(&shard, &[(Some("acme.logs"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
         assert_eq!(tables.damaged.lock().unwrap().len(), 1);
         let said = tables.damaged.lock().unwrap().get("acme.logs").cloned().unwrap();
-        assert!(said.contains(&format!("the log is damaged in {}", path.display())) && said.contains("--wal-past-damage"), "{said}");
+        assert!(said.contains(&format!("the log is damaged in {}", path.display())) && said.contains("--wal-stop-at-damage"), "{said}");
         // The next is told the same with nothing read again, a request for
         // another table is taken, and the opening of the tables left in
         // the log says what was found.
@@ -3534,24 +3641,27 @@ mod tests {
         let err = format!("{:#}", tables.reopen(false).err().expect("the opening of a table whose log is damaged"));
         assert!(err.contains("opening the table acme.logs") && err.contains(&said), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), left);
-        assert_eq!(metrics.records_in.load(Relaxed), 4);
+        assert_eq!((metrics.records_in.load(Relaxed), metrics.wal_damaged_files.load(Relaxed)), (4, 0));
         drop(shard);
         tables.shutdown().unwrap();
         engine.shutdown().unwrap();
-        // A start that finds it stops, and names the table.
-        let asked = Asked::parse_from(flags);
-        let err = format!("{:#}", begin(&asked.serve, &Arc::new(Metrics::default())).err().expect("a start on a damaged log"));
+        // A start that finds it and is told to stop does, and names the
+        // table.
+        let asked = Asked::parse_from(&strict);
+        let err = format!("{:#}", begin(&asked.serve, &Arc::new(Metrics::default())).err().expect("a start told to stop on a damaged log"));
         assert!(err.contains("opening the table acme.logs") && err.contains(&format!("the log is damaged in {}", path.display())), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), left);
-        // Told to read past it, it starts with what can be read.
-        let asked = Asked::parse_from(flags.iter().chain(&["--wal-past-damage"]));
+        // Told nothing, it starts with what can be read. The file is the
+        // one that was kept before, by what it holds: it is not kept twice.
+        let asked = Asked::parse_from(flags);
         let metrics = Arc::new(Metrics::default());
         let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
         assert_eq!(metrics.records_in.load(Relaxed), 10);
         drop(shards);
         tables.unwrap().shutdown().unwrap();
         engine.shutdown().unwrap();
-        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(10));
+        assert_eq!(rows_at(&dir.join("root/acme/logs")), Some(22));
+        assert_eq!((std::fs::read(&kept).unwrap(), std::fs::read_dir(wal.join(crate::wal::DAMAGED_DIR)).unwrap().count()), (left, 1));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

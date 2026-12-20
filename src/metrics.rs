@@ -364,6 +364,16 @@ counters! {
     wal_bytes,
     /// Write-ahead log sync calls.
     wal_syncs,
+    /// Files of the log that a start found damaged and went on from, and
+    /// the bytes of them it left out, which may have held acknowledged
+    /// requests: since this server started. Then the bytes of the files
+    /// kept as they were found under `damaged` in the log's directory
+    /// (gauge), by this start or an earlier one, until somebody clears
+    /// them away: read at the start, when a file is kept, and twice a
+    /// minute.
+    wal_damaged_files,
+    wal_damaged_bytes,
+    wal_damaged_kept_bytes,
     /// Segments whose rows were committed before their writer had finished
     /// with their files, which the writer then let go of: the log's disk
     /// stalled for longer than a segment takes to its commit.

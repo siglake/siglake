@@ -916,12 +916,17 @@ pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<Pat
     }
     for shard_dir in std::fs::read_dir(wal_dir)? {
         let shard_dir = shard_dir?.path();
-        if !shard_dir.is_dir() {
+        // The damaged files a start kept ([`DAMAGED_DIR`]) are no shard's
+        // segments, whatever they are named: they are never replayed, and
+        // never deleted.
+        if !shard_dir.is_dir() || shard_dir.file_name().is_some_and(|name| name == DAMAGED_DIR) {
             continue;
         }
         for entry in std::fs::read_dir(&shard_dir)? {
             let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "wal") {
+            // A segment is a file: a directory of that name is none (the
+            // log of a table named `wal`, beside the logs of the others).
+            if path.extension().is_some_and(|e| e == "wal") && !path.is_dir() {
                 paths.push(path);
             }
         }
@@ -965,6 +970,135 @@ pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<Pat
     Ok((paths, gone.len()))
 }
 
+/// Under a server's log directory: the damaged files a start replayed what
+/// it could of, each kept as it was found ([`keep_damaged`]). No segment is
+/// looked for there ([`left`]), and a server deletes nothing there: it is
+/// for whoever runs the server to look at and to clear.
+pub const DAMAGED_DIR: &str = "damaged";
+
+/// What a start does at damage in its log ([`read_back`]).
+#[derive(Clone, Debug)]
+pub struct AtDamage {
+    /// Stop there and say where, with nothing of the file replayed and
+    /// nothing deleted (`--wal-stop-at-damage`). Otherwise the file is kept
+    /// as it was found and every request of it that can be read is
+    /// replayed.
+    pub stop: bool,
+    /// The server's log directory (`--wal-dir`), which the logs of its
+    /// tables are under: [`DAMAGED_DIR`] is in it.
+    pub root: PathBuf,
+}
+
+/// What a start found damaged in one file of its log, left out, and went on
+/// without.
+#[derive(Debug)]
+pub struct Damage {
+    /// The file.
+    pub path: PathBuf,
+    /// Each stretch of bytes left out and what it is, in the words of the
+    /// line a start prints.
+    pub what: Vec<String>,
+    /// How many bytes that is.
+    pub bytes: u64,
+    /// Where the file is kept as it was found, or why it could not be.
+    pub kept: Result<PathBuf, String>,
+    /// The file could not be kept and held no request that reads back: it
+    /// is left in the log as it is, for the next start to find again.
+    pub stays: bool,
+}
+
+impl Damage {
+    /// The line a start prints of it.
+    pub fn said(&self, root: &Path) -> String {
+        let kept = match &self.kept {
+            Ok(kept) => format!(
+                "The file is kept as it was found at {}, for whoever runs this server to look at and to delete: the server never deletes it",
+                kept.display()
+            ),
+            Err(why) if self.stays => format!(
+                "The file could not be kept under {} ({why}), and no request of it reads back: it is left where it is, and the next start finds it again",
+                root.join(DAMAGED_DIR).display()
+            ),
+            Err(why) => format!(
+                "The file could not be kept under {} ({why}): it is deleted, as every file of the log is, when the rows replayed from it are committed",
+                root.join(DAMAGED_DIR).display()
+            ),
+        };
+        format!(
+            "the log is damaged in {}: {}. Those {} bytes were left out and every request of the file that can be read was replayed: a request in them may have been acknowledged, and is not in the table. {kept}. (A server told --wal-stop-at-damage stops at such a file.)",
+            self.path.display(),
+            self.what.join("; "),
+            self.bytes
+        )
+    }
+}
+
+/// Keep the damaged file at `path` as it is, under [`DAMAGED_DIR`] in the
+/// server's log directory `root`, before anything of it is replayed.
+///
+/// It is the same file under a second name where the file system gives
+/// one (a hard link: it takes no room, and stays when the log lets go of
+/// the first name), and a copy where it does not. The name is the file's
+/// path under `root` with `+` for each step, so no two files of the log,
+/// of any table or thread, have the same one, and it ends in `.kept`:
+/// nothing that looks for segments by their names takes it for one, in
+/// this release or an earlier one. A file kept before, by a start that
+/// stopped before the file's rows were committed, is left as it is.
+fn keep_damaged(root: &Path, path: &Path) -> Result<PathBuf> {
+    keep_damaged_as(root, path, true)
+}
+
+/// [`keep_damaged`], as a second name for the file (`link`) or as a copy.
+fn keep_damaged_as(root: &Path, path: &Path, link: bool) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = root.join(DAMAGED_DIR);
+    let made = !dir.exists();
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let step = |step: &std::ffi::OsStr| step.to_string_lossy().replace('%', "%25").replace('+', "%2B");
+    let steps: Vec<String> = match path.strip_prefix(root) {
+        Ok(under) if under.components().count() > 0 => under.components().map(|part| step(part.as_os_str())).collect(),
+        _ => path.file_name().map(step).into_iter().collect(),
+    };
+    let stem = steps.join("+");
+    let found = std::fs::metadata(path).with_context(|| format!("read {}", path.display()))?;
+    let mut n = 0u32;
+    let kept = loop {
+        let kept = dir.join(match n {
+            0 => format!("{stem}.kept"),
+            n => format!("{stem}.{n}.kept"),
+        });
+        match std::fs::metadata(&kept) {
+            // Kept by an earlier start: the same file, or a copy of it.
+            Ok(there) if (there.dev(), there.ino()) == (found.dev(), found.ino()) => return Ok(kept),
+            Ok(there) if there.len() == found.len() && std::fs::read(&kept).ok() == std::fs::read(path).ok() => return Ok(kept),
+            // Another file had that name: it is not written over.
+            Ok(_) => n += 1,
+            Err(_) => break kept,
+        }
+    };
+    if !link || std::fs::hard_link(path, &kept).is_err() {
+        // Whole and synced before it has its name.
+        let copying = dir.join(format!(".{stem}.copying"));
+        std::fs::copy(path, &copying)
+            .and_then(|_| File::open(&copying)?.sync_all())
+            .and_then(|()| std::fs::rename(&copying, &kept))
+            .with_context(|| format!("copy {} to {}", path.display(), kept.display()))?;
+    }
+    File::open(&dir).and_then(|dir| dir.sync_all()).with_context(|| format!("sync {}", dir.display()))?;
+    if made {
+        File::open(root).and_then(|root| root.sync_all()).with_context(|| format!("sync {}", root.display()))?;
+    }
+    Ok(kept)
+}
+
+/// The bytes of the files kept under [`DAMAGED_DIR`] in the server's log
+/// directory `root`: what earlier starts and this one found damaged, and
+/// nobody has cleared yet.
+pub fn damaged_kept_bytes(root: &Path) -> u64 {
+    let Ok(kept) = std::fs::read_dir(root.join(DAMAGED_DIR)) else { return 0 };
+    kept.flatten().filter_map(|file| file.metadata().ok()).filter(|file| file.is_file()).map(|file| file.len()).sum()
+}
+
 /// What stops a start at a log it does not replay ([`read_back`]): damage,
 /// and where. An error of a kind of its own, so that a server that reads a
 /// table's log later than its start knows a log that will be no better the
@@ -987,9 +1121,9 @@ pub struct ReadBack {
     /// The bytes at the file's end that are no whole frame: a torn end,
     /// what a stop in the middle of a write leaves, never acknowledged.
     pub torn: u64,
-    /// The bytes read past as damage, where the server was told to
-    /// (`--wal-past-damage`).
-    pub past: u64,
+    /// What of the file is damage, was left out, and the start went on
+    /// without: the file is kept as it was found ([`keep_damaged`]).
+    pub damage: Option<Damage>,
     /// The file held no whole request and was deleted.
     pub deleted: bool,
 }
@@ -998,41 +1132,51 @@ pub struct ReadBack {
 /// a time, so a long log is never in memory whole.
 ///
 /// The file is read through ([`through`]). A torn end is left out and
-/// counted. Damage stops the start with an error that says where, and
-/// nothing is deleted: bytes that are no frame with a whole frame after
-/// them, or a frame whole by its checksum that does not read back as a
-/// request, which no torn write leaves. With `past_damage`, which a server
-/// is told for one start (`--wal-past-damage`), every whole frame is
-/// replayed, those after the damage too, and the bytes left out are
-/// counted: what they held, which may have been acknowledged, is given up.
-/// `shape` says how the rows of a request are counted. A file without one
-/// whole frame holds nothing acknowledged: it is deleted, and said to be.
-pub fn read_back(path: &Path, shape: crate::batch::Shape, past_damage: bool) -> Result<ReadBack> {
-    const GO_ON: &str = "Nothing was deleted. To start with every request that can be read and without those bytes, start once with --wal-past-damage";
+/// counted. Damage is another matter: bytes that are no frame with a whole
+/// frame after them, or a frame whole by its checksum that does not read
+/// back as a request, which no torn write leaves. What they held may have
+/// been acknowledged, and stopping does not bring it back, while a server
+/// that does not start takes nothing: so the start goes on. The file is
+/// first kept as it was found ([`keep_damaged`]), then every whole frame of
+/// it is replayed, those after the damage too, and what was left out is
+/// given back to be said and counted ([`Damage`]). A server told to stop at
+/// damage (`at.stop`, `--wal-stop-at-damage`) gets an error that says
+/// where, with nothing replayed and nothing deleted. `shape` says how the
+/// rows of a request are counted. A file without one whole frame holds
+/// nothing that can be replayed: it is deleted, and said to be.
+pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Result<ReadBack> {
+    let go_on = || {
+        format!(
+            "Nothing was deleted, and the server stops here as it was told (--wal-stop-at-damage). Started without that, it keeps the file as it is under {}, replays every request of it that can be read, and says what it left out",
+            at.root.join(DAMAGED_DIR).display()
+        )
+    };
     let data = Bytes::from(std::fs::read(path).with_context(|| format!("read {}", path.display()))?);
     let read = through(&data);
-    if !past_damage {
-        if let Some(gap) = read.damaged.first() {
+    let gap = |gap: &std::ops::Range<usize>| format!("the {} bytes from byte {} are no whole request, and a whole request lies after them, at byte {}", gap.len(), gap.start, gap.end);
+    if at.stop {
+        if let Some(first) = read.damaged.first() {
             return Err(Damaged(format!(
-                "the log is damaged in {}: the {} bytes from byte {} are no whole request, and a whole request lies after them, at byte {}, which the torn end of a stopped server's log never has. A request in those bytes may have been acknowledged; or the machine lost power while they were written, and none was: the file does not say which. {GO_ON}",
+                "the log is damaged in {}: {}, which the torn end of a stopped server's log never has. A request in those bytes may have been acknowledged; or the machine lost power while they were written, and none was: the file does not say which. {}",
                 path.display(),
-                gap.len(),
-                gap.start,
-                gap.end
+                gap(first),
+                go_on()
             ))
             .into());
         }
-        if let (true, Some(at)) = (read.unsure, read.torn) {
+        if let (true, Some(from)) = (read.unsure, read.torn) {
             return Err(Damaged(format!(
-                "the log could not be read through in {}: the {} bytes from byte {} to its end are no whole request, and whether a whole one lies among them, which would make them damage and not a torn end, was not found out. {GO_ON}",
+                "the log could not be read through in {}: the {} bytes from byte {} to its end are no whole request, and whether a whole one lies among them, which would make them damage and not a torn end, was not found out. {}",
                 path.display(),
-                data.len() - at,
-                at
+                data.len() - from,
+                from,
+                go_on()
             ))
             .into());
         }
     }
-    let mut past: u64 = read.damaged.iter().map(|gap| gap.len() as u64).sum();
+    let mut what: Vec<String> = read.damaged.iter().map(gap).collect();
+    let mut left_out: u64 = read.damaged.iter().map(|gap| gap.len() as u64).sum();
     let (mut payloads, mut keys) = (Vec::new(), Vec::new());
     let (mut bytes, mut records) = (0usize, 0u64);
     for frame in read.frames {
@@ -1042,6 +1186,7 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, past_damage: bool) -> 
             Ok(payload) => shape.count_rows(&payload).map(|n| (payload, n)).map_err(|_| "its rows cannot be counted"),
             Err(_) => Err("it does not decompress"),
         };
+        let unread = || format!("the request at byte {} is whole by its checksum and does not read back as a request", frame.body.start - FRAME_HEADER);
         match whole {
             Ok((payload, n)) => {
                 records += n;
@@ -1049,30 +1194,44 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, past_damage: bool) -> 
                 payloads.push(payload);
                 keys.extend(frame.key);
             }
-            Err(_) if past_damage => past += (FRAME_HEADER + frame.body.len() + frame.key.map_or(0, |key| key.len())) as u64,
+            Err(why) if at.stop => return Err(Damaged(format!("the log is damaged in {}: {} ({why}), which no torn write leaves. {}", path.display(), unread(), go_on())).into()),
             Err(why) => {
-                return Err(Damaged(format!(
-                    "the log is damaged in {}: the request at byte {} is whole by its checksum and does not read back as a request ({why}), which no torn write leaves. {GO_ON}",
-                    path.display(),
-                    frame.body.start - FRAME_HEADER
-                ))
-                .into())
+                what.push(format!("{} ({why})", unread()));
+                left_out += (FRAME_HEADER + frame.body.len() + frame.key.map_or(0, |key| key.len())) as u64;
             }
         }
     }
-    let torn = read.torn.map_or(0, |at| (data.len() - at) as u64);
+    let mut torn = read.torn.map_or(0, |at| (data.len() - at) as u64);
+    if let (true, Some(from)) = (read.unsure, read.torn) {
+        // Not looked through to its end: taken for a torn end, and said
+        // with the damage, which it may be.
+        what.push(format!(
+            "the {torn} bytes from byte {from} to its end are no whole request, and whether a whole one lies among them was not found out: they are taken for a torn end, and may be damage"
+        ));
+        left_out += torn;
+        torn = 0;
+    }
+    // Kept before anything of the file is replayed: what is replayed is
+    // committed, and the log lets go of the file then.
+    let damage = (!what.is_empty()).then(|| {
+        let kept = keep_damaged(&at.root, path).map_err(|err| format!("{err:#}"));
+        Damage { path: path.to_path_buf(), what, bytes: left_out, stays: kept.is_err() && payloads.is_empty(), kept }
+    });
     if payloads.is_empty() {
-        let deleted = std::fs::remove_file(path).is_ok();
-        return Ok(ReadBack { segment: None, torn, past, deleted });
+        // Nothing to replay, so no commit would let go of the file: it is
+        // deleted here. Not a damaged one that could not be kept, which
+        // would be gone with nobody having seen it.
+        let deleted = !damage.as_ref().is_some_and(|damage| damage.stays) && std::fs::remove_file(path).is_ok();
+        return Ok(ReadBack { segment: None, torn, damage, deleted });
     }
     let segment = Segment { payloads, from: Vec::new(), keys, bytes, records, created: Instant::now(), wal_path: Some(path.to_path_buf()), logged: data.len() as u64, permit: None, synced: None };
-    Ok(ReadBack { segment: Some(segment), torn, past, deleted: false })
+    Ok(ReadBack { segment: Some(segment), torn, damage, deleted: false })
 }
 
 /// The segment [`read_back`] gives of a file, if any.
 #[cfg(test)]
 pub fn read_segment(path: &Path, shape: crate::batch::Shape) -> Result<Option<Segment>> {
-    Ok(read_back(path, shape, false)?.segment)
+    Ok(read_back(path, shape, &AtDamage { stop: true, root: path.parent().and_then(Path::parent).unwrap_or(path).to_path_buf() })?.segment)
 }
 
 /// A frame as the writer makes one of `body`.
@@ -1357,6 +1516,21 @@ mod tests {
         assert!(recorded("5|").is_empty() && recorded("").is_empty() && recorded("not a record").is_empty() && recorded("5|0/x:1;;1/2:a-b,3").len() == 1);
     }
 
+    /// A start told to stop at damage, and one that goes on, on the log
+    /// whose directory the file at `path` is two steps under.
+    fn stopping(path: &Path) -> AtDamage {
+        AtDamage { stop: true, root: path.parent().unwrap().parent().unwrap().to_path_buf() }
+    }
+
+    fn going_on(path: &Path) -> AtDamage {
+        AtDamage { stop: false, ..stopping(path) }
+    }
+
+    /// The bytes a start left out of a file as damage.
+    fn past(read: &ReadBack) -> u64 {
+        read.damage.as_ref().map_or(0, |damage| damage.bytes)
+    }
+
     /// A segment's file of `parts`, in a log's directory of its own.
     fn file_of(what: &str, parts: &[&[u8]]) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("siglake-wal-{what}-{}", uuid::Uuid::now_v7().simple()));
@@ -1394,61 +1568,74 @@ mod tests {
         let shape = crate::batch::Shape::Otel;
         let (a, b, c) = (request(3), request(2), request(4));
         let (fa, fb, fc) = (frame_of(&a, Encoding::Identity, Some([7; 16])), frame_of(&b, Encoding::Identity, None), frame_of(&c, Encoding::Identity, None));
-        // Two whole requests and one cut short: what a kill in a write leaves.
-        let (dir, path) = file_of("torn", &[&fa, &fb, &fc[..20]]);
-        let read = read_back(&path, shape, false).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (20, 0, false));
-        let segment = read.segment.unwrap();
-        assert_eq!((segment.payloads, segment.keys, segment.records), (vec![a.clone(), b.clone()], vec![[7; 16]], 5));
-        // The same whether the server is told to read past damage or not.
-        assert_eq!(read_back(&path, shape, true).unwrap().torn, 20);
-        // Cut in its header, in its body, and in the key after its body.
-        for cut in [1, FRAME_HEADER - 1, FRAME_HEADER, fa.len() - 17, fa.len() - 1] {
-            std::fs::write(&path, [&fb[..], &fa[..cut]].concat()).unwrap();
-            let read = read_back(&path, shape, false).unwrap();
-            assert_eq!((read.torn, read.past, read.deleted), (cut as u64, 0, false), "cut at {cut}");
-            assert_eq!(read.segment.unwrap().payloads, vec![b.clone()]);
+        // The same whether the server is told to stop at damage or not: a
+        // torn end is none, and nothing is kept of it.
+        for at in [stopping, going_on] {
+            // Two whole requests and one cut short: what a kill in a write leaves.
+            let (dir, path) = file_of("torn", &[&fa, &fb, &fc[..20]]);
+            let read = read_back(&path, shape, &at(&path)).unwrap();
+            assert_eq!((read.torn, past(&read), read.deleted), (20, 0, false));
+            let segment = read.segment.unwrap();
+            assert_eq!((segment.payloads, segment.keys, segment.records), (vec![a.clone(), b.clone()], vec![[7; 16]], 5));
+            // Cut in its header, in its body, and in the key after its body.
+            for cut in [1, FRAME_HEADER - 1, FRAME_HEADER, fa.len() - 17, fa.len() - 1] {
+                std::fs::write(&path, [&fb[..], &fa[..cut]].concat()).unwrap();
+                let read = read_back(&path, shape, &at(&path)).unwrap();
+                assert_eq!((read.torn, past(&read), read.deleted), (cut as u64, 0, false), "cut at {cut}");
+                assert_eq!(read.segment.unwrap().payloads, vec![b.clone()]);
+            }
+            // Blocks of the file that were never written, which read as
+            // nothing: no frames, and an end like any other.
+            std::fs::write(&path, [&fa[..], &[0u8; 5000][..]].concat()).unwrap();
+            let read = read_back(&path, shape, &at(&path)).unwrap();
+            assert_eq!((read.torn, past(&read), read.deleted), (5000, 0, false));
+            assert_eq!(read.segment.unwrap().payloads, vec![a.clone()]);
+            // A checksum that fails with nothing whole after it is an end too:
+            // the last round of appends did not all reach the disk.
+            let mut spoiled = fc.clone();
+            spoiled[FRAME_HEADER + 3] ^= 0x40;
+            std::fs::write(&path, [&fa[..], &spoiled[..]].concat()).unwrap();
+            let read = read_back(&path, shape, &at(&path)).unwrap();
+            assert_eq!((read.torn, past(&read), read.deleted), (fc.len() as u64, 0, false));
+            // A file of nothing whole holds nothing acknowledged: it is
+            // deleted, and said to be.
+            std::fs::write(&path, &fc[..fc.len() - 1]).unwrap();
+            let read = read_back(&path, shape, &at(&path)).unwrap();
+            assert_eq!((read.segment.is_none(), read.torn, past(&read), read.deleted), (true, fc.len() as u64 - 1, 0, true));
+            assert!(!path.exists());
+            std::fs::write(&path, b"").unwrap();
+            let read = read_back(&path, shape, &at(&path)).unwrap();
+            assert_eq!((read.segment.is_none(), read.torn, past(&read), read.deleted), (true, 0, 0, true));
+            assert!(!path.exists());
+            assert!(!dir.join(DAMAGED_DIR).exists());
+            std::fs::remove_dir_all(&dir).ok();
         }
-        // Blocks of the file that were never written, which read as
-        // nothing: no frames, and an end like any other.
-        std::fs::write(&path, [&fa[..], &[0u8; 5000][..]].concat()).unwrap();
-        let read = read_back(&path, shape, false).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (5000, 0, false));
-        assert_eq!(read.segment.unwrap().payloads, vec![a.clone()]);
-        // A checksum that fails with nothing whole after it is an end too:
-        // the last round of appends did not all reach the disk.
-        let mut spoiled = fc.clone();
-        spoiled[FRAME_HEADER + 3] ^= 0x40;
-        std::fs::write(&path, [&fa[..], &spoiled[..]].concat()).unwrap();
-        let read = read_back(&path, shape, false).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (fc.len() as u64, 0, false));
-        // A file of nothing whole holds nothing acknowledged: it is
-        // deleted, and said to be.
-        std::fs::write(&path, &fc[..fc.len() - 1]).unwrap();
-        let read = read_back(&path, shape, false).unwrap();
-        assert_eq!((read.segment.is_none(), read.torn, read.past, read.deleted), (true, fc.len() as u64 - 1, 0, true));
-        assert!(!path.exists());
-        std::fs::write(&path, b"").unwrap();
-        let read = read_back(&path, shape, false).unwrap();
-        assert_eq!((read.segment.is_none(), read.torn, read.past, read.deleted), (true, 0, 0, true));
-        assert!(!path.exists());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn bytes_that_are_no_request_with_a_whole_one_after_them_stop_the_start_and_nothing_is_deleted() {
+    fn bytes_that_are_no_request_with_a_whole_one_after_them_are_left_out_and_said_and_stop_a_start_told_to() {
         let shape = crate::batch::Shape::Otel;
         let (a, b, c) = (request(3), request(2), request(4));
         let (fa, fb, fc) = (frame_of(&a, Encoding::Identity, Some([7; 16])), frame_of(&b, Encoding::Identity, None), frame_of(&c, Encoding::Identity, Some([9; 16])));
         let zipped = Bytes::from(crate::bench::compress(Encoding::Zstd, &request(40)).unwrap());
         let fz = frame_of(&zipped, Encoding::Zstd, None);
+        // The next file of that name, as a log has one: a new file, and not
+        // the one before written over, which a server never does to a file
+        // it reads back.
+        let put = |path: &Path, bytes: Vec<u8>| {
+            std::fs::remove_file(path).ok();
+            std::fs::write(path, bytes).unwrap();
+        };
+        // A start told to stop: it says where, deletes nothing and keeps
+        // nothing, the file being where it was.
+        let kept_files = |path: &Path| std::fs::read_dir(stopping(path).root.join(DAMAGED_DIR)).map_or(0, |kept| kept.count());
         let refused = |path: &Path, from: usize, len: usize| {
-            let before = std::fs::read(path).unwrap();
-            let err = format!("{:#}", read_back(path, shape, false).err().expect("a start on a damaged file"));
+            let (before, kept_before) = (std::fs::read(path).unwrap(), kept_files(path));
+            let err = format!("{:#}", read_back(path, shape, &stopping(path)).err().expect("a start on a damaged file"));
             assert!(err.contains(&format!("the log is damaged in {}", path.display())), "{err}");
             assert!(err.contains(&format!("the {len} bytes from byte {from} are no whole request, and a whole request lies after them, at byte {}", from + len)), "{err}");
-            assert!(err.contains("Nothing was deleted") && err.contains("--wal-past-damage"), "{err}");
-            assert_eq!(std::fs::read(path).unwrap(), before, "the file is as it was");
+            assert!(err.contains("Nothing was deleted") && err.contains("--wal-stop-at-damage"), "{err}");
+            assert_eq!((std::fs::read(path).unwrap(), kept_files(path)), (before, kept_before), "the file is as it was");
         };
         // One byte of the second request's body is another: an
         // acknowledged request that can no longer be read, with one after it.
@@ -1456,35 +1643,51 @@ mod tests {
         spoiled[FRAME_HEADER + 2] ^= 0x01;
         let (dir, path) = file_of("damaged", &[&fa, &spoiled, &fc]);
         refused(&path, fa.len(), fb.len());
-        // Told to read past it: the requests before and after, and the
-        // bytes left out counted.
-        let read = read_back(&path, shape, true).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (0, fb.len() as u64, false));
+        // A start not told to stop goes on: the requests before and
+        // after, the bytes left out counted and said, and the file kept as
+        // it was found, under a name of its own.
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((read.torn, past(&read), read.deleted), (0, fb.len() as u64, false));
+        let damage = read.damage.as_ref().unwrap();
+        assert_eq!(damage.what, vec![format!("the {} bytes from byte {} are no whole request, and a whole request lies after them, at byte {}", fb.len(), fa.len(), fa.len() + fb.len())]);
+        let kept = damage.kept.clone().unwrap();
+        assert_eq!(kept, dir.join(DAMAGED_DIR).join("shard-00+0000000000001-00000000.wal.kept"));
+        assert_eq!(std::fs::read(&kept).unwrap(), [&fa[..], &spoiled[..], &fc[..]].concat());
+        let said = damage.said(&dir);
+        assert!(said.starts_with(&format!("the log is damaged in {}: the {} bytes from byte {}", path.display(), fb.len(), fa.len())), "{said}");
+        assert!(said.contains(&format!("Those {} bytes were left out", fb.len())) && said.contains("a request in them may have been acknowledged, and is not in the table"), "{said}");
+        assert!(said.contains(&format!("kept as it was found at {}", kept.display())) && said.contains("the server never deletes it") && said.contains("--wal-stop-at-damage"), "{said}");
         let segment = read.segment.unwrap();
         assert_eq!((segment.payloads, segment.keys, segment.records), (vec![a.clone(), c.clone()], vec![[7; 16], [9; 16]], 7));
         // The first request of the file, with a compressed one after it.
         let mut first = fa.clone();
         first[0] ^= 0x10;
-        std::fs::write(&path, [&first[..], &fz[..]].concat()).unwrap();
+        put(&path, [&first[..], &fz[..]].concat());
         refused(&path, 0, fa.len());
-        assert_eq!(read_back(&path, shape, true).unwrap().segment.unwrap().records, 40);
+        assert_eq!(read_back(&path, shape, &going_on(&path)).unwrap().segment.unwrap().records, 40);
         // Blocks that read as nothing between requests: the earlier blocks
         // of a round whose later ones reached the disk, or blocks lost.
-        std::fs::write(&path, [&fa[..], &[0u8; 4096][..], &fb[..], &fc[..]].concat()).unwrap();
+        put(&path, [&fa[..], &[0u8; 4096][..], &fb[..], &fc[..]].concat());
         refused(&path, fa.len(), 4096);
         // Damage, and a torn end after the requests that follow it: the
         // damage is what is said, and read past, the end is left out.
-        std::fs::write(&path, [&fa[..], &spoiled[..], &fc[..], &fz[..30]].concat()).unwrap();
+        put(&path, [&fa[..], &spoiled[..], &fc[..], &fz[..30]].concat());
         refused(&path, fa.len(), fb.len());
-        let read = read_back(&path, shape, true).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (30, fb.len() as u64, false));
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((read.torn, past(&read), read.deleted), (30, fb.len() as u64, false));
         assert_eq!(read.segment.unwrap().payloads, vec![a.clone(), c.clone()]);
-        // Two places.
-        std::fs::write(&path, [&spoiled[..], &fa[..], &[0xffu8; 7][..], &fc[..]].concat()).unwrap();
+        // Two places, each said.
+        put(&path, [&spoiled[..], &fa[..], &[0xffu8; 7][..], &fc[..]].concat());
         refused(&path, 0, fb.len());
-        let read = read_back(&path, shape, true).unwrap();
-        assert_eq!((read.torn, read.past), (0, fb.len() as u64 + 7));
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((read.torn, past(&read)), (0, fb.len() as u64 + 7));
+        assert_eq!(read.damage.as_ref().unwrap().what.len(), 2);
+        assert!(read.damage.as_ref().unwrap().what[1].starts_with(&format!("the 7 bytes from byte {} are no whole request", fb.len() + fa.len())));
         assert_eq!(read.segment.unwrap().payloads, vec![a, c]);
+        // Each file that was gone on from is kept, one beside the other
+        // where they had one name: four that held different bytes.
+        assert_eq!(kept_files(&path), 4);
+        assert_eq!(std::fs::read(&kept).unwrap(), [&fa[..], &spoiled[..], &fc[..]].concat());
         // The keys of a committed segment are kept beside the log from
         // every whole request of it, those after damage too.
         let committed = recorded(&record(1, [path.clone()]));
@@ -1495,30 +1698,133 @@ mod tests {
     }
 
     #[test]
-    fn a_request_whole_by_its_checksum_that_does_not_read_back_stops_the_start() {
+    fn a_request_whole_by_its_checksum_that_does_not_read_back_is_left_out_and_said_and_stops_a_start_told_to() {
         let shape = crate::batch::Shape::Otel;
         let (a, c) = (request(3), request(4));
         let (fa, fc) = (frame_of(&a, Encoding::Identity, None), frame_of(&c, Encoding::Identity, None));
         // Said to be compressed, and not: no torn write has a checksum that holds.
         let not_zipped = frame_of(b"\x28\xb5\x2f\xfd and nothing a decompressor reads", Encoding::Zstd, None);
+        let put = |path: &Path, bytes: Vec<u8>| {
+            std::fs::remove_file(path).ok();
+            std::fs::write(path, bytes).unwrap();
+        };
         let (dir, path) = file_of("unread", &[&fa, &not_zipped, &fc]);
         let before = std::fs::read(&path).unwrap();
-        let err = format!("{:#}", read_back(&path, shape, false).err().expect("a start on it"));
+        let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start on it"));
         assert!(err.contains(&format!("the log is damaged in {}: the request at byte {} is whole by its checksum and does not read back as a request (it does not decompress)", path.display(), fa.len())), "{err}");
-        assert!(err.contains("Nothing was deleted") && err.contains("--wal-past-damage"), "{err}");
+        assert!(err.contains("Nothing was deleted") && err.contains("--wal-stop-at-damage"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        let read = read_back(&path, shape, true).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (0, not_zipped.len() as u64, false));
+        assert!(!dir.join(DAMAGED_DIR).exists());
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((read.torn, past(&read), read.deleted), (0, not_zipped.len() as u64, false));
+        let damage = read.damage.as_ref().unwrap();
+        assert_eq!(damage.what, vec![format!("the request at byte {} is whole by its checksum and does not read back as a request (it does not decompress)", fa.len())]);
+        assert_eq!(std::fs::read(damage.kept.as_ref().unwrap()).unwrap(), before);
         assert_eq!(read.segment.unwrap().payloads, vec![a.clone(), c.clone()]);
         // Plain, and no export request: a field that says it is longer than the bytes there are.
         let no_request = frame_of(&[0x0a, 0x7f, 1, 2, 3], Encoding::Identity, None);
-        std::fs::write(&path, [&fa[..], &no_request[..]].concat()).unwrap();
-        let err = format!("{:#}", read_back(&path, shape, false).err().expect("a start on it"));
+        put(&path, [&fa[..], &no_request[..]].concat());
+        let err = format!("{:#}", read_back(&path, shape, &stopping(&path)).err().expect("a start on it"));
         assert!(err.contains("does not read back as a request (its rows cannot be counted)"), "{err}");
-        let read = read_back(&path, shape, true).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (0, no_request.len() as u64, false));
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!((read.torn, past(&read), read.deleted), (0, no_request.len() as u64, false));
+        assert!(read.damage.as_ref().unwrap().what[0].ends_with("(its rows cannot be counted)"));
         assert_eq!(read.segment.unwrap().payloads, vec![a]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_as_it_was_found_and_nothing_kept_is_replayed_or_deleted() {
+        use std::os::unix::fs::MetadataExt;
+        let shape = crate::batch::Shape::Otel;
+        let (a, b, c) = (request(3), request(2), request(4));
+        let (fa, fb, fc) = (frame_of(&a, Encoding::Identity, None), frame_of(&b, Encoding::Identity, None), frame_of(&c, Encoding::Identity, None));
+        let mut spoiled = fb.clone();
+        spoiled[FRAME_HEADER + 2] ^= 0x01;
+        let found = [&fa[..], &spoiled[..], &fc[..]].concat();
+        // The log of a table, under the server's directory.
+        let root = std::env::temp_dir().join(format!("siglake-wal-kept-{}", uuid::Uuid::now_v7().simple()));
+        let log = root.join("tables").join("acme.logs");
+        let path = log.join("shard-03").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &found).unwrap();
+        let at = AtDamage { stop: false, root: root.clone() };
+        let read = read_back(&path, shape, &at).unwrap();
+        assert_eq!(read.segment.unwrap().payloads, vec![a.clone(), c.clone()]);
+        // Named by where the file was, so that no other file of any table
+        // or thread has the name, and not as a segment is named.
+        let kept = read.damage.unwrap().kept.unwrap();
+        assert_eq!(kept, root.join(DAMAGED_DIR).join("tables+acme.logs+shard-03+0000000000001-00000000.wal.kept"));
+        assert_eq!(std::fs::read(&kept).unwrap(), found);
+        // The same file under a second name: it takes no room.
+        let (is, was) = (std::fs::metadata(&kept).unwrap(), std::fs::metadata(&path).unwrap());
+        assert_eq!((is.ino(), is.nlink()), (was.ino(), 2));
+        assert_eq!(damaged_kept_bytes(&root), found.len() as u64);
+        // A start that stopped before the file's rows were committed finds
+        // the file again: it is kept already, and not a second time.
+        let again = read_back(&path, shape, &at).unwrap().damage.unwrap().kept.unwrap();
+        assert_eq!((again, std::fs::read_dir(root.join(DAMAGED_DIR)).unwrap().count()), (kept.clone(), 1));
+        // Nothing kept is taken for a segment, whatever it is named: a file
+        // named as a segment is one is put there to show it. Nor is the
+        // file a server's hold is on, nor a directory named as a segment.
+        let stray = root.join(DAMAGED_DIR).join("0000000000001-00000007.wal");
+        std::fs::write(&stray, &fa).unwrap();
+        std::fs::write(root.join(HELD_FILE), b"1").unwrap();
+        std::fs::create_dir_all(log.join("shard-03").join("0000000000001-00000009.wal")).unwrap();
+        std::fs::create_dir_all(root.join("tables").join("acme.wal")).unwrap();
+        assert_eq!(left(&root, &HashSet::new()).unwrap(), (Vec::new(), 0));
+        assert_eq!(left(&log, &HashSet::new()).unwrap(), (vec![path.clone()], 0));
+        // The file's rows are committed and the log lets go of it: what
+        // was kept stays, byte for byte.
+        let committed = recorded(&record(1, [path.clone()]));
+        assert_eq!(left(&log, &committed).unwrap(), (Vec::new(), 1));
+        assert!(!path.exists());
+        assert_eq!((std::fs::read(&kept).unwrap(), std::fs::read(&stray).unwrap()), (found.clone(), fa.clone()));
+        // Where the file system gives no second name, a copy. And a file
+        // of the same name that holds something else is kept beside the
+        // first, not over it.
+        let other = [&spoiled[..], &fc[..]].concat();
+        std::fs::write(&path, &other).unwrap();
+        let copy = keep_damaged_as(&root, &path, false).unwrap();
+        assert_eq!(copy, root.join(DAMAGED_DIR).join("tables+acme.logs+shard-03+0000000000001-00000000.wal.1.kept"));
+        assert_ne!(std::fs::metadata(&copy).unwrap().ino(), std::fs::metadata(&path).unwrap().ino());
+        assert_eq!((std::fs::read(&copy).unwrap(), std::fs::read(&kept).unwrap()), (other.clone(), found.clone()));
+        // A copy is known again by what it holds.
+        assert_eq!(keep_damaged_as(&root, &path, false).unwrap(), copy);
+        assert_eq!(damaged_kept_bytes(&root), (found.len() + other.len() + fa.len()) as u64);
+        // Where the file cannot be kept the start says so, and goes on
+        // with what can be read.
+        let blocked = std::env::temp_dir().join(format!("siglake-wal-not-kept-{}", uuid::Uuid::now_v7().simple()));
+        let path = blocked.join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &found).unwrap();
+        std::fs::write(blocked.join(DAMAGED_DIR), b"").unwrap();
+        let read = read_back(&path, shape, &AtDamage { stop: false, root: blocked.clone() }).unwrap();
+        let damage = read.damage.as_ref().unwrap();
+        assert!(damage.kept.is_err() && !damage.stays, "{damage:?}");
+        assert!(damage.said(&blocked).contains(&format!("could not be kept under {}", blocked.join(DAMAGED_DIR).display())) && damage.said(&blocked).contains("it is deleted, as every file of the log is, when the rows replayed from it are committed"), "{}", damage.said(&blocked));
+        assert_eq!(read.segment.unwrap().payloads, vec![a, c]);
+        // One with no request that reads back has nothing to replay, and a
+        // file of nothing is deleted at once: not this one, which would be
+        // gone unseen. It stays where it is, for the next start to find.
+        let not_zipped = frame_of(b"\x28\xb5\x2f\xfd and nothing a decompressor reads", Encoding::Zstd, None);
+        let alone = blocked.join("shard-00").join("0000000000001-00000001.wal");
+        std::fs::write(&alone, &not_zipped).unwrap();
+        for _ in 0..2 {
+            let read = read_back(&alone, shape, &AtDamage { stop: false, root: blocked.clone() }).unwrap();
+            let damage = read.damage.as_ref().unwrap();
+            assert!(read.segment.is_none() && !read.deleted && damage.stays && damage.kept.is_err());
+            assert!(damage.said(&blocked).contains("it is left where it is, and the next start finds it again"), "{}", damage.said(&blocked));
+            assert_eq!(std::fs::read(&alone).unwrap(), not_zipped);
+        }
+        // Where it can be kept, it is, and the log lets go of it at once.
+        std::fs::remove_file(blocked.join(DAMAGED_DIR)).unwrap();
+        let read = read_back(&alone, shape, &AtDamage { stop: false, root: blocked.clone() }).unwrap();
+        let kept = read.damage.as_ref().unwrap().kept.clone().unwrap();
+        assert!(read.segment.is_none() && read.deleted && !alone.exists());
+        assert_eq!(std::fs::read(&kept).unwrap(), not_zipped);
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&blocked).ok();
     }
 
     /// More than three gibibytes of memory for some seconds: run by name
@@ -1552,8 +1858,8 @@ mod tests {
         let (before, after) = (request(20), request(30));
         let (dir, path) = file_of("large", &[&frame_of(&before, Encoding::Identity, None), &frame_of(&zipped, Encoding::Zstd, Some([3; 16])), &frame_of(&after, Encoding::Identity, None)]);
         // It is read back, and so is the request after it.
-        let read = read_back(&path, crate::batch::Shape::Otel, false).unwrap();
-        assert_eq!((read.torn, read.past, read.deleted), (0, 0, false));
+        let read = read_back(&path, crate::batch::Shape::Otel, &stopping(&path)).unwrap();
+        assert_eq!((read.torn, past(&read), read.deleted), (0, 0, false));
         let segment = read.segment.unwrap();
         assert_eq!((segment.payloads.len(), segment.records, segment.keys), (3, 51, vec![[3; 16]]));
         assert_eq!(segment.payloads[1].len(), bytes);
@@ -1580,7 +1886,7 @@ mod tests {
         let read = through_within(&data, 1000);
         assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.unsure), (1, 0, Some(fa.len()), true));
         let (dir, path) = file_of("unsure", &[&data]);
-        assert!(read_back(&path, crate::batch::Shape::Otel, false).unwrap().segment.is_some());
+        assert!(read_back(&path, crate::batch::Shape::Otel, &stopping(&path)).unwrap().segment.is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 
