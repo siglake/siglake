@@ -1405,6 +1405,9 @@ impl Engine {
                 let all = tables.all();
                 let moved = Engine::moved(&all).await;
                 for ((name, table), moved) in all.iter().zip(moved) {
+                    // What a table keeps of other versions, for parts of
+                    // questions, is let go by its age here.
+                    table.let_go_of_told();
                     let looked = match moved {
                         Ok(true) => table.follow().await,
                         Ok(false) => Ok(None),

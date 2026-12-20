@@ -36,8 +36,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+/// The clock the versions kept for parts of questions are aged by
+/// ([`Told`]): the runtime's, which a test moves without waiting.
+type ToldAt = tokio::time::Instant;
 
 use anyhow::Context;
 use arrow::array::{AsArray, RecordBatch, RecordBatchOptions, StringArray};
@@ -173,7 +177,84 @@ struct Loaded {
     indexed: Indexed,
     /// The table's term packs, as the table names them.
     packs: Vec<PackAt>,
+    /// What the parts of questions are told from of this version's files
+    /// ([`crate::shared::Ranked`]): made when the first part is planned at
+    /// the version, and never for a reader that plans no part.
+    ranked: OnceLock<Arc<crate::shared::Ranked>>,
 }
+
+impl Loaded {
+    /// What the parts of questions are told from of this version's files:
+    /// made once for the version, by whichever part asks first.
+    fn ranked(&self) -> Arc<crate::shared::Ranked> {
+        self.ranked.get_or_init(|| Arc::new(crate::shared::Ranked::of(self.files.iter().map(|file| (&file.key, file.size, file.rows, file.min_ts_ns, file.max_ts_ns))))).clone()
+    }
+}
+
+/// The most versions of a table a reader keeps beside the one it answers
+/// its own questions from, see [`Told`].
+const TOLD_MOST: usize = 4;
+/// How long such a version is kept after a part was last planned at it.
+const TOLD_FOR: Duration = Duration::from_secs(60);
+
+/// The versions of a table a reader keeps beside the one it answers its own
+/// questions from: those that parts of questions were told to be planned at
+/// ([`crate::shared`]), each with when a part was last planned at it.
+///
+/// Readers of a table that is being written hold different versions most of
+/// the time, and the parts of one question are of one version's rows: so a
+/// reader that is asked for a part at a version it does not hold reads that
+/// version's list of files, and keeps it here for the parts that follow,
+/// which are mostly of the same few versions. It is never the version the
+/// reader's own questions are answered from, in either direction: those
+/// keep the newest the reader has followed the table to.
+///
+/// What is kept is bounded: [`TOLD_MOST`] versions at the most, the one a
+/// part was planned at longest ago making room for another; and one that no
+/// part was planned at for [`TOLD_FOR`] is let go the next time the table
+/// is planned with at a told version or looked at for a newer one. A plan
+/// that was made at a version keeps that version's list for itself: letting
+/// go here ends nothing that is under way.
+#[derive(Debug, Default)]
+struct Told {
+    versions: Vec<(ToldAt, Arc<Loaded>)>,
+}
+
+impl Told {
+    /// Lets go of each version no part was planned at for [`TOLD_FOR`].
+    fn let_go(&mut self, now: ToldAt) {
+        self.versions.retain(|(planned, _)| now.saturating_duration_since(*planned) < TOLD_FOR);
+    }
+
+    /// The version, if it is kept: a part is planned at it now.
+    fn get(&mut self, version: u64, now: ToldAt) -> Option<Arc<Loaded>> {
+        self.let_go(now);
+        let (planned, loaded) = self.versions.iter_mut().find(|(_, loaded)| loaded.version == version)?;
+        *planned = now;
+        Some(loaded.clone())
+    }
+
+    /// Keeps `loaded`, a part being planned at it now.
+    fn keep(&mut self, loaded: Arc<Loaded>, now: ToldAt) {
+        self.let_go(now);
+        self.versions.retain(|(_, kept)| kept.version != loaded.version);
+        while self.versions.len() >= TOLD_MOST {
+            let longest_ago = (0..self.versions.len()).min_by_key(|&at| self.versions[at].0).expect("a version kept");
+            self.versions.swap_remove(longest_ago);
+        }
+        self.versions.push((now, loaded));
+    }
+
+    /// The versions kept now, but for `version`, which the reader is about
+    /// to answer its own questions from and so keeps without this.
+    fn beside(&mut self, version: u64, now: ToldAt) -> Vec<Arc<Loaded>> {
+        self.let_go(now);
+        self.versions.retain(|(_, kept)| kept.version != version);
+        self.versions.iter().map(|(_, kept)| kept.clone()).collect()
+    }
+}
+
+const TOLD: &str = "the versions kept for parts of questions";
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -325,6 +406,11 @@ pub struct LogsTable {
     /// reader of a version holds at a time.
     loaded: RwLock<Option<Arc<Loaded>>>,
     reading: tokio::sync::Mutex<()>,
+    /// The versions kept beside that one for parts of questions that were
+    /// asked at them, and a lock one reader of such a version holds at a
+    /// time. See [`Told`].
+    told: Mutex<Told>,
+    telling: tokio::sync::Mutex<()>,
     /// A look for the version after the one the table was first read at,
     /// when that read did not look itself. See [`LogsTable::settle`].
     unsettled: Mutex<Option<Unsettled>>,
@@ -341,7 +427,7 @@ impl LogsTable {
     /// the table is followed through, see [`LogsTable::follow`]. `shape`
     /// says what the table holds: log records, or spans.
     pub fn new(store: Store, plain: Store, url: ObjectStoreUrl, shape: Shape, indexes: Arc<Indexes>, footers: Arc<Footers>, packs: Arc<Packs>, options: ScanOptions) -> Self {
-        LogsTable { store, plain, url, shape, schema: read_schema(shape), loaded: RwLock::new(None), reading: tokio::sync::Mutex::new(()), unsettled: Mutex::new(None), indexes, footers, packs, options, work: ScanWork::default() }
+        LogsTable { store, plain, url, shape, schema: read_schema(shape), loaded: RwLock::new(None), reading: tokio::sync::Mutex::new(()), told: Mutex::default(), telling: tokio::sync::Mutex::new(()), unsettled: Mutex::new(None), indexes, footers, packs, options, work: ScanWork::default() }
     }
 
     /// What the table's term packs hold of each index file for `question`
@@ -398,6 +484,14 @@ impl LogsTable {
             (false, _) => (siglake::iceberg::read_snapshot_from_manifests(store, self.shape).await?, true),
         };
         let snapshot = snapshot.with_context(|| format!("there is no table at {}", self.store.url))?;
+        Ok((self.of_snapshot(snapshot)?, looked))
+    }
+
+    /// What a reader holds of a version of the table, from the version as
+    /// the store gave it: each file's place, sizes and times, what the
+    /// table says its indexes hold, and its term packs. The indexes are
+    /// told where the files' directories lie.
+    fn of_snapshot(&self, snapshot: siglake::iceberg::Snapshot) -> anyhow::Result<Arc<Loaded>> {
         let root = self.store.url.trim_end_matches('/');
         let key = |url: &str| -> anyhow::Result<Path> {
             let relative = url.strip_prefix(root).with_context(|| format!("{url} is outside the table location"))?;
@@ -428,7 +522,7 @@ impl LogsTable {
             .iter()
             .map(|pack| Ok(PackAt { key: key(&pack.path)?, size: pack.size, tail: pack.tail, tally: pack.tally.map(|(offset, length)| offset..offset + length), least: pack.least }))
             .collect::<anyhow::Result<Vec<PackAt>>>()?;
-        Ok((Arc::new(Loaded { version: snapshot.version, rows: snapshot.rows, files, listed: snapshot.listed, indexed, packs }), looked))
+        Ok(Arc::new(Loaded { version: snapshot.version, rows: snapshot.rows, files, listed: snapshot.listed, indexed, packs, ranked: OnceLock::new() }))
     }
 
     /// The version questions are answered from and the table's place in a
@@ -471,14 +565,19 @@ impl LogsTable {
             return None;
         }
         {
-            let data: HashSet<&Path> = loaded.files.iter().map(|file| &file.key).collect();
-            let indexes: HashSet<&Path> = loaded.files.iter().filter_map(|file| file.index.as_ref().map(|(key, _)| key)).collect();
+            // With what the versions kept for parts of questions hold: a
+            // part planned at one of them reads its files' footers and
+            // indexes as any question does.
+            let beside = self.told.lock().expect(TOLD).beside(loaded.version, ToldAt::now());
+            let versions = || std::iter::once(&loaded).chain(&beside);
+            let data: HashSet<&Path> = versions().flat_map(|version| &version.files).map(|file| &file.key).collect();
+            let indexes: HashSet<&Path> = versions().flat_map(|version| &version.files).filter_map(|file| file.index.as_ref().map(|(key, _)| key)).collect();
             // Freed here, by whoever looked for the later version, and
             // under none of the locks a question takes to ask for a
             // footer or a directory.
             let mut gone = self.footers.retain(|path| data.contains(path));
             gone.add(self.indexes.retain(|path| indexes.contains(path)));
-            gone.add(self.packs.retain(|path| loaded.packs.iter().any(|pack| pack.key == *path)));
+            gone.add(self.packs.retain(|path| versions().flat_map(|version| &version.packs).any(|pack| pack.key == *path)));
         }
         let version = loaded.version;
         *self.loaded.write().expect("the table's version") = Some(loaded);
@@ -590,6 +689,94 @@ impl LogsTable {
     /// with what the table says its indexes hold, so this comes first.
     pub async fn load(&self) -> Result<()> {
         self.loaded().await.map(|_| ())
+    }
+
+    /// The version of the table a question is planned from: the one this
+    /// reader answers from; or, for a part of a question that was asked at
+    /// another version ([`crate::shared::Share::told`]), that one, read
+    /// beside it.
+    async fn loaded_of(&self, share: Option<&crate::shared::Share>) -> Result<Arc<Loaded>> {
+        let held = self.loaded().await?;
+        match share.and_then(|share| share.told(&self.store.url)) {
+            Some(version) if version != held.version => self.at(version, &held).await,
+            _ => Ok(held),
+        }
+    }
+
+    /// Version `version` of the table, which a part of a question is asked
+    /// at and this reader, answering from `held`, does not hold: kept from
+    /// an earlier part ([`Told`]), or read now, one request where the
+    /// version has a list of its files, and kept for the parts that follow.
+    /// The version the reader answers its own questions from stays as it
+    /// is, whether `version` is before it or after it.
+    ///
+    /// The part is refused where the store has no such version: the table's
+    /// upkeep has taken it out, as it does once another has stood in its
+    /// place for the grace period, or it never was. It is not planned from
+    /// another version in its place, and not from no files. And it is
+    /// refused where the version says other things of its indexes than the
+    /// version held does: what a plan's rules do with a question is decided
+    /// from the version held ([`LogsTable::indexed`]), before any scan is
+    /// planned, and a scan of a version whose indexes hold something else
+    /// would not be the scan those rules counted on.
+    async fn at(&self, version: u64, held: &Loaded) -> Result<Arc<Loaded>> {
+        let kept = || self.told.lock().expect(TOLD).get(version, ToldAt::now());
+        if let Some(loaded) = kept() {
+            return Ok(loaded);
+        }
+        let _one = self.telling.lock().await;
+        // Read while this part waited, for another part of the same version.
+        if let Some(loaded) = kept() {
+            return Ok(loaded);
+        }
+        // Other parts are planned while the store is waited for. A test of
+        // parts planned at once has each give way here first, so that they
+        // do meet, whether or not its store makes anything wait.
+        #[cfg(test)]
+        tokio::task::yield_now().await;
+        let Some(snapshot) = siglake::iceberg::read_snapshot_at(&self.store, self.shape, version, self.options.file_list).await.map_err(df)? else {
+            return Err(crate::shared::refused(format!("the question is asked at version {version} of a table that this reader holds at version {}, and the store has no version {version} for it to read", held.version)));
+        };
+        let loaded = self.of_snapshot(snapshot).map_err(df)?;
+        if loaded.indexed != held.indexed {
+            return Err(crate::shared::refused(format!("the question is asked at version {version} of a table whose indexes say other things of themselves there than at version {}, which this reader holds", held.version)));
+        }
+        self.told.lock().expect(TOLD).keep(loaded.clone(), ToldAt::now());
+        Ok(loaded)
+    }
+
+    /// Lets go of the versions kept for parts of questions that no part was
+    /// planned at for a while ([`Told`]): called each time the reader's
+    /// tables are looked at for newer versions ([`crate::Engine::follow`]),
+    /// whether this one has moved or not.
+    pub(crate) fn let_go_of_told(&self) {
+        self.told.lock().expect(TOLD).let_go(ToldAt::now());
+    }
+
+    /// The versions kept for parts of questions, for a test.
+    #[cfg(test)]
+    pub(crate) fn told_versions(&self) -> Vec<u64> {
+        let mut versions: Vec<u64> = self.told.lock().expect(TOLD).versions.iter().map(|(_, kept)| kept.version).collect();
+        versions.sort_unstable();
+        versions
+    }
+
+    /// The versions, of the one held and those kept for parts of questions,
+    /// whose files have been ranked for parts, for a test.
+    #[cfg(test)]
+    pub(crate) fn ranked_versions(&self) -> Vec<u64> {
+        let kept: Vec<Arc<Loaded>> = self.told.lock().expect(TOLD).versions.iter().map(|(_, kept)| kept.clone()).collect();
+        let mut versions: Vec<u64> = self.current().iter().chain(&kept).filter(|loaded| loaded.ranked.get().is_some()).map(|loaded| loaded.version).collect();
+        versions.sort_unstable();
+        versions
+    }
+
+    /// The part of this table a question planned for `share` is of, as a
+    /// scan of the table finds it, for a test.
+    #[cfg(test)]
+    pub(crate) async fn part_of(&self, share: &crate::shared::Share) -> Result<Arc<crate::shared::Part>> {
+        let loaded = self.loaded_of(Some(share)).await?;
+        Ok(self.part(Some(share), &loaded)?.expect("a part"))
     }
 
     /// Whether the table's files came from its file list. `None` until the
@@ -728,12 +915,13 @@ impl LogsTable {
         Ok(self.placed_units(files, None, of).await?.0.into_iter().map(|(_, unit)| unit).collect())
     }
 
-    /// The part of this table the question planned in `state` is of, when
-    /// it is of a part ([`crate::shared`]): told from every file of the
-    /// version held.
-    fn part(&self, state: &dyn Session, loaded: &Loaded) -> Result<Option<Arc<crate::shared::Part>>> {
-        match crate::shared::Share::of(state) {
-            Some(share) => Ok(Some(Arc::new(share.table(&self.store.url, loaded.version, loaded.files.iter().map(|file| (&file.key, file.size, file.rows, file.min_ts_ns, file.max_ts_ns)))?))),
+    /// The part of this table a question planned for `share` is of, when
+    /// it is of a part ([`crate::shared`]): told from every file of
+    /// `loaded`, the version the part is planned at
+    /// ([`LogsTable::loaded_of`]).
+    fn part(&self, share: Option<&crate::shared::Share>, loaded: &Loaded) -> Result<Option<Arc<crate::shared::Part>>> {
+        match share {
+            Some(share) => Ok(Some(Arc::new(share.table(&self.store.url, loaded.version, || loaded.ranked())?))),
             None => Ok(None),
         }
     }
@@ -1561,7 +1749,8 @@ impl LogsTable {
         filters: &[Expr],
         wanted: Vec<usize>,
     ) -> Result<HashMap<Vec<String>, u64>> {
-        let loaded = self.loaded().await?;
+        let share = crate::shared::Share::of(state);
+        let loaded = self.loaded_of(share.as_deref()).await?;
         self.work.scans.fetch_add(1, Relaxed);
         let mut questions: Vec<Node> = Vec::new();
         let mut time = TimeRange::ALL;
@@ -1583,7 +1772,7 @@ impl LogsTable {
         }
         // Of a part of the table ([`crate::shared`]): rows are counted file
         // by file, so of the files the part owns.
-        if let Some(part) = self.part(state, &loaded)? {
+        if let Some(part) = self.part(share.as_deref(), &loaded)? {
             part.dealt(crate::shared::Dealt::Files);
             inside.retain(|file| part.owns(&file.key));
             cut.retain(|file| part.owns(&file.key));
@@ -3756,7 +3945,8 @@ impl LogsTable {
     /// `newest`, the query above keeps only that many of the rows, by time,
     /// and the plan may leave out any row that cannot be one of them.
     pub(crate) async fn scan_rows(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>, newest: Option<Newest>) -> Result<Arc<dyn ExecutionPlan>> {
-        let loaded = self.loaded().await?;
+        let share = crate::shared::Share::of(state);
+        let loaded = self.loaded_of(share.as_deref()).await?;
         self.work.scans.fetch_add(1, Relaxed);
 
         let mut questions: Vec<Node> = Vec::new();
@@ -3845,7 +4035,7 @@ impl LogsTable {
         }
         // Of a part of the table ([`crate::shared`]): the files a row group
         // of the part may be in, and nothing is asked of any other.
-        let part = self.part(state, &loaded)?;
+        let part = self.part(share.as_deref(), &loaded)?;
         // Whether a file the scan reads is one whose row groups are dealt
         // among the parts: told of every part's files, before this part's
         // are taken from them.
@@ -5668,6 +5858,65 @@ mod tests {
         let gone = ShortTexts { groups: vec![(std::sync::Weak::new(), 0)], columns: None, said: Default::default() };
         assert_eq!(gone.said(), (LONGEST_SHORT, u64::MAX));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_versions_kept_for_parts_of_questions_are_few_and_let_go_by_their_age() {
+        // As the words on what is kept say: four versions, and a minute.
+        assert_eq!((TOLD_MOST, TOLD_FOR), (4, Duration::from_secs(60)));
+        let version = |version: u64| Arc::new(Loaded { version, rows: 0, files: Vec::new(), listed: true, indexed: Indexed::WORDS, packs: Vec::new(), ranked: OnceLock::new() });
+        let kept = |told: &Told| {
+            let mut versions: Vec<u64> = told.versions.iter().map(|(_, kept)| kept.version).collect();
+            versions.sort_unstable();
+            versions
+        };
+        let start = ToldAt::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+
+        // As many as that are kept, each given back as it was kept, and a
+        // version that was not kept is not there.
+        let mut told = Told::default();
+        let first = version(11);
+        told.keep(first.clone(), at(0));
+        for (n, later) in [12, 13, 14].into_iter().enumerate() {
+            told.keep(version(later), at(1 + n as u64));
+        }
+        assert_eq!(kept(&told), [11, 12, 13, 14]);
+        assert!(told.get(11, at(4)).is_some_and(|given| Arc::ptr_eq(&given, &first)));
+        assert!(told.get(15, at(4)).is_none());
+        // One more: the version a part was planned at longest ago makes
+        // room, which is 12, since a part was planned at 11 again just now.
+        told.keep(version(15), at(5));
+        assert_eq!(kept(&told), [11, 13, 14, 15]);
+        // A version kept again is kept once, and makes no other leave.
+        told.keep(version(13), at(6));
+        assert_eq!(kept(&told), [11, 13, 14, 15]);
+
+        // A version no part was planned at for a minute is let go, by the
+        // look at the table and by the next part planned or kept: 14 was
+        // planned at second 3, 11 at 4, 15 at 5 and 13 at 6.
+        told.let_go(at(62));
+        assert_eq!(kept(&told), [11, 13, 14, 15]);
+        told.let_go(at(63));
+        assert_eq!(kept(&told), [11, 13, 15]);
+        assert!(told.get(11, at(64)).is_none() && told.get(15, at(64)).is_some());
+        assert_eq!(kept(&told), [13, 15]);
+        told.keep(version(16), at(66));
+        assert_eq!(kept(&told), [15, 16]);
+        // A part planned at a version keeps it a minute more from then.
+        assert!(told.get(15, at(120)).is_some() && told.get(15, at(179)).is_some() && told.get(15, at(239)).is_none());
+        assert!(kept(&told).is_empty());
+
+        // The versions kept beside the one the reader comes to answer from:
+        // that one is not among them, and is kept here no longer; nor is
+        // one let go by its age.
+        for later in [21, 22, 23] {
+            told.keep(version(later), at(300 + later));
+        }
+        assert_eq!(told.beside(22, at(330)).iter().map(|kept| kept.version).collect::<Vec<_>>(), [21, 23]);
+        assert_eq!(kept(&told), [21, 23]);
+        assert_eq!(told.beside(9, at(382)).iter().map(|kept| kept.version).collect::<Vec<_>>(), [23]);
+        assert!(told.beside(9, at(400)).is_empty() && kept(&told).is_empty());
     }
 
     #[test]
