@@ -277,8 +277,9 @@
   next. So are those of a merge that fails once its compactor no longer
   keeps the table, of which the log says that it is not tried again
   here. It says the same, where it said "tried again", of a merge that
-  fails as a compactor hands its table to another or as a server closes
-  the table. Its
+  fails as a compactor hands its table to another, as a compactor that
+  is stopping finishes what it has under way, or as a server closes the
+  table; a compactor's report still names such a merge as owed. Its
   cost: merges that failed while a store was away begin again up to five
   minutes after it is back, where it was half a minute. In 1.0.0 and
   1.0.1.

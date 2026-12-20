@@ -1070,11 +1070,15 @@ names. No look over the store finds parts that are not objects, and nothing
 lists an upload's parts once it was given up: a process that is killed
 gives nothing up, and a part that lands in the store after its upload was
 given up stays. A table that a server was still opening when it was told to
-leave is not closed either: what it had begun to send of the rows it read
-back from its log is cut where it is as the server ends, and those rows
-are read from the log again at the next start. Give the bucket a rule that
-clears unfinished uploads (in S3, `AbortIncompleteMultipartUpload`) all the
-same.
+leave is not closed either. It goes on by itself with the rows it read back
+from its log, behind the server's leaving, and nothing waits for it. Where
+it commits them before the server ends, they are in the table; the commit
+names the segments of the log it covers in the same version of the table,
+and the next start does not read those again. Where the server ends first,
+what the table was sending is cut where it is, and the rows are read from
+the log again at the next start. Neither loses a row. Give the bucket a
+rule that clears unfinished uploads (in S3, `AbortIncompleteMultipartUpload`)
+all the same.
 
 A merge copies its sources' row groups as they are. Only small ones that
 follow one another are read and written again, as larger ones in the order
@@ -1582,8 +1586,11 @@ request the client has given up on.
   under way is put in the table if it goes through; if it fails once
   the compactor no longer keeps the table, the log says that it is not
   tried again here, and the compactor does not owe it. A merge that
-  fails as a compactor hands its table to another, or as a server closes
-  the table, is not tried again there either, and the log says so.
+  fails as a compactor hands its table to another, as a compactor that
+  is stopping finishes what it has under way, or as a server closes the
+  table, is not tried again there either, and the log says so, with
+  which of the three it was. A compactor's report names such a merge
+  among those the table is owed (`merges_owed`) all the same.
   One told to stop when it has nothing to do (`--until-idle-secs`, for a
   measurement) does not stop while such a merge waits; once every one of
   them has failed five times running in the same way it stops all the
