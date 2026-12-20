@@ -540,6 +540,62 @@ impl ObjectStore for Asking {
     }
 }
 
+/// A table's store as the scans of one reading of a question's plan read
+/// it ([`crate::parquet_io::Reading`]): each read says which reading it is
+/// of, and has no turn at the pace once that is let go of ([`Pace`]).
+/// Nothing else of it is changed, and it is named as the store it reads,
+/// for what is kept of an object is kept under its store's name
+/// ([`Slices::object`]).
+#[derive(Debug)]
+pub struct Scanning {
+    inner: Arc<dyn ObjectStore>,
+    reading: Arc<crate::parquet_io::Reading>,
+}
+
+impl Scanning {
+    pub fn new(inner: Arc<dyn ObjectStore>, reading: Arc<crate::parquet_io::Reading>) -> Self {
+        Scanning { inner, reading }
+    }
+}
+
+impl fmt::Display for Scanning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Scanning {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, mut options: GetOptions) -> Result<GetResult> {
+        options.extensions.insert(self.reading.clone());
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(&self, locations: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 /// Sends ranged reads no faster than so many bytes a second, after a first
 /// burst.
 ///
@@ -583,6 +639,14 @@ impl ObjectStore for Asking {
 /// back wait here, where a read of each question goes in turn, and not at
 /// the store, where none does.
 ///
+/// A scan's read of a reading that was let go of ([`Scanning`]) has no
+/// turn. The task it waits on is ended by a thread of the runtime it runs
+/// on, when one next takes it, and until then the read would stand in the
+/// line as one that waits and be given a time, which is the pace's bytes
+/// for a read that is never sent. It is passed when its turn comes, as
+/// one whose asker has stopped waiting is, and one that comes afterwards
+/// is turned away.
+///
 /// The pace's time is the runtime's ([`tokio::time::Instant`]): the
 /// machine's, but where a test steps it.
 #[derive(Debug)]
@@ -608,9 +672,26 @@ struct Paced {
     at: tokio::time::Instant,
     /// The reads that wait for a time, by whose they are ([`Asking`]; 0 for
     /// those that say nothing), in the order the questions' turns come.
-    waiting: std::collections::VecDeque<(usize, std::collections::VecDeque<(u64, tokio::sync::oneshot::Sender<tokio::time::Instant>)>)>,
+    waiting: std::collections::VecDeque<(usize, std::collections::VecDeque<Waits>)>,
     /// Whether a task is giving them their times ([`Giving::turns`]).
     turning: bool,
+}
+
+/// A read that waits for its time.
+#[derive(Debug)]
+struct Waits {
+    bytes: u64,
+    /// The reading it is of, where it is a scan's ([`Scanning`]).
+    reading: Option<Arc<crate::parquet_io::Reading>>,
+    /// One that is passed is told nothing, and hears that from this going.
+    tell: tokio::sync::oneshot::Sender<tokio::time::Instant>,
+}
+
+impl Waits {
+    /// Its asker has stopped waiting, or its reading was let go of.
+    fn gone(&self) -> bool {
+        self.tell.is_closed() || self.reading.as_ref().is_some_and(|reading| reading.is_gone())
+    }
 }
 
 impl Paced {
@@ -623,18 +704,19 @@ impl Paced {
 
     /// The read whose turn it is: the first of the question at the head,
     /// which goes to the back with what it has left. One whose asker has
-    /// stopped waiting is passed.
+    /// stopped waiting is passed, and so is one of a reading that was let
+    /// go of, whether or not what waits for it has been ended.
     fn turn(&mut self) -> Option<(u64, tokio::sync::oneshot::Sender<tokio::time::Instant>)> {
         loop {
             let (whose, mut reads) = self.waiting.pop_front()?;
-            while reads.front().is_some_and(|(_, told)| told.is_closed()) {
+            while reads.front().is_some_and(Waits::gone) {
                 reads.pop_front();
             }
             let Some(read) = reads.pop_front() else { continue };
             if !reads.is_empty() {
                 self.waiting.push_back((whose, reads));
             }
-            return Some(read);
+            return Some((read.bytes, read.tell));
         }
     }
 
@@ -683,13 +765,24 @@ impl Pace {
         }
     }
 
+    /// [`Pace::turn_of`], for a read of no reading, which none lets go of.
+    #[cfg(test)]
+    async fn turn(self: &Arc<Self>, bytes: u64, whose: usize) -> Duration {
+        self.turn_of(bytes, whose, None).await.expect("a time for a read of no reading")
+    }
+
     /// Wait until a read of `bytes` for the question `whose` may be sent.
     /// How long that was: nothing for a read sent as it came, and for one
     /// that waited in the line all of its wait, for the task to give it
     /// its time and for that time to come. A time given late may be no
     /// later than the read came, by as much as the burst makes up for:
-    /// the read waited for it all the same, and that is counted.
-    async fn turn(self: &Arc<Self>, bytes: u64, whose: usize) -> Duration {
+    /// the read waited for it all the same, and that is counted. `None`
+    /// where the read is of `reading` and that was let go of
+    /// ([`Scanning`]): it is not to be sent.
+    async fn turn_of(self: &Arc<Self>, bytes: u64, whose: usize, reading: Option<&Arc<crate::parquet_io::Reading>>) -> Option<Duration> {
+        if reading.is_some_and(|reading| reading.is_gone()) {
+            return None;
+        }
         let now = tokio::time::Instant::now();
         let (told, give) = {
             let mut line = self.line.lock().expect("pace");
@@ -697,10 +790,11 @@ impl Pace {
                 (Ok(line.next(bytes, now, self)), false)
             } else {
                 let (tell, told) = tokio::sync::oneshot::channel();
+                let waits = Waits { bytes, reading: reading.cloned(), tell };
                 match line.waiting.iter_mut().find(|(of, _)| *of == whose) {
-                    Some((_, reads)) => reads.push_back((bytes, tell)),
+                    Some((_, reads)) => reads.push_back(waits),
                     None => {
-                        line.waiting.push_back((whose, [(bytes, tell)].into()));
+                        line.waiting.push_back((whose, [waits].into()));
                         self.reads.pace_questions_most.fetch_max(line.waiting.len() as u64, Relaxed);
                     }
                 }
@@ -713,13 +807,14 @@ impl Pace {
         }
         let at = match told {
             // Sent as it came.
-            Ok(at) if at <= now => return Duration::ZERO,
+            Ok(at) if at <= now => return Some(Duration::ZERO),
             Ok(at) => at,
-            // The task that gives the times lets go of no read that waits.
-            Err(told) => told.await.unwrap_or(now),
+            // The task that gives the times lets go of no read that waits,
+            // but one of a reading let go of, which it passes.
+            Err(told) => told.await.ok()?,
         };
         tokio::time::sleep_until(at).await;
-        now.elapsed()
+        Some(now.elapsed())
     }
 }
 
@@ -934,8 +1029,10 @@ impl ObjectStore for Counted {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.reads.gets.fetch_add(1, Relaxed);
         let ranged = options.range.is_some() && !options.head;
-        // Whose read it is, where a question's scan or its plan's making says so ([`Asking`]).
+        // Whose read it is, where a question's scan or its plan's making says so ([`Asking`]),
+        // and of which reading, where it is a scan's ([`Scanning`]).
         let question = options.extensions.get::<Arc<crate::lanes::Question>>().cloned();
+        let reading = options.extensions.get::<Arc<crate::parquet_io::Reading>>().cloned();
         let mut paced = Duration::ZERO;
         if let (Some(pace), true) = (&self.pace, ranged) {
             let bytes = match &options.range {
@@ -946,7 +1043,12 @@ impl ObjectStore for Counted {
             // A question's reads wait their turn among the questions' ([`Pace`]);
             // those that name none are one asker together.
             let whose = question.as_ref().map_or(0, |question| Arc::as_ptr(question) as usize);
-            paced = pace.turn(bytes, whose).await;
+            paced = match pace.turn_of(bytes, whose, reading.as_ref()).await {
+                Some(paced) => paced,
+                // Of a reading that was let go of: no one waits for these
+                // bytes, and what asks here is about to be ended.
+                None => return Err(object_store::Error::Generic { store: "siglake", source: "the question this was to be read for is gone".into() }),
+            };
             self.reads.pace_ns.fetch_add(paced.as_nanos() as u64, Relaxed);
         }
         let _turn = match &self.gate {
@@ -1257,6 +1359,34 @@ mod tests {
         assert!(waited >= ms(170) && waited <= ms(180), "{waited:?}");
     }
 
+    /// The same, where what waits for the read is not let go of: it is
+    /// told to end and no thread comes to end it, as on the long
+    /// questions' own threads when they are all at other work. The read
+    /// stands in the line as one that waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_a_reading_let_go_of_takes_no_turn_though_nothing_has_ended_what_waits_for_it() {
+        let ms = Duration::from_millis;
+        let reading: Arc<crate::parquet_io::Reading> = Arc::default();
+        let pace = Pace::new(1 << 20, 0, Arc::default());
+        // A fifth of a second of the line, and behind it a scan's read:
+        // polled once and no more.
+        assert_eq!(pace.turn(200 << 10, 1).await, Duration::ZERO);
+        let mut unpolled = Box::pin(pace.turn_of(800 << 10, 1, Some(&reading)));
+        assert!(tokio::time::timeout(ms(20), unpolled.as_mut()).await.is_err());
+        // Its reading is let go of.
+        reading.let_go(None);
+        // The next waits for what was sent, which has 175 ms of its 195
+        // left, and not for the read no one waits for, which is 781 ms
+        // more.
+        let waited = pace.turn(1 << 10, 2).await;
+        assert!(waited >= ms(170) && waited <= ms(180), "{waited:?}");
+        // Come to at last, the read hears that it is not to be sent; and
+        // one that comes for that reading is turned away.
+        assert_eq!(unpolled.await, None);
+        assert_eq!(pace.turn_of(1 << 10, 1, Some(&reading)).await, None);
+        assert!(pace.line.lock().unwrap().waiting.is_empty());
+    }
+
     /// A megabyte a second, and a tenth of a second of it at once. The
     /// task that gives the reads their times is this test, which comes
     /// late, as a task on threads that are busy.
@@ -1289,6 +1419,39 @@ mod tests {
         tokio::time::sleep(ms(60)).await;
         pace.line.lock().unwrap().turning = false;
         assert_eq!(pace.turn(1 << 10, 3).await, Duration::ZERO);
+    }
+
+    /// A megabyte a second. A scan's reads go through the store as the
+    /// scan's reading reads it.
+    #[tokio::test(start_paused = true)]
+    async fn a_scans_read_says_which_reading_it_is_of_and_is_not_sent_once_that_is_let_go_of() {
+        let ms = Duration::from_millis;
+        let (inner, key) = (InMemory::new(), Path::from("a"));
+        inner.put(&key, PutPayload::from(vec![7u8; 300 << 10])).await.unwrap();
+        let reads = Arc::new(Reads::default());
+        let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 20), 0));
+        let reading: Arc<crate::parquet_io::Reading> = Arc::default();
+        let scanning = Scanning::new(counted.clone(), reading.clone());
+        // It is named as the store it reads, under which what is kept of
+        // an object is kept.
+        assert_eq!(scanning.to_string(), counted.to_string());
+        // A fifth of a second of the pace is taken by a read of the scan,
+        // and its next waits behind that: polled once and no more.
+        assert_eq!(scanning.get_range(&key, 0..200 << 10).await.unwrap().len(), 200 << 10);
+        let mut unpolled = Box::pin(scanning.get_range(&key, 0..100 << 10));
+        assert!(tokio::time::timeout(ms(20), unpolled.as_mut()).await.is_err());
+        // The reading is let go of. Another's read waits for what was
+        // sent and not for the scan's 98 ms more;
+        reading.let_go(None);
+        let began = tokio::time::Instant::now();
+        assert_eq!(&counted.get_range(&key, 0..3).await.unwrap()[..], &[7u8; 3][..]);
+        let waited = began.elapsed();
+        assert!(waited >= ms(170) && waited <= ms(180), "{waited:?}");
+        // the scan's read is not sent when it is come to, nor is one
+        // that comes then: neither is among the bytes asked of the store.
+        assert!(unpolled.await.is_err());
+        assert!(scanning.get_range(&key, 0..3).await.is_err());
+        assert_eq!(reads.bytes.load(Relaxed), (200 << 10) + 3);
     }
 
     /// A runtime of one thread, as the reader's or a question's own.

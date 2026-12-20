@@ -71,7 +71,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::parquet_io::RoomShare;
+use crate::parquet_io::{Reading, RoomShare, ScanRoom};
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -475,6 +475,52 @@ impl Lanes {
             }
         });
         Box::pin(RecordBatchStreamAdapter::new(schema, rows))
+    }
+
+    /// `rows`, which are the rows of `reading`: when they are let go of,
+    /// at their end or before it, the reading is marked as gone
+    /// ([`Reading::let_go`]) and the line of `room`, the scans' room where
+    /// they have one, is looked at. That is done before what read the
+    /// rows is let go of or told to end, and does not wait for it: rows
+    /// read on threads of their own ([`Lanes::read_on`]) are ended when
+    /// one of those threads next takes them, and where it is at other
+    /// work the reading's row groups and reads would have their turns
+    /// until then.
+    pub fn let_go_with(rows: SendableRecordBatchStream, reading: Arc<Reading>, room: Option<Arc<ScanRoom>>) -> SendableRecordBatchStream {
+        Box::pin(LetGo { reading, room, rows })
+    }
+}
+
+/// Rows that mark their reading as gone when they are let go of
+/// ([`Lanes::let_go_with`]).
+struct LetGo {
+    reading: Arc<Reading>,
+    room: Option<Arc<ScanRoom>>,
+    rows: SendableRecordBatchStream,
+}
+
+impl futures::Stream for LetGo {
+    type Item = datafusion::error::Result<arrow::array::RecordBatch>;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        self.rows.as_mut().poll_next(cx)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.rows.size_hint()
+    }
+}
+
+impl datafusion::execution::RecordBatchStream for LetGo {
+    fn schema(&self) -> arrow::datatypes::SchemaRef {
+        self.rows.schema()
+    }
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        // Before the rows themselves go, which is after this.
+        self.reading.let_go(self.room.as_ref());
     }
 }
 
@@ -1017,6 +1063,71 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), mine.back(None)).await.expect("the reply's wait ends when a long thread has let the step go");
         let waited = engine.memory_waited();
         assert_eq!((waited.replies, waited.not_back), (1, 0), "{waited:?}");
+    }
+
+    /// A long question read on the one thread long questions have is let
+    /// go of while that thread is at other work: what reads for it is told
+    /// to end, and no thread comes to end it. Its row groups that waited
+    /// for room have no turn from the moment it is let go of, and the room
+    /// is another question's to take.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_question_let_go_of_has_no_turn_at_the_room_while_the_one_long_thread_is_at_other_work() {
+        use crate::short::tests::{made, put_as, records};
+        use crate::{Engine, Options, Within};
+        use siglake::parquet_out::ParquetOptions;
+        async fn until(what: &str, there: impl Fn() -> bool) {
+            let began = Instant::now();
+            while !there() {
+                assert!(began.elapsed() < Duration::from_secs(20), "{what}");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-lanes-let-go-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, 6_000, "prompt"), siglake::batch::Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+        // Every question with a scan left is a long one, and the long
+        // questions' rows are read on one thread.
+        let settings = Settings { long_bytes: 1, threads: 1, ..Settings::default() };
+        let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), at)], &Options { scans_memory_bytes: 16 << 20, lanes: settings, ..Options::default() }, None).unwrap());
+        engine.run("select count(*) from logs").await.unwrap();
+        let room = engine.scan_room.clone().expect("the scans' room");
+        // Another question holds all the scans' room,
+        let other: Arc<RoomShare> = Arc::default();
+        let held = room.take_of(room.most(), &other, &other.reading()).await.unwrap();
+        // so the row groups of a question that reads every row's long
+        // text wait for it, on the long questions' thread.
+        let asked = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.run_within("select count(*) as n from logs where log_attributes['prompt'] like '%abc%'", Within::default()).await.map(|answer| answer.stats) }
+        });
+        until("a row group of the long question waits for room", || room.free_and_waiting().1 > 0).await;
+        // That thread is kept at other work,
+        let (free, kept) = std::sync::mpsc::channel::<()>();
+        let (there, at_it) = tokio::sync::oneshot::channel();
+        engine.lanes().threads().unwrap().spawn(async move {
+            let _ = there.send(());
+            let _ = kept.recv();
+        });
+        at_it.await.unwrap();
+        let waiting = room.free_and_waiting().1;
+        assert!(waiting > 0);
+        // and the question is let go of, as one whose asker has gone.
+        asked.abort();
+        assert!(asked.await.is_err_and(|ended| ended.is_cancelled()));
+        // No thread has ended what waited for the row groups, and they
+        // are out of the line.
+        assert_eq!(room.free_and_waiting().1, 0, "of {waiting} that waited");
+        // The room is given back: it is not given to row groups that none
+        // reads, and is another question's to take, all of it, at once.
+        drop(held);
+        let all = tokio::time::timeout(Duration::from_secs(5), room.take_of(room.most(), &other, &other.reading())).await.expect("the room, with the long question gone").unwrap();
+        drop(all);
+        // The thread is free: what read for the question is ended, and
+        // nothing of it is held.
+        drop(free);
+        until("what the question held is given back", || room.held() == 0 && room.free_and_waiting() == (room.most(), 0) && engine.questions_memory() == 0).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

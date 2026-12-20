@@ -491,6 +491,14 @@ const ROW_LEAST: u64 = 8;
 /// order, so nothing above them waits for one stream while it keeps
 /// another from going on.
 ///
+/// A row group whose reading was let go of ([`Reading`]) has no turn. What
+/// waits for its room is ended by a thread of the runtime it runs on, when
+/// one next takes it, and until then it would stand in the line as one
+/// that waits: given room that none reads in, or kept as the one none may
+/// pass. It is taken out of the line when it is the first of its
+/// question's, and one that comes afterwards is turned away. What such a
+/// reading holds already is given back as it was: when its tasks end.
+///
 /// A turn that time alone brings (rule 7, and the half second of rule 6)
 /// is brought by a timer, on the runtime the questions are answered on
 /// where the reader has said which that is ([`ScanRoom::answers_on`]), and
@@ -558,7 +566,7 @@ pub struct ScanRoom {
 
 /// Room taken for a row group, given back when it is let go.
 #[derive(Debug)]
-struct Taken {
+pub(crate) struct Taken {
     room: Arc<ScanRoom>,
     pieces: u32,
     share: Arc<RoomShare>,
@@ -594,6 +602,54 @@ pub struct RoomShare {
     /// What its plan's scans were planned to read, by table
     /// ([`RoomShare::plans`]).
     planned: Mutex<Vec<(usize, [u64; 5])>>,
+    /// The reading the scans of its plan are of: each plan's own
+    /// ([`RoomShare::plans_again`]).
+    reading: Mutex<Arc<Reading>>,
+}
+
+/// One reading of a question's plan: the scans the plan was made with,
+/// what they wait for and what they ask of the store.
+///
+/// A reading is let go of when its rows are
+/// ([`crate::lanes::Lanes::let_go_with`]): the question failed, its time is
+/// over, its asker has gone, or it has its answer. What still reads for it
+/// then is ended by the runtime it runs on, each task when a thread next
+/// takes it, and a runtime of a few threads that are all at other work, as
+/// the long questions' own can be, takes it late. Until then a row group
+/// of it that waits for room, and a read of it that waits at the store's
+/// pace, would have their turns as if someone waited for them. So the
+/// reading is marked as gone the moment its rows are let go of, and from
+/// then on its row groups have no turn in the room's line ([`ScanRoom`])
+/// and its scans' reads none at the pace ([`crate::store::Scanning`]),
+/// whichever thread has or has not come to end them.
+///
+/// The mark is of one reading and not of the question: a question whose
+/// table moved under it is planned and read again, with the same share
+/// of the room and a reading of its own. And it is of the plan's scans
+/// alone. What a plan's making asks of the indexes and the footers on
+/// tasks of its own is not ended with the question, reads on, and has the
+/// question's turn at the pace as before.
+#[derive(Debug, Default)]
+pub struct Reading {
+    gone: AtomicBool,
+}
+
+impl Reading {
+    /// Whether it was let go of.
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(SeqCst)
+    }
+
+    /// The reading is let go of, before what reads for it is ended. `room`
+    /// is the scans' room where they have one: its line is looked at now,
+    /// for a row group of this reading may be the one none might pass, or
+    /// the next to be given room that others wait for.
+    pub fn let_go(&self, room: Option<&Arc<ScanRoom>>) {
+        self.gone.store(true, SeqCst);
+        if let Some(room) = room {
+            room.looks();
+        }
+    }
 }
 
 tokio::task_local! {
@@ -647,9 +703,17 @@ impl RoomShare {
     }
 
     /// The question's plan is made again, as when its table has moved:
-    /// what the plan before was planned to read is not counted with it.
+    /// what the plan before was planned to read is not counted with it,
+    /// and its scans are of a reading of their own, which the letting go
+    /// of the one before does not mark.
     pub fn plans_again(&self) {
         self.planned.lock().expect("planned").clear();
+        *self.reading.lock().expect("reading") = Arc::default();
+    }
+
+    /// The reading the scans of the plan being made, or just made, are of.
+    pub fn reading(&self) -> Arc<Reading> {
+        self.reading.lock().expect("reading").clone()
     }
 }
 
@@ -686,7 +750,10 @@ struct Waits {
     /// When, in the room's time.
     since: u64,
     pieces: u32,
-    /// Told the room's count with its room ([`ScanRoom::marked`]).
+    /// The reading it is of: let go of, it has no turn ([`Line::passes`]).
+    reading: Arc<Reading>,
+    /// Told the room's count with its room ([`ScanRoom::marked`]). One
+    /// that is passed is told nothing, and hears that from this going.
     go: tokio::sync::oneshot::Sender<u64>,
 }
 
@@ -704,6 +771,7 @@ impl Line {
     /// for a turn that time alone brings, where none is set that falls
     /// due as soon ([`ScanRoom::set`]).
     fn turns(&mut self, room: &ScanRoom) -> Option<Due> {
+        self.passes(room);
         let (now, most, passed_over) = (room.now(), u64::from(room.most), PASSED_OVER.as_micros() as u64);
         let sooner = |due: &mut Option<u64>, at: u64| *due = Some(due.map_or(at, |due| due.min(at)));
         let due = 'turns: loop {
@@ -795,6 +863,21 @@ impl Line {
         room.waiting.fetch_sub(1, SeqCst);
         // One that has stopped waiting gives it back ([`Waiting`]).
         let _ = next.go.send(room.marked.load(SeqCst));
+    }
+
+    /// Take out of the line the row groups whose reading was let go of
+    /// ([`Reading`]), each question's from the front: they came before
+    /// those of a reading begun since. One that stands behind a row group
+    /// that waits still has no turn there either, and goes when it comes
+    /// to the front or when its task is ended.
+    fn passes(&mut self, room: &ScanRoom) {
+        self.waiting.retain_mut(|asks| {
+            while asks.waits.front().is_some_and(|first| first.reading.is_gone()) {
+                asks.waits.pop_front();
+                room.waiting.fetch_sub(1, SeqCst);
+            }
+            !asks.waits.is_empty()
+        });
     }
 
     /// Take the row group that came as `came`, of the question whose
@@ -893,7 +976,8 @@ impl Drop for Waiting<'_> {
                 };
                 match left {
                     Some(due) => return self.room.set(due),
-                    // Given its room meanwhile, and told so.
+                    // Given its room meanwhile, and told so; or passed, as
+                    // one of a reading let go of, and given none.
                     None => match told.try_recv() {
                         Ok(marked) => marked,
                         Err(_) => return,
@@ -1025,10 +1109,23 @@ impl ScanRoom {
         self.take(u64::MAX, &Arc::default()).await
     }
 
-    /// Wait for room for `bytes` and take it, for a row group of the
-    /// question whose share of the room `share` is. What needs more than
-    /// all the room there is takes all of it, and is read alone.
+    /// [`ScanRoom::take_of`], for a row group of the reading the question's
+    /// plan is of now, which the tests of the turns do not let go of.
+    #[cfg(test)]
     async fn take(self: &Arc<Self>, bytes: u64, share: &Arc<RoomShare>) -> Taken {
+        self.take_of(bytes, share, &share.reading()).await.expect("room for a row group of a reading that none let go of")
+    }
+
+    /// Wait for room for `bytes` and take it, for a row group of
+    /// `reading`, of the question whose share of the room `share` is. What
+    /// needs more than all the room there is takes all of it, and is read
+    /// alone. `None` where the reading was let go of ([`Reading`]): a row
+    /// group that comes after that is given no room, and one that waited
+    /// in the line is passed there.
+    pub(crate) async fn take_of(self: &Arc<Self>, bytes: u64, share: &Arc<RoomShare>, reading: &Arc<Reading>) -> Option<Taken> {
+        if reading.is_gone() {
+            return None;
+        }
         let pieces = bytes.div_ceil(ROOM_PIECE).clamp(1, u64::from(self.most)) as u32;
         // Read before the room is taken. Were the room held taken to be
         // stuck between the two, this row group's would be counted off
@@ -1053,7 +1150,7 @@ impl ScanRoom {
                     let (came, since, (go, told)) = (line.came, self.now(), tokio::sync::oneshot::channel());
                     line.came += 1;
                     self.waiting.fetch_add(1, SeqCst);
-                    let waits = Waits { came, since, pieces, go };
+                    let waits = Waits { came, since, pieces, reading: reading.clone(), go };
                     match line.waiting.iter_mut().find(|asks| Arc::ptr_eq(&asks.share, share)) {
                         Some(asks) => asks.waits.push_back(waits),
                         None => {
@@ -1073,16 +1170,21 @@ impl ScanRoom {
             At::Given(_) => None,
         };
         if let Some(told) = told {
+            use tokio::sync::oneshot::error::TryRecvError;
             let marked = match told.try_recv() {
                 Ok(marked) => marked,
-                Err(_) => {
+                // Its reading was let go of as it came, and it is passed.
+                Err(TryRecvError::Closed) => return None,
+                Err(TryRecvError::Empty) => {
                     let began = Instant::now();
                     self.waits.fetch_add(1, Relaxed);
                     // It is told when it has its room, and its place in
-                    // the line is not let go of before that.
-                    let marked = told.await.expect("a row group in the line is told when it has its room");
+                    // the line is not let go of before that: but where
+                    // its reading is let go of, when it is passed and
+                    // told nothing.
+                    let marked = told.await.ok();
                     self.wait_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-                    marked
+                    marked?
                 }
             };
             waiting.at = At::Given(marked);
@@ -1098,7 +1200,18 @@ impl ScanRoom {
             At::Line(..) => unreachable!("a row group has its room before it is read"),
         };
         waiting.taken = true;
-        Taken { room: self.clone(), pieces, share: share.clone(), marked }
+        Some(Taken { room: self.clone(), pieces, share: share.clone(), marked })
+    }
+
+    /// Look at the line, as when a reading is let go of ([`Reading::let_go`]):
+    /// its row groups are passed, and room is given to those whose turn
+    /// it then is. Asked as rows are let go of, wherever that is.
+    fn looks(self: &Arc<Self>) {
+        if self.waiting.load(SeqCst) == 0 {
+            return;
+        }
+        let due = self.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner).turns(self);
+        self.set(due);
     }
 
     /// Give back `pieces` that a row group of the question whose share is
@@ -1231,19 +1344,26 @@ pub struct Factory {
     columns: Option<Arc<HashSet<String>>>,
     /// What the question the scan is of holds of the room.
     share: Arc<RoomShare>,
+    /// The reading the scan is of.
+    reading: Arc<Reading>,
 }
 
 impl Factory {
     pub fn new(store: Arc<dyn ObjectStore>, footers: Arc<Footers>) -> Self {
-        Factory { store, footers, room: None, columns: None, share: Arc::default() }
+        Factory { store, footers, room: None, columns: None, share: Arc::default(), reading: Arc::default() }
     }
 
     /// The same, reading a row group when `room` has room for what reading
     /// `columns` of it holds: every column when there is no list. Its row
     /// groups take their turns as those of the question whose plan is
-    /// being made ([`RoomShare::of_the_plan`]).
+    /// being made ([`RoomShare::of_the_plan`]), and they and its reads of
+    /// the store are of that plan's reading ([`Reading`]): let go of, they
+    /// have no turn.
     pub fn waiting_for(self, room: Option<Arc<ScanRoom>>, columns: Option<HashSet<String>>) -> Self {
-        Factory { room, columns: columns.map(Arc::new), share: RoomShare::of_the_plan(), ..self }
+        let Factory { store, footers, .. } = self;
+        let share = RoomShare::of_the_plan();
+        let reading = share.reading();
+        Factory { store: Arc::new(crate::store::Scanning::new(store, reading.clone())), footers, room, columns: columns.map(Arc::new), share, reading }
     }
 }
 
@@ -1258,6 +1378,7 @@ impl ParquetFileReaderFactory for Factory {
         let admission = self.room.as_ref().map(|room| Admission {
             room: room.clone(),
             share: self.share.clone(),
+            reading: self.reading.clone(),
             columns: self.columns.clone(),
             reads: file.extension::<ParquetAccessPlan>().map(|plan| {
                 let read = plan.inner().iter().enumerate().filter_map(|(row_group, access)| match access {
@@ -1292,6 +1413,7 @@ struct Reader {
 struct Admission {
     room: Arc<ScanRoom>,
     share: Arc<RoomShare>,
+    reading: Arc<Reading>,
     columns: Option<Arc<HashSet<String>>>,
     /// The row groups it reads, each with how many of its rows where they
     /// are chosen. `None`: all of them, whole.
@@ -1316,7 +1438,10 @@ impl Reader {
             Some(reads) => reads.iter().map(|&(row_group, chosen)| held_reading(&footer, row_group, chosen, columns)).max(),
             None => (0..footer.num_row_groups()).map(|row_group| held_reading(&footer, row_group, None, columns)).max(),
         };
-        admission.taken = Some(admission.room.take(most.unwrap_or(0), &admission.share).await);
+        // No room for a row group of a reading that was let go of: no one
+        // waits for its rows, and what asks here is about to be ended.
+        let taken = admission.room.take_of(most.unwrap_or(0), &admission.share, &admission.reading).await;
+        admission.taken = Some(taken.ok_or_else(|| ParquetError::General("the question this row group was to be read for is gone".to_string()))?);
         Ok(())
     }
 
@@ -2082,6 +2207,103 @@ mod tests {
         assert_eq!((room.held(), free(&room), room.stuck()), (0, 16, 0));
     }
 
+    /// A question read on threads of its own is let go of with those
+    /// threads at other work: what waited for its row groups' room is
+    /// told to end and no thread comes to end it.
+    #[test]
+    fn the_row_groups_of_a_reading_let_go_of_have_no_turn_though_no_thread_has_ended_what_waits_for_them() {
+        // The reader's runtime, and the long questions' one thread.
+        let (home, long) = (one_thread(), one_thread());
+        let room = ScanRoom::of(64 << 10);
+        let (gone, other): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let reading = gone.reading();
+        // Another question holds twelve of the room's sixteen pieces. A
+        // row group of a long question that needs twelve waits, on the
+        // long questions' thread, and after it came one of the other
+        // question that needs eight.
+        let held = home.block_on(room.take(48 << 10, &other));
+        let waits = long.spawn({
+            let (room, gone, reading) = (room.clone(), gone.clone(), reading.clone());
+            async move { room.take_of(48 << 10, &gone, &reading).await }
+        });
+        until("the long question's row group waits", || room.waits.load(Relaxed) == 1);
+        let next = home.spawn({
+            let (room, other) = (room.clone(), other.clone());
+            async move { room.take(32 << 10, &other).await }
+        });
+        until("the other question's row group waits", || room.waits.load(Relaxed) == 2);
+        // The long thread is kept at other work, and the long question is
+        // let go of: its reading is marked as gone, and what waits for
+        // its row group is told to end, which no thread is free to do.
+        let free_it = kept_at_other_work(&long);
+        reading.let_go(Some(&room));
+        waits.abort();
+        // The row group is out of the line at once.
+        assert_eq!(room.free_and_waiting().1, 1);
+        // The room is given back. The turn would have been the long
+        // question's, which holds nothing and came first, and the other's
+        // row group would have waited for the room given to a row group
+        // that none reads: the other's has it.
+        drop(held);
+        let next = home.block_on(in_turn(next));
+        assert_eq!((gone.held.load(Relaxed), other.held.load(Relaxed), free(&room), room.free_and_waiting().1), (0, 8, 8, 0));
+        // A row group of that reading that comes now is given none, and
+        // one of the reading of the question's next plan waits and reads
+        // as any.
+        assert!(home.block_on(room.take_of(4 << 10, &gone, &reading)).is_none());
+        gone.plans_again();
+        let again = home.block_on(room.take(4 << 10, &gone));
+        // The thread is free: what waited is ended, having been given
+        // nothing, and nothing of it is left.
+        drop(free_it);
+        assert!(!matches!(home.block_on(waits), Ok(Some(_))));
+        drop((next, again));
+        assert_eq!((room.held(), gone.held.load(Relaxed), free(&room), room.free_and_waiting().1), (0, 0, 16, 0));
+    }
+
+    /// A scan is made for a question's plan, and is of that plan's
+    /// reading: its row groups and its reads of the store.
+    #[tokio::test]
+    async fn a_scan_is_of_the_reading_of_the_plan_it_was_made_for() {
+        let (_, bytes) = file();
+        let (inner, path) = (InMemory::new(), Path::from("data/a.parquet"));
+        inner.put(&path, PutPayload::from(bytes.clone())).await.unwrap();
+        // A store with a pace, where a scan's reads say which reading
+        // they are of.
+        let reads = Arc::new(crate::store::Reads::default());
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::store::Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 30), 0));
+        let footers = Arc::new(Footers::new(1 << 10));
+        let room = ScanRoom::of(64 << 10);
+        let share: Arc<RoomShare> = Arc::default();
+        // A scan of the plan being made for the question, with room to
+        // wait for and with none, and a reader of its file.
+        let scan = |room: Option<Arc<ScanRoom>>| PLANNED_FOR.sync_scope(share.clone(), || Factory::new(store.clone(), footers.clone()).waiting_for(room, None));
+        let reader = |scan: &Factory| scan.create_reader(0, PartitionedFile::new(path.to_string(), bytes.len() as u64), None, &ExecutionPlanMetricsSet::new()).unwrap();
+        let (with_room, without) = (scan(Some(room.clone())), scan(None));
+        // While the question is, they read.
+        let (mut first, mut second) = (reader(&with_room), reader(&without));
+        let fetched = first.get_bytes(4..40).await.unwrap();
+        assert_eq!(second.get_bytes(4..40).await.unwrap(), fetched);
+        let held = room.held();
+        assert!(held > 0);
+        // The reading is let go of. A row group of it is given no room,
+        // and a read of it is not sent: nothing more is asked of the
+        // store.
+        share.reading().let_go(Some(&room));
+        let asked = reads.bytes.load(Relaxed);
+        assert!(reader(&with_room).get_bytes(4..40).await.is_err());
+        assert!(reader(&without).get_bytes(40..80).await.is_err());
+        assert!(second.get_bytes(80..120).await.is_err());
+        assert_eq!((room.held(), reads.bytes.load(Relaxed)), (held, asked));
+        drop(first);
+        assert_eq!(room.held(), 0);
+        // The question's plan is made again, as when its table has
+        // moved: a scan of that plan reads.
+        share.plans_again();
+        let again = scan(Some(room.clone()));
+        assert_eq!(reader(&again).get_bytes(4..40).await.unwrap(), fetched);
+    }
+
     #[test]
     fn with_none_waiting_room_is_taken_and_given_back_without_the_line() {
         let room = ScanRoom::of(64 << 10);
@@ -2366,7 +2588,7 @@ mod tests {
             location: path.clone(),
             size: bytes.len() as u64,
             footers: footers.clone(),
-            admission: Some(Admission { room: room.clone(), share: Arc::default(), columns: None, reads: Some(vec![(row_group, None)]), taken: None }),
+            admission: Some(Admission { room: room.clone(), share: Arc::default(), reading: Arc::default(), columns: None, reads: Some(vec![(row_group, None)]), taken: None }),
             asked: None,
         };
         let mut first = reader(0);

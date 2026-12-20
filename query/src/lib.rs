@@ -1766,11 +1766,17 @@ impl Engine {
 
     /// The rows of `plan`, which is `question`'s: read on the long
     /// questions' threads where it is a long one and they have their own.
+    /// When they are let go of, the reading the plan's scans are of is
+    /// marked as gone, and has no turn from then on at the scans' room or
+    /// at a table's pace ([`parquet_io::Reading`]).
     fn rows_of(&self, plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>, context: Arc<datafusion::execution::TaskContext>, question: &lanes::Question) -> datafusion::error::Result<datafusion::execution::SendableRecordBatchStream> {
-        match self.lanes.threads().filter(|_| question.is_long()) {
-            Some(threads) => Ok(lanes::Lanes::stream_on(threads, plan, context)),
-            None => datafusion::physical_plan::execute_stream(plan, context),
-        }
+        // The reading of the plan just made, which is this one.
+        let reading = question.share().reading();
+        let rows = match self.lanes.threads().filter(|_| question.is_long()) {
+            Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
+            None => datafusion::physical_plan::execute_stream(plan, context)?,
+        };
+        Ok(lanes::Lanes::let_go_with(rows, reading, self.scan_room.clone()))
     }
 
     /// Read the version and the list of files of each table `sql` names,
