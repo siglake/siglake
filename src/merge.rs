@@ -242,10 +242,23 @@ impl Policy {
         file.rows < self.target_rows / 2 && (self.max_file_bytes == 0 || file.size < self.max_file_bytes / 2)
     }
 
-    /// The bound in bytes that `gib` GiB are: none for zero or less.
+    /// Whether a commit of these files still waits for a merge behind
+    /// ingest: each of them is small and, where merged files are bounded
+    /// in bytes, they are within the bound together. A merge takes whole
+    /// commits, so one whose files are past the bound together is in no
+    /// merge: it is what it is for good, as a commit with a large file is,
+    /// and is told so ([`settled`]). Left among those that wait it stood
+    /// between the commits before it and after it at every plan.
+    pub(crate) fn waits(&self, files: &[LiveFile]) -> bool {
+        files.iter().all(|file| self.small(file)) && (self.max_file_bytes == 0 || files.iter().fold(0u64, |bytes, file| bytes.saturating_add(file.size)) <= self.max_file_bytes)
+    }
+
+    /// The bound in bytes that `gib` GiB are: none for zero or less, and a
+    /// byte for anything more that comes to less than one, which is a
+    /// bound that nothing is merged under and not the want of one.
     pub fn bytes_of_gib(gib: f64) -> u64 {
         if gib.is_finite() && gib > 0.0 {
-            (gib * (1u64 << 30) as f64) as u64
+            ((gib * (1u64 << 30) as f64) as u64).max(1)
         } else {
             0
         }
@@ -579,7 +592,7 @@ pub(crate) fn settled(commits: Vec<Commit>, policy: &Policy, newest_ns: i64, bus
         if lane == Lane::Mixed && policy.fold_late {
             continue;
         }
-        let rest: Vec<Commit> = commits.into_iter().filter(|(_, files)| !files.is_empty() && !files.iter().all(|f| policy.small(f))).collect();
+        let rest: Vec<Commit> = commits.into_iter().filter(|(_, files)| !files.is_empty() && !policy.waits(files)).collect();
         match policy.old_target_rows {
             0 => settled.extend(rest.into_iter().filter(|(manifest, _)| !busy.contains(&manifest.path))),
             _ => settled.extend(old_runs(rest, policy, Waiting::Wait, newest_ns, busy, walls.get(&lane).unwrap_or(&none)).1),
@@ -642,8 +655,16 @@ fn kept_by_bytes(files: &[LiveFile], policy: &Policy, full: u64) -> bool {
 /// in the table's order, which is then said to be cut short. What comes
 /// after waits as it was, for the next plan: left in commits of their
 /// own, where a second file made of them now would share its commit with
-/// the first and be taken by no merge again. A commit that is past the
-/// bound by itself is in no merge.
+/// the first and be taken by no merge again. No commit here is past the
+/// bound by itself ([`Policy::waits`]).
+///
+/// A commit of one file ahead of a commit that takes the run past the
+/// bound is passed over at this plan. It is not at every plan: the commit
+/// after it is within the bound by itself and has two files or more, so
+/// it is merged now, into a file of half the bound or more that waits no
+/// longer, and the next plan finds the one file beside what came after.
+/// Two commits of one small file each are within the bound together, so
+/// at the end one file at the most is left that waits.
 fn within(group: Vec<Commit>, bound: u64) -> (Vec<Commit>, bool) {
     let bytes_of = |commit: &Commit| commit.1.iter().fold(0u64, |bytes, file| bytes.saturating_add(file.size));
     if bound == 0 || group.iter().fold(0u64, |bytes, commit| bytes.saturating_add(bytes_of(commit))) <= bound {
@@ -658,9 +679,6 @@ fn within(group: Vec<Commit>, bound: u64) -> (Vec<Commit>, bool) {
             }
             run.clear();
             bytes = 0;
-            if more > bound {
-                continue;
-            }
         }
         bytes += more;
         run.push(commit);
@@ -762,9 +780,10 @@ fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns:
 fn plan_alike(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, busy: &HashSet<String>, walls: &[Wall]) -> Vec<Task> {
     let rows_of = |commit: &Commit| commit.1.iter().map(|f| f.rows).sum::<u64>();
     // Still to be merged: commits with files, none of them large, by its
-    // rows or by its bytes ([`Policy::small`]). The rest are looked at for
-    // files of days long past.
-    let (mut waiting, rest): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(|(_, files)| files.iter().all(|f| policy.small(f)));
+    // rows or by its bytes, and not past the bound in bytes together
+    // ([`Policy::waits`]). The rest are looked at for files of days long
+    // past.
+    let (mut waiting, rest): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(|(_, files)| policy.waits(files));
     waiting.retain(|(manifest, _)| !busy.contains(&manifest.path));
     let mut groups: Vec<Vec<Commit>> = Vec::new();
     loop {
@@ -6718,7 +6737,7 @@ mod tests {
     /// files are of a byte each, and those of the tests of the bound.
     #[test]
     fn with_no_bound_on_a_merged_files_bytes_the_plans_are_as_they_were() {
-        assert_eq!([128.0, 0.5, 0.0, -1.0, f64::NAN].map(Policy::bytes_of_gib), [137_438_953_472, 536_870_912, 0, 0, 0]);
+        assert_eq!([128.0, 0.5, 0.0, -1.0, f64::NAN, 1e-10, f64::MIN_POSITIVE].map(Policy::bytes_of_gib), [137_438_953_472, 536_870_912, 0, 0, 0, 1, 1]);
         assert_eq!(Policy::default().max_file_bytes, 0);
         let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
         let default = Policy { max_file_bytes: Policy::bytes_of_gib(128.0), ..policy };
@@ -6751,6 +6770,99 @@ mod tests {
                 assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: default.max_file_bytes, ..policy }, what)), none, "{what:?}");
                 assert_eq!(told(commits, &Policy { max_file_bytes: default.max_file_bytes, ..policy }), told(commits, &Policy { max_file_bytes: 0, ..policy }), "{what:?}");
             }
+        }
+    }
+
+    /// Planned again and again, each plan's merges made before the next,
+    /// a table at rest with a bound on a merged file's bytes comes to an
+    /// end. Every plan on the way puts files together and none past the
+    /// bound; at the end every commit is told settled but one of a single
+    /// file at the most, which waits for rows to be put with as it does
+    /// where there is no bound. So no commit is passed over at every plan:
+    /// not one of a single file ahead of a commit that takes the run past
+    /// the bound, and not what stands on either side of a commit that is
+    /// past the bound by itself, which is in no merge and is told settled.
+    #[test]
+    fn planned_again_and_again_every_commit_is_merged_or_told_settled() {
+        const BOUND: u64 = 1000;
+        let policy = Policy { target_rows: 1_000_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, max_file_bytes: BOUND, ..Policy::default() };
+        let file = |name: String, rows: u64, size: u64, at: (i64, i64)| LiveFile { path: format!("s3://b/t/data/{name}.parquet"), rows, size, min_ts_ns: at.0, max_ts_ns: at.1, sorted: true, day: None, index: None };
+        let commit = |name: &str, at: i64, sizes: &[u64]| -> Commit { (sized(name, at, 1, 1).0, Arc::new(sizes.iter().enumerate().map(|(k, &size)| file(format!("{name}-{k}"), 1, size, (at, at))).collect())) };
+        let files_of = |commits: &[Commit]| commits.iter().map(|(_, files)| files.len()).sum::<usize>();
+        let bytes_of = |commits: &[Commit]| commits.iter().flat_map(|(_, files)| files.iter()).map(|file| file.size).sum::<u64>();
+        // The table once every merge of a plan is made: the commits of
+        // each merge gone, and one commit of the files it made where the
+        // first of them was.
+        let merged = |commits: Vec<Commit>, tasks: &[Task], round: usize| -> Vec<Commit> {
+            let mut next = commits;
+            for (n, task) in tasks.iter().enumerate() {
+                let taken: HashSet<&str> = task.manifests.iter().map(|(manifest, _)| manifest.path.as_str()).collect();
+                let at = next.iter().take_while(|(manifest, _)| !taken.contains(manifest.path.as_str())).count();
+                let sequence = next[at].0.sequence_number;
+                let made: Vec<LiveFile> = task
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, sources)| {
+                        let size: u64 = sources.iter().map(|source| source.size).sum();
+                        assert!(sources.len() > 1 && size <= BOUND, "a merged file of {} files and {size} bytes", sources.len());
+                        let at = (sources.iter().map(|source| source.min_ts_ns).min().unwrap(), sources.iter().map(|source| source.max_ts_ns).max().unwrap());
+                        file(format!("m-{:032x}", (round * 1_000_000 + n * 1000 + k) as u128), sources.iter().map(|source| source.rows).sum(), size, at)
+                    })
+                    .collect();
+                next.retain(|(manifest, _)| !taken.contains(manifest.path.as_str()));
+                next.insert(at, (sized(&format!("r{round}-{n}"), sequence, 1, 1).0, Arc::new(made)));
+            }
+            next
+        };
+        let at_rest = |mut commits: Vec<Commit>, what: Waiting| -> Vec<Commit> {
+            let (files, bytes) = (files_of(&commits), bytes_of(&commits));
+            for round in 0.. {
+                let tasks = plan(commits.clone(), &policy, what);
+                if tasks.is_empty() {
+                    break;
+                }
+                assert!(round < files, "the plans do not come to an end");
+                let before = files_of(&commits);
+                commits = merged(commits, &tasks, round);
+                assert!(files_of(&commits) < before && bytes_of(&commits) == bytes);
+            }
+            commits
+        };
+        let check = |began: Vec<Commit>| {
+            let commits = at_rest(began.clone(), Waiting::All);
+            let waits: Vec<usize> = commits.iter().filter(|(_, files)| policy.waits(files)).map(|(_, files)| files.len()).collect();
+            assert!(waits.len() <= 1 && waits.iter().all(|&files| files == 1), "{waits:?} wait of {:?}", began.iter().map(|(_, files)| files.iter().map(|file| file.size).collect::<Vec<_>>()).collect::<Vec<_>>());
+            let told: HashSet<String> = settled(commits.clone(), &policy, newest_ns(&commits), &HashSet::new()).into_iter().map(|manifest| manifest.path).collect();
+            assert!(commits.iter().all(|(manifest, files)| policy.waits(files) != told.contains(&manifest.path)));
+            commits
+        };
+        let sizes = |commits: &[Commit]| -> Vec<Vec<u64>> { commits.iter().map(|(_, files)| files.iter().map(|file| file.size).collect()).collect() };
+        // One file ahead of a commit of two that takes the run past the
+        // bound: the two are put together, the one waits, and a commit
+        // that comes after is put with it.
+        assert_eq!(sizes(&check(vec![commit("c0", 0, &[300]), commit("c1", 1, &[400, 400])])), [vec![300], vec![800]]);
+        assert_eq!(sizes(&check(vec![commit("c0", 0, &[300]), commit("c1", 1, &[400, 400]), commit("c2", 2, &[450, 450]), commit("c3", 3, &[200])])), [vec![500], vec![800], vec![900]]);
+        // A commit past the bound by itself is in no merge, and what is
+        // on either side of it is put together.
+        assert_eq!(sizes(&check(vec![commit("c0", 0, &[300]), commit("c1", 1, &[400, 400, 400]), commit("c2", 2, &[300])])), [vec![600], vec![400, 400, 400]]);
+        // And tables of any commits: one to twelve of them, of one to four
+        // files each, of a byte to just under half the bound.
+        let mut drawn = 0x2545_f491_4f6c_dd1du64;
+        let mut draw = |most: u64| {
+            drawn ^= drawn << 13;
+            drawn ^= drawn >> 7;
+            drawn ^= drawn << 17;
+            1 + drawn % most
+        };
+        for table in 0..500 {
+            let commits: Vec<Commit> = (0..draw(12))
+                .map(|n| {
+                    let sizes: Vec<u64> = (0..draw(4)).map(|_| if draw(3) == 1 { draw(40) } else { 250 + draw(249) }).collect();
+                    commit(&format!("t{table}c{n:02}"), n as i64, &sizes)
+                })
+                .collect();
+            check(commits);
         }
     }
 
