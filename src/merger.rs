@@ -186,8 +186,8 @@ impl std::fmt::Display for Stopped {
 impl std::error::Error for Stopped {}
 
 /// How long a table being closed waits for the work on old files it ends
-/// where it is, and then for what that had begun to send to be given up in
-/// the store.
+/// where it is, and then as long again for what that had begun to send to
+/// be given up in the store.
 const END_WITHIN: Duration = Duration::from_secs(20);
 
 /// How long a merge that failed is not made again: this long after it
@@ -812,8 +812,10 @@ impl Merger {
     /// in the store, which keeps the parts of an upload that is neither
     /// ended nor given up, and no look over the store finds them. So each
     /// is let go of, what it was sending is given up, and that is waited
-    /// for: a moment, and no longer than [`END_WITHIN`] in all. One that
-    /// had just ended is put in the table.
+    /// for, a moment as a rule. At the most: [`END_WITHIN`] for the work
+    /// to end, one that had just ended being put in the table, which takes
+    /// what a commit takes; and then [`END_WITHIN`] again for what was
+    /// being sent to be given up.
     pub(crate) async fn end(&mut self, table: &mut Table) {
         if self.under_way > 0 {
             self.stopping.send_replace(true);

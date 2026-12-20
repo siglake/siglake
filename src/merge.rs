@@ -2102,13 +2102,14 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     let spliced = kept(spliced, &mut failed);
     let sent = kept(indexing.context("the merge stopped").and_then(|sent| sent), &mut failed);
     if let Some(err) = failed {
-        // What was begun in the store is given up.
-        if let Some(upload) = upload {
-            upload.abort().await;
-        }
-        if let Some(Some(index_upload)) = index_upload {
-            index_upload.abort().await;
-        }
+        // What was begun in the store is given up, the file and its index
+        // together: the merge has failed, and is told so after one wait.
+        let give_up = |upload: Option<Upload>| async move {
+            if let Some(upload) = upload {
+                upload.abort().await;
+            }
+        };
+        tokio::join!(give_up(upload), give_up(index_upload.flatten()));
         let outgrown = Outgrown { data: outgrown.load(std::sync::atomic::Ordering::Relaxed), index: index_outgrown.load(std::sync::atomic::Ordering::Relaxed) };
         return Err(match (wants_copy, outgrown.data || outgrown.index) {
             (true, _) => WantsCopy.into(),
@@ -2128,8 +2129,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
             (Some(IndexFile { path: store.url_for(&index_path), size: sent.size, tail: sent.tail }), sent.size, sent.terms)
         }
         (Some(index_upload), None) => {
-            index_upload.abort().await;
-            upload.abort().await;
+            tokio::join!(index_upload.abort(), upload.abort());
             bail!("the merge made no index of {index_path}");
         }
         (None, _) => (None, 0, 0),

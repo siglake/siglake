@@ -147,11 +147,14 @@
   and by a task of its own when what was sending it is let go of. The
   parts of it that are on their way are let arrive first, for 10 s at the
   most: S3 keeps a part that reaches it after its upload was given up, and
-  the upload with it. A server
-  or compactor that stops ends its merges of old files where they are and
-  waits, up to 20 s, for what they were sending to be given up; an upload
+  the upload with it. What was sending it waits for the giving up 10 s at
+  the most, its parts and the store's answer together, and goes on; the
+  giving up goes on by itself. A server or compactor that stops ends its
+  merges of old files where they are: it waits up to 20 s for them to end,
+  and then up to 20 s for what they were sending to be given up; an upload
   whose sender goes while it is being ended is ended by itself. A process
-  that is killed still leaves its uploads behind: a bucket wants its rule
+  that is killed still leaves its uploads behind, and so does a part that
+  lands after its upload was given up: a bucket wants its rule
   for unfinished uploads all the same (see "What a compactor holds" in
   [running.md](docs/running.md)). In 1.0.0 and 1.0.1.
 - **A merge that fails waits by itself, and longer each time.** After a

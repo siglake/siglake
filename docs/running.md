@@ -978,13 +978,22 @@ a compactor will not end it gives up: when one of its parts fails, when the
 merge it is for fails, and when what was sending it is let go of. Its parts
 that are on their way are let arrive first, for 10 s at the most: a store
 keeps a part that reaches it after its upload was given up, and the upload
-with it. A merge of old files that is under way when its server or compactor is told to
-stop is not waited for: it is ended where it is, and the program waits, up
-to 20 s, for what it was sending to be given up. A file it had already
-stored whole is cleared with the other files no version names. A process
-that is killed gives nothing up, and no look over the store finds parts
-that are not objects: give the bucket a rule that clears unfinished uploads
-(in S3, `AbortIncompleteMultipartUpload`) all the same.
+with it. Whatever was sending it waits for the giving up, its parts and the
+store's answer together, 10 s at the most, and then goes on: a file of rows
+is sent again, a merge has failed. The giving up goes on by itself for as
+long as the store's client allows a request (two minutes, and two more of
+trying again), and the log says so where the store would not take it or
+answered nothing for five minutes. A merge of old files that is under way
+when its server or compactor is told to stop is not waited for: it is ended
+where it is. The program waits up to 20 s for such merges to end, puts one
+that had just ended in the table, which takes what a commit takes, and then
+waits up to 20 s more for what they were sending to be given up. A file a
+merge had already stored whole is cleared with the other files no version
+names. No look over the store finds parts that are not objects, and nothing
+lists an upload's parts once it was given up: a process that is killed
+gives nothing up, and a part that lands in the store after its upload was
+given up stays. Give the bucket a rule that clears unfinished uploads (in
+S3, `AbortIncompleteMultipartUpload`) all the same.
 
 A merge copies its sources' row groups as they are. Only small ones that
 follow one another are read and written again, as larger ones in the order
