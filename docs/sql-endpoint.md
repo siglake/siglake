@@ -249,8 +249,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
 - **An asker that reads nothing** of an answer sent as its rows are read
   does not keep its question. The question is ended when its time is over
   as any other is, by a watch of its own that does not wait for the
-  connection to take anything: its place among the questions answered at
-  once, its memory and its reads are given back then. What was made waits
+  connection to take anything. The reader lets go of it then: it is
+  given no more memory, and its place among the questions answered at
+  once, its memory and its reads are given back as its tasks end, each
+  when it next comes to a thread: at once where a thread is free, and in
+  the seconds after where tens of GiB are held. What was made waits
   for the asker 30 s longer, with `time` as its last line in lines of
   JSON. Then the reader lets go of what it holds of the reply, and
   closes the connection if it is one of HTTP/1. A connection of HTTP/2
@@ -315,44 +318,92 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   counts, a question that asks for more while the reader holds nearly all
   its memory (`--memory-full-mib`) is given up the same way, whatever the
   counts say ([what a reader holds](running.md#what-a-reader-holds)).
-  The most is for all of them together, so a question may be given up for
-  what others hold. What a question held is given back as its tasks end,
-  which is after the reader has let go of it and not at once: with tens
-  of GiB held, seconds. The reply to a question given up for memory, or
-  that failed for any reason but its time, waits for that where the
-  question holds memory: so that what is asked the moment the reply
-  arrives is not given up for memory the question before it was still
-  counted to hold. The wait is for as long as the question's tasks take
-  to end, no later than the question's own time and 30 s at the most.
-  Past either the reply is sent, the reader's log says so, and what the
-  question holds still is on its way back. The wait is for what is
-  counted: a reader past the mark of its whole memory may be past it
-  still when the reply is sent, until its allocator has handed on what
-  was freed, and gives up what asks for memory then
-  ([what a reader holds](running.md#what-a-reader-holds)). An answer sent as its rows are
-  read that fails after rows of it were sent says so in its last line,
-  which comes that much later. A question out of time is told so when its
-  time is over, one whose asker has gone has no reply, and an answer cut
-  at its most rows is not kept from its asker: what those hold is given
-  back in the seconds after their end, and nothing waits for it. A
-  question that arrives in those seconds may be given up for memory that
-  is on its way back, as for what any other question holds, and so may
-  one already under way: `siglake_query_questions_memory_returning_bytes`
-  says how much that is.
-  A question the reader has let go of, however it ended, is refused
-  whatever memory it asks for from then on. A step that ends when it is
-  refused then ends where it next asks, and not when its task next comes
-  to a thread: the steps that group and count do, and a join that holds
-  one of its sides whole; on a reader with a most, which writes nothing
-  to a disk, so do a sort and the step that hands rows from thread to
-  thread. Not every step does. Some take memory without asking, which is
-  counted and never refused: the merging of rows already sorted does, and
-  in places so do the joins that hold no side in a table of its keys. And
-  on a reader with no most (`--questions-memory-mib 0`), which may write
-  to a disk, a sort that is refused writes its rows there before it ends,
-  and the step that hands rows from thread to thread and a join of two
-  sorted sides write them there and go on. Those end as every step did
-  before, each when its task next comes to a thread.
+  The most is for all of them together, so a question may be given up
+  for what others hold. What a question held is given back as its tasks
+  end, which is after the reader has let go of it and not at once: with
+  tens of GiB held, seconds. The reply to a question given up for
+  memory, or that failed for any reason but its time, waits for that
+  where the question holds memory: so that what is asked the moment the
+  reply arrives is not given up for memory the question before it was
+  still counted to hold. The wait is for as long as the question's tasks
+  take to end, no later than the question's own time and 30 s at the
+  most, counted from when the reply first waits. Past either the reply
+  is sent, the reader's log says so, and what the question holds still
+  is on its way back. Why there is no answer is told as it was found,
+  also where the wait ran to the end of the question's time: a question
+  given up for memory is told so (507), not that its time is over. While
+  its reply waits a question is under way still: it holds its place
+  among the questions answered at once (`--max-questions`), and
+  `siglake_query_questions_under_way` and
+  `siglake_query_question_seconds` count it and the wait. That is meant:
+  the place is the question's until what it held is back. In 1.0.1 and
+  before, a failed question's place was free the moment it failed. So
+  where many questions fail together while they hold much, each keeps
+  its place for as long as its memory takes to come back, and one asked
+  in that time may be told to come back (503) that would have been taken
+  before. A question begun again because a table it reads had moved on
+  waits the same way before it begins again, for what its reading before
+  held: 30 s at the most, and within the question's own time, so that a
+  question whose reading before has not given back what it held when
+  that time is over is out of time (504). A question with no time may so
+  wait 30 s before it begins again and 30 s more for its reply. Either
+  wait is for what is counted: a reader past the mark of its whole
+  memory may be past it still when the reply is sent, until its
+  allocator has handed on what was freed, and gives up what asks for
+  memory then ([what a reader holds](running.md#what-a-reader-holds)).
+  An answer sent as its rows are read that fails after rows of it were
+  sent says so in its last line, which comes that much later. A question
+  out of time is told so when its time is over, one whose asker has gone
+  has no reply, and an answer cut at its most rows is not kept from its
+  asker: what those hold is given back in the seconds after their end,
+  and nothing waits for it. A question that arrives in those seconds may
+  be given up for memory that is on its way back, as for what any other
+  question holds, and so may one already under way:
+  `siglake_query_questions_memory_returning_bytes` says how much that
+  is. Measured on a machine of sixteen processors and 61 GiB of memory,
+  with one asker: a question given up when the questions held their
+  most, 30 GiB, and a question of two seconds asked the moment its reply
+  arrived. On 1.0.1 the second was given up for memory in 16 of 40 such
+  pairs; with the wait in none of 40, and the first's reply comes 0.9 s
+  (0.4 to 1.8) later for it. After a question out of its time, or one
+  whose asker went, while it held 28 GiB, where no reply waits (the one
+  is told at its time, the other has nobody to tell): the question asked
+  then was given up in 17 of 80 on 1.0.1, and in none of 80 since a
+  question let go of is given no more memory. What an ordinary question
+  pays for this is a count of its own beside the reader's, an addition
+  each time one of its steps asks for memory or gives it back, and a
+  look, as it begins, at the questions let go of that hold something
+  still. A question the reader has let go of, however it ended, is
+  refused whatever memory it asks for from then on. On a reader with a
+  most, which writes nothing to a disk, a step that is refused ends
+  there, where it next asks, and not when its task next comes to a
+  thread: the steps that group and count, the joins, a sort, and the
+  step that hands rows from thread to thread. A reader with no most
+  (`--questions-memory-mib 0`) is the only one whose questions may write
+  to a disk, and there three kinds of step answer any refusal by
+  writing, this one too. So on such a reader a question let go of may
+  write to the reader's temporary directory after the reader has let go
+  of it, until its tasks have ended, which is when each next comes to a
+  thread, as every step ended before. The step that hands rows from
+  thread to thread writes each batch that comes to it in that time, and
+  goes on, and a join of two sorted sides writes what it holds. A sort
+  that holds no more than it can sort within the 10 MiB it keeps for
+  merging writes those rows and is then refused; one that holds more is
+  refused before it has merged a row, and writes nothing (a sort asks
+  for that workspace of its own first, and for the question's count only
+  past it). The steps that group and count and the other joins write
+  only when they are refused for want of memory, which this refusal is
+  not: they end where they next ask, as on a reader with a most. What is
+  written is the rows that come to those three in that time, and the
+  files are the question's: they are deleted as its tasks end. Measured
+  on the same machine, ten times each, on a reader with no most: a
+  question with a window over four days of a table, whose rows pass such
+  a step and are sorted after it, let go of two seconds in while it held
+  32 GiB, wrote after the let-go in four of the ten, 28 to 89 MiB, in 14
+  files at the most, and no file was left two tenths of a second later;
+  a join, a question that groups and one out of its time, let go of with
+  13 to 29 GiB held, wrote nothing. 1.0.1 wrote nothing in any of these.
+  A reader has a most unless it is told to have none.
   Unless told, the most is half of the memory the reader may count on
   beside what it keeps between questions (`--storage-cache-mb`,
   `--dictionary-cache-mb` and `--metadata-cache-mb`: 2,256 MiB unless
@@ -731,9 +782,16 @@ refused for its token once its plan was made, and not counted as ended),
 most they may hold, 0 for none) and `questions_memory_peak_bytes` (the most
 they have held since the reader started). Of what is held now,
 `questions_memory_returning_bytes` is what questions the reader has let go
-of hold still, on its way back. `questions_memory_replies_waited` counts
-the replies that waited for what their question held,
-`questions_memory_waited_s` the seconds they waited together, and
+of hold still, on its way back: read a moment after
+`questions_memory_bytes`, and never said to be more than it.
+`questions_memory_replies_waited` counts the waits for what a question
+held: a reply's, counted when it begins to wait, also where its asker
+goes while it waits; and that of a question begun again for a table that
+had moved on, before it begins again: the two are counted as one number,
+and each such wait is 30 s at the most and within the question's own
+time. A reply to an asker who has gone already does not wait and is not
+counted.
+`questions_memory_waited_s` is the seconds they waited together, and
 `questions_memory_not_back` the questions that held memory still 30 s
 after the reader let go of them, each of which the reader's log says
 once: tasks that do not end. They are seen by the reply that waited so
