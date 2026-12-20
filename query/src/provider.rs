@@ -587,6 +587,16 @@ impl LogsTable {
         matches!(classify(filter, &self.schema, self.indexed()), Class::Text { exact: true, .. } | Class::Time(_))
     }
 
+    /// Whether `filter` is a bound of the time to the nanosecond that a
+    /// scan does not answer exactly ([`bound_in_nanoseconds`]): a scan may
+    /// return a row it refuses, out of a row group it ends within, and
+    /// whoever asked checks each row against it. No row of a file or a row
+    /// group wholly within it is such a row, and those are the rows a scan
+    /// counts when it looks for the latest ([`Newest`]).
+    pub(crate) fn bounds_the_time(&self, filter: &Expr) -> bool {
+        classify(filter, &self.schema, self.indexed()) == Class::Column && bound_in_nanoseconds(filter, &self.schema).is_some()
+    }
+
     /// Whether the table answers `filter` itself, so that no row it returns
     /// or counts needs checking against it.
     pub(crate) fn answers(&self, filter: &Expr) -> bool {
@@ -1773,9 +1783,15 @@ impl TimeRange {
     }
 
     /// Where the times from `first` to `last`, both included and each
-    /// `unit_ns` nanoseconds to the unit, lie.
+    /// `unit_ns` nanoseconds to the unit, lie. A row at a time may be
+    /// anywhere in that time's unit, so the rows at `last` reach to the
+    /// end of its unit: a range that ends within that unit ends within
+    /// the stretch, and one that begins within it does not leave the
+    /// stretch outside. For a range that begins and ends where units do,
+    /// which is every range a comparison of the time column gives, this
+    /// says what the beginnings of the two units say.
     fn place(&self, (first, last): (i64, i64), unit_ns: i64) -> Place {
-        let (first, last) = (first.saturating_mul(unit_ns), last.saturating_mul(unit_ns));
+        let (first, last) = (first.saturating_mul(unit_ns), last.saturating_mul(unit_ns).saturating_add(unit_ns.saturating_sub(1)));
         if last < self.lo || first > self.hi {
             Place::Outside
         } else if first >= self.lo && last <= self.hi {
@@ -2158,6 +2174,38 @@ fn of_nanoseconds(expr: &Expr, schema: &Schema) -> Option<(Expr, bool)> {
     Some((Expr::BinaryExpr(BinaryExpr::new(Box::new(Expr::Column(time)), op, Box::new(at))), exact))
 }
 
+/// The times a bound of `timestamp_ns` holds for, to the nanosecond: the
+/// column before a number or after it, with the number or without, either
+/// way round. None for anything else, a certain time among them, and where
+/// `timestamp` is not in microseconds, as for [`of_nanoseconds`].
+///
+/// A scan does not answer such a bound exactly where the number is inside
+/// a microsecond, since the rows it reads for their times are asked the
+/// microsecond ([`time_filter`]). It still knows, of every file and row
+/// group, whether all of its rows are within the bound, none of them, or
+/// some: the files' times are in nanoseconds, and a row group's last
+/// microsecond is counted to its end ([`TimeRange::place`]).
+fn bound_in_nanoseconds(expr: &Expr, schema: &Schema) -> Option<TimeRange> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else { return None };
+    let (column, op, value) = match (left.as_ref(), as_literal(right), as_literal(left), right.as_ref()) {
+        (Expr::Column(column), Some(value), _, _) => (column, *op, value),
+        (_, _, Some(value), Expr::Column(column)) => (column, op.swap()?, value),
+        _ => return None,
+    };
+    if column.name != col::TIMESTAMP_NS {
+        return None;
+    }
+    let ScalarValue::Int64(Some(ns)) = value else { return None };
+    let DataType::Timestamp(TimeUnit::Microsecond, _) = schema.field_with_name(col::TIMESTAMP).ok()?.data_type() else { return None };
+    match op {
+        Operator::GtEq => Some(TimeRange { lo: *ns, ..TimeRange::ALL }),
+        Operator::Gt => Some(TimeRange { lo: ns.checked_add(1)?, ..TimeRange::ALL }),
+        Operator::LtEq => Some(TimeRange { hi: *ns, ..TimeRange::ALL }),
+        Operator::Lt => Some(TimeRange { hi: ns.checked_sub(1)?, ..TimeRange::ALL }),
+        _ => None,
+    }
+}
+
 /// A filter on the time as the scan checks it row by row, which reads
 /// `timestamp`: the filter itself, or what one on `timestamp_ns` says of
 /// `timestamp`.
@@ -2462,6 +2510,10 @@ impl LogsTable {
         let mut attributes: Vec<(String, Vec<u8>)> = Vec::new();
         let mut exact_filters: Vec<Expr> = Vec::new();
         let mut all_exact = true;
+        // Every filter is answered exactly or is a bound of the time to the
+        // nanosecond ([`bound_in_nanoseconds`]), which is answered exactly
+        // for every row but those of the row groups it ends within.
+        let mut exact_but_bounds = true;
         for filter in filters {
             match classify(filter, &self.schema, loaded.indexed) {
                 Class::Text { node, exact } => {
@@ -2471,11 +2523,13 @@ impl LogsTable {
                     }
                     questions.push(node);
                     all_exact &= exact;
+                    exact_but_bounds &= exact;
                 }
                 // The rows a file's keys name may be another value's too.
                 Class::Key(values) => {
                     keys.push(values);
                     all_exact = false;
+                    exact_but_bounds = false;
                 }
                 Class::Time(range) => {
                     time = time.and(range);
@@ -2487,16 +2541,29 @@ impl LogsTable {
                     // microseconds its rows are in. Files and row groups
                     // outside those are left out, and the comparison itself
                     // is checked row by row as any column's is.
+                    // A bound, before a number or after it, says the
+                    // nanoseconds as well: a file or a row group wholly
+                    // within them holds no row the comparison refuses, and
+                    // one they end within is read for its times, so that
+                    // the rows a sort keeps can still be told from the
+                    // times of files and row groups ([`Newest`]).
+                    let mut bound = false;
                     if let Some((wider, _)) = of_nanoseconds(filter, &self.schema) {
                         if let Class::Time(range) = classify(&wider, &self.schema, loaded.indexed) {
-                            time = time.and(range);
+                            let within = bound_in_nanoseconds(filter, &self.schema);
+                            bound = within.is_some();
+                            time = time.and(within.unwrap_or(range));
                             time_filters.push(wider);
                         }
                     }
                     column_filters.push(filter.clone());
                     all_exact = false;
+                    exact_but_bounds &= bound;
                 }
-                Class::Other => all_exact = false,
+                Class::Other => {
+                    all_exact = false;
+                    exact_but_bounds = false;
+                }
             }
         }
         let question = match Node::And(questions).simplify() {
@@ -2547,8 +2614,13 @@ impl LogsTable {
         // otherwise.
         let asked_files = AtomicU64::new(0);
         // The rows with the latest times are told from the files' times only
-        // when every row the scan returns is one the query would keep.
-        let newest = newest.filter(|_| all_exact && column_filters.is_empty() && !count_only);
+        // when every row they are counted by is one the query would keep:
+        // every filter is answered exactly, or is a bound of the time to
+        // the nanosecond. Under such a bound the rows counted are those of
+        // the files and row groups wholly within it, and a row group it
+        // ends within is read for its times and counted for nothing, as
+        // one a range of whole microseconds ends within is.
+        let newest = newest.filter(|_| exact_but_bounds && !count_only);
         let enough = if count_only { None } else { limit.map(|n| n as u64) };
         // Of a part of the table: a scan that reads rows to their end is of
         // the part's row groups, in whatever file they are. What is counted,
@@ -3167,6 +3239,22 @@ mod tests {
         assert_eq!(wider(column(col::TIMESTAMP_NS).lt(nanos(5001))), Class::Time(TimeRange { lo: i64::MIN, hi: 5999 }));
         assert_eq!(wider(column(col::TIMESTAMP_NS).lt(nanos(-999))), Class::Time(TimeRange { lo: i64::MIN, hi: -1 }));
         assert_eq!(wider(column(col::TIMESTAMP_NS).eq(nanos(5432))), Class::Time(TimeRange { lo: 5000, hi: 5999 }));
+        // A bound says its nanoseconds too, wherever the number is: before
+        // it or after it, with it or without. A certain time says none, nor
+        // does anything asked of another column.
+        let bound = |expr: Expr| bound_in_nanoseconds(&expr, &schema);
+        assert_eq!(bound(column(col::TIMESTAMP_NS).lt(nanos(5001))), Some(TimeRange { lo: i64::MIN, hi: 5000 }));
+        assert_eq!(bound(column(col::TIMESTAMP_NS).lt_eq(nanos(5001))), Some(TimeRange { lo: i64::MIN, hi: 5001 }));
+        assert_eq!(bound(column(col::TIMESTAMP_NS).gt(nanos(5001))), Some(TimeRange { lo: 5002, hi: i64::MAX }));
+        assert_eq!(bound(column(col::TIMESTAMP_NS).gt_eq(nanos(5001))), Some(TimeRange { lo: 5001, hi: i64::MAX }));
+        assert_eq!(bound(nanos(5001).gt(column(col::TIMESTAMP_NS))), Some(TimeRange { lo: i64::MIN, hi: 5000 }));
+        assert_eq!(bound(column(col::TIMESTAMP_NS).lt(nanos(-999))), Some(TimeRange { lo: i64::MIN, hi: -1000 }));
+        assert_eq!(bound(column(col::TIMESTAMP_NS).eq(nanos(5432))), None);
+        assert_eq!(bound(column(col::TIMESTAMP_NS).not_eq(nanos(5432))), None);
+        assert_eq!(bound(column(col::TIMESTAMP).gt_eq(at(5))), None);
+        assert_eq!(bound(column(col::OBSERVED_TIMESTAMP_NS).lt(nanos(5001))), None);
+        assert_eq!(bound(column(col::TIMESTAMP_NS).gt(nanos(i64::MAX))), None);
+        assert_eq!(bound(column(col::TIMESTAMP_NS).lt(nanos(i64::MIN))), None);
         assert_eq!(of_nanoseconds(&column(col::TIMESTAMP_NS).not_eq(nanos(5000)), &schema), None);
         assert_eq!(of_nanoseconds(&column(col::TIMESTAMP).gt_eq(at(5)), &schema), None);
         assert_eq!(of_nanoseconds(&column(col::TIMESTAMP_NS).gt(nanos(i64::MAX)), &schema), None);
@@ -3418,6 +3506,22 @@ mod tests {
         assert_eq!(range.place((0, 20), 1_000), Place::Cut);
         // The same times in nanoseconds are all before the range.
         assert_eq!(range.place((5, 9), 1), Place::Outside);
+        // A range that ends inside a microsecond ends within the row group
+        // whose last rows are in that microsecond, and one that begins
+        // inside a microsecond does not leave such a row group outside: a
+        // row of it may be on either side of the number.
+        let range = TimeRange { lo: 5_500, hi: 9_499 };
+        assert_eq!(range.place((6, 8), 1_000), Place::Inside);
+        assert_eq!(range.place((6, 9), 1_000), Place::Cut);
+        assert_eq!(range.place((5, 8), 1_000), Place::Cut);
+        assert_eq!(range.place((0, 5), 1_000), Place::Cut);
+        assert_eq!(range.place((0, 4), 1_000), Place::Outside);
+        assert_eq!(range.place((9, 20), 1_000), Place::Cut);
+        assert_eq!(range.place((10, 20), 1_000), Place::Outside);
+        // In nanoseconds a time is one nanosecond, and nothing is added.
+        assert_eq!(range.place((5_500, 9_499), 1), Place::Inside);
+        assert_eq!(range.place((5_500, 9_500), 1), Place::Cut);
+        assert_eq!(range.place((9_500, 9_600), 1), Place::Outside);
         // No range at all holds any times, however far off.
         assert_eq!(TimeRange::ALL.place((i64::MIN / 2, i64::MAX / 2), 1_000), Place::Inside);
     }

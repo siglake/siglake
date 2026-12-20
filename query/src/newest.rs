@@ -18,6 +18,12 @@
 //! [`NewestRows`] in the table's place: the same table, told how many rows
 //! the sort keeps and from which end, so that its scan leaves out the files
 //! none of them can be in.
+//!
+//! One filter the table does not answer by itself is seen through: a bound
+//! of the time to the nanosecond whose number is inside a microsecond,
+//! `timestamp_ns < 1700000000000000500`. DataFusion keeps a filter over the
+//! scan to check it, and the scan still knows which files and row groups
+//! are wholly within the bound: the rows it counts are theirs.
 
 use std::sync::Arc;
 
@@ -27,7 +33,8 @@ use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::tree_node::Transformed;
 use datafusion::datasource::{provider_as_source, source_as_provider, TableType};
 use datafusion::error::Result;
-use datafusion::logical_expr::{Expr, LogicalPlan, Projection, Sort, TableProviderFilterPushDown, TableScan};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{Expr, Filter, LogicalPlan, Projection, Sort, TableProviderFilterPushDown, TableScan};
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_plan::ExecutionPlan;
 use siglake::batch::col;
@@ -96,10 +103,18 @@ impl NewestFirst {
         // out of a row (an attribute picked out of the map by its key,
         // say), it gives one row for each, so the rows the sort keeps are
         // the same rows.
-        let (projection, scan): (Option<&Projection>, &TableScan) = match sort.input.as_ref() {
+        let (projection, under): (Option<&Projection>, &LogicalPlan) = match sort.input.as_ref() {
+            LogicalPlan::Projection(projection) if hands_on_the_time(projection, column) => (Some(projection), projection.input.as_ref()),
+            LogicalPlan::Projection(_) => return Ok(None),
+            under => (None, under),
+        };
+        // And between them a filter, where DataFusion kept one: it keeps
+        // what a scan does not answer exactly, to check each row the scan
+        // returns. Which filters that may be is asked below.
+        let (checked, scan): (Option<&Filter>, &TableScan) = match under {
             LogicalPlan::TableScan(scan) => (None, scan),
-            LogicalPlan::Projection(projection) => match projection.input.as_ref() {
-                LogicalPlan::TableScan(scan) if hands_on_the_time(projection, column) => (Some(projection), scan),
+            LogicalPlan::Filter(filter) => match filter.input.as_ref() {
+                LogicalPlan::TableScan(scan) => (Some(filter), scan),
                 _ => return Ok(None),
             },
             _ => return Ok(None),
@@ -114,16 +129,34 @@ impl NewestFirst {
         // the scan had counted them. The rows of an attribute that a scan
         // finds through its files' keys are more rows than it counted, never
         // fewer: the files it leaves out hold none of the rows kept.
-        if !scan.filters.iter().all(|filter| table.scans_exactly(filter)) {
+        //
+        // One kind of filter that a scan does not answer exactly leaves the
+        // count right: a bound of the time to the nanosecond, where the
+        // number is inside a microsecond. The scan counts the rows of the
+        // files and row groups wholly within the bound, none of which the
+        // filter over it takes away, and reads the row groups the bound
+        // ends within without counting them. The filter over the scan is
+        // then those bounds and nothing else, each one the scan was given:
+        // a bound the scan knows nothing of would take away rows it had
+        // counted, and one nobody checked would let through rows of the
+        // row groups it ends within.
+        let bounds: Vec<&Expr> = scan.filters.iter().filter(|filter| !table.scans_exactly(filter)).collect();
+        if !bounds.iter().all(|filter| table.bounds_the_time(filter)) {
+            return Ok(None);
+        }
+        let kept: Vec<&Expr> = checked.map_or_else(Vec::new, |filter| split_conjunction(&filter.predicate));
+        if !kept.iter().all(|part| bounds.contains(part)) || !bounds.iter().all(|bound| kept.contains(bound)) {
             return Ok(None);
         }
         let newest = Newest { rows: rows as u64, latest: !key.asc };
         let source = provider_as_source(Arc::new(NewestRows { table: table.clone(), newest }));
-        let scan = LogicalPlan::TableScan(TableScan { source, ..scan.clone() });
-        let input = match projection {
-            Some(projection) => LogicalPlan::Projection(Projection::try_new(projection.expr.clone(), Arc::new(scan))?),
-            None => scan,
-        };
+        let mut input = LogicalPlan::TableScan(TableScan { source, ..scan.clone() });
+        if let Some(filter) = checked {
+            input = LogicalPlan::Filter(Filter::try_new(filter.predicate.clone(), Arc::new(input))?);
+        }
+        if let Some(projection) = projection {
+            input = LogicalPlan::Projection(Projection::try_new(projection.expr.clone(), Arc::new(input))?);
+        }
         Ok(Some(LogicalPlan::Sort(Sort { input: Arc::new(input), ..sort.clone() })))
     }
 }

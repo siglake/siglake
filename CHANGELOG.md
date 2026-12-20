@@ -274,6 +274,33 @@
   meant, so it has the timer's rounding to the millisecond in it: its
   figures are not to be set beside 1.0.1's.
 
+- **The latest rows before a time given to the nanosecond are looked for
+  wherever in a microsecond the time is.** A table keeps a row's time to
+  the microsecond (`timestamp`) beside the time to the nanosecond
+  (`timestamp_ns`), and what its files and row groups say of their times
+  answers a bound of the microsecond. `timestamp_ns < 1788886165568699904`
+  is a bound inside one, as any time read off a row is, and under `order by
+  timestamp_ns desc limit 25` the reader left the sort every row group
+  before that time, where a bound at a whole microsecond left it the few
+  that reach the latest rows. It is now the same question either way: the
+  files and row groups wholly before the time are counted as they are, a
+  row group the time is inside of is read for its rows' times and counted
+  for nothing, and each row is still asked the bound to the nanosecond. So
+  for a bound at or after a time, for the earliest rows, and for both ends
+  of a range. Something else asked of each row that no index answers
+  leaves the question as it was.
+  Measured on sixteen processors beside the store, by a reader that keeps
+  nothing of the data, on a table of spans: the latest 25 spans of one
+  service before a time read off a row, five such times. They were left
+  241 to 1,513 row groups and are left 11 to 16, as they are before the
+  whole microsecond. Asked alone they took 0.14 to 0.47 s in 1.0.1 and take
+  0.12 to 0.40 s, and beside two askers of a long question 13.0 to 13.2 s
+  and 12.5 to 13.6 s. With the 32 streams of the entry above and without
+  this they took 0.36 to 0.80 s alone and 95 to 115 s beside the long
+  questions: the seven to ten row groups the time is inside of had one or
+  two of the 32 streams between them, and were read one after another,
+  each after a wait for the room the scans share.
+
 - **A merged file's sources come to 128 GiB of stored bytes at the most.**
   The targets of a merge are in rows (`--merge-target-rows`,
   `--merge-old-target-rows`), and rows are of any length: of spans that

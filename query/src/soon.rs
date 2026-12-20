@@ -1227,4 +1227,144 @@ mod tests {
             assert_eq!(times(&rows), (3_001..3_006).map(time).collect::<Vec<i64>>(), "{sql}");
         }
     }
+
+    /// A bound of the time to the nanosecond, with its number inside a
+    /// microsecond, is planned as its twin is whose number is where the
+    /// next microsecond begins or this one ends: the two choose the same
+    /// rows of a table that has none between the two numbers. The table
+    /// leaves out the same row groups for the rows the sort keeps, the
+    /// scans have the same streams, and the answer is the same rows.
+    ///
+    /// A file of a hundred row groups of fifty rows, a second from row to
+    /// row, by a reader told of 128 streams. A bound before a number ends
+    /// within the ninety-first row group and one after a number begins
+    /// within the eleventh. The five latest rows before the number are in
+    /// that ninety-first row group, which is read for its times and
+    /// counted for nothing, so the one before it is read as well, and no
+    /// other: two scans of a row group each. A reader that did not look
+    /// for the latest rows under such a bound read ninety row groups by
+    /// 31 streams and the one by another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bound_inside_a_microsecond_is_planned_as_one_at_its_end_is() {
+        const ROWS: usize = 5_000;
+        let dir = Scratch::new("bound-inside");
+        let (at, store, mut table) = made(&dir.0, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
+        let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        let (before, after) = (time(4_525), time(525));
+        let latest: Vec<i64> = (4_521..4_526).rev().map(time).collect();
+        let earliest: Vec<i64> = (526..531).map(time).collect();
+        // The bound inside a microsecond, its twin, the order, the rows wanted, and the row groups the table
+        // leaves out as holding none of the rows kept.
+        let asked = [
+            (format!("timestamp_ns < {}", before + 1_500), format!("timestamp_ns < {}", before + 2_000), "desc", &latest, 89),
+            (format!("timestamp_ns <= {}", before + 1_500), format!("timestamp_ns <= {}", before + 1_999), "desc", &latest, 89),
+            (format!("{} > timestamp_ns", before + 1_500), format!("{} > timestamp_ns", before + 2_000), "desc", &latest, 89),
+            (format!("timestamp_ns >= {}", after + 1_500), format!("timestamp_ns >= {}", after + 2_000), "asc", &earliest, 88),
+            (format!("timestamp_ns > {}", after + 1_500), format!("timestamp_ns > {}", after + 1_999), "asc", &earliest, 88),
+            (
+                format!("timestamp_ns >= {} and timestamp_ns < {}", after + 1_500, before + 1_500),
+                format!("timestamp_ns >= {} and timestamp_ns < {}", after + 2_000, before + 2_000),
+                "desc",
+                &latest,
+                79,
+            ),
+        ];
+        let counts = ["row_groups_to_read", "row_groups_out_of_reach", "row_groups_in_range", "row_groups_out_of_range"];
+        for (inside, twin, order, wanted, out_of_reach) in asked {
+            let sql = |bound: &str| format!("select timestamp_ns from logs where {bound} order by timestamp_ns {order} limit 5");
+            let (plan, twin_plan) = (planned(&at, &sql(&inside), &options).await, planned(&at, &sql(&twin), &options).await);
+            assert_eq!(streams_of(&plan), [1, 1], "{inside}: {plan}");
+            assert_eq!(streams_of(&plan), streams_of(&twin_plan), "{inside} and {twin}: {plan}\n{twin_plan}");
+            let (found, took) = asked_with(&at, "logs", &sql(&inside), &options).await;
+            let (twin_found, twin_took) = asked_with(&at, "logs", &sql(&twin), &options).await;
+            assert_eq!(column(&found, "timestamp_ns"), *wanted, "{inside}");
+            assert_eq!(found, twin_found, "{inside} and {twin}");
+            for count in counts {
+                assert_eq!(took[count], twin_took[count], "{count} of {inside} and of {twin}");
+            }
+            assert_eq!((took["row_groups_to_read"].as_u64(), took["row_groups_out_of_reach"].as_u64()), (Some(2), Some(out_of_reach)), "{inside}: {took}");
+        }
+        // With a word the index answers beside the bound, as the latest rows of one service before a time are
+        // asked for: every row holds the word, and the same two row groups are read.
+        let sql = |bound: &str| format!("select timestamp_ns from logs where word_terms(body, 'answered') and {bound} order by timestamp_ns desc limit 5");
+        let (inside, twin) = (format!("timestamp_ns < {}", before + 1_500), format!("timestamp_ns < {}", before + 2_000));
+        let (found, took) = asked_with(&at, "logs", &sql(&inside), &options).await;
+        let (twin_found, twin_took) = asked_with(&at, "logs", &sql(&twin), &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), latest, "{inside}");
+        assert_eq!(found, twin_found, "{inside} and {twin}");
+        for count in counts {
+            assert_eq!(took[count], twin_took[count], "{count} of the word and {inside}, and of {twin}");
+        }
+        assert_eq!((took["row_groups_to_read"].as_u64(), took["row_groups_out_of_reach"].as_u64()), (Some(2), Some(89)), "the word and {inside}: {took}");
+        // Something else asked of each row beside the bound, which no index answers and no scan is given: the
+        // filter over the scan takes rows away that the scan would have counted, so the table is not asked for
+        // the sort's rows and leaves the sort every row group the bound does not. One row in a hundred is at a
+        // whole hundred seconds, and the five latest of those are in five row groups, every other one back
+        // from the one the bound ends within.
+        let sql = format!("select timestamp_ns from logs where timestamp_ns % 100000000000 = 0 and timestamp_ns < {} order by timestamp_ns desc limit 5", before + 1_500);
+        let (found, took) = asked_with(&at, "logs", &sql, &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), [4_500, 4_400, 4_300, 4_200, 4_100].map(time), "{sql}");
+        assert_eq!((took["row_groups_to_read"].as_u64(), took["row_groups_out_of_reach"].as_u64()), (Some(91), None), "{sql}: {took}");
+        // Under no sort, and counted, the bound chooses the rows it chose: nothing is left out for a sort.
+        for (bound, rows) in [(format!("timestamp_ns < {}", before + 1_500), 4_526), (format!("timestamp_ns >= {}", after + 1_500), ROWS - 526)] {
+            let (found, _) = asked_with(&at, "logs", &format!("select count(*) as n from logs where {bound}"), &options).await;
+            assert_eq!(column(&found, "n"), [rows as i64], "{bound}");
+        }
+    }
+
+    /// Two rows in the very microsecond a bound is inside of, one on each
+    /// side of its number, are told apart, and the row group that holds
+    /// them is read for them and counted for nothing: its times, kept to
+    /// the microsecond, do not say on which side its last rows are.
+    ///
+    /// The rows are a second apart but for two pairs, each 100 and 700
+    /// nanoseconds into one microsecond: the last two rows of the
+    /// ninety-first row group of a hundred, and the last two of the tenth.
+    /// Before a number between the first pair, the fifty latest rows are 49
+    /// of the ninety-first row group and one of the row group before it:
+    /// counted as holding fifty such rows, the ninety-first would be the
+    /// only one read and the answer a row short. At or after a number
+    /// between the second pair, the earliest row is the tenth row group's
+    /// last: taken by the microsecond its last time begins, that row group
+    /// would be before the bound and left out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_in_the_microsecond_a_bound_is_inside_of_are_told_apart() {
+        const ROWS: usize = 5_000;
+        let second = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        let time = move |row: usize| match row {
+            4_548 => second(4_548) + 100,
+            4_549 => second(4_548) + 700,
+            498 => second(498) + 100,
+            499 => second(498) + 700,
+            row => second(row),
+        };
+        let dir = Scratch::new("bound-pair");
+        let (at, store, mut table) = made(&dir.0, "logs").await;
+        put_as(&store, &mut table, "f0", &records_at(0, ROWS, "prompt", time), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
+
+        let (before, after) = (second(4_548) + 500, second(498) + 500);
+        let sql = format!("select timestamp_ns from logs where timestamp_ns < {before} order by timestamp_ns desc limit 50");
+        let (found, took) = asked_with(&at, "logs", &sql, &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), (4_499..4_549).rev().map(time).collect::<Vec<i64>>(), "{sql}");
+        assert_eq!(took["row_groups_to_read"].as_u64(), Some(2), "{sql}: {took}");
+        for sql in [
+            format!("select timestamp_ns from logs where timestamp_ns >= {after} order by timestamp_ns asc limit 5"),
+            format!("select timestamp_ns from logs where timestamp_ns > {} order by timestamp_ns asc limit 5", after - 1),
+        ] {
+            let (found, took) = asked_with(&at, "logs", &sql, &options).await;
+            assert_eq!(column(&found, "timestamp_ns"), (499..504).map(time).collect::<Vec<i64>>(), "{sql}");
+            assert_eq!(took["row_groups_to_read"].as_u64(), Some(2), "{sql}: {took}");
+        }
+        // And the same rows are counted, and found by a reader that leaves every row group to the sort.
+        for (bound, rows) in [(format!("timestamp_ns < {before}"), 4_549), (format!("timestamp_ns >= {after}"), ROWS - 499)] {
+            let (found, _) = asked_with(&at, "logs", &format!("select count(*) as n from logs where {bound}"), &options).await;
+            assert_eq!(column(&found, "n"), [rows as i64], "{bound}");
+        }
+        let unlooked = Options { newest_first: false, ..options.clone() };
+        let (found, _) = asked_with(&at, "logs", &sql, &unlooked).await;
+        assert_eq!(column(&found, "timestamp_ns"), (4_499..4_549).rev().map(time).collect::<Vec<i64>>(), "{sql}");
+    }
 }
