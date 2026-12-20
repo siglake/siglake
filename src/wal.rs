@@ -642,16 +642,24 @@ pub fn log_name(wal_dir: &Path) -> Result<String> {
 ///
 /// Two servers on one directory would each read the other's segments back
 /// as an earlier run's, commit their rows a second time and delete the
-/// files the other still writes. The hold is a lock of the kernel's on a
-/// file in the directory (`flock`), which goes when the process that has it
-/// ends, however it ends: nothing is left to clear after a kill, and the
-/// file's being there says nothing.
+/// files the other still writes. The hold is a lock of the kernel's
+/// (`flock`), which goes when the process that has it ends, however it
+/// ends: nothing is left to clear after a kill. It is on two things. On
+/// the directory itself, where the file system gives a lock on one: that
+/// is the log, whatever is done to the files in it. And on a file in the
+/// directory, which says whose the hold is, and is what a file system
+/// that machines share passes on to the other machines. The file's being
+/// there says nothing; one that is deleted while a server runs leaves the
+/// directory held where it can be, and where it cannot (the file alone was
+/// the hold) leaves the next server a new file to take.
 pub struct Held {
     _file: File,
+    _dir: Option<File>,
 }
 
-/// The file in a log's directory that a server's hold is on. It holds the
-/// number of the process that has it, for the line another start prints.
+/// The file in a log's directory that a server's hold is on, beside the
+/// directory itself. It holds the number of the process that has it, for
+/// the line another start prints.
 const HELD_FILE: &str = "held";
 
 /// Take the log's directory `wal_dir` for this process, before anything in
@@ -662,25 +670,37 @@ const HELD_FILE: &str = "held";
 pub fn hold_dir(wal_dir: &Path) -> Result<Option<Held>> {
     std::fs::create_dir_all(wal_dir).with_context(|| format!("create {}", wal_dir.display()))?;
     let path = wal_dir.join(HELD_FILE);
+    let taken = || {
+        let by = std::fs::read_to_string(&path).ok().map(|said| said.trim().to_string()).filter(|said| !said.is_empty() && said.bytes().all(|b| b.is_ascii_digit()));
+        anyhow::anyhow!(
+            "another server holds the log in {}{}: two servers on one log would each read the other's requests back as an earlier run's and delete the files the other writes. Give each server a --wal-dir of its own",
+            wal_dir.display(),
+            by.map(|pid| format!(" (process {pid}, as that server counts processes)")).unwrap_or_default()
+        )
+    };
+    // The directory first: a second server is refused by it whatever has
+    // become of the file.
+    let dir = File::open(wal_dir).with_context(|| format!("open {}", wal_dir.display()))?;
+    let dir = match dir.try_lock() {
+        Ok(()) => Some(dir),
+        Err(std::fs::TryLockError::WouldBlock) => return Err(taken()),
+        // No lock on a directory here: the file's is the hold.
+        Err(std::fs::TryLockError::Error(_)) => None,
+    };
     let mut file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).with_context(|| format!("open {}", path.display()))?;
     match file.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            let by = std::fs::read_to_string(&path).ok().map(|said| said.trim().to_string()).filter(|said| !said.is_empty() && said.bytes().all(|b| b.is_ascii_digit()));
-            bail!(
-                "another server holds the log in {}{}: two servers on one log would each read the other's requests back as an earlier run's and delete the files the other writes. Give each server a --wal-dir of its own",
-                wal_dir.display(),
-                by.map(|pid| format!(" (process {pid}, as that server counts processes)")).unwrap_or_default()
-            );
-        }
-        Err(std::fs::TryLockError::Error(err)) => {
+        Err(std::fs::TryLockError::WouldBlock) => return Err(taken()),
+        Err(std::fs::TryLockError::Error(err)) if dir.is_none() => {
             eprintln!("the log's directory {} could not be held against a second server, and is used without that: {err}", wal_dir.display());
             return Ok(None);
         }
+        // Held by the directory alone.
+        Err(std::fs::TryLockError::Error(_)) => {}
     }
     // Not what the hold rests on: only what another start says of it.
     let _ = file.set_len(0).and_then(|()| file.write_all(format!("{}\n", std::process::id()).as_bytes()));
-    Ok(Some(Held { _file: file }))
+    Ok(Some(Held { _file: file, _dir: dir }))
 }
 
 /// A segment file's place in its log: its shard, and the start and the
@@ -1692,7 +1712,17 @@ mod tests {
         assert!(dir.join(HELD_FILE).exists());
         let again = hold_dir(&dir).unwrap();
         assert!(again.is_some());
+        // The file deleted under the server that has the directory: a
+        // second is refused all the same, by the directory itself, and
+        // cannot say whose the hold is.
+        std::fs::remove_file(dir.join(HELD_FILE)).unwrap();
+        let err = format!("{:#}", hold_dir(&dir).err().expect("a second hold, the file gone"));
+        assert!(err.contains(&format!("another server holds the log in {}:", dir.display())), "{err}");
         drop(again);
+        let third = hold_dir(&dir).unwrap();
+        assert!(third.is_some());
+        assert_eq!(std::fs::read_to_string(dir.join(HELD_FILE)).unwrap().trim(), std::process::id().to_string());
+        drop(third);
         std::fs::remove_dir_all(&dir).ok();
     }
 
