@@ -56,7 +56,7 @@ use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal};
-use datafusion::physical_expr::utils::{collect_columns, conjunction, split_conjunction};
+use datafusion::physical_expr::utils::{conjunction, split_conjunction};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -186,10 +186,10 @@ struct ByTime {
 fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bool, found: &mut Vec<ByTime>) {
     if let Some(scan) = node.downcast_ref::<DataSourceExec>() {
         if let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() {
-            let files = row_groups(config);
-            if read_by_time(source, key, &files) {
+            if read_by_time(source, key, config) {
                 let rows = config.statistics().num_rows.get_value().copied();
-                found.push(ByTime { streams: config.file_groups.len(), row_groups: files.len(), rows, checked: filtered || asks_of_rows(source) });
+                let row_groups = config.file_groups.iter().map(FileGroup::len).sum();
+                found.push(ByTime { streams: config.file_groups.len(), row_groups, rows, checked: filtered || asks_of_rows(source) });
             }
         }
         return;
@@ -202,25 +202,27 @@ fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bo
     }
 }
 
-/// Whether a scan asks something of its rows besides their time: a
-/// comparison the table's indexes did not answer, which each row is read
-/// for. The sort's own word of what it still wants is not one, whatever
-/// its keys.
+/// Whether a scan checks its rows: it is given something to ask of them
+/// that each row is read for. Two things it is given are not that. The
+/// sort's own word of what it still wants, whatever its keys. And a
+/// comparison of the table's time with a time ([`of_a_time`]), a bound of
+/// the question's range: the table has left out what the times of files,
+/// row groups and pages put outside it, and the rows are asked only where
+/// the range ends within a row group. Anything else asked of a time, the
+/// hour of its day or what is left of it by a thousand, no index answers,
+/// and every row is read for it as for a comparison of the text.
 fn asks_of_rows(source: &ParquetSource) -> bool {
     let Some(asked) = source.filter() else { return false };
-    split_conjunction(&asked).into_iter().any(|part| !part.is::<DynamicFilterPhysicalExpr>() && collect_columns(part).iter().any(|column| !crate::newest::is_a_time(column.name())))
+    split_conjunction(&asked).into_iter().any(|part| !part.is::<DynamicFilterPhysicalExpr>() && of_a_time(part).is_none())
 }
 
-/// The row groups of a table's scan, each given as a file of its own.
-fn row_groups(config: &FileScanConfig) -> Vec<PartitionedFile> {
-    config.file_groups.iter().flat_map(FileGroup::iter).cloned().collect()
-}
-
-/// Whether a scan of `files` is read in the order of their times: the
-/// column `key` of what it gives is the table's time, and a table's scan is
-/// given each row group with its times beside it.
-fn read_by_time(source: &ParquetSource, key: Option<usize>, files: &[PartitionedFile]) -> bool {
-    by_time(source, key).is_some() && files.iter().any(|file| file.extension::<Times>().is_some())
+/// Whether a scan with `config` is read in the order of its row groups'
+/// times: the column `key` of what it gives is the table's time, and a
+/// table's scan is given each row group with its times beside it. The
+/// column is asked after first, so that a sort by anything else looks at
+/// no row group.
+fn read_by_time(source: &ParquetSource, key: Option<usize>, config: &FileScanConfig) -> bool {
+    by_time(source, key).is_some() && config.file_groups.iter().flat_map(FileGroup::iter).any(|file| file.extension::<Times>().is_some())
 }
 
 /// `scan` as a sort that keeps a few rows wants it, when it is a scan of a
@@ -230,13 +232,16 @@ fn read_by_time(source: &ParquetSource, key: Option<usize>, files: &[Partitioned
 /// order of their times, by the next of `streams`.
 fn settled(scan: &DataSourceExec, key: Option<usize>, latest: bool, streams: &mut impl Iterator<Item = usize>) -> Option<Arc<dyn ExecutionPlan>> {
     let (config, source) = scan.downcast_to_file_source::<ParquetSource>()?;
-    let files = row_groups(config);
-    let asked = unanswered(source, config.file_schema(), &files);
-    let by_time = read_by_time(source, key, &files);
+    let asked = unanswered(source, config.file_schema(), || config.file_groups.iter().flat_map(FileGroup::iter));
+    let by_time = read_by_time(source, key, config);
     if asked.is_none() && !by_time {
         return None;
     }
-    let mut told = FileScanConfigBuilder::from(config.clone());
+    // What the scan is told is copied once, its row groups with it, and
+    // they are put in their order out of that copy.
+    let mut copy = config.clone();
+    let files: Vec<PartitionedFile> = if by_time { std::mem::take(&mut copy.file_groups).into_iter().flat_map(FileGroup::into_inner).collect() } else { Vec::new() };
+    let mut told = FileScanConfigBuilder::from(copy);
     if let Some(asked) = asked {
         told = told.with_source(Arc::new(source.with_predicate(asked)));
     }
@@ -259,11 +264,11 @@ fn by_time(source: &ParquetSource, key: Option<usize>) -> Option<()> {
 /// What the scan asks of its rows, less the comparisons of time that the
 /// times of every row group in `files` answer. None where there is no such
 /// comparison, and where nothing else is asked.
-fn unanswered(source: &ParquetSource, schema: &Schema, files: &[PartitionedFile]) -> Option<Arc<dyn PhysicalExpr>> {
+fn unanswered<'a, I: Iterator<Item = &'a PartitionedFile>>(source: &ParquetSource, schema: &Schema, files: impl Fn() -> I) -> Option<Arc<dyn PhysicalExpr>> {
     let asked = source.filter()?;
     let parts = split_conjunction(&asked);
     let all = parts.len();
-    let left: Vec<Arc<dyn PhysicalExpr>> = parts.into_iter().filter(|part| !answered(part, schema, files)).cloned().collect();
+    let left: Vec<Arc<dyn PhysicalExpr>> = parts.into_iter().filter(|part| !answered(part, schema, files())).cloned().collect();
     (left.len() < all && !left.is_empty()).then(|| conjunction(left))
 }
 
@@ -275,17 +280,47 @@ fn unanswered(source: &ParquetSource, schema: &Schema, files: &[PartitionedFile]
 /// answered only if it holds wherever in that unit the row is. Of a column
 /// that may be without a value nothing is answered: a row without one
 /// passes no comparison.
-fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[PartitionedFile]) -> bool {
-    let Some(binary) = comparison.downcast_ref::<BinaryExpr>() else { return false };
+fn answered<'a>(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: impl IntoIterator<Item = &'a PartitionedFile>) -> bool {
+    let Some((column, op, asked)) = of_a_time(comparison) else { return false };
+    if schema.field_with_name(column).map_or(true, |field| field.is_nullable()) {
+        return false;
+    }
+    let finer = column == "timestamp_ns";
+    let mut files = files.into_iter().peekable();
+    files.peek().is_some()
+        && files.all(|file| {
+            let Some(times) = file.extension::<Times>() else { return false };
+            let Some(unit) = times.unit_ns.map(i128::from) else { return false };
+            let within = if finer { unit - 1 } else { 0 };
+            let (first, last) = (i128::from(times.first) * unit - within, i128::from(times.last) * unit + within);
+            match op {
+                Operator::GtEq => first >= asked,
+                Operator::Gt => first > asked,
+                Operator::LtEq => last <= asked,
+                Operator::Lt => last < asked,
+                _ => false,
+            }
+        })
+}
+
+/// `comparison` as a comparison of the table's time, or of `timestamp_ns`,
+/// with a time, before or after it and with or without the time itself:
+/// the column, which way, and the time in nanoseconds. That is the form a
+/// bound of a question's range has, and the one the times of row groups
+/// can answer ([`answered`]). None for anything else, and for anything
+/// else that is asked of a time.
+fn of_a_time(comparison: &Arc<dyn PhysicalExpr>) -> Option<(&str, Operator, i128)> {
+    let binary = comparison.downcast_ref::<BinaryExpr>()?;
     let (column, op, value) = match (binary.left().downcast_ref::<Column>(), binary.right().downcast_ref::<Literal>(), binary.left().downcast_ref::<Literal>(), binary.right().downcast_ref::<Column>()) {
         (Some(column), Some(value), _, _) => (column, Some(*binary.op()), value),
         (_, _, Some(value), Some(column)) => (column, binary.op().swap(), value),
-        _ => return false,
+        _ => return None,
     };
-    if !crate::newest::is_a_time(column.name()) || schema.field_with_name(column.name()).map_or(true, |field| field.is_nullable()) {
-        return false;
+    let op = op.filter(|op| matches!(op, Operator::GtEq | Operator::Gt | Operator::LtEq | Operator::Lt))?;
+    if !crate::newest::is_a_time(column.name()) {
+        return None;
     }
-    // The time asked of in nanoseconds, and whether the column is the finer one.
+    // The time asked of in nanoseconds: `timestamp_ns` is the finer column.
     let finer = column.name() == "timestamp_ns";
     let asked = match value.value() {
         ScalarValue::Int64(Some(at)) if finer => i128::from(*at),
@@ -293,22 +328,9 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
         ScalarValue::TimestampMillisecond(Some(at), _) if !finer => i128::from(*at) * 1_000_000,
         ScalarValue::TimestampMicrosecond(Some(at), _) if !finer => i128::from(*at) * 1_000,
         ScalarValue::TimestampNanosecond(Some(at), _) if !finer => i128::from(*at),
-        _ => return false,
+        _ => return None,
     };
-    !files.is_empty()
-        && files.iter().all(|file| {
-            let Some(times) = file.extension::<Times>() else { return false };
-            let Some(unit) = times.unit_ns.map(i128::from) else { return false };
-            let within = if finer { unit - 1 } else { 0 };
-            let (first, last) = (i128::from(times.first) * unit - within, i128::from(times.last) * unit + within);
-            match op {
-                Some(Operator::GtEq) => first >= asked,
-                Some(Operator::Gt) => first > asked,
-                Some(Operator::LtEq) => last <= asked,
-                Some(Operator::Lt) => last < asked,
-                _ => false,
-            }
-        })
+    Some((column.name(), op, asked))
 }
 
 /// How many streams read each of `scans`, the scans by the table's time
@@ -331,8 +353,8 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
 /// * On sixteen processors, 41 row groups, 35 of which reach as late as
 ///   the hundredth row, a rare word in a billion rows: 217 ms by a stream
 ///   each, 253 ms by 32 streams, 321 ms by 16.
-/// * On sixteen processors, 57 row groups to 209 of three tables of ten
-///   billion rows. Of a common word, 525 ms by 128 streams and 379 by 32
+/// * On sixteen processors, of three tables of ten billion rows. Of a
+///   common word, 525 ms by 128 streams and 379 by 32
 ///   (57 row groups, 272 MiB read and 143), 866 and 393 (150 row groups,
 ///   682 MiB and 138). Of a rare one, 501 ms and 448 (71 row groups, 243
 ///   MiB and 167); asked again, of the reader before the rule and of the
@@ -368,11 +390,23 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
 /// threads.
 ///
 /// A scan that checks its rows is left the streams it was planned with,
-/// and takes no part in the few: one given a comparison the table's
-/// indexes did not answer, which each row is read for, and one under a
-/// filter. Whether the rows that pass lie in its first row groups or in
-/// none of them is not known before they are read, and the two want
-/// opposite counts. By 32 streams, 64 and 128, of the reader before this
+/// and takes no part in the few: one given something to ask of each row
+/// that the table's indexes did not answer, and one under a filter. A
+/// comparison of the time with a time is no such thing: it is a bound of
+/// the question's range, which the times of files, row groups and pages
+/// have answered but where the range ends within a row group. Anything
+/// else asked of the time is one, the hour of its day or what is left of
+/// it by a thousand, as is anything asked of another column
+/// ([`asks_of_rows`]). Where an index's answer is not exact, the rows it
+/// names are checked: a phrase where the index holds no positions, and a
+/// short word, make every scan of the question one of this kind, and an
+/// attribute a file's keys name the scan of those files. The few are not
+/// for those, and nothing measured of a word the index answers holds for
+/// them.
+///
+/// Whether the rows that pass lie in a scan's first row groups or in none
+/// of them is not known before they are read, and the two want opposite
+/// counts. By 32 streams, 64 and 128, of the reader before this
 /// rule, the same on sixteen processors as on 64:
 ///
 /// * Rows found early: the hundred latest of a common word with a
@@ -395,12 +429,15 @@ fn answered(comparison: &Arc<dyn PhysicalExpr>, schema: &Schema, files: &[Partit
 ///   by 128 on sixteen.
 ///
 /// The few would save such a question half a second where its rows are
-/// found early, and near four seconds of a hundred thousand rows; they
-/// would cost it three seconds to 48 where its rows are not there, on
-/// sixteen processors as on 64, and 64 streams in their place would
-/// still cost the service's name of ten billion rows 16 s. A search for
-/// what is rare or not there is an ordinary one, so it is read as it was
-/// before there was this rule.
+/// found early, and near four seconds of a hundred thousand rows. Where
+/// its rows are not there they would cost a search of logs three seconds
+/// to 48, on sixteen processors as on 64, and 64 streams in their place
+/// would still cost the service's name of ten billion rows 16 s; the
+/// logs' row groups are 4 MiB each of the text. The spans' are 59 MiB
+/// each, 32 streams of them reach the reader's pace, and their search
+/// cost the same by every count. A search for what is rare or not there
+/// is an ordinary one, so it is read as it was before there was this
+/// rule.
 ///
 /// Of the other scans, two kinds of sort keep the streams they were
 /// planned with, which is the plan they had before there was this rule:
@@ -882,10 +919,14 @@ mod tests {
 
     /// Rows the table chose by its indexes, or every row, are not read to
     /// be checked: their scan has 32 streams whatever the reader's
-    /// threads, and one under a filter that reads each row has the streams
-    /// it was planned with. A hundred row groups
-    /// that each span the same fifty seconds, so that none ends before the
-    /// five latest rows of another and the table leaves none out.
+    /// threads, and one that reads each row to check it has the streams it
+    /// was planned with, whether what it checks is of the text or of the
+    /// time: only a comparison of the time with a time is no check. The
+    /// sort's own word of what it still wants is none either, though with
+    /// a second key it names another column than the time. A hundred row
+    /// groups that each span the same fifty seconds, so that none ends
+    /// before the five latest rows of another and the table leaves none
+    /// out.
     #[tokio::test(flavor = "multi_thread")]
     async fn rows_the_table_chose_are_read_by_32_streams_whatever_the_threads() {
         let dir = Scratch::new("unchecked");
@@ -902,6 +943,58 @@ mod tests {
             let plan = planned(&at, "select timestamp_ns from logs where length(body) > 0 order by timestamp_ns desc limit 5", &options).await;
             assert_eq!(streams_of(&plan), [100], "{threads} threads: {plan}");
         }
+        let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
+        // What is asked of the time and is no comparison of it with a time is read for in every row: what
+        // is left of it by a thousand, and the hour of its day.
+        for check in ["timestamp_ns % 1000 = 0", "extract(hour from timestamp) < 24"] {
+            let plan = planned(&at, &format!("select timestamp_ns from logs where {check} order by timestamp_ns desc limit 5"), &options).await;
+            assert_eq!(streams_of(&plan), [100], "{check}: {plan}");
+        }
+        // The sort's word names the text as well where the sort has a second key, and is no check.
+        let plan = planned(&at, "select timestamp_ns from logs order by timestamp_ns desc, upper(body) limit 5", &options).await;
+        assert_eq!(streams_of(&plan), [32], "{plan}");
+    }
+
+    /// A sort under an OFFSET keeps the rows passed over as well as the
+    /// rows asked for, and that is the count the rule goes by: three rows
+    /// passed over of 5,000, the sort keeps every row where all but three
+    /// are asked for. The answer is the rows it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sort_under_an_offset_keeps_the_rows_passed_over_as_well() {
+        const ROWS: usize = 5_000;
+        let dir = Scratch::new("offset");
+        let (at, store, mut table) = made(&dir.0, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: 128, target_partitions: 16, newest_first: false, ..Options::default() };
+        let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        for (limit, streams) in [(5, 32), (ROWS - 4, 32), (ROWS - 3, 100)] {
+            let sql = format!("select timestamp_ns from logs order by timestamp_ns desc limit {limit} offset 3");
+            let plan = planned(&at, &sql, &options).await;
+            assert_eq!(streams_of(&plan), [streams], "{sql}: {plan}");
+        }
+        let (found, _) = asked_with(&at, "logs", "select timestamp_ns from logs order by timestamp_ns desc limit 5 offset 3", &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), (ROWS - 8..ROWS - 3).rev().map(time).collect::<Vec<i64>>());
+    }
+
+    /// A sort over a join is handed rows the join made, and nothing under
+    /// a join is seen to: the scans of its two sides have the streams they
+    /// were planned with, and the answer is the rows it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_under_a_join_is_seen_to() {
+        const ROWS: usize = 5_000;
+        let dir = Scratch::new("joined");
+        let (at, store, mut table) = made(&dir.0, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
+        let options = Options { scan_partitions: 128, target_partitions: 16, newest_first: false, ..Options::default() };
+        let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
+        let joined = "select a.timestamp_ns from logs a join logs b on a.timestamp_ns = b.timestamp_ns";
+        let unsorted = streams_of(&planned(&at, joined, &options).await);
+        assert_eq!(unsorted, [100, 100]);
+        let sql = format!("{joined} order by a.timestamp_ns desc limit 5");
+        let plan = planned(&at, &sql, &options).await;
+        assert_eq!(streams_of(&plan), unsorted, "{plan}");
+        let (found, _) = asked_with(&at, "logs", &sql, &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), (ROWS - 5..ROWS).rev().map(time).collect::<Vec<i64>>());
     }
 
     /// The times of an answer's rows under `name`, in their order.
@@ -1038,15 +1131,15 @@ mod tests {
         // Not of a column that may be without a value, of row groups whose times are not known, or of none.
         assert!(!answered(&of("observed_timestamp_ns", Operator::GtEq, ns(0)), &schema, &files));
         assert!(!answered(&of("timestamp_ns", Operator::GtEq, ns(0)), &schema, &[row_group("a", Some((2_000, 2_999))), row_group("c", None)]));
-        assert!(!answered(&of("timestamp_ns", Operator::GtEq, ns(0)), &schema, &[]));
+        assert!(!answered(&of("timestamp_ns", Operator::GtEq, ns(0)), &schema, &[] as &[PartitionedFile]));
 
         let (from, other) = (of("timestamp_ns", Operator::GtEq, ns(1_000_000)), of("observed_timestamp_ns", Operator::Gt, ns(7)));
         let asking = |parts: Vec<Arc<dyn PhysicalExpr>>| ParquetSource::new(Arc::new(schema.clone())).with_predicate(conjunction(parts));
-        let left = unanswered(&asking(vec![from.clone(), other.clone(), from.clone()]), &schema, &files).expect("a comparison answered");
+        let left = unanswered(&asking(vec![from.clone(), other.clone(), from.clone()]), &schema, || files.iter()).expect("a comparison answered");
         assert_eq!(left.to_string(), other.to_string());
-        assert!(unanswered(&asking(vec![other.clone()]), &schema, &files).is_none());
-        assert!(unanswered(&asking(vec![from.clone()]), &schema, &files).is_none());
-        assert!(unanswered(&ParquetSource::new(Arc::new(schema.clone())), &schema, &files).is_none());
+        assert!(unanswered(&asking(vec![other.clone()]), &schema, || files.iter()).is_none());
+        assert!(unanswered(&asking(vec![from.clone()]), &schema, || files.iter()).is_none());
+        assert!(unanswered(&ParquetSource::new(Arc::new(schema.clone())), &schema, || files.iter()).is_none());
     }
 
     /// The scans of the plan an `EXPLAIN` gave, a line each.

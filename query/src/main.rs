@@ -35,13 +35,15 @@ struct Common {
     region: String,
     /// Streams a scan reads its row groups in: the reads of the store in the
     /// air at once. Under a sort that keeps the latest or the earliest few
-    /// rows, the scans of rows the table's indexes chose have no more than
-    /// 32 of them between them, whatever the threads, since every stream
-    /// begins a row group before the sort can say it is not needed. Where
-    /// they have no more than 48 row groups, or are given no more rows to
-    /// read than the sort keeps, they have the streams they would have
-    /// under any other sort; and so has a scan that checks the rows it
-    /// reads, by a comparison the indexes did not answer.
+    /// rows, the scans of rows the table's indexes chose have 32 of them
+    /// between them, or one each where the scans are more than 32,
+    /// whatever the threads, since every stream begins a row group before
+    /// the sort can say it is not needed. Where they have no more than 48
+    /// row groups, or the sort keeps as many rows as all its scans are
+    /// given to read, they have the streams they would have under any
+    /// other sort. So has a scan that checks the rows it reads, by
+    /// anything asked of them that the indexes did not answer and that is
+    /// not a comparison of the time with a time.
     #[arg(long, default_value_t = 128)]
     scan_partitions: usize,
     /// Index files asked at once.

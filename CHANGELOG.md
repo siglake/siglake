@@ -48,10 +48,17 @@
   within, and they share the 32 by their row groups; 32 scans under one
   sort and more, as a union of that many selects has, have a stream each.
 
-  A scan that checks the rows it reads has the streams it had: one given a
-  comparison no index answers (`body like '%…%'`), which each row is read
-  for. Whether the rows that pass lie in its first row groups or in none of
-  them is not known before they are read, and the two want opposite counts.
+  A scan that checks the rows it reads has the streams it had: one given
+  something to ask of each row that no index answers (`body like '%…%'`,
+  and anything asked of the time but a comparison of it with a time, which
+  is a bound of the question's range). Where an index's answer is not exact,
+  the rows it names are checked: a phrase where the index holds no
+  positions, and a short word, make every scan of the question such a scan,
+  and an attribute a file's keys name the scan of those files. The figures
+  below for a word are of words the index answers, and do not hold for
+  those. Whether the rows that pass lie in a scan's first row groups or in
+  none of them is not known before they are read, and the two want opposite
+  counts.
   By 32 streams, 64 and 128, on sixteen processors and on 64 alike: the
   hundred latest rows of a common word with such a comparison beside it,
   found in the first of 1,908 row groups of a billion rows, took 0.29 to
@@ -59,9 +66,12 @@
   row passes, which every row group is read for, took 9.4 to 10.1 s, 6.6 and
   6.5 to 6.6 of a billion rows (7.7 GiB) and 105 to 113 s, 65 and 64 of ten
   billion (76.6 GiB); and the same of a column of few bytes took 3.8 to 3.9
-  s, 1.1 to 1.2 and 0.6 to 0.9 of a billion rows. Fewer streams would cost a
-  search for what is not there more seconds than they would save one whose
-  rows are found at once, so such a scan is read as it was.
+  s, 1.1 to 1.2 and 0.6 to 0.9 of a billion rows. Fewer streams would cost
+  such a search of logs for what is not there more seconds than they would
+  save one whose rows are found at once, so such a scan is read as it was.
+  (Not every such search: of 109 GiB of spans with long text, in row groups
+  of 59 MiB where the logs' are 4, a word no call holds took 94 s by each
+  count.)
 
   Three kinds of sort have the streams they had as well. One whose scans
   are left no more than 48 row groups, half as many again as 32: the hundred
@@ -73,18 +83,21 @@
   hundred thousand rows asked of a word that 50,565 hold, in 117 row groups,
   took 410 ms by a stream each and 506 by 32. What a scan is given to read
   is what the indexes chose for it, the rows of a row group its range ends
-  within all counted; a sort that keeps all but a few of them is held to the
-  32. And one whose scans were planned with no more than 32 streams between
-  them.
+  within all counted, and the rows of every scan under the sort are counted,
+  of one that checks its rows as well; a sort that keeps all but a few of
+  them is held to the 32. And one whose scans were planned with no more than
+  32 streams between them.
 
   On a machine of sixteen processors, each asked again of a reader that
   keeps nothing of the data and each with the same rows: of ten billion rows
   of logs, the hundred latest rows that hold a common word took 0.80 to 0.96
   s and take 0.33 to 0.47 s (662 to 720 MiB read, and 138 to 166), those of
   a rare word in 71 row groups 0.44 to 0.49 s and 0.40 to 0.41 (239 to 243
-  MiB, and 140 to 149), and those of one service of many, a few rows in each
-  of 208 row groups, 0.33 to 0.34 s and 0.29 to 0.30 (54 MiB, and 17). The
-  hundred thousand latest that hold a common word took 1.31 s and take 0.62.
+  MiB, and 140 to 149). Those of one service of many, a few rows in each of
+  208 row groups, take what they took within what two askings differ by,
+  0.32 to 0.34 s and 0.28 to 0.34, for a third of the bytes (55 MiB read,
+  and 17). The hundred thousand latest that hold a common word took 1.31 s
+  and take 0.62.
   Asked since a time as well, the hundred latest of the common word took
   0.84 to 0.97 s and take 0.38 to 0.46 (708 MiB read, and 151); with a
   comparison beside the word that each row is read for, they take what they
