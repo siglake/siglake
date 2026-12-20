@@ -2814,6 +2814,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A long question read on threads of its own that fails holds nothing
+    /// when its asker is told: the steps of its plan are let go of on the
+    /// long questions' threads, and its reply waits until they are.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_failed_long_question_on_threads_of_its_own_held_is_given_back_before_its_asker_is_told() {
+        use crate::short::tests::{made, put_as, records};
+        use siglake::parquet_out::ParquetOptions;
+        let dir = std::env::temp_dir().join(format!("siglake-server-long-threads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, 6_000, "prompt"), siglake::batch::Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+        let lanes = crate::lanes::Settings { long_bytes: 1 << 20, threads: 2, ..Default::default() };
+        let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), at)], &crate::Options { questions_memory_bytes: 8 << 20, lanes, ..crate::Options::default() }, None).unwrap());
+        let endpoint = Endpoint::new(engine.clone(), None, true, Limits { rows: None, ..Limits::default() });
+        // Long by what its scan may read, and a half of it that needs more
+        // than a question may hold.
+        let long = r#"{"query": "select count(*) as n from logs where log_attributes['prompt'] like '%abc%' union all select count(distinct value % 50000000) as n from generate_series(1, 50000000)"}"#;
+        const ROUNDS: u64 = 5;
+        for round in 0..ROUNDS {
+            let asked = Instant::now();
+            let (status, reply) = whole(&endpoint, long).await;
+            assert_eq!((status, reply["kind"].as_str(), engine.questions_memory()), (StatusCode::INSUFFICIENT_STORAGE, Some("memory"), 0), "round {round}: {reply}");
+            assert!(asked.elapsed() < crate::held::BACK_WITHIN / 2, "round {round}: told after {:?}", asked.elapsed());
+            // So the next question, asked the moment the reply arrived, is
+            // not refused for what that one held.
+            let (status, reply) = whole(&endpoint, r#"{"query": "select count(distinct value % 1000) as n from generate_series(1, 1000)"}"#).await;
+            assert_eq!((status, &reply["rows"]), (StatusCode::OK, &json!([{"n": 1000}])), "round {round}: {reply}");
+            given_back(&endpoint).await;
+        }
+        // Each was a long question, and no wait was given up.
+        assert_eq!(engine.lanes().counted.long_by.iter().map(|long| long.load(Relaxed)).sum::<u64>(), ROUNDS);
+        settled(&endpoint).await;
+        let waited = engine.memory_waited();
+        assert_eq!((engine.questions_memory_returning(), waited.not_back), (0, 0), "{waited:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A question that stands aside is out of the reader's count and of
     /// its workspaces', and in again when it stands aside no more. Let go
     /// of while it stands aside it is counted out once, and what is said

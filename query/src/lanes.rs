@@ -921,6 +921,53 @@ mod tests {
         assert!(cut[0].is_ok() && cut[1].as_ref().is_err_and(|err| matches!(err, datafusion::error::DataFusionError::External(_))), "{cut:?}");
     }
 
+    /// The reply to a question that failed waits for the steps registered
+    /// with the question's count ([`crate::held::Mine::back`]). Those of a
+    /// long question read on threads of its own are let go of there: the
+    /// wait ends when a long thread has taken the end of the reading, and
+    /// not before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_reply_to_a_failed_long_question_waits_until_a_long_thread_has_let_its_steps_go() {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+        use futures::StreamExt;
+        let engine = crate::Engine::with_catalog(&[], &crate::Options { lanes: Settings { long_bytes: 1, threads: 1, ..Settings::default() }, ..crate::Options::default() }, None).unwrap();
+        let threads = engine.lanes().threads().unwrap();
+        let mine = engine.mine();
+        let pool = mine.env().memory_pool.clone();
+        let schema = Arc::new(arrow::datatypes::Schema::empty());
+        // A reading with a step registered with the question's count, which
+        // holds nothing: it fails, and does not end by itself.
+        let mut rows = Lanes::read_on(threads, schema.clone(), move || {
+            let step = MemoryConsumer::new("a step of a long question").register(&pool);
+            let failed = futures::stream::once(async { Err::<arrow::array::RecordBatch, _>(datafusion::error::DataFusionError::Execution("the reading failed".to_string())) });
+            let rows = failed.chain(futures::stream::pending()).map(move |next| {
+                let _registered_while_the_rows_are = &step;
+                next
+            });
+            Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)) as SendableRecordBatchStream)
+        });
+        assert!(rows.next().await.is_some_and(|failed| failed.is_err()));
+        // The one long thread is kept at other work,
+        let (free, kept) = std::sync::mpsc::channel::<()>();
+        let (there, at_it) = tokio::sync::oneshot::channel();
+        threads.spawn(async move {
+            let _ = there.send(());
+            let _ = kept.recv();
+        });
+        at_it.await.unwrap();
+        // and the question lets go of its reading, as one that failed does.
+        drop(rows);
+        // The reply waits: no long thread has taken the reading's end, and
+        // the step is registered still.
+        assert!(tokio::time::timeout(Duration::from_millis(300), mine.back(None)).await.is_err(), "the reply did not wait for a step no long thread had let go of");
+        // The thread is free: it takes the end, the step is let go of, and
+        // the wait is over.
+        drop(free);
+        tokio::time::timeout(Duration::from_secs(20), mine.back(None)).await.expect("the reply's wait ends when a long thread has let the step go");
+        let waited = engine.memory_waited();
+        assert_eq!((waited.replies, waited.not_back), (1, 0), "{waited:?}");
+    }
+
     #[tokio::test]
     async fn a_long_question_that_waits_for_a_place_stands_aside_and_those_told_to_come_back_are_told_apart() {
         let lanes = lanes(Settings { long_bytes: 1000, at_once: 1, wait: Duration::from_millis(40), ..Settings::default() });

@@ -2358,6 +2358,37 @@ mod tests {
         holder.abort();
     }
 
+    /// A reader that holds its long questions apart tells one more than it
+    /// answers at once to come back, and when (503, kind `long`). A call
+    /// is told the same as its result: the reader's word is none of this
+    /// client's kinds, so it is said beside the kind, and when to come
+    /// back is with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_is_a_long_question_told_to_come_back_is_told_when() {
+        use crate::short::tests::{made, put_as, records};
+        use siglake::parquet_out::ParquetOptions;
+        let dir = std::env::temp_dir().join(format!("siglake-mcp-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, 6_000, "prompt"), siglake::batch::Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+        let lanes = crate::lanes::Settings { long_bytes: 1 << 20, at_once: 1, wait: Duration::from_millis(20), ..Default::default() };
+        let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), at)], &crate::Options { lanes, ..crate::Options::default() }, None).unwrap());
+        let endpoint = Endpoint::new(engine.clone(), None, true, Readers::default());
+        // The one place among the long questions is taken.
+        let held = engine.lanes.question();
+        engine.lanes().seat(&held, crate::lanes::Why::Bytes).await.unwrap();
+        let (status, said) = asked(&endpoint, call("query_sql", json!({"sql": "select count(*) as n from logs where log_attributes['prompt'] like '%abc%'"}))).await;
+        assert!(status == StatusCode::OK && said["result"]["isError"] == true, "{said}");
+        let said = text_of(&said);
+        assert_eq!((said["kind"].as_str(), said["reader_kind"].as_str()), (Some("failed"), Some("long")), "{said}");
+        assert!(said["retry_after_s"].as_u64().is_some_and(|after| (3..=8).contains(&after)), "{said}");
+        assert!(said["error"].as_str().is_some_and(|words| words.contains("ask again")), "{said}");
+        // It is not asked again for its caller, as a call told busy is:
+        // one asking, and one told to come back.
+        assert_eq!(engine.lanes().counted.refused.load(Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn answers_on_their_way_are_as_many_as_the_reader_has_places() {
         let endpoint = endpoint(Readers { at_once: Some(2), ..Readers::default() });
