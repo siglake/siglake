@@ -204,12 +204,16 @@
   upload again until it is stored, each upload by itself, on top of what
   the store's client sends again: with thirty-two under way and a store
   refusing for having too much, thirty-two were sent again each time.
-  Once the client has given up on a request (429, 5xx, no answer), the
-  uploads to that bucket now go one at a time, 200 ms after the last and
-  twice as long after each that fails, five seconds at the most, until
-  one goes through; then they go on together. Files of rows and the
-  files of a commit alike. Nothing waits while the store takes what it
-  is sent.
+  Once the client has given up on a request that the store refused for
+  having too much or failed on its own side (429, 408, 5xx), or that got
+  no answer (no connection, none in time, or one cut off), the uploads to
+  that bucket now go one at a time, 200 ms after the last that was pushed
+  back and twice as long after each one more, five seconds at the most,
+  until one goes through; then they go on together. Files of rows and the
+  files of a commit alike. A request the store calls wrong (400), or
+  refuses for a condition, a permission or a missing object, puts nothing
+  in turns. While the store takes what it is sent nothing waits; after it
+  has pushed back, an upload waits for the try before it.
 
 ## 1.0.1, 20 December 2026
 

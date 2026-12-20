@@ -2058,22 +2058,36 @@ async fn put_until_stored(store: &Store, key: &StorePath, bytes: &Bytes, thresho
 /// try that the client gave up on until a try goes through, one upload is
 /// tried at a time, 200 ms after the last and twice as long after each
 /// that fails, five seconds at the most. The first that goes through lets
-/// the rest go on together. Nothing waits while the store takes what it
-/// is sent.
+/// the rest go on together. While the store takes what it is sent
+/// nothing waits; after it has pushed back, an upload waits for the try
+/// before it, and for no more than that once the wait since the last
+/// refusal is over.
 ///
-/// Only what the client gave up on counts. A refusal that is an answer
-/// (no such object, no permission, a condition not met) says nothing of
-/// how much the store will take.
+/// Only what the client gave up on counts, and of that only what says the
+/// store has too much or is not there ([`pushes_back`]). A refusal that is
+/// an answer to the request itself (a request the store calls wrong, no
+/// such object, no permission, a condition not met) says nothing of how
+/// much the store will take: an object refused so at every try would else
+/// keep every upload to its bucket in turns.
+///
+/// One is kept for as long as an upload holds it: what it knew of a store
+/// goes with the last upload to that store, and the next begins as to a
+/// store that takes what it is sent.
 pub(crate) struct Pace {
     /// The store, as far as it is one to whoever limits it: the bucket.
     of: String,
     /// How many tries running the store has pushed back: none while it
     /// takes what it is sent.
     pushed: std::sync::atomic::AtomicU32,
+    /// When the last try it pushed back ended.
+    last: Mutex<Option<tokio::time::Instant>>,
     turn: tokio::sync::Mutex<()>,
 }
 
-static PACES: Mutex<Vec<Arc<Pace>>> = Mutex::new(Vec::new());
+/// Those in use. One that no upload holds is taken out at the next look:
+/// a server of many tables in directories of a disk has one for each, and
+/// tables come and go.
+static PACES: Mutex<Vec<std::sync::Weak<Pace>>> = Mutex::new(Vec::new());
 
 const PUSHED_PAUSE: Duration = Duration::from_millis(200);
 const PUSHED_PAUSE_MOST: Duration = Duration::from_secs(5);
@@ -2084,11 +2098,46 @@ fn pause_after(pushed: u32) -> Duration {
     PUSHED_PAUSE.saturating_mul(1 << (pushed.max(1) - 1).min(16)).min(PUSHED_PAUSE_MOST)
 }
 
-/// Whether a try failed for the store's pushing back: the store's error is
-/// the one its client ends with when it has sent a request as often as it
-/// may, or got no answer in time.
+/// Whether a try failed for the store's pushing back. It refused the
+/// request as one too many (429) or failed it on its own side (5xx, 408),
+/// as often as its client sent it; or there was no answer: no connection
+/// (the store's name not found, the connection or its TLS refused), none
+/// in time, or one cut off. A fault put in to try the programs
+/// ([`crate::faults`]) stands for these and counts.
+///
+/// The store's client ends all of these with its one error for whatever
+/// has no kind of its own, and so it ends a request the store calls wrong
+/// (400). Inside that error is the client's own, which has no name
+/// outside its crate. A failure to connect or to be answered is told by
+/// the kind the client gives it, which has one; a status only by the
+/// client's words for it, as [`too_many`] tells a 429.
+/// `the_stores_own_client_says_whether_a_store_pushes_back` holds the
+/// client to both.
 fn pushes_back(err: &anyhow::Error) -> bool {
-    err.chain().find_map(|cause| cause.downcast_ref::<object_store::Error>()).is_some_and(|err| matches!(err, object_store::Error::Generic { .. }))
+    use object_store::client::{HttpError, HttpErrorKind};
+    let Some(object_store::Error::Generic { store, source }) = err.chain().find_map(|cause| cause.downcast_ref::<object_store::Error>()) else { return false };
+    if *store == crate::faults::STORE {
+        return true;
+    }
+    let mut under: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
+    while let Some(cause) = under {
+        if let Some(http) = cause.downcast_ref::<HttpError>() {
+            return matches!(http.kind(), HttpErrorKind::Connect | HttpErrorKind::Request | HttpErrorKind::Timeout | HttpErrorKind::Interrupted);
+        }
+        if let Some(status) = status_said(&cause.to_string()) {
+            return status == 429 || status == 408 || (500..600).contains(&status);
+        }
+        under = cause.source();
+    }
+    false
+}
+
+/// The status in the client's words for a request refused: "Server
+/// returned non-2xx status code: 503 Service Unavailable: SlowDown".
+fn status_said(said: &str) -> Option<u16> {
+    const BEFORE: &str = "Server returned non-2xx status code: ";
+    let at = said.find(BEFORE)? + BEFORE.len();
+    said.get(at..at + 3)?.parse().ok()
 }
 
 impl Pace {
@@ -2100,12 +2149,18 @@ impl Pace {
             _ => store.url.clone(),
         };
         let mut paces = PACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(pace) = paces.iter().find(|pace| pace.of == of) {
-            return pace.clone();
+        paces.retain(|pace| pace.strong_count() > 0);
+        if let Some(pace) = paces.iter().filter_map(std::sync::Weak::upgrade).find(|pace| pace.of == of) {
+            return pace;
         }
-        let pace = Arc::new(Pace { of, pushed: Default::default(), turn: Default::default() });
-        paces.push(pace.clone());
+        let pace = Arc::new(Pace { of, pushed: Default::default(), last: Default::default(), turn: Default::default() });
+        paces.push(Arc::downgrade(&pace));
         pace
+    }
+
+    /// A try the store pushed back has just ended.
+    fn pushed_back(&self) {
+        *self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tokio::time::Instant::now());
     }
 
     /// One try of an upload: at once while the store takes what it is
@@ -2119,19 +2174,31 @@ impl Pace {
         let pushed = self.pushed.load(Relaxed);
         let Some(_turn) = turn.filter(|_| pushed > 0) else {
             let went = go().await;
-            if went.as_ref().is_err_and(pushes_back) && self.pushed.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
-                eprintln!("{} pushes back: uploads to it are tried one at a time until one goes through", self.of);
+            if went.as_ref().is_err_and(pushes_back) {
+                self.pushed_back();
+                if self.pushed.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
+                    eprintln!("{} pushes back: uploads to it are tried one at a time until one goes through", self.of);
+                }
             }
             return went;
         };
-        tokio::time::sleep(pause_after(pushed)).await;
+        // So long after the last try it pushed back, and at once where
+        // that is over: a store that pushed back an hour ago, with
+        // nothing sent to it since, is not waited for now.
+        let last = *self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(last) = last {
+            tokio::time::sleep_until(last + pause_after(pushed)).await;
+        }
         let went = go().await;
         match &went {
             Ok(_) => {
                 self.pushed.store(0, Relaxed);
                 eprintln!("uploads to {} go through again", self.of);
             }
-            Err(err) if pushes_back(err) => self.pushed.store(pushed.saturating_add(1), Relaxed),
+            Err(err) if pushes_back(err) => {
+                self.pushed_back();
+                self.pushed.store(pushed.saturating_add(1), Relaxed);
+            }
             Err(_) => {}
         }
         went
@@ -2163,6 +2230,10 @@ mod tests {
         /// many of those have been let go of unanswered.
         silent: Arc<std::sync::atomic::AtomicBool>,
         unanswered: Arc<AtomicU64>,
+        /// An object that is refused whenever it is put whole, as a
+        /// request the store calls wrong, and how often it has been.
+        wrong: Mutex<Option<StorePath>>,
+        wronged: AtomicU64,
         /// While this says so every object put whole is refused as by a
         /// store that has too much, and how many have been.
         refusing: std::sync::atomic::AtomicBool,
@@ -2171,7 +2242,7 @@ mod tests {
 
     impl Sent {
         fn over(fails_from: u64) -> (Store, Arc<Sent>) {
-            let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), slow_ms: Default::default(), late: Default::default(), silent: Default::default(), unanswered: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0), refusing: Default::default(), refused: Default::default() });
+            let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), slow_ms: Default::default(), late: Default::default(), silent: Default::default(), unanswered: Default::default(), wrong: Default::default(), wronged: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0), refusing: Default::default(), refused: Default::default() });
             (Store { store: sent.clone(), prefix: String::new(), url: "memory:///sent".into(), pointer: None, again: None }, sent)
         }
 
@@ -2190,6 +2261,10 @@ mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for Sent {
         async fn put_opts(&self, location: &StorePath, payload: PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            if self.wrong.lock().unwrap().as_ref() == Some(location) {
+                self.wronged.fetch_add(1, Relaxed);
+                return Err(object_store::Error::Generic { store: "sent", source: "Error performing PUT in 12ms - Server returned non-2xx status code: 400 Bad Request: InvalidArgument".into() });
+            }
             if self.refusing.load(Relaxed) {
                 // As long in the answering as lets the tries made together be under way together.
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2309,14 +2384,40 @@ mod tests {
     async fn uploads_to_a_store_that_pushes_back_take_turns() {
         use futures_util::TryStreamExt;
         assert_eq!([1, 2, 3, 5, 6, 40].map(|pushed| pause_after(pushed).as_millis()), [200, 400, 800, 3200, 5000, 5000]);
-        let refused = || object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() };
-        assert!(pushes_back(&anyhow::Error::new(refused())) && pushes_back(&anyhow::Error::new(refused()).context("put data/a")));
+        let refused = |status: &str| object_store::Error::Generic { store: "S3", source: format!("Error performing PUT in 3.1s, after 6 retries, max_retries: 6, retry_timeout: 120s  - Server returned non-2xx status code: {status}").into() };
+        for (status, pushes) in [("503 Service Unavailable: SlowDown", true), ("500 Internal Server Error", true), ("429 Too Many Requests", true), ("408 Request Timeout", true), ("400 Bad Request: InvalidArgument", false), ("405 Method Not Allowed", false)] {
+            assert_eq!((pushes_back(&anyhow::Error::new(refused(status))), pushes_back(&anyhow::Error::new(refused(status)).context("put data/a"))), (pushes, pushes), "{status}");
+        }
+        assert!(!pushes_back(&anyhow::Error::new(object_store::Error::Generic { store: "S3", source: "something else".into() })));
+        assert!(pushes_back(&anyhow::Error::new(object_store::Error::Generic { store: crate::faults::STORE, source: "a fault".into() })));
         assert!(!pushes_back(&anyhow::Error::new(object_store::Error::NotFound { path: "a".into(), source: "none".into() })) && !pushes_back(&anyhow::anyhow!("no")));
 
         let (store, sent) = Sent::over(u64::MAX);
         let store = Store { url: "memory:///pushing-back".into(), ..store };
         let metrics = Arc::new(Metrics::default());
         let bytes = Bytes::from(vec![7u8; 512]);
+        let pace = Pace::of(&store);
+
+        // One object that the store calls wrong at every try: tried again
+        // and again by itself, and nothing else waits for it.
+        *sent.wrong.lock().unwrap() = Some(store.key("data/wrong"));
+        let wrong = {
+            let (store, bytes, metrics) = (store.clone(), bytes.clone(), metrics.clone());
+            tokio::spawn(async move { put_until_stored(&store, &store.key("data/wrong"), &bytes, usize::MAX, 1024, 2, &metrics).await })
+        };
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(sent.wronged.load(Relaxed) >= 3, "{}", sent.wronged.load(Relaxed));
+        assert_eq!(pace.pushed.load(Relaxed), 0, "a request the store calls wrong put its bucket in turns");
+        let began = tokio::time::Instant::now();
+        put_until_stored(&store, &store.key("data/right"), &bytes, usize::MAX, 1024, 2, &metrics).await;
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        wrong.abort();
+        let _ = wrong.await;
+        *sent.wrong.lock().unwrap() = None;
+        store.store.delete(&store.key("data/right")).await.unwrap();
+        let tried_before = metrics.upload_retries.swap(0, Relaxed);
+        assert!(tried_before >= 3);
+
         sent.refusing.store(true, Relaxed);
         let uploads: Vec<_> = (0..12)
             .map(|upload| {
@@ -2327,7 +2428,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let refused = sent.refused.load(Relaxed);
         assert_eq!(refused, 14, "the twelve that were under way together, and two tries after them");
-        assert!(Pace::of(&store).pushed.load(Relaxed) > 0);
+        assert!(pace.pushed.load(Relaxed) > 0);
         // The store takes what it is sent again: the next in turn goes
         // through, and all of them are stored.
         sent.refusing.store(false, Relaxed);
@@ -2335,10 +2436,128 @@ mod tests {
             upload.await.unwrap();
         }
         assert_eq!(store.store.list(None).try_collect::<Vec<_>>().await.unwrap().len(), 12);
-        assert_eq!((sent.refused.load(Relaxed), Pace::of(&store).pushed.load(Relaxed), metrics.upload_retries.load(Relaxed)), (refused, 0, refused));
+        assert_eq!((sent.refused.load(Relaxed), pace.pushed.load(Relaxed), metrics.upload_retries.load(Relaxed)), (refused, 0, refused));
+
+        // A store that pushed back long ago, with nothing sent to it since:
+        // the next upload is in turn, and is not made to wait.
+        pace.pushed_back();
+        pace.pushed.store(6, Relaxed);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let began = tokio::time::Instant::now();
+        pace.tried(|| async { Ok(()) }).await.unwrap();
+        assert_eq!((began.elapsed(), pace.pushed.load(Relaxed)), (Duration::ZERO, 0));
+        // And one that pushed back just now is waited for.
+        pace.pushed_back();
+        pace.pushed.store(6, Relaxed);
+        let began = tokio::time::Instant::now();
+        pace.tried(|| async { Ok(()) }).await.unwrap();
+        assert!(began.elapsed() >= PUSHED_PAUSE_MOST && began.elapsed() < PUSHED_PAUSE_MOST + Duration::from_millis(10), "{:?}", began.elapsed());
+
         // One pace for a bucket, whatever the table in it.
         let of = |url: &str| Pace::of(&Store { url: url.into(), ..store.clone() }).of.clone();
         assert_eq!((of("s3://bucket/a/logs"), of("s3://bucket/b"), of("file:///tmp/a/logs")), ("s3://bucket".to_owned(), "s3://bucket".to_owned(), "file:///tmp/a/logs".to_owned()));
+        // The same one while an upload holds it, and none kept when none
+        // does: a thousand tables in directories that have come and gone
+        // leave nothing.
+        let held = Pace::of(&Store { url: "file:///tmp/held/logs".into(), ..store.clone() });
+        assert!(Arc::ptr_eq(&held, &Pace::of(&Store { url: "file:///tmp/held/logs".into(), ..store.clone() })));
+        let kept_before = PACES.lock().unwrap().len();
+        for table in 0..1000 {
+            drop(Pace::of(&Store { url: format!("file:///tmp/gone/{table}/logs"), ..store.clone() }));
+        }
+        let kept = PACES.lock().unwrap().len();
+        assert!(kept < kept_before + 500, "{kept} kept, {kept_before} before");
+    }
+
+    /// What tells a store that pushes back from a request that is refused
+    /// for itself reads the errors of the store's own client, which names
+    /// neither: here that client is answered each way by a server, or not
+    /// answered, and what it ends with is told for what it is.
+    #[tokio::test]
+    async fn the_stores_own_client_says_whether_a_store_pushes_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // What the server answers each request with, in turn: nothing at
+        // all where it is told so.
+        let answers: Arc<Mutex<std::collections::VecDeque<Option<&'static str>>>> = Arc::new(Mutex::new(Default::default()));
+        let server = {
+            let answers = answers.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let answers = answers.clone();
+                    tokio::spawn(async move {
+                        let (mut read, mut buf) = (Vec::new(), [0u8; 4096]);
+                        loop {
+                            let head = loop {
+                                if let Some(at) = read.windows(4).position(|four| four == b"\r\n\r\n") {
+                                    break at + 4;
+                                }
+                                match socket.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => read.extend_from_slice(&buf[..n]),
+                                }
+                            };
+                            let said = String::from_utf8_lossy(&read[..head]).to_lowercase();
+                            let length: usize = said.lines().find_map(|line| line.strip_prefix("content-length:")).and_then(|length| length.trim().parse().ok()).unwrap_or(0);
+                            while read.len() < head + length {
+                                match socket.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => read.extend_from_slice(&buf[..n]),
+                                }
+                            }
+                            read.drain(..head + length);
+                            let answer = answers.lock().unwrap().pop_front().unwrap_or(Some("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"));
+                            let Some(answer) = answer else { return std::future::pending().await };
+                            if socket.write_all(answer.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+        let client = |port: u16| -> Arc<dyn ObjectStore> {
+            Arc::new(
+                AmazonS3Builder::new()
+                    .with_endpoint(format!("http://127.0.0.1:{port}"))
+                    .with_bucket_name("bucket")
+                    .with_region("us-west-2")
+                    .with_access_key_id("none")
+                    .with_secret_access_key("none")
+                    .with_retry(RetryConfig { max_retries: 0, ..Default::default() })
+                    .with_client_options(ClientOptions::new().with_allow_http(true).with_timeout(Duration::from_millis(500)))
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let (store, name) = (client(port), StorePath::from("table/data/a.parquet"));
+        let put = |store: Arc<dyn ObjectStore>| {
+            let name = name.clone();
+            async move { store.put(&name, PutPayload::from(Bytes::from_static(b"rows"))).await.map(|_| ()).map_err(anyhow::Error::new) }
+        };
+        for (status, pushes) in [("503 Service Unavailable", true), ("500 Internal Server Error", true), ("429 Too Many Requests", true), ("408 Request Timeout", true), ("400 Bad Request", false), ("403 Forbidden", false), ("404 Not Found", false), ("409 Conflict", false), ("412 Precondition Failed", false)] {
+            let answer: &'static str = format!("HTTP/1.1 {status}\r\ncontent-length: 4\r\n\r\nwhy?").leak();
+            answers.lock().unwrap().push_back(Some(answer));
+            let err = put(store.clone()).await.unwrap_err();
+            assert_eq!(pushes_back(&err), pushes, "{status}: {err:#}");
+        }
+        // Taken.
+        answers.lock().unwrap().push_back(Some("HTTP/1.1 200 OK\r\ncontent-length: 0\r\netag: \"abc\"\r\n\r\n"));
+        put(store.clone()).await.unwrap();
+        // No answer in time, and nobody there.
+        answers.lock().unwrap().push_back(None);
+        let err = put(store.clone()).await.unwrap_err();
+        assert!(pushes_back(&err), "no answer: {err:#}");
+        server.abort();
+        let _ = server.await;
+        let nobody = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let err = put(client(nobody)).await.unwrap_err();
+        assert!(pushes_back(&err), "nobody there: {err:#}");
     }
 
     /// An upload in parts that will not be ended is given up in the store,

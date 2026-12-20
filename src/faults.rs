@@ -177,9 +177,13 @@ impl Faults {
     }
 }
 
+/// The store a fault says it is of: what tells a store that pushes back
+/// from a request refused for itself takes a fault for the first.
+pub(crate) const STORE: &str = "faults";
+
 fn refused(kind: Kind, of: &Path) -> object_store::Error {
     let name = KINDS[kind as usize].1;
-    object_store::Error::Generic { store: "faults", source: format!("a fault put in by {VARIABLE}: {name} of {of}").into() }
+    object_store::Error::Generic { store: STORE, source: format!("a fault put in by {VARIABLE}: {name} of {of}").into() }
 }
 
 /// The faults the environment names, read once.
