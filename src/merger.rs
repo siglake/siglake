@@ -251,14 +251,34 @@ impl Owed {
     }
 }
 
-/// The way a merge failed, to tell a failure like the last from another:
-/// which of the store's kinds of error it was, where it was the store's,
-/// and else what was said at the bottom of it, less its numbers.
+/// The way a merge failed, to tell a failure like the last from another.
+/// Where it was the store's: whether the store pushed back
+/// ([`crate::sink::pushes_back`]: it had too much, failed on its own side
+/// or gave no answer, which are one way whatever it said each time), or
+/// refused the request for itself, and then which kind of refusal, with
+/// its status where the store's client gives it no kind of its own. Else
+/// what was said at the bottom of it, less its numbers.
 fn way_of(err: &anyhow::Error) -> String {
-    match err.chain().find_map(|cause| cause.downcast_ref::<object_store::Error>()) {
-        Some(store) => format!("the store's, {:?}", std::mem::discriminant(store)),
-        None => err.root_cause().to_string().chars().filter(|c| !c.is_ascii_digit()).take(200).collect(),
+    use object_store::Error as Stores;
+    let Some(store) = err.chain().find_map(|cause| cause.downcast_ref::<Stores>()) else {
+        return err.root_cause().to_string().chars().filter(|c| !c.is_ascii_digit()).take(200).collect();
+    };
+    if crate::sink::pushes_back(err) {
+        return "the store pushes back".to_owned();
     }
+    let kind = match store {
+        Stores::NotFound { .. } => "no such object".to_owned(),
+        Stores::AlreadyExists { .. } => "the object is there already".to_owned(),
+        Stores::Precondition { .. } | Stores::NotModified { .. } => "a condition not met".to_owned(),
+        Stores::PermissionDenied { .. } | Stores::Unauthenticated { .. } => "not permitted".to_owned(),
+        Stores::NotSupported { .. } | Stores::NotImplemented { .. } => "not supported".to_owned(),
+        Stores::Generic { .. } => match crate::sink::refused_with(err) {
+            Some(status) => format!("status {status}"),
+            None => "of no kind its client names".to_owned(),
+        },
+        _ => "of another kind".to_owned(),
+    };
+    format!("the store refuses the request: {kind}")
 }
 
 /// A merge, as the log names it when it fails.
@@ -308,8 +328,8 @@ fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyh
     if failed.alike >= ALIKE_PLAIN {
         let most = AFTER_FAILURES_MOST.as_secs();
         return format!(
-            "{what} {did}, {times} times running and the last {} in the same way: it will not go through until what it fails for is mended. It is tried again in {wait:.1} s, and every {most} s at the most; the table's other merges go on ({of}): {err:#}",
-            failed.alike
+            "{what} {did}, {times} times running and the last {} in the same way ({}): it will not go through until what it fails for is mended. It is tried again in {wait:.1} s, and every {most} s at the most; the table's other merges go on ({of}): {err:#}",
+            failed.alike, failed.way
         );
     }
     let times = if times == 1 { "for the first time".to_owned() } else { format!("{times} times running") };
@@ -354,8 +374,21 @@ impl Merger {
     /// when two do, at a change of keeper or when the writer comes back,
     /// the table takes the first and refuses the second
     /// ([`Table::replace`]), whose files upkeep then finds unnamed.
+    ///
+    /// A compactor that does not keep its table plans nothing. What it
+    /// remembers of merges that failed would then be neither tried again
+    /// nor forgotten, as a plan forgets it, and one told to stop when it
+    /// has nothing to do would never stop. So it owes nothing from here
+    /// on: those merges are the keeper's to make, which plans the table
+    /// for itself. A server goes on planning its own commits whoever
+    /// keeps the table, and its plans forget what they no longer take.
     pub(crate) fn keeps(&mut self, keeps: bool) {
         self.keeps = keeps;
+        if !keeps && self.scope != Scope::Own && !self.after.is_empty() {
+            let busy = &self.busy;
+            self.after.retain(|path, _| busy.contains(path));
+            self.gauges();
+        }
     }
 
     /// Take the commits `scope` names from now on, with `memory` bytes
@@ -1123,6 +1156,46 @@ mod tests {
         merger.under_way = 0;
     }
 
+    /// What a compactor is owed is the keeper's to make once the compactor
+    /// does not keep its table. It plans nothing then, so what it
+    /// remembered of a merge that failed would be neither tried again nor
+    /// forgotten, and one told to stop when it has nothing to do would
+    /// never stop. A server's own merge that failed is the server's
+    /// still, whoever keeps the table.
+    #[tokio::test]
+    async fn what_a_compactor_is_owed_goes_with_the_table_it_no_longer_keeps() {
+        for (scope, whose) in [(Scope::All, "a compactor's"), (Scope::Own, "a server's")] {
+            let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: format!("memory:///owed/{}", whose.len()), pointer: None, again: None };
+            let mut table = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+            // Four commits of one small file each, and none of the files
+            // is there: their merge is due, and fails.
+            for commit in 0..4i64 {
+                let file = DataFile { path: store.url_for(&format!("data/gone-{commit}.parquet")), size: 4096, rows: 1000, min_ts_ns: commit * 1_000_000_000, max_ts_ns: commit * 1_000_000_000 + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+                table.append(&[file], None).await.unwrap();
+            }
+            let policy = Policy { merge_factor: 2, max_merge_factor: 4, ..Policy::default() };
+            let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+            let metrics = Arc::new(Metrics::default());
+            let mut merger = Merger::new(cfg, store, Shape::Otel, false, metrics.clone(), None);
+            if scope != Scope::Own {
+                merger.take(scope, 1 << 40);
+            }
+            merger.keeps(true);
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+            assert_eq!((merger.failing(), merger.owed().len()), (vec![(1, 1)], 1), "{whose}");
+            // Keeping the table still, it owes what it owed.
+            merger.keeps(true);
+            assert_eq!(merger.owed().len(), 1, "{whose}");
+            merger.keeps(false);
+            let owed = usize::from(scope == Scope::Own);
+            assert_eq!((merger.owed().len(), merger.failing().len()), (owed, owed), "{whose}");
+            if scope != Scope::Own {
+                assert_eq!((merger.waits(), metrics.merges_waiting_after_failure.load(Relaxed)), (Duration::ZERO, 0), "{whose}");
+            }
+        }
+    }
+
     /// A merge that failed waits half a second, twice as long after each
     /// time more and five minutes at the most; and the log says what it
     /// was, how many times it has failed and when it is tried next, and
@@ -1139,6 +1212,15 @@ mod tests {
         let refused = anyhow::Error::new(object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() });
         assert_eq!(way_of(&not_there()), way_of(&not_there()));
         assert_ne!(way_of(&not_there()), way_of(&refused));
+        // A store that pushes back is one way, whatever it says as it
+        // does. A request it refuses for itself is another, and each kind
+        // of refusal a way of its own.
+        let said = |said: &str| anyhow::Error::new(object_store::Error::Generic { store: "S3", source: format!("Error performing PUT in 12ms - Server returned non-2xx status code: {said}").into() }).context("storing a merged file");
+        let fault = anyhow::Error::new(object_store::Error::Generic { store: crate::faults::STORE, source: "a fault put in".into() });
+        assert_eq!(way_of(&said("503 Service Unavailable: SlowDown")), "the store pushes back");
+        assert_eq!((way_of(&said("429 Too Many Requests: ")), way_of(&fault)), (way_of(&said("500 Internal Server Error: ")), "the store pushes back".to_owned()));
+        assert_eq!(way_of(&said("400 Bad Request: InvalidArgument")), "the store refuses the request: status 400");
+        assert_eq!((way_of(&not_there()), way_of(&refused)), ("the store refuses the request: no such object".to_owned(), "the store refuses the request: of no kind its client names".to_owned()));
         assert_eq!(way_of(&anyhow::anyhow!("row group 12 of 40 is short")), way_of(&anyhow::anyhow!("row group 3 of 7 is short")));
         assert_ne!(way_of(&anyhow::anyhow!("row group 12 is short")), way_of(&anyhow::anyhow!("no room")));
 
@@ -1149,7 +1231,7 @@ mod tests {
         let third = said_of(&tried, "failed", &failed(3, 2), Duration::from_secs(2), &not_there());
         assert!(third.contains("failed, 3 times running, and is tried again in 2.0 s;") && !third.contains("mended"), "{third}");
         let plain = said_of(&tried, "failed", &failed(7, 5), Duration::from_secs(32), &not_there());
-        assert!(plain.contains("failed, 7 times running and the last 5 in the same way: it will not go through until what it fails for is mended. It is tried again in 32.0 s, and every 300 s at the most;"), "{plain}");
+        assert!(plain.contains("failed, 7 times running and the last 5 in the same way (the store refuses the request: no such object): it will not go through until what it fails for is mended. It is tried again in 32.0 s, and every 300 s at the most;"), "{plain}");
         assert!(plain.ends_with("data/a-7.parquet not found: no such file 7") || plain.contains("no such file 7"), "{plain}");
         // A commit of it taken by another writer: it is not tried again
         // as it was. A commit of another merge taken: this one is.

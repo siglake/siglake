@@ -242,7 +242,11 @@ pub struct CompactArgs {
     /// A merge that failed and waits to be made again is due, however long
     /// its wait. Once every such merge has failed five times running in
     /// the same way the compactor stops all the same: its report names
-    /// them (`merges_owed`) and its status is not zero.
+    /// them (`merges_owed`), with the way of each, and its status is not
+    /// zero. A store that pushes back (it has too much, fails on its own
+    /// side or gives no answer) is one such way: one that does so through
+    /// five tries running of every merge owed ends the compactor too. A
+    /// compactor that no longer keeps its table owes nothing.
     #[arg(long)]
     pub until_idle_secs: Option<f64>,
 }
@@ -849,7 +853,15 @@ async fn compact_table(
     // say it: its figures leave the process's counts with it.
     let (waiting_after, owed): (u64, Vec<serde_json::Value>) = (merger.waiting_after(), merger.owed().iter().map(Owed::said).collect());
     if ended_owing {
-        eprintln!("compactor {name} stops with {} merges of the table{called} owed, which will not go through until what they fail for is mended", owed.len());
+        let mut ways: Vec<&str> = owed.iter().filter_map(|owed| owed["way"].as_str()).collect();
+        ways.sort_unstable();
+        ways.dedup();
+        eprintln!(
+            "compactor {name} stops with {} merges of the table{called} owed, which failed {} times or more running in the same way ({}) and will not go through until what they fail for is mended",
+            owed.len(),
+            crate::merger::ALIKE_PLAIN,
+            ways.join("; ")
+        );
     }
     if let Some(look) = look_over {
         let _ = look.await;
@@ -1027,7 +1039,7 @@ mod tests {
         assert!(report["merge_failures"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN), "{report}");
         assert!(owed[0]["alike"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN) && owed[0]["failures"].as_u64() == report["merge_failures"].as_u64(), "{report}");
         assert_eq!((owed[0]["what"].as_str(), owed[0]["commits"].as_u64()), (Some("a merge"), Some(4)), "{report}");
-        assert!(owed[0]["first_file"].as_str().unwrap().contains("data/gone-") && owed[0]["way"].as_str().unwrap().starts_with("the store's"), "{report}");
+        assert!(owed[0]["first_file"].as_str().unwrap().contains("data/gone-") && owed[0]["way"].as_str() == Some("the store refuses the request: no such object"), "{report}");
         // The command itself: its status is not zero.
         let stopped = run_compact(args).unwrap_err();
         assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");

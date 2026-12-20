@@ -198,7 +198,13 @@
   nothing to do (`--until-idle-secs`, for a measurement) takes a merge
   that waits so for work it has, however long the wait; once every such
   merge has failed five times running in the same way it stops all the
-  same, with a status that is not zero. Its
+  same, with a status that is not zero. A store that pushes back (it has
+  too much, fails on its own side or gives no answer) is one way, so one
+  that does so through five tries running of every merge owed ends such a
+  compactor too; a request the store refuses for itself is another, by
+  its kind, and the report says of each merge which it was (`way`). A
+  compactor that no longer keeps its table plans nothing and owes
+  nothing: those merges are the keeper's. Its
   cost: merges that failed while a store was away begin again up to five
   minutes after it is back, where it was half a minute. In 1.0.0 and
   1.0.1.

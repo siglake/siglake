@@ -1487,12 +1487,21 @@ request the client has given up on.
 - **A compactor** does the same with its merges. Its report, beside
   `merge_failures`, names each merge that had failed and not gone through
   when it stopped (`merges_owed`: what it was, the first of its files, how
-  many times it failed running and how many of those in the same way) and
-  says how many of them still waited (`merges_waiting_after_failure`).
+  many times it failed running, how many of those in the same way, and
+  that way) and says how many of them still waited
+  (`merges_waiting_after_failure`). The way is the store's pushing back
+  (it had too much, failed on its own side or gave no answer: one way,
+  whatever it said each time), a request the store refused for itself,
+  by its kind, or what the merge itself said. A compactor that no longer
+  keeps its table plans nothing and owes nothing: the merges it had
+  failed at are the keeper's to make.
   One told to stop when it has nothing to do (`--until-idle-secs`, for a
   measurement) does not stop while such a merge waits; once every one of
   them has failed five times running in the same way it stops all the
-  same, and its status is not zero. What its upkeep could not delete it
+  same, and its status is not zero. That is so of a merge that will not
+  go through until what it fails for is mended, and of a store that
+  pushes back through five tries running as well: the report's `way`
+  tells the two apart. What its upkeep could not delete it
   says and tries at its next look.
 - **A reader** tells a question whose read failed to ask again: 503 with
   the kind `store` and `Retry-After: 1`. Nothing of the failure is kept,

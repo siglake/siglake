@@ -2227,7 +2227,7 @@ fn pause_after(pushed: u32) -> Duration {
 /// client's words for it, as [`too_many`] tells a 429.
 /// `the_stores_own_client_says_whether_a_store_pushes_back` holds the
 /// client to both.
-fn pushes_back(err: &anyhow::Error) -> bool {
+pub(crate) fn pushes_back(err: &anyhow::Error) -> bool {
     use object_store::client::{HttpError, HttpErrorKind};
     let Some(object_store::Error::Generic { store, source }) = err.chain().find_map(|cause| cause.downcast_ref::<object_store::Error>()) else { return false };
     if *store == crate::faults::STORE {
@@ -2244,6 +2244,20 @@ fn pushes_back(err: &anyhow::Error) -> bool {
         under = cause.source();
     }
     false
+}
+
+/// The status a try was refused with, where the store's client ended with
+/// one to which it gives no kind of its own.
+pub(crate) fn refused_with(err: &anyhow::Error) -> Option<u16> {
+    let object_store::Error::Generic { source, .. } = err.chain().find_map(|cause| cause.downcast_ref::<object_store::Error>())? else { return None };
+    let mut under: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
+    while let Some(cause) = under {
+        if let Some(status) = status_said(&cause.to_string()) {
+            return Some(status);
+        }
+        under = cause.source();
+    }
+    None
 }
 
 /// The status in the client's words for a request refused: "Server
