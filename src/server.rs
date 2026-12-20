@@ -1402,7 +1402,7 @@ fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
 /// last commit before this start says it covers.
 fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, at_damage: &crate::wal::AtDamage) -> Result<()> {
     let committed = engine.logged().map(crate::wal::recorded).unwrap_or_default();
-    let (left, let_go) = crate::wal::left(dir, &committed)?;
+    let (left, let_go) = crate::wal::left(dir, shape, &committed)?;
     if let_go > 0 {
         eprintln!("{let_go} wal segments were committed before the server stopped: not replayed");
     }

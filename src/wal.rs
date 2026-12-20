@@ -969,14 +969,30 @@ fn through_within(data: &[u8], mut work: u64) -> Through {
     }
 }
 
+/// The request a whole frame of `data` holds, as a start reads it back:
+/// its payload and how many rows that is, as `shape` counts them. `Err`
+/// says why it does not read back. The frame is whole by its checksum, so
+/// it was written whole, by a server that had counted its rows: one that
+/// does not read back is no torn write.
+fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape) -> Result<(Bytes, u64), &'static str> {
+    match inflate(frame.encoding, data.slice(frame.body.clone()), RECOVER_LIMIT) {
+        Ok(payload) => shape.count_rows(&payload).map(|n| (payload, n)).map_err(|_| "its rows cannot be counted"),
+        Err(_) => Err("it does not decompress"),
+    }
+}
+
 /// The segment files left under `wal_dir` by an earlier run, oldest first
 /// in each shard. A segment among `committed` is in the table already
 /// ([`record`]): its file is deleted and is not among them, once the keys
 /// its requests are remembered by are kept beside the log
 /// ([`crate::seen::keep`]), which the server that stopped had not done or
-/// the file would be gone. Returns the files to replay ([`read_back`]),
-/// each synced, and how many were let go so.
-pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<PathBuf>, usize)> {
+/// the file would be gone. The keys kept are those of the requests that
+/// read back as `shape`'s ([`request_of`]): one that does not was left out
+/// by the start that replayed the file ([`read_back`]), its rows are not in
+/// the table, and its sender, sending it again, is not to be told it was
+/// taken. Returns the files to replay, each synced, and how many were let
+/// go so.
+pub fn left(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<SegmentName>) -> Result<(Vec<PathBuf>, usize)> {
     let mut paths: Vec<PathBuf> = Vec::new();
     if !wal_dir.exists() {
         return Ok((Vec::new(), 0));
@@ -1011,7 +1027,8 @@ pub fn left(wal_dir: &Path, committed: &HashSet<SegmentName>) -> Result<(Vec<Pat
     for path in &gone {
         // One that cannot be read is let go all the same: its rows are in the table.
         if let Ok(data) = std::fs::read(path) {
-            keys.extend(through(&data).frames.into_iter().filter_map(|frame| frame.key));
+            let data = Bytes::from(data);
+            keys.extend(through(&data).frames.iter().filter(|frame| request_of(&data, frame, shape).is_ok()).filter_map(|frame| frame.key));
         }
     }
     crate::seen::keep(&gone, &keys)?;
@@ -1263,12 +1280,7 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     let (mut payloads, mut keys) = (Vec::new(), Vec::new());
     let (mut bytes, mut records) = (0usize, 0u64);
     for frame in read.frames {
-        // Whole by its checksum, so written whole, by a server that had
-        // counted its rows: one that does not read back is no torn write.
-        let whole = match inflate(frame.encoding, data.slice(frame.body.clone()), RECOVER_LIMIT) {
-            Ok(payload) => shape.count_rows(&payload).map(|n| (payload, n)).map_err(|_| "its rows cannot be counted"),
-            Err(_) => Err("it does not decompress"),
-        };
+        let whole = request_of(&data, &frame, shape);
         let unread = || format!("the request at byte {} is whole by its checksum and does not read back as a request", frame.body.start - FRAME_HEADER);
         match whole {
             Ok((payload, n)) => {
@@ -1343,7 +1355,7 @@ pub(crate) fn frame_of(body: &[u8], encoding: Encoding, key: Option<Key>) -> Vec
 /// Every segment an earlier run left under `wal_dir`, read at once.
 #[cfg(test)]
 fn recover(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<SegmentName>) -> Result<(Vec<Segment>, usize)> {
-    let (paths, let_go) = left(wal_dir, committed)?;
+    let (paths, let_go) = left(wal_dir, shape, committed)?;
     let mut segments = Vec::new();
     for path in paths {
         segments.extend(read_segment(&path, shape)?);
@@ -1455,7 +1467,7 @@ mod tests {
         std::fs::create_dir_all(&shard).unwrap();
         // A segment's file as a server that was killed leaves it.
         std::fs::write(shard.join("0000000000002-00000001.wal"), b"a frame, or the start of one").unwrap();
-        let (replay, gone) = left(&dir, &HashSet::new()).unwrap();
+        let (replay, gone) = left(&dir, crate::batch::Shape::Otel, &HashSet::new()).unwrap();
         assert_eq!((replay.len(), gone), (1, 0));
         // Each file is synced, and one that cannot be stops the start: a
         // name that leads to what takes no sync, whoever runs this. Asked
@@ -1465,7 +1477,7 @@ mod tests {
         {
             let not_synced = shard.join("0000000000002-00000002.wal");
             std::os::unix::fs::symlink("/dev/null", &not_synced).unwrap();
-            let err = format!("{:#}", left(&dir, &HashSet::new()).unwrap_err());
+            let err = format!("{:#}", left(&dir, crate::batch::Shape::Otel, &HashSet::new()).unwrap_err());
             assert!(err.contains(&format!("sync {}", not_synced.display())), "{err}");
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -1643,7 +1655,7 @@ mod tests {
         assert!(err.contains("--wal-dir of its own"), "{err}");
         // Nothing of a log is in it but the file the hold is on, which a
         // start does not take for a shard's directory or a segment.
-        assert_eq!(left(&dir, &HashSet::new()).unwrap(), (Vec::new(), 0));
+        assert_eq!(left(&dir, crate::batch::Shape::Otel, &HashSet::new()).unwrap(), (Vec::new(), 0));
         // It goes with whoever had it, and the file that stays says nothing.
         drop(first);
         assert!(dir.join(HELD_FILE).exists());
@@ -1943,7 +1955,7 @@ mod tests {
         // The keys of a committed segment are kept beside the log from
         // every whole request of it, those after damage too.
         let committed = recorded(&record(1, [path.clone()]));
-        assert_eq!(left(&dir, &committed).unwrap(), (Vec::new(), 1));
+        assert_eq!(left(&dir, crate::batch::Shape::Otel, &committed).unwrap(), (Vec::new(), 1));
         let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("seen")).unwrap().map(|entry| entry.unwrap().path()).collect();
         assert_eq!(std::fs::read(&kept[0]).unwrap(), [[7u8; 16], [9u8; 16]].concat());
         std::fs::remove_dir_all(&dir).ok();
@@ -1986,6 +1998,31 @@ mod tests {
     }
 
     #[test]
+    fn the_key_of_a_request_that_does_not_read_back_is_not_kept_when_its_file_is_let_go() {
+        let shape = crate::batch::Shape::Otel;
+        let (a, c) = (request(3), request(2));
+        // Three requests with their keys, the second whole by its checksum
+        // and no request: it does not decompress.
+        let frames = [frame_of(&a, Encoding::Identity, Some([1; 16])), frame_of(b"nothing that was compressed", Encoding::Zstd, Some([2; 16])), frame_of(&c, Encoding::Identity, Some([3; 16]))];
+        let (dir, path) = file_of("unread-key", &[&frames[0], &frames[1], &frames[2]]);
+        // A start that goes on replays the other two, and remembers them.
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        assert_eq!(past(&read), frames[1].len() as u64);
+        assert_eq!(read.segment.unwrap().keys, vec![[1; 16], [3; 16]]);
+        // Their rows are committed, and the server stops before it has let
+        // go of the file. The start after it lets go of it, and keeps the
+        // keys of the two whose rows the table has: the sender of the
+        // second, sending it again, is not told that it was taken.
+        let committed = recorded(&record(1, [path.clone()]));
+        let (replay, gone) = left(&dir, shape, &committed).unwrap();
+        assert_eq!((replay.len(), gone, path.exists()), (0, 1, false));
+        let kept: Vec<PathBuf> = std::fs::read_dir(dir.join("seen")).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), [[1u8; 16], [3u8; 16]].concat());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_damaged_file_is_kept_as_it_was_found_and_nothing_kept_is_replayed_or_deleted() {
         use std::os::unix::fs::MetadataExt;
         let shape = crate::batch::Shape::Otel;
@@ -2024,12 +2061,12 @@ mod tests {
         std::fs::write(root.join(HELD_FILE), b"1").unwrap();
         std::fs::create_dir_all(log.join("shard-03").join("0000000000001-00000009.wal")).unwrap();
         std::fs::create_dir_all(root.join("tables").join("acme.wal")).unwrap();
-        assert_eq!(left(&root, &HashSet::new()).unwrap(), (Vec::new(), 0));
-        assert_eq!(left(&log, &HashSet::new()).unwrap(), (vec![path.clone()], 0));
+        assert_eq!(left(&root, crate::batch::Shape::Otel, &HashSet::new()).unwrap(), (Vec::new(), 0));
+        assert_eq!(left(&log, crate::batch::Shape::Otel, &HashSet::new()).unwrap(), (vec![path.clone()], 0));
         // The file's rows are committed and the log lets go of it: what
         // was kept stays, byte for byte.
         let committed = recorded(&record(1, [path.clone()]));
-        assert_eq!(left(&log, &committed).unwrap(), (Vec::new(), 1));
+        assert_eq!(left(&log, crate::batch::Shape::Otel, &committed).unwrap(), (Vec::new(), 1));
         assert!(!path.exists());
         assert_eq!((std::fs::read(&kept).unwrap(), std::fs::read(&stray).unwrap()), (found.clone(), fa.clone()));
         // Where the file system gives no second name, a copy. And a file
