@@ -316,8 +316,43 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   its memory (`--memory-full-mib`) is given up the same way, whatever the
   counts say ([what a reader holds](running.md#what-a-reader-holds)).
   The most is for all of them together, so a question may be given up for
-  what others hold; what a question given up held is given back within a
-  moment of its reply, not before it.
+  what others hold. What a question held is given back as its tasks end,
+  which is after the reader has let go of it and not at once: with tens
+  of GiB held, seconds. The reply to a question given up for memory, or
+  that failed for any reason but its time, waits for that where the
+  question holds memory: so that what is asked the moment the reply
+  arrives is not given up for memory the question before it was still
+  counted to hold. The wait is for as long as the question's tasks take
+  to end, no later than the question's own time and 30 s at the most.
+  Past either the reply is sent, the reader's log says so, and what the
+  question holds still is on its way back. The wait is for what is
+  counted: a reader past the mark of its whole memory may be past it
+  still when the reply is sent, until its allocator has handed on what
+  was freed, and gives up what asks for memory then
+  ([what a reader holds](running.md#what-a-reader-holds)). An answer sent as its rows are
+  read that fails after rows of it were sent says so in its last line,
+  which comes that much later. A question out of time is told so when its
+  time is over, one whose asker has gone has no reply, and an answer cut
+  at its most rows is not kept from its asker: what those hold is given
+  back in the seconds after their end, and nothing waits for it. A
+  question that arrives in those seconds may be given up for memory that
+  is on its way back, as for what any other question holds, and so may
+  one already under way: `siglake_query_questions_memory_returning_bytes`
+  says how much that is.
+  A question the reader has let go of, however it ended, is refused
+  whatever memory it asks for from then on. A step that ends when it is
+  refused then ends where it next asks, and not when its task next comes
+  to a thread: the steps that group and count do, and a join that holds
+  one of its sides whole; on a reader with a most, which writes nothing
+  to a disk, so do a sort and the step that hands rows from thread to
+  thread. Not every step does. Some take memory without asking, which is
+  counted and never refused: the merging of rows already sorted does, and
+  in places so do the joins that hold no side in a table of its keys. And
+  on a reader with no most (`--questions-memory-mib 0`), which may write
+  to a disk, a sort that is refused writes its rows there before it ends,
+  and the step that hands rows from thread to thread and a join of two
+  sorted sides write them there and go on. Those end as every step did
+  before, each when its task next comes to a thread.
   Unless told, the most is half of the memory the reader may count on
   beside what it keeps between questions (`--storage-cache-mb`,
   `--dictionary-cache-mb` and `--metadata-cache-mb`: 2,256 MiB unless
@@ -694,7 +729,15 @@ refused for its token once its plan was made, and not counted as ended),
 `question_seconds` (a histogram),
 `questions_memory_bytes` (held now), `questions_memory_limit_bytes` (the
 most they may hold, 0 for none) and `questions_memory_peak_bytes` (the most
-they have held since the reader started).
+they have held since the reader started). Of what is held now,
+`questions_memory_returning_bytes` is what questions the reader has let go
+of hold still, on its way back. `questions_memory_replies_waited` counts
+the replies that waited for what their question held,
+`questions_memory_waited_s` the seconds they waited together, and
+`questions_memory_not_back` the questions that held memory still 30 s
+after the reader let go of them, each of which the reader's log says
+once: tasks that do not end. They are seen by the reply that waited so
+long, by the next question to begin, or when `/metrics` is read.
 
 ## Not there yet
 

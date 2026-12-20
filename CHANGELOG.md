@@ -429,6 +429,33 @@
   held to a bound, the greater of this server's limits and 1 GiB, since
   nothing but its own bytes says that a server took it ("A log that is
   damaged" in docs/running.md).
+- **A question asked the moment another was given up for memory is not
+  given up for what that one held.** A reader told its asker that a
+  question needed more memory than questions may hold (507) while the
+  question's tasks were still at work: they held what it had held, and
+  took more, until each was ended, which was when it next came to a thread
+  and for the tasks that fed it only after that. With tens of GiB held
+  that was seconds, and a question that arrived in them could be given up
+  in its turn, as could the next after it. Now the reply to a question
+  given up for memory, or that failed for any reason but its time, waits
+  until what the question held has been given back: no later than the
+  question's own time, and 30 s at the most. And a question the reader
+  has let go of, however it ended, is refused whatever memory it asks for
+  from that moment, so that the steps of its plan that end when they are
+  refused, which most are on a reader with a most, end where they next
+  ask and not when their tasks next come to a thread
+  ([which do](docs/sql-endpoint.md#what-a-question-may-take)). A
+  question out of time is still told so at once, one whose asker has gone
+  has no reply, and an answer cut at its most rows is not kept from its
+  asker: what those hold is given back in the seconds after, and a
+  question that arrives in those seconds may still be given up for it.
+  Nor is the mark of the reader's whole memory (`--memory-full-mib`)
+  changed: a reader past it gives up what asks for memory until its
+  allocator has handed on what was freed, which may be seconds after the
+  reply to the question that brought it there. In 1.0.0 and 1.0.1.
+  `/metrics` says what is on its way back and what
+  waited for it (`siglake_query_questions_memory_returning_bytes`,
+  `_replies_waited`, `_waited_s`, `_not_back`).
 
 ## 1.0.1, 20 December 2026
 

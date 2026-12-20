@@ -918,7 +918,12 @@ does not take a reader out for one asker's question.
 - **Query**: `siglake_query_questions_under_way`, and beside it
   `siglake_query_questions_out_of_time`, `_out_of_memory`, `_refused` and
   `_failed`, `siglake_query_questions_memory_bytes`, and the histogram
-  `siglake_query_question_seconds`. For its memory:
+  `siglake_query_question_seconds`. Of what its questions hold,
+  `siglake_query_questions_memory_returning_bytes` is on its way back from
+  questions it has let go of; `siglake_query_questions_memory_replies_waited`
+  and `_waited_s` count the replies that waited for that, and
+  `siglake_query_questions_memory_not_back` the questions that held memory
+  still 30 s after the reader let go of them. For its memory:
   `siglake_query_scans_memory_bytes` beside `_limit_bytes` and
   `_peak_bytes`, `siglake_query_scans_waited_row_groups` and `_waited_s`
   (row groups that waited for room), `siglake_query_scans_eased_row_groups`
@@ -1199,6 +1204,15 @@ the system says it), whatever is counted:
 - Past fifteen sixteenths (`--memory-full-mib`) no question is counted
   more: the one that asks for more is given up (507), and what it held is
   given back.
+
+What a question gives back is the allocator's before it is the system's
+again: the allocator hands memory on some time after it is freed, and
+later in a reader with nothing to do than in one at work. Until it has,
+the reader holds that memory still. So a reader past the second mark may
+be past it when the question it gave up has been told so, and for some
+seconds after, with nothing counted to any question: what asks for
+memory then is given up too, the question asked the moment that reply
+arrives among them.
 
 A reader is given a limit by its container, and one past it is killed with
 every question it had under way. `scripts/reader_bounded.py` runs a reader
