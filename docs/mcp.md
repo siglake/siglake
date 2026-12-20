@@ -226,9 +226,14 @@ writes one: a scheme, `://`, a host, a port where the scheme has not its
 own, and nothing after. One of `http` or `https` written with the port
 that is its scheme's own (`https://app.example.com:443`) is taken as the
 origin without it, which is what a browser sends, as one written with a
-slash after it is taken without the slash. A reader given anything else
-(no scheme, no host, a port that is no number, a path), which no request
-could match, does not start and says why.
+slash after it is taken without the slash. A reader given what its form
+shows to be no origin does not start and says why: no scheme, no host, a
+user's name, a colon with no port after it, a port that is no number a
+port has, an address in brackets that does not end, a path or anything
+else after the host and port. The host itself is not judged: one no
+browser would write (an address of IPv6 written at length, `127.1`, one
+with `%` escapes, words in brackets) is taken as it is written, and
+matches no request.
 
 ### The transport
 
@@ -455,8 +460,11 @@ a list of tables longer than 64 KiB goes the same way, though the reader
 sends it whole: it is read, and a plan written out twice, on the threads
 questions are answered on, and is taken back when the time a call has
 unless it says is over, to be read where requests are taken if it has
-not been read by then. So what calls are answered does not keep other
-requests from being taken. Measured on 16 processors
+not been read by then. The answers of a request that holds several
+calls, where they are longer than 64 KiB together, are put together
+there as well, and taken back in the same way, the time counted from
+when the last of them was made. So what calls are answered does not keep
+other requests from being taken. Measured on 16 processors
 with the askers on the same machine, each asking for the most bytes as
 fast as it was answered: 64 askers were answered 2,190 calls a second
 with 11.9 processors busy in the reader, where the same question asked

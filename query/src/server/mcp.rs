@@ -134,10 +134,14 @@ impl Default for Settings {
 /// the page that asks. One written with the slash an address bar shows is
 /// the same, and so is one of `http` or `https` written with the port that
 /// is the scheme's own (80, 443), which a browser leaves out: each is kept
-/// as a browser sends it. Anything else could never be what a browser
-/// sends, and a reader started with it would refuse the pages it was meant
-/// to answer without a word of why: it is refused here, where it is
-/// written.
+/// as a browser sends it. What its form shows to be no origin (no scheme,
+/// no host, a port that is none, a path or more after it) could never be
+/// what a browser sends, and a reader started with it would refuse the
+/// pages it was meant to answer without a word of why: it is refused here,
+/// where it is written. The host itself is not judged: one no browser
+/// would write (an address of IPv6 written at length, `127.1`, one with
+/// `%` escapes, words in brackets) is taken as it is written, and matches
+/// no request.
 pub fn origin(written: &str) -> Result<String, String> {
     let origin = written.trim();
     let origin = origin.strip_suffix('/').filter(|rest| !rest.ends_with(":/")).unwrap_or(origin);
@@ -660,17 +664,29 @@ impl Course {
     /// after a request's first is begun there: so the time of every call
     /// is kept, and what the reader says of it is read, where requests are
     /// taken, as the first call's is. Carried on elsewhere this gives way
-    /// once, with the door told to take the answering back now; in the
-    /// door's hand, or in no door's, it goes on.
+    /// until the door has it, with the door told once to take the
+    /// answering back now; in the door's hand, or in no door's, it goes
+    /// on.
+    ///
+    /// To give way once would not do. What carries the answering on
+    /// elsewhere may ask it on again before the door has taken it: a wake
+    /// left over from what it waited for last does that (the last part of
+    /// an answer has been read, and the part's sender is let go of after).
+    /// Asked on then, an answering that gave way once would go on where it
+    /// is, and ask the reader from there. The door says when it has it
+    /// ([`carried`] clears `away` before it asks the answering on), and
+    /// that is all that is waited for: so no wake is asked for here.
     async fn home(&self) {
         let mut asked = false;
         std::future::poll_fn(|_| {
-            if !asked && self.away.load(Relaxed) {
+            if !self.away.load(Relaxed) {
+                return Poll::Ready(());
+            }
+            if !asked {
                 asked = true;
                 self.due.send_replace(Some(tokio::time::Instant::now()));
-                return Poll::Pending;
             }
-            Poll::Ready(())
+            Poll::Pending
         })
         .await
     }
@@ -1082,6 +1098,17 @@ async fn one_message(endpoint: &Endpoint, server: &Server, headers: &HeaderMap, 
         counts.answered(true, method, 2);
         return Came::Answer(status_of(true, Some(code), false), error_line(id, code, words, Some(data)));
     }
+    // What bears an id that is no id (a number with a fraction, an object)
+    // is no request, by JSON-RPC's own rule, which comes before anything
+    // the revision asks of a request's words: it is told that, with no id,
+    // and not what its words lack. The words are `siglake mcp`'s, which
+    // says so of such an id before it looks at anything else.
+    if by_header == Some(Era::Modern) && id.is_none() && message.get("id").is_some_and(|id| !id.is_null() && !is_an_id(id, None)) {
+        if let Some(answer) = server.answered(message, None).await {
+            counts.answered(true, method, 2);
+            return Came::Answer(StatusCode::BAD_REQUEST, answer.line);
+        }
+    }
     let era = match held_to(headers, by_header, message) {
         Ok(era) => era,
         Err((code, words, data)) => {
@@ -1245,7 +1272,9 @@ type Answering = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
 /// (measured with 64 askers each calling for a plan of 1 MiB to a short
 /// question: another request waited 3.5 ms at the median to be taken with
 /// those plans read here, and 0.9 ms with them read there). A shorter
-/// one, as every refusal is, is read here.
+/// one, as every refusal is, is read here. The answers of a request that
+/// holds several are put together there as well where they are long
+/// together ([`messages`]).
 ///
 /// When the question's time is over, as the threads that take requests
 /// count it ([`InParts`]), and the answering has not ended, it is taken
@@ -1397,8 +1426,7 @@ async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Op
     // Each is begun at the door, as the first is: where the answer of the
     // one before was read elsewhere, the answering comes home first. What
     // is done there for one that asks the reader nothing is what is done
-    // there for a request of that message alone; and after the last, where
-    // that asked nothing, the putting together of the answers made.
+    // there for a request of that message alone.
     let as_written = batch_as_written(written);
     let mut answers = Vec::new();
     for (message, written) in batch.iter().zip(as_written) {
@@ -1413,6 +1441,19 @@ async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Op
     if answers.is_empty() {
         return accepted();
     }
+    // Answers that are long together are put together where questions are
+    // answered, as a reply that is whole and long is read there: it is one
+    // copy of every answer in one turn, of as many answers as a batch
+    // holds messages and each as long as a call may ask. Where the last
+    // message left the answering at the door it is carried out for that,
+    // and taken back as such a reply is: when the time a call has unless
+    // it says is over, counted from now.
+    if answers.iter().map(String::len).sum::<usize>() > PIECE {
+        let due = tokio::time::Instant::now().checked_add(Duration::from_secs(endpoint.mcp.settings().limits.seconds));
+        course.whole(due).await;
+    }
+    #[cfg(test)]
+    endpoint.ran_on.lock().expect("a test's threads").push(format!("the putting together {}", course.place()));
     // Put together in the room they need and no more, each let go of as it
     // is copied: the answers are held twice over while that is done, and
     // once after.
@@ -1990,6 +2031,12 @@ mod tests {
         // Its version there and no text: the header says one and its words none that can be read, which is the header's refusal, 400 as well.
         let (status, said) = asked(&endpoint, no_text).await;
         assert_eq!((status, said["error"]["code"].as_i64()), (StatusCode::BAD_REQUEST, Some(HEADER_MISMATCH)), "{said}");
+        // What bears an id that is no id is no request, and is told that, with no id, before anything of its version: here it says none.
+        for id in ["1.5", r#"{"a":1}"#, "true"] {
+            let request = (Request::post(PATH).header("mcp-protocol-version", MODERN).header("mcp-method", "tools/list"), format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#));
+            let (status, said) = asked(&endpoint, request).await;
+            assert_eq!((status, said["error"]["code"].as_i64(), &said["id"]), (StatusCode::BAD_REQUEST, Some(INVALID_REQUEST), &Value::Null), "{id}: {said}");
+        }
         // Every other error of the protocol is the answer to its request, in each revision: the other wrong params among them.
         for request in [
             modern("tools/call", json!({"name": "no_such_tool", "arguments": {}})),
@@ -2804,6 +2851,15 @@ mod tests {
     /// for something to come and is long, but for the one that is the
     /// call's own time, three seconds, within which the threads are to be
     /// taken; that is done in hundredths of a second on this machine.
+    /// Every thread was taken inside the time the test's call (or its
+    /// asker) has, counted from before the request was sent. Taken later,
+    /// the test would pass with nothing kept from anything, and so hold
+    /// nothing: it fails then, and says that it is the machine.
+    fn taken_in_time(began: Instant, time: Duration, whose: &str) {
+        let after = began.elapsed();
+        assert!(after < time, "every thread was taken {after:?} after the request was sent, and {whose} {time:?}: this machine is too slow for this test to hold anything");
+    }
+
     #[test]
     fn a_call_whose_rows_are_flowing_is_told_that_its_time_is_over_while_questions_have_every_thread() {
         let endpoint = endpoint(Readers::default());
@@ -2818,6 +2874,7 @@ mod tests {
         until("the answering has gone where the rows are read", Duration::from_secs(2), || endpoint.work_run.load(Relaxed) == 2);
         // Then every one of those threads is taken, and stays so until the call has been answered.
         let taken = every_thread_taken(&questions, 2);
+        taken_in_time(began, Duration::from_secs(3), "the call has");
         let (status, said) = parted(&asking.join().unwrap());
         let waited = began.elapsed();
         let said: Value = serde_json::from_str(&said).unwrap_or_default();
@@ -2876,6 +2933,7 @@ mod tests {
         until("the second call's question is under way", Duration::from_secs(2), || endpoint.work_run.load(Relaxed) == 3 && under_way(at, 1));
         // Then every one of those threads is taken, and stays so until the batch has been answered.
         let taken = every_thread_taken(&questions, 2);
+        taken_in_time(began, Duration::from_secs(3), "the batch's second call has");
         let (status, said) = parted(&asking.join().unwrap());
         let waited = began.elapsed();
         let said: Value = serde_json::from_str(&said).unwrap_or_default();
@@ -2887,6 +2945,8 @@ mod tests {
         assert!(says(at, "siglake_query_questions_out_of_time 1"), "{}", over_the_wire(at, get("/metrics")));
         // Each of the three was begun at the door, and each call's asking of the reader made from it.
         assert_eq!((ran_on("a message"), ran_on("an asking")), (vec!["a message at the door".to_string(); 3], vec!["an asking at the door".to_string(); 2]));
+        // Their answers are short together, and were put together there.
+        assert_eq!(ran_on("the putting together"), ["the putting together at the door"]);
         drop(taken);
         until("the question is let go of", Duration::from_secs(10), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
         questions.shutdown_timeout(Duration::from_secs(2));
@@ -3005,6 +3065,7 @@ mod tests {
         assert_eq!(ran_on("a watch"), ["a watch on siglake-http"]);
         // Every thread questions are answered on is taken: the answer is let go of all the same when its asker's time is over, with its way out, and not before.
         let taken = every_thread_taken(&questions, 2);
+        taken_in_time(began, within, "the asker has to take a piece in");
         until("the answer is let go of", Duration::from_secs(20), || on_their_way() == Some(0));
         assert!(began.elapsed() >= within, "{:?}", began.elapsed());
         let mut body = response.into_body();
@@ -3053,7 +3114,47 @@ mod tests {
         assert!(status == 200 && said.contains(r#""isError":false"#) && said.len() > 2 * PIECE, "{status}: {} bytes", said.len());
         assert_eq!(run(), before + 2);
         assert_eq!(ran_on("a question").len(), 3);
+        // The answers of the three messages above were short together, and were put together at the door, where the last had left the answering.
+        assert_eq!(ran_on("the putting together"), ["the putting together at the door"]);
+        // Answers that are long together are put together where questions are answered. After a message that asked the reader nothing
+        // the answering is carried out for it, a third piece of work there beside the two of the call; after a call whose answer was
+        // read there it is there already.
+        let rows = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "query_sql", "arguments": {"sql": "select repeat('x', 1000) as s from generate_series(1, 200)", "max_rows": 200, "max_bytes": 1 << 20}}});
+        let ping = json!({"jsonrpc": "2.0", "id": 4, "method": "ping"});
+        for (batch, work) in [(json!([rows, ping]), 3), (json!([ping, rows]), 2)] {
+            let before = run();
+            let (status, said) = parted(&over_the_wire(at, posted(&[], &batch.to_string())));
+            assert!(status == 200 && said.len() > 2 * PIECE && said.contains(r#""isError":false"#), "{status}: {} bytes", said.len());
+            assert_eq!(run(), before + work, "{batch}");
+        }
+        assert_eq!(ran_on("the putting together")[1..], ["the putting together away", "the putting together away"]);
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// An answering that asks to come home gives way until the door has
+    /// it, however often it is asked on before that, and tells the door
+    /// once.
+    #[test]
+    fn an_answering_that_comes_home_gives_way_until_the_door_has_it() {
+        let course = Course::new();
+        let mut turn = std::task::Context::from_waker(std::task::Waker::noop());
+        // In the door's hand, or in no door's, it goes on, and no door is told anything.
+        let mut due = course.due.subscribe();
+        assert!(std::future::Future::poll(std::pin::pin!(course.home()), &mut turn).is_ready());
+        assert!(!due.has_changed().unwrap());
+        // Carried on elsewhere it gives way, and the door is told to take it back now.
+        course.away.store(true, Relaxed);
+        let mut home = std::pin::pin!(course.home());
+        assert!(std::future::Future::poll(home.as_mut(), &mut turn).is_pending());
+        assert!(due.has_changed().unwrap() && due.borrow_and_update().is_some());
+        // Asked on again before the door has it, as a wake left over has it asked: it gives way still, and the door is not told twice.
+        for _ in 0..3 {
+            assert!(std::future::Future::poll(home.as_mut(), &mut turn).is_pending());
+        }
+        assert!(!due.has_changed().unwrap());
+        // The door has it: it goes on.
+        course.away.store(false, Relaxed);
+        assert!(std::future::Future::poll(home.as_mut(), &mut turn).is_ready());
     }
 
     #[tokio::test(flavor = "multi_thread")]
