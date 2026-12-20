@@ -1166,6 +1166,17 @@ struct Together {
 /// file hold together ([`Most::together`]).
 const TOGETHER: &str = "with the requests found before it in this file, read back or not, it holds more than the requests of one file do";
 
+/// How many of a kind a start says each by its own words, of one file:
+/// the stretches of bytes that are no whole request, and the requests
+/// that are whole and do not read back. Those after them are said in one
+/// count for each thing said of them, with where they begin and their
+/// bytes in the file. Their number is bounded by nothing but the file, a
+/// sender's bytes can hold a million of either in one request, and all
+/// that is said of a file is one line: with words for each, a start had
+/// printed over a hundred MiB of a file of 10 MiB, and held three times
+/// that to put the line together.
+const SAID_EACH: usize = 8;
+
 #[cfg(test)]
 thread_local! {
     /// For the tests, of the found requests a start asks on this thread
@@ -1196,7 +1207,9 @@ thread_local! {
 /// Were it only those that read back, a file of frames that are each
 /// refused had a start decompress hundreds of times what a file holds,
 /// one after another, and hold none of it. One refused by what it says
-/// of itself, before any of it is decompressed, takes nothing. The first
+/// of itself, before any of it is decompressed, takes nothing. One that
+/// says what it holds, within what it may, and then breaks takes what it
+/// says, whether or not that much was made of it. The first
 /// that would pass the room is left out, and every found request after
 /// it, read back or not: the frames of a file are to be asked in their
 /// order, with one `held` for the file. So a start decompresses of the
@@ -1833,7 +1846,15 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
             return Err(Damaged(format!("the log is damaged in {}: {}. {AMISS_IS}.{not_asked} {}", path.display(), amiss(from), go_on())).into());
         }
     }
-    let mut what: Vec<String> = read.damaged.iter().map(|at| if reaches(at) { format!("{} ({})", gap(at), REACHES_IS.replacen("Either", "either", 1)) } else { gap(at) }).collect();
+    let mut what: Vec<String> = read.damaged.iter().take(SAID_EACH).map(|at| if reaches(at) { format!("{} ({})", gap(at), REACHES_IS.replacen("Either", "either", 1)) } else { gap(at) }).collect();
+    if let Some(more) = read.damaged.get(SAID_EACH..).filter(|more| !more.is_empty()) {
+        what.push(format!(
+            "{} stretches of bytes more, from byte {} on and {} bytes of the file together, are no whole request, each with a whole request after it",
+            more.len(),
+            more[0].start,
+            more.iter().map(|gap| gap.len() as u64).sum::<u64>()
+        ));
+    }
     let mut left_out: u64 = read.damaged.iter().map(|gap| gap.len() as u64).sum();
     // Kept as it was found before anything found in it is read back: a
     // start that does not live through that has kept the file and said so.
@@ -1853,6 +1874,11 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     // Those left out for what the found requests hold together: where
     // the first begins, how many, and their bytes in the file.
     let mut over: Option<(usize, u64, u64)> = None;
+    // Those that do not read back, past the first few that are each said:
+    // for each thing said of them, where the first begins, how many they
+    // are, and their bytes in the file.
+    let mut unread_each = 0usize;
+    let mut unread_more: Vec<(&'static str, usize, u64, u64)> = Vec::new();
     for frame in &read.frames {
         let whole = request_of(&data, frame, shape, &at.most, &mut held);
         let begins = frame.body.start - FRAME_HEADER;
@@ -1872,10 +1898,20 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
                 left_out += takes;
             }
             Err(why) => {
-                what.push(format!("{} ({why})", unread()));
+                if unread_each < SAID_EACH {
+                    unread_each += 1;
+                    what.push(format!("{} ({why})", unread()));
+                } else if let Some(more) = unread_more.iter_mut().find(|more| more.0 == why) {
+                    (more.2, more.3) = (more.2 + 1, more.3 + takes);
+                } else {
+                    unread_more.push((why, begins, 1, takes));
+                }
                 left_out += takes;
             }
         }
+    }
+    for (why, first, many, of) in unread_more {
+        what.push(format!("{many} requests more, from byte {first} on and {of} bytes of the file together, are whole by their checksums and do not read back as requests ({why})"));
     }
     if let Some((first, many, of)) = over {
         what.push(format!(
@@ -3299,6 +3335,57 @@ mod tests {
             assert!(held.bytes <= most().together + 1, "{why}: {}", held.bytes);
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn what_a_start_says_of_one_file_is_held_to_a_size_however_many_frames_a_sender_put_there() {
+        let shape = crate::batch::Shape::Otel;
+        let fa = frame_of(&request(3), Encoding::Identity, None);
+        // What a sender can put into one request: frames of ten bytes,
+        // each whole by its checksum and none a request (one byte, a
+        // field without its length). A kill inside the write of that
+        // request leaves it cut short, with the frames in it.
+        let tiny = frame_of(&[0x0a], Encoding::Identity, None);
+        assert_eq!(tiny.len(), 10);
+        const MANY: usize = 20_000;
+        let header = [&((MANY * 10 + 1000) as u32).to_le_bytes()[..], &[0u8; 4][..], &[fa[8]][..]].concat();
+        let data = [&fa[..], &header[..], &tiny.repeat(MANY)[..]].concat();
+        let read = read_through(&data);
+        assert_eq!((read.frames.len(), read.damaged.len(), read.reaches), (1 + MANY, 1, true));
+        let (dir, path) = file_of("said-to-a-size", &[&data]);
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        let damage = read.damage.as_ref().expect("damage");
+        // The first eight are said each by its own words, and the others
+        // in one count: where they begin, how many, their bytes.
+        let each = |what: &[String]| what.iter().filter(|said| said.starts_with("the request at byte ") && said.ends_with("does not read back as a request (its rows cannot be counted)")).count();
+        assert_eq!(each(&damage.what), 8, "{:?}", &damage.what[..damage.what.len().min(12)]);
+        let more = format!(
+            "{} requests more, from byte {} on and {} bytes of the file together, are whole by their checksums and do not read back as requests (its rows cannot be counted)",
+            MANY - 8,
+            fa.len() + header.len() + 8 * 10,
+            (MANY - 8) * 10
+        );
+        assert!(damage.what.contains(&more), "{:?}", &damage.what[..damage.what.len().min(12)]);
+        assert_eq!((damage.what.len(), damage.bytes, read.segment.as_ref().unwrap().records), (1 + 8 + 1, (header.len() + MANY * 10) as u64, 3));
+        // All of it in a line of a few KiB, where it was 115 bytes a frame.
+        let said = damage.said(&dir).len();
+        assert!(said < 8 << 10, "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // And the stretches that are no request, of which bytes made for
+        // it hold as many: a byte that is none before each such frame.
+        let data = [&fa[..], &[&[0xff][..], &tiny[..]].concat().repeat(MANY)[..]].concat();
+        let read = read_through(&data);
+        assert_eq!((read.frames.len(), read.damaged.len(), read.reaches), (1 + MANY, MANY, false));
+        let (dir, path) = file_of("said-to-a-size", &[&data]);
+        let read = read_back(&path, shape, &going_on(&path)).unwrap();
+        let damage = read.damage.as_ref().expect("damage");
+        assert_eq!(damage.what.iter().filter(|said| said.starts_with("the 1 bytes from byte ") && said.contains("are no whole request, and a whole request lies after them")).count(), 8);
+        let more = format!("{} stretches of bytes more, from byte {} on and {} bytes of the file together, are no whole request, each with a whole request after it", MANY - 8, fa.len() + 8 * 11, MANY - 8);
+        assert!(damage.what.contains(&more), "{:?}", &damage.what[..damage.what.len().min(12)]);
+        assert_eq!((each(&damage.what), damage.what.len(), damage.bytes), (8, 8 + 1 + 8 + 1, (MANY * 11) as u64));
+        let said = damage.said(&dir).len();
+        assert!(said < 8 << 10, "{said}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

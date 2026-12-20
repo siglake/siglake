@@ -83,13 +83,20 @@ pub fn inflate_back(encoding: Encoding, body: Bytes, limit: usize) -> Result<Byt
 
 /// [`inflate_back`], which adds to `made` the bytes it made of the body in
 /// the asking, whatever came of it: what a body holds decompressed where
-/// it reads back; what it says it holds where it says so, is within
-/// `limit` and does not decompress, which is as far as it was decompressed
-/// at the most; and what a zstd frame that says nothing of its size was
+/// it reads back; and what a zstd frame that says nothing of its size was
 /// decompressed to before it broke off or passed `limit`, which is no
 /// further than a byte past `limit`. Nothing where the body is refused by
 /// what it says of itself, before any of it is decompressed. An identity
 /// body is its own length, where it is within `limit`.
+///
+/// One count is of what the body says and not of what was made: a body
+/// that says what it holds, within `limit`, and does not decompress adds
+/// what it says. That is as far as it was decompressed at the most, and
+/// it may be much more than was made, since a frame that breaks does not
+/// say how far it got: the beginning of a zstd frame that says 1 GiB,
+/// with nothing behind it, adds 1 GiB, and nothing was made of it. (The
+/// room for a gzip member is filled before it is decompressed into; a
+/// zstd frame's is asked for and touched as far as the frame goes.)
 pub fn inflate_back_made(encoding: Encoding, body: Bytes, limit: usize, made: &mut usize) -> Result<Bytes, InflateError> {
     match encoding {
         Encoding::Identity => {
