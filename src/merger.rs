@@ -682,7 +682,11 @@ impl Merger {
         // waits and nothing is owed: its other commits went to another
         // writer, or what has come since has them planned otherwise or
         // not at all. Where the table is also planned as one gone quiet,
-        // what that plan would take is still owed.
+        // what that plan would take is still owed: forgotten here it was
+        // begun as new by every quiet plan, with no wait to speak of and
+        // its failures never counted on. Looking costs a second plan of
+        // the writer's commits, at each plan for as long as an entry is
+        // kept this way.
         let passed = |after: &HashMap<String, Failed>, wanted: &HashSet<String>, busy: &HashSet<String>| {
             after.iter().any(|(path, failed)| failed.not_before <= now && !wanted.contains(path) && !busy.contains(path))
         };

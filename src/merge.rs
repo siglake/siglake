@@ -5062,6 +5062,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A merge that only a table gone quiet makes, of commits its policy
+    /// would have wait, is the same merge again each time it fails. The
+    /// plans in between, of the table as one where rows arrive, take none
+    /// of its commits; what is remembered of it they keep all the same,
+    /// since the quiet table's plan still takes them. So it waits longer
+    /// each time and its failures are counted on. Forgotten by those
+    /// plans, it was begun as new for as long as the table was quiet,
+    /// every half second, and never said to be past mending by a wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_merge_of_a_quiet_table_that_fails_is_the_same_merge_again() {
+        use crate::merger::{MergeConfig, Merger};
+        let dir = std::env::temp_dir().join(format!("siglake-quiet-fails-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Three commits of one small file each, and none of the files is
+        // there: while rows arrive they wait for more, and the merge a
+        // quiet table makes of them fails.
+        for commit in 0..3i64 {
+            let file = DataFile { path: store.url_for(&format!("data/gone-{commit}.parquet")), size: 4096, rows: 1000, min_ts_ns: commit * 1_000_000_000, max_ts_ns: commit * 1_000_000_000 + 999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 100_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: Some(std::time::Duration::from_secs(30)), runtime: tokio::runtime::Handle::current(), fold: None };
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, Arc::new(crate::metrics::Metrics::default()), None);
+        merger.plan(&mut table).await;
+        assert!(merger.idle());
+        for failures in 1..=4u32 {
+            assert_eq!(merger.plan_quiet(&mut table).await, Some(true), "before failure {failures}");
+            merger.drain_all(&mut table).await;
+            assert_eq!(merger.failing(), vec![(failures, failures)]);
+            // Its wait over, a plan that takes none of its commits keeps
+            // what is remembered of it.
+            tokio::time::sleep(merger.waits() + std::time::Duration::from_millis(5)).await;
+            merger.plan(&mut table).await;
+            assert!(merger.idle(), "commits that wait for more were made a merge of");
+            assert_eq!(merger.failing(), vec![(failures, failures)], "a plan that takes none of its commits forgot the merge");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Merged files of days long past are put together into larger ones in
     /// the order of their rows' times, the newest day's are left as they
     /// are, late rows stay apart, and a file so made is not taken again.
