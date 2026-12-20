@@ -838,12 +838,13 @@ async fn compact_table(
             _ = sigterm.recv() => break,
         }
     }
-    // The merges of fresh commits under way are finished. One of old files
-    // is ended where it is, and what it was sending given up in the store:
-    // a file it had stored whole is cleared with the other files no version
-    // names.
-    merger.drain(&mut table).await;
-    merger.end(&mut table).await;
+    // The compactor is stopping and begins nothing more. The merges of
+    // fresh commits under way are finished. One of old files is ended
+    // where it is, and what it was sending given up in the store: a file
+    // it had stored whole is cleared with the other files no version
+    // names. A merge that fails now is not tried again, and the log says
+    // so; what is read below names it as owed.
+    merger.stop(&mut table).await;
     // What the table is owed as this goes, read while there is a merger to
     // say it: its figures leave the process's counts with it.
     let (waiting_after, owed): (u64, Vec<serde_json::Value>) = (merger.waiting_after(), merger.owed().iter().map(Owed::said).collect());
