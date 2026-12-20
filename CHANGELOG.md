@@ -363,6 +363,105 @@
   two of the 32 streams between them, and were read one after another,
   each after a wait for the room the scans share.
 
+- **The latest few rows the indexes chose are found by reading their times
+  first.** A question that keeps the few rows with the latest times, or the
+  earliest, was planned from what the footers say: a row group or a page
+  whose times stop short of a time that enough rows reach is left out. The
+  rows of a row group are in the order of other columns, so a page's times
+  span most of its row group's and the row groups written together span one
+  another's, and the footers left a common word's hundred latest rows of ten
+  billion 151 to 193 row groups, three or four of which held them. Where
+  the indexes answer all that is asked of a row, the reader now reads the
+  times of the rows chosen in the four row groups that end latest as it
+  plans the question, that column and no other, and the time the last of
+  the rows kept has among them is a bound no footer gives: what stops short
+  of it is left out, what goes past it is read for its times in its turn,
+  and the scan is given the rows past the bound and, of the rows at it, as
+  many as the sort still wants, a stream for each row group that holds one
+  up to `--scan-partitions`. Rows at the bound are ties under a sort by the
+  table's time, and any of them will do. Under a sort by `timestamp_ns` they
+  are not, the table's time counting microseconds: the scan is given every
+  one that was read, and the row groups that reach the bound and go no
+  further unread, and tells them apart itself.
+
+  On a machine of sixteen processors, each asked again of a reader that
+  keeps nothing of the data and each with the same rows, of three tables of
+  ten billion rows of logs: the hundred latest rows that hold a common word
+  took 0.33 to 0.34 s and take 0.27 to 0.28 (138 to 148 MiB read in 89 to
+  92 requests, and 13 to 17 MiB in 39 to 42); in the last tenth of the
+  time, 0.40 to 0.42 s and 0.30 to 0.33 (138 to 148 MiB, and 8 to 12);
+  those a prefix chooses 0.32 to 0.35 s and 0.26 to 0.27 (138 to 147 MiB,
+  and 10 to 15); those that hold any of three words 0.47 s and 0.37 to 0.39
+  (153 to 156 MiB, and 14 to 18); those that hold a phrase 0.34 to 0.35 s
+  and 0.32 to 0.34 (160 to 162 MiB, and 26 to 30); and those of one service
+  of many 0.32 to 0.33 s and 0.29 to 0.32 (17 MiB in 223 to 228 requests,
+  and 4 to 5 MiB in 65 to 75). Asked for the first time of a reader just
+  started, the common word's took 0.50 to 0.56 s and take 0.42 to 0.49. Of
+  a reader that keeps the data, asked again, the six took 9 to 89 ms and
+  take 7 to 68. The thousand latest that hold the common word took 0.35 s
+  and take 0.34 (168 MiB read, and 37), and the hundred thousand latest
+  1.38 s and 0.43 (1,220 MiB, and 94).
+
+  Reading the times is a round of requests before the scan's own, and as
+  many more as it takes to read the row groups that go past the time the
+  first give, as many of them a round as the scan has streams
+  (`--scan-partitions`), each round moving the bound: one round, and at the
+  most one more for each such lot of the row groups the footers left. A row
+  group that reaches the bound and goes no further is not read for its
+  times. Of each row group read, planning holds the times of no more rows
+  than the sort keeps. It is taken for
+  a scan left more than 48 row groups, which reads them one after another on
+  its streams and has rounds of its own for the times to save. A scan of
+  fewer asks for all its row groups at once, and the times save it bytes and
+  no round. Of a billion rows the footers leave the common word's latest rows
+  24 row groups of 134 MiB: with the times read first the hundred latest took
+  205 ms where they took 235, and read 19 MiB, but the thousand latest took
+  286 ms where they took 230, two rounds of times before a scan of 34 MiB
+  (with the data kept, 32 ms where they took 45, and 44 where they took 45).
+  So a scan of few row groups is left as it is planned, unless the reader is
+  told from how many MiB of the pages its rows lie in the times are read
+  first for it (`--read-times-from-mib`; 0 reads them for every such
+  question), which is for a reader whose bytes cost it more than a round
+  does. No times are read where the rows kept lie in more than sixteen of the
+  row groups that end latest, as a rare word's do, nor for a sort that keeps
+  as many rows as were chosen. `--no-read-times` plans every such question as
+  before, and so do `--no-row-group-times` and `--no-page-times`: a reader
+  told to read every row group the footers' files hold, or every chosen row
+  of the row groups that reach, reads no times first.
+
+  The reading is the question's own: it waits for the room the scans read
+  in and at the store's pace as that question's, taking its turns there
+  with the other questions' reads as the question's scans do, and its bytes
+  are in the question's `read_bytes`. It is counted with the question's
+  reads (`row_groups_read_for_times` and `rows_read_for_times` beside
+  `row_groups_to_read` in an answer's `stats`; the bytes of the times are
+  no part of `bytes_to_read`, which is of the scans the plan keeps), is
+  kept as a scan's reads are, and ends with the question when its time is
+  over or its asker goes. What planning holds of the times is counted to
+  what the question holds (`--questions-memory-mib`): before a round what
+  its row groups may hold while they are read, twice the rows kept of each
+  at the most, and after it the rows held, 16 bytes a row.
+  A read of the times that fails fails the question, as a read of its rows
+  does. The first question of a table whose writer has committed since its
+  file list was written is planned again at the newer version, as before,
+  and its times are read again for that plan. So are those of a long
+  question whose plan is made again for the long questions' streams
+  (`--long-partitions`, `--long-scan-partitions`): the second reading is of
+  no more row groups a round than those streams, and both are counted to
+  the question.
+  A plan that is asked for and not run reads no row, as before, and so no
+  times: `POST /api/v1/explain` and `EXPLAIN` give the plan the footers
+  leave, with a line that says which times are read first when the question
+  is run (`TimesReadExec: not read for a plan`), and `EXPLAIN ANALYZE`, which
+  runs it, the plan it ran by and what was read
+  (`TimesReadExec: read when planned`).
+
+  A question with something to ask of each row that no index answers and a
+  sort by the time and then by something else are planned as they were. The
+  row groups a range of time ends within are not read for their times: the
+  scan checks each of their rows against the range, as before, in those of
+  them that reach the time the others' rows give.
+
 - **A merged file's sources come to 128 GiB of stored bytes at the most.**
   The targets of a merge are in rows (`--merge-target-rows`,
   `--merge-old-target-rows`), and rows are of any length: of spans that

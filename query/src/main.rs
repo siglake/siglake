@@ -156,13 +156,28 @@ struct Common {
     #[arg(long)]
     no_newest_first: bool,
     /// For such a query, read every row group of the files that can hold
-    /// its rows, and not only the row groups whose times reach them.
+    /// its rows, and not only the row groups whose times reach them. No
+    /// times are then read first to find its rows (--no-read-times).
     #[arg(long)]
     no_row_group_times: bool,
     /// For such a query, read every chosen row of the row groups whose
-    /// times reach its rows, and not only the pages whose times do.
+    /// times reach its rows, and not only the pages whose times do. No
+    /// times are then read first to find its rows (--no-read-times).
     #[arg(long)]
     no_page_times: bool,
+    /// For such a query, read every chosen row of the pages whose times
+    /// reach its rows, and do not first read the times of the row groups
+    /// that end latest to find which rows those are.
+    #[arg(long)]
+    no_read_times: bool,
+    /// The times are read first for a scan left more than 48 row groups,
+    /// which reads them one after another on its streams. Read them for a
+    /// scan of fewer as well, where it would otherwise fetch this many MiB:
+    /// that is a round of requests before a scan that asks for all its row
+    /// groups at once, and pays where bytes cost more than a round does.
+    /// 0: for every such query.
+    #[arg(long, value_name = "MIB")]
+    read_times_from_mib: Option<u64>,
     /// Read each table for the first time from its version hint, two
     /// rounds of requests, even when its writer keeps the newest file list
     /// under a fixed name, which is one.
@@ -534,6 +549,8 @@ fn engine(common: &Common) -> Result<(Engine, usize)> {
         newest_first: !common.no_newest_first,
         row_group_times: !common.no_row_group_times,
         page_times: !common.no_page_times,
+        read_times: !common.no_read_times,
+        read_times_from_bytes: common.read_times_from_mib.map_or(u64::MAX, |mib| mib.saturating_mul(1 << 20)),
         first_list: !common.no_first_list,
         footers_ahead: !common.no_footers_ahead,
         minute_ranges: !common.no_minute_ranges,

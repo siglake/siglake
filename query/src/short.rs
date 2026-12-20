@@ -541,6 +541,12 @@ pub(crate) mod tests {
         made_as(dir, name, TableOptions { shape, ..TableOptions::default() }).await
     }
 
+    /// A table of log records whose index holds the values of its fields
+    /// beside the words of its text: the service's name is one.
+    pub(crate) async fn made_with_fields(dir: &std::path::Path, name: &str) -> (String, Store, Table) {
+        made_as(dir, name, TableOptions { fields: true, ..TableOptions::default() }).await
+    }
+
     /// A table as `options` say, new in `dir`.
     pub(crate) async fn made_as(dir: &std::path::Path, name: &str, options: TableOptions) -> (String, Store, Table) {
         let location = format!("file://{}", dir.join(name).display());

@@ -971,6 +971,13 @@ impl ScanRoom {
         self.free.try_update(SeqCst, SeqCst, |free| free.checked_sub(u64::from(pieces))).is_ok()
     }
 
+    /// For a test: all the room there is, held until what is returned is
+    /// let go, as a question of its own holds it.
+    #[cfg(test)]
+    pub(crate) async fn all(self: &Arc<Self>) -> impl Send + 'static {
+        self.take(u64::MAX, &Arc::default()).await
+    }
+
     /// Wait for room for `bytes` and take it, for a row group of the
     /// question whose share of the room `share` is. What needs more than
     /// all the room there is takes all of it, and is read alone.
@@ -1122,6 +1129,42 @@ pub fn held_reading(footer: &ParquetMetaData, row_group: usize, chosen: Option<u
         held += fetched + page + a_row * read.min(BATCHES_HELD * BATCH_ROWS);
     }
     held
+}
+
+/// The bytes a scan fetches of row group `row_group` of a file with
+/// `footer` to read the rows `access` says, of the columns named in
+/// `columns` (every column when there is no list), before anything it
+/// reads lets it pass a page by: of each column the pages that hold a row
+/// read, with what the column keeps before its pages of rows, where the
+/// footer says where the pages are, and all of the column where it does
+/// not or every row is read. [`held_reading`] reckons what is held at once
+/// from how many rows are read; this is told from which they are, since
+/// rows that lie together are in a page or two of a column and as many
+/// that lie apart are in all its pages.
+pub fn fetched_reading(footer: &ParquetMetaData, row_group: usize, access: &RowGroupAccess, columns: Option<&HashSet<String>>) -> u64 {
+    let Some(group) = footer.row_groups().get(row_group) else { return 0 };
+    let chosen = match access {
+        RowGroupAccess::Skip => return 0,
+        RowGroupAccess::Scan => None,
+        RowGroupAccess::Selection(chosen) => Some(chosen),
+    };
+    let pages = footer.page_index_for_row_group(row_group);
+    let mut fetched = 0u64;
+    for (leaf, column) in group.columns().iter().enumerate() {
+        if columns.is_some_and(|columns| !column.column_path().parts().first().is_some_and(|root| columns.contains(root))) {
+            continue;
+        }
+        let stored = column.compressed_size().max(0) as u64;
+        fetched += match (chosen, pages.page_locations(leaf)) {
+            (Some(chosen), Some(pages)) => {
+                let held: u64 = chosen.scan_ranges(pages).iter().map(|page| (page.end - page.start) as u64).sum();
+                let all: u64 = pages.iter().map(|page| page.compressed_page_size.max(0) as u64).sum();
+                if held == 0 { 0 } else { held + stored.saturating_sub(all) }
+            }
+            _ => stored,
+        };
+    }
+    fetched
 }
 
 #[derive(Debug)]
@@ -2108,6 +2151,26 @@ mod tests {
         assert_eq!(held_reading(&footer, 1, Some(100), Some(&named(&["body"]))), stored + plain / 5 + (plain / 250).max(ROW_LEAST) * 100);
         // A row group the file has not: nothing.
         assert_eq!(held_reading(&footer, 4, None, None), 0);
+        // What a scan fetches: of every row, every column's bytes, or the named columns'.
+        let all: u64 = group.columns().iter().map(|column| column.compressed_size() as u64).sum();
+        let (every, text) = (RowGroupAccess::Scan, named(&["body"]));
+        assert_eq!(fetched_reading(&footer, 1, &every, None), all);
+        assert_eq!(fetched_reading(&footer, 1, &every, Some(&text)), stored);
+        assert_eq!(fetched_reading(&footer, 1, &every, Some(&text)) + fetched_reading(&footer, 1, &every, Some(&named(&["at", "name", "id", "attrs"]))), all);
+        // Of rows chosen, the pages that hold one, and what the column keeps before its five pages
+        // of fifty rows: two rows of the second page, a row of the first and one of the last, a row
+        // of each page, and none.
+        let pages: Vec<u64> = footer.page_index_for_row_group(1).page_locations(2).unwrap().iter().map(|page| page.compressed_page_size as u64).collect();
+        let before = stored - pages.iter().sum::<u64>();
+        let chosen = |rows: Vec<RowSelector>| RowGroupAccess::Selection(RowSelection::from(rows));
+        let (skip, select) = (RowSelector::skip, RowSelector::select);
+        assert_eq!(pages.len(), 5);
+        assert_eq!(fetched_reading(&footer, 1, &chosen(vec![skip(60), select(2), skip(188)]), Some(&text)), before + pages[1]);
+        assert_eq!(fetched_reading(&footer, 1, &chosen(vec![select(1), skip(248), select(1)]), Some(&text)), before + pages[0] + pages[4]);
+        assert_eq!(fetched_reading(&footer, 1, &chosen(vec![select(1), skip(49), select(1), skip(49), select(1), skip(49), select(1), skip(49), select(1), skip(49)]), Some(&text)), stored);
+        assert_eq!(fetched_reading(&footer, 1, &chosen(vec![skip(250)]), Some(&text)), 0);
+        assert_eq!(fetched_reading(&footer, 1, &RowGroupAccess::Skip, None), 0);
+        assert_eq!((fetched_reading(&footer, 1, &every, Some(&named(&["not_there"]))), fetched_reading(&footer, 4, &every, None)), (0, 0));
     }
 
     #[tokio::test]

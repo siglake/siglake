@@ -566,6 +566,9 @@ fn hands_rows_on(node: &Arc<dyn ExecutionPlan>) -> bool {
         // Around a join, and under it: they end its turns ([`crate::paced`]).
         || node.is::<crate::paced::PacedExec>()
         || node.is::<crate::paced::TurnExec>()
+        // Over a scan of rows found by reading their times, which a part
+        // finds among its own: what the plan says of it ([`crate::bound`]).
+        || node.is::<crate::bound::TimesReadExec>()
 }
 
 /// Whether `plan` reads nothing of a table: its rows are given in the

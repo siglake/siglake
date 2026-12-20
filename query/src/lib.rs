@@ -12,6 +12,7 @@
 // macro takes within the default limit.
 #![recursion_limit = "256"]
 
+pub mod bound;
 pub mod counts;
 pub mod forms;
 pub mod held;
@@ -136,6 +137,17 @@ pub struct Options {
     pub row_group_times: bool,
     /// And of those row groups only the pages whose times reach them.
     pub page_times: bool,
+    /// And of those pages only the rows that are kept, found by reading
+    /// the times of the row groups that end latest when the query is
+    /// planned. Only with the two above: a reader that is to read every
+    /// row group, or every chosen row of those whose times reach, reads no
+    /// times first.
+    pub read_times: bool,
+    /// They are read so for a scan left more than 48 row groups; for one
+    /// of fewer, only where it would otherwise fetch this many bytes, which
+    /// as a reader is started is never
+    /// ([`provider::ScanOptions::read_times_from`]).
+    pub read_times_from_bytes: u64,
     /// Read a table for the first time from the file list its writer keeps
     /// under a fixed name, in one round of requests.
     pub first_list: bool,
@@ -223,7 +235,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
+        Options { region: "us-west-2".into(), scan_partitions: 128, lookups: 256, index_tail_bytes: 48 << 10, footer_hint_bytes: 64 << 10, target_partitions: std::thread::available_parallelism().map_or(8, |n| n.get()), second_request_ms: 60, second_request_share: 5, second_request_percent: 90, store_retries: 6, io_threads: 0, questions_memory_bytes: 0, scans_memory_bytes: 0, memory_high_bytes: 0, memory_full_bytes: 0, predicate_cache_bytes: Some(0), addresses_kept_ms: 5000, idle_connections: 1024, ranges_at_once: 64, gets_at_once: 1024, file_list: true, newest_first: true, row_group_times: true, page_times: true, first_list: true, footers_ahead: true, minute_ranges: true, minute_counts: true, severity_index: true, block_characters: true, own_terms: true, term_packs: true, tallies: true, index_tails: true, dictionary_cache_bytes: 256 << 20, storage_cache_bytes: 1500 << 20, storage_cache_range_bytes: 1 << 20, keep_data: true, metadata_cache_bytes: 500 << 20, column_index: true, index_runs: false, index_first: None, index_first_past_bytes: 256 << 20, traces_tables: Vec::new(), metrics_tables: Vec::new(), whole_footers: false, short_copies: true, store_bytes_a_second: 1200 << 20, read_times: true, read_times_from_bytes: u64::MAX, store_burst_bytes: 16 << 20, lanes: lanes::Settings::default() }
     }
 }
 
@@ -276,6 +288,25 @@ impl Within {
     fn of_every_workspace(&self) -> bool {
         self.workspaces.as_deref().is_none_or(|may| may.iter().any(|workspace| workspace == "*"))
     }
+}
+
+/// The plan of `frame`'s question. One that is not `run`, a plan that was
+/// asked for, reads no row, and neither does the plan `EXPLAIN` gives of a
+/// question when the two words are asked as a question: the session that
+/// makes it says so to the tables ([`bound::NotRun`]), which then read no
+/// times to make it. `EXPLAIN ANALYZE` runs the question.
+async fn plan_of(frame: datafusion::dataframe::DataFrame, run: bool) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    let (mut state, plan) = frame.into_parts();
+    plan_in(&mut state, &plan, run).await
+}
+
+/// [`plan_of`], for a question taken apart: the plan of `plan` made in
+/// `state`, which is told where the plan is not run.
+async fn plan_in(state: &mut datafusion::execution::session_state::SessionState, plan: &datafusion::logical_expr::LogicalPlan, run: bool) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+    if !run || matches!(plan, datafusion::logical_expr::LogicalPlan::Explain(_)) {
+        state.config_mut().set_extension(Arc::new(bound::NotRun));
+    }
+    state.create_physical_plan(plan).await
 }
 
 /// Why a reader does not start with a table named `<workspace>.<table>`.
@@ -986,7 +1017,7 @@ impl Maker {
                 footers.keeping_slices(slices.clone()).keeping_ranges_up_to(options.storage_cache_range_bytes)
             }),
             Arc::new(pack::Packs::new().keeping_slices(slices.clone())),
-            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
+            ScanOptions { room: self.room.clone(), predicate_cache: options.predicate_cache_bytes, term_packs: options.term_packs && options.own_terms, tallies: options.tallies, index_tails: options.index_tails, partitions: options.scan_partitions, lookups: options.lookups, file_list: options.file_list, severity: options.severity_index, row_group_times: options.row_group_times, page_times: options.page_times, read_times: options.read_times, read_times_from: options.read_times_from_bytes, first_list: options.first_list, footers_ahead: options.footers_ahead, minute_ranges: options.minute_ranges },
         ));
         Ok(table)
     }
@@ -1069,7 +1100,7 @@ impl Engine {
                 true => state.with_physical_optimizer_rule(Arc::new(short::ByKey)),
                 false => state,
             };
-            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
+            let state = state.with_physical_optimizer_rule(Arc::new(soon::KeptSoon)).with_physical_optimizer_rule(Arc::new(bound::SaidOfTheTimes)).with_physical_optimizer_rule(Arc::new(paced::PacedJoins)).build();
             SessionContext::new_with_state(state)
         };
         for function in udf::all() {
@@ -1357,6 +1388,8 @@ impl Engine {
                     "bytes_to_read": work.bytes_to_read.load(Relaxed),
                     "bytes_to_read_at_most": work.bytes_to_read_at_most.load(Relaxed),
                     "row_groups_out_of_reach": work.row_groups_out_of_reach.load(Relaxed),
+                    "row_groups_read_for_times": work.row_groups_read_for_times.load(Relaxed),
+                    "rows_read_for_times": work.rows_read_for_times.load(Relaxed),
                     "row_groups_out_of_range": work.row_groups_out_of_range.load(Relaxed),
                     "row_groups_in_range": work.row_groups_in_range.load(Relaxed),
                     "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
@@ -1748,7 +1781,7 @@ impl Engine {
         // What the plan's steps hold is counted to the question.
         let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
         question.planned_again();
-        let plan = lanes::QUESTION.scope(question.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
+        let plan = lanes::QUESTION.scope(question.clone(), plan_of(frame, true)).await.map_err(Unanswered::of)?;
         // A question that became long while its plan was made, by what the
         // indexes read for it, keeps the plan it has.
         let Some(why) = self.lanes.class(question, lanes::Shape::of(&plan)) else { return Ok((plan, task)) };
@@ -1763,7 +1796,12 @@ impl Engine {
         // tables: what is said of this question's plan is counted from
         // here, and so said once ([`Engine::stats`]).
         question.planned_again_from(self.totals());
-        let plan = lanes::QUESTION.scope(question.clone(), state.create_physical_plan(&logical)).await.map_err(Unanswered::of)?;
+        // Where rows' times were read to make the first plan ([`bound`]),
+        // they are read again to make this one: the tables keep nothing of
+        // a plan between two makings of it, as they keep nothing of what
+        // the indexes were asked. Both readings are the question's, at the
+        // scans' room and at the store's pace, and are counted to it whole.
+        let plan = lanes::QUESTION.scope(question.clone(), plan_in(&mut state, &logical, true)).await.map_err(Unanswered::of)?;
         Ok((plan, Arc::new(datafusion::execution::TaskContext::from(&state).with_runtime(mine.env()))))
     }
 
@@ -1835,7 +1873,7 @@ impl Engine {
         // were made ([`parquet_io::RoomShare::plans`]): nothing of a question
         // planned at the same instant is in it, whoever asked that one.
         let question = self.lanes.plan_only();
-        let plan = parquet_io::PLANNED_FOR.scope(question.share().clone(), lanes::QUESTION.scope(question.clone(), frame.create_physical_plan())).await.map_err(Unanswered::of)?;
+        let plan = parquet_io::PLANNED_FOR.scope(question.share().clone(), lanes::QUESTION.scope(question.clone(), plan_of(frame, false))).await.map_err(Unanswered::of)?;
         let [files, row_groups, rows, bytes, most] = question.planned();
         let mut text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         text.push_str(&format!("planned: {files} files, {row_groups} row groups, {rows} rows, {bytes} to {most} bytes\n"));
@@ -1850,6 +1888,21 @@ impl Engine {
             };
             text.push_str(&format!("kind: {kind}\n"));
         }
+        Ok(text)
+    }
+
+    /// For a test: the plan `sql` is run by. It is not the plan
+    /// [`Engine::explained`] gives where rows' times are read to make it
+    /// ([`bound`]), and is read for as a question's own is: its making is a
+    /// question's that takes no place among the long ones, and the reads
+    /// it makes are that question's.
+    #[cfg(test)]
+    pub(crate) async fn plan_run(&self, sql: &str) -> Result<String> {
+        self.load_named(sql).await?;
+        let frame = self.asked(sql, None).await?;
+        let question = self.lanes.plan_only();
+        let plan = parquet_io::PLANNED_FOR.scope(question.share().clone(), lanes::QUESTION.scope(question.clone(), plan_of(frame, true))).await?;
+        let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         Ok(text)
     }
 
@@ -2241,7 +2294,7 @@ impl Engine {
         // other questions' with it.
         let alone = *whole && self.tables().len() == 1;
         for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 5]))) {
-            for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
+            for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_read_for_times", "rows_read_for_times", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
                     Some(nth) => json!(own[nth]),
                     None if OF_THE_PLAN.contains(&key) => of_the_plan(&["tables", name, key]),

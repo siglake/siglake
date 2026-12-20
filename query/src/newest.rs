@@ -148,7 +148,7 @@ impl NewestFirst {
         if !kept.iter().all(|part| bounds.contains(part)) || !bounds.iter().all(|bound| kept.contains(bound)) {
             return Ok(None);
         }
-        let newest = Newest { rows: rows as u64, latest: !key.asc };
+        let newest = Newest { rows: rows as u64, latest: !key.asc, finer: column.name == col::TIMESTAMP_NS };
         let source = provider_as_source(Arc::new(NewestRows { table: table.clone(), newest }));
         let mut input = LogicalPlan::TableScan(TableScan { source, ..scan.clone() });
         if let Some(filter) = checked {
@@ -299,7 +299,7 @@ mod tests {
             let provider = source_as_provider(&scan.source).unwrap();
             Some(provider.downcast_ref::<NewestRows>().expect("a scan told what the sort keeps").newest)
         };
-        let latest = Some(Newest { rows: 5, latest: true });
+        let latest = Some(Newest { rows: 5, latest: true, finer: true });
 
         // Seen through: the filter is the scan's bounds, one or both, in either order. And nothing is kept
         // over a scan for a bound it answers exactly, alone or beside one it does not.

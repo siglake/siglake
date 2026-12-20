@@ -168,15 +168,17 @@ fn key_below(node: &Arc<dyn ExecutionPlan>, key: Option<usize>) -> Option<Option
 
 /// A scan that [`settled`] reads in the order of its row groups' times: the
 /// streams it was planned with, its row groups, how many rows it says it
-/// gives at the most, where it says, and whether its rows are read for
-/// something asked of them that is not their time: a comparison the scan
-/// checks, or a filter over it.
+/// gives at the most, where it says, whether its rows are read for
+/// something asked of them that is not their time (a comparison the scan
+/// checks, or a filter over it), and whether its rows were found by
+/// reading their times when the question was planned ([`crate::bound`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ByTime {
     streams: usize,
     row_groups: usize,
     rows: Option<usize>,
     checked: bool,
+    found: bool,
 }
 
 /// The scans by time under `node`, in the order [`soon`] comes to them. A
@@ -189,7 +191,7 @@ fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bo
             if read_by_time(source, key, config) {
                 let rows = config.statistics().num_rows.get_value().copied();
                 let row_groups = config.file_groups.iter().map(FileGroup::len).sum();
-                found.push(ByTime { streams: config.file_groups.len(), row_groups, rows, checked: filtered || asks_of_rows(source) });
+                found.push(ByTime { streams: config.file_groups.len(), row_groups, rows, checked: filtered || asks_of_rows(source), found: crate::bound::times_read(scan).is_some() });
             }
         }
         return;
@@ -481,8 +483,10 @@ fn of_a_time(comparison: &Arc<dyn PhysicalExpr>) -> Option<(&str, Operator, i128
 /// is how they come about.
 fn streams_for_a_few(scans: &[ByTime], kept: usize) -> Vec<usize> {
     let planned: Vec<usize> = scans.iter().map(|scan| scan.streams.max(1)).collect();
-    // The scans the few are for: those whose rows are not read to be checked.
-    let mut cut: Vec<usize> = (0..scans.len()).filter(|&scan| !scans[scan].checked).collect();
+    // The scans the few are for: those whose rows are not read to be checked, and were not found by
+    // reading their times, which leaves a scan no row group for nothing: each holds a row at or past
+    // the time the sort keeps from.
+    let mut cut: Vec<usize> = (0..scans.len()).filter(|&scan| !scans[scan].checked && !scans[scan].found).collect();
     let row_groups: usize = cut.iter().map(|&scan| scans[scan].row_groups).sum();
     let rows: Option<usize> = scans.iter().map(|scan| scan.rows).sum();
     if row_groups <= FEW_STREAMS + FEW_STREAMS / 2 || rows.is_some_and(|rows| rows <= kept) {
@@ -709,7 +713,7 @@ mod tests {
 
     /// A scan as the rule counts it, that says how many rows it gives.
     fn scan(streams: usize, row_groups: usize, rows: usize) -> ByTime {
-        ByTime { streams, row_groups, rows: Some(rows), checked: false }
+        ByTime { streams, row_groups, rows: Some(rows), checked: false, found: false }
     }
 
     #[test]
@@ -731,9 +735,17 @@ mod tests {
         assert_eq!(streams_for_a_few(&[scan(117, 117, 50_565)], 100_000), [117]);
         assert_eq!(streams_for_a_few(&[scan(117, 117, 50_565)], 50_565), [117]);
         assert_eq!(streams_for_a_few(&[scan(117, 117, 50_565)], 50_564), [32]);
+        // A scan of rows found by reading their times keeps the plan's streams, with a row more than is
+        // kept or many, and the few are for the scans beside it.
+        let found = |streams, row_groups, rows| ByTime { found: true, ..scan(streams, row_groups, rows) };
+        assert_eq!(streams_for_a_few(&[found(100, 100, 103)], 100), [100]);
+        assert_eq!(streams_for_a_few(&[found(128, 300, 5_000)], 100), [128]);
+        assert_eq!(streams_for_a_few(&[found(100, 100, 103), scan(128, 200, 1_000_000)], 100), [100, 32]);
+        assert_eq!(streams_for_a_few(&[scan(128, 204, 1_000_000), found(60, 60, 100), scan(128, 135, 1_000_000)], 100), [19, 60, 13]);
+        assert_eq!(streams_for_a_few(&[found(100, 100, 103), scan(40, 40, 1_000_000)], 100), [100, 40]);
         // A scan that does not say its rows may give any number of them.
-        assert_eq!(streams_for_a_few(&[ByTime { streams: 117, row_groups: 117, rows: None, checked: false }], usize::MAX), [32]);
-        assert_eq!(streams_for_a_few(&[scan(100, 100, 10), ByTime { streams: 100, row_groups: 100, rows: None, checked: false }], 1_000), [16, 16]);
+        assert_eq!(streams_for_a_few(&[ByTime { streams: 117, row_groups: 117, rows: None, checked: false, found: false }], usize::MAX), [32]);
+        assert_eq!(streams_for_a_few(&[scan(100, 100, 10), ByTime { streams: 100, row_groups: 100, rows: None, checked: false, found: false }], 1_000), [16, 16]);
 
         // Two scans of one sort, and three: 32 between them, by their row groups.
         assert_eq!(streams_for_a_few(&[scan(79, 79, 3_950), scan(2, 2, 100)], 5), [30, 2]);
@@ -789,11 +801,12 @@ mod tests {
         said.map(|groups| groups.split_once(" group").expect("how many groups").0.parse().expect("a count of groups")).collect()
     }
 
-    /// The plan of `sql` by a reader of the table at `at` with `options`.
+    /// The plan `sql` is run by, by a reader of the table at `at` with
+    /// `options`.
     async fn planned(at: &str, sql: &str, options: &Options) -> String {
         let engine = crate::Engine::with_catalog(&[("logs".to_string(), at.to_string())], options, None).unwrap();
         engine.run("select count(*) from logs").await.unwrap();
-        engine.explain(sql).await.unwrap()
+        engine.plan_run(sql).await.unwrap()
     }
 
     /// A file of 256 row groups, and a scan told to read it by as many
@@ -953,7 +966,8 @@ mod tests {
     /// a second key it names another column than the time. A hundred row
     /// groups that each span the same fifty seconds, so that none ends
     /// before the five latest rows of another and the table leaves none
-    /// out.
+    /// out; the reader does not read their times to find the rows, but
+    /// where it says.
     #[tokio::test(flavor = "multi_thread")]
     async fn rows_the_table_chose_are_read_by_32_streams_whatever_the_threads() {
         let dir = Scratch::new("unchecked");
@@ -961,7 +975,7 @@ mod tests {
         let rows = records_at(0, 5_000, "prompt", |row| 1_700_000_000_000_000_000 + (row % 50) as i64 * 1_000_000_000);
         put_as(&store, &mut table, "f0", &rows, Shape::Otel, true, &ParquetOptions { row_group_rows: 50, ..ParquetOptions::default() }).await;
         for threads in [1, 16, 40, 64] {
-            let options = Options { scan_partitions: 128, target_partitions: threads, ..Options::default() };
+            let options = Options { scan_partitions: 128, target_partitions: threads, read_times: false, ..Options::default() };
             for sql in ["select timestamp_ns from logs order by timestamp_ns desc limit 5", "select timestamp_ns from logs where word_terms(body, 'answered') order by timestamp_ns desc limit 5"] {
                 let plan = planned(&at, sql, &options).await;
                 assert_eq!(streams_of(&plan), [32], "{threads} threads, {sql}: {plan}");
@@ -970,7 +984,22 @@ mod tests {
             let plan = planned(&at, "select timestamp_ns from logs where length(body) > 0 order by timestamp_ns desc limit 5", &options).await;
             assert_eq!(streams_of(&plan), [100], "{threads} threads: {plan}");
         }
-        let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
+        // The reader as it is started reads the times of a scan left so many row groups when the
+        // question is planned: of four row groups, and then of the 96 that go past what those give.
+        // A hundred rows are at the time the fifth latest has, one in each row group. Under a sort by
+        // `timestamp_ns` they are the scan's to tell apart, the table's time counting microseconds:
+        // it is given all hundred, a stream for each. Under a sort by the table's time they are ties,
+        // and it is given five of them, each in a row group of its own.
+        let reads = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
+        let plan = planned(&at, "select timestamp_ns from logs order by timestamp_ns desc limit 5", &reads).await;
+        assert_eq!(streams_of(&plan), [100], "{plan}");
+        assert!(plan.contains("TimesReadExec: read when planned: the times of rows=5000 in row_groups=100, rounds=2; the scan reads the rows at or after 1700000049000000 us"), "{plan}");
+        let plan = planned(&at, "select timestamp from logs order by timestamp desc limit 5", &reads).await;
+        assert_eq!(streams_of(&plan), [5], "{plan}");
+        assert!(plan.contains("TimesReadExec: read when planned: the times of rows=5000 in row_groups=100, rounds=2; the scan reads the rows at or after 1700000049000000 us"), "{plan}");
+        let (found, _) = asked_with(&at, "logs", "select timestamp_ns from logs order by timestamp desc limit 5", &reads).await;
+        assert_eq!(column(&found, "timestamp_ns"), [1_700_000_000_000_000_000 + 49 * 1_000_000_000i64; 5]);
+        let options = Options { scan_partitions: 128, target_partitions: 16, read_times: false, ..Options::default() };
         // What is asked of the time, and is not that it be before a time or after it, is read for in every row: what
         // is left of it by a thousand, and the hour of its day.
         for check in ["timestamp_ns % 1000 = 0", "extract(hour from timestamp) < 24"] {
@@ -1626,7 +1655,7 @@ mod tests {
         use datafusion::logical_expr::{col as named, lit};
         let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
         let second = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
-        let latest = Some(crate::provider::Newest { rows: 5, latest: true });
+        let latest = Some(crate::provider::Newest { rows: 5, latest: true, finer: true });
         let dir = Scratch::new("bound-told");
         let at = eight_files(&dir.0).await;
         let engine = crate::Engine::with_catalog(&[("logs".to_string(), at)], &options, None).unwrap();
@@ -1684,6 +1713,14 @@ mod tests {
     /// read for their times: 121 row groups and 605 rows, where a reader
     /// that does not ask by the minute reads the 1,210 rows of those row
     /// groups.
+    ///
+    /// Those are a scan's of a reader told to read no times first. The 118
+    /// row groups wholly within the bound are more than a scan is left to
+    /// read one after another, so a reader as it is started reads the
+    /// times of their 590 rows as it plans ([`crate::bound`]): the five
+    /// latest are in one row group, and the scan is given those five
+    /// beside the three row groups of the bound's minute, 4 row groups and
+    /// 20 rows. The rows are the same.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_asked_by_its_minutes_under_a_bound_inside_a_microsecond_gives_the_same_rows() {
         const ROWS: usize = 1_600;
@@ -1698,15 +1735,23 @@ mod tests {
         let (at, store, mut table) = made_as(&dir.0, "logs", TableOptions { fields: true, minutes: true, ..TableOptions::default() }).await;
         put_as(&store, &mut table, "f0", &records_at(0, ROWS, "prompt", time), Shape::Otel, true, &ParquetOptions { row_group_rows: 10, ..ParquetOptions::default() }).await;
         let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
+        // The same reader told to read no times first: what asking by the minute leaves a scan by itself.
+        let unread = Options { read_times: false, ..options.clone() };
         let counts = ["files_by_minute", "files_to_read", "row_groups_to_read", "rows_to_read", "rows_from_index", "row_groups_out_of_range"];
+        let times_read = ["row_groups_read_for_times", "rows_read_for_times"];
         let sql = |bound: i64| format!("select timestamp_ns from logs where timestamp_ns < {bound} order by timestamp_ns desc limit 5");
 
         // Between the two rows of the one microsecond.
         let between = second(1_200) + 500;
         let wanted: Vec<i64> = [1_200, 1_198, 1_196, 1_194, 1_192].map(time).to_vec();
-        let (found, took) = asked_with(&at, "logs", &sql(between), &options).await;
+        let (found, took) = asked_with(&at, "logs", &sql(between), &unread).await;
         assert_eq!(column(&found, "timestamp_ns"), wanted, "{took}");
         assert_eq!(counts.map(|count| took[count].as_u64()), [Some(1), Some(2), Some(121), Some(605), Some(620), Some(3)], "{took}");
+        assert_eq!(times_read.map(|count| took[count].as_u64()), [None, None], "{took}");
+        let (found, took) = asked_with(&at, "logs", &sql(between), &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), wanted, "{took}");
+        assert_eq!(counts.map(|count| took[count].as_u64()), [Some(1), Some(2), Some(4), Some(20), Some(620), Some(3)], "{took}");
+        assert_eq!(times_read.map(|count| took[count].as_u64()), [Some(118), Some(590)], "{took}");
         let (found, _) = asked_with(&at, "logs", &format!("select count(*) as n from logs where timestamp_ns < {between}"), &options).await;
         assert_eq!(column(&found, "n"), [601]);
         // The same rows by a reader that asks no file by its minutes.
@@ -1717,12 +1762,15 @@ mod tests {
 
         // Where no row lies between the two numbers, as the twin at the microsecond's end is asked.
         let (inside, twin) = (second(1_400) + 1_500, second(1_400) + 2_000);
-        let (found, took) = asked_with(&at, "logs", &sql(inside), &options).await;
-        let (twin_found, twin_took) = asked_with(&at, "logs", &sql(twin), &options).await;
-        assert_eq!(column(&found, "timestamp_ns"), [1_400, 1_398, 1_396, 1_394, 1_392].map(time), "{took}");
-        assert_eq!(found, twin_found);
-        for took in [&took, &twin_took] {
-            assert_eq!(counts.map(|count| took[count].as_u64()), [Some(1), Some(2), Some(141), Some(705), Some(710), Some(1)], "{took}");
+        for (reader, to_read, read) in [(&unread, [Some(141), Some(705)], [None, None]), (&options, [Some(6), Some(30)], [Some(136), Some(680)])] {
+            let (found, took) = asked_with(&at, "logs", &sql(inside), reader).await;
+            let (twin_found, twin_took) = asked_with(&at, "logs", &sql(twin), reader).await;
+            assert_eq!(column(&found, "timestamp_ns"), [1_400, 1_398, 1_396, 1_394, 1_392].map(time), "{took}");
+            assert_eq!(found, twin_found);
+            for took in [&took, &twin_took] {
+                assert_eq!(counts.map(|count| took[count].as_u64()), [Some(1), Some(2), to_read[0], to_read[1], Some(710), Some(1)], "{took}");
+                assert_eq!(times_read.map(|count| took[count].as_u64()), read, "{took}");
+            }
         }
     }
 }
