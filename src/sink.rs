@@ -2585,12 +2585,15 @@ mod tests {
         assert_eq!((sent.counted(), listed(store.clone()).await), ((1, 1, 0), 1));
 
         // Its third part refused, while its sender still has parts to send
-        // and then at its end: given up, and nothing of it is there.
-        for parts in [5usize, 3] {
+        // and then at its end: given up, and nothing of it is there. And
+        // where the third is its last and short of a part: that one is
+        // sent as the upload is ended, by the store's client, which gives
+        // the upload up itself when it fails.
+        for sent_bytes in [5 * 1024, 3 * 1024, 2 * 1024 + 512] {
             let (store, sent) = Sent::over(3);
-            let failed = put_multipart(&store, &store.key("refused"), bytes.slice(..parts * 1024), 1024, 1).await.unwrap_err();
+            let failed = put_multipart(&store, &store.key("refused"), bytes.slice(..sent_bytes), 1024, 1).await.unwrap_err();
             assert!(format!("{failed:#}").contains("503"), "{failed:#}");
-            assert_eq!((sent.counted(), listed(store.clone()).await), ((1, 0, 1), 0), "{parts} parts");
+            assert_eq!((sent.counted(), listed(store.clone()).await), ((1, 0, 1), 0), "{sent_bytes} bytes");
         }
 
         // Let go of unended, as by a task that is cancelled: given up by a
