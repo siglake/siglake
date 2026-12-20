@@ -313,10 +313,14 @@ pub fn allocator() -> String {
 /// before and after. For finding out whose the memory is that is neither
 /// live nor given back: the calling thread's, or every thread's.
 ///
-/// Whichever thread calls. One that has allocated nothing yet, as a
-/// thread just started for work that blocks may be, is not known to the
-/// allocator, which then does nothing at all for it: so the thread is
-/// made known first. What is given back is the calling thread's own free
+/// Whichever thread calls. One that has allocated nothing yet is not
+/// known to the allocator, which then does nothing at all for it: so the
+/// thread is made known first. That is a guard and mends nothing seen: a
+/// thread just started in a runtime's pool for work that blocks, which
+/// is where a reader past its mark calls from, was known to the
+/// allocator each time it was tried, and the one caller seen to need it
+/// is a test, whose own allocator is not this one. What is given back
+/// is the calling thread's own free
 /// pages and the room that was freed whole and has gone back to the
 /// allocator's arenas, whichever thread freed it; what is free inside a
 /// page another thread has in use stays with that thread. And the arenas
@@ -328,8 +332,7 @@ pub fn allocator() -> String {
 /// allocator gives back by telling the system that it does not need the
 /// pages and goes on counting them as committed, as it does on Linux:
 /// they are equal there. What the process holds resident shows it, and
-/// the allocator's count of what it has given back ([`allocator`],
-/// `purged`).
+/// the allocator's count of what it has given back ([`given_back_bytes`]).
 pub fn collect() -> (u64, u64) {
     let before = committed_bytes();
     unsafe {
@@ -337,6 +340,14 @@ pub fn collect() -> (u64, u64) {
         mi_collect(true);
     }
     (before, committed_bytes())
+}
+
+/// The bytes the allocator says it has given back to the system since the
+/// program began (`purged` among its counters, [`allocator`]): 0 where it
+/// does not say.
+pub fn given_back_bytes() -> u64 {
+    let said = allocator();
+    said.split("\"purged\":").nth(1).and_then(|count| count.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0)
 }
 
 /// Whether allocations are counted: a program started to be looked into.
@@ -348,8 +359,14 @@ pub fn counting() -> bool {
 mod tests {
     use super::*;
 
+    /// The tests here ask of one allocator, which is the whole program's:
+    /// one at a time, so that neither frees, ends a thread or has the
+    /// allocator give back while the other reads what it holds.
+    static ALONE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn what_is_allocated_and_not_freed_is_counted_while_counting_is_on() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         // The tests' own allocator is the system's: the counting is tried
         // on blocks asked of this one by hand.
         let counted = Counted::new();
@@ -407,20 +424,18 @@ mod tests {
 
     #[test]
     fn a_thread_that_has_allocated_nothing_has_the_allocator_give_back_what_another_freed() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         // The tests' own allocator is the system's: nothing is asked of
         // this one but by hand, so a thread started here is one it does
         // not know. (Not through `Counted`: the test beside this one
         // counts what is asked of that.)
         let from_system = mimalloc::MiMalloc;
         let layout = Layout::from_size_align(1 << 20, 8).unwrap();
-        // The bytes the allocator says it has given back to the system
-        // since the program began. (What it counts as committed does not
-        // fall when it gives back: see [`collect`].)
-        let given_back = || -> u64 {
-            let said = allocator();
-            let count = said.split("\"purged\":").nth(1).unwrap_or_else(|| panic!("no count of what was given back in {said}"));
-            count.trim_start().split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap_or_else(|_| panic!("no count of what was given back in {said}"))
-        };
+        // What the allocator says it has given back, not what it counts
+        // as committed, which does not fall when it gives back: see
+        // [`collect`].
+        assert!(allocator().contains("\"purged\":"), "no count of what was given back in {}", allocator());
+        let given_back = given_back_bytes;
         // 256 MiB taken, written and freed whole by this thread: the
         // allocator's for a second yet, before it gives them back itself.
         let blocks: Vec<usize> = (0..256)
