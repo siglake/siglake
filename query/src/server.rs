@@ -2487,6 +2487,19 @@ mod tests {
         (at.blocking_recv().unwrap(), questions)
     }
 
+    #[test]
+    fn a_reader_that_serves_has_said_where_its_questions_are_answered() {
+        let endpoint = endpoint(Limits::default());
+        assert!(endpoint.engine.reads.home.get().is_none());
+        let (_, questions) = served(endpoint.clone(), 1);
+        // What works for every question's reads, as the task that gives
+        // the reads waiting at a table's pace their times does, runs on
+        // the threads the questions are answered on from then on, and
+        // not on whichever runtime a read first waited on.
+        assert!(endpoint.engine.reads.home.get().is_some());
+        drop(questions);
+    }
+
     /// The threads taken by [`every_thread_taken`], given back when this is
     /// let go of: also by a test that ends early, whose threads would not
     /// end otherwise.

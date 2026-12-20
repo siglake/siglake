@@ -4102,4 +4102,133 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    /// That what a question asks of the scans' room and of a table's
+    /// store is asked as that question's, from the engine down: the room
+    /// and the pace take turns by asker, and are first come among those
+    /// they are not told of. The tests are on a clock that is stepped:
+    /// the store is files on this machine, read as fast as they are, and
+    /// the times are the pace's.
+    mod askers {
+        use std::time::Duration;
+
+        use siglake::parquet_out::ParquetOptions;
+
+        use super::super::*;
+        use crate::short::tests::{made, put_as, records};
+        use crate::{Engine, Options, Within};
+
+        /// A question that reads a long attribute of every record, more
+        /// than a hundred kilobytes of it in a row group, and one that
+        /// reads the one record an index names. Each has one row.
+        const LONG: &str = "select count(*) from logs where length(log_attributes['prompt']) > 100000";
+        const SHORT: &str = "select body from logs where word_terms(body, '000042')";
+
+        fn scratch(what: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!("siglake-askers-{what}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            dir
+        }
+
+        /// A reader of `logs`, 6,000 log records in one file of sixty row
+        /// groups, that has read its list of files.
+        async fn reader(dir: &std::path::Path, options: Options) -> Arc<Engine> {
+            let (logs, store, mut table) = made(dir, "logs").await;
+            put_as(&store, &mut table, "logs0", &records(0, 6_000, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 100, ..ParquetOptions::default() }).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), logs)], &Options { target_partitions: 4, ..options }, None).unwrap();
+            engine.run("select count(*) from logs").await.unwrap();
+            Arc::new(engine)
+        }
+
+        /// How many rows answer `sql`: answered whole, or as its rows come.
+        async fn rows_of(engine: &Engine, sql: &str, as_they_come: bool) -> usize {
+            if !as_they_come {
+                let answer = engine.run_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+                return answer.batches.iter().map(|batch| batch.num_rows()).sum();
+            }
+            let mut rows = engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}"));
+            let mut came = 0;
+            while let Some(batch) = rows.next().await {
+                came += batch.unwrap_or_else(|why| panic!("{sql}: {why}")).num_rows();
+            }
+            came
+        }
+
+        /// The long question and, a tenth of a second on, the short one:
+        /// how long each took, the short one first. The long one is still
+        /// being answered when the short one has been.
+        async fn beside(engine: &Arc<Engine>, as_they_come: bool) -> (Duration, Duration) {
+            let asked = |sql: &'static str| {
+                let engine = engine.clone();
+                tokio::spawn(async move {
+                    let began = tokio::time::Instant::now();
+                    assert_eq!(rows_of(&engine, sql, as_they_come).await, 1, "{sql}");
+                    began.elapsed()
+                })
+            };
+            let long = asked(LONG);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let short = asked(SHORT).await.unwrap();
+            assert!(!long.is_finished(), "the short question was answered in {short:?}, and the long one before it");
+            (short, long.await.unwrap())
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_scans_of_one_question_wait_for_room_as_one_question() {
+            // A question of two scans, each of the table's sixty row groups.
+            let sql = "select count(*) from (select body from logs where length(log_attributes['prompt']) > 100000 union all select body from logs where length(log_attributes['sometimes']) > 100000)";
+            for as_they_come in [false, true] {
+                let dir = scratch(if as_they_come { "one-as-they-come" } else { "one" });
+                // Room for one row group at a time, whatever it holds.
+                let engine = reader(&dir, Options { scans_memory_bytes: 1, ..Options::default() }).await;
+                let room = engine.scan_room.clone().expect("the scans' room");
+                assert_eq!(rows_of(&engine, sql, as_they_come).await, 1);
+                // The row groups of both scans waited, and as those of the
+                // one question they are of: of scans not told whose they
+                // are, each is an asker of its own.
+                let waited = room.waits.load(Relaxed);
+                assert!(waited > 60, "{waited} row groups waited for room, as they come: {as_they_come}");
+                assert_eq!(room.questions_most.load(Relaxed), 1, "as they come: {as_they_come}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn two_questions_take_turns_for_the_scans_room() {
+            let dir = scratch("room");
+            // Room for one row group at a time, and half a megabyte a
+            // second of the table's store: a row group of the long
+            // question is a quarter of a second and more in the reading,
+            // and its sixty a quarter of a minute.
+            let engine = reader(&dir, Options { scans_memory_bytes: 1, store_bytes_a_second: 1 << 19, store_burst_bytes: 0, ..Options::default() }).await;
+            let room = engine.scan_room.clone().expect("the scans' room");
+            let (short, long) = beside(&engine, false).await;
+            // Row groups of both waited for room at once. The short
+            // question's waited for the one being read and no more: not
+            // for the fifty and more of the long question that had come
+            // before it, which is all of the long question's time.
+            assert_eq!(room.questions_most.load(Relaxed), 2);
+            assert!(long > Duration::from_secs(5) && short * 4 < long, "the short question in {short:?}, the long one in {long:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn two_questions_reads_take_turns_at_a_tables_pace() {
+            for as_they_come in [false, true] {
+                let dir = scratch(if as_they_come { "pace-as-they-come" } else { "pace" });
+                // Half a megabyte a second of the table's store, and room
+                // for every row group: the long question asks for its
+                // quarter of a minute of reads at once.
+                let engine = reader(&dir, Options { store_bytes_a_second: 1 << 19, store_burst_bytes: 0, ..Options::default() }).await;
+                let (short, long) = beside(&engine, as_they_come).await;
+                // Reads of both waited at the pace at once, and it was told
+                // whose each was: two askers, where reads that do not say
+                // whose they are would be one. Each of the short question's
+                // few waited behind one read of the long one's and no more.
+                assert_eq!(engine.reads.pace_questions_most.load(Relaxed), 2, "as they come: {as_they_come}");
+                assert!(long > Duration::from_secs(5) && short * 4 < long, "the short question in {short:?}, the long one in {long:?}, as they come: {as_they_come}");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
 }
