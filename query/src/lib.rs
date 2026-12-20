@@ -2086,7 +2086,13 @@ impl Engine {
                 }
                 begun.again += 1;
                 // With a count of its own, once what the reading before
-                // held is back, as in [`Engine::answer`].
+                // held is back, as in [`Engine::answer`]. The plan made
+                // before is alive through this wait. A plan that is made
+                // and not run registers no step, so the wait is for what
+                // its making read and nothing else; were anything to
+                // register a step when a plan is made and keep it while
+                // the plan lives, every beginning again would wait here
+                // for as long as a wait may be.
                 mine.back_before_again().await;
                 mine = self.mine();
             };

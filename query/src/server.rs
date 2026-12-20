@@ -2020,6 +2020,25 @@ mod tests {
     /// back as the question's tasks end, and the reader does not say that
     /// it is back when the answer arrives. So a test that goes on to hold
     /// that nothing is held, of the question after it, waits here first.
+    ///
+    /// What this holds of an answer is that what its question held comes
+    /// back at all, within 20 s: a plan the reader never let go of would
+    /// fail it, one it kept until a moment after the reply would not. No
+    /// nearer bound is held here, because none can be without leaning on
+    /// timing. The reader lets go of an answered question as the answer
+    /// ends, and what the question holds then comes back as its tasks
+    /// end, each when it next comes to a thread: on a runtime of several
+    /// threads, as these tests run on, that is a matter of the turns the
+    /// machine gives them. So "nothing is held when the answer has
+    /// arrived" is so most times and not every time, and only how long
+    /// it takes would tell a plan kept past the reply from one let go of
+    /// with it. Nor does the reader promise anything nearer: an answer is
+    /// not kept from its asker for it. What it does promise, that a reply
+    /// which says a question failed is not sent before what the question
+    /// held is back, is held exactly and with no wait by the tests of the
+    /// failed questions; and what the end of a question does to its
+    /// count is held with no clock but a paused one by the count's own
+    /// tests ([`crate::held`]).
     async fn given_back(endpoint: &Endpoint) {
         let began = Instant::now();
         while endpoint.engine.questions_memory() > 0 {

@@ -2324,7 +2324,10 @@ mod tests {
         let told = text_of(&said);
         assert_eq!((status, said["result"]["isError"].as_bool(), told["kind"].as_str()), (StatusCode::OK, Some(true), Some("memory")), "{said}");
         // Told when that megabyte is back and not before: nothing is held,
-        // and the one wait is the reader's count of it.
+        // and the one wait is the reader's count of it. The counts are
+        // what hold this: the clock was read before the question began,
+        // and a question that takes 300 ms to fail would pass its line
+        // with no wait at all.
         let waited = reader.engine.memory_waited();
         assert!(began.elapsed() >= slow - Duration::from_millis(20), "told after {:?}", began.elapsed());
         assert_eq!((reader.engine.questions_memory(), waited.replies, waited.not_back), (0, 1, 0), "{waited:?}");
