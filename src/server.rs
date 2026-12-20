@@ -1079,20 +1079,27 @@ impl Tables {
         first
     }
 
-    /// One pass at being ready ([`Tables::make_ready`]): a look at the
-    /// tables with rows left in the log, and then the catalog asked,
-    /// where there is one. `looked` says that the look was made just now,
-    /// by the start itself, and says so of no later pass. The look is
-    /// made at every pass after that one, and not only until a look has
-    /// found every table open: while a server waits for the catalog its
-    /// tables are closed for want of requests, a close fails with the
-    /// catalog away, and the rows it was to commit are in the log with
-    /// the table in nobody's hands. Where no table has rows left a look
-    /// is a listing of the log's tables.
+    /// One pass at being ready ([`Tables::make_ready`]): the catalog
+    /// asked, where there is one, and then a look at the tables with rows
+    /// left in the log. `looked` says that the look was made just now, by
+    /// the start itself, and says so of no later pass. The look is made
+    /// at every pass after that one, and not only until a look has found
+    /// every table open: while a server waits for the catalog its tables
+    /// are closed for want of requests, a close fails with the catalog
+    /// away, and the rows it was to commit are in the log with the table
+    /// in nobody's hands. And the look is made last, with nothing between
+    /// it and the server's being ready: the catalog can take seconds to
+    /// answer, and a close that fails in them is to be seen. With the
+    /// catalog away no look is made, and none could open a table. Where
+    /// no table has rows left a look is a listing of the log's tables.
+    ///
+    /// What stays: after a start whose own look found every table open,
+    /// the first pass asks the catalog and looks no second time, so a
+    /// table that is closed while the catalog is asked that once, and
+    /// whose close fails, is not seen before the server is ready. It
+    /// takes a `--table-idle-secs` shorter than that one answer.
     fn pass(&self, looked: &mut bool) -> Result<()> {
-        if !std::mem::take(looked) {
-            self.reopen(false)?;
-        }
+        let looked = std::mem::take(looked);
         #[cfg(test)]
         if let Some((dir, _)) = &self.wal {
             if CATALOG_UNREACHED_AT.lock().expect("the servers made to find the catalog away").iter().any(|log| log == dir) {
@@ -1101,6 +1108,9 @@ impl Tables {
         }
         if let Some(catalog) = crate::catalog::Catalog::from_env()? {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(catalog.reached())?;
+        }
+        if !looked {
+            self.reopen(false)?;
         }
         Ok(())
     }
@@ -4082,7 +4092,7 @@ mod tests {
         }
         // The passes of a server whose start made its look, and found
         // every table open, and that waits for the catalog since: the
-        // first makes no second look, and is not ready.
+        // first is not ready.
         CATALOG_UNREACHED_AT.lock().unwrap().push(wal.clone());
         let mut looked = true;
         let err = format!("{:#}", tables.pass(&mut looked).err().expect("the catalog is away"));
@@ -4093,8 +4103,8 @@ mod tests {
         let file = wal.join("tables").join("acme.closed").join("shard-00").join("0000000000001-00000000.wal");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
-        // The catalog answers. The pass that finds it so has looked
-        // first: the table is open and its rows are read before the
+        // The catalog answers. The pass that finds it so looks after
+        // it: the table is open and its rows are read before the
         // server is ready. A pass that looked no more once a look had
         // found every table open were ready with three acknowledged rows
         // in the log and no table to commit them.
