@@ -2770,7 +2770,9 @@ pub(crate) mod tests {
         let mut upload = store.put_multipart(&name).await.unwrap();
         upload.put_part(PutPayload::from(Bytes::from_static(b"rows"))).await.unwrap();
         let err = anyhow::Error::new(upload.complete().await.unwrap_err());
-        assert!(pushes_back(&err), "the answer to an ending cut off: {err:#}");
+        // With no status: an answer the server here gives to a request it
+        // was told nothing of is a 500, which would count as well.
+        assert!(pushes_back(&err) && refused_with(&err).is_none(), "the answer to an ending cut off: {err:#}");
         // A refusal inside a 200 under a code the client does not look
         // for: it takes the answer for the ending's, cannot read it as
         // one, and ends with that. To us a request the store refused for

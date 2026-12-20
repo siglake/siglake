@@ -337,13 +337,15 @@ fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyh
     format!("{what} {did}, {times}, and is tried again in {wait:.1} s; the table's other merges go on ({of}): {err:#}")
 }
 
-/// The line of the log for a merge that failed after its merger had
-/// stopped keeping the table, where the merger plans no commits of its
-/// own: nothing here tries it again.
-fn said_of_the_keepers(tried: &Tried, did: &str, err: &anyhow::Error) -> String {
+/// The line of the log for a merge that failed and that its merger does
+/// not make again, and `why`, as it stands when the merge is settled: a
+/// compactor that does not keep the table, or whoever is letting the
+/// table go. It says nothing of who makes the merge: a keeper plans what
+/// it takes, which need not be these commits.
+fn said_of_one_left(tried: &Tried, did: &str, why: &str, err: &anyhow::Error) -> String {
     let Tried { what, manifests, files, rows, first } = tried;
     format!(
-        "{what} {did} after this compactor had stopped keeping the table: it is the keeper's to make now, and is not tried again here ({files} files of {} commits, {rows} rows, the first {first}): {err:#}",
+        "{what} {did}, and is not tried again here: {why}. Its commits are left to whoever plans them next ({files} files of {} commits, {rows} rows, the first {first}): {err:#}",
         manifests.len()
     )
 }
@@ -391,13 +393,13 @@ impl Merger {
     /// remembers of merges that failed would then be neither tried again
     /// nor forgotten, as a plan forgets it, and one told to stop when it
     /// has nothing to do would never stop. So it owes nothing from here
-    /// on: those merges are the keeper's to make, which plans the table
-    /// for itself. That is so of a merge it has under way as well, which
-    /// it began while it kept the table: put in the table if it goes
-    /// through, and remembered by nobody here if it fails
-    /// ([`Merger::fail`]). A server goes on planning its own commits
-    /// whoever keeps the table, and its plans forget what they no longer
-    /// take.
+    /// on: the commits of those merges are left to whoever plans them
+    /// next, the table's keeper where they are among what it takes. That
+    /// is so of a merge it has under way as well, which it began while it
+    /// kept the table: put in the table if it goes through, and
+    /// remembered by nobody here if it fails ([`Merger::fail`]). A server
+    /// goes on planning its own commits whoever keeps the table, and its
+    /// plans forget what they no longer take.
     pub(crate) fn keeps(&mut self, keeps: bool) {
         self.keeps = keeps;
         if !self.owes() && !self.after.is_empty() {
@@ -507,13 +509,22 @@ impl Merger {
         let wait = wait_after(failures);
         self.failed += 1;
         let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait, what: tried.what, first: tried.first.clone() };
-        // A merge begun while this merger kept the table may fail after
-        // it has stopped keeping it. Where the merger plans no commits of
-        // its own that merge is the keeper's to make from then on, as
-        // every other of the table is: it is not tried again here, and is
-        // owed by nobody here ([`Merger::keeps`]).
+        // A merge begun while this merger kept the table may be settled
+        // when it no longer keeps it. Where the merger plans no commits
+        // of its own, the merge is then not tried again here and is owed
+        // by nobody here ([`Merger::keeps`]). Nor is a merge tried again
+        // by a merger that is letting the table go ([`Merger::leave`]),
+        // which begins nothing more: a server that closes the table, or a
+        // compactor whose table is another's now. That one is remembered
+        // all the same, for what is said of the table as it is let go.
         let owed = self.owes();
-        let said = if owed { said_of(tried, did, &failed, wait, err) } else { said_of_the_keepers(tried, did, err) };
+        let leaving = *self.leaving.borrow();
+        let said = match (owed, leaving, self.scope) {
+            (true, false, _) => said_of(tried, did, &failed, wait, err),
+            (false, _, _) => said_of_one_left(tried, did, "this compactor does not keep the table now and plans nothing of it", err),
+            (true, true, Scope::Own) => said_of_one_left(tried, did, "the table is being closed here", err),
+            (true, true, _) => said_of_one_left(tried, did, "this compactor is handing the table over and begins nothing more of it", err),
+        };
         eprintln!("{said}");
         #[cfg(test)]
         self.told.push(said);
@@ -1228,15 +1239,19 @@ mod tests {
                 assert_eq!((merger.waits(), metrics.merges_waiting_after_failure.load(Relaxed)), (Duration::ZERO, 0), "{whose}");
             }
             // And a merge that is under way when it stops keeping the
-            // table, and fails only after: begun while the table was its
-            // own to keep, twice here, the second time as one that had
-            // failed before.
-            for again in 0..2u32 {
+            // table, begun while the table was its own to keep: one that
+            // fails for the first time, and for a compactor one that had
+            // failed before. Last, a merge under way as the table is let
+            // go: closed by a server, handed over by a compactor.
+            for round in ["first", "again", "let go"] {
+                if round == "again" && scope == Scope::Own {
+                    continue;
+                }
                 merger.keeps(true);
                 tokio::time::sleep(merger.waits() + Duration::from_millis(5)).await;
                 merger.plan(&mut table).await;
-                assert!(!merger.idle(), "{whose}: no merge was begun");
-                if again == 1 && scope != Scope::Own {
+                assert!(!merger.idle(), "{whose}, {round}: no merge was begun");
+                if round == "again" {
                     // Failed while it kept the table, and so owed; and
                     // then made again.
                     merger.drain_all(&mut table).await;
@@ -1245,20 +1260,38 @@ mod tests {
                     merger.plan(&mut table).await;
                     assert!(!merger.idle(), "{whose}: the merge was not begun again");
                 }
-                merger.keeps(false);
-                if scope != Scope::Own {
-                    assert!(merger.owed().is_empty(), "{whose}: it owes a merge the moment it does not keep the table");
+                if round == "let go" {
+                    merger.leave();
+                } else {
+                    merger.keeps(false);
+                    if scope != Scope::Own {
+                        assert!(merger.owed().is_empty(), "{whose}: it owes a merge the moment it does not keep the table");
+                    }
                 }
                 merger.drain_all(&mut table).await;
                 let said = merger.told.last().unwrap();
-                if scope == Scope::Own {
+                let left = |why: &str| said.contains("is not tried again here") && said.contains(why) && said.contains("left to whoever plans them next") && !said.contains("tried again in");
+                match (round, scope == Scope::Own) {
                     // The server's own, as it was: the same merge, and
                     // counted on.
-                    assert_eq!(merger.failing(), vec![(again + 2, again + 2)], "{whose}");
-                    assert!(said.contains("is tried again in"), "{said}");
-                } else {
-                    assert_eq!((merger.owed().len(), merger.failing().len(), merger.waits(), metrics.merges_waiting_after_failure.load(Relaxed)), (0, 0, Duration::ZERO, 0), "{whose}");
-                    assert!(said.contains("after this compactor had stopped keeping the table") && said.contains("the keeper's to make now") && !said.contains("tried again in"), "{said}");
+                    ("let go", true) => {
+                        assert_eq!(merger.failing(), vec![(3, 3)], "{whose}");
+                        assert!(left("the table is being closed here"), "{said}");
+                    }
+                    (_, true) => {
+                        assert_eq!(merger.failing(), vec![(2, 2)], "{whose}");
+                        assert!(said.contains("is tried again in"), "{said}");
+                    }
+                    // Named in what is said of the table as it is let go,
+                    // and tried again by nobody here.
+                    ("let go", false) => {
+                        assert_eq!((merger.owed().len(), merger.failing()), (1, vec![(1, 1)]), "{whose}");
+                        assert!(left("this compactor is handing the table over"), "{said}");
+                    }
+                    (_, false) => {
+                        assert_eq!((merger.owed().len(), merger.failing().len(), merger.waits(), metrics.merges_waiting_after_failure.load(Relaxed)), (0, 0, Duration::ZERO, 0), "{whose}");
+                        assert!(left("this compactor does not keep the table now"), "{said}");
+                    }
                 }
             }
         }
