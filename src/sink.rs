@@ -2643,7 +2643,8 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // What the server answers each request with, in turn: nothing at
-        // all where it is told so.
+        // all where it is told so, and an answer marked as cut is sent as
+        // far as it goes and the connection closed.
         let answers: Arc<Mutex<std::collections::VecDeque<Option<&'static str>>>> = Arc::new(Mutex::new(Default::default()));
         let server = {
             let answers = answers.clone();
@@ -2674,7 +2675,8 @@ pub(crate) mod tests {
                             read.drain(..head + length);
                             let answer = answers.lock().unwrap().pop_front().unwrap_or(Some("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"));
                             let Some(answer) = answer else { return std::future::pending().await };
-                            if socket.write_all(answer.as_bytes()).await.is_err() {
+                            let (answer, cut) = answer.strip_prefix("CUT ").map_or((answer, false), |answer| (answer, true));
+                            if socket.write_all(answer.as_bytes()).await.is_err() || cut {
                                 return;
                             }
                         }
@@ -2739,6 +2741,27 @@ pub(crate) mod tests {
         upload.put_part(PutPayload::from(Bytes::from_static(b"rows"))).await.unwrap();
         let err = anyhow::Error::new(upload.complete().await.unwrap_err());
         assert!(pushes_back(&err) && format!("{err:#}").contains(REFUSED_IN_A_200), "an ending refused inside a 200: {err:#}");
+        // The answer to an ending cut off while the client reads it: the
+        // store said 200 and how long its answer is, sent the beginning
+        // and closed. The client reads that answer whole before it knows
+        // what it is, and gives up at once where it cannot. An answer cut
+        // off, as one to any request is.
+        let cut: &'static str = "CUT HTTP/1.1 200 OK\r\ncontent-length: 400\r\n\r\n<CompleteMultipartUploadResult><Bucket>bucket</Bucket>";
+        answers.lock().unwrap().extend([Some(begun), Some(taken), Some(cut)]);
+        let mut upload = store.put_multipart(&name).await.unwrap();
+        upload.put_part(PutPayload::from(Bytes::from_static(b"rows"))).await.unwrap();
+        let err = anyhow::Error::new(upload.complete().await.unwrap_err());
+        assert!(pushes_back(&err), "the answer to an ending cut off: {err:#}");
+        // A refusal inside a 200 under a code the client does not look
+        // for: it takes the answer for the ending's, cannot read it as
+        // one, and ends with that. To us a request the store refused for
+        // itself, with no status: no pushing back.
+        let other = with("<Error><Code>ServiceUnavailable</Code><Message>Please try again.</Message></Error>");
+        answers.lock().unwrap().extend([Some(begun), Some(taken), Some(other)]);
+        let mut upload = store.put_multipart(&name).await.unwrap();
+        upload.put_part(PutPayload::from(Bytes::from_static(b"rows"))).await.unwrap();
+        let err = anyhow::Error::new(upload.complete().await.unwrap_err());
+        assert!(!pushes_back(&err) && refused_with(&err).is_none() && !format!("{err:#}").contains(REFUSED_IN_A_200), "an ending refused inside a 200 under another code: {err:#}");
         // No answer in time, and nobody there.
         answers.lock().unwrap().push_back(None);
         let err = put(client(port, Duration::from_millis(300))).await.unwrap_err();
