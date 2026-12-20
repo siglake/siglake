@@ -463,8 +463,11 @@ unless it says is over, to be read where requests are taken if it has
 not been read by then. The answers of a request that holds several
 calls, where they are longer than 64 KiB together, are put together
 there as well, and taken back in the same way, the time counted from
-when the last of them was made. So what calls are answered does not keep
-other requests from being taken. Measured on 16 processors
+when the last of them was made. Where every one of those threads stays
+taken, that is what it costs: a call whose plan or list is long, and a
+request of several calls whose answers are long together, is answered up
+to that time later. So what calls are answered does not keep other
+requests from being taken. Measured on 16 processors
 with the askers on the same machine, each asking for the most bytes as
 fast as it was answered: 64 askers were answered 2,190 calls a second
 with 11.9 processors busy in the reader, where the same question asked
