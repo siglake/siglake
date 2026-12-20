@@ -777,24 +777,64 @@ struct Frame {
     key: Option<Key>,
 }
 
-/// The frame that begins at `pos`, and where it ends, if the bytes there
-/// are a whole one. A frame of no bytes is none: a request of no rows is
+/// What the bytes at one place in a segment's file say of a frame.
+enum Said {
+    /// A frame's header, and all of the frame it speaks of is in the file:
+    /// whether its checksum holds is still to be seen.
+    Within {
+        encoding: Encoding,
+        body: std::ops::Range<usize>,
+        /// Where the frame ends, its key with it.
+        whole: usize,
+        crc: u32,
+        keyed: bool,
+    },
+    /// A frame's header whose frame would end past the file's end, or the
+    /// beginning of a header that is not all there.
+    CutShort,
+    /// No frame's header: a length of nothing, or a byte that names no
+    /// encoding.
+    Nothing,
+}
+
+/// What the bytes at `pos` say of a frame, with nothing of the frame read
+/// and nothing built: a file is looked through with this at every byte
+/// ([`next_whole`]). A frame of no bytes is none: a request of no rows is
 /// not logged, by this release or one before it, so bytes that are all
 /// nothing, as a block of a file is that was never written, are no frames.
-fn frame_at(data: &[u8], pos: usize) -> Option<(Frame, usize)> {
-    if pos + FRAME_HEADER > data.len() {
-        return None;
+fn said_at(data: &[u8], pos: usize) -> Said {
+    let rest = data.len().saturating_sub(pos);
+    // Fewer bytes than say a length: the beginning of any header.
+    if rest < 4 {
+        return if rest == 0 { Said::Nothing } else { Said::CutShort };
     }
     let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-    let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+    if len == 0 {
+        return Said::Nothing;
+    }
+    if rest < FRAME_HEADER {
+        return Said::CutShort;
+    }
     let keyed = data[pos + 8] & KEYED != 0;
-    let encoding = Encoding::from_byte(data[pos + 8] & !KEYED).ok()?;
+    let Some(encoding) = Encoding::of_byte(data[pos + 8] & !KEYED) else { return Said::Nothing };
     let (start, end) = (pos + FRAME_HEADER, pos + FRAME_HEADER + len);
     let whole = end + if keyed { std::mem::size_of::<Key>() } else { 0 };
-    if len == 0 || whole > data.len() || crc32fast::hash(&data[start..whole]) != crc {
+    if whole > data.len() {
+        return Said::CutShort;
+    }
+    Said::Within { encoding, body: start..end, whole, crc: u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()), keyed }
+}
+
+/// The frame that begins at `pos`, and where it ends, if the bytes there
+/// are a whole one. `summed` counts the bytes a checksum was made of.
+fn frame_at(data: &[u8], pos: usize, summed: &mut u64) -> Option<(Frame, usize)> {
+    let Said::Within { encoding, body, whole, crc, keyed } = said_at(data, pos) else { return None };
+    *summed += (whole - body.start) as u64;
+    if crc32fast::hash(&data[body.start..whole]) != crc {
         return None;
     }
-    Some((Frame { encoding, body: start..end, key: keyed.then(|| data[end..whole].try_into().expect("a key's bytes")) }, whole))
+    let key = keyed.then(|| data[body.end..whole].try_into().expect("a key's bytes"));
+    Some((Frame { encoding, body, key }, whole))
 }
 
 /// Whether `body` begins as a request in `encoding` does: what a compressed
@@ -812,31 +852,30 @@ fn begins_as(encoding: Encoding, body: &[u8]) -> bool {
     }
 }
 
-/// Where the next whole frame begins at or after `from`, looked for at
-/// every byte: after bytes that are no frame there is nothing else to say
-/// where one begins. `Err` when `work` bytes had been checked and none was
-/// found: the checksum of every place that could be a frame is a pass over
-/// the frame, and a file is not looked through for ever.
-fn next_whole(data: &[u8], from: usize, work: &mut u64) -> Result<Option<usize>, ()> {
-    let mut at = from;
-    while at + FRAME_HEADER < data.len() {
-        let said = data[at + 8];
-        if let Ok(encoding) = Encoding::from_byte(said & !KEYED) {
-            let len = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
-            let (start, end) = (at + FRAME_HEADER, at + FRAME_HEADER + len);
-            let whole = end + if said & KEYED != 0 { std::mem::size_of::<Key>() } else { 0 };
-            if len > 0 && whole <= data.len() && begins_as(encoding, &data[start..end]) {
-                let cost = (whole - start) as u64;
-                if cost > *work {
-                    return Err(());
-                }
-                *work -= cost;
-                if crc32fast::hash(&data[start..whole]) == u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) {
-                    return Ok(Some(at));
-                }
-            }
+/// The next whole frame that begins at or after `from`, where it begins
+/// and where it ends, looked for at every byte: after bytes that are no
+/// frame there is nothing else to say where one begins. `Err` when `work`
+/// bytes had been checked and none was found: the checksum of every place
+/// that could be a frame is a pass over the frame, and a file is not
+/// looked through for ever. A place that could be none costs a few
+/// comparisons and builds nothing ([`said_at`]); `summed` counts the bytes
+/// a checksum was made of, the frame found among them once.
+fn next_whole(data: &[u8], from: usize, work: &mut u64, summed: &mut u64) -> Result<Option<(usize, Frame, usize)>, ()> {
+    for at in from..data.len() {
+        let Said::Within { encoding, body, whole, crc, keyed } = said_at(data, at) else { continue };
+        if !begins_as(encoding, &data[body.clone()]) {
+            continue;
         }
-        at += 1;
+        let cost = (whole - body.start) as u64;
+        if cost > *work {
+            return Err(());
+        }
+        *work -= cost;
+        *summed += cost;
+        if crc32fast::hash(&data[body.start..whole]) == crc {
+            let key = keyed.then(|| data[body.end..whole].try_into().expect("a key's bytes"));
+            return Ok(Some((at, Frame { encoding, body, key }, whole)));
+        }
     }
     Ok(None)
 }
@@ -854,6 +893,9 @@ struct Through {
     /// bytes ([`next_whole`]): whether they are an end or damage is not
     /// known.
     unsure: bool,
+    /// The bytes a checksum was made of in reading it: each whole frame's
+    /// once, and those of the places looked at after bytes that are none.
+    summed: u64,
 }
 
 /// Read `data`, a segment's file, through.
@@ -878,20 +920,22 @@ fn through(data: &[u8]) -> Through {
 /// [`through`], with `work` bytes at the most checked in looking for a
 /// whole frame after bytes that are none.
 fn through_within(data: &[u8], mut work: u64) -> Through {
-    let mut read = Through { frames: Vec::new(), damaged: Vec::new(), torn: None, unsure: false };
+    let mut read = Through { frames: Vec::new(), damaged: Vec::new(), torn: None, unsure: false, summed: 0 };
     let mut pos = 0usize;
     loop {
-        while let Some((frame, end)) = frame_at(data, pos) {
+        while let Some((frame, end)) = frame_at(data, pos, &mut read.summed) {
             read.frames.push(frame);
             pos = end;
         }
         if pos == data.len() {
             return read;
         }
-        match next_whole(data, pos + 1, &mut work) {
-            Ok(Some(next)) => {
+        match next_whole(data, pos + 1, &mut work, &mut read.summed) {
+            // Found by its checksum, which is not made a second time.
+            Ok(Some((next, frame, end))) => {
                 read.damaged.push(pos..next);
-                pos = next;
+                read.frames.push(frame);
+                pos = end;
             }
             found => {
                 read.torn = Some(pos);
@@ -1888,6 +1932,133 @@ mod tests {
         let (dir, path) = file_of("unsure", &[&data]);
         assert!(read_back(&path, crate::batch::Shape::Otel, &stopping(&path)).unwrap().segment.is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The system's allocator, which the tests of this crate run on, with
+    /// what the thread that asks has asked of it counted: for the test
+    /// below, of what looking a file through builds.
+    struct Counting;
+
+    thread_local! {
+        /// Nothing to initialise and nothing to drop: read from within the
+        /// allocator.
+        static ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// How often this thread has asked the allocator for memory.
+    fn asked() -> u64 {
+        ASKED.with(|asked| asked.get())
+    }
+
+    // SAFETY: every call is the system allocator's own, with what it was
+    // given; beside it only a counter of this thread's is added to.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+            let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// `len` bytes that come out the same each time and look like none.
+    fn scrambled(len: usize) -> Vec<u8> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut out = Vec::with_capacity(len + 8);
+        while out.len() < len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.extend_from_slice(&state.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    #[test]
+    fn a_file_is_looked_through_with_nothing_built_a_byte_and_each_request_summed_once() {
+        let (a, b) = (request(3), request(2));
+        let (fa, fb) = (frame_of(&a, Encoding::Identity, Some([1; 16])), frame_of(&b, Encoding::Identity, None));
+        let frames = (fa.len() + fb.len() - 2 * FRAME_HEADER) as u64;
+        const LEN: usize = 1 << 20;
+        let text: Vec<u8> = b"what a sender wrote in a body, over and over. ".iter().copied().cycle().take(LEN).collect();
+        // A megabyte that is no request, of four kinds, between two that
+        // are. The first three hold no place that could be a frame: bytes
+        // that name no encoding, lengths of nothing, letters.
+        for (what, junk, places) in [("ones", vec![0xffu8; LEN], false), ("nothing", vec![0u8; LEN], false), ("text", text, false), ("scrambled", scrambled(LEN), true)] {
+            let data = [&fa[..], &junk[..], &fb[..]].concat();
+            let before = asked();
+            let read = through(&data);
+            let built = asked() - before;
+            assert_eq!((read.frames.len(), read.damaged.clone(), read.torn, read.unsure), (2, vec![fa.len()..fa.len() + LEN], None, false), "{what}");
+            // The two lists it gives back, and nothing for any byte of the
+            // megabyte: an error built for each that is no frame was a
+            // million of them here.
+            assert!(built <= 8, "{what}: {built} allocations");
+            // Each request's bytes once: the one found after the megabyte
+            // is not summed again where the reading goes on from it.
+            match places {
+                false => assert_eq!(read.summed, frames, "{what}"),
+                true => assert!(read.summed >= frames && read.summed <= frames + 16 * data.len() as u64 + (64 << 20), "{what}: {}", read.summed),
+            }
+            // And with nothing whole after it.
+            let data = [&fa[..], &junk[..]].concat();
+            let before = asked();
+            let read = through(&data);
+            let built = asked() - before;
+            assert_eq!((read.frames.len(), read.damaged.len(), read.torn, read.unsure), (1, 0, Some(fa.len()), false), "{what}");
+            assert!(built <= 8, "{what}: {built} allocations");
+            if !places {
+                assert_eq!(read.summed, (fa.len() - FRAME_HEADER) as u64, "{what}");
+            }
+        }
+    }
+
+    /// Not a test of anything: says how long 64 MiB that hold no whole
+    /// request take to look through, as a start does after a kill that
+    /// tore a large request. `cargo test --release --lib -- --ignored
+    /// --nocapture how_long`, with and without `RUST_BACKTRACE=1`.
+    #[test]
+    #[ignore = "a measurement: 64 MiB looked through three times"]
+    fn how_long_64_mib_that_hold_no_whole_request_take_to_look_through() {
+        const LEN: usize = 64 << 20;
+        let (random, zeros) = (scrambled(LEN), vec![0u8; LEN]);
+        // One plain request of 64 MiB, its frame without its last block.
+        let one = request(1000);
+        let mut body = Vec::with_capacity(LEN + one.len());
+        while body.len() < LEN {
+            body.extend_from_slice(&one);
+        }
+        let mut cut = frame_of(&body, Encoding::Identity, Some([7; 16]));
+        cut.truncate(cut.len() - 4096);
+        for (what, data) in [("random bytes", &random), ("zeros", &zeros), ("one request cut short at its end", &cut)] {
+            let began = Instant::now();
+            let read = through(data);
+            eprintln!(
+                "{what}: {} bytes looked through in {:.3} s ({} whole requests, {} stretches of damage, an end at {:?}, not looked through: {})",
+                data.len(),
+                began.elapsed().as_secs_f64(),
+                read.frames.len(),
+                read.damaged.len(),
+                read.torn,
+                read.unsure
+            );
+        }
     }
 
     #[test]

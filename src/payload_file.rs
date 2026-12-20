@@ -35,13 +35,24 @@ impl Encoding {
         }
     }
 
+    /// The encoding a byte names, if it names one. Nothing is built for a
+    /// byte that names none: a file of the log is looked through with this
+    /// at every byte ([`crate::wal`]), and an error made for each that is
+    /// no encoding costs more than the looking.
+    pub fn of_byte(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Encoding::Identity),
+            1 => Some(Encoding::Gzip),
+            2 => Some(Encoding::Zstd),
+            _ => None,
+        }
+    }
+
     pub fn from_byte(b: u8) -> Result<Self> {
-        Ok(match b {
-            0 => Encoding::Identity,
-            1 => Encoding::Gzip,
-            2 => Encoding::Zstd,
-            other => bail!("unknown payload encoding {other}"),
-        })
+        match Self::of_byte(b) {
+            Some(encoding) => Ok(encoding),
+            None => bail!("unknown payload encoding {b}"),
+        }
     }
 
     /// The `Content-Encoding` header value, if any.
