@@ -2136,16 +2136,21 @@ that had been acknowledged or have one twice. This is two file systems,
 one record of each, one kernel, and a disk that keeps what it says it has
 flushed.
 
-The starts counted here were made by the program as it stood before its
-last changes to this reading: that a found request which is refused
-takes of its file's room (below), and that a table being closed is not
-taken for open by the look at the tables. The points were not started on
-again after them, and by reading neither changes a start at any of them.
-No start at the 3,597 points said damage, and a request is a found one
-only behind damage that is said, so none was found; a request that was
-not found is read back to the same bytes as before. And a start looks at
+Every start counted here was made by one program: the reading of a log
+as it is described here, before four later changes. Those are that a
+found request which is refused takes of its file's room, and that what
+is said of one file is held to a size (both below); that a table being
+closed is not taken for open by the look at the tables; and that this
+look is made at every pass until the server is ready. The points were
+not started on again after them, and by reading none of the four changes
+a start at any of them. No start at the 3,597 points said damage, and a
+request is a found one only behind damage that is said: so none was
+found, nothing was said of a file but its torn end, and a request that
+was not found is read back to the same bytes as before. A start looks at
 the tables that requests name before it takes a request, when no table
-is open yet and none is being closed.
+is open yet and none is being closed; and after a start whose own look
+found every table open, the first pass asks the catalog and looks no
+second time, as before.
 
 What a file does not say. A header changed so that its request reaches
 past the file's end begins as a request cut short does: a bit of its
@@ -2218,14 +2223,30 @@ file, and not only what it keeps of them: a found request that is
 decompressed and then refused, for its rows, as too large, or because it
 breaks off, takes of the room what one that is replayed takes. One that
 is refused by what it says of itself, before any of it is decompressed,
-takes nothing. Were it only the replayed ones that took room, bytes made
+takes nothing. One that says what it holds, within what a request may,
+and then breaks off takes what it says, whether or not that much was
+made of it: the beginning of a zstd frame that says 1 GiB, with nothing
+behind it, takes 1 GiB of the room and costs a start nothing, and what
+is found behind it in that file is left out as behind any request that
+took the room. Were it only the replayed ones that took room, bytes made
 for it would have a start decompress hundreds of times that room for one
 file, one request after another, and keep none of it. The first found
 request that would pass the room, and every found request after it in
 the file, is left out and said, in one line with how many they are. That
 has a cost: behind found requests that were decompressed and refused,
 true ones found in the same file are left out sooner than their own
-bytes would have them, said, with the file kept. Within those bounds a
+bytes would have them, said, with the file kept.
+
+What a start says of one file is held to a size as well. The stretches
+of bytes that are no request, and the requests that are whole and do not
+read back, are said each by its own words up to eight of a kind. Those
+after the eighth are said in one count for each thing said of them: how
+many, where the first begins, and their bytes in the file. Nothing but
+the file bounds their number: bytes made for it hold a million of either
+in a request of 10 MiB, and with words for each the one line a start
+prints of a file was over a hundred MiB.
+
+Within those bounds a
 found request is replayed as rows into
 the table the file is the log of, and the key it bears is remembered as
 any other. A sender can have nothing replayed so into a table that it
@@ -2252,8 +2273,11 @@ A machine with that much to spare starts as said above. One with less
 is killed for memory at every start that reads such a file. The file is
 under `damaged` by then, whole, and the last line the start printed
 names it and says that the requests found after its damage are read back
-next. A start told `--wal-stop-at-damage` decompresses nothing that was
-found: it says the damage and stops.
+next. A start told `--wal-stop-at-damage` decompresses nothing found in
+a file it is to replay: it says the damage and stops. (A file that an
+earlier start replayed and committed, and that is still there, is asked
+once more for the keys of its requests before it is deleted, the found
+ones under the same bounds, by a start told to stop as by any other.)
 
 What the looking costs is bounded for each file: the bytes summed for
 checksums that do not hold are counted, and past sixteen times the
@@ -2332,16 +2356,21 @@ store did not answer, as far as the failure says so, the wait does not
 grow, however often it fails so: it is one second for a table that has
 not failed for a reason of its own, and for one that has, what those
 failures had brought it to. That is what the look is for. The wait
-is the look's alone, and the look is made only until the server is
-ready: a request that names such a table has it opened at once, whatever
-the look last found. The other tables are opened meanwhile, and the
-server is not ready until that one is, nor while a request is opening a
-table that has rows left in the log, nor while such a table is being
-closed for want of requests, until it is closed: a close that fails
-leaves its last rows in the log. Once the server is ready no look is
-made. A table whose close fails after that has those rows in the log
-until a request names it or the server is started again, and the line
-the server prints of the close says so.
+is the look's alone: a request that names such a table has it opened at
+once, whatever the look last found. The other tables are opened
+meanwhile, and the server is not ready until that one is, nor while a
+request is opening a table that has rows left in the log, nor while such
+a table is being closed for want of requests, until it is closed: a
+close that fails leaves its last rows in the log.
+
+The look is made each second until the server is ready, also after one
+that found every table open. A server that waits for the catalog longer
+than `--table-idle-secs` has its tables closed for want of requests
+meanwhile, each close fails with the catalog away, and the look that
+follows opens those tables again before the server is ready. Once the
+server is ready no look is made. A table whose close fails after that
+has its last rows in the log until a request names it or the server is
+started again, and the line the server prints of the close says so.
 
 `scripts/log_guard_check.sh` asks both of the program: a second server
 beside a first, a start after a kill, starts on a request cut short at

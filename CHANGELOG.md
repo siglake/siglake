@@ -366,7 +366,9 @@
   after damage are held to what a server takes in one request, and those
   of one file together to what a server lets a file come to, in what a
   start decompresses of them, refused or replayed, and not only in what
-  it keeps; what would pass that is left out and said. What a request's
+  it keeps; what would pass that is left out and said. What a start says
+  of one file is held to a size: eight of a kind each by its own words,
+  and those after them in a count. What a request's
   bytes can and cannot make a start do, what a start cannot tell (a
   length changed in the last request of a file, or in one behind which
   the start finds no request by looking, and a disk
@@ -397,7 +399,10 @@
   store did not answer does not lengthen the wait. The server is not
   ready while one is not open, as before, and no longer says it is while
   a request is opening a table that has rows left in the log, or while
-  such a table is being closed for want of requests.
+  such a table is being closed for want of requests. The look is made
+  each second until the server is ready, also after one that found every
+  table open: a table that was closed meanwhile, where the close failed
+  with the catalog away, is opened again before the server is ready.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
