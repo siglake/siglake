@@ -77,7 +77,7 @@ use siglake::sink::Store;
 
 use crate::index::{Bitmap, Indexes, Matched, Node};
 use crate::pack::{Overlays, PackAt, Packs, Tallied};
-use crate::parquet_io::{Factory, Footers, Share};
+use crate::parquet_io::{Factory, Footers, RoomShare};
 use crate::text::{Indexed, Text, ATTRIBUTE, FUNCTIONS};
 use crate::udf::literal_string;
 
@@ -771,12 +771,12 @@ impl LogsTable {
     }
 
     /// The table's store, read for the question whose plan is being made
-    /// ([`Share::of_the_plan`]): each read says whose it is, and where the
+    /// ([`RoomShare::of_the_plan`]): each read says whose it is, and where the
     /// store's reads are paced those of one question wait their turn among
     /// the questions' ([`crate::store::Asking`]). As it is where no
     /// question's plan is.
     fn asking(&self) -> Arc<dyn object_store::ObjectStore> {
-        match Share::planned_for() {
+        match RoomShare::planned_for() {
             Some(share) => Arc::new(crate::store::Asking::new(self.store.store.clone(), share)),
             None => self.store.store.clone(),
         }
@@ -785,7 +785,7 @@ impl LogsTable {
     /// Count `more` to what is planned to be read of this table: files,
     /// row groups, rows and bytes. To the table's sums since the process
     /// started, which every question's plans are in, and to the question
-    /// whose plan this task is making ([`Share::plans`]): what a question
+    /// whose plan this task is making ([`RoomShare::plans`]): what a question
     /// is told its plan was planned to read is its own count, with
     /// nothing in it of a question planned beside it.
     fn plans(&self, more: [u64; 4]) {
@@ -793,13 +793,13 @@ impl LogsTable {
         for (sum, more) in [&work.files_to_read, &work.row_groups_to_read, &work.rows_to_read, &work.bytes_to_read].into_iter().zip(more) {
             sum.fetch_add(more, Relaxed);
         }
-        if let Some(share) = Share::planned_for() {
+        if let Some(share) = RoomShare::planned_for() {
             share.plans(self.planned_as(), more);
         }
     }
 
     /// What tells this table from the others in a question's count of
-    /// what its plan was planned to read ([`Share::planned`]).
+    /// what its plan was planned to read ([`RoomShare::planned`]).
     pub fn planned_as(&self) -> usize {
         std::ptr::from_ref(&self.work) as usize
     }

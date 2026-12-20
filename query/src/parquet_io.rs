@@ -390,7 +390,7 @@ const ROW_LEAST: u64 = 8;
 ///
 /// While there is room and no row group waits, a row group takes its room
 /// as it comes and gives it back as it is let go, counted to its question
-/// ([`Share`]) and without the line: a question that asks alone pays for
+/// ([`RoomShare`]) and without the line: a question that asks alone pays for
 /// the turns with nothing but that count.
 ///
 /// The row groups that wait are in a line, and whose turn it is goes by
@@ -529,7 +529,7 @@ pub struct ScanRoom {
 struct Taken {
     room: Arc<ScanRoom>,
     pieces: u32,
-    share: Arc<Share>,
+    share: Arc<RoomShare>,
     /// The room's count when it was given ([`ScanRoom::marked`]).
     marked: u64,
 }
@@ -551,35 +551,35 @@ const PASSED_OVER: std::time::Duration = std::time::Duration::from_millis(500);
 /// What one question holds of the room, by which the row groups that wait
 /// take their turns ([`ScanRoom`]), and what its plan was planned to
 /// read. Every scan of a question's plan has the question's
-/// ([`Share::of_the_plan`]).
+/// ([`RoomShare::of_the_plan`]).
 #[derive(Debug, Default)]
-pub struct Share {
+pub struct RoomShare {
     /// In pieces.
     held: AtomicU64,
     /// When it was last given room from the line, in the room's time
     /// ([`ScanRoom::now`]).
     given: AtomicU64,
     /// What its plan's scans were planned to read, by table
-    /// ([`Share::plans`]).
+    /// ([`RoomShare::plans`]).
     planned: Mutex<Vec<(usize, [u64; 4])>>,
 }
 
 tokio::task_local! {
     /// The share of the question whose plan this task is making.
-    pub static PLANNED_FOR: Arc<Share>;
+    pub static PLANNED_FOR: Arc<RoomShare>;
 }
 
-impl Share {
+impl RoomShare {
     /// The share of the question whose plan is being made by this task,
     /// which its scans are made in; a scan made for no question has one of
     /// its own.
-    pub fn of_the_plan() -> Arc<Share> {
-        Share::planned_for().unwrap_or_default()
+    pub fn of_the_plan() -> Arc<RoomShare> {
+        RoomShare::planned_for().unwrap_or_default()
     }
 
     /// The share of the question whose plan this task is making, where it
     /// is making one.
-    pub fn planned_for() -> Option<Arc<Share>> {
+    pub fn planned_for() -> Option<Arc<RoomShare>> {
         PLANNED_FOR.try_with(Arc::clone).ok()
     }
 
@@ -642,7 +642,7 @@ struct Line {
 /// A question's row groups in the line.
 #[derive(Debug)]
 struct Asks {
-    share: Arc<Share>,
+    share: Arc<RoomShare>,
     waits: std::collections::VecDeque<Waits>,
 }
 
@@ -765,7 +765,7 @@ impl Line {
 
     /// Take the row group that came as `came`, of the question whose
     /// share is `share`, out of the line. Whether it was in it.
-    fn leaves(&mut self, room: &ScanRoom, share: &Arc<Share>, came: u64) -> bool {
+    fn leaves(&mut self, room: &ScanRoom, share: &Arc<RoomShare>, came: u64) -> bool {
         let Some(at) = self.waiting.iter().position(|asks| Arc::ptr_eq(&asks.share, share)) else { return false };
         let Some(nth) = self.waiting[at].waits.iter().position(|waits| waits.came == came) else { return false };
         self.waiting[at].waits.remove(nth);
@@ -823,7 +823,7 @@ impl Drop for Timer {
 struct Waiting<'a> {
     room: &'a Arc<ScanRoom>,
     pieces: u32,
-    share: &'a Arc<Share>,
+    share: &'a Arc<RoomShare>,
     at: At,
     /// The room is the row group's own ([`Taken`]).
     taken: bool,
@@ -972,7 +972,7 @@ impl ScanRoom {
     /// Wait for room for `bytes` and take it, for a row group of the
     /// question whose share of the room `share` is. What needs more than
     /// all the room there is takes all of it, and is read alone.
-    async fn take(self: &Arc<Self>, bytes: u64, share: &Arc<Share>) -> Taken {
+    async fn take(self: &Arc<Self>, bytes: u64, share: &Arc<RoomShare>) -> Taken {
         let pieces = bytes.div_ceil(ROOM_PIECE).clamp(1, u64::from(self.most)) as u32;
         // Read before the room is taken. Were the room held taken to be
         // stuck between the two, this row group's would be counted off
@@ -1048,7 +1048,7 @@ impl ScanRoom {
     /// Give back `pieces` that a row group of the question whose share is
     /// `share` was given at the room's count `marked`, and give room to
     /// those whose turn it then is.
-    fn give_back(self: &Arc<Self>, pieces: u32, marked: u64, share: &Share) {
+    fn give_back(self: &Arc<Self>, pieces: u32, marked: u64, share: &RoomShare) {
         share.held.fetch_sub(u64::from(pieces), Relaxed);
         self.free.fetch_add(u64::from(pieces), SeqCst);
         // No row group waits and no room is taken to be stuck: there are
@@ -1129,7 +1129,7 @@ pub struct Factory {
     room: Option<Arc<ScanRoom>>,
     columns: Option<Arc<HashSet<String>>>,
     /// What the question the scan is of holds of the room.
-    share: Arc<Share>,
+    share: Arc<RoomShare>,
 }
 
 impl Factory {
@@ -1140,9 +1140,9 @@ impl Factory {
     /// The same, reading a row group when `room` has room for what reading
     /// `columns` of it holds: every column when there is no list. Its row
     /// groups take their turns as those of the question whose plan is
-    /// being made ([`Share::of_the_plan`]).
+    /// being made ([`RoomShare::of_the_plan`]).
     pub fn waiting_for(self, room: Option<Arc<ScanRoom>>, columns: Option<HashSet<String>>) -> Self {
-        Factory { room, columns: columns.map(Arc::new), share: Share::of_the_plan(), ..self }
+        Factory { room, columns: columns.map(Arc::new), share: RoomShare::of_the_plan(), ..self }
     }
 }
 
@@ -1190,7 +1190,7 @@ struct Reader {
 /// let go.
 struct Admission {
     room: Arc<ScanRoom>,
-    share: Arc<Share>,
+    share: Arc<RoomShare>,
     columns: Option<Arc<HashSet<String>>>,
     /// The row groups it reads, each with how many of its rows where they
     /// are chosen. `None`: all of them, whole.
@@ -1452,8 +1452,8 @@ mod tests {
     async fn the_row_groups_that_wait_for_room_take_turns_by_question() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
-        let (long, short): (Arc<Share>, Arc<Share>) = Default::default();
-        let waiting = |bytes: u64, share: &Arc<Share>| {
+        let (long, short): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let waiting = |bytes: u64, share: &Arc<RoomShare>| {
             let (room, share) = (room.clone(), share.clone());
             tokio::spawn(async move { room.take(bytes, &share).await })
         };
@@ -1495,8 +1495,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_question_passed_over_too_long_has_the_next_turn_whatever_it_holds() {
         let room = ScanRoom::of(64 << 10);
-        let long: Arc<Share> = Arc::default();
-        let waiting = |bytes: u64, share: &Arc<Share>| {
+        let long: Arc<RoomShare> = Arc::default();
+        let waiting = |bytes: u64, share: &Arc<RoomShare>| {
             let (room, share) = (room.clone(), share.clone());
             tokio::spawn(async move { room.take(bytes, &share).await })
         };
@@ -1537,8 +1537,8 @@ mod tests {
         // Room for one row group at a time. A question has had it again
         // and again, and three more of its row groups wait.
         let room = ScanRoom::of(4 << 10);
-        let (many, came): (Arc<Share>, Arc<Share>) = Default::default();
-        let waiting = |share: &Arc<Share>| {
+        let (many, came): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let waiting = |share: &Arc<RoomShare>| {
             let (room, share) = (room.clone(), share.clone());
             tokio::spawn(async move { room.take(4 << 10, &share).await })
         };
@@ -1569,7 +1569,7 @@ mod tests {
     async fn a_question_alone_is_read_in_the_order_its_row_groups_came() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
-        let alone: Arc<Share> = Arc::default();
+        let alone: Arc<RoomShare> = Arc::default();
         let waiting = |bytes: u64| {
             let (room, alone) = (room.clone(), alone.clone());
             tokio::spawn(async move { room.take(bytes, &alone).await })
@@ -1609,7 +1609,7 @@ mod tests {
     async fn askers_that_take_no_more_rows_keep_no_other_questions_row_group_waiting() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
-        let (a, b, third): (Arc<Share>, Arc<Share>, Arc<Share>) = Default::default();
+        let (a, b, third): (Arc<RoomShare>, Arc<RoomShare>, Arc<RoomShare>) = Default::default();
         // Two askers take no more rows. What their questions hold, eight
         // pieces of the room's sixteen and four, is not let go, and a row
         // group of the first that needs eight more is in the line and is
@@ -1655,7 +1655,7 @@ mod tests {
     async fn a_question_that_holds_nothing_waits_for_no_more_than_may_be_given_back() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
-        let (a, b): (Arc<Share>, Arc<Share>) = Default::default();
+        let (a, b): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
         let waiting = |bytes: u64| {
             let room = room.clone();
             tokio::spawn(async move {
@@ -1733,7 +1733,7 @@ mod tests {
         // the small ones are read. It has its room within the time the
         // row groups being read when it came take to be let go, for none
         // is begun meanwhile.
-        let large: Arc<Share> = Arc::default();
+        let large: Arc<RoomShare> = Arc::default();
         let began = tokio::time::Instant::now();
         let first = tokio::time::timeout(reads * 100, room.take(48 << 10, &large)).await.expect("room for the large row group");
         assert!(began.elapsed() <= reads, "{:?}", began.elapsed());
@@ -1766,8 +1766,8 @@ mod tests {
     async fn a_turn_that_time_alone_brings_is_taken_when_it_falls_due() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
-        let (s, q, p): (Arc<Share>, Arc<Share>, Arc<Share>) = Default::default();
-        let waiting = |bytes: u64, share: &Arc<Share>| {
+        let (s, q, p): (Arc<RoomShare>, Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let waiting = |bytes: u64, share: &Arc<RoomShare>| {
             let (room, share) = (room.clone(), share.clone());
             tokio::spawn(async move { room.take(bytes, &share).await })
         };
@@ -1811,7 +1811,7 @@ mod tests {
     async fn a_row_group_that_waits_for_its_own_questions_room_is_in_no_others_way() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
-        let (stalled, other): (Arc<Share>, Arc<Share>) = Default::default();
+        let (stalled, other): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
         // A question holds twelve of the room's sixteen pieces and its
         // asker takes no more rows: what it holds is not let go, and a row
         // group of it that needs all the room is in the line and is
@@ -1861,7 +1861,7 @@ mod tests {
     #[test]
     fn with_none_waiting_room_is_taken_and_given_back_without_the_line() {
         let room = ScanRoom::of(64 << 10);
-        let share: Arc<Share> = Arc::default();
+        let share: Arc<RoomShare> = Arc::default();
         // The line is held by this thread for as long as another takes
         // room and gives it back: it does neither by the line, and what it
         // took is counted to its question meanwhile.
@@ -1899,7 +1899,7 @@ mod tests {
         // A question alone, with room for all it asks: a row group's room
         // taken and given back.
         let alone = ScanRoom::of(STREAMS * (64 << 10));
-        let share: Arc<Share> = Arc::default();
+        let share: Arc<RoomShare> = Arc::default();
         let others: Vec<Taken> = futures::future::join_all((1..STREAMS).map(|_| alone.take(64 << 10, &share))).await;
         let began = Instant::now();
         for _ in 0..TIMES * 100 {
@@ -1910,9 +1910,9 @@ mod tests {
         // Each question holds what one of its streams reads, which fills
         // the room, and a row group of each of its streams waits.
         let room = ScanRoom::of(QUESTIONS * (64 << 10));
-        let shares: Vec<Arc<Share>> = (0..QUESTIONS).map(|_| Arc::default()).collect();
+        let shares: Vec<Arc<RoomShare>> = (0..QUESTIONS).map(|_| Arc::default()).collect();
         let (given, mut read) = tokio::sync::mpsc::unbounded_channel();
-        let waiting = |share: &Arc<Share>| {
+        let waiting = |share: &Arc<RoomShare>| {
             let (room, share, given) = (room.clone(), share.clone(), given.clone());
             tokio::spawn(async move {
                 let _ = given.send(room.take(64 << 10, &share).await);
@@ -1957,7 +1957,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_row_group_that_stops_waiting_leaves_the_line_to_the_next() {
         let room = ScanRoom::of(64 << 10);
-        let (one, other): (Arc<Share>, Arc<Share>) = Default::default();
+        let (one, other): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
         let held = room.take(40 << 10, &other).await;
         // The one whose turn it is needs more than is free, and one of
         // the question that holds more waits behind it.

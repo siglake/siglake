@@ -653,9 +653,9 @@ struct Begun {
     whole: bool,
     /// What the question holds of the scans' room, whichever of its scans
     /// holds it, with what its plan was planned to read
-    /// ([`parquet_io::Share`]); and of that, what of each table its plan
+    /// ([`parquet_io::RoomShare`]); and of that, what of each table its plan
     /// scans, in their order: files, row groups, rows and bytes.
-    share: Arc<parquet_io::Share>,
+    share: Arc<parquet_io::RoomShare>,
     to_read: Vec<[u64; 4]>,
 }
 
@@ -1762,10 +1762,10 @@ impl Engine {
         // What the scans were planned to read, before any row is: the files,
         // row groups and rows the tables' lists, indexes and footers left,
         // and the bytes the columns asked for take in them. Counted to
-        // this plan as its scans were made ([`parquet_io::Share::plans`]):
+        // this plan as its scans were made ([`parquet_io::RoomShare::plans`]):
         // nothing of a question planned at the same instant is in it,
         // whoever asked that one.
-        let share: Arc<parquet_io::Share> = Arc::default();
+        let share: Arc<parquet_io::RoomShare> = Arc::default();
         let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
         let [files, row_groups, rows, bytes] = share.planned(None);
         let mut text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
