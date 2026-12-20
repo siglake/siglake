@@ -1729,6 +1729,10 @@ impl Uploader {
 /// - its sender is cancelled while it is being ended: the ending goes on
 ///   by itself, and the object is in the store or the upload given up.
 ///
+/// It is given up once none of its parts is on its way ([`given_up`]): a
+/// store keeps a part that reaches it after its upload was given up, and
+/// the upload with it.
+///
 /// What is left is a process that is killed, or that ends before those
 /// tasks have: for that a bucket wants its rule all the same.
 pub(crate) struct Upload {
@@ -1763,6 +1767,42 @@ fn not_given_up(err: &object_store::Error) {
     eprintln!("an upload that was given up could not be cancelled in the store, which keeps its parts until a rule of the bucket clears them: {err:#}");
 }
 
+/// How long the parts of an upload that are on their way are waited for
+/// before it is given up.
+const PARTS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Wait until no part of the upload is on its way: the first failure among
+/// them, if one failed.
+async fn arrived(writer: &mut WriteMultipart) -> Option<object_store::Error> {
+    let mut failed = None;
+    // Each wait ends at the first part that failed, with the rest still on
+    // their way.
+    while let Err(err) = writer.wait_for_capacity(0).await {
+        if failed.is_none() {
+            failed = Some(err);
+        }
+    }
+    failed
+}
+
+/// Give an upload up in the store, once none of its parts is on its way.
+///
+/// A store keeps a part that reaches it after its upload was given up, and
+/// the upload with it: S3 says so of itself, and that an upload may have
+/// to be given up more than once for it. A part that is cut off as it is
+/// sent may have reached the store whole, and is stored a moment after the
+/// giving up was answered. So the parts on their way are let arrive first,
+/// for [`PARTS_WITHIN`] at the most: a store that answers nothing would
+/// else hold the giving up, and a server that is stopping with it. What
+/// that costs is those parts sent to their end, as many as the upload
+/// sends at once.
+async fn given_up(mut writer: WriteMultipart) {
+    let _ = tokio::time::timeout(PARTS_WITHIN, arrived(&mut writer)).await;
+    if let Err(err) = writer.abort().await {
+        not_given_up(&err);
+    }
+}
+
 impl Upload {
     /// Begin sending the object `key` in parts of `part_bytes`.
     pub(crate) async fn begin(store: &Store, key: &StorePath, part_bytes: usize) -> Result<Upload> {
@@ -1788,15 +1828,23 @@ impl Upload {
         }
     }
 
-    /// End the upload: the object is in the store when this says so. Where
-    /// a part or the ending fails the client gives the upload up itself.
-    /// On a task of its own, so that a sender cancelled here leaves an
-    /// object or nothing, and not parts.
+    /// End the upload: the object is in the store when this says so. The
+    /// parts on their way arrive first, and where one of them failed the
+    /// upload is given up then; where the last part or the ending fails
+    /// the client gives the upload up itself, with nothing else on its
+    /// way. On a task of its own, so that a sender cancelled here leaves
+    /// an object or nothing, and not parts.
     pub(crate) async fn finish(mut self) -> Result<()> {
-        let Some(writer) = self.writer.take() else { bail!("the upload was given up") };
+        let Some(mut writer) = self.writer.take() else { bail!("the upload was given up") };
         let settling = Settling::new();
         let ended = tokio::spawn(async move {
-            let ended = writer.finish().await;
+            let ended = match arrived(&mut writer).await {
+                Some(failed) => {
+                    given_up(writer).await;
+                    Err(failed)
+                }
+                None => writer.finish().await.map(|_| ()),
+            };
             drop(settling);
             ended
         });
@@ -1809,11 +1857,16 @@ impl Upload {
         self.give_up().await;
     }
 
+    /// On a task of its own, so that a sender cancelled meanwhile leaves
+    /// nothing behind either.
     async fn give_up(&mut self) {
         if let Some(writer) = self.writer.take() {
-            if let Err(err) = writer.abort().await {
-                not_given_up(&err);
-            }
+            let settling = Settling::new();
+            let given = tokio::spawn(async move {
+                given_up(writer).await;
+                drop(settling);
+            });
+            let _ = given.await;
         }
     }
 
@@ -1846,9 +1899,7 @@ impl Drop for Upload {
         let Ok(runtime) = Handle::try_current() else { return };
         let settling = Settling::new();
         runtime.spawn(async move {
-            if let Err(err) = writer.abort().await {
-                not_given_up(&err);
-            }
+            given_up(writer).await;
             drop(settling);
         });
     }
@@ -2003,6 +2054,11 @@ mod tests {
         ended: Arc<AtomicU64>,
         given_up: Arc<AtomicU64>,
         held: Arc<tokio::sync::watch::Sender<bool>>,
+        /// How long the store takes over a part once it has been sent one,
+        /// in milliseconds, and the parts that it stored after their
+        /// upload had been given up.
+        slow_ms: AtomicU64,
+        late: Arc<AtomicU64>,
         /// While this says so every object put whole is refused as by a
         /// store that has too much, and how many have been.
         refusing: std::sync::atomic::AtomicBool,
@@ -2011,7 +2067,7 @@ mod tests {
 
     impl Sent {
         fn over(fails_from: u64) -> (Store, Arc<Sent>) {
-            let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0), refusing: Default::default(), refused: Default::default() });
+            let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), slow_ms: Default::default(), late: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0), refusing: Default::default(), refused: Default::default() });
             (Store { store: sent.clone(), prefix: String::new(), url: "memory:///sent".into(), pointer: None, again: None }, sent)
         }
 
@@ -2042,7 +2098,7 @@ mod tests {
         async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             let upload = self.inner.put_multipart_opts(location, opts).await?;
             self.begun.fetch_add(1, Relaxed);
-            Ok(Box::new(SentUpload { upload, parts: 0, fails_from: self.fails_from, ended: self.ended.clone(), given_up: self.given_up.clone(), held: self.held.clone() }))
+            Ok(Box::new(SentUpload { upload, parts: 0, fails_from: self.fails_from, ended: self.ended.clone(), given_up: self.given_up.clone(), held: self.held.clone(), slow: Duration::from_millis(self.slow_ms.load(Relaxed)), late: self.late.clone(), gone: Default::default() }))
         }
 
         async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
@@ -2074,6 +2130,9 @@ mod tests {
         ended: Arc<AtomicU64>,
         given_up: Arc<AtomicU64>,
         held: Arc<tokio::sync::watch::Sender<bool>>,
+        slow: Duration,
+        late: Arc<AtomicU64>,
+        gone: Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -2084,7 +2143,26 @@ mod tests {
                 let refused = object_store::Error::Generic { store: "sent", source: format!("Server returned non-2xx status code: 503 Service Unavailable: part {}", self.parts).into() };
                 return Box::pin(async move { Err(refused) });
             }
-            self.upload.put_part(data)
+            let part = self.upload.put_part(data);
+            if self.slow.is_zero() {
+                return part;
+            }
+            // A store goes on with a part it has been sent, whether or not
+            // its sender still waits for the answer.
+            let (slow, late, gone) = (self.slow, self.late.clone(), self.gone.clone());
+            let stored = tokio::spawn(async move {
+                tokio::time::sleep(slow).await;
+                if gone.load(Relaxed) {
+                    late.fetch_add(1, Relaxed);
+                }
+                part.await
+            });
+            Box::pin(async move {
+                match stored.await {
+                    Ok(put) => put,
+                    Err(err) => Err(object_store::Error::Generic { store: "sent", source: Box::new(err) }),
+                }
+            })
         }
 
         async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
@@ -2096,6 +2174,7 @@ mod tests {
         }
 
         async fn abort(&mut self) -> object_store::Result<()> {
+            self.gone.store(true, Relaxed);
             self.given_up.fetch_add(1, Relaxed);
             self.upload.abort().await
         }
@@ -2207,6 +2286,56 @@ mod tests {
         sent.held.send_replace(false);
         comes_to(&sent, (1, 1, 0)).await;
         assert_eq!(listed(store.clone()).await, 1);
+    }
+
+    /// A store keeps a part that reaches it after its upload was given up,
+    /// and the upload with it. So an upload is given up once none of its
+    /// parts is on its way: where a part of it is refused while others are
+    /// being sent, or at its end, and where its sender gives it up or lets
+    /// go of it. The store here takes a tenth of a second over a part.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_is_given_up_once_none_of_its_parts_is_on_its_way() {
+        let bytes = Bytes::from(vec![7u8; 6 * 1024]);
+        let slow = |fails_from: u64| {
+            let (store, sent) = Sent::over(fails_from);
+            sent.slow_ms.store(100, Relaxed);
+            (store, sent)
+        };
+        // Given up, and nothing of it stored afterwards, however long the
+        // store is given.
+        async fn none_late(sent: &Sent, what: &str) {
+            let began = Instant::now();
+            while sent.counted() != (1, 0, 1) {
+                assert!(began.elapsed() < Duration::from_secs(10), "{what}: {:?}", sent.counted());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(sent.late.load(Relaxed), 0, "{what}: parts were stored after their upload had been given up");
+        }
+
+        // Its third part refused, with two on their way and more to send.
+        let (store, sent) = slow(3);
+        put_multipart(&store, &store.key("refused"), bytes.clone(), 1024, 2).await.unwrap_err();
+        none_late(&sent, "a part refused").await;
+
+        // Its third and last part refused, which its end finds.
+        let (store, sent) = slow(3);
+        put_multipart(&store, &store.key("refused-last"), bytes.slice(..3 * 1024), 1024, 8).await.unwrap_err();
+        none_late(&sent, "the last part refused").await;
+
+        // Given up by its sender with three parts on their way.
+        let (store, sent) = slow(u64::MAX);
+        let mut upload = Upload::begin(&store, &store.key("given-up"), 1024).await.unwrap();
+        upload.put(bytes.slice(..3 * 1024));
+        upload.abort().await;
+        none_late(&sent, "given up by its sender").await;
+
+        // Let go of with three parts on their way.
+        let (store, sent) = slow(u64::MAX);
+        let mut upload = Upload::begin(&store, &store.key("let-go"), 1024).await.unwrap();
+        upload.put(bytes.slice(..3 * 1024));
+        drop(upload);
+        none_late(&sent, "let go of").await;
     }
 
     #[test]

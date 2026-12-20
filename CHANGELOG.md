@@ -144,7 +144,10 @@
   under way when its server or its compactor was told to stop was left with
   its process. And whatever was cancelled in the middle of sending left its
   upload where it stood. Now each is given up: at the failure of a part,
-  and by a task of its own when what was sending it is let go of. A server
+  and by a task of its own when what was sending it is let go of. The
+  parts of it that are on their way are let arrive first, for 10 s at the
+  most: S3 keeps a part that reaches it after its upload was given up, and
+  the upload with it. A server
   or compactor that stops ends its merges of old files where they are and
   waits, up to 20 s, for what they were sending to be given up; an upload
   whose sender goes while it is being ended is ended by itself. A process

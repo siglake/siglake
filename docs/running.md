@@ -975,8 +975,10 @@ An object sent in parts is in the store once its upload is ended, and a
 store keeps the parts of an upload that is neither ended nor given up: they
 are in no listing, and they are charged for. So an upload that a server or
 a compactor will not end it gives up: when one of its parts fails, when the
-merge it is for fails, and when what was sending it is let go of. A merge
-of old files that is under way when its server or compactor is told to
+merge it is for fails, and when what was sending it is let go of. Its parts
+that are on their way are let arrive first, for 10 s at the most: a store
+keeps a part that reaches it after its upload was given up, and the upload
+with it. A merge of old files that is under way when its server or compactor is told to
 stop is not waited for: it is ended where it is, and the program waits, up
 to 20 s, for what it was sending to be given up. A file it had already
 stored whole is cleared with the other files no version names. A process
