@@ -319,53 +319,8 @@ impl Known {
 #[derive(Default)]
 struct Telling {
     told: AtomicU64,
-    before: Gate,
-    between: Gate,
-}
-
-/// A gate of a test's: whoever passes is counted as it comes, and waits
-/// while the gate is shut.
-#[cfg(test)]
-#[derive(Default)]
-struct Gate {
-    /// Whether it is shut, and how many have come to it.
-    at: Mutex<(bool, u64)>,
-    moved: std::sync::Condvar,
-}
-
-#[cfg(test)]
-impl Gate {
-    fn at(&self) -> std::sync::MutexGuard<'_, (bool, u64)> {
-        self.at.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn shut(&self) {
-        self.at().0 = true;
-    }
-
-    fn open(&self) {
-        self.at().0 = false;
-        self.moved.notify_all();
-    }
-
-    fn pass(&self) {
-        let mut at = self.at();
-        at.1 += 1;
-        self.moved.notify_all();
-        while at.0 {
-            at = self.moved.wait(at).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-
-    /// Wait until `come` have come to it.
-    fn come(&self, come: u64) {
-        let mut at = self.at();
-        while at.1 < come {
-            let (still, waited) = self.moved.wait_timeout(at, Duration::from_secs(20)).unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(still.1 >= come || !waited.timed_out(), "no one came to a test's gate");
-            at = still;
-        }
-    }
+    before: crate::held::Gate,
+    between: crate::held::Gate,
 }
 
 /// A part of `whole` that was read a moment after it, as it is said beside

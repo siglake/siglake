@@ -3,7 +3,10 @@
 //! (see [`most_for`]) and remembers the most they have held, so that the
 //! most can be set from what questions are seen to need.
 
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::Arc;
 
 use datafusion::common::{DataFusionError, Result};
@@ -348,6 +351,18 @@ impl LetGo {
 /// what a table's indexes hold of its answer ([`counted`]). So the reader
 /// can tell when what a question held has been given back, which is after
 /// the question is let go of and not at once: see [`Mine::back`].
+///
+/// The two counts are kept in one order, so that the question's is never
+/// less than its part of the reader's: what is taken is counted to the
+/// question first and to the reader's count after, and what is given back
+/// leaves the reader's count first and the question's after. A step has
+/// four ways to either count, and no other: it takes without asking
+/// (`grow`, and `resize` to more), asks (`try_grow`, and `try_resize` to
+/// more), gives back (`shrink`, `try_shrink`, `free`, `resize` and
+/// `try_resize` to less, and its end, which frees what it holds), and it
+/// registers and ends its registration. What it splits off or hands to
+/// another hold of the same registration moves between the two and
+/// reaches neither count.
 #[derive(Debug)]
 pub(crate) struct Own {
     all: Arc<dyn MemoryPool>,
@@ -362,26 +377,32 @@ pub(crate) struct Own {
     /// The log has said that what it holds was not back [`BACK_WITHIN`]
     /// after it was let go of: said once.
     said: std::sync::atomic::AtomicBool,
+    /// What a test holds of a step's asking ([`Asking`]).
+    #[cfg(test)]
+    asking: Asking,
 }
 
 impl Own {
     /// What the question holds now.
     pub(crate) fn held(&self) -> usize {
-        self.held.load(Relaxed)
+        self.held.load(SeqCst)
     }
 
     /// Whether the reader has let go of the question.
     #[cfg(test)]
     pub(crate) fn was_let_go(&self) -> bool {
-        self.let_go.load(Relaxed)
+        self.let_go.load(SeqCst)
     }
 
     fn more(&self, bytes: usize) {
-        self.held.fetch_add(bytes, Relaxed);
+        self.held.fetch_add(bytes, SeqCst);
     }
 
+    /// Whoever takes the count to nothing wakes the wait: also where what
+    /// was counted for a step's asking is taken back because the step was
+    /// refused, so a wait that saw a count that came and went looks again.
     fn less(&self, bytes: usize) {
-        if bytes > 0 && self.held.fetch_sub(bytes, Relaxed) == bytes {
+        if bytes > 0 && self.held.fetch_sub(bytes, SeqCst) == bytes {
             self.nothing.notify_waiters();
         }
     }
@@ -403,7 +424,9 @@ impl Own {
     /// The same, where whoever lets go of it knows whether `others` hold
     /// what its plan was run with.
     fn let_go_of(self: &Arc<Self>, others: bool) {
-        self.let_go.store(true, Relaxed);
+        // Said before anyone looks at what the question holds, and in the
+        // one order with a step's asking: see `try_grow`.
+        self.let_go.store(true, SeqCst);
         // Kept count of where something is counted to it or may yet be.
         // A step that holds memory holds this as well, and a question's
         // own hold on it is two ([`Mine`]); a task that holds nothing yet
@@ -466,24 +489,58 @@ impl MemoryPool for Own {
     }
 
     /// What a step takes without asking is counted, and is not refused:
-    /// also of a question let go of.
+    /// also of a question let go of. To the question first.
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
-        self.all.grow(reservation, additional);
         self.more(additional);
+        #[cfg(test)]
+        self.asking.counted.pass();
+        self.all.grow(reservation, additional);
     }
 
+    /// Out of the reader's count first.
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.all.shrink(reservation, shrink);
+        #[cfg(test)]
+        self.asking.back.pass();
         self.less(shrink);
     }
 
+    /// What a step asks for is counted to the question first, then the
+    /// step looks whether the reader has let go, and only then is the
+    /// reader's count asked. Whoever lets go says so first and looks at
+    /// what the question holds after ([`Own::let_go_of`], [`Mine::back`]):
+    /// so either the step finds that the reader has let go, and is
+    /// refused, or the look finds what the step asks for, and the wait
+    /// holds for it. In the order this had before, with the question's
+    /// count last, a step that had looked a moment before the reader let
+    /// go was given what it asked for after the wait had found nothing
+    /// held: seen once in some thousands of runs on a busy machine, as
+    /// the 5,488 bytes of a hash aggregate that a task come late to its
+    /// thread was building. Refused, by this or by the reader's count,
+    /// what was counted for the asking is taken back, which wakes a wait
+    /// that saw it ([`Own::less`]).
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()> {
-        if additional > 0 && self.let_go.load(Relaxed) {
+        if additional == 0 {
+            return self.all.try_grow(reservation, additional);
+        }
+        // A question let go of before this is refused with nothing counted.
+        if self.let_go.load(SeqCst) {
             return Err(DataFusionError::External(Box::new(LetGo)));
         }
-        self.all.try_grow(reservation, additional)?;
         self.more(additional);
-        Ok(())
+        #[cfg(test)]
+        self.asking.counted.pass();
+        if self.let_go.load(SeqCst) {
+            self.less(additional);
+            return Err(DataFusionError::External(Box::new(LetGo)));
+        }
+        #[cfg(test)]
+        self.asking.looked.pass();
+        let given = self.all.try_grow(reservation, additional);
+        if given.is_err() {
+            self.less(additional);
+        }
+        given
     }
 
     /// Of every question's, as the steps of a plan that ask it mean it.
@@ -597,7 +654,17 @@ impl Mine {
         // kept count of no longer than they hold something, however seldom
         // anyone reads what they hold.
         gone.held();
-        let own = Arc::new(Own { all, held: AtomicUsize::new(0), nothing: tokio::sync::Notify::new(), gone, let_go: Default::default(), kept: Default::default(), said: Default::default() });
+        let own = Arc::new(Own {
+            all,
+            held: AtomicUsize::new(0),
+            nothing: tokio::sync::Notify::new(),
+            gone,
+            let_go: Default::default(),
+            kept: Default::default(),
+            said: Default::default(),
+            #[cfg(test)]
+            asking: Default::default(),
+        });
         let env = env_of(&own, env);
         let mine = Mine { own, env, waiting: Default::default(), first: Default::default(), waited: Default::default() };
         // Whoever began the work this is part of says so if it lets go of
@@ -705,6 +772,66 @@ impl Wait {
             Wait::Again => {
                 format!("a question begun again for a table that moved on waited {waited:.1} s before it began again, for the {held} MiB of memory its reading before holds still, and waits no longer: that reading's tasks have not ended")
             }
+        }
+    }
+}
+
+/// What a test holds of a step between the question's count and the
+/// reader's: gates the step waits at while the test holds them shut. One
+/// when what it takes has been counted to the question and the reader's
+/// count has not been told, before a step that asks looks whether the
+/// reader has let go; one after that look and before the reader's count is
+/// asked ([`Own::try_grow`]); and one when what it gives back is out of the
+/// reader's count and not yet out of the question's.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Asking {
+    counted: Gate,
+    looked: Gate,
+    back: Gate,
+}
+
+/// A gate of a test's: whoever passes is counted as it comes, and waits
+/// while the gate is shut.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    /// Whether it is shut, and how many have come to it.
+    at: std::sync::Mutex<(bool, u64)>,
+    moved: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl Gate {
+    fn at(&self) -> std::sync::MutexGuard<'_, (bool, u64)> {
+        self.at.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn shut(&self) {
+        self.at().0 = true;
+    }
+
+    pub(crate) fn open(&self) {
+        self.at().0 = false;
+        self.moved.notify_all();
+    }
+
+    pub(crate) fn pass(&self) {
+        let mut at = self.at();
+        at.1 += 1;
+        self.moved.notify_all();
+        while at.0 {
+            at = self.moved.wait(at).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Wait until `come` have come to it.
+    pub(crate) fn come(&self, come: u64) {
+        let mut at = self.at();
+        while at.1 < come {
+            let (still, waited) = self.moved.wait_timeout(at, std::time::Duration::from_secs(20)).unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(still.1 >= come || !waited.timed_out(), "no one came to a test's gate");
+            at = still;
         }
     }
 }
@@ -990,6 +1117,121 @@ mod tests {
         drop(other);
         assert_eq!((gone.held(), all.reserved(), gone.let_go().len()), (0, 0, 0));
         assert_eq!(gone.waited(), Waited { replies: 0, seconds: 0.0, not_back: 0 });
+    }
+
+    /// A step of the question `mine` is of that does `work` on a thread of
+    /// its own, where a test's gate may hold it.
+    fn on_its_own<T: Send + 'static>(step: MemoryReservation, work: impl FnOnce(MemoryReservation) -> T + Send + 'static) -> std::thread::JoinHandle<T> {
+        std::thread::spawn(move || work(step))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_step_asks_for_as_the_reader_lets_go_is_refused_or_waited_for() {
+        let (all, gone, env) = counted_over();
+        // A step has asked, and what it asks for is counted to its
+        // question: the reader lets go before the step has looked. The
+        // wait finds what the step asks for, and holds for it also when
+        // nothing else is held; the step finds that the reader has let go,
+        // is refused, and what was counted for it is taken back.
+        {
+            let mine = Mine::of(all.clone(), &env, gone.clone());
+            let own = mine.own();
+            let held = step_of(&mine, "held");
+            held.try_grow(100).expect("within the most");
+            own.asking.counted.shut();
+            let asking = on_its_own(step_of(&mine, "late"), |late| late.try_grow(300));
+            own.asking.counted.come(2);
+            let mut reply = std::pin::pin!(mine.back(None));
+            assert!(futures::poll!(reply.as_mut()).is_pending() && own.was_let_go());
+            drop(held);
+            assert!(futures::poll!(reply.as_mut()).is_pending(), "the reply did not wait for what a step was asking for");
+            assert_eq!((own.held(), all.reserved()), (300, 0));
+            own.asking.counted.open();
+            let refused = asking.join().expect("the step").expect_err("a step was given memory after the reader had let go of its question");
+            assert!(LetGo::said(&refused), "{refused}");
+            reply.await;
+            assert_eq!((own.held(), all.reserved(), gone.waited().replies), (0, 0, 1));
+        }
+        // A step has looked, and the reader had not let go: it lets go
+        // before the reader's count is asked. The step is given what it
+        // asked for, as it would have been a moment earlier, and the wait
+        // holds until that is back: it is not given behind the reply.
+        {
+            let mine = Mine::of(all.clone(), &env, gone.clone());
+            let own = mine.own();
+            own.asking.looked.shut();
+            let asking = on_its_own(step_of(&mine, "late"), |late| late.try_grow(300).map(|()| late));
+            own.asking.looked.come(1);
+            let mut reply = std::pin::pin!(mine.back(None));
+            assert!(futures::poll!(reply.as_mut()).is_pending());
+            assert_eq!((own.held(), all.reserved()), (300, 0), "what a step asks for was not counted to its question before the reader's count was asked");
+            own.asking.looked.open();
+            let late = asking.join().expect("the step").expect("asked before the reader let go");
+            assert_eq!((own.held(), all.reserved()), (300, 300));
+            assert!(futures::poll!(reply.as_mut()).is_pending());
+            drop(late);
+            reply.await;
+            assert_eq!((own.held(), all.reserved(), gone.waited().replies), (0, 0, 2));
+        }
+        // The same, and the reader's count refuses: what was counted to
+        // the question for the asking is taken back, and the wait that saw
+        // it ends.
+        {
+            let other = Mine::of(all.clone(), &env, gone.clone());
+            let theirs = step_of(&other, "theirs");
+            theirs.try_grow(900).expect("within the most");
+            let mine = Mine::of(all.clone(), &env, gone.clone());
+            let own = mine.own();
+            own.asking.looked.shut();
+            let asking = on_its_own(step_of(&mine, "late"), |late| late.try_grow(300));
+            own.asking.looked.come(1);
+            let mut reply = std::pin::pin!(mine.back(None));
+            assert!(futures::poll!(reply.as_mut()).is_pending());
+            assert_eq!((own.held(), all.reserved()), (300, 900));
+            own.asking.looked.open();
+            let refused = asking.join().expect("the step").expect_err("more than the most was given");
+            assert!(matches!(refused, DataFusionError::ResourcesExhausted(_)) && !LetGo::said(&refused), "{refused}");
+            reply.await;
+            assert_eq!((own.held(), all.reserved(), gone.waited().replies), (0, 900, 3));
+        }
+        assert_eq!(gone.waited().not_back, 0);
+    }
+
+    #[test]
+    fn the_questions_count_is_never_less_than_its_part_of_the_readers() {
+        let (all, gone, env) = counted_over();
+        let mine = Mine::of(all.clone(), &env, gone.clone());
+        let own = mine.own();
+        // Taken without asking: counted to the question before the reader's count has it.
+        own.asking.counted.shut();
+        let taking = on_its_own(step_of(&mine, "step"), |step| {
+            step.grow(200);
+            step
+        });
+        own.asking.counted.come(1);
+        assert_eq!((own.held(), all.reserved()), (200, 0));
+        own.asking.counted.open();
+        let step = taking.join().expect("the step");
+        assert_eq!((own.held(), all.reserved()), (200, 200));
+        // Given back: out of the reader's count before it is out of the question's.
+        own.asking.back.shut();
+        let giving = on_its_own(step, |step| {
+            step.shrink(150);
+            step
+        });
+        own.asking.back.come(1);
+        assert_eq!((own.held(), all.reserved()), (200, 50));
+        own.asking.back.open();
+        // And so at its end, which frees what it holds still.
+        let step = giving.join().expect("the step");
+        assert_eq!((own.held(), all.reserved()), (50, 50));
+        own.asking.back.shut();
+        let ending = on_its_own(step, drop);
+        own.asking.back.come(2);
+        assert_eq!((own.held(), all.reserved()), (50, 0));
+        own.asking.back.open();
+        ending.join().expect("the step");
+        assert_eq!((own.held(), all.reserved()), (0, 0));
     }
 
     #[tokio::test(start_paused = true)]
