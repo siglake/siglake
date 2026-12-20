@@ -66,6 +66,57 @@ pub fn inflate(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, I
     }
 }
 
+/// [`inflate`] for a body read back from a file, which may say of itself
+/// what no sender's request did: nothing the body says sizes an allocation
+/// beyond what its own bytes could hold or `limit`, whichever is less, and
+/// an allocation that cannot be made is an error here and not the end of
+/// the process. A gzip member's last four bytes are held to what a deflate
+/// stream of the body's length can grow to (1032 times its length, and no
+/// further); the room a zstd frame's header asks for is asked of the
+/// allocator in a way that can be refused, and is touched only as far as
+/// the frame decompresses.
+pub fn inflate_back(encoding: Encoding, body: Bytes, limit: usize) -> Result<Bytes, InflateError> {
+    match encoding {
+        Encoding::Identity => {
+            if body.len() > limit {
+                return Err(InflateError::TooLarge);
+            }
+            Ok(body)
+        }
+        Encoding::Gzip => {
+            if body.len() < 18 {
+                return Err(InflateError::Corrupt);
+            }
+            let size = u32::from_le_bytes(body[body.len() - 4..].try_into().unwrap()) as usize;
+            if size > limit {
+                return Err(InflateError::TooLarge);
+            }
+            if size > body.len().saturating_mul(1032).saturating_add(64) {
+                return Err(InflateError::Corrupt);
+            }
+            let mut out: Vec<u8> = Vec::new();
+            out.try_reserve_exact(size).map_err(|_| InflateError::TooLarge)?;
+            out.resize(size, 0);
+            let n = INFLATE.with(|d| d.borrow_mut().gzip_decompress(&body, &mut out)).map_err(|_| InflateError::Corrupt)?;
+            out.truncate(n);
+            Ok(Bytes::from(out))
+        }
+        Encoding::Zstd => {
+            let size = match zstd::zstd_safe::get_frame_content_size(&body) {
+                Ok(Some(size)) => usize::try_from(size).map_err(|_| InflateError::TooLarge)?,
+                _ => return unzstd_stream(&body, limit),
+            };
+            if size > limit {
+                return Err(InflateError::TooLarge);
+            }
+            let mut out: Vec<u8> = Vec::new();
+            out.try_reserve_exact(size).map_err(|_| InflateError::TooLarge)?;
+            UNZSTD.with(|d| d.borrow_mut().decompress_to_buffer(&body[..], &mut out)).map_err(|_| InflateError::Corrupt)?;
+            Ok(Bytes::from(out))
+        }
+    }
+}
+
 /// Decode a zstd frame of unknown size in pieces, stopping at `limit`, so the
 /// memory a request takes follows what it holds and not what it may hold.
 fn unzstd_stream(body: &[u8], limit: usize) -> Result<Bytes, InflateError> {
@@ -101,6 +152,38 @@ mod tests {
         }
         // Long enough to carry a size trailer, which here says zero bytes.
         assert_eq!(inflate(Encoding::Gzip, Bytes::from(vec![0u8; 24]), 100), Err(InflateError::Corrupt));
+    }
+
+    /// A zstd frame's header and nothing after it, which says the frame
+    /// holds `size` bytes.
+    pub(crate) fn zstd_that_says(size: u64) -> Vec<u8> {
+        // The magic, a descriptor of one segment with eight bytes of size, the size.
+        [&[0x28, 0xb5, 0x2f, 0xfd, 0xe0][..], &size.to_le_bytes()[..]].concat()
+    }
+
+    #[test]
+    fn a_body_read_back_from_a_file_sizes_no_allocation_by_what_it_says_of_itself() {
+        let raw: Vec<u8> = (0..50_000u32).flat_map(|i| (i % 251).to_le_bytes()).collect();
+        // What a sender compressed reads back as it inflates, under any limit it is within.
+        for encoding in [Encoding::Identity, Encoding::Gzip, Encoding::Zstd] {
+            let wire = Bytes::from(compress(encoding, &raw).unwrap());
+            assert_eq!(inflate_back(encoding, wire.clone(), raw.len()).unwrap(), raw);
+            assert_eq!(inflate_back(encoding, wire.clone(), usize::MAX >> 1).unwrap(), raw);
+            assert_eq!(inflate_back(encoding, wire, raw.len() - 1), Err(InflateError::TooLarge));
+        }
+        // A zstd header that names more than a machine has: an error under
+        // the limit of a start, which is none, and not the end of the process.
+        for size in [1u64 << 62, 1 << 46, (usize::MAX >> 1) as u64] {
+            let said = Bytes::from(zstd_that_says(size));
+            assert!(matches!(zstd::zstd_safe::get_frame_content_size(&said), Ok(Some(named)) if named == size));
+            assert!(inflate_back(Encoding::Zstd, said.clone(), usize::MAX >> 1).is_err(), "{size}");
+            assert_eq!(inflate_back(Encoding::Zstd, said, 1 << 30), Err(InflateError::TooLarge));
+        }
+        // A gzip member whose last four bytes say more than its bytes could hold.
+        let mut gzip = compress(Encoding::Gzip, &raw[..2_000]).unwrap();
+        let end = gzip.len();
+        gzip[end - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(inflate_back(Encoding::Gzip, Bytes::from(gzip), usize::MAX >> 1), Err(InflateError::Corrupt));
     }
 
     #[test]

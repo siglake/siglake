@@ -39,6 +39,20 @@
 #     alone    the file is its first request alone, and one byte of that
 #              is another: the same, with no rows, and the file is in the
 #              log no longer once it is kept.
+#   what the bytes of a request can and cannot make a start do, each on a
+#   copy:
+#     within   the file ends in the middle of a request whose bytes, as its
+#              sender sent them, hold a whole request of the log, checksum
+#              and all. A server told `--wal-stop-at-damage` is to start
+#              with the 30 rows before it, say one segment ended torn, and
+#              keep nothing: nothing is looked for in the request a server
+#              was writing when it stopped.
+#     says     one byte of the second request is another, and after it
+#              stands a request, whole by its checksum, that says it
+#              decompresses to 2^62 bytes. As flipped, with 130 rows; and
+#              the start that goes on says that request is larger than any
+#              a server takes, where it could have asked the machine for
+#              the bytes and ended.
 #
 # The line appended to /data/results/log-guard-check.jsonl has "same" true
 # when everything was as written. Its directory, /data/log-guard-<label>,
@@ -72,7 +86,7 @@ SECOND_SAID=false; grep -q "another server holds the log in $W/wal (process $FIR
 python3 "$HERE/log_guard_check.py" send "$A" 10 20 30 40 50 > "$W/send.log" 2>&1
 SENT_RC=$?
 kill -9 $FIRST; wait $FIRST 2> /dev/null
-for copy in torn nothing flipped hole last alone; do cp -r "$W/wal" "$W/$copy"; done
+for copy in torn nothing flipped hole last alone within says; do cp -r "$W/wal" "$W/$copy"; done
 serve "$A" "$W/wal" > "$W/after.log" 2>&1 &
 AFTER=$!
 AFTER_READY=false; ready "$A" $AFTER && AFTER_READY=true
@@ -103,7 +117,7 @@ NOTHING_LEFT="$(find "$W/nothing" -name '*.wal' | wc -l)"
 
 # --- damage -------------------------------------------------------------------
 damaged() {  # <copy>: prints what was found as JSON fields
-  local copy="$1" file before size kept told stop_said unchanged none went rows said same files bytes kept_bytes after files_after kept_after still
+  local copy="$1" large file before size kept told stop_said unchanged none went rows said same files bytes kept_bytes after files_after kept_after still
   file="$(segment "$W/$copy")"; before="$(sha256sum < "$file")"; size="$(stat -c %s "$file")"
   kept="$W/$copy/damaged/$(basename "$(dirname "$file")")+$(basename "$file").kept"
   # Told to stop at damage.
@@ -116,13 +130,14 @@ damaged() {  # <copy>: prints what was found as JSON fields
   went="$(start_on "$copy")"; rows="$(rows_of "$W/$copy.log")"
   said=false; grep -q "^the log is damaged in $file: .*may have been acknowledged, and is not in the table.*kept as it was found at $kept" "$W/$copy.log" && said=true
   same=false; [[ -f "$kept" && "$(sha256sum < "$kept")" == "$before" ]] && same=true
+  large=false; grep -q "^the log is damaged in $file: .*is larger than any request a server takes" "$W/$copy.log" && large=true
   files="$(counted "$W/$copy.metrics" wal_damaged_files)"; bytes="$(counted "$W/$copy.metrics" wal_damaged_bytes)"; kept_bytes="$(counted "$W/$copy.metrics" wal_damaged_kept_bytes)"
   cp "$W/$copy.log" "$W/$copy.went.log"
   # Started once more: nothing is damaged now, and what was kept is there and counted still.
   after="$(start_on "$copy")"
   files_after="$(counted "$W/$copy.metrics" wal_damaged_files)"; kept_after="$(counted "$W/$copy.metrics" wal_damaged_kept_bytes)"
   still=false; [[ -f "$kept" && "$(sha256sum < "$kept")" == "$before" && "$(find "$W/$copy/damaged" -type f | wc -l)" == 1 ]] && still=true
-  echo "{\"file_bytes\":$size,\"told_to_stop\":\"$told\",\"stop_said\":$stop_said,\"file_unchanged\":$unchanged,\"stop_kept_nothing\":$none,\"start\":\"$went\",\"rows\":${rows:-null},\"said\":$said,\"kept_as_found\":$same,\"damaged_files\":${files:-null},\"damaged_bytes\":${bytes:-null},\"kept_bytes\":${kept_bytes:-null},\"start_after\":\"$after\",\"damaged_files_after\":${files_after:-null},\"kept_bytes_after\":${kept_after:-null},\"kept_still\":$still}"
+  echo "{\"file_bytes\":$size,\"told_to_stop\":\"$told\",\"stop_said\":$stop_said,\"file_unchanged\":$unchanged,\"stop_kept_nothing\":$none,\"start\":\"$went\",\"rows\":${rows:-null},\"said\":$said,\"kept_as_found\":$same,\"said_larger_than_a_server_takes\":$large,\"damaged_files\":${files:-null},\"damaged_bytes\":${bytes:-null},\"kept_bytes\":${kept_bytes:-null},\"start_after\":\"$after\",\"damaged_files_after\":${files_after:-null},\"kept_bytes_after\":${kept_after:-null},\"kept_still\":$still}"
 }
 python3 "$HERE/log_guard_check.py" flip "$(segment "$W/flipped")" 2
 FLIPPED="$(damaged flipped)"
@@ -134,12 +149,20 @@ python3 "$HERE/log_guard_check.py" cut "$(segment "$W/alone")" 1 0
 python3 "$HERE/log_guard_check.py" flip "$(segment "$W/alone")" 0
 ALONE="$(damaged alone)"
 
-python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$LAST" "$ALONE" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
+# --- what the bytes of a request can and cannot make a start do ---------------
+python3 "$HERE/log_guard_check.py" within "$(segment "$W/within")" 2
+WITHIN="$(start_on within --wal-stop-at-damage)"; WITHIN_ROWS="$(rows_of "$W/within.log")"
+WITHIN_SAID=false; grep -q "^1 wal segments ended torn" "$W/within.log" && WITHIN_SAID=true
+WITHIN_KEPT="$(find "$W/within/damaged" -type f 2> /dev/null | wc -l)"
+python3 "$HERE/log_guard_check.py" says "$(segment "$W/says")" 1
+SAYS="$(damaged says)"
+
+python3 - "$L" "$SECOND_RC" "$SECOND_SAID" "$SENT_RC" "$AFTER_READY" "${AFTER_ROWS:-}" "$TORN" "${TORN_ROWS:-}" "$TORN_SAID" "$NOTHING" "$NOTHING_SAID" "$NOTHING_LEFT" "$FLIPPED" "$HOLE" "$LAST" "$ALONE" "$WITHIN" "${WITHIN_ROWS:-}" "$WITHIN_SAID" "$WITHIN_KEPT" "$SAYS" "$("$S" --version)" >> "$R/log-guard-check.jsonl" <<'PY'
 import json, sys, time
-(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, last, alone, program) = sys.argv[1:]
+(label, second_rc, second_said, sent_rc, after_ready, after_rows, torn, torn_rows, torn_said, nothing, nothing_said, nothing_left, flipped, hole, last, alone, within, within_rows, within_said, within_kept, says, program) = sys.argv[1:]
 yes = lambda said: said == "true"
 num = lambda said: int(said) if said else None
-flipped, hole, last, alone = json.loads(flipped), json.loads(hole), json.loads(last), json.loads(alone)
+flipped, hole, last, alone, says = json.loads(flipped), json.loads(hole), json.loads(last), json.loads(alone), json.loads(says)
 def as_written(found, rows):
     # Told to stop: ended by itself with an error (not by the check's patience), said why, left the file, kept nothing.
     # Told nothing: started with the rows that can be read, said what it left out, kept the file as it was found and
@@ -156,12 +179,16 @@ out = {
     "torn": {"start": torn, "rows_read_back": num(torn_rows), "said": yes(torn_said)},
     "nothing_whole": {"start": nothing, "said": yes(nothing_said), "files_left": int(nothing_left)},
     "flipped": flipped, "hole": hole, "flipped_in_the_last": last, "flipped_in_a_file_of_one": alone,
+    "cut_short_holding_a_request": {"start_told_to_stop": within, "rows_read_back": num(within_rows), "said_torn": yes(within_said), "files_kept": int(within_kept)},
+    "found_and_says_more_than_a_server_takes": says,
 }
 out["same"] = (out["second_server"]["exit"] not in (0, 124) and out["second_server"]["said_who_holds_it"] and out["requests_taken_beside_it"]
     and out["after_a_kill"] == {"started": True, "rows_read_back": 150}
     and out["torn"] == {"start": "ready", "rows_read_back": 100, "said": True}
     and out["nothing_whole"] == {"start": "ready", "said": True, "files_left": 0}
-    and as_written(flipped, 120) and as_written(hole, 60) and as_written(last, 100) and as_written(alone, 0))
+    and as_written(flipped, 120) and as_written(hole, 60) and as_written(last, 100) and as_written(alone, 0)
+    and out["cut_short_holding_a_request"] == {"start_told_to_stop": "ready", "rows_read_back": 30, "said_torn": True, "files_kept": 0}
+    and as_written(says, 130) and says["said_larger_than_a_server_takes"])
 print(json.dumps(out))
 PY
 tail -n 1 "$R/log-guard-check.jsonl"

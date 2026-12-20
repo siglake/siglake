@@ -6,6 +6,11 @@
   cut <segment file> <frame> <bytes>   end the file <bytes> into the frame of that number (from 0)
   flip <segment file> <frame>          make one byte in the body of that frame another
   nothing <segment file> <from> <to>   make the bytes from the middle of one frame to the middle of another nothing
+  within <segment file> <frame>        end the file, after the frames before that number, in the middle of a request
+                                       sent plain whose bytes hold that frame whole, as it is in the file
+  says <segment file> <frame>          make one byte in the body of that frame another, and put after the frame one
+                                       that is whole by its checksum and whose body is the header of a zstd frame
+                                       that says it holds 2^62 bytes
 
 A frame is [u32 length][u32 crc32][u8 encoding][body], with sixteen bytes after the body where the encoding's
 high bit says so (src/wal.rs).
@@ -73,6 +78,19 @@ def main():
         first, last = found[int(args[1])], found[int(args[2])]
         start, end = (first["at"] + first["whole"]) // 2, (last["at"] + last["whole"]) // 2
         data[start:end] = bytes(end - start)
+    elif what == "within":
+        frame = found[int(args[1])]
+        inner = bytes(data[frame["at"]:frame["whole"]])
+        # What a server had written of the request when it was stopped: its header, which says a body longer
+        # than what follows, and of the body a beginning as a request has one, the frame, and some more.
+        written = b"\x0a\x05plain" + bytes(n * 37 % 251 for n in range(300)) + inner + bytes(n * 91 % 251 for n in range(200))
+        data = data[: frame["at"]] + struct.pack("<IIB", len(written) + 700, 0x5EED5EED, 0) + written
+    elif what == "says":
+        frame = found[int(args[1])]
+        data[frame["at"] + 9 + frame["len"] // 2] ^= 0x04
+        # The magic of a zstd frame, a descriptor of one segment with eight bytes of size, the size, and no more.
+        body = bytes([0x28, 0xB5, 0x2F, 0xFD, 0xE0]) + struct.pack("<Q", 1 << 62) + bytes(24)
+        data[frame["whole"]:frame["whole"]] = struct.pack("<IIB", len(body), zlib.crc32(body), 2) + body
     else:
         sys.exit(f"no such thing to do: {what}")
     with open(path, "wb") as file:

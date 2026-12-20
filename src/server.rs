@@ -672,6 +672,8 @@ struct Tables {
     /// Whether the opening of a table stops at damage in its log
     /// (`--wal-stop-at-damage`).
     stop_at_damage: bool,
+    /// What a frame found in a table's log, and not followed, is held to.
+    most: crate::wal::Most,
     /// The log writer thread of each ingest thread, where there is a log:
     /// it writes the logs of all the tables that thread takes requests for.
     wal_threads: Vec<WalThread>,
@@ -822,7 +824,7 @@ impl Tables {
         let seed = crate::seen::seed(log.as_deref().unwrap_or(&name.to_string()));
         let engine = Engine::start_shared(&args, self.metrics.clone(), log, Some(&self.shared), Some(taken.mended.clone()))?;
         if let (Some(dir), Some((root, _))) = (&wal_dir, &self.wal) {
-            let at_damage = crate::wal::AtDamage { stop: self.stop_at_damage, root: root.clone() };
+            let at_damage = crate::wal::AtDamage { stop: self.stop_at_damage, root: root.clone(), most: self.most };
             if let Err(err) = replay(&engine, dir, args.shape, &self.metrics, self.seen.as_deref(), &at_damage) {
                 if err.downcast_ref::<crate::wal::Damaged>().is_some() {
                     self.damaged.lock().expect("the logs found damaged").insert(name.to_string(), format!("{err:#}"));
@@ -1422,7 +1424,7 @@ fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
 /// last commit before this start says it covers.
 fn replay(engine: &Engine, dir: &std::path::Path, shape: crate::batch::Shape, metrics: &Metrics, seen: Option<&crate::seen::Seen>, at_damage: &crate::wal::AtDamage) -> Result<()> {
     let committed = engine.logged().map(crate::wal::recorded).unwrap_or_default();
-    let (left, let_go) = crate::wal::left(dir, shape, &committed)?;
+    let (left, let_go) = crate::wal::left(dir, shape, &committed, &at_damage.most)?;
     if let_go > 0 {
         eprintln!("{let_go} wal segments were committed before the server stopped: not replayed");
     }
@@ -2352,6 +2354,9 @@ fn ingest_thread(
 /// table, with what an earlier run left of it in the log given to it, the
 /// tables requests may name, and a shard for each ingest thread.
 fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc<Tables>>, Vec<Arc<Shard>>)> {
+    // What this server holds a request to, for what a start finds in a log
+    // it cannot follow frame after frame.
+    let most = crate::wal::Most::of(args.max_body_mb << 20, args.max_decompressed_mb << 20, args.max_grpc_message_mb << 20, args.max_request_rows);
     let log = match args.wal() {
         Some(dir) => Some(crate::wal::log_name(dir)?),
         None => None,
@@ -2381,7 +2386,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
         // them was stopped in the middle of.
         crate::wal::clear_copies(dir);
         metrics.wal_damaged_kept_bytes.store(crate::wal::damaged_kept_bytes(dir), Relaxed);
-        replay(&engine, dir, args.engine.shape, metrics, seen.as_deref(), &crate::wal::AtDamage { stop: args.wal_stop_at_damage, root: dir.clone() })?;
+        replay(&engine, dir, args.engine.shape, metrics, seen.as_deref(), &crate::wal::AtDamage { stop: args.wal_stop_at_damage, root: dir.clone(), most })?;
     }
     // One log writer thread an ingest thread, for the server's own log and
     // for those of the tables its requests name.
@@ -2401,6 +2406,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
                 template: args.engine.clone(),
                 wal: args.wal().map(|dir| (dir.clone(), args.wal_sync)),
                 stop_at_damage: args.wal_stop_at_damage,
+                most,
                 wal_threads: wal_threads.clone(),
                 seen: seen.clone(),
                 max: args.max_tables,
