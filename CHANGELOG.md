@@ -663,13 +663,15 @@
   On the same machine, a question given up at a mark of 19.5 GiB and one
   of two seconds asked the moment its reply arrived: the second was
   given up by the mark in 9 of 40 before and in none of 40 now, and
-  where the reader was past the mark the first's reply comes 0.4 s (0.3
+  where the reader was past the mark the first's reply comes 0.4 s (0.2
   to 0.5) later, 0.6 s (0.4 to 0.7) where 31.5 GiB were handed back.
   That was with one asker: what an asking costs the questions at work
   at the time, and a reader that gives up many questions a second, are
   not measured. An
-  answer is not held for it: what is asked the moment after an answer
-  that left the reader past the mark may still be given up by it
+  answer is not held for it: what is asked after an answer that left
+  the reader past the mark may still be given up by it, in a reader
+  left alone for as long as until then, and that reply has the
+  allocator asked
   ([what a reader holds](docs/running.md#what-a-reader-holds)).
   A question given up for memory is counted so (`_out_of_memory`)
   when the reader knows it, also where its asker goes before the reply. In

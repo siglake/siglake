@@ -1304,11 +1304,12 @@ does not take a reader out for one asker's question.
   questions hold and in no count of what is on its way back. A question
   is counted in `_not_back` the first time it is seen held 30 s or more
   after the let-go. On a reader with a most, what is on its way back is
-  counted within the most, but for one batch of a sort: a sort refused
-  room with sorted rows in hand counts one batch of them without asking
-  before it turns to a temporary file, which it may not write on such a
-  reader, so it ends there, and for that moment the questions are
-  counted to hold more than the most by that batch at the most. A
+  counted within the most, but for one batch of each sort: a sort
+  refused room with sorted rows in hand counts one batch of them without
+  asking before it turns to a temporary file, which it may not write on
+  such a reader, so it ends there, and for that moment the questions are
+  counted to hold more than the most by that batch, and by a batch for
+  each sort where several are refused together. A
   question asked while memory is on its way back may be given up for it
   ([what a question may take](sql-endpoint.md#what-a-question-may-take)).
   For its memory:
@@ -1618,8 +1619,11 @@ the system says it), whatever is counted:
   given back.
 
 What a question gives back is the allocator's before it is the system's
-again: the allocator hands memory on some time after it is freed, and
-later in a reader with nothing to do than in one at work. Until it has,
+again. The allocator has no clock of its own: it hands on what was freed
+a second or more before, a part at a time, when one of the reader's
+threads next gives back a page of memory whole, ends, or asks it to. A
+reader at work does that all the time; one with nothing to do does it
+now and then, or not until its next question. Until it has,
 the reader holds that memory still, and a reader past the second mark
 gives up what asks for memory with nothing counted to any question. So
 where the reader is past that mark when a question is to be told that it
@@ -1631,7 +1635,7 @@ back is the room that emptied and went back to the allocator, whichever
 thread freed it; what is free inside room that a thread still has in
 use stays with that thread until it empties. On a machine of sixteen
 processors
-that was 0.4 s (0.3 to 0.5) where 18.8 GiB were handed back and 0.6 s
+that was 0.4 s (0.2 to 0.5) where 19.2 GiB were handed back and 0.6 s
 (0.4 to 0.7) where 31.5 GiB were; a question of two seconds asked the
 moment the reply arrived was given up by the mark in 9 of 40 without it
 and in none of 40 with it. The allocator is asked (`mi_collect`,
@@ -1653,10 +1657,20 @@ that gives up many questions a second nor what an asking costs the
 questions at work at the time is measured. An asking costs also where there
 is little to hand back because the reader is past the mark for what its
 questions hold: about a tenth of a second, 0.2 s at the most, with
-20 GiB held. A question that ends well with the reader past the mark is
-not held for the allocator, nor is one
-begun again: what is asked the moment after may be given up by the mark
-until the allocator has handed on what was freed, seconds at the most.
+20 GiB held. A question that ends well is not held for the allocator,
+nor is one begun again: what it freed is handed on when the allocator
+next has the occasion, and what asks for memory while the reader is past
+the mark for it is given up; that reply, a failed one, has the allocator
+asked. A reader left alone after a sort that ended well and left it with
+33.8 to 35.4 GiB held all of it 3 s after the answer, in nine rounds of
+nine. At 10 s it held under 2 GiB in seven, 7.5 GiB in one, which was
+under 2 GiB at 30 s, and 31.5 GiB in one, which held that still when the
+next question came a minute after the answer. That one was among the
+four rounds of a reader told not to look for newer versions of its
+table (`--follow-ms 0`); in the other five it looked once a second. The
+question asked after the minute was answered in all nine: the reader
+was under its mark each time, as a question that ends well mostly
+leaves it, since it is given up if it asks for more past the mark.
 A reader with no mark (`--memory-full-mib 0`) asks nothing of its
 allocator.
 

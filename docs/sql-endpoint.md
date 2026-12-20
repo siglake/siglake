@@ -472,7 +472,7 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   to be told that it was given up or failed has its allocator hand back
   the room it holds that was freed whole first, and the reply waits for
   that too, no later
-  than the question's own time: 0.3 to 0.5 s where 18.8 GiB were handed
+  than the question's own time: 0.2 to 0.5 s where 19.2 GiB were handed
   back and 0.4 to 0.7 s where 31.5 GiB were, on a machine of sixteen
   processors. It is asked one at a time, on a thread of its own, and
   not again until a second after the last asking ended: replies that
@@ -483,8 +483,11 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   room at that moment. What an asking costs the questions at work at
   the time is not measured. An answer is not
   held for it, nor is a question begun again: after those a reader may
-  be past the mark for some seconds still, and gives up what asks for
-  memory then ([what a reader holds](running.md#what-a-reader-holds)).
+  be past the mark until its allocator next has the occasion to hand on
+  what was freed, which is seconds in a reader at work and may be its
+  next question in one left alone. It gives up what asks for memory
+  then, and that reply has the allocator asked
+  ([what a reader holds](running.md#what-a-reader-holds)).
   An answer sent as its rows are read that fails after rows of it were
   sent says so in its last line, which comes that much later. A question
   out of time is told so when its time is over, one whose asker has gone
