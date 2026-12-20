@@ -788,6 +788,7 @@ For `siglake ingest`:
 |---|---|---|
 | `--wal-dir` | `siglake-data/wal` | Where requests are synced before they are acknowledged. `--no-wal` keeps no log: an acknowledged request is then lost if the server stops before its file is committed. |
 | `--wal-sync` | `data` | `data` acknowledges after the sync; `none` once the request is handed to the log's writer, which is faster on a slow disk and can lose the last requests acknowledged. |
+| `--wal-past-damage` | off | For one start on a log that is damaged, where a start stops and says where: every request that can be read is replayed and the bytes that are none are left out, with whatever they held ("A log that is damaged"). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
 | `--order` | `service-severity-body` | The order of rows in a file. The default puts rows whose text begins alike together: an index a third smaller and questions that read less, for about 8% of the ingest rate. |
 | `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
@@ -1902,6 +1903,70 @@ again").
 
 A server's name among a table's writers (`--writer`, the host's name by
 default) is on its commits: two servers must not share one.
+
+One server has a `--wal-dir` at a time. A server takes a hold on the
+directory before it reads anything in it, a lock of the kernel's on the
+file `held` there, and keeps it until it ends. A second server started on
+the same directory ends at once and says that another server holds the log,
+in which directory, and by which process. The hold goes with the process
+however it ends: nothing is to be cleared after a kill, and the file's
+being there says nothing. Two servers on one log would each read the
+other's requests back as an earlier run's, commit their rows a second time
+and delete the files the other writes; before 1.0.2 nothing stopped the
+second. The hold is on the directory `--wal-dir` names, with the logs of
+every table under it. It is as good as the file system's locks. On a disk
+of the machine's own, and on a network volume that is one machine's disk,
+it is the kernel's and holds. On a file system that machines share (NFS)
+it is what that file system makes of it: over NFS 4, or NFS 3 with its
+lock service, the other machines are held off too, and mounted with locks
+kept to the machine (`local_lock`, `nolock`) they are not. Where a file
+system takes no such lock the server says so and starts without the hold.
+A server of 1.0.1 or 1.0.0 takes none, and is not stopped by one.
+
+### A log that is damaged
+
+A server that starts reads each file of its log through. A file is whole
+requests one after another, and may end in a torn end: the request a
+stopped server was in the middle of writing, which was never acknowledged.
+The start leaves a torn end out and says how many files ended in one and in
+how many bytes. A file with no whole request in it is deleted, and the
+start says how many were.
+
+Bytes that are no whole request, with a whole request after them, are not
+a torn end, and the start stops: it names the file, where those bytes
+begin and where the next whole request does, and it deletes nothing. A
+request that is whole by its checksum and does not read back as a request
+stops it the same way. Before 1.0.2 a start read such a file up to the
+first bytes it could not read and went on without a word, and the rest of
+the file went with the commit of what had been read.
+
+Two things the file does not say. Damage at the very end of a file, with
+nothing whole after it, reads as a torn end. And a machine that loses
+power in the middle of a write can leave the later blocks of that write on
+the disk without the earlier ones, which reads as damage though nothing in
+those bytes was acknowledged; a server that is killed does not leave that,
+since its writes reach the file in order.
+
+To start on such a log, start the server once with `--wal-past-damage`. It
+replays every request it can read, those after the damage too, leaves out
+the bytes that are none, and says how many, in how many files. What that
+gives up is whatever those bytes held, which may have been acknowledged:
+rows a sender was told were taken, and are not in the table. Copy the file
+first if that is to be looked into. Take the flag away after that start: a
+server left with it never stops at damage.
+
+The log of a table that requests name is read the same way. At a start the
+server stops. Where the table's log is read later, because the catalog was
+away when the server started, that table is not opened and its log is not
+read again: the server says why once, stays not ready, tells a request
+that names the table to send again, and takes requests for its other
+tables. It is started again, with `--wal-past-damage` or with the log
+looked into, as one that stopped at its start is.
+
+`scripts/log_guard_check.sh` asks both of the program: a second server
+beside a first, a start after a kill, and starts on a torn end, on a
+request with one byte changed and on a stretch of nothing in the middle of
+a file.
 
 ## Moving from 1.0.0
 

@@ -2,6 +2,16 @@
 
 ## 1.0.2, not yet released
 
+### Moving from 1.0.1
+
+- **A server holds its `--wal-dir`**, by a lock on a file `held` that it
+  makes there. A server of 1.0.1 or 1.0.0 on the same directory takes no
+  hold and is not stopped by one: do not run the two releases on one
+  directory at once, which was never safe.
+- **A start stops at damage in its log**, where 1.0.1 went on without the
+  rest of the file. A log that 1.0.1 was killed on is read as before: its
+  torn end is left out, and now said.
+
 ### New
 
 - **A reader answers the Model Context Protocol itself, over HTTP at
@@ -276,6 +286,36 @@
   505), or refuses for a condition, a permission or a missing object,
   puts nothing in turns. While the store takes what it is sent nothing
   waits; after it has pushed back, an upload waits for the try before it.
+
+- **One server to a log's directory.** Nothing stopped a second server
+  from starting on the `--wal-dir` of one that ran: it read the first's
+  open segments back as an earlier run's and committed their rows a second
+  time, and deleted files the first still wrote to, whose requests, once
+  acknowledged, were then nowhere if the first was killed before their
+  commit. A server now takes a hold on the directory before it reads
+  anything in it and keeps it until it ends, and a second server ends at
+  once, saying that another server holds the log, where, and by which
+  process. The hold is a lock of the kernel's and goes with the process
+  however it ends, so a start after a kill finds nothing to clear. What it
+  is on a file system that machines share is in docs/running.md,
+  "Stopping and starting again".
+- **A start stops at damage in its log and says where, and deletes
+  nothing.** A start read each file of the log up to the first bytes that
+  were no whole request and took them for the torn end a stopped server
+  leaves, whatever lay after them: a file with one byte changed in its
+  middle was replayed up to there in silence, and the requests after it,
+  acknowledged, went with the commit of the ones before. A file is now read
+  through. Bytes that are no whole request with a whole request after
+  them, and a request whole by its checksum that does not read back as
+  one, stop the start: it names the file and the place and deletes
+  nothing, and `--wal-past-damage` starts the server once on such a log
+  with every request that can be read, the bytes that are none left out
+  and counted. A torn end is left out as before, and the start now says how
+  many files ended in one and in how many bytes, and how many files held
+  no whole request and were deleted, which it did without a word. What a
+  file does not say, damage at its very end and what a loss of power in
+  the middle of a write can leave, is in docs/running.md, "A log that is
+  damaged". `scripts/log_guard_check.sh` asks both mends of the program.
 
 ## 1.0.1, 20 December 2026
 
