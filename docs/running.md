@@ -2364,7 +2364,9 @@ a table is being closed for want of requests, until it is closed: a
 close that fails leaves its last rows in the log.
 
 The look is made each second until the server is ready, also after one
-that found every table open. A server that waits for the catalog longer
+that found every table open, and each time after the catalog has
+answered, so that nothing lies between a look that finds every table
+open and the server's being ready. A server that waits for the catalog longer
 than `--table-idle-secs` has its tables closed for want of requests
 meanwhile, each close fails with the catalog away, and the look that
 follows opens those tables again before the server is ready. Once the
