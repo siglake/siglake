@@ -1023,7 +1023,13 @@ impl FileList {
     /// gathered manifest are read from the object beside it unless this
     /// process has read them. `None` when they are not to be had, or are
     /// not as many files and rows as the list says.
-    async fn groups(&mut self, store: &Store, shape: Shape) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
+    ///
+    /// With `newest`, what this process has read of gathered manifests the
+    /// list does not name is let go: the list is the table's newest, and
+    /// nothing later names them. Not so for the list of an earlier version
+    /// read beside the newest ([`read_snapshot_at`]), which would let go of
+    /// what the newest names and the earlier did not yet.
+    async fn groups(&mut self, store: &Store, shape: Shape, newest: bool) -> Result<Option<Vec<(String, Arc<Vec<LiveFile>>)>>> {
         let manifests = std::mem::take(&mut self.manifests);
         let mut fetches: Vec<BoxFuture<'static, Result<Option<Arc<Vec<LiveFile>>>>>> = Vec::new();
         for manifest in manifests.iter().filter(|manifest| manifest.apart.is_some()) {
@@ -1043,7 +1049,9 @@ impl FileList {
             };
             groups.push((path, files));
         }
-        forget_gathered(store, &groups.iter().map(|(path, _)| path.as_str()).collect());
+        if newest {
+            forget_gathered(store, &groups.iter().map(|(path, _)| path.as_str()).collect());
+        }
         Ok(Some(groups))
     }
 
@@ -1051,11 +1059,17 @@ impl FileList {
     /// lists as many rows as it says the table holds. `None` when the list
     /// names the files of a gathered manifest and they cannot be read: the
     /// manifests say the same.
-    async fn checked(mut self, store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
+    async fn checked(self, store: &Store, shape: Shape) -> Result<Option<Snapshot>> {
+        self.checked_as(store, shape, true).await
+    }
+
+    /// [`FileList::checked`], of the table's newest version or, with
+    /// `newest` false, of an earlier one read beside it.
+    async fn checked_as(mut self, store: &Store, shape: Shape, newest: bool) -> Result<Option<Snapshot>> {
         if self.shape != shape.to_string() {
             bail!("the table at {} does not have the columns of the {shape} shape", store.url);
         }
-        let Some(groups) = self.groups(store, shape).await? else {
+        let Some(groups) = self.groups(store, shape, newest).await? else {
             eprintln!("the file list of version {} of {} names files listed apart that cannot be read, reading the manifests instead", self.version, store.url);
             return Ok(None);
         };
@@ -1203,6 +1217,54 @@ pub async fn read_snapshot_from_manifests(store: &Store, shape: Shape) -> Result
         None => None,
     };
     manifests_snapshot(store, shape, newest).await
+}
+
+/// Read version `version` of the table, which need not be its newest: every
+/// data file that version holds, for a reader that answers from a later or
+/// an earlier version and is asked for this one beside it.
+///
+/// `None` when the store has neither the version's list of files nor, as
+/// far as this program can name it, its metadata: there was never such a
+/// version, or the table's upkeep has taken it out ([`crate::upkeep`]: a
+/// version leaves the store once another has stood in its place for the
+/// grace period, what it alone named first, then its metadata, then its
+/// list). The answer is never the files of another version in its place,
+/// and never no files for a version that held some.
+///
+/// One request where the version has a list of its files and `lists` is
+/// true; otherwise its metadata and its manifests. A table kept in a
+/// catalog names its metadata files otherwise than by their version alone,
+/// and of those only the ones this program has met are read
+/// ([`crate::catalog::Pointer::file`]).
+///
+/// What is not told from here: a version that is being taken out while it
+/// is read. Its list goes last, so for a moment the list is there and some
+/// of the files it names are not; whoever reads those is told by the store
+/// that they are gone.
+pub async fn read_snapshot_at(store: &Store, shape: Shape, version: u64, lists: bool) -> Result<Option<Snapshot>> {
+    if lists {
+        if let Some(bytes) = get(store, &file_list_key(store, version)).await? {
+            match FileList::decode(&bytes) {
+                Ok(list) if readable(list.format) && list.version == version => {
+                    if let Some(snapshot) = list.checked_as(store, shape, false).await? {
+                        return Ok(Some(snapshot));
+                    }
+                }
+                // Written some other way, or another version's: the manifests say.
+                Ok(_) => {}
+                Err(err) => eprintln!("the file list of version {version} cannot be read, reading the manifests instead: {err:#}"),
+            }
+        }
+    }
+    let key = match &store.pointer {
+        Some(pointer) => match pointer.file(version) {
+            Some(relative) => store.key(&relative),
+            None => return Ok(None),
+        },
+        None => Table::metadata_key(store, version),
+    };
+    let Some(bytes) = get(store, &key).await? else { return Ok(None) };
+    manifests_snapshot(store, shape, Some((version, bytes))).await
 }
 
 /// The current snapshot of a table kept in a catalog. The catalog is asked
@@ -2711,7 +2773,7 @@ impl Table {
         if !readable(list.format) || list.version != self.state.version || list.manifests.len() != self.state.manifests.len() {
             return;
         }
-        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape).await else { return };
+        let Ok(Some(groups)) = list.groups(&self.store, self.options.shape, true).await else { return };
         let mut listed = HashMap::with_capacity(groups.len());
         for (manifest, (path, files)) in self.state.manifests.iter().zip(groups) {
             let rows: u64 = files.iter().map(|f| f.rows).sum();
@@ -5273,6 +5335,38 @@ mod tests {
         assert!(table.manifests().iter().all(|m| !is_gathered(&m.path)));
         assert_eq!((table.manifests().len(), table.total_rows()), (2, 80));
         assert_eq!(names(&read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().files), ["f3.parquet", "f5.parquet"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_earlier_version_read_beside_the_newest_lets_go_of_nothing_the_newest_names() {
+        let dir = std::env::temp_dir().join(format!("siglake-iceberg-beside-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Versions 2 and 3 add files in manifests of their own; version 4
+        // gathers both manifests into one, whose files are listed beside it
+        // and kept by whoever has read them.
+        table.append(&[file(1), file(2)], None).await.unwrap();
+        table.append(&[file(3)], None).await.unwrap();
+        let sources = table.manifests().to_vec();
+        assert_eq!(table.regather(&sources, 10, &|_| false).await.unwrap().unwrap().version, 4);
+        let gathered = table.manifests()[0].path.clone();
+        assert!(is_gathered(&gathered));
+        let read = |path: &str| gathered_cache().lock().unwrap().contains_key(path);
+        let newest = read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert!((newest.version, newest.files.len()) == (4, 3) && read(&gathered));
+        // The version before the gathering names no gathered manifest. Read
+        // by its number, beside the newest, it is the files it held, and
+        // what the newest names is kept: the next read of the newest asks
+        // the store for no manifest's files again.
+        let earlier = read_snapshot_at(&store, Shape::Otel, 3, true).await.unwrap().unwrap();
+        assert_eq!((earlier.version, earlier.listed, earlier.files.len()), (3, true, 3));
+        assert!(read(&gathered));
+        // Read as the table's newest, a list lets go of what it does not
+        // name: so would that version's, were it read so.
+        let list = FileList::decode(&std::fs::read(dir.join("metadata/v3.files.json.zst")).unwrap()).unwrap();
+        assert_eq!(list.checked(&store, Shape::Otel).await.unwrap().unwrap().files.len(), 3);
+        assert!(!read(&gathered));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
