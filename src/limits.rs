@@ -314,7 +314,15 @@ impl Limits {
                 let mut held = self.held.lock().expect("the limits");
                 // What a workspace has left stays where its limit does.
                 let limit_of = |name: &str| file.workspaces.get(name).copied().unwrap_or(file.default);
-                held.left.retain(|name, left| left.limit == limit_of(name));
+                // What a reader takes of the file is no change of what a
+                // workspace may send: one that differs in that alone keeps
+                // what it has left.
+                held.left.retain(|name, left| {
+                    let (mut was, now) = (left.limit, limit_of(name));
+                    was.questions_at_once = now.questions_at_once;
+                    left.limit = now;
+                    was == now
+                });
                 held.file = file;
             }
             Err(err) => eprintln!("the limits at {} were changed and could not be read, so those before stay: {err:#}", self.path.display()),
@@ -501,5 +509,25 @@ mod tests {
             std::fs::remove_file(&path).unwrap();
         }
         assert!(Limits::open(Path::new("/nonexistent/limits.json")).is_err());
+    }
+
+    #[test]
+    fn a_change_of_what_a_workspace_may_ask_at_once_leaves_it_what_it_had_left_to_send() {
+        let path = file("asks-alone", r#"{"workspaces": {"acme": {"questions_at_once": 2, "mib_per_second": 1}}}"#);
+        let limits = Limits::open(&path).unwrap();
+        let now = Instant::now();
+        limits.take_at(now, "acme", 1, 2 * MIB).unwrap();
+        assert!(limits.take_at(now, "acme", 1, 1).is_err());
+        // A reader's limit changed and nothing else: acme has sent what it
+        // has sent, and is given no burst anew.
+        std::fs::write(&path, r#"{"workspaces": {"acme": {"questions_at_once": 16, "mib_per_second": 1}}}"#).unwrap();
+        limits.look_now();
+        assert_eq!(limits.of("acme").questions_at_once, Some(16));
+        assert!(limits.take_at(now, "acme", 1, 1).is_err());
+        // A change of what it may send is one.
+        std::fs::write(&path, r#"{"workspaces": {"acme": {"questions_at_once": 16, "mib_per_second": 100}}}"#).unwrap();
+        limits.look_now();
+        limits.take_at(now, "acme", 1, 1).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 }
