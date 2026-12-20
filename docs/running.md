@@ -2148,9 +2148,9 @@ request is a found one only behind damage that is said: so none was
 found, nothing was said of a file but its torn end, and a request that
 was not found is read back to the same bytes as before. A start looks at
 the tables that requests name before it takes a request, when no table
-is open yet and none is being closed; and after a start whose own look
-found every table open, the first pass asks the catalog and looks no
-second time, as before.
+is open yet and none is being closed; and the look its first pass now
+makes after that one finds open what the start's look opened, and opens
+nothing.
 
 What a file does not say. A header changed so that its request reaches
 past the file's end begins as a request cut short does: a bit of its
@@ -2343,7 +2343,7 @@ the server started: the table is opened with what can be read, and the
 file is kept under the server's `damaged`. A server told
 `--wal-stop-at-damage` stops at its start; where it finds the damage
 later it does not open that table and does not read its log again: it
-says why once, stays not ready, tells a request that names the table to
+says why, stays not ready, tells a request that names the table to
 send again, takes requests for its other tables and opens those of them
 that have rows left in the log, until it is started again without the
 flag or with the log looked into. A table that cannot be opened for
@@ -2373,6 +2373,16 @@ follows opens those tables again before the server is ready. Once the
 server is ready no look is made. A table whose close fails after that
 has its last rows in the log until a request names it or the server is
 started again, and the line the server prints of the close says so.
+
+A server that is not ready says why, in a line that begins `not ready`,
+and says a reason whenever it is not the one it last said: one that
+waited for the catalog and then finds a table's log damaged says both.
+What it says is held to a size. The second such line may come a second
+after the first, the third a second after that at the soonest, and each
+one more after a wait twice as long, up to a minute. So a reason that
+stays is said within a minute of its coming, and reasons that take turns
+each second, as the two of a table that is tried and then left alone for
+a while, are a line a minute in the end.
 
 `scripts/log_guard_check.sh` asks both of the program: a second server
 beside a first, a start after a kill, starts on a request cut short at

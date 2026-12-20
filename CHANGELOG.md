@@ -402,7 +402,12 @@
   such a table is being closed for want of requests. The look is made
   each second until the server is ready, also after one that found every
   table open: a table that was closed meanwhile, where the close failed
-  with the catalog away, is opened again before the server is ready.
+  with the catalog away, is opened again before the server is ready. And
+  a server that is not ready says each reason for it that is not the one
+  it last said, a line a minute at the most in the end, where it said
+  its first reason only: one that waited for the catalog and then found
+  a table's log damaged, told to stop at damage, stayed unready with no
+  word of why.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
