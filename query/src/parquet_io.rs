@@ -15,7 +15,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -385,51 +388,85 @@ const ROW_LEAST: u64 = 8;
 /// read reads fewer of them at once while others are reading, and the time
 /// it waits is its own.
 ///
-/// Whose turn it is goes by question ([`Share`]): of the row groups that
-/// wait, the next to be read is one of the question that holds the least
-/// room, and of that question's the one that came first. So a question's
-/// row group waits behind one row group of another question at the most,
-/// and not behind all that the other has waiting: a search of long text
-/// that reads two thousand row groups by a hundred streams has a hundred
-/// waiting at any time, and in one line a question about one row group
-/// waited for them all, six seconds on a machine of sixteen processors
-/// where it takes a tenth of one alone. The row group whose turn it is
-/// waits for the room it needs and none passes it meanwhile, so one that
-/// needs much is not kept waiting by many that need little. A question
-/// alone is read as it came, as before, and the questions that read at
-/// once hold as much of the room as one another.
+/// While there is room and no row group waits, a row group takes its room
+/// as it comes and gives it back as it is let go, counted to its question
+/// ([`Share`]) and without the line: a question that asks alone pays for
+/// the turns with nothing but that count.
 ///
-/// A question that holds much is passed by every question that holds less,
-/// and questions enough that each hold little could pass it for ever. So a
-/// question whose row group has waited [`PASSED_OVER`] with none of its
-/// row groups given room meanwhile has the next turn whatever it holds,
-/// the one passed over the longest first: it is given a row group in each
-/// such while at the least.
+/// The row groups that wait are in a line, and whose turn it is goes by
+/// question. In a line of first come a search of long text that reads two
+/// thousand row groups by a hundred streams has a hundred waiting at any
+/// time, and a question about one row group waited for them all: six
+/// seconds on a machine of sixteen processors, where it takes a tenth of
+/// one alone. The rules, each as [`Line::turns`] keeps it:
 ///
-/// A row group that needs more than the room less what its own question
-/// holds can be given room by its own question's row groups alone, when
-/// they are let go. It has no turn until then and is in no other
-/// question's way. At the head of the line it kept every question's row
-/// groups waiting for room that none of them could give it, and where
-/// its question's asker had stopped taking rows, so that nothing of the
-/// question's was let go, nothing was read by anyone until the question
-/// ended.
+/// 1. A question's row groups have their room in the order they came, so
+///    a question alone is read as it came, as before there were turns. Of
+///    each question the first that waits is the one that has a turn.
+/// 2. The turn is first that of a question passed over: one whose row
+///    group has waited [`PASSED_OVER`] with none of its row groups given
+///    room meanwhile, the one passed over the longest first. Then that of
+///    the question that holds the least room; of those that hold as much,
+///    the one given room the longest ago; and then the one whose row group
+///    came first.
+/// 3. The row group whose turn it is has its room if there is room for it,
+///    and the turn goes on to the next.
+/// 4. One that needs more than the room less what its own question holds
+///    can be given that room by its own question alone. It has no turn
+///    until its question has let go of enough, and is in no other
+///    question's way; its question's later row groups wait behind it.
+/// 5. One that there is no room for, and that all the room that may yet be
+///    given back would make room for, waits and none after it in the
+///    turns is given room: so one that needs much is not kept waiting for
+///    ever by many that need little.
+/// 6. What may yet be given back is all that is held, until nothing has
+///    been given back for [`PASSED_OVER`] while such a row group waited.
+///    Then all the room held at that moment is taken to be stuck, each
+///    piece of it until it is given back: its askers have stopped taking
+///    rows, or read slower than that. A row group that needs more than the
+///    room less what is stuck keeps its place in the turns and is passed
+///    by those there is room for.
+/// 7. A turn that time alone brings, as a question's being passed over
+///    for long enough or the half second with nothing given back, is
+///    taken when it falls due: a timer is set for the earliest such time
+///    while a row group waits that it would give room to or let others
+///    pass, and for no other.
 ///
-/// What the turns do not do. "One row group of another question at the
-/// most" is so while the questions that wait are given room more often
-/// than every [`PASSED_OVER`]. In a room so full that each waits longer
-/// every one of them is passed over, the turn is that of the one given
-/// room the longest ago, and a question that comes then holding nothing
-/// waits that long itself and then for a row group of each of the others.
-/// The row group in each such while is a question's and not a row
-/// group's: a search of two thousand row groups that a steady stream of
-/// questions holding less passes is read two row groups a second, and
-/// its time limit ends it long before its last. A question whose asker
-/// takes its rows slowly gives back none of what its streams hold: with
-/// no other asking it is given all that its streams can read, and what
-/// comes then waits for room until it ends, as in one line. And the
-/// second rule, below, is one line still: past the mark a row group
-/// stands behind all that came to it before.
+/// What that comes to, for a row group that waits of a question that
+/// holds nothing. Ahead of it in the turns is one row group at the most
+/// of each other question that waits: a question given room then holds
+/// more than it does, was passed over later than it, and was given room
+/// later, whichever of the three its next turn goes by. If there is room
+/// for it when its turn comes it has it then. If there is not, no
+/// question is given room for another row group until there is (rule
+/// 5), so it has its room when the row groups being read have been let
+/// go: as long as the slowest of them takes, which is no time the room
+/// can bound, and no longer while they are let go (rule 6 is what
+/// happens when they are not). A question that holds room already is
+/// passed by those that hold less for [`PASSED_OVER`] at the most, and
+/// then has ahead of it one row group at the most of each question
+/// passed over before it.
+///
+/// And for a row group there is room for: it waits behind one there is no
+/// room for (rule 5) for [`PASSED_OVER`] after room was last given back
+/// and no longer, whoever holds the rest and whether or not they ever let
+/// go of it (rule 6). Each time some of the stuck room is given back
+/// after that, the one that needs it may again be one none passes, for
+/// as long again at the most.
+///
+/// What the turns do not do. Rule 6 cannot tell an asker that has stopped
+/// from row groups that each take longer than [`PASSED_OVER`] to read with
+/// none let go meanwhile: where the only row groups being read are few and
+/// that slow, one that waits for the room they hold is passed by those
+/// there is room for, and is passed again each time, for as long as such
+/// come. No rule can wait for a slow asker without waiting as long for one
+/// that has stopped. A question whose asker takes its rows slowly gives
+/// back none of what its streams hold: with no other asking it is given
+/// all that its streams can read. The turns are of the room alone: a
+/// question's row group given room reads at the store's pace and by the
+/// processors like any other. And the second rule, below, is one line
+/// still: past the mark a row group stands behind all that came to it
+/// before.
 ///
 /// A stream reads one row group at a time and takes room once for each, so
 /// none waits for room while it holds some. The scans' streams are in no
@@ -450,11 +487,25 @@ pub struct ScanRoom {
     line: Mutex<Line>,
     /// In pieces.
     most: u32,
+    /// In pieces: what of the room no row group has. Counted down by
+    /// whoever finds enough in it, with the line or without.
+    free: AtomicU64,
+    /// The row groups in the line and the pieces taken to be stuck, as
+    /// the line has them: while both are nothing there are no turns to
+    /// take, and room is taken and given back without the line.
+    waiting: AtomicU64,
+    stuck: AtomicU64,
+    /// Counted up each time the room held is taken to be stuck. A row
+    /// group given room keeps the count it was given it at, and says by
+    /// it whether its room is of what was held then ([`Taken`]).
+    marked: AtomicU64,
     held: AtomicU64,
     held_most: AtomicU64,
     /// Row groups that waited for room, and for how long, summed.
     pub waits: AtomicU64,
     pub wait_ns: AtomicU64,
+    /// The most questions that had row groups waiting at once.
+    pub questions_most: AtomicU64,
     /// The bytes of memory the process holds past which no row group is
     /// started while another is being read (0: no such mark), what reads
     /// them, and the last reading with when it was taken.
@@ -469,6 +520,8 @@ pub struct ScanRoom {
     /// for their turn.
     reading: AtomicU64,
     turn: tokio::sync::Mutex<()>,
+    /// What the room's time is counted from.
+    began: tokio::time::Instant,
 }
 
 /// Room taken for a row group, given back when it is let go.
@@ -477,28 +530,33 @@ struct Taken {
     room: Arc<ScanRoom>,
     pieces: u32,
     share: Arc<Share>,
+    /// The room's count when it was given ([`ScanRoom::marked`]).
+    marked: u64,
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
         self.room.held.fetch_sub(u64::from(self.pieces), Relaxed);
         self.room.reading.fetch_sub(1, Relaxed);
-        self.room.line.lock().expect("room").give_back(self.pieces, &self.share);
+        self.room.give_back(self.pieces, self.marked, &self.share);
     }
 }
 
 /// How long a question with a row group waiting may be given no room
-/// before the next turn is its own, whatever it holds ([`ScanRoom`]).
+/// before the next turn is its own, whatever it holds; and how long
+/// nothing may be given back, while a row group waits that none may pass,
+/// before the room held is taken to be stuck ([`ScanRoom`]).
 const PASSED_OVER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What one question holds of the room, by which the row groups that wait
-/// take their turns ([`ScanRoom`]). Every scan of a question's plan has the
-/// question's ([`Share::of_the_plan`]).
+/// take their turns ([`ScanRoom`]). Every scan of a question's plan has
+/// the question's ([`Share::of_the_plan`]).
 #[derive(Debug, Default)]
 pub struct Share {
-    /// In pieces. Changed with the room's line held.
+    /// In pieces.
     held: AtomicU64,
-    /// When it was last given room, in the room's time ([`Line::now`]).
+    /// When it was last given room from the line, in the room's time
+    /// ([`ScanRoom::now`]).
     given: AtomicU64,
 }
 
@@ -522,17 +580,31 @@ impl Share {
     }
 }
 
-/// The room that is free and the row groups that wait for some.
+/// The row groups that wait for room.
 #[derive(Debug)]
 struct Line {
-    /// In pieces: the room, and what of it no row group has been given.
-    most: u32,
-    free: u32,
-    /// As they came, each with the number it came with.
-    waiting: Vec<Waits>,
+    /// The questions with row groups waiting, each with its own in the
+    /// order they came.
+    waiting: Vec<Asks>,
     came: u64,
-    /// What the room's time is counted from.
-    began: Instant,
+    /// When room was last given back with the line held, in the room's
+    /// time.
+    back: u64,
+    /// The pieces taken to be stuck, and the room's count
+    /// ([`ScanRoom::marked`]) below which the room given is of them.
+    stuck: u64,
+    stuck_below: u64,
+    /// When the timer that is set falls due, in the room's time, and
+    /// which it is: one set for a sooner time takes its place.
+    timer: Option<u64>,
+    timers: u64,
+}
+
+/// A question's row groups in the line.
+#[derive(Debug)]
+struct Asks {
+    share: Arc<Share>,
+    waits: std::collections::VecDeque<Waits>,
 }
 
 #[derive(Debug)]
@@ -541,74 +613,190 @@ struct Waits {
     /// When, in the room's time.
     since: u64,
     pieces: u32,
-    share: Arc<Share>,
-    go: tokio::sync::oneshot::Sender<()>,
+    /// Told the room's count with its room ([`ScanRoom::marked`]).
+    go: tokio::sync::oneshot::Sender<u64>,
 }
 
-impl Waits {
-    /// Whether it needs more than the room less what its own question
-    /// holds: room that every other question could let go of and it would
-    /// still not have.
-    fn for_its_own(&self, most: u32) -> bool {
-        u64::from(self.pieces) + self.share.held.load(Relaxed) > u64::from(most)
-    }
+/// A timer for the line to be set: when it falls due, in the room's time,
+/// and which it is.
+#[derive(Debug)]
+struct Due {
+    at: u64,
+    nth: u64,
 }
 
 impl Line {
-    /// The room's time: milliseconds since it was made, and never 0.
-    fn now(&self) -> u64 {
-        self.began.elapsed().as_millis() as u64 + 1
-    }
-
-    /// Give room to those whose turn it is, while there is room for them:
-    /// first one of a question passed over too long ([`PASSED_OVER`]), the
-    /// longest first; then the one whose question holds the least, and of
-    /// a question's the one that came first. One that does not fit waits,
-    /// and none passes it. One that waits for its own question's room
-    /// ([`Waits::for_its_own`]) has no turn: it has one again when its
-    /// question has let go of enough, which is told here as all that is
-    /// let go is ([`Line::give_back`]).
-    fn turns(&mut self) {
-        loop {
-            let (now, most) = (self.now(), self.most);
-            let turn = |waits: &Waits| {
-                // Since it was last given room, or since this one came.
-                let passed_since = waits.share.given.load(Relaxed).max(waits.since);
-                match now.saturating_sub(passed_since) > PASSED_OVER.as_millis() as u64 {
-                    true => (0, passed_since, waits.came),
-                    false => (1, waits.share.held.load(Relaxed), waits.came),
+    /// Give room to those whose turn it is, while there is room for them,
+    /// by the rules of [`ScanRoom`]. What is returned is the timer to set
+    /// for a turn that time alone brings, where none is set that falls
+    /// due as soon ([`ScanRoom::set`]).
+    fn turns(&mut self, room: &ScanRoom) -> Option<Due> {
+        let (now, most, passed_over) = (room.now(), u64::from(room.most), PASSED_OVER.as_micros() as u64);
+        let sooner = |due: &mut Option<u64>, at: u64| *due = Some(due.map_or(at, |due| due.min(at)));
+        let due = 'turns: loop {
+            // The first that waits of each question, in the order of
+            // their turns (rules 1 and 2).
+            let mut turns: Vec<((u8, u64, u64, u64), usize, u64)> = self
+                .waiting
+                .iter()
+                .enumerate()
+                .map(|(at, asks)| {
+                    let first = asks.waits.front().expect("a question in the line has a row group waiting");
+                    let (held, given) = (asks.share.held.load(Relaxed), asks.share.given.load(Relaxed));
+                    // Since its question was last given room, or since this one came.
+                    let passed_since = given.max(first.since);
+                    let turn = match now.saturating_sub(passed_since) > passed_over {
+                        true => (0, passed_since, 0, first.came),
+                        false => (1, held, given, first.came),
+                    };
+                    (turn, at, passed_since)
+                })
+                .collect();
+            turns.sort_unstable();
+            let mut due: Option<u64> = None;
+            // Whether one waits that none after it may pass (rule 5).
+            let mut none_pass = false;
+            for ((class, ..), at, passed_since) in turns {
+                let asks = &self.waiting[at];
+                let first = asks.waits.front().expect("a question in the line has a row group waiting");
+                let pieces = u64::from(first.pieces);
+                // Rule 4: it waits for its own question's room.
+                if pieces + asks.share.held.load(Relaxed) > most {
+                    continue;
                 }
-            };
-            let Some(at) = (0..self.waiting.len()).filter(|&at| !self.waiting[at].for_its_own(most)).min_by_key(|&at| turn(&self.waiting[at])) else { return };
-            if self.waiting[at].pieces > self.free {
-                return;
+                if none_pass {
+                    // There is room for it, and it will be before the one
+                    // none passes once it has been passed over for long
+                    // enough: time alone brings that (rule 7).
+                    if class == 1 && pieces <= room.free.load(SeqCst) {
+                        sooner(&mut due, passed_since + passed_over + 1);
+                    }
+                    continue;
+                }
+                // Rule 3.
+                if room.takes(first.pieces) {
+                    self.give(room, at, now);
+                    continue 'turns;
+                }
+                // Rule 6: what it needs is more than may yet be given back.
+                if pieces > most.saturating_sub(self.stuck) {
+                    continue;
+                }
+                let quiet_since = first.since.max(self.back);
+                if now.saturating_sub(quiet_since) > passed_over {
+                    // Nothing has been given back for so long while it
+                    // waited: all that is held is taken to be stuck, and
+                    // it needs more than the rest, for there was no room
+                    // for it.
+                    self.stuck = most.saturating_sub(room.free.load(SeqCst));
+                    self.stuck_below = room.marked.fetch_add(1, SeqCst) + 1;
+                    room.stuck.store(self.stuck, SeqCst);
+                    continue;
+                }
+                // Rule 5, until that time comes (rule 7).
+                none_pass = true;
+                sooner(&mut due, quiet_since + passed_over + 1);
             }
-            let next = self.waiting.remove(at);
-            self.free -= next.pieces;
-            next.share.held.fetch_add(u64::from(next.pieces), Relaxed);
-            next.share.given.store(now, Relaxed);
-            // One that has stopped waiting gives it back ([`Waiting`]).
-            let _ = next.go.send(());
+            break due;
+        };
+        match due {
+            Some(at) if self.timer.is_none_or(|set| at < set) => {
+                self.timer = Some(at);
+                self.timers += 1;
+                Some(Due { at, nth: self.timers })
+            }
+            _ => None,
         }
     }
 
-    fn give_back(&mut self, pieces: u32, share: &Share) {
-        self.free += pieces;
-        share.held.fetch_sub(u64::from(pieces), Relaxed);
-        self.turns();
+    /// Tell the first row group that waits of the question at `at` that
+    /// it has its room, which was taken for it.
+    fn give(&mut self, room: &ScanRoom, at: usize, now: u64) {
+        let asks = &mut self.waiting[at];
+        let next = asks.waits.pop_front().expect("a question in the line has a row group waiting");
+        asks.share.held.fetch_add(u64::from(next.pieces), Relaxed);
+        asks.share.given.store(now, Relaxed);
+        if asks.waits.is_empty() {
+            self.waiting.swap_remove(at);
+        }
+        room.waiting.fetch_sub(1, SeqCst);
+        // One that has stopped waiting gives it back ([`Waiting`]).
+        let _ = next.go.send(room.marked.load(SeqCst));
+    }
+
+    /// Take the row group that came as `came`, of the question whose
+    /// share is `share`, out of the line. Whether it was in it.
+    fn leaves(&mut self, room: &ScanRoom, share: &Arc<Share>, came: u64) -> bool {
+        let Some(at) = self.waiting.iter().position(|asks| Arc::ptr_eq(&asks.share, share)) else { return false };
+        let Some(nth) = self.waiting[at].waits.iter().position(|waits| waits.came == came) else { return false };
+        self.waiting[at].waits.remove(nth);
+        if self.waiting[at].waits.is_empty() {
+            self.waiting.swap_remove(at);
+        }
+        room.waiting.fetch_sub(1, SeqCst);
+        true
     }
 }
 
-/// A row group in the room's line, or with room it has not yet been given
-/// to read with: one that stops waiting leaves the line, or gives back
-/// what it was given meanwhile.
+/// The timer of a room's line ([`ScanRoom::set`]): it looks at the turns
+/// when it falls due. One let go of before that, as a runtime that ends
+/// lets go of its tasks, leaves the line free to set another.
+struct Timer {
+    room: std::sync::Weak<ScanRoom>,
+    nth: u64,
+    rang: bool,
+}
+
+impl Timer {
+    async fn rings(mut self, at: tokio::time::Instant) {
+        tokio::time::sleep_until(at).await;
+        self.rang = true;
+        let Some(room) = self.room.upgrade() else { return };
+        let due = {
+            let mut line = room.line.lock().expect("room");
+            // One set for a sooner time has taken its place.
+            if line.timers != self.nth {
+                return;
+            }
+            line.timer = None;
+            line.turns(&room)
+        };
+        room.set(due);
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if self.rang {
+            return;
+        }
+        let Some(room) = self.room.upgrade() else { return };
+        let mut line = room.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if line.timers == self.nth {
+            line.timer = None;
+        }
+    }
+}
+
+/// A row group that waits for room or has been given it and is not yet
+/// counted among those read ([`Taken`]): one that stops waiting leaves the
+/// line, or gives back what it was given.
 struct Waiting<'a> {
-    room: &'a ScanRoom,
-    came: u64,
+    room: &'a Arc<ScanRoom>,
     pieces: u32,
     share: &'a Arc<Share>,
+    at: At,
     /// The room is the row group's own ([`Taken`]).
     taken: bool,
+}
+
+/// Where a row group that came for room is.
+enum At {
+    /// In the line, as the one that came so manieth, to be told when it
+    /// has its room.
+    Line(u64, tokio::sync::oneshot::Receiver<u64>),
+    /// Given its room, at this count of the room's ([`ScanRoom::marked`]).
+    Given(u64),
 }
 
 impl Drop for Waiting<'_> {
@@ -616,15 +804,25 @@ impl Drop for Waiting<'_> {
         if self.taken {
             return;
         }
-        let mut line = self.room.line.lock().expect("room");
-        match line.waiting.iter().position(|waits| waits.came == self.came) {
-            // It may have been the one none might pass.
-            Some(at) => {
-                line.waiting.remove(at);
-                line.turns();
+        let marked = match &mut self.at {
+            At::Given(marked) => *marked,
+            At::Line(came, told) => {
+                let left = {
+                    let mut line = self.room.line.lock().expect("room");
+                    // It may have been the one none might pass.
+                    line.leaves(self.room, self.share, *came).then(|| line.turns(self.room))
+                };
+                match left {
+                    Some(due) => return self.room.set(due),
+                    // Given its room meanwhile, and told so.
+                    None => match told.try_recv() {
+                        Ok(marked) => marked,
+                        Err(_) => return,
+                    },
+                }
             }
-            None => line.give_back(self.pieces, self.share),
-        }
+        };
+        self.room.give_back(self.pieces, marked, self.share);
     }
 }
 
@@ -640,18 +838,24 @@ impl ScanRoom {
     pub fn watching(bytes: usize, high: u64, memory: fn() -> u64) -> Arc<ScanRoom> {
         let most = (bytes as u64 / ROOM_PIECE).clamp(1, u64::from(u32::MAX)) as u32;
         Arc::new(ScanRoom {
-            line: Mutex::new(Line { most, free: most, waiting: Vec::new(), came: 0, began: Instant::now() }),
+            line: Mutex::new(Line { waiting: Vec::new(), came: 0, back: 0, stuck: 0, stuck_below: 0, timer: None, timers: 0 }),
             most,
+            free: AtomicU64::new(u64::from(most)),
+            waiting: AtomicU64::new(0),
+            stuck: AtomicU64::new(0),
+            marked: AtomicU64::new(1),
             held: AtomicU64::new(0),
             held_most: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
+            questions_most: AtomicU64::new(0),
             high,
             memory: crate::held::Memory::read_by(memory),
             eased: AtomicU64::new(0),
             eased_ns: AtomicU64::new(0),
             reading: AtomicU64::new(0),
             turn: tokio::sync::Mutex::new(()),
+            began: tokio::time::Instant::now(),
         })
     }
 
@@ -708,8 +912,22 @@ impl ScanRoom {
     /// many row groups wait for some now: with nothing read, all of it
     /// and none.
     pub fn free_and_waiting(&self) -> (u64, usize) {
-        let line = self.line.lock().expect("room");
-        (u64::from(line.free) * ROOM_PIECE, line.waiting.len())
+        (self.free.load(SeqCst) * ROOM_PIECE, self.waiting.load(SeqCst) as usize)
+    }
+
+    /// The bytes of the room taken to be stuck now ([`ScanRoom`], rule 6).
+    pub fn stuck(&self) -> u64 {
+        self.stuck.load(SeqCst) * ROOM_PIECE
+    }
+
+    /// The room's time: microseconds since it was made, and never 0.
+    fn now(&self) -> u64 {
+        self.began.elapsed().as_micros() as u64 + 1
+    }
+
+    /// Take `pieces` of what is free, if there is as much.
+    fn takes(&self, pieces: u32) -> bool {
+        self.free.try_update(SeqCst, SeqCst, |free| free.checked_sub(u64::from(pieces))).is_ok()
     }
 
     /// Wait for room for `bytes` and take it, for a row group of the
@@ -717,23 +935,62 @@ impl ScanRoom {
     /// all the room there is takes all of it, and is read alone.
     async fn take(self: &Arc<Self>, bytes: u64, share: &Arc<Share>) -> Taken {
         let pieces = bytes.div_ceil(ROOM_PIECE).clamp(1, u64::from(self.most)) as u32;
-        // It joins the line, and has its room at once if its turn is now.
-        let (came, mut go) = {
-            let mut line = self.line.lock().expect("room");
-            let (came, since, (go, told)) = (line.came, line.now(), tokio::sync::oneshot::channel());
-            line.came += 1;
-            line.waiting.push(Waits { came, since, pieces, share: share.clone(), go });
-            line.turns();
-            (came, told)
+        // Read before the room is taken. Were the room held taken to be
+        // stuck between the two, this row group's would be counted off
+        // what is stuck when it is given back and was never counted in:
+        // less is then held to be stuck than is, until the next half
+        // second with nothing given back counts it again. Read after,
+        // room counted stuck could be given back and never counted off.
+        let marked = self.marked.load(SeqCst);
+        // No row group waits and there is room: it is taken as it was
+        // before there were turns, and counted to its question. One that
+        // comes to wait at this moment counts itself before it looks at
+        // what is free ([`ScanRoom::give_back`] has the other half).
+        let at = match self.waiting.load(SeqCst) == 0 && self.takes(pieces) {
+            true => {
+                share.held.fetch_add(u64::from(pieces), Relaxed);
+                At::Given(marked)
+            }
+            // It joins the line, and has its room at once if its turn is now.
+            false => {
+                let (came, told, due) = {
+                    let mut line = self.line.lock().expect("room");
+                    let (came, since, (go, told)) = (line.came, self.now(), tokio::sync::oneshot::channel());
+                    line.came += 1;
+                    self.waiting.fetch_add(1, SeqCst);
+                    let waits = Waits { came, since, pieces, go };
+                    match line.waiting.iter_mut().find(|asks| Arc::ptr_eq(&asks.share, share)) {
+                        Some(asks) => asks.waits.push_back(waits),
+                        None => {
+                            line.waiting.push(Asks { share: share.clone(), waits: [waits].into() });
+                            self.questions_most.fetch_max(line.waiting.len() as u64, Relaxed);
+                        }
+                    }
+                    (came, told, line.turns(self))
+                };
+                self.set(due);
+                At::Line(came, told)
+            }
         };
-        let mut waiting = Waiting { room: self, came, pieces, share, taken: false };
-        if go.try_recv().is_err() {
-            let began = Instant::now();
-            self.waits.fetch_add(1, Relaxed);
-            // It is told when it has its room, and its place in the line
-            // is not let go of before that.
-            let _ = (&mut go).await;
-            self.wait_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        let mut waiting = Waiting { room: self, pieces, share, at, taken: false };
+        let told = match &mut waiting.at {
+            At::Line(_, told) => Some(told),
+            At::Given(_) => None,
+        };
+        if let Some(told) = told {
+            let marked = match told.try_recv() {
+                Ok(marked) => marked,
+                Err(_) => {
+                    let began = Instant::now();
+                    self.waits.fetch_add(1, Relaxed);
+                    // It is told when it has its room, and its place in
+                    // the line is not let go of before that.
+                    let marked = told.await.expect("a row group in the line is told when it has its room");
+                    self.wait_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+                    marked
+                }
+            };
+            waiting.at = At::Given(marked);
         }
         // Nothing waits between the row group being counted among those
         // read and `Taken`, which takes it out of the count again: one
@@ -741,8 +998,57 @@ impl ScanRoom {
         self.eased().await;
         let held = self.held.fetch_add(u64::from(pieces), Relaxed) + u64::from(pieces);
         self.held_most.fetch_max(held, Relaxed);
+        let marked = match waiting.at {
+            At::Given(marked) => marked,
+            At::Line(..) => unreachable!("a row group has its room before it is read"),
+        };
         waiting.taken = true;
-        Taken { room: self.clone(), pieces, share: share.clone() }
+        Taken { room: self.clone(), pieces, share: share.clone(), marked }
+    }
+
+    /// Give back `pieces` that a row group of the question whose share is
+    /// `share` was given at the room's count `marked`, and give room to
+    /// those whose turn it then is.
+    fn give_back(self: &Arc<Self>, pieces: u32, marked: u64, share: &Share) {
+        share.held.fetch_sub(u64::from(pieces), Relaxed);
+        self.free.fetch_add(u64::from(pieces), SeqCst);
+        // No row group waits and no room is taken to be stuck: there are
+        // no turns to take, and it is given back as it was before there
+        // were any. One that comes to wait at this moment counted itself
+        // before it looked at what is free, so it either is seen here or
+        // saw this; and room is taken to be stuck only while one waits.
+        if self.waiting.load(SeqCst) == 0 && self.stuck.load(SeqCst) == 0 {
+            return;
+        }
+        let due = {
+            let mut line = self.line.lock().expect("room");
+            line.back = self.now();
+            if line.stuck > 0 {
+                // Of the room taken to be stuck, and it is not. No more is
+                // stuck than is held, whatever was counted.
+                let of_it = if marked < line.stuck_below { u64::from(pieces) } else { 0 };
+                let held = u64::from(self.most).saturating_sub(self.free.load(SeqCst));
+                line.stuck = line.stuck.saturating_sub(of_it).min(held);
+                self.stuck.store(line.stuck, SeqCst);
+            }
+            line.turns(self)
+        };
+        self.set(due);
+    }
+
+    /// Set the line's timer where a look at the line asked for one
+    /// ([`Line::turns`]): on the runtime this is asked on, and nowhere if
+    /// on none, as when what a question held is let go of by a thread
+    /// that is no runtime's. The turn it would bring is then taken when
+    /// room is next asked for or given back.
+    fn set(self: &Arc<Self>, due: Option<Due>) {
+        let Some(Due { at, nth }) = due else { return };
+        let timer = Timer { room: Arc::downgrade(self), nth, rang: false };
+        match tokio::runtime::Handle::try_current() {
+            // The room's time is a microsecond ahead of what has gone by.
+            Ok(runtime) => drop(runtime.spawn(timer.rings(self.began + std::time::Duration::from_micros(at)))),
+            Err(_) => drop(timer),
+        }
     }
 }
 
@@ -1078,19 +1384,32 @@ mod tests {
     }
 
     /// The room a row group that waited is given: one left waiting fails
-    /// its test and does not hold it up.
+    /// its test and does not hold it up. The tests of the turns are on a
+    /// clock that is stepped: a wait in them is as long as it says to the
+    /// millisecond, whatever the machine is doing, and none is without an
+    /// end.
     async fn in_turn(waiting: tokio::task::JoinHandle<Taken>) -> Taken {
-        tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await.expect("room for the row group whose turn it is").unwrap()
+        tokio::time::timeout(std::time::Duration::from_secs(60), waiting).await.expect("room for the row group whose turn it is").unwrap()
     }
 
-    /// Told by its waits: how many row groups have begun to wait.
+    /// Told by its waits: until so many row groups have begun to wait.
+    /// No time goes by meanwhile, and one that never does fails its test.
     async fn waits(room: &ScanRoom, many: u64) {
-        while room.waits.load(Relaxed) < many {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        for _ in 0..100_000 {
+            if room.waits.load(Relaxed) >= many {
+                return;
+            }
+            tokio::task::yield_now().await;
         }
+        panic!("{} row groups began to wait, of {many}", room.waits.load(Relaxed));
     }
 
-    #[tokio::test]
+    /// What is free of the room, in pieces.
+    fn free(room: &ScanRoom) -> u64 {
+        room.free_and_waiting().0 / ROOM_PIECE
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn the_row_groups_that_wait_for_room_take_turns_by_question() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
@@ -1104,10 +1423,11 @@ mod tests {
         let first = room.take(40 << 10, &long).await;
         let more = [waiting(40 << 10, &long), waiting(40 << 10, &long), waiting(40 << 10, &long)];
         waits(&room, 3).await;
+        assert_eq!((room.free_and_waiting().1, room.questions_most.load(Relaxed)), (3, 1));
         // Another question's row group, which there is room for, is read
         // at once: it does not stand behind the three.
         let one = tokio::time::timeout(a_while, room.take(16 << 10, &short)).await.expect("a turn for the question that holds nothing");
-        assert_eq!((room.held(), room.waits.load(Relaxed)), (56 << 10, 3));
+        assert_eq!((room.held(), room.waits.load(Relaxed), room.questions_most.load(Relaxed)), (56 << 10, 3, 2));
         // Its next has the next turn, for it still holds the less, and
         // waits for room: 8 KiB are free.
         let next = waiting(16 << 10, &short);
@@ -1130,10 +1450,10 @@ mod tests {
         drop((next, third));
         drop(in_turn(fourth).await);
         assert_eq!((room.held(), room.held_most()), (0, 56 << 10));
-        assert_eq!((long.held.load(Relaxed), short.held.load(Relaxed), room.line.lock().unwrap().free), (0, 0, 16));
+        assert_eq!((long.held.load(Relaxed), short.held.load(Relaxed), room.free_and_waiting()), (0, 0, (64 << 10, 0)));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_question_passed_over_too_long_has_the_next_turn_whatever_it_holds() {
         let room = ScanRoom::of(64 << 10);
         let long: Arc<Share> = Arc::default();
@@ -1161,7 +1481,7 @@ mod tests {
         drop(first);
         let passed = in_turn(passed).await;
         assert!(!second.is_finished());
-        assert_eq!((long.held.load(Relaxed), room.line.lock().unwrap().free), (16, 0));
+        assert_eq!((long.held.load(Relaxed), free(&room)), (16, 0));
         // Given room, it is passed again by those that hold less.
         let again = waiting(16 << 10, &long);
         waits(&room, 4).await;
@@ -1170,52 +1490,285 @@ mod tests {
         assert!(!again.is_finished());
         drop((held, second));
         drop(in_turn(again).await);
-        assert_eq!(room.held(), 0);
+        assert_eq!((room.held(), free(&room), room.stuck()), (0, 16, 0));
     }
 
-    #[tokio::test]
-    async fn a_row_group_that_needs_most_of_the_room_has_it_though_others_keep_coming() {
+    #[tokio::test(start_paused = true)]
+    async fn of_the_questions_that_hold_as_much_the_one_given_room_the_longest_ago_has_the_turn() {
+        // Room for one row group at a time. A question has had it again
+        // and again, and three more of its row groups wait.
+        let room = ScanRoom::of(4 << 10);
+        let (many, came): (Arc<Share>, Arc<Share>) = Default::default();
+        let waiting = |share: &Arc<Share>| {
+            let (room, share) = (room.clone(), share.clone());
+            tokio::spawn(async move { room.take(4 << 10, &share).await })
+        };
+        let reading = room.take(4 << 10, &many).await;
+        let [second, third, fourth] = [waiting(&many), waiting(&many), waiting(&many)];
+        waits(&room, 3).await;
+        drop(reading);
+        let second = in_turn(second).await;
+        // A question comes that has been given nothing. When the room is
+        // let go the first holds nothing either, and its row groups came
+        // before: the turn is the newcomer's all the same, and it is not
+        // behind all that the other has waiting.
+        let new = waiting(&came);
+        waits(&room, 4).await;
+        drop(second);
+        let new = in_turn(new).await;
+        assert!(!third.is_finished() && !fourth.is_finished());
+        // Then the first again, as its row groups came.
+        drop(new);
+        let third = in_turn(third).await;
+        assert!(!fourth.is_finished());
+        drop(third);
+        drop(in_turn(fourth).await);
+        assert_eq!((room.held(), free(&room)), (0, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_alone_is_read_in_the_order_its_row_groups_came() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
-        let long: Arc<Share> = Arc::default();
+        let alone: Arc<Share> = Arc::default();
+        let waiting = |bytes: u64| {
+            let (room, alone) = (room.clone(), alone.clone());
+            tokio::spawn(async move { room.take(bytes, &alone).await })
+        };
+        // A question holds twelve of the room's sixteen pieces in three
+        // row groups. Its next needs eight, and one after that two: there
+        // is room for the second and not for the first, and the second
+        // does not go ahead of it. Nor does it when the first is one that
+        // waits for its own question's room, as it is here.
+        let held = [room.take(16 << 10, &alone).await, room.take(16 << 10, &alone).await, room.take(16 << 10, &alone).await];
+        let large = waiting(32 << 10);
+        waits(&room, 1).await;
+        let small = waiting(8 << 10);
+        waits(&room, 2).await;
+        tokio::time::sleep(a_while).await;
+        assert!(!large.is_finished() && !small.is_finished());
+        assert_eq!((free(&room), room.free_and_waiting().1), (4, 2));
+        // Long enough for the room held to be taken to be stuck, were
+        // there one that none might pass: there is none, and nothing is.
+        tokio::time::sleep(PASSED_OVER * 2).await;
+        assert!(!large.is_finished() && !small.is_finished());
+        assert_eq!(room.stuck(), 0);
+        // One row group is let go: the large one has its room, and the
+        // small one waits for the next.
+        let [one, other, last] = held;
+        drop(one);
+        let large = in_turn(large).await;
+        assert!(!small.is_finished());
+        assert_eq!(free(&room), 0);
+        drop(other);
+        let small = in_turn(small).await;
+        drop((last, large, small));
+        assert_eq!((room.held(), free(&room), alone.held.load(Relaxed)), (0, 16, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn askers_that_take_no_more_rows_keep_no_other_questions_row_group_waiting() {
+        let a_while = std::time::Duration::from_millis(20);
+        let room = ScanRoom::of(64 << 10);
+        let (a, b, third): (Arc<Share>, Arc<Share>, Arc<Share>) = Default::default();
+        // Two askers take no more rows. What their questions hold, eight
+        // pieces of the room's sixteen and four, is not let go, and a row
+        // group of the first that needs eight more is in the line and is
+        // polled no more. It is not one that waits for its own question's
+        // room: eight and eight are the room.
+        let (held_a, held_b) = (room.take(32 << 10, &a).await, room.take(16 << 10, &b).await);
+        let mut unpolled = Box::pin(room.take(32 << 10, &a));
+        assert!(tokio::time::timeout(a_while, unpolled.as_mut()).await.is_err());
+        // Passed over for as long as a question may be, the turn is its
+        // own; there is no room for it, and nothing has been given back.
+        tokio::time::sleep(PASSED_OVER + std::time::Duration::from_millis(50)).await;
+        // A third question's row groups are read as they come, in the four
+        // pieces that are free,
+        let one = tokio::time::timeout(a_while, room.take(4 << 10, &third)).await.expect("room for a question beside those whose askers take no more rows");
+        assert_eq!((room.stuck(), free(&room)), (48 << 10, 3));
+        let two = tokio::time::timeout(a_while, room.take(8 << 10, &third)).await.expect("room for its next row group");
+        // and one that has to wait for room has it when there is some.
+        let waiting = tokio::spawn({
+            let (room, third) = (room.clone(), third.clone());
+            async move { room.take(8 << 10, &third).await }
+        });
+        waits(&room, 2).await;
+        tokio::time::sleep(a_while).await;
+        assert!(!waiting.is_finished());
+        drop(one);
+        let waiting = in_turn(waiting).await;
+        assert_eq!((room.held(), free(&room)), (64 << 10, 0));
+        // The second asker's question ends: what it held is stuck no
+        // more, and the first's row group has its room when the third
+        // question has let go of as much again, with nothing passing it
+        // meanwhile though there would be room.
+        drop(held_b);
+        assert_eq!((room.stuck(), free(&room)), (32 << 10, 4));
+        assert!(tokio::time::timeout(a_while, room.take(4 << 10, &third)).await.is_err());
+        drop((two, waiting));
+        let all = tokio::time::timeout(a_while, unpolled).await.expect("the room the first asker's row group waited for");
+        assert_eq!((a.held.load(Relaxed), third.held.load(Relaxed), room.stuck(), free(&room)), (16, 0, 32 << 10, 0));
+        drop((held_a, all));
+        assert_eq!((room.held(), free(&room), room.stuck(), room.free_and_waiting().1), (0, 16, 0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_that_holds_nothing_waits_for_no_more_than_may_be_given_back() {
+        let a_while = std::time::Duration::from_millis(20);
+        let room = ScanRoom::of(64 << 10);
+        let (a, b): (Arc<Share>, Arc<Share>) = Default::default();
+        let waiting = |bytes: u64| {
+            let room = room.clone();
+            tokio::spawn(async move {
+                let began = tokio::time::Instant::now();
+                (room.take(bytes, &Arc::default()).await, began.elapsed())
+            })
+        };
+        let in_turn = |waiting: tokio::task::JoinHandle<(Taken, std::time::Duration)>| async move { tokio::time::timeout(std::time::Duration::from_secs(60), waiting).await.expect("room for the row group whose turn it is").unwrap() };
+        // Two askers take no more rows, and their questions hold twelve of
+        // the room's sixteen pieces. A question that holds nothing needs
+        // eight: none of what is held is its own, and for all the room
+        // knows it will be given back.
+        let (held_a, held_b) = (room.take(32 << 10, &a).await, room.take(16 << 10, &b).await);
+        let large = waiting(32 << 10);
+        waits(&room, 1).await;
+        // So another that comes after it, and that there is room for,
+        // waits behind it:
+        tokio::time::sleep(a_while).await;
+        let small = waiting(4 << 10);
+        waits(&room, 2).await;
+        tokio::time::sleep(a_while).await;
+        assert!(!small.is_finished() && !large.is_finished());
+        // for the half second from when the large one came, with nothing
+        // given back, and no longer. Nothing is asked of the room and
+        // nothing given back at that moment: the time alone brings it.
+        let (small, waited) = in_turn(small).await;
+        assert!(waited > PASSED_OVER - a_while * 2 && waited <= PASSED_OVER, "{waited:?}");
+        assert_eq!((room.stuck(), free(&room)), (48 << 10, 3));
+        // What comes then is read beside it as it comes.
+        let (next, waited) = in_turn(waiting(4 << 10)).await;
+        assert_eq!(waited, std::time::Duration::ZERO);
+        // Some of what was stuck is given back, and with it there is as
+        // much as the large one needs, if those that passed it let go of
+        // theirs: none passes it now,
+        drop(held_b);
+        assert_eq!((room.stuck(), free(&room)), (32 << 10, 6));
+        let behind = waiting(4 << 10);
+        waits(&room, 3).await;
+        tokio::time::sleep(a_while).await;
+        assert!(!behind.is_finished() && !large.is_finished());
+        // and it has its room when they have.
+        drop((small, next));
+        let (large, _) = in_turn(large).await;
+        assert!(!behind.is_finished());
+        drop(large);
+        let (behind, _) = in_turn(behind).await;
+        drop((held_a, behind));
+        assert_eq!((room.held(), free(&room), room.stuck(), room.free_and_waiting().1), (0, 16, 0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_large_row_group_beside_steady_small_ones_has_its_room_within_a_bound() {
+        let reads = std::time::Duration::from_millis(100);
+        let room = ScanRoom::of(64 << 10);
+        // Small row groups come without end, each of a question of its
+        // own that holds nothing: four at a time, each read for a tenth
+        // of a second and the next of its kind begun as it is let go.
+        let small: Vec<_> = (0..4u32)
+            .map(|nth| {
+                let room = room.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(reads / 4 * nth).await;
+                    loop {
+                        let taken = room.take(8 << 10, &Arc::default()).await;
+                        tokio::time::sleep(reads).await;
+                        drop(taken);
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(reads * 10).await;
+        assert_eq!(free(&room), 8);
+        // A row group that needs twelve of the sixteen pieces, of a
+        // question that holds nothing. There is never room for it while
+        // the small ones are read. It has its room within the time the
+        // row groups being read when it came take to be let go, for none
+        // is begun meanwhile.
+        let large: Arc<Share> = Arc::default();
+        let began = tokio::time::Instant::now();
+        let first = tokio::time::timeout(reads * 100, room.take(48 << 10, &large)).await.expect("room for the large row group");
+        assert!(began.elapsed() <= reads, "{:?}", began.elapsed());
+        // The next of the same question, which holds twelve now, needs the
+        // four that are left. The small ones' questions hold less and
+        // have the turns before it, and there is never room for it when
+        // one is let go. Passed over for as long as a question may be,
+        // the turn is its own: it has its room within that and the time
+        // of the row groups then being read, twice over, since one may
+        // have been begun as that time ran out.
+        let began = tokio::time::Instant::now();
+        let second = tokio::time::timeout(reads * 100, room.take(16 << 10, &large)).await.expect("room for the question's next row group");
+        let waited = began.elapsed();
+        assert!(waited > PASSED_OVER && waited <= PASSED_OVER + reads * 2, "{waited:?}");
+        assert_eq!((large.held.load(Relaxed), room.stuck()), (16, 0));
+        // With it let go the small ones go on.
+        drop((first, second));
+        tokio::time::sleep(reads * 10).await;
+        assert_eq!((free(&room), room.stuck()), (8, 0));
+        for small in &small {
+            small.abort();
+        }
+        for small in small {
+            assert!(small.await.is_err());
+        }
+        assert_eq!((room.held(), free(&room), room.free_and_waiting().1), (0, 16, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_time_alone_brings_is_taken_when_it_falls_due() {
+        let a_while = std::time::Duration::from_millis(20);
+        let room = ScanRoom::of(64 << 10);
+        let (s, q, p): (Arc<Share>, Arc<Share>, Arc<Share>) = Default::default();
         let waiting = |bytes: u64, share: &Arc<Share>| {
             let (room, share) = (room.clone(), share.clone());
             tokio::spawn(async move { room.take(bytes, &share).await })
         };
-        // A question holds some of the room and so does another, and a row
-        // group of the first needs all the room that its own does not hold.
-        let (own, other) = (room.take(16 << 10, &long).await, room.take(16 << 10, &Arc::default()).await);
-        let much = waiting(48 << 10, &long);
+        // One question holds twelve of the room's sixteen pieces in two
+        // row groups and another holds two. A row group of the second
+        // that needs four waits.
+        let (one, other, held) = (room.take(24 << 10, &s).await, room.take(24 << 10, &s).await, room.take(8 << 10, &q).await);
+        let began = tokio::time::Instant::now();
+        let fits = waiting(16 << 10, &q);
         waits(&room, 1).await;
-        // A question that holds nothing comes: there is room for it, and
-        // the turn is its own.
-        let came = tokio::time::timeout(a_while, room.take(16 << 10, &Arc::default())).await.expect("a turn for the question that holds nothing");
-        // Passed over for as long as a question may be, the one that needs
-        // much has the next turn, and what comes then waits behind it
-        // though there is room for it.
-        tokio::time::sleep(PASSED_OVER + std::time::Duration::from_millis(50)).await;
-        let behind = waiting(16 << 10, &Arc::default());
+        // A third question's row group comes that needs twelve. Its
+        // question holds nothing, so the turn is its own, and there is no
+        // room for it: none passes it.
+        tokio::time::sleep(a_while).await;
+        let large = waiting(48 << 10, &p);
         waits(&room, 2).await;
+        // Six pieces are let go. Eight are free: room for the one that
+        // needs four, and it waits behind the one that needs twelve.
+        drop(one);
         tokio::time::sleep(a_while).await;
-        assert!(!behind.is_finished() && !much.is_finished());
-        assert_eq!(room.line.lock().unwrap().free, 4);
-        // So what the others hold is given back with nothing new begun,
-        // and it has its room when the last of that is.
-        drop(other);
-        tokio::time::sleep(a_while).await;
-        assert!(!much.is_finished() && !behind.is_finished());
-        drop(came);
-        let much = in_turn(much).await;
-        assert_eq!((room.held(), room.line.lock().unwrap().free), (room.most(), 0));
-        assert!(!behind.is_finished());
-        // Then the one behind it.
-        drop((own, much));
-        drop(in_turn(behind).await);
-        let line = room.line.lock().unwrap();
-        assert_eq!((room.held(), line.free, line.waiting.len(), long.held.load(Relaxed)), (0, 16, 0, 0));
+        assert!(!fits.is_finished() && !large.is_finished());
+        assert_eq!(free(&room), 8);
+        // Nothing more is asked of the room and nothing given back. Half a
+        // second after it came, the one that needs four has been passed
+        // over for as long as a question may be, and the other for less:
+        // the turn is its own, and it is taken then.
+        tokio::time::sleep(PASSED_OVER + a_while - began.elapsed()).await;
+        assert!(fits.is_finished() && !large.is_finished(), "{:?}", began.elapsed());
+        assert_eq!((free(&room), q.held.load(Relaxed)), (4, 6));
+        let fits = in_turn(fits).await;
+        // The rest of what the two held before is let go, and with that
+        // there is room for the one that needs twelve.
+        drop((other, held));
+        let large = in_turn(large).await;
+        assert_eq!((free(&room), p.held.load(Relaxed)), (0, 12));
+        drop((fits, large));
+        assert_eq!((room.held(), free(&room), room.stuck(), room.free_and_waiting().1), (0, 16, 0, 0));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_row_group_that_waits_for_its_own_questions_room_is_in_no_others_way() {
         let a_while = std::time::Duration::from_millis(20);
         let room = ScanRoom::of(64 << 10);
@@ -1227,14 +1780,20 @@ mod tests {
         let held = room.take(48 << 10, &stalled).await;
         let mut unpolled = Box::pin(room.take(64 << 10, &stalled));
         assert!(tokio::time::timeout(a_while, unpolled.as_mut()).await.is_err());
-        assert_eq!((room.waits.load(Relaxed), room.line.lock().unwrap().waiting.len()), (1, 1));
+        assert_eq!((room.waits.load(Relaxed), room.free_and_waiting().1), (1, 1));
+        let one = tokio::time::timeout(a_while, room.take(4 << 10, &other)).await.expect("room for another question's row group");
         // Passed over for as long as a question may be, it would have the
-        // next turn whatever its question holds, and nothing fits it. But
-        // the room it needs is its own question's to let go: another
-        // question's row groups are read meanwhile, as they come,
+        // next turn whatever its question holds; there is no room for it,
+        // and room has just been given back, after which one that waits
+        // for the room of others is not passed. But the room it needs is
+        // its own question's to let go: another question's row groups
+        // are read meanwhile, as they come, and none of the room held is
+        // taken to be stuck for it,
         tokio::time::sleep(PASSED_OVER + std::time::Duration::from_millis(50)).await;
+        drop(one);
         let one = tokio::time::timeout(a_while, room.take(4 << 10, &other)).await.expect("room for a question beside the one that waits for its own");
         let next = tokio::time::timeout(a_while, room.take(8 << 10, &other)).await.expect("room for its next row group");
+        assert_eq!(room.stuck(), 0);
         // and one that has to wait for room has it when there is some.
         let waiting = tokio::spawn({
             let (room, other) = (room.clone(), other.clone());
@@ -1245,33 +1804,70 @@ mod tests {
         assert!(!waiting.is_finished());
         drop(one);
         let waiting = in_turn(waiting).await;
-        assert_eq!((room.held(), room.line.lock().unwrap().free), (64 << 10, 0));
+        assert_eq!((room.held(), free(&room)), (64 << 10, 0));
         // Its own question lets go of what it held. The turn is then its
         // own, as one passed over, and none passes it though there is
         // room: a question that needs much is not kept waiting by those
         // that need little once it is theirs to give.
         drop(held);
         assert!(tokio::time::timeout(a_while, room.take(4 << 10, &other)).await.is_err());
-        assert_eq!(room.line.lock().unwrap().free, 12);
+        assert_eq!(free(&room), 12);
         drop((next, waiting));
         let all = tokio::time::timeout(a_while, unpolled).await.expect("all the room for the one that waited for its own");
         assert_eq!((room.held(), stalled.held.load(Relaxed), other.held.load(Relaxed)), (room.most(), 16, 0));
         drop(all);
-        let line = room.line.lock().unwrap();
-        assert_eq!((room.held(), line.free, line.waiting.len()), (0, 16, 0));
+        assert_eq!((room.held(), free(&room), room.free_and_waiting().1), (0, 16, 0));
     }
 
-    /// What the line takes to say whose turn it is with many waiting: it
-    /// looks at every one of them, and takes one out of the middle, each
-    /// time a row group is let go or comes, with the line held. Printed,
-    /// not judged: `cargo test --release --lib the_line_with_sixty_four --
-    /// --ignored --nocapture`.
+    #[test]
+    fn with_none_waiting_room_is_taken_and_given_back_without_the_line() {
+        let room = ScanRoom::of(64 << 10);
+        let share: Arc<Share> = Arc::default();
+        // The line is held by this thread for as long as another takes
+        // room and gives it back: it does neither by the line, and what it
+        // took is counted to its question meanwhile.
+        let line = room.line.lock().unwrap();
+        let (done, told) = std::sync::mpsc::channel();
+        let taking = std::thread::spawn({
+            let (room, share) = (room.clone(), share.clone());
+            move || {
+                let taken = room.take(40 << 10, &share).now_or_never().expect("room with none waiting");
+                let _ = done.send((share.held.load(Relaxed), room.free_and_waiting()));
+                drop(taken);
+                let _ = done.send((share.held.load(Relaxed), room.free_and_waiting()));
+            }
+        });
+        let within = std::time::Duration::from_secs(20);
+        assert_eq!(told.recv_timeout(within).expect("room taken without the line"), (10, (24 << 10, 0)));
+        assert_eq!(told.recv_timeout(within).expect("room given back without the line"), (0, (64 << 10, 0)));
+        drop(line);
+        taking.join().unwrap();
+        assert_eq!((room.held(), room.waits.load(Relaxed)), (0, 0));
+    }
+
+    /// What the room takes of a question that asks alone, and what the
+    /// line takes to say whose turn it is with many waiting: it looks at
+    /// the first of every question that waits each time a row group is
+    /// let go or comes, with the line held. Printed, not judged: `cargo
+    /// test --release --lib the_line_with_sixty_four -- --ignored
+    /// --nocapture`.
     #[tokio::test]
     #[ignore = "a measurement, run by name"]
     async fn the_line_with_sixty_four_questions_of_128_streams_waiting() {
         const QUESTIONS: usize = 64;
         const STREAMS: usize = 128;
         const TIMES: u32 = 2000;
+        // A question alone, with room for all it asks: a row group's room
+        // taken and given back.
+        let alone = ScanRoom::of(STREAMS * (64 << 10));
+        let share: Arc<Share> = Arc::default();
+        let others: Vec<Taken> = futures::future::join_all((1..STREAMS).map(|_| alone.take(64 << 10, &share))).await;
+        let began = Instant::now();
+        for _ in 0..TIMES * 100 {
+            drop(alone.take(64 << 10, &share).await);
+        }
+        let uncontended = began.elapsed() / (TIMES * 100);
+        drop(others);
         // Each question holds what one of its streams reads, which fills
         // the room, and a row group of each of its streams waits.
         let room = ScanRoom::of(QUESTIONS * (64 << 10));
@@ -1292,13 +1888,13 @@ mod tests {
         }
         let mut in_line = (QUESTIONS * STREAMS) as u64;
         waits(&room, in_line).await;
-        // A look that gives no one room: the one whose turn it is does not fit.
+        // A look that gives no one room: there is none.
         let began = Instant::now();
         for _ in 0..TIMES {
-            room.line.lock().unwrap().turns();
+            let _ = room.line.lock().unwrap().turns(&room);
         }
         let look = began.elapsed() / TIMES;
-        // A row group let go, and the next given its room: two looks, and
+        // A row group let go, and the next given its room: a look, and
         // one taken out of the line.
         let mut let_go = std::time::Duration::ZERO;
         for at in 0..TIMES as usize {
@@ -1311,18 +1907,21 @@ mod tests {
             in_line += 1;
             waits(&room, in_line).await;
         }
-        let waiting_now = room.line.lock().unwrap().waiting.len();
-        eprintln!("the line with {waiting_now} row groups of {QUESTIONS} questions waiting: a look for whose turn it is {look:?}; a row group let go and the next given room {:?}", let_go / TIMES);
+        let waiting_now = room.free_and_waiting().1;
+        eprintln!(
+            "a question alone of {STREAMS} streams: a row group's room taken and given back {uncontended:?}; the line with {waiting_now} row groups of {QUESTIONS} questions waiting: a look for whose turn it is {look:?}; a row group let go and the next given room {:?}",
+            let_go / TIMES
+        );
         assert_eq!(waiting_now, QUESTIONS * STREAMS);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_row_group_that_stops_waiting_leaves_the_line_to_the_next() {
         let room = ScanRoom::of(64 << 10);
         let (one, other): (Arc<Share>, Arc<Share>) = Default::default();
         let held = room.take(40 << 10, &other).await;
-        // The one whose turn it is needs more than is free, and one of the
-        // question that holds more waits behind it.
+        // The one whose turn it is needs more than is free, and one of
+        // the question that holds more waits behind it.
         let first = tokio::spawn({
             let (room, one) = (room.clone(), one.clone());
             async move { room.take(40 << 10, &one).await }
@@ -1351,11 +1950,10 @@ mod tests {
         assert_eq!(other.held.load(Relaxed), 16);
         given.abort();
         assert!(given.await.is_err());
-        let line = room.line.lock().unwrap();
-        assert_eq!((line.free, line.waiting.len(), other.held.load(Relaxed), room.held()), (16, 0, 0, 0));
+        assert_eq!((room.free_and_waiting(), other.held.load(Relaxed), room.held()), ((64 << 10, 0), 0, 0));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn room_for_a_row_group_is_waited_for_and_given_back() {
         let room = ScanRoom::of(64 << 10);
         assert_eq!((room.most(), room.held(), room.held_most()), (64 << 10, 0, 0));
@@ -1364,7 +1962,7 @@ mod tests {
         // No room for as much again while the first is held: it waits, and
         // one that stops waiting has taken nothing.
         assert!(tokio::time::timeout(std::time::Duration::from_millis(20), room.take(40 << 10, &Arc::default())).await.is_err());
-        assert_eq!((room.held(), room.waits.load(Relaxed)), (40 << 10, 1));
+        assert_eq!((room.held(), room.waits.load(Relaxed), room.free_and_waiting()), (40 << 10, 1, (24 << 10, 0)));
         // What fits beside it does not wait.
         let beside = room.take(20 << 10, &Arc::default()).await;
         assert_eq!((room.held(), room.waits.load(Relaxed)), (60 << 10, 1));
@@ -1373,11 +1971,9 @@ mod tests {
             let room = room.clone();
             async move { room.take(40 << 10, &Arc::default()).await }
         });
-        while room.waits.load(Relaxed) < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
+        waits(&room, 2).await;
         drop(first);
-        let second = waiting.await.unwrap();
+        let second = in_turn(waiting).await;
         assert_eq!((room.held(), room.held_most()), (60 << 10, 60 << 10));
         assert!(room.wait_ns.load(Relaxed) > 0);
         drop((second, beside));
