@@ -442,37 +442,41 @@
   question's own time, and 30 s at the most. It is told why as it was
   found, also where that wait ran to the end of its time, and until it is
   told it holds its place among the questions answered at once
-  (`--max-questions`): a failed question's place was free at once before,
-  so where many fail together while they hold much, one more may be told
-  to come back (503). A question begun again because its table had moved
-  on waits the same way before it begins again, within its own time. And a
-  question the reader has let go of, however it ended, is refused whatever
-  memory it asks for from that moment: so that on a reader with a most,
-  which writes nothing to a disk, the steps of its plan end where they
-  next ask and not when their tasks next come to a thread. On a reader
-  with no most (`--questions-memory-mib 0`), whose questions may write to
-  a disk, a step that is refused so may write there instead until its
-  tasks have ended (89 MiB at the most where it was measured, for under
-  two tenths of a second), and the files go with the question ([which do
-  what](docs/sql-endpoint.md#what-a-question-may-take)). A question out of
-  time is still told so at once, one whose asker has gone has no reply,
-  and an answer cut at its most rows is not kept from its asker: what
-  those hold is given back in the seconds after, and a question that
-  arrives in those seconds may still be given up for it. Nor is the mark
-  of the reader's whole memory (`--memory-full-mib`) changed: a reader
-  past it gives up what asks for memory until its allocator has handed on
-  what was freed, which may be seconds after the reply to the question
-  that brought it there. On a machine of sixteen processors, a question
-  given up at 30 GiB and one of two seconds asked the moment its reply
-  arrived: the second was given up in 16 of 40 before and in none of 40
-  now, and the first's reply comes 0.9 s (0.4 to 1.8) later; after a
-  question out of its time or whose asker went with 28 GiB held, in 17 of
-  80 before and in none of 80 now. A question given up for memory is
-  counted so (`_out_of_memory`) when the reader knows it, also where its
-  asker goes before the reply. In 1.0.0 and 1.0.1. `/metrics` says what is
-  on its way back and what waited for it
-  (`siglake_query_questions_memory_returning_bytes`, `_replies_waited`,
-  `_waited_s`, `_not_back`).
+  (`--max-questions`), and one told at the end of its time until its work
+  has ended, as a question out of its time does: a failed question's place
+  was free at once before, so where many fail together while they hold
+  much, one more may be told to come back (503). A question begun again
+  because its table had moved on waits the same way before it begins
+  again, within its own time. And a question the reader has let go of,
+  however it ended, is refused whatever memory it asks for from that
+  moment: so that on a reader with a most, which writes nothing to a disk,
+  the steps of its plan take no more and give up: most where they next
+  ask, a sort when it has sorted the rows it has in hand, and the step
+  that hands rows from thread to thread when the steps that take its rows
+  are gone. On a reader with no most (`--questions-memory-mib 0`), whose
+  questions may write to a disk, a step that is refused so may write there
+  instead until its tasks have ended, whatever comes to it in that time,
+  and the files go with the question ([which steps do what, and what was
+  measured](docs/sql-endpoint.md#what-a-question-may-take): one case of
+  five wrote, in four of its ten runs, 28 to 89 MiB, which is what was
+  seen and not a bound). A question out of time is still told so at once,
+  one whose asker has gone has no reply, and an answer cut at its most
+  rows is not kept from its asker: what those hold is given back in the
+  seconds after, and a question that arrives in those seconds may still be
+  given up for it. Nor is the mark of the reader's whole memory
+  (`--memory-full-mib`) changed: a reader past it gives up what asks for
+  memory until its allocator has handed on what was freed, which may be
+  seconds after the reply to the question that brought it there. On a
+  machine of sixteen processors, a question given up at 30 GiB and one of
+  two seconds asked the moment its reply arrived: the second was given up
+  in 16 of 40 before and in none of 40 now, and the first's reply comes
+  0.9 s (0.4 to 1.8) later; after a question out of its time or whose
+  asker went with over 28 GiB held, in 17 of 80 before and in none of 80
+  now. A question given up for memory is counted so (`_out_of_memory`)
+  when the reader knows it, also where its asker goes before the reply. In
+  1.0.0 and 1.0.1. `/metrics` says what is on its way back and what waited
+  for it (`siglake_query_questions_memory_returning_bytes`,
+  `_replies_waited`, `_waited_s`, `_not_back`).
 
 ## 1.0.1, 20 December 2026
 

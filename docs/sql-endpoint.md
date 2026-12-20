@@ -366,19 +366,24 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   arrived. On 1.0.1 the second was given up for memory in 16 of 40 such
   pairs; with the wait in none of 40, and the first's reply comes 0.9 s
   (0.4 to 1.8) later for it. After a question out of its time, or one
-  whose asker went, while it held 28 GiB, where no reply waits (the one
-  is told at its time, the other has nobody to tell): the question asked
-  then was given up in 17 of 80 on 1.0.1, and in none of 80 since a
-  question let go of is given no more memory. What an ordinary question
-  pays for this is a count of its own beside the reader's, an addition
-  each time one of its steps asks for memory or gives it back, and a
-  look, as it begins, at the questions let go of that hold something
-  still. A question the reader has let go of, however it ended, is
-  refused whatever memory it asks for from then on. On a reader with a
-  most, which writes nothing to a disk, a step that is refused ends
-  there, where it next asks, and not when its task next comes to a
-  thread: the steps that group and count, the joins, a sort, and the
-  step that hands rows from thread to thread. A reader with no most
+  whose asker went, while it held over 28 GiB, where no reply waits (the
+  one is told at its time, the other has nobody to tell): the question
+  asked then was given up in 17 of 80 on 1.0.1, and in none of 80 since
+  a question let go of is given no more memory. What an ordinary
+  question pays for this is a count of its own beside the reader's, an
+  addition each time one of its steps asks for memory or gives it back,
+  and a look, as it begins, at the questions let go of that hold
+  something still. A question the reader has let go of, however it
+  ended, is refused whatever memory it asks for from then on. On a
+  reader with a most, which writes nothing to a disk, a step that is
+  refused takes no more and gives up, though not every step where it
+  next asks. The steps that group and count and the joins end there. A
+  sort that has rows in hand sorts them first, and ends at the write
+  that cannot be made or where its merge first asks: the processor time
+  of sorting what it holds may be spent after the reader has let go. The
+  step that hands rows from thread to thread hands the refusal on in the
+  place of each batch it is refused room for, and reads on until the
+  steps that take its rows are gone. A reader with no most
   (`--questions-memory-mib 0`) is the only one whose questions may write
   to a disk, and there three kinds of step answer any refusal by
   writing, this one too. So on such a reader a question let go of may
@@ -386,23 +391,40 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   of it, until its tasks have ended, which is when each next comes to a
   thread, as every step ended before. The step that hands rows from
   thread to thread writes each batch that comes to it in that time, and
-  goes on, and a join of two sorted sides writes what it holds. A sort
-  that holds no more than it can sort within the 10 MiB it keeps for
-  merging writes those rows and is then refused; one that holds more is
-  refused before it has merged a row, and writes nothing (a sort asks
-  for that workspace of its own first, and for the question's count only
-  past it). The steps that group and count and the other joins write
-  only when they are refused for want of memory, which this refusal is
-  not: they end where they next ask, as on a reader with a most. What is
-  written is the rows that come to those three in that time, and the
-  files are the question's: they are deleted as its tasks end. Measured
-  on the same machine, ten times each, on a reader with no most: a
+  goes on, and a join of two sorted sides writes each batch of the side
+  it holds that comes to it in that time, not what it held before. A
+  sort with one batch of rows in hand writes it and is then refused: a
+  test holds that. Of a sort with more in hand the rest is read from the
+  engine's code and was not run step by step: one that can merge what it
+  holds within the 10 MiB it keeps for merging writes those rows and is
+  then refused; one that holds more is refused where its merge first
+  asks past that workspace, before a row is merged, and writes nothing
+  (a sort asks for that workspace of its own first, and for the
+  question's count only past it); and one that had written before the
+  reader let go, and is merging its files, may answer the refusal by
+  merging fewer files at a time into new ones. The steps that group and
+  count and the other joins write only when they are refused for want of
+  memory, which this refusal is not: they end where they next ask, as on
+  a reader with a most. What is written is the rows that come to those
+  three in that time, and the files are the question's: they are deleted
+  as its tasks end. Nothing bounds how much that is, or for how long,
+  but the end of the question's tasks: what is written is whatever comes
+  to such a step until then. Measured on the same machine, ten times
+  each, on a reader with no most, with what the reader had written and
+  what its temporary directory held looked at every tenth of a second: a
   question with a window over four days of a table, whose rows pass such
   a step and are sorted after it, let go of two seconds in while it held
-  32 GiB, wrote after the let-go in four of the ten, 28 to 89 MiB, in 14
-  files at the most, and no file was left two tenths of a second later;
-  a join, a question that groups and one out of its time, let go of with
-  13 to 29 GiB held, wrote nothing. 1.0.1 wrote nothing in any of these.
+  32 GiB, wrote after the let-go in four of the ten, 28 to 89 MiB, and
+  nothing in the other six. In each of the four all of it had been
+  written, its files were gone (14 were there at the most, in the look
+  at the let-go) and the question was counted to hold nothing by the
+  next look, a tenth of a second after the one at the let-go. A join, a
+  question that groups and one out of its time, let go of with 13 to 28
+  GiB held, wrote nothing, ten times each, nor did a sort let go of with
+  16 GiB in hand, thirty times; each of these was counted to hold
+  nothing 0.1 to 1.5 s after the let-go. These are what was seen in five
+  cases, not the most that a question may write or the longest that it
+  may take. 1.0.1 wrote nothing in any of these.
   A reader has a most unless it is told to have none.
   Unless told, the most is half of the memory the reader may count on
   beside what it keeps between questions (`--storage-cache-mb`,
