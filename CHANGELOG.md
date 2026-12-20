@@ -143,8 +143,10 @@
   let go of that upload as it was, and began another. A merge of old files
   under way when its server or its compactor was told to stop was left with
   its process. And whatever was cancelled in the middle of sending left its
-  upload where it stood. Now each is given up: at the failure of a part,
-  and by a task of its own when what was sending it is let go of. The
+  upload where it stood. Now each is given up: at the failure of a part
+  (the last part, where it is short, is sent as the upload is ended, and
+  there the store's client gives the upload up itself), and by a task of
+  its own when what was sending it is let go of. The
   parts of it that are on their way are let arrive first, for 10 s at the
   most: S3 keeps a part that reaches it after its upload was given up, and
   the upload with it. What was sending it waits for the giving up 10 s at
@@ -194,8 +196,8 @@
   planned as if it held the less. No plan can say which merge will be
   made again, so the merge counts what more it holds when it is, for as
   long as it lasts, with what the merges of old files need together: no
-  other begins that does not fit beside it. Those already under way are
-  not stopped. In 1.0.1.
+  other merge of old files of that server or compactor begins that does
+  not fit beside it. Those already under way are not stopped. In 1.0.1.
 - **A store that says it has no conditional write is said to have none.** A
   table with no catalog gives each of its versions to one writer by a
   write the store makes only where no object has the name yet
