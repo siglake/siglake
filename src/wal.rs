@@ -61,7 +61,7 @@ use tokio::sync::watch;
 use crate::metrics::Metrics;
 use crate::pipeline::Segment;
 use crate::seen::Key;
-use crate::wire::{inflate_back, Encoding};
+use crate::wire::{inflate_back, inflate_back_made, Encoding};
 
 /// When a request may be acknowledged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,12 +826,14 @@ pub struct Most {
     /// is not bounded by the bytes of its request.
     pub rows: u64,
     /// The most the requests found in one file hold together,
-    /// decompressed: what a server lets the requests of a file come to
-    /// before it begins another (`--segment-mb`), and one request more.
-    /// Their rows together are held to those of two requests
+    /// decompressed, those a start refuses with those it reads back: what
+    /// a server lets the requests of a file come to before it begins
+    /// another (`--segment-mb`), and one request more. Their rows
+    /// together are held to those of two requests
     /// ([`Most::rows_together`]), as a server begins another file at the
     /// rows of one. What a server wrote into a file is bounded so by the
-    /// server; what is found in a file is bounded by nothing but this.
+    /// server; what is found in a file, and what a start decompresses of
+    /// it, is bounded by nothing but this.
     pub together: usize,
 }
 
@@ -1148,11 +1150,13 @@ fn through_within(data: &[u8], written: usize, logged: usize, mut work: u64) -> 
 }
 
 /// What the requests found in one file hold together, as far as a start
-/// has read them back ([`request_of`]).
+/// has asked them ([`request_of`]).
 #[derive(Default)]
 struct Together {
-    /// Their bytes, decompressed.
+    /// What was made of them, decompressed: of each that was asked,
+    /// whether it read back or was refused ([`inflate_back_made`]).
     bytes: usize,
+    /// The rows of those that read back.
     rows: u64,
     /// One was left out for what they hold together: so are those after it.
     full: bool,
@@ -1160,7 +1164,15 @@ struct Together {
 
 /// Why a found request is left out for what the found requests of its
 /// file hold together ([`Most::together`]).
-const TOGETHER: &str = "with the requests found before it in this file it holds more than the requests of one file do";
+const TOGETHER: &str = "with the requests found before it in this file, read back or not, it holds more than the requests of one file do";
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests, of the found requests a start asks on this thread
+    /// ([`request_of`]): what is done before each is decompressed, and
+    /// what was made of them all, decompressed, whatever came of each.
+    static FOUND_ASKED: std::cell::RefCell<(Option<Box<dyn Fn()>>, usize)> = const { std::cell::RefCell::new((None, 0)) };
+}
 
 /// The request a whole frame of `data` holds, as a start reads it back:
 /// its payload and how many rows that is, as `shape` counts them. `Err`
@@ -1177,11 +1189,21 @@ const TOGETHER: &str = "with the requests found before it in this file it holds 
 /// requests of one file are held together to what a server lets one file
 /// come to (`held`, [`Most::together`]): a sender's bytes can hold
 /// hundreds of frames that each decompress to the most one request may,
-/// and a start holds every request of a file at once. The first that
-/// would pass that is left out, and every found request after it, read
-/// back or not: the frames of a file are to be asked in their order, with
-/// one `held` for the file. Either way what the bytes say of themselves
-/// sizes nothing that cannot be refused ([`inflate_back`]).
+/// and a start holds every request of a file at once. What is taken of
+/// that room is what was made of each in the asking, whatever came of it
+/// ([`inflate_back_made`]): one that is decompressed and then refused,
+/// for its rows or as too large, takes what one that reads back takes.
+/// Were it only those that read back, a file of frames that are each
+/// refused had a start decompress hundreds of times what a file holds,
+/// one after another, and hold none of it. One refused by what it says
+/// of itself, before any of it is decompressed, takes nothing. The first
+/// that would pass the room is left out, and every found request after
+/// it, read back or not: the frames of a file are to be asked in their
+/// order, with one `held` for the file. So a start decompresses of the
+/// found requests of one file no more than [`Most::together`], and a
+/// byte where the last it asked said nothing of its size. Either way
+/// what the bytes say of themselves sizes nothing that cannot be refused
+/// ([`inflate_back`]).
 fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Most, held: &mut Together) -> Result<(Bytes, u64), &'static str> {
     if !frame.found {
         return match inflate_back(frame.encoding, data.slice(frame.body.clone()), RECOVER_LIMIT) {
@@ -1192,8 +1214,21 @@ fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Mo
     if held.full {
         return Err(TOGETHER);
     }
+    #[cfg(test)]
+    FOUND_ASKED.with(|asked| {
+        if let Some(before) = &asked.borrow().0 {
+            before()
+        }
+    });
     let room = most.together.saturating_sub(held.bytes);
-    match inflate_back(frame.encoding, data.slice(frame.body.clone()), most.inflated.min(room)) {
+    // What is made of this one is taken of the file's room before
+    // anything else is asked of it: whatever comes of it.
+    let mut made = 0;
+    let asked = inflate_back_made(frame.encoding, data.slice(frame.body.clone()), most.inflated.min(room), &mut made);
+    held.bytes = held.bytes.saturating_add(made);
+    #[cfg(test)]
+    FOUND_ASKED.with(|asked| asked.borrow_mut().1 += made);
+    match asked {
         Ok(payload) => match shape.count_rows(&payload) {
             Ok(rows) if rows > most.rows => Err("it has more rows than any request a server takes"),
             Ok(rows) if held.rows.saturating_add(rows) > most.rows_together() => {
@@ -1201,7 +1236,7 @@ fn request_of(data: &Bytes, frame: &Frame, shape: crate::batch::Shape, most: &Mo
                 Err(TOGETHER)
             }
             Ok(rows) => {
-                (held.bytes, held.rows) = (held.bytes + payload.len(), held.rows + rows);
+                held.rows += rows;
                 Ok((payload, rows))
             }
             Err(_) => Err("its rows cannot be counted"),
@@ -1274,7 +1309,9 @@ pub fn left(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<Segm
         // One that cannot be read is let go all the same: its rows are in the table.
         if let Ok((_, data, written)) = bytes_of(path) {
             // Read as the start that replayed it read it ([`read_back`]):
-            // the same frames, in their order, under the same bounds.
+            // the same frames, in their order, under the same bounds, a
+            // found one that is refused taking of the file's room here
+            // what it took there.
             let mut held = Together::default();
             for frame in through(&data, written.unwrap_or(data.len()), most.logged).frames {
                 // One that was followed and has no key says nothing here,
@@ -1842,7 +1879,7 @@ pub fn read_back(path: &Path, shape: crate::batch::Shape, at: &AtDamage) -> Resu
     }
     if let Some((first, many, of)) = over {
         what.push(format!(
-            "{many} requests found from byte {first} on, {of} bytes of the file, were left out: with the requests found before them in this file they hold more than the requests of one file do ({} bytes decompressed, or {} rows), which no file a server wrote does",
+            "{many} requests found from byte {first} on, {of} bytes of the file, were left out: with the requests found before them in this file, read back or not, they hold more than the requests of one file do ({} bytes decompressed, or {} rows), which no file a server wrote does",
             at.most.together,
             at.most.rows_together()
         ));
@@ -3150,7 +3187,7 @@ mod tests {
         let damage = read.damage.as_ref().expect("damage");
         let left_out = (FORGED - 2) * forged[0].len() + fb.len();
         assert!(
-            damage.what.iter().any(|said| said.starts_with(&format!("{} requests found from byte {} on, {left_out} bytes of the file, were left out: with the requests found before them in this file they hold more than the requests of one file do ({} bytes decompressed", FORGED - 1, first + 2 * forged[0].len(), forty.len() * 5 / 2))),
+            damage.what.iter().any(|said| said.starts_with(&format!("{} requests found from byte {} on, {left_out} bytes of the file, were left out: with the requests found before them in this file, read back or not, they hold more than the requests of one file do ({} bytes decompressed", FORGED - 1, first + 2 * forged[0].len(), forty.len() * 5 / 2))),
             "{:?}",
             damage.what
         );
@@ -3180,6 +3217,145 @@ mod tests {
         let read_as: Vec<bool> = read_through(&data).frames.iter().map(|frame| request_of(&data, frame, shape, &most, &mut held).is_ok()).collect();
         assert_eq!(read_as, [true, true, true, false, false, false, false]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_start_decompresses_of_the_found_requests_of_one_file_is_bounded_whatever_comes_of_each() {
+        use std::io::Write;
+        let shape = crate::batch::Shape::Otel;
+        let (a, b, forty) = (request(3), request(5), request(40));
+        let (fa, fb) = (frame_of(&a, Encoding::Identity, None), frame_of(&b, Encoding::Identity, Some([5; 16])));
+        // The most a request may hold here, decompressed, and the room of
+        // one file: three such requests and a half.
+        let size = forty.len();
+        let most = || Most { inflated: size, rows: 10, together: size * 7 / 2, ..Most::written_down() };
+        let zipped = |raw: &[u8]| crate::bench::compress(Encoding::Zstd, raw).unwrap();
+        let streamed = |raw: &[u8]| {
+            let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+            // The smallest window: a frame is refused unread where its
+            // window is more than what it may decompress to.
+            encoder.set_parameter(zstd::zstd_safe::CParameter::WindowLog(10)).unwrap();
+            encoder.write_all(raw).unwrap();
+            encoder.finish().unwrap()
+        };
+        // Each way a found request is refused once a start has
+        // decompressed it, or in decompressing it, each holding the most
+        // a request may: forty rows where a request has ten; bytes that
+        // are no rows, a field that says it is longer than they are; a
+        // frame that says nothing of its size and holds a byte more than
+        // a request may; and one that says its size and breaks off at
+        // its end.
+        let no_rows = [&[0x0a, 0xff, 0xff, 0xff, 0x7f][..], &vec![0u8; size - 5][..]].concat();
+        let cut = zipped(&forty);
+        let ways: [(&str, Vec<u8>); 4] = [
+            ("it has more rows than any request a server takes", zipped(&forty)),
+            ("its rows cannot be counted", zipped(&no_rows)),
+            ("it is larger than any request a server takes", streamed(&vec![0u8; size + 1])),
+            ("it does not decompress", cut[..cut.len() - 4].to_vec()),
+        ];
+        // What a sender can put into one request: eight such frames, one
+        // after another. The request that held them, damaged, and an
+        // honest one after it.
+        const FORGED: usize = 8;
+        for (why, body) in ways {
+            let forged: Vec<Vec<u8>> = (0..FORGED).map(|n| frame_of(&body, Encoding::Zstd, Some([n as u8 + 1; 16]))).collect();
+            let mut theirs = frame_of(&holding(&forged.concat()), Encoding::Identity, None);
+            theirs[5] ^= 0xff;
+            let data = [&fa[..], &theirs[..], &fb[..]].concat();
+            let first = fa.len() + FRAME_HEADER + 7 + 400;
+            let (dir, path) = file_of("found-refused", &[&data]);
+            let read = read_through(&data);
+            assert_eq!((read.frames.len(), read.frames.iter().filter(|frame| frame.found).count()), (1 + FORGED + 1, FORGED + 1), "{why}");
+            // Three are decompressed and refused, each said for what it
+            // is. They took the room of the file: the fourth finds half a
+            // request's, and it and the four after it are left out with
+            // the honest one, none of them decompressed, said in one
+            // line, the file kept.
+            FOUND_ASKED.with(|asked| asked.borrow_mut().1 = 0);
+            let read = read_back(&path, shape, &AtDamage { most: most(), ..going_on(&path) }).unwrap();
+            let decompressed = FOUND_ASKED.with(|asked| asked.borrow().1);
+            let damage = read.damage.as_ref().expect("damage");
+            assert_eq!(damage.what.iter().filter(|said| said.ends_with(&format!("does not read back as a request ({why})"))).count(), 3, "{why}: {:?}", damage.what);
+            let left_out = (FORGED - 3) * forged[0].len() + fb.len();
+            assert!(
+                damage.what.iter().any(|said| said.starts_with(&format!("{} requests found from byte {} on, {left_out} bytes of the file, were left out: with the requests found before them in this file, read back or not, they hold more", FORGED - 3 + 1, first + 3 * forged[0].len()))),
+                "{why}: {:?}",
+                damage.what
+            );
+            assert_eq!((damage.what.len(), std::fs::read(damage.kept.as_ref().unwrap()).unwrap()), (2 + 3 + 1, data.clone()), "{why}: {:?}", damage.what);
+            assert_eq!(read.segment.unwrap().records, 3, "{why}");
+            // What was decompressed in all of that: three times the most
+            // a request may, and of the fourth no more than the room that
+            // was left and the byte that shows it to hold more. Not eight
+            // times.
+            assert!((3 * size..=most().together + 1).contains(&decompressed), "{why}: {decompressed} of {}", most().together);
+            // And the keys of the file, once it is committed, are asked
+            // under the same bound in the same way.
+            let (mut held, data) = (Together::default(), Bytes::from(data));
+            FOUND_ASKED.with(|asked| asked.borrow_mut().1 = 0);
+            let read_as: Vec<bool> = read_through(&data).frames.iter().map(|frame| request_of(&data, frame, shape, &most(), &mut held).is_ok()).collect();
+            assert_eq!(read_as, [&[true][..], &[false; FORGED + 1][..]].concat(), "{why}");
+            assert_eq!((held.bytes, held.full), (FOUND_ASKED.with(|asked| asked.borrow().1), true), "{why}");
+            assert!(held.bytes <= most().together + 1, "{why}: {}", held.bytes);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_is_kept_as_it_was_found_before_any_request_found_in_it_is_decompressed() {
+        let shape = crate::batch::Shape::Otel;
+        let frames = [frame_of(&request(3), Encoding::Identity, None), frame_of(&request(7), Encoding::Identity, None), frame_of(&request(5), Encoding::Identity, None)];
+        // A byte changed in the second of three requests: the third is found.
+        let mut data = frames.concat();
+        data[frames[0].len() + FRAME_HEADER + 4] ^= 0x20;
+        let (dir, path) = file_of("kept-first", &[&data]);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let (kept_under, count) = (dir.join(DAMAGED_DIR), asked.clone());
+        FOUND_ASKED.with(|hook| {
+            hook.borrow_mut().0 = Some(Box::new(move || {
+                // Under `damaged` already, as the found request is about
+                // to be asked: a start that does not live through what
+                // it finds has kept the file, and has said so.
+                assert_eq!(std::fs::read_dir(&kept_under).map(|kept| kept.count()).unwrap_or(0), 1, "not kept before a found request is decompressed");
+                count.set(count.get() + 1);
+            }))
+        });
+        let read = read_back(&path, shape, &going_on(&path));
+        FOUND_ASKED.with(|hook| hook.borrow_mut().0 = None);
+        let read = read.unwrap();
+        assert_eq!((asked.get(), read.segment.unwrap().records), (1, 3 + 5));
+        assert_eq!(std::fs::read(read.damage.unwrap().kept.unwrap()).unwrap(), data);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bytes_made_for_it_use_up_what_a_file_is_looked_through_with_in_a_request_of_tens_of_kib() {
+        let fa = frame_of(&request(3), Encoding::Identity, None);
+        let plain = fa[8];
+        // A request cut short, as a kill in the middle of its write
+        // leaves one, of `len` bytes that are units of ten: a header that
+        // says a plain request of half of them all, and the byte a plain
+        // request begins with. Every tenth byte of its first half passes
+        // for the beginning of a request that long and costs a checksum
+        // over it: `len` squared over forty, summed in vain, where bytes
+        // as good as random cost next to nothing.
+        let cut_short = |len: usize| {
+            let unit = [&((len / 2) as u32).to_le_bytes()[..], &[0xa5; 4][..], &[plain, 0x0a][..]].concat();
+            // Its own header says more bytes than the file has left.
+            let header = [&((len + 1000) as u32).to_le_bytes()[..], &[0u8; 4][..], &[plain][..]].concat();
+            [&fa[..], &header[..], &unit.repeat(len / 10)[..]].concat()
+        };
+        // 32 KiB of them are looked through: a torn end, and no more.
+        let data = cut_short(32 << 10);
+        let read = read_through(&data);
+        assert_eq!((read.torn, read.unsure, read.damaged.len(), read.frames.len()), (Some(fa.len()), false, 0, 1));
+        assert!(read.summed > 16 << 20, "{}", read.summed);
+        // 64 KiB use up what the file is given: sixteen times its length
+        // and 64 MiB. It is not looked through to its end, and is said so.
+        let data = cut_short(64 << 10);
+        let read = read_through(&data);
+        assert_eq!((read.torn, read.unsure, read.damaged.len(), read.frames.len()), (Some(fa.len()), true, 0, 1));
+        assert!(read.summed <= 16 * data.len() as u64 + (64 << 20) + fa.len() as u64, "{}", read.summed);
     }
 
     #[test]
