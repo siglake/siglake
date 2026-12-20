@@ -575,7 +575,8 @@ pub(crate) mod tests {
         }
         let table = |name: &str| engine.tables().into_iter().find(|(named, _)| named == name).unwrap().1;
         let (acme, other) = (table("acme.logs"), table("other.logs"));
-        // While a question of acme's is under way, another asker's is counted: of acme's table and of the other's.
+        // While a question of acme's is under way, another asker's is counted: of acme's table and of the other's,
+        // and what that asker's plan was planned to read of them.
         let meanwhile = |sql: &'static str, within: Within| {
             let (engine, acme, other) = (&engine, &acme, &other);
             async move {
@@ -583,6 +584,7 @@ pub(crate) mod tests {
                 acme.work.files_asked.fetch_add(3, Relaxed);
                 other.work.files_asked.fetch_add(7, Relaxed);
                 other.work.rows_to_read.fetch_add(70, Relaxed);
+                acme.work.files_to_read.fetch_add(5, Relaxed);
                 rows.stats(engine)
             }
         };
@@ -608,7 +610,13 @@ pub(crate) mod tests {
             assert_eq!(stats["acme.logs.files_asked"], 3, "{whole:?}: {stats}");
             assert!(!said.keys().any(|key| key.contains("other")), "{whole:?}: {stats}");
             let both = meanwhile("select count(*) from acme.logs a join other.logs b on a.body = b.body", whole).await;
-            assert_eq!((&both["acme.logs.files_asked"], &both["other.logs.files_asked"], &both["other.logs.rows_to_read"]), (&serde_json::json!(3), &serde_json::json!(7), &serde_json::json!(70)), "{both}");
+            assert_eq!((&both["acme.logs.files_asked"], &both["other.logs.files_asked"]), (&serde_json::json!(3), &serde_json::json!(7)), "{both}");
+            // What a plan was planned to read is the question's own count: the other asker's seventy rows and
+            // five files are in no key of this one's.
+            let alone = engine.run_within("select count(*) from acme.logs a join other.logs b on a.body = b.body", Within::default()).await.unwrap().stats;
+            for key in ["acme.logs.files_to_read", "acme.logs.rows_to_read", "other.logs.files_to_read", "other.logs.rows_to_read"] {
+                assert_eq!(both[key], alone[key], "{key}: {both} {alone}");
+            }
         }
         // An answer given whole has its stats made by another way than one given as its rows come: the same
         // of it. Nothing is counted of a table meanwhile here, and what says that its plan's tables are known

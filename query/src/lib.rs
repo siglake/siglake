@@ -651,6 +651,12 @@ struct Begun {
     /// Whether its asker may be told what the whole reader did meanwhile:
     /// one whose token is for every workspace, or a reader without tokens.
     whole: bool,
+    /// What the question holds of the scans' room, whichever of its scans
+    /// holds it, with what its plan was planned to read
+    /// ([`parquet_io::Share`]); and of that, what of each table its plan
+    /// scans, in their order: files, row groups, rows and bytes.
+    share: Arc<parquet_io::Share>,
+    to_read: Vec<[u64; 4]>,
 }
 
 /// What an answer's `stats` say in place of the figures left out of them
@@ -1755,23 +1761,15 @@ impl Engine {
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
         // What the scans were planned to read, before any row is: the files,
         // row groups and rows the tables' lists, indexes and footers left,
-        // and the bytes the columns asked for take in them. Counted on the
-        // tables as questions are, so another question planned at the same
-        // instant is counted in.
-        let planned = || {
-            self.tables().iter().fold([0u64; 4], |mut sum, (_, table)| {
-                let work = &table.work;
-                for (at, counted) in [&work.files_to_read, &work.row_groups_to_read, &work.rows_to_read, &work.bytes_to_read].into_iter().enumerate() {
-                    sum[at] += counted.load(Relaxed);
-                }
-                sum
-            })
-        };
-        let before = planned();
-        let plan = parquet_io::PLANNED_FOR.scope(Arc::default(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
-        let after = planned();
+        // and the bytes the columns asked for take in them. Counted to
+        // this plan as its scans were made ([`parquet_io::Share::plans`]):
+        // nothing of a question planned at the same instant is in it,
+        // whoever asked that one.
+        let share: Arc<parquet_io::Share> = Arc::default();
+        let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
+        let [files, row_groups, rows, bytes] = share.planned(None);
         let mut text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
-        text.push_str(&format!("planned: {} files, {} row groups, {} rows, {} bytes\n", after[0] - before[0], after[1] - before[1], after[2] - before[2], after[3] - before[3]));
+        text.push_str(&format!("planned: {files} files, {row_groups} row groups, {rows} rows, {bytes} bytes\n"));
         Ok(text)
     }
 
@@ -1875,7 +1873,7 @@ impl Engine {
         self.trim_metadata();
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
-        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole }
+        Begun { before: self.totals(), started: Instant::now(), loaded: Duration::ZERO, framed: Duration::ZERO, planned: Duration::ZERO, again: 0, scanned: Vec::new(), whole, share: Arc::default(), to_read: Vec::new() }
     }
 
     /// The reader's tables that `plan` scans, wherever in it and in a
@@ -1909,8 +1907,11 @@ impl Engine {
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         begun.loaded = started.elapsed();
         // What this question holds of the scans' room, whichever of its scans holds it.
-        let share: Arc<parquet_io::Share> = Arc::default();
+        let share = begun.share.clone();
         let (columns, batches, truncated) = loop {
+            // A plan made again is counted alone: what the one before it
+            // was planned to read is not read.
+            share.plans_again();
             let mut scanned = Vec::new();
             let answer = async {
                 let frame = Engine::of_question(self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?, mine);
@@ -1938,6 +1939,7 @@ impl Engine {
             if !moved {
                 let (columns, batches, truncated, framed, planned) = answer?;
                 (begun.framed, begun.planned) = (framed, planned);
+                begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
                 begun.scanned = scanned.into_iter().map(|(name, _)| name).collect();
                 break (columns, batches, truncated);
             }
@@ -1979,8 +1981,10 @@ impl Engine {
             self.load_named(sql).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
             // What this question holds of the scans' room, whichever of its scans holds it.
-            let share: Arc<parquet_io::Share> = Arc::default();
+            let share = begun.share.clone();
             let (columns, plan, task) = loop {
+                // As in [`Engine::answer`].
+                share.plans_again();
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
                 let scanned = self.scanned(frame.logical_plan());
                 begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
@@ -1989,6 +1993,7 @@ impl Engine {
                 let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
                 let plan = parquet_io::PLANNED_FOR.scope(share.clone(), frame.create_physical_plan()).await.map_err(Unanswered::of)?;
                 begun.planned = started.elapsed();
+                begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
                 // The look for a later version of a table read for the
                 // first time is waited for before any row is given: a row
                 // given cannot be taken back. Of the tables the plan
@@ -2031,7 +2036,7 @@ impl Engine {
 
     /// What answering a question took, from what was counted when it began.
     fn stats(&self, begun: &Begun) -> Value {
-        let Begun { before, started, loaded, framed, planned, again, scanned, whole } = begun;
+        let Begun { before, started, loaded, framed, planned, again, scanned, whole, to_read, .. } = begun;
         let (loaded, framed, planned, again) = (*loaded, *framed, *planned, *again);
         let elapsed = started.elapsed();
         let after = self.totals();
@@ -2115,11 +2120,20 @@ impl Engine {
         // Of the tables the question's plan scanned and of no other: a
         // table of another workspace is not named here, whatever was read
         // of it meanwhile. A reader of one table says its keys alone, as it
-        // did, to an asker who may know that it is one.
+        // did, to an asker who may know that it is one. What the plan was
+        // planned to read of a table (`files_to_read`, `row_groups_to_read`,
+        // `rows_to_read`, `bytes_to_read`) is the question's own count,
+        // of the plan it was answered by: nothing of another question is
+        // in those, and a question begun again is counted once. The other
+        // keys are what was counted on the table while the question ran,
+        // other questions' with it.
         let alone = *whole && self.tables().len() == 1;
-        for name in scanned {
+        for (name, own) in scanned.iter().zip(to_read.iter().chain(std::iter::repeat(&[0u64; 4]))) {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
-                let value = delta(&["tables", name, key]);
+                let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read"].iter().position(|planned| *planned == key) {
+                    Some(nth) => json!(own[nth]),
+                    None => delta(&["tables", name, key]),
+                };
                 if value != json!(0) {
                     let key = if alone { key.to_string() } else { format!("{name}.{key}") };
                     stats.insert(key, value);

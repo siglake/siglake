@@ -234,7 +234,8 @@ pub struct ScanWork {
     pub rows_from_index: AtomicU64,
     pub rows_to_read: AtomicU64,
     /// The bytes the columns to read take in the row groups to read, by
-    /// the files' footers: known when a question is planned.
+    /// the files' footers ([`Unit::bytes`]): known when a question is
+    /// planned.
     pub bytes_to_read: AtomicU64,
     /// Row groups with rows the filters chose that were left unread because
     /// their times stop short of the rows a query keeps.
@@ -781,6 +782,28 @@ impl LogsTable {
         }
     }
 
+    /// Count `more` to what is planned to be read of this table: files,
+    /// row groups, rows and bytes. To the table's sums since the process
+    /// started, which every question's plans are in, and to the question
+    /// whose plan this task is making ([`Share::plans`]): what a question
+    /// is told its plan was planned to read is its own count, with
+    /// nothing in it of a question planned beside it.
+    fn plans(&self, more: [u64; 4]) {
+        let work = &self.work;
+        for (sum, more) in [&work.files_to_read, &work.row_groups_to_read, &work.rows_to_read, &work.bytes_to_read].into_iter().zip(more) {
+            sum.fetch_add(more, Relaxed);
+        }
+        if let Some(share) = Share::planned_for() {
+            share.plans(self.planned_as(), more);
+        }
+    }
+
+    /// What tells this table from the others in a question's count of
+    /// what its plan was planned to read ([`Share::planned`]).
+    pub fn planned_as(&self) -> usize {
+        std::ptr::from_ref(&self.work) as usize
+    }
+
     /// A Parquet scan of `units`: each a row group, with the rows of it the
     /// index chose. `known` is what is known of the rows it gives without
     /// reading them ([`known`]), for a scan of every row of its files. Any
@@ -799,7 +822,7 @@ impl LogsTable {
             columns
         });
         // What the question is planned to read, said before a row is read.
-        self.work.bytes_to_read.fetch_add(units.iter().map(|unit| unit.bytes(columns.as_ref())).sum::<u64>(), Relaxed);
+        self.plans([0, 0, 0, units.iter().map(|unit| unit.bytes(columns.as_ref())).sum::<u64>()]);
         // Dealt in turn, so the streams begin with the newest row groups and
         // a file's row groups are read side by side.
         for (i, unit) in units.into_iter().enumerate() {
@@ -1013,7 +1036,7 @@ impl LogsTable {
     /// with the wanted columns, the rows in range are kept, and it is dropped
     /// again. `column_filters` let the reader skip, and are not checked.
     async fn read_checked(&self, state: &dyn Session, files: Vec<(File, Option<Bitmap>)>, wanted: Vec<usize>, time_filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
-        self.work.files_to_read.fetch_add(files.len() as u64, Relaxed);
+        self.plans([files.len() as u64, 0, 0, 0]);
         let units = self.units(files).await?;
         self.read_units_checked(state, units, wanted, time_filters, column_filters)
     }
@@ -1022,8 +1045,7 @@ impl LogsTable {
     /// one of `filters` holds for, with the columns `wanted`: the filters
     /// are ones DataFusion was told are taken care of.
     fn read_units_holding(&self, state: &dyn Session, units: Vec<Unit>, wanted: Vec<usize>, filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
-        self.work.row_groups_to_read.fetch_add(units.len() as u64, Relaxed);
-        self.work.rows_to_read.fetch_add(units.iter().map(|unit| unit.rows).sum::<u64>(), Relaxed);
+        self.plans([0, units.len() as u64, units.iter().map(|unit| unit.rows).sum::<u64>(), 0]);
         let table_schema = DFSchema::try_from(self.schema.clone())?;
         // What the filters look at is read with what is wanted.
         let mut read = wanted.clone();
@@ -1044,8 +1066,7 @@ impl LogsTable {
 
     /// [`LogsTable::read_checked`] of row groups already found.
     fn read_units_checked(&self, state: &dyn Session, units: Vec<Unit>, wanted: Vec<usize>, time_filters: &[Expr], column_filters: &[Expr]) -> Result<Arc<dyn ExecutionPlan>> {
-        self.work.row_groups_to_read.fetch_add(units.len() as u64, Relaxed);
-        self.work.rows_to_read.fetch_add(units.iter().map(|unit| unit.rows).sum::<u64>(), Relaxed);
+        self.plans([0, units.len() as u64, units.iter().map(|unit| unit.rows).sum::<u64>(), 0]);
         let table_schema = DFSchema::try_from(self.schema.clone())?;
         if time_filters.is_empty() {
             return self.parquet(units, Some(wanted), physical(state, column_filters, &table_schema)?, None, None);
@@ -1426,10 +1447,13 @@ struct Unit {
 }
 
 impl Unit {
-    /// The bytes reading `columns` of this row group takes from the store
-    /// at most, every column without a list: what the footer says the
-    /// columns' chunks take in the file, and of a row group read in part
-    /// as much of that as the rows to read are of its rows.
+    /// The bytes the chunks of `columns` take in this row group, every
+    /// column without a list, by what the file's footer says of them; and
+    /// of a row group an index chose some rows of, as much of that as the
+    /// rows to read are of its rows. That share is a reckoning and no
+    /// bound: the pages the chosen rows lie in are fetched whole, which
+    /// is more than it says where the rows are spread over the row group
+    /// and can be less where they lie together in small pages.
     fn bytes(&self, columns: Option<&HashSet<String>>) -> u64 {
         let Some(footer) = &self.footer else { return 0 };
         let group = footer.row_group(self.row_group);
@@ -2757,7 +2781,7 @@ impl LogsTable {
         } else {
             let files = with_rows(inside);
             if !files.is_empty() {
-                self.work.files_to_read.fetch_add(files.len() as u64, Relaxed);
+                self.plans([files.len() as u64, 0, 0, 0]);
                 let reading = Instant::now();
                 units = self.units_of(files, by_row_groups.clone()).await?;
                 self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
@@ -2772,7 +2796,7 @@ impl LogsTable {
         let cut = if filled { Vec::new() } else { with_rows(cut) };
         let mut checked: Vec<Unit> = Vec::new();
         if !cut.is_empty() {
-            self.work.files_to_read.fetch_add(cut.len() as u64, Relaxed);
+            self.plans([cut.len() as u64, 0, 0, 0]);
             let reading = Instant::now();
             let unit_ns = self.time_unit_ns().filter(|_| self.options.row_group_times);
             let (placed, outside) = self.placed_units(cut, unit_ns.map(|unit_ns| (time, unit_ns, count_only)), by_row_groups.clone()).await?;
@@ -2799,7 +2823,7 @@ impl LogsTable {
         // for is found by reading them.
         let mut keyed_units: Vec<Unit> = Vec::new();
         if !by_keys.is_empty() && !filled {
-            self.work.files_to_read.fetch_add(by_keys.len() as u64, Relaxed);
+            self.plans([by_keys.len() as u64, 0, 0, 0]);
             let reading = Instant::now();
             keyed_units = self.units_of(by_keys, by_row_groups.clone()).await?;
             self.work.footers_ns.fetch_add(reading.elapsed().as_nanos() as u64, Relaxed);
@@ -2842,8 +2866,7 @@ impl LogsTable {
                 filled = rows_in(&units) >= limit as u64;
             }
             if !units.is_empty() {
-                self.work.row_groups_to_read.fetch_add(units.len() as u64, Relaxed);
-                self.work.rows_to_read.fetch_add(rows_in(&units), Relaxed);
+                self.plans([0, units.len() as u64, rows_in(&units), 0]);
                 // Every row of the table, with nothing asked of them: how
                 // many they are and between which times they lie is known
                 // from the list of the table's files.
@@ -4112,7 +4135,10 @@ mod tests {
     mod askers {
         use std::time::Duration;
 
+        use siglake::catalog::{Catalog, TableName};
+        use siglake::iceberg::{Table, TableOptions};
         use siglake::parquet_out::ParquetOptions;
+        use siglake::sink::{SinkSpec, Store};
 
         use super::super::*;
         use crate::short::tests::{made, put_as, records};
@@ -4229,6 +4255,107 @@ mod tests {
                 assert!(long > Duration::from_secs(5) && short * 4 < long, "the short question in {short:?}, the long one in {long:?}, as they come: {as_they_come}");
                 let _ = std::fs::remove_dir_all(&dir);
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_question_begun_again_says_what_the_plan_it_was_answered_by_was_to_read() {
+            let dir = scratch("again");
+            let (logs, store, mut table) = made(&dir, "logs").await;
+            put_as(&store, &mut table, "logs0", &records(0, 600, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 100, ..ParquetOptions::default() }).await;
+            let engine = Engine::with_catalog(&[("logs".to_string(), logs)], &Options::default(), None).unwrap();
+            engine.run("select count(*) from logs").await.unwrap();
+            let table = engine.tables().remove(0).1;
+            let sql = "select body from logs where service_name = 'svc-1'";
+            let figures = |stats: &serde_json::Value| ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read"].map(|key| stats[key].as_u64().unwrap_or(0));
+            let once = engine.run(sql).await.unwrap().stats;
+            assert!(once.get("answered_again").is_none() && figures(&once)[..3] == [1, 6, 600] && figures(&once)[3] > 0, "{once}");
+            for as_they_come in [false, true] {
+                // The table is found to have moved on while the question
+                // is answered, and the question is begun again: a plan is
+                // made twice, and what the question says it was planned
+                // to read is of the second, which it was answered by.
+                table.look_with(tokio::spawn(async { Ok(true) }));
+                let again = match as_they_come {
+                    false => engine.run(sql).await.unwrap().stats,
+                    true => engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{sql}: {why}")).stats(&engine),
+                };
+                assert_eq!((&again["answered_again"], figures(&again)), (&serde_json::json!(1), figures(&once)), "as they come: {as_they_come}: {again}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A table of log records kept in `catalog` as `name`, under
+        /// `dir`: `rows` records from the one numbered `first`, in row
+        /// groups of a hundred.
+        async fn kept(catalog: &Arc<Catalog>, dir: &std::path::Path, name: &str, first: usize, rows: usize) {
+            let location = format!("file://{}", dir.join(name.replace('.', "/")).display());
+            let spec: SinkSpec = location.parse().unwrap();
+            let store = Store::open(&spec, "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), TableName::parse(name).unwrap());
+            let mut table = Table::open_or_create(store.clone(), TableOptions { shape: Shape::Otel, ..TableOptions::default() }).await.unwrap();
+            put_as(&store, &mut table, "rows0", &records(first, rows, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 100, ..ParquetOptions::default() }).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn what_a_question_is_told_its_plan_was_to_read_is_its_own_and_no_other_questions() {
+            let dir = scratch("own");
+            let catalog = Catalog::memory();
+            kept(&catalog, &dir, "acme.logs", 0, 600).await;
+            kept(&catalog, &dir, "other.logs", 600, 1_200).await;
+            // A megabyte a second of each table's store, so that a plan
+            // that reads of an index is a while in the making and an
+            // answer that reads a long attribute longer; and nothing of an
+            // index, a footer or the rows kept from one question to the
+            // next, so that each reads them.
+            let options = Options { store_bytes_a_second: 1 << 20, store_burst_bytes: 0, metadata_cache_bytes: 0, keep_data: false, target_partitions: 4, ..Options::default() };
+            let engine = Arc::new(Engine::with_catalog(&[], &options, Some(catalog.clone())).unwrap());
+            for table in ["acme.logs", "other.logs"] {
+                engine.run(&format!("select count(*) from {table}")).await.unwrap();
+            }
+            let acme = vec!["acme".to_string()];
+            let (of_acme, of_other) = ("select body from acme.logs where word_terms(body, 'answered')", "select body from other.logs where service_name = 'svc-1'");
+            // What an explained plan says it was planned to read.
+            let planned = |plan: String| plan.lines().last().unwrap().to_string();
+            // Each with no other asking.
+            let alone = planned(engine.explained(of_acme, Some(&acme[..])).await.unwrap());
+            let others = planned(engine.explained(of_other, None).await.unwrap());
+            assert!(alone.starts_with("planned: 1 files, 6 row groups, 600 rows, ") && others.starts_with("planned: 1 files, 12 row groups, 1200 rows, "), "{alone} {others}");
+            // Acme's plan is made again, by an asker whose token is for
+            // acme alone, with what the plan before it read forgotten as
+            // the next question's beginning forgets it. A millisecond on
+            // it waits at the pace for what it reads of the index, and
+            // the other workspace's question is planned meanwhile, whole.
+            engine.run("select 1").await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let held_open = tokio::spawn({
+                let (engine, acme) = (engine.clone(), acme.clone());
+                async move { engine.explained(of_acme, Some(&acme[..])).await.map_err(|why| why.to_string()) }
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let meanwhile = planned(engine.explained(of_other, None).await.unwrap());
+            assert!(!held_open.is_finished(), "acme's plan was being made while the other's was");
+            // Acme's asker is told what acme's plan was planned to read, to
+            // the unit, and nothing of the other's.
+            assert_eq!((planned(held_open.await.unwrap().unwrap()), meanwhile), (alone, others));
+
+            // The same of an answer's figures. A question of acme's that
+            // reads a long attribute is more than half a second in the
+            // answering, and another asker's question of the same table
+            // is planned meanwhile.
+            let within = Within { workspaces: Some(acme.clone().into()), ..Within::default() };
+            let long = "select count(*) from acme.logs where length(log_attributes['prompt']) > 100000";
+            let figures = |stats: &serde_json::Value| ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read"].map(|key| stats[format!("acme.logs.{key}").as_str()].as_u64().unwrap_or(0));
+            let alone = figures(&engine.run_within(long, within.clone()).await.unwrap().stats);
+            assert!(alone[..3] == [1, 6, 600] && alone[3] > 600 << 10, "{alone:?}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let held_open = tokio::spawn({
+                let (engine, within) = (engine.clone(), within.clone());
+                async move { engine.run_within(long, within).await.map(|answer| answer.stats).map_err(|why| why.to_string()) }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let meanwhile = planned(engine.explained("select body from acme.logs where service_name = 'svc-1'", None).await.unwrap());
+            assert!(!held_open.is_finished() && meanwhile.starts_with("planned: 1 files, 6 row groups, 600 rows, "), "{meanwhile}");
+            assert_eq!(figures(&held_open.await.unwrap().unwrap()), alone);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

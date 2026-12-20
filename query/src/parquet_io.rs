@@ -549,8 +549,9 @@ impl Drop for Taken {
 const PASSED_OVER: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// What one question holds of the room, by which the row groups that wait
-/// take their turns ([`ScanRoom`]). Every scan of a question's plan has
-/// the question's ([`Share::of_the_plan`]).
+/// take their turns ([`ScanRoom`]), and what its plan was planned to
+/// read. Every scan of a question's plan has the question's
+/// ([`Share::of_the_plan`]).
 #[derive(Debug, Default)]
 pub struct Share {
     /// In pieces.
@@ -558,6 +559,9 @@ pub struct Share {
     /// When it was last given room from the line, in the room's time
     /// ([`ScanRoom::now`]).
     given: AtomicU64,
+    /// What its plan's scans were planned to read, by table
+    /// ([`Share::plans`]).
+    planned: Mutex<Vec<(usize, [u64; 4])>>,
 }
 
 tokio::task_local! {
@@ -577,6 +581,41 @@ impl Share {
     /// is making one.
     pub fn planned_for() -> Option<Arc<Share>> {
         PLANNED_FOR.try_with(Arc::clone).ok()
+    }
+
+    /// Count `more` to what the question's plan is planned to read of the
+    /// table told apart by `table`: files, row groups, rows and bytes.
+    pub fn plans(&self, table: usize, more: [u64; 4]) {
+        let mut planned = self.planned.lock().expect("planned");
+        let at = match planned.iter().position(|(of, _)| *of == table) {
+            Some(at) => at,
+            None => {
+                planned.push((table, [0; 4]));
+                planned.len() - 1
+            }
+        };
+        for (sum, more) in planned[at].1.iter_mut().zip(more) {
+            *sum += more;
+        }
+    }
+
+    /// What the question's plan is planned to read of the table told
+    /// apart by `table`, or of every table: files, row groups, rows and
+    /// bytes. Nothing of any other question's plan is in it.
+    pub fn planned(&self, table: Option<usize>) -> [u64; 4] {
+        let planned = self.planned.lock().expect("planned");
+        planned.iter().filter(|(of, _)| table.is_none_or(|table| *of == table)).fold([0; 4], |mut sum, (_, planned)| {
+            for (sum, planned) in sum.iter_mut().zip(planned) {
+                *sum += planned;
+            }
+            sum
+        })
+    }
+
+    /// The question's plan is made again, as when its table has moved:
+    /// what the plan before was planned to read is not counted with it.
+    pub fn plans_again(&self) {
+        self.planned.lock().expect("planned").clear();
     }
 }
 

@@ -28,27 +28,60 @@ the three is refused, and not passed over: a limit misspelt would be no
 limit.
 
 `POST /api/v1/explain` takes the same body and replies with the plan as
-text. It reads no row. `EXPLAIN` is of a question that reads rows:
+text. It reads no row, but for the one kind of question said below.
+`EXPLAIN` is of a question that reads rows:
 `EXPLAIN` of `SHOW`, of `DESCRIBE` or of another `EXPLAIN` is 400 with the
 kind `question`, asked as a question or sent here. A request for a plan is
 not counted among the questions answered at once (`--max-questions`), by
 intent: it reads no row and holds none, and is not told to come back.
 
-The plan's last line is what its scans are planned to read, before any row
-is:
+The reply's last line is what the plan's scans are planned to read, before
+any row is. The statement `EXPLAIN` asked as a question (`/api/v1/sql`)
+gives the plan in rows as DataFusion words it, without this line.
 
 ```
 planned: 12 files, 48 row groups, 1200000 rows, 73400320 bytes
 ```
 
-The files, row groups and rows are those the tables' lists, indexes and
-footers leave to read. The bytes are what the columns the question asks for
-take in those row groups as the files' footers say it, and of a row group
-whose rows the index chose, as much of that as the chosen rows are of its
-rows: a row group is read by pages, so what is read of such a one is more.
-A scan that stops early, as one under a `LIMIT` does, reads less. The line
-is counted on the tables, as a question's `stats` are: a plan made while
-another question's is being made has that one's figures in its own.
+The line is of this plan and of no other. Each figure is counted to the
+plan as its scans are made: nothing of a question planned at the same
+moment is in it, whoever asked that one and of whatever workspace.
+
+- **files**: the data files the tables' lists and indexes leave to read,
+  a file once for each scan that reads of it.
+- **row groups** and **rows**: the row groups of those files left to
+  read, and the rows to read of them: the rows an index chose where one
+  did, every row of a row group where a comparison is left to the scan,
+  and the rows a `LIMIT` leaves where any rows will do.
+- **bytes**: what the columns the question asks for take in those row
+  groups, as the files' footers say it. Of a row group an index chose
+  some rows of, it is as much of that as the chosen rows are of the row
+  group's rows. That share is a reckoning and no bound. A row group is
+  read by pages, each fetched whole: rows spread over a row group take
+  more from the store than the figure, and rows that lie together in
+  small pages can take less.
+
+Where the line is more than will be read:
+
+- A count of every row of a table with nothing asked of the rows is
+  answered from the table's list of files, and its scan is never run. The
+  line counts the whole table.
+- Under a `LIMIT` the files are counted before the row groups are cut to
+  the rows the limit leaves: the files can be more than the row groups
+  are in. A scan that stops early for another reason, as one beneath a
+  `LIMIT` with a filter between them does, reads less than its figures.
+- The rows are those the scans are to read. The filters the scans and the
+  plan above them apply come after, and the answer may have far fewer.
+
+Where what the line counts has been read already:
+
+- A count of rows by the values of one or two columns is put together
+  while the plan is made. The files' indexes say the counts where they
+  hold them, and the files whose indexes do not, with those a time range
+  cuts through, are read then. Their files, row groups, rows and bytes are
+  in the line, and they have been read by the time the plan is given: the
+  plan of such a question is the one that is not made without reading
+  rows.
 
 ## The answer, whole
 
@@ -71,12 +104,15 @@ another question's is being made has that one's figures in its own.
 - `stats`: what answering took. `elapsed_ms` is always there; the other
   keys say what was read of the store and may change between versions.
   What they say of tables is of the tables the question's plan read, and
-  of no other. The figures are counted by the reader and not by the
-  question, so a question that ran beside others has their reads of the
-  same tables in its own. Of a table, `files_to_read`,
-  `row_groups_to_read`, `rows_to_read` and `bytes_to_read` are what the
-  question's scans were planned to read of it before any row was, as the
-  last line of its plan says them ([asking](#asking)). The reader's own sums (`gets`, `bytes`, the
+  of no other. Of a table, `files_to_read`, `row_groups_to_read`,
+  `rows_to_read` and `bytes_to_read` are what the question's own plan was
+  planned to read of it before any row was, as the last line of its
+  explained plan says them ([asking](#asking)). They are counted to the
+  question: nothing of another question is in them, and a question begun
+  again because its table had moved on (`answered_again`) says those of
+  the plan it was answered by. A table's other figures are counted by
+  the reader and not by the question, so a question that ran beside
+  others has their reads of the same table in those. The reader's own sums (`gets`, `bytes`, the
   waits, the slowest lookups) count every asker's questions of every
   workspace: on a reader with tokens they are said to a token that may
   ask of every workspace (`"ask": ["*"]`), and anyone else has
