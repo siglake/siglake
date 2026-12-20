@@ -1451,8 +1451,13 @@ request the client has given up on.
   its sources again and again. The wait is that merge's: the table's
   other merges go on, of fresh commits, of old files and of late rows
   alike. A merge is the same merge again when it takes any commit of the
-  one that failed, and what is remembered of it goes when it goes through
-  or the table no longer names its commits. Each failure is a line in the
+  one that failed, and what is remembered of it goes when it goes through,
+  when the table no longer names its commits, or when its wait is over and
+  no merge is made of what is left of them. A merge whose files the table
+  did not take because another writer had taken one of its commits
+  meanwhile is not made again as it was, and its line says that: its other
+  commits wait as after any failure and are then put together with what
+  is beside them. Each failure is a line in the
   log that says what failed (which kind of merge, its files, commits and
   rows, and the first file), how many times running, when it is tried
   next, and what the store or the merge said. After five failures in the

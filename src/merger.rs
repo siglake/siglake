@@ -146,6 +146,9 @@ pub(crate) struct Merger {
     /// failed in all, which is what tells one of them from another here.
     after: HashMap<String, Failed>,
     failed: u64,
+    /// What the log was told of each failure, for the tests.
+    #[cfg(test)]
+    pub(crate) told: Vec<String>,
     /// Said once the table is being closed: a merge still waiting for its
     /// place then gives up ([`Left`]).
     leaving: tokio::sync::watch::Sender<bool>,
@@ -287,11 +290,21 @@ impl Tried {
 /// What the log says of a merge that failed: what it was, what it did not
 /// do, how many times running, when it is tried next, and what the
 /// failure was. After [`ALIKE_PLAIN`] failures in the same way it says
-/// that waiting will not mend it.
+/// that waiting will not mend it. Of a merge one of whose commits another
+/// writer took meanwhile ([`crate::iceberg::Taken`]) it does not say that
+/// it is tried again: that merge is not made again as it was, and what
+/// is left of its commits is planned with what is beside it after the
+/// wait.
 fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyhow::Error) -> String {
     let Tried { what, manifests, files, rows, first } = tried;
     let of = format!("{files} files of {} commits, {rows} rows, the first {first}", manifests.len());
     let (times, wait) = (failed.failures, wait.as_secs_f64());
+    if err.downcast_ref::<crate::iceberg::Taken>().is_some_and(|taken| manifests.contains(&taken.0)) {
+        let times = if times == 1 { String::new() } else { format!(", {times} times running") };
+        return format!(
+            "{what} {did}{times}: another writer has taken a commit of it out of the table, so it is not made again as it was. Its other commits are planned again in {wait:.1} s, with what is beside them then; the table's other merges go on ({of}): {err:#}"
+        );
+    }
     if failed.alike >= ALIKE_PLAIN {
         let most = AFTER_FAILURES_MOST.as_secs();
         return format!(
@@ -314,7 +327,7 @@ impl Merger {
         // Until it has looked twice the server takes every processor for
         // busy: a merge of old files more begins once it has seen otherwise.
         let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -446,7 +459,10 @@ impl Merger {
         let wait = wait_after(failures);
         self.failed += 1;
         let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait, what: tried.what, first: tried.first.clone() };
-        eprintln!("{}", said_of(tried, did, &failed, wait, err));
+        let said = said_of(tried, did, &failed, wait, err);
+        eprintln!("{said}");
+        #[cfg(test)]
+        self.told.push(said);
         for path in &tried.manifests {
             self.after.insert(path.clone(), failed.clone());
         }
@@ -591,6 +607,10 @@ impl Merger {
                 plans.push((Some(me.clone()), Waiting::Settle, true, false));
             }
         }
+        // The commits this plan makes merges of, begun or still without
+        // their place.
+        let mut wanted: HashSet<String> = HashSet::new();
+        let first = plans[0].0.clone();
         for (writer, waiting, rest, left) in plans {
             // A merge that failed is not made again before its wait is
             // over: until then its commits are kept out of the plan as
@@ -602,6 +622,9 @@ impl Merger {
                 // others.
                 if self.scope == Scope::Old && task.old == rest {
                     continue;
+                }
+                if !self.after.is_empty() {
+                    wanted.extend(task.manifests.iter().map(|(manifest, _)| manifest.path.clone()));
                 }
                 // A merge of old files for which there is no room now
                 // begins at a plan that follows the end of one. The first
@@ -619,6 +642,28 @@ impl Merger {
             }
         }
         self.said[2].set(&self.metrics.old_rows_waiting, old_rows_waiting);
+        // A merge that failed is owed for as long as a plan makes a merge
+        // of its commits. Of what is left of one whose wait was over
+        // before this plan, and which no plan takes any more, nothing
+        // waits and nothing is owed: its other commits went to another
+        // writer, or what has come since has them planned otherwise or
+        // not at all. Where the table is also planned as one gone quiet,
+        // what that plan would take is still owed.
+        let passed = |after: &HashMap<String, Failed>, wanted: &HashSet<String>, busy: &HashSet<String>| {
+            after.iter().any(|(path, failed)| failed.not_before <= now && !wanted.contains(path) && !busy.contains(path))
+        };
+        if passed(&self.after, &wanted, &self.busy) {
+            if self.cfg.quiet.is_some() && waiting == Waiting::Wait {
+                let held = self.held_out();
+                for task in plan_but(of_writer(commits.clone(), first.as_deref()), &policy, Waiting::Settle, newest, now_ms, &held) {
+                    if self.scope != Scope::Old || task.old {
+                        wanted.extend(task.manifests.iter().map(|(manifest, _)| manifest.path.clone()));
+                    }
+                }
+            }
+            let busy = &self.busy;
+            self.after.retain(|path, failed| failed.not_before > now || wanted.contains(path) || busy.contains(path));
+        }
         // Names whose bytes merges have taken are of no more use.
         if self.order.len() > 2 * self.kept.len() + 1024 {
             let kept = &self.kept;
@@ -818,7 +863,9 @@ impl Merger {
             Err(err) => {
                 // The merged files are in the store and the table does not
                 // name them: the rows stay where they were, and each of
-                // the merges is one that failed.
+                // the merges is one that failed. One a commit of which
+                // another writer took is told so, and not that it is
+                // tried again.
                 for tried in &made {
                     self.fail(tried, "could not put what it made in its sources' place", &err);
                 }
@@ -1041,5 +1088,15 @@ mod tests {
         let plain = said_of(&tried, "failed", &failed(7, 5), Duration::from_secs(32), &not_there());
         assert!(plain.contains("failed, 7 times running and the last 5 in the same way: it will not go through until what it fails for is mended. It is tried again in 32.0 s, and every 300 s at the most;"), "{plain}");
         assert!(plain.ends_with("data/a-7.parquet not found: no such file 7") || plain.contains("no such file 7"), "{plain}");
+        // A commit of it taken by another writer: it is not tried again
+        // as it was. A commit of another merge taken: this one is.
+        let unput = "could not put what it made in its sources' place";
+        let taken = |manifest: &str| anyhow::Error::new(crate::iceberg::Taken(manifest.to_owned()));
+        let lost = said_of(&tried, unput, &failed(1, 1), wait_after(1), &taken("m2"));
+        assert!(lost.starts_with("a merge of old files could not put what it made in its sources' place: another writer has taken a commit of it out of the table, so it is not made again as it was. Its other commits are planned again in 0.0 s, with what is beside them then; the table's other merges go on (4 files of 2 commits,"), "{lost}");
+        assert!(!lost.contains("tried again") && lost.ends_with("manifest m2 is no longer part of the table: another writer has replaced its files"), "{lost}");
+        assert!(said_of(&tried, unput, &failed(3, 3), wait_after(3), &taken("m1")).contains("in its sources' place, 3 times running: another writer"));
+        let beside = said_of(&tried, unput, &failed(1, 1), wait_after(1), &taken("m9"));
+        assert!(beside.contains("in its sources' place, for the first time, and is tried again in 0.0 s;") && !beside.contains("not made again"), "{beside}");
     }
 }

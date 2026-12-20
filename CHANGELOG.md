@@ -175,7 +175,11 @@
   the log says what failed, how many times running and when it is tried
   next, and after five failures in the same way that it will not go
   through until what it fails for is mended. Nothing is given up for
-  good. `siglake_merges_waiting_after_failure` (and
+  good. A merge whose files the table did not take because another writer
+  had taken one of its commits is said to be that, and not to be tried
+  again; and once the wait of a merge that failed is over and no merge is
+  made of its commits any more, nothing of it waits or is owed.
+  `siglake_merges_waiting_after_failure` (and
   `merges_waiting_after_failure` in the
   statistics) is how many merges wait so, and `siglake loadgen
   --wait-merged` takes a table with one for a table not yet at rest. A

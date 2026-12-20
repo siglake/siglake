@@ -7012,6 +7012,126 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A merge whose files the table does not take, for a commit of it
+    /// that another writer took out meanwhile, has failed, and is not made
+    /// again as it was: the log says that of it, and not that it is tried
+    /// again. What the table no longer names is forgotten at the next
+    /// plan; so is what is left of a merge once its wait is over and no
+    /// plan makes a merge of it: nothing waits then and nothing is owed.
+    /// The server says how many merges wait after each failure, of a merge
+    /// by itself and of what merges made going into the table, and says
+    /// none once the table's merger is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_a_commit_of_which_another_writer_took_is_not_made_again_as_it_was() {
+        use crate::merger::{MergeConfig, Merger};
+        use std::sync::atomic::Ordering::Relaxed;
+        // A commit of one file of four thousand rows, in the store or not.
+        async fn commit(store: &Store, table: &mut Table, commit: usize, stored: bool) {
+            let source = source(&batch(commit * 10_000, 4000), "time-buckets,group-counts,seg3");
+            let name = format!("ab-00-{commit:06}");
+            let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+            let sidecar = source.index.clone().unwrap();
+            if stored {
+                store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+                store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            }
+            let file = DataFile {
+                path: store.url_for(&data),
+                size: source.data.len() as u64,
+                rows: source.file.rows,
+                min_ts_ns: source.file.min_ts_ns,
+                max_ts_ns: source.file.max_ts_ns,
+                sorted: true,
+                day: None,
+                stats: None,
+                index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                index_blob: None,
+            };
+            table.append(&[file], None).await.unwrap();
+        }
+        // Another writer takes out of the table every commit but the one
+        // of the file named: how many.
+        async fn take(other: &mut Table, but: &str) -> usize {
+            other.refresh().await.unwrap();
+            let listed = other.list_files().await.unwrap();
+            let taken: Vec<(ManifestRef, Vec<LiveFile>)> =
+                other.manifests().iter().cloned().zip(listed.iter().map(|files| files.to_vec())).filter(|(_, files)| !files.iter().any(|file| file.path.ends_with(but))).collect();
+            other.drop_files(&taken).await.unwrap();
+            taken.len()
+        }
+        // The merges under way end, and what they made is put to the table.
+        async fn ended(merger: &mut Merger, table: &mut Table) {
+            let began = Instant::now();
+            while !merger.idle() {
+                assert!(began.elapsed() < std::time::Duration::from_secs(30), "a merge did not end");
+                merger.settle(table, None).await;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-merge-taken-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false, max_file_bytes: 0 };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        let count = |counter: &std::sync::atomic::AtomicU64| counter.load(Relaxed);
+        let owed = |merger: &Merger| merger.owed().iter().map(|owed| owed.said()["commits"].as_u64().unwrap()).collect::<Vec<u64>>();
+
+        // Four commits, of which one merge of old files makes one file.
+        // While it is made three of them go to another writer: the table
+        // does not take the file, the merge has failed, and one waits.
+        for n in 0..4 {
+            commit(&store, &mut table, n, true).await;
+        }
+        merger.plan(&mut table).await;
+        assert_eq!(count(&metrics.old_merges_in_flight), 1);
+        assert_eq!(take(&mut other, "ab-00-000000.parquet").await, 3);
+        ended(&mut merger, &mut table).await;
+        assert_eq!((count(&metrics.merge_failures), count(&metrics.old_merges), merger.failing(), owed(&merger)), (1, 0, vec![(1, 1)], vec![4]));
+        assert_eq!(count(&metrics.merges_waiting_after_failure), 1);
+        assert!(merger.told.len() == 1 && merger.told[0].contains("another writer has taken a commit of it") && !merger.told[0].contains("tried again"), "{:?}", merger.told);
+        // Its wait over, no plan makes a merge of the one commit left:
+        // nothing waits, and nothing is owed.
+        tokio::time::sleep(merger.waits() + std::time::Duration::from_millis(5)).await;
+        merger.plan(&mut table).await;
+        assert!(merger.idle(), "one commit was made a merge of");
+        assert_eq!((merger.failing(), owed(&merger), count(&metrics.merges_waiting_after_failure)), (vec![], vec![], 0));
+
+        // Four commits more, and a merge of them with the one that was
+        // left. Every commit of the table goes to another writer: at the
+        // next plan, the merge's wait not over, the table names none of
+        // its commits and nothing is remembered of it.
+        for n in 4..8 {
+            commit(&store, &mut table, n, true).await;
+        }
+        merger.plan(&mut table).await;
+        assert_eq!(count(&metrics.old_merges_in_flight), 1);
+        assert_eq!(take(&mut other, "no such file").await, 5);
+        ended(&mut merger, &mut table).await;
+        assert_eq!((count(&metrics.merge_failures), merger.failing(), count(&metrics.merges_waiting_after_failure)), (2, vec![(1, 1)], 1));
+        assert!(merger.told.len() == 2 && merger.told[1].contains("another writer has taken a commit of it"), "{:?}", merger.told);
+        merger.plan(&mut table).await;
+        assert_eq!((merger.failing(), merger.waits()), (vec![], std::time::Duration::ZERO));
+        assert_eq!(merger.plan_quiet(&mut table).await, Some(false));
+
+        // A merge that fails by itself, of files that are not in the
+        // store, is tried again, and one waits. With the table's merger
+        // gone none is said to.
+        for n in 8..12 {
+            commit(&store, &mut table, n, false).await;
+        }
+        merger.plan(&mut table).await;
+        ended(&mut merger, &mut table).await;
+        assert_eq!((count(&metrics.merge_failures), merger.failing(), count(&metrics.merges_waiting_after_failure)), (3, vec![(1, 1)], 1));
+        assert!(merger.told.len() == 3 && merger.told[2].contains("failed, for the first time, and is tried again in"), "{:?}", merger.told);
+        drop(merger);
+        assert_eq!(count(&metrics.merges_waiting_after_failure), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Work on old files that is under way when its table is closed is
     /// ended where it is, and what it was sending is given up in the
     /// store: no upload is left there with parts and no end. Nothing has

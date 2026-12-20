@@ -2786,7 +2786,7 @@ impl Table {
             let base = &self.state;
             if let Some(gone) = gone.iter().find(|m| !base.manifests.iter().any(|b| b.path == m.path)) {
                 discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;
-                bail!("manifest {} is no longer part of the table: another writer has replaced its files", gone.path);
+                return Err(anyhow::Error::new(Taken(gone.path.clone())));
             }
             let sequence_number = base.i64_field("last-sequence-number") + 1;
             let parent = base.current_snapshot().and_then(|s| s.get("snapshot-id")?.as_i64());
@@ -3661,6 +3661,21 @@ async fn other_keeping(store: &Store) -> Result<Option<&'static str>> {
         _ => None,
     })
 }
+
+/// What a change of a table's files fails with when another writer has
+/// taken out of the table one of the commits it was to take out: that
+/// commit's manifest. What was to go in their place is not put there by
+/// being tried again.
+#[derive(Debug)]
+pub(crate) struct Taken(pub(crate) String);
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "manifest {} is no longer part of the table: another writer has replaced its files", self.0)
+    }
+}
+
+impl std::error::Error for Taken {}
 
 /// Create-if-absent. False when the key already exists.
 async fn put_new(store: &Store, key: &StorePath, body: Vec<u8>) -> Result<bool> {
