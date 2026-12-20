@@ -8,15 +8,23 @@
 //! No request waits without end unless it is told to: for a connection,
 //! for a reply to begin, and for each part of a reply there is a time after
 //! which the request is given up and its connection closed.
+//!
+//! A reader that asks itself has no wire ([`Client::within`]): the same
+//! request is given to the reader's own taking of requests, and its reply
+//! is read as a wire's is. What is asked, and how its answer is read, is
+//! one code either way.
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{HeaderMap, HeaderValue};
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -128,7 +136,20 @@ pub struct Client {
     /// The profile whose token was held back from this endpoint, for the
     /// words of a reply that asks for one.
     pub token_withheld: Option<String>,
+    /// Where the reader asks itself: what takes each request in place of a
+    /// connection, and the `Authorization` the request is given.
+    within: Option<(Takes, Option<HeaderValue>)>,
 }
+
+/// What goes wrong in a body that was handed over and came off no wire.
+pub type Fault = Box<dyn std::error::Error + Send + Sync>;
+
+/// A reply's body as a reader hands it over in its own process.
+pub type Handed = UnsyncBoxBody<Bytes, Fault>;
+
+/// What takes a request in place of a connection and gives its reply: the
+/// taking of requests of the reader this client is part of.
+pub type Takes = Arc<dyn Fn(http::Request<Full<Bytes>>) -> Pin<Box<dyn Future<Output = http::Response<Handed>> + Send>> + Send + Sync>;
 
 pub const AGENT: &str = concat!("siglake-client/", env!("CARGO_PKG_VERSION"));
 
@@ -153,7 +174,25 @@ impl Client {
     pub fn new(resolved: &Resolved) -> Result<Client, Failure> {
         let target = Target::parse(&resolved.endpoint)?;
         let tls = if target.https { Some(Arc::new(trust(resolved.ca_file.as_deref())?)) } else { None };
-        Ok(Client { target, token: resolved.token.clone(), tls, connect_timeout: resolved.connect_timeout, wait: Some(DEFAULT_WAIT), said_by: resolved.said_by.clone(), token_withheld: resolved.token_withheld.clone() })
+        Ok(Client { target, token: resolved.token.clone(), tls, connect_timeout: resolved.connect_timeout, wait: Some(DEFAULT_WAIT), said_by: resolved.said_by.clone(), token_withheld: resolved.token_withheld.clone(), within: None })
+    }
+
+    /// The client of a reader that asks itself: each request is given to
+    /// `takes` in place of a connection, with `authorization` as its
+    /// `Authorization` header and nothing else that says who asks. Nothing
+    /// passes a wire, so there is no address, no certificate and no token
+    /// of the client's own.
+    pub fn within(takes: Takes, authorization: Option<HeaderValue>) -> Client {
+        Client {
+            target: Target { https: false, host: "localhost".into(), port: 80, prefix: String::new() },
+            token: None,
+            tls: None,
+            connect_timeout: Duration::ZERO,
+            wait: Some(DEFAULT_WAIT),
+            said_by: "the reader itself".into(),
+            token_withheld: None,
+            within: Some((takes, authorization)),
+        }
     }
 
     /// The same client, waiting this long for a reply to begin and for each
@@ -168,7 +207,7 @@ impl Client {
     }
 
     pub fn has_token(&self) -> bool {
-        self.token.is_some()
+        self.token.is_some() || self.within.as_ref().is_some_and(|(_, authorization)| authorization.is_some())
     }
 
     /// A token goes with each request, over a wire, as it is: whatever is
@@ -209,6 +248,9 @@ impl Client {
     /// (`/api/v1/sql`). With `trailers` the reader is told that what it says
     /// after a reply is taken.
     pub async fn send(&self, method: http::Method, path: &str, accept: Option<&str>, body: Option<Vec<u8>>, trailers: bool) -> Result<Reply, Failure> {
+        if let Some(within) = &self.within {
+            return self.handed(within, method, path, accept, body, trailers).await;
+        }
         let stream = self.connect().await?;
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .handshake::<_, Full<Bytes>>(TokioIo::new(stream))
@@ -258,7 +300,59 @@ impl Client {
             }
         };
         let (parts, body) = response.into_parts();
-        Ok(Reply { status: parts.status.as_u16(), headers: parts.headers, body, trailers: None, ended: false, idle: self.wait, driven, _sender: sender })
+        Ok(Reply { status: parts.status.as_u16(), headers: parts.headers, body: Arriving::Wire(body), trailers: None, ended: false, idle: self.wait, driven: Some(driven), _sender: Some(sender) })
+    }
+
+    /// [`Client::send`] where the reader asks itself: the request a wire
+    /// would have carried, of the reader's own path, given to what takes
+    /// requests there. Its reply is waited for as a wire's is.
+    async fn handed(&self, (takes, authorization): &(Takes, Option<HeaderValue>), method: http::Method, path: &str, accept: Option<&str>, body: Option<Vec<u8>>, trailers: bool) -> Result<Reply, Failure> {
+        let mut request = http::Request::builder().method(method).uri(path);
+        if let Some(accept) = accept {
+            request = request.header(http::header::ACCEPT, accept);
+        }
+        if trailers {
+            request = request.header(http::header::TE, "trailers");
+        }
+        if let Some(authorization) = authorization {
+            request = request.header(http::header::AUTHORIZATION, authorization.clone());
+        }
+        let request = match body {
+            Some(body) => request.header(http::header::CONTENT_TYPE, "application/json").body(Full::new(Bytes::from(body))),
+            None => request.body(Full::new(Bytes::new())),
+        }
+        .map_err(|err| Failure::new(Kind::Failed, format!("the request could not be made: {err}")))?;
+        let asked = takes(request);
+        let response = match self.wait {
+            Some(wait) => match tokio::time::timeout(wait, asked).await {
+                Ok(response) => response,
+                Err(_) => return Err(Failure::new(Kind::Time, format!("no reply from the reader within {wait:?}"))),
+            },
+            None => asked.await,
+        };
+        let (parts, body) = response.into_parts();
+        Ok(Reply { status: parts.status.as_u16(), headers: parts.headers, body: Arriving::Handed(std::sync::Mutex::new(body)), trailers: None, ended: false, idle: self.wait, driven: None, _sender: None })
+    }
+}
+
+/// A reply's body: off a wire, or handed over by the reader the client is
+/// part of. The second is kept in a lock that nothing ever waits for, so
+/// that a reply may be shared between threads as it could be when a wire's
+/// body was the only one.
+enum Arriving {
+    Wire(Incoming),
+    Handed(std::sync::Mutex<Handed>),
+    /// Let go of, and the question it was of with it.
+    Gone,
+}
+
+impl Arriving {
+    async fn frame(&mut self) -> Option<Result<Frame<Bytes>, Fault>> {
+        match self {
+            Arriving::Wire(body) => body.frame().await.map(|frame| frame.map_err(Fault::from)),
+            Arriving::Handed(body) => body.get_mut().unwrap_or_else(|held| held.into_inner()).frame().await,
+            Arriving::Gone => None,
+        }
     }
 }
 
@@ -308,14 +402,16 @@ fn trust(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, Failure> {
 pub struct Reply {
     pub status: u16,
     pub headers: HeaderMap,
-    body: Incoming,
+    body: Arriving,
     trailers: Option<HeaderMap>,
     ended: bool,
     /// How long to wait for each part of the body.
     idle: Option<Duration>,
     /// The connection goes with the reply: a question still under way ends.
-    driven: Driven,
-    _sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    /// A reply that was handed over has none, and its question ends with
+    /// its body.
+    driven: Option<Driven>,
+    _sender: Option<hyper::client::conn::http1::SendRequest<Full<Bytes>>>,
 }
 
 impl Reply {
@@ -341,7 +437,10 @@ impl Reply {
                     Ok(frame) => frame,
                     Err(_) => {
                         self.ended = true;
-                        self.driven.0.abort();
+                        match &self.driven {
+                            Some(driven) => driven.0.abort(),
+                            None => self.body = Arriving::Gone,
+                        }
                         return Err(Failure::new(Kind::Time, format!("the reply stopped: nothing more of it arrived within {idle:?}")));
                     }
                 },
@@ -424,5 +523,105 @@ mod tests {
             assert_eq!(refused.kind, Kind::Config, "{wrong:?}");
             assert!(!refused.to_json().contains("secret"), "a password in an address is not said back");
         }
+    }
+
+    /// A body of which nothing ever comes, and which says when it is let go of.
+    struct Never(Arc<std::sync::atomic::AtomicBool>);
+
+    impl hyper::body::Body for Never {
+        type Data = Bytes;
+        type Error = Fault;
+
+        fn poll_frame(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Bytes>, Fault>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for Never {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A body of these parts, the last first.
+    struct Short(Vec<Result<Frame<Bytes>, Fault>>);
+
+    impl hyper::body::Body for Short {
+        type Data = Bytes;
+        type Error = Fault;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Bytes>, Fault>>> {
+            std::task::Poll::Ready(self.0.pop())
+        }
+    }
+
+    type Seen = Arc<std::sync::Mutex<Vec<(http::Method, String, HeaderMap, Bytes)>>>;
+
+    /// What takes requests in place of a connection, keeps what it was
+    /// given, and answers each with `reply`.
+    fn taking(seen: Seen, reply: fn() -> http::Response<Handed>) -> Takes {
+        Arc::new(move |request: http::Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = http::Response<Handed>> + Send>> {
+            let seen = seen.clone();
+            Box::pin(async move {
+                let (parts, body) = request.into_parts();
+                let body = body.collect().await.expect("a whole body").to_bytes();
+                seen.lock().unwrap().push((parts.method, parts.uri.to_string(), parts.headers, body));
+                reply()
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_asks_itself_is_given_the_request_a_wire_would_carry() {
+        let seen = Seen::default();
+        let rows = || http::Response::builder().status(200).header("content-type", "application/x-ndjson").body(Full::new(Bytes::from_static(b"{\"a\":1}\n")).map_err(Fault::from).boxed_unsync()).unwrap();
+        // The header that says who asks goes on as it came, odd as it may be written.
+        let client = Client::within(taking(seen.clone(), rows), Some(HeaderValue::from_static("bearer   a token  ")));
+        assert!(client.has_token() && !client.sends_a_token_in_the_clear());
+        let mut reply = client.send(http::Method::POST, "/api/v1/sql", Some("application/x-ndjson"), Some(b"{\"query\":\"select 1\"}".to_vec()), true).await.unwrap();
+        assert_eq!((reply.status, reply.content_type().as_str()), (200, "application/x-ndjson"));
+        assert_eq!(reply.collect(1 << 20).await.unwrap().as_deref(), Some(&b"{\"a\":1}\n"[..]));
+        let none = Client::within(taking(seen.clone(), rows), None);
+        assert!(!none.has_token());
+        none.send(http::Method::GET, "/api/v1/tables", None, None, false).await.unwrap();
+        let seen = seen.lock().unwrap();
+        let (method, path, headers, body) = &seen[0];
+        assert_eq!((method, path.as_str(), &body[..]), (&http::Method::POST, "/api/v1/sql", &b"{\"query\":\"select 1\"}"[..]));
+        let said = |headers: &HeaderMap| -> Vec<(String, String)> {
+            let mut said: Vec<_> = headers.iter().map(|(name, value)| (name.to_string(), String::from_utf8_lossy(value.as_bytes()).into_owned())).collect();
+            said.sort();
+            said
+        };
+        // What says who asks, how the answer is wanted and what the body is: nothing else, and nothing of a wire.
+        assert_eq!(said(headers), [("accept", "application/x-ndjson"), ("authorization", "bearer   a token  "), ("content-type", "application/json"), ("te", "trailers")].map(|(name, value)| (name.to_string(), value.to_string())));
+        let (method, path, headers, body) = &seen[1];
+        assert_eq!((method, path.as_str(), body.len(), headers.len()), (&http::Method::GET, "/api/v1/tables", 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_reply_handed_over_is_waited_for_as_one_off_a_wire_is() {
+        static LET_GO: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>> = std::sync::OnceLock::new();
+        let let_go = LET_GO.get_or_init(Default::default).clone();
+        // A reply whose body never comes: given up when nothing of it has arrived in the time, and let go of with its question.
+        let stalls = || http::Response::builder().status(200).body(Never(LET_GO.get_or_init(Default::default).clone()).boxed_unsync()).unwrap();
+        let client = Client::within(taking(Seen::default(), stalls), None).waiting(Some(Duration::from_millis(50)));
+        let mut reply = client.send(http::Method::POST, "/api/v1/sql", None, Some(b"{}".to_vec()), false).await.unwrap();
+        assert!(!let_go.load(std::sync::atomic::Ordering::Relaxed));
+        let stopped = reply.chunk().await.unwrap_err();
+        assert_eq!(stopped.kind, Kind::Time, "{stopped:?}");
+        assert!(stopped.message.contains("the reply stopped"), "{stopped:?}");
+        assert!(let_go.load(std::sync::atomic::Ordering::Relaxed), "the body is kept, and its question with it");
+        assert_eq!(reply.chunk().await.unwrap(), None);
+        // No reply at all in the time.
+        let never: Takes = Arc::new(|_| -> Pin<Box<dyn Future<Output = http::Response<Handed>> + Send>> { Box::pin(std::future::pending()) });
+        let Err(none) = Client::within(never, None).waiting(Some(Duration::from_millis(50))).send(http::Method::GET, "/api/v1/tables", None, None, false).await else { panic!("a reply from what gives none") };
+        assert_eq!(none.kind, Kind::Time);
+        assert!(none.message.contains("no reply from the reader within"), "{none:?}");
+        // A body that ends short of its end.
+        let short = || http::Response::builder().status(200).body(Short(vec![Err(Fault::from("cut")), Ok(Frame::data(Bytes::from_static(b"some")))]).boxed_unsync()).unwrap();
+        let mut reply = Client::within(taking(Seen::default(), short), None).send(http::Method::GET, "/api/v1/tables", None, None, false).await.unwrap();
+        assert_eq!(reply.chunk().await.unwrap().as_deref(), Some(&b"some"[..]));
+        let ended = reply.chunk().await.unwrap_err();
+        assert_eq!(ended.kind, Kind::Incomplete, "{ended:?}");
     }
 }
