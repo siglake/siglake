@@ -1554,13 +1554,19 @@ impl TermRows<'_> {
     }
 
     /// The bitmap as words of 64 rows, lowest row first, when the row group
-    /// begins where a word of the file's rows does.
+    /// begins where a word of the file's rows does. Eight whole bytes are a
+    /// word as they lie. Only the last bytes of a bitmap whose bytes are not
+    /// a multiple of eight are copied into one: a copy of a length the
+    /// program learns as it runs is a call, and was one for every word.
     fn words(&self) -> Option<impl Iterator<Item = u64> + '_> {
         (self.bitmap && self.first_row % 64 == 0).then(|| {
-            self.raw.chunks(8).map(|chunk| {
-                let mut word = [0u8; 8];
-                word[..chunk.len()].copy_from_slice(chunk);
-                u64::from_le_bytes(word)
+            self.raw.chunks(8).map(|chunk| match <[u8; 8]>::try_from(chunk) {
+                Ok(word) => u64::from_le_bytes(word),
+                Err(_) => {
+                    let mut word = [0u8; 8];
+                    word[..chunk.len()].copy_from_slice(chunk);
+                    u64::from_le_bytes(word)
+                }
             })
         })
     }
@@ -2399,6 +2405,81 @@ mod tests {
                     let listed: Vec<&[u8]> = group.own.iter().flatten().map(|listed| &*listed.term).filter(|term| term[0] == 0).collect();
                     let held: Vec<&[u8]> = found.iter().filter(|(term, rows)| term[0] == 0 && rows.iter().any(|row| (group.first_row..group.first_row + group.n_rows).contains(row))).map(|(term, _)| term.as_slice()).collect();
                     assert!(listed == held, "the values listed, groups of {group_rows}");
+                }
+            }
+        }
+    }
+
+    /// The words of a bitmap are its rows, whatever its length: the last
+    /// bytes of a bitmap whose bytes are not a multiple of eight are a word
+    /// too. And what is counted against a set of rows, added to one and met
+    /// in one is what a walk of the rows gives, wherever the set ends, and
+    /// where the row group does not begin with a word of the file's rows.
+    #[test]
+    fn the_words_of_a_bitmap_are_its_rows_whatever_its_length() {
+        fn in_set(set: &[u64], row: u32) -> bool {
+            set.get((row / 64) as usize).is_some_and(|word| word >> (row % 64) & 1 == 1)
+        }
+        for bytes in 0..=17u32 {
+            // A row group of every number of rows that takes so many bytes.
+            for n_rows in (bytes * 8).saturating_sub(7)..=bytes * 8 {
+                // No two bytes alike, the first and the last row of each
+                // held, and nothing in the last byte past the row group.
+                let mut raw: Vec<u8> = (0..bytes as u8).map(|i| 0x81 | (i + 1) << 1).collect();
+                if let Some(last) = raw.last_mut() {
+                    *last &= 0xffu8 >> (bytes * 8 - n_rows);
+                }
+                let held: Vec<u32> = (0..n_rows).filter(|row| raw[(row / 8) as usize] >> (row % 8) & 1 == 1).collect();
+                // Row groups that begin where a word of the file's rows
+                // does, and one that does not: its bits are not words.
+                for first_row in [0u32, 64, 448, 40] {
+                    let said = format!("{n_rows} rows from row {first_row}");
+                    let term_rows = TermRows { rows: held.len() as u32, first_row, n_rows, bitmap: true, raw: Cow::Borrowed(&raw) };
+                    let mut walked = Vec::new();
+                    term_rows.for_each(|row| walked.push(row)).unwrap();
+                    assert!(walked.iter().map(|row| row - first_row).eq(held.iter().copied()), "{said}");
+
+                    // The words, beside those built from the rows.
+                    if first_row % 64 == 0 {
+                        let mut built = vec![0u64; raw.len().div_ceil(8)];
+                        for within in &held {
+                            built[(within / 64) as usize] |= 1 << (within % 64);
+                        }
+                        let words: Vec<u64> = term_rows.words().expect("a bitmap that begins where a word does").collect();
+                        assert!(words == built, "{said}: {words:x?} and not {built:x?}");
+                    } else {
+                        assert!(term_rows.words().is_none(), "{said}");
+                    }
+
+                    // Sets of the file's rows: every row; some of them; a
+                    // set that ends with the row group's last word, one a
+                    // word short of that, and one that ends before the row
+                    // group's first word.
+                    let (first_word, words_to_hold) = ((first_row / 64) as usize, (first_row as usize + n_rows as usize).div_ceil(64));
+                    let every = vec![u64::MAX; words_to_hold + 1];
+                    let some: Vec<u64> = (0..words_to_hold as u32 + 1).map(|word| 0xb6db_6db6_db6d_b6dbu64.rotate_left(word * 7)).collect();
+                    let sets = [&every[..], &some[..], &some[..words_to_hold], &some[..words_to_hold.saturating_sub(1)], &some[..first_word.saturating_sub(1)]];
+                    for set in sets {
+                        let wanted: Vec<u32> = walked.iter().copied().filter(|&row| in_set(set, row)).collect();
+                        assert_eq!(term_rows.count_in(set).unwrap(), wanted.len() as u64, "{said}, a set of {} words", set.len());
+                        let mut met = Vec::new();
+                        term_rows.for_each_in(set, |row| met.push(row)).unwrap();
+                        assert!(met == wanted, "{said}, a set of {} words", set.len());
+                    }
+                    // Added to a set that holds rows already.
+                    let (mut gathered, mut wanted) = (some.clone(), some.clone());
+                    term_rows.add_to(&mut gathered).unwrap();
+                    for row in &walked {
+                        wanted[(row / 64) as usize] |= 1 << (row % 64);
+                    }
+                    assert!(gathered == wanted, "{said}");
+                    // And refused, with nothing added, for a set a word
+                    // too short to hold the row group.
+                    if words_to_hold > 0 {
+                        let mut too_short = some[..words_to_hold - 1].to_vec();
+                        assert!(term_rows.add_to(&mut too_short).is_err(), "{said}");
+                        assert!(too_short == some[..words_to_hold - 1], "{said}");
+                    }
                 }
             }
         }

@@ -16,6 +16,21 @@
   count within ten days 1.4 and 1.0 s and takes 1.0 and 0.8 s, and the same
   count behind a filter 3.6 and 3.5 s and takes 3.4 and 3.3 s, each with
   the same rows. Nothing more is read or held.
+- **A count of rows chosen by a filter the index answers, by a column whose
+  values each hold a large share of the rows (a severity, a scope among a
+  few), takes a fifth to a third less time once what it reads is kept; by a
+  column of many values it takes what it took.** The gain is where a counted
+  value's rows are kept as a bit for each row of a row group, which they are
+  when the value is in more than about one row in eight of it; rows kept as
+  a list are counted as before. The bits are counted against the rows the
+  filter chooses 64 at a time, by the one column or with a second. Each 64
+  were eight bytes copied by a call, because a bitmap's last bytes may be
+  fewer than eight; eight whole bytes are now read as they lie, and only
+  those last bytes are copied. On a billion rows of logs in 98 files, asked
+  again of a reader that keeps what it has read, the count by severity of
+  the rows that hold two words took 48 ms and takes 33, and the count by
+  severity and scope of the rows that hold either of two words took 96 ms
+  and takes 74, each with the same rows.
 
 ## 1.0.1, 20 December 2026
 
