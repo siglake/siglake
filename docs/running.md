@@ -1559,7 +1559,14 @@ To see what holds a server's or a reader's memory:
 - `SIGLAKE_HEAP_COUNT=1` in its environment counts the bytes in use:
   `heap_live_bytes` in `/stats` (`siglake_heap_live_bytes` in a server's
   `/metrics`), beside `heap_committed_bytes`, what the allocator has taken
-  from the machine. The pipeline at full rate measured the same with the
+  from the machine by its own count. On Linux that count goes on holding
+  what the allocator has since given back: it gives back by telling the
+  system that it does not need the pages and keeps them mapped, so the
+  figure falls only where the allocator unmaps memory: 288 MiB given
+  back left it as it was. What the process holds resident is the figure
+  to read there (`rss_bytes` in a server's `/stats` and
+  `siglake_rss_bytes` in its `/metrics`, `siglake_query_rss_bytes` in a
+  reader's). The pipeline at full rate measured the same with the
   count and without (6.71 million records a second either way, the middle
   of three runs of each).
 - `SIGLAKE_HEAP_SITES=1048576` remembers besides where each block of that
@@ -1567,7 +1574,10 @@ To see what holds a server's or a reader's memory:
   `GET /heap` with the places that hold the most, and `scripts/heap_sites.py
   http://127.0.0.1:4318/heap /path/to/siglake` names them, given the same
   build of the program as the server runs. `GET /heap/allocator` is the
-  allocator's own account of its pages. Of a reader that has tokens both
+  allocator's own account of its pages: `purged` in it is what the
+  allocator has given back to the system since the program began, and
+  `commit_current` what `heap_committed_bytes` says. Of a reader that
+  has tokens both
   are asked with one for every workspace (`TOKEN=<token>` for the script).
 
 ### What a reader holds
@@ -1619,9 +1629,15 @@ the system says it), whatever is counted:
   given back.
 
 What a question gives back is the allocator's before it is the system's
-again. The allocator has no clock of its own: it hands on what was freed
-a second or more before, a part at a time, when one of the reader's
-threads next gives back a page of memory whole, ends, or asks it to. A
+again. The allocator has no clock of its own. What is freed waits in
+the arena it lies in (one of the stretches of memory the allocator has
+from the system), and once a second has passed since the first of what
+waits in an arena was freed, all that waits there is handed on, however
+lately the rest of it was freed. That is done a few arenas at a time,
+and only when one of the reader's threads gives the occasion: when it
+gives back a page of memory that has emptied or leaves a page to the
+other threads, when it ends, now and then as it allocates, or when it
+is asked to. A
 reader at work does that all the time; one with nothing to do does it
 now and then, or not until its next question. Until it has,
 the reader holds that memory still, and a reader past the second mark

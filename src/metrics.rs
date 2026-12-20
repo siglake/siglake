@@ -104,7 +104,8 @@ counters! {
     rewrites_late,
     rewrites_given_up,
     rewrites_left,
-    /// What the allocator holds of the system's memory, and the bytes
+    /// What the allocator says it holds of the system's memory (on Linux
+    /// with what it has given back still counted), and the bytes
     /// allocated and not freed when those are counted (gauges, see
     /// [`crate::heap`]).
     heap_committed_bytes,

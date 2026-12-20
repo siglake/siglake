@@ -622,12 +622,15 @@ impl MemoryPool for Own {
 /// ([`give_back`] says which that is), and the reply waits for that.
 /// What the question held is freed as its tasks end, and is the
 /// allocator's then and not yet the system's. The allocator has no clock
-/// of its own: it gives back what was freed a second or more before, a
-/// part at a time, when a thread next gives back a page whole, ends or
-/// asks, which is seconds in a reader at work and may be the next
-/// question in one left alone. The process is past the mark until it
-/// has, and what is asked the moment the reply arrives is given up by
-/// the mark for memory that no question holds.
+/// of its own: what was freed waits in its arena, and once a second has
+/// passed since the first of what waits in an arena was freed, all that
+/// waits there is given back, a few arenas at a time and only when a
+/// thread gives the occasion: it gives back a page that emptied or
+/// abandons one, it ends, it collects as each does now and then while
+/// it allocates, or it asks. That is seconds in a reader at work and
+/// may be the next question in one left alone. The process is past the
+/// mark until it has, and what is asked the moment the reply arrives is
+/// given up by the mark for memory that no question holds.
 /// One asking at a time, and none
 /// within [`Full::EVERY`] of the end of the last: so replies that fail
 /// together wait for one asking, and one that waited for another's makes
@@ -713,8 +716,8 @@ impl Full {
 /// Have the allocator give back to the system the room it holds that was
 /// freed whole ([`siglake::heap::collect`], which is `mi_collect(true)`
 /// for a thread the allocator knows, and makes the thread known first: a
-/// guard, since a thread of the runtime's pool has allocated by the time
-/// its work runs):
+/// guard, a thread just started in the runtime's pool having been known
+/// to the allocator each time it was tried):
 /// the free pages of the calling thread's own heap, and what the
 /// allocator's arenas hold of pages that emptied and went back to them,
 /// whichever thread freed them. The heaps of the threads that run the

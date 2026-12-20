@@ -7,20 +7,26 @@
 //! allocated and not freed: a freed block stays with the thread that
 //! allocated it for a while, one freed by another thread returns to its
 //! page only when the first thread next looks there, and the allocator
-//! gives pages back to the system some time after they empty.
+//! gives pages back to the system some time after they empty, when a
+//! thread next gives it the occasion ([`collect`]).
 //!
 //! Two figures in `/stats` tell the two apart:
 //!
 //! - `heap_committed_bytes`: what the allocator says it holds of the
-//!   system's memory. Always there.
+//!   system's memory. Always there. On Linux it goes on counting what
+//!   the allocator has given back, which it does there by telling the
+//!   system that it does not need the pages while it keeps them mapped:
+//!   the figure falls only where memory is unmapped, and what the
+//!   process holds is `rss_bytes`.
 //! - `heap_live_bytes`: the bytes allocated and not yet freed, by the sizes
 //!   that were asked for (the allocator rounds each up to a size of its
 //!   own, by an eighth at the most for all but the largest). Counted only
 //!   when the program is started with `SIGLAKE_HEAP_COUNT=1`, and zero
 //!   otherwise: every allocation and every free then adds to a counter.
 //!
-//! What is committed and not live is the allocator's; what is live is the
-//! program's, and the other gauges say whose within it.
+//! What is committed and not live is the allocator's (on Linux: what is
+//! resident and not live); what is live is the program's, and the other
+//! gauges say whose within it.
 //!
 //! Where the gauges do not say, the allocations themselves can: started
 //! with `SIGLAKE_HEAP_SITES=<bytes>`, a program remembers every allocation
@@ -272,7 +278,9 @@ unsafe extern "C" {
     );
 }
 
-/// What the allocator says it holds of the system's memory.
+/// What the allocator says it holds of the system's memory: on Linux
+/// with what it has given back still counted (the module's words say
+/// why).
 pub fn committed_bytes() -> u64 {
     let (mut committed, mut unused) = (0usize, [0usize; 7]);
     let [a, b, c, d, e, f, g] = &mut unused;
@@ -360,8 +368,12 @@ mod tests {
     use super::*;
 
     /// The tests here ask of one allocator, which is the whole program's:
-    /// one at a time, so that neither frees, ends a thread or has the
-    /// allocator give back while the other reads what it holds.
+    /// their bodies run one at a time, so that neither allocates, frees
+    /// or has the allocator give back while the other reads what it
+    /// holds or has given back. The hold ends as a test returns. That
+    /// test's own thread ends after it, and what the allocator does for
+    /// a thread that ends (it lets the thread's pages go, and may give
+    /// back what waits) is not within the hold.
     static ALONE: Mutex<()> = Mutex::new(());
 
     #[test]

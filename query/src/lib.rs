@@ -1415,7 +1415,8 @@ impl Engine {
         // Faults put into the store's answers, when the environment asks
         // for them (`siglake::faults`): none otherwise.
         totals["store_faults"] = json!(siglake::faults::total());
-        // What the allocator holds of the system's memory, and the bytes
+        // What the allocator says it holds of the system's memory (on
+        // Linux with what it has given back still counted), and the bytes
         // allocated and not freed when those are counted (`siglake::heap`).
         totals["heap_committed_bytes"] = json!(siglake::heap::committed_bytes());
         totals["heap_live_bytes"] = json!(siglake::heap::live_bytes());
