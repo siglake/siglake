@@ -864,9 +864,13 @@ fn frame_at(data: &[u8], pos: usize, summed: &mut u64) -> Option<(Frame, usize)>
 /// one begins with by its format, and a plain one with its first field, the
 /// one field an export request of any signal has. It is asked only where a
 /// frame is looked for after bytes that are none ([`next_whole`]), to keep
-/// the checksums that takes few: a plain request whose bytes begin with a
-/// field no export request has is read where it follows a frame, and is
-/// not found there.
+/// the checksums that takes few. What it misses there: a plain request
+/// whose bytes begin with a field no export request has (anything but
+/// `0x0a`), and a zstd request that begins with a skippable frame and not
+/// with the frame of its data. Either is read where it follows a whole
+/// frame. After bytes that are none it is not found: it is then part of
+/// the damage a start says and leaves out, with what lies before it, and
+/// the frames after it are found as they would be.
 fn begins_as(encoding: Encoding, body: &[u8]) -> bool {
     match encoding {
         Encoding::Identity => body.first() == Some(&0x0a),
