@@ -393,7 +393,11 @@
   before that, and a question's own in the order they came. The reads
   that wait for a table's rate are sent a read of each question in turn,
   by one task: on a reader whose threads are all busy it runs late, and
-  the reader then asks less of the store than its rate allows. Nothing
+  the reader then asks less of the store than its rate allows. A
+  question that is gone has no turn from the moment the reader lets go of
+  its rows: its row groups that wait are taken out of the line and its
+  scans' reads that wait are not sent, whether or not a thread has come
+  to end what read for it. Nothing
   is set to have it, and a question that asks alone is read as it was.
   On a reader of 16 processors and 62 GiB with ten short
   questions a second: beside one search of long text 702 of 800 were

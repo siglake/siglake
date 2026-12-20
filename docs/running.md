@@ -1095,6 +1095,24 @@ asked of the store in a second are the same. On a reader whose threads
 are all busy it is run late, and the reader asks less of the store than
 its rate allows: what that came to is under "What the turns do not do".
 
+### A question that is gone
+
+A question that failed, ran out of time or whose asker went has no turn
+from the moment the reader lets go of its rows. Its row groups that wait
+for room are taken out of the line, and its scans' reads that wait at a
+pace are passed when their turn comes and are not sent. Neither waits for
+the reader's threads to end what read for the question, which on threads
+that are all at other work comes late, on the long questions' own
+(`--long-threads`) above all. What the question holds of the room
+already, and the reads it has out at the store, come back when those
+threads have ended them, as before.
+
+The lookups a plan's making begins in the files' indexes and footers are
+not ended with their question. Each is a task of its own: it reads on,
+and its reads keep the question's turn at the pace until it has ended.
+The reply does not wait for them. That is as it was through 1.0.1, when a
+pace was one line.
+
 ### What was measured
 
 One reader on a machine of 16 processors and 62 GiB, its scans' room 14.9
@@ -1304,7 +1322,10 @@ What this does not do:
   question's plan is made on the reader's threads, a connection to the
   store that a long question opened is driven by those threads for
   whoever uses it next, and what a long question holds of the scans' room
-  and of memory comes back when one of those threads lets go of it. So
+  and of memory comes back when one of those threads lets go of it. What
+  it only waits for does not: its row groups in the room's line and its
+  scans' reads at a pace have no turn from the moment it is gone
+  ([a question that is gone](#a-question-that-is-gone)). So
   the reply to a long question that failed, which waits as any failed
   question's does for what the question holds and for the steps of its
   plan, waits there for a long thread to let them go: with every long
