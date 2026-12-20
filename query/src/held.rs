@@ -583,6 +583,93 @@ impl MemoryPool for Own {
     }
 }
 
+/// What a reader past the mark of its whole memory does before it tells a
+/// question that it was given up or failed: it has its allocator give
+/// back to the system what it holds free, and the reply waits for that.
+/// What the question held is freed as its tasks end, and is the
+/// allocator's then and not yet the system's: left to itself the allocator
+/// hands it on seconds later, the process is past the mark until it has,
+/// and what is asked the moment the reply arrives is given up by the mark
+/// for memory that no question holds. One asking at a time, and none
+/// within [`Full::EVERY`] of the beginning of the last, so that replies
+/// which fail together wait for one; and no reply waits for it past its
+/// question's own time. The asking takes as long as the allocator has to
+/// hand on: tenths of a second for tens of GiB, on a thread that is none
+/// of the runtime's.
+#[derive(Debug)]
+pub(crate) struct Full {
+    /// The mark (0: none), what reads what the process holds, and what
+    /// has the allocator give back.
+    mark: u64,
+    read: fn() -> u64,
+    give: fn(),
+    /// Held by the asking under way until it has ended, whoever waits for
+    /// it: with when the last began.
+    last: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+impl Default for Full {
+    fn default() -> Full {
+        Full::past(0, || 0, || {})
+    }
+}
+
+impl Full {
+    /// How soon after one asking of the allocator began the next may.
+    pub(crate) const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+    pub(crate) fn past(mark: u64, read: fn() -> u64, give: fn()) -> Full {
+        Full { mark, read, give, last: Default::default() }
+    }
+
+    /// Where the process is past the mark, have the allocator give back
+    /// what it holds free and wait for it, `no_later` at the most. What
+    /// the process holds is read anew each time: the reading the refusals
+    /// go by may be some milliseconds old ([`Memory`]).
+    async fn given_back(&self, no_later: Option<tokio::time::Instant>) {
+        if self.mark == 0 || (self.read)() <= self.mark {
+            return;
+        }
+        let (mark, read, give, last) = (self.mark, self.read, self.give, self.last.clone());
+        let asked = async move {
+            // One at a time: whoever waited here for another's asking
+            // looks again, and finds it done.
+            let mut last = last.lock_owned().await;
+            let before = read();
+            if before <= mark || (*last).is_some_and(|began| began.elapsed() < Full::EVERY) {
+                return;
+            }
+            let began = std::time::Instant::now();
+            *last = Some(began);
+            // It goes on to its end whoever waits for it, and no other
+            // begins until then: the hold on `last` goes with it.
+            let _ = tokio::task::spawn_blocking(move || {
+                give();
+                let _last = last;
+                eprintln!(
+                    "the reader held {} MiB, past the {} MiB at which a question that asks for more memory is given up, when a question was to be told that it had failed: its allocator was asked to give back what it held free, and the reader holds {} MiB {:.0} ms later",
+                    before >> 20,
+                    mark >> 20,
+                    read() >> 20,
+                    began.elapsed().as_secs_f64() * 1e3
+                );
+            })
+            .await;
+        };
+        match no_later {
+            Some(at) => {
+                let _ = tokio::time::timeout_at(at, asked).await;
+            }
+            None => asked.await,
+        }
+    }
+}
+
+/// Have the allocator give back to the system what it holds free.
+fn give_back() {
+    siglake::heap::collect();
+}
+
 /// The questions the reader has let go of that hold something still, or
 /// may: one refused or failed, one that ran out of time, one whose asker
 /// went away, one whose answer was cut at its most rows. What they hold
@@ -599,6 +686,9 @@ pub(crate) struct Gone {
     /// The questions that held memory still [`BACK_WITHIN`] after they
     /// were let go of.
     not_back: std::sync::atomic::AtomicU64,
+    /// What the reader does past the mark of its whole memory before a
+    /// question is told that it failed.
+    full: Full,
 }
 
 /// What the reader counts of the waits for memory on its way back.
@@ -618,6 +708,12 @@ pub struct Waited {
 }
 
 impl Gone {
+    /// Of a reader that gives a question no more memory while the process
+    /// holds more than `mark` bytes (0: whatever it holds).
+    pub(crate) fn past(mark: u64) -> Gone {
+        Gone { full: Full::past(mark, siglake::metrics::rss_bytes, give_back), ..Gone::default() }
+    }
+
     /// The questions let go of. Whoever held them when it failed left them
     /// as they are: a question is let go of wherever it ends, and that is
     /// not where a second failure may be made of the first.
@@ -753,6 +849,13 @@ impl Mine {
     /// reply to hold, and no wait is counted.
     pub(crate) async fn back(&self, no_later: Option<tokio::time::Instant>) {
         self.wait(Wait::Reply, no_later).await;
+        // What the question held is counted to no one now, and may be the
+        // allocator's still: a reader past its mark has it handed on
+        // before the asker is told ([`Full`]). Not for an asker who has
+        // gone, who is told nothing.
+        if !left() {
+            self.own.gone.full.given_back(no_later).await;
+        }
     }
 
     /// The same wait, before the question is begun again for a table that
@@ -1546,6 +1649,100 @@ mod tests {
         tokio::time::sleep(BACK_WITHIN).await;
         assert_eq!((gone.held(), gone.let_go().len(), held.held()), (0, 0, 0));
         assert_eq!(gone.waited(), Waited { replies: 0, seconds: 0.0, not_back: 2 });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_past_its_mark_has_its_allocator_give_back_before_a_question_is_told_it_failed() {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        // What the process holds, how often the allocator was asked, and a
+        // gate the asking is held at. The allocator hands on what was
+        // freed: the process holds 100 after it.
+        static HELD: AtomicU64 = AtomicU64::new(0);
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        static OPEN: AtomicBool = AtomicBool::new(true);
+        fn held() -> u64 {
+            HELD.load(SeqCst)
+        }
+        fn give() {
+            ASKED.fetch_add(1, SeqCst);
+            while !OPEN.load(SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            HELD.store(100, SeqCst);
+        }
+        // The gate is open when the test ends, however it ends: a runtime
+        // waits at its end for an asking that is under way.
+        struct Opened;
+        impl Drop for Opened {
+            fn drop(&mut self) {
+                OPEN.store(true, SeqCst);
+            }
+        }
+        let _opened = Opened;
+        let asked = |times: u64| async move {
+            let began = std::time::Instant::now();
+            while ASKED.load(SeqCst) < times {
+                assert!(began.elapsed() < std::time::Duration::from_secs(10), "the allocator was not asked");
+                tokio::task::yield_now().await;
+            }
+        };
+        let (all, _, env) = counted_over();
+        let gone = Arc::new(Gone { full: Full::past(1000, held, give), ..Gone::default() });
+        let failed = |no_later| {
+            let mine = Mine::of(all.clone(), &env, gone.clone());
+            async move { mine.back(no_later).await }
+        };
+        // Under the mark, and at it: nothing is asked of the allocator.
+        for under in [900, 1000] {
+            HELD.store(under, SeqCst);
+            failed(None).await;
+            assert_eq!((ASKED.load(SeqCst), held()), (0, under));
+        }
+        // Past it: asked once, and the reply is made when the process is
+        // under the mark again.
+        HELD.store(5000, SeqCst);
+        failed(None).await;
+        assert_eq!((ASKED.load(SeqCst), held()), (1, 100));
+        // Past it again so soon after: not asked again, and no reply is
+        // held for it.
+        HELD.store(5000, SeqCst);
+        failed(None).await;
+        assert_eq!((ASKED.load(SeqCst), held()), (1, 5000));
+        // Replies that fail together wait for one asking, and none makes
+        // another.
+        *gone.full.last.lock().await = None;
+        OPEN.store(false, SeqCst);
+        let mut together = std::pin::pin!(futures::future::join_all((0..5).map(|_| failed(None))));
+        assert!(futures::poll!(together.as_mut()).is_pending());
+        asked(2).await;
+        assert!(futures::poll!(together.as_mut()).is_pending(), "a reply did not wait for the allocator");
+        OPEN.store(true, SeqCst);
+        together.await;
+        assert_eq!((ASKED.load(SeqCst), held()), (2, 100));
+        // No reply waits for it past its question's own time: the asking
+        // goes on to its end, and the next waits for that and makes none.
+        *gone.full.last.lock().await = None;
+        HELD.store(5000, SeqCst);
+        OPEN.store(false, SeqCst);
+        let its_time = tokio::time::Instant::now() + std::time::Duration::from_millis(30);
+        let told = tokio::time::timeout(std::time::Duration::from_secs(10), failed(Some(its_time))).await;
+        assert!(told.is_ok(), "a reply waited for the allocator past its question's own time");
+        asked(3).await;
+        assert_eq!((ASKED.load(SeqCst), held()), (3, 5000));
+        let mut next = std::pin::pin!(failed(None));
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        OPEN.store(true, SeqCst);
+        next.await;
+        assert_eq!((ASKED.load(SeqCst), held()), (3, 100));
+        // A reader with no mark asks nothing, whatever it holds; nor does
+        // one whose asker has gone.
+        HELD.store(5000, SeqCst);
+        Mine::of(all.clone(), &env, Arc::new(Gone { full: Full::past(0, held, give), ..Gone::default() })).back(None).await;
+        *gone.full.last.lock().await = None;
+        let leave = Arc::new(Leave::default());
+        leave.gone();
+        leaving(leave, failed(None)).await;
+        assert_eq!((ASKED.load(SeqCst), held()), (3, 5000));
     }
 
     #[tokio::test]
