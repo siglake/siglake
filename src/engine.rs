@@ -202,6 +202,14 @@ pub struct EngineArgs {
     /// where there were 110; ten billion were left in 210.
     #[arg(long, default_value_t = 40_000_000)]
     pub merge_old_target_rows: u64,
+    /// The most stored bytes the sources of one merged file come to, in
+    /// GiB, their indexes not counted: a merge stops short of it, and a
+    /// file of half as much or more is left as it is, whatever its rows.
+    /// Zero for no bound. Rows of a few hundred bytes never meet it; very
+    /// wide rows are left in more, smaller files than the targets in rows
+    /// ask for.
+    #[arg(long, default_value_t = 128.0)]
+    pub merge_max_file_gib: f64,
     #[arg(long, default_value_t = 86_400.0)]
     pub merge_old_after_secs: f64,
     /// Late rows are folded into their days, by whoever puts the files of
@@ -582,6 +590,7 @@ impl Engine {
                         old_target_rows: if args.compactor { 0 } else { args.merge_old_target_rows },
                         old_after_ns: (args.merge_old_after_secs * 1e9) as i64,
                         fold_late: args.merge_fold_late && !args.compactor,
+                        max_file_bytes: Policy::bytes_of_gib(args.merge_max_file_gib),
                     },
                     jobs: args.merge_jobs,
                     old_jobs: args.merge_old_jobs,

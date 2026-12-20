@@ -115,6 +115,24 @@
   0.89, and a rare word's 0.43 to 0.54 s, 0.43 to 0.48 and 0.45 to 0.48.
   Scans under no such sort have the streams they had.
 
+- **A merged file's sources come to 128 GiB of stored bytes at the most.**
+  The targets of a merge are in rows (`--merge-target-rows`,
+  `--merge-old-target-rows`), and rows are of any length: of spans that
+  carry what a model was asked and said, 7 kB stored and more, forty
+  million are one file of hundreds of GiB. A merge now stops short of
+  `--merge-max-file-gib` (128; `--max-file-gib` of `siglake compact` and
+  `siglake merge`) of its sources' stored bytes, their indexes not
+  counted, and a file of half as much or more is left as it is, whatever
+  its rows; what a merge is cut short by waits for the next. Who meets
+  it: tables whose rows are over about 3.4 kB stored, in their merges of
+  old files, and over about 13.7 kB in the merges behind ingest. They
+  are left in more, smaller files than the targets in rows ask for.
+  Tables of logs, metrics and ordinary traces never meet it, and their
+  plans are the ones they were. `siglake_merges_bound_by_bytes` counts
+  the merges the bound shaped. `--merge-max-file-gib 0` is no bound, as
+  it was. Late rows written again into their days are files of one row
+  group, which it does not bound.
+
 ### Fixed
 
 - **An upload in parts that will not be ended is given up in the store.** A

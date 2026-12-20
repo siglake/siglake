@@ -779,6 +779,7 @@ For `siglake ingest`:
 | `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
 | `--compactor` | off | Say it when a compactor is beside the server. |
 | `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
+| `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound. |
 | `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
 | `--merge-keep-mb` | 4096 | Committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store. Files that wait for their commit are within the same amount: past it a file is not kept, and its merge reads it from the store. |
 | `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
@@ -793,7 +794,8 @@ For `siglake ingest`:
 For `siglake compact`: `--namespace` or `--all-namespaces` (or `--table`),
 `--take old` beside servers started with `--compactor` (the default) or `all`
 beside servers that merge nothing, `--jobs` and `--old-jobs` for merges at
-once (half the processors each), `--memory-share` for the memory merges of
+once (half the processors each), `--max-file-gib` for the most stored bytes
+one merged file has sources of (128, as a server's `--merge-max-file-gib`), `--memory-share` for the memory merges of
 old files may need together (0.5), `--fold-late` and `--fold-day-rows` for
 late rows folded into their days (on, 2,500,000 a day), `--retention-secs`,
 and `--listen` for `/metrics`.

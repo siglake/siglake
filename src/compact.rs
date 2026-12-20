@@ -145,6 +145,14 @@ pub struct CompactArgs {
     /// rows. Zero for never.
     #[arg(long, default_value_t = 40_000_000)]
     pub old_target_rows: u64,
+    /// The most stored bytes the sources of one merged file come to, in
+    /// GiB, their indexes not counted: a merge stops short of it, and a
+    /// file of half as much or more is left as it is, whatever its rows.
+    /// Zero for no bound. Rows of a few hundred bytes never meet it; very
+    /// wide rows are left in more, smaller files than the targets in rows
+    /// ask for.
+    #[arg(long, alias = "merge-max-file-gib", default_value_t = 128.0)]
+    pub max_file_gib: f64,
     #[arg(long, default_value_t = 86_400.0)]
     pub old_after_secs: f64,
     /// Late rows are folded into their days: a file of late rows of
@@ -294,6 +302,7 @@ fn done(metrics: &Metrics) -> serde_json::Map<String, serde_json::Value> {
         ("merge_commits", count(&metrics.merge_commits)),
         ("merge_failures", count(&metrics.merge_failures)),
         ("merges_waiting_after_failure", count(&metrics.merges_waiting_after_failure)),
+        ("merges_bound_by_bytes", count(&metrics.merges_bound_by_bytes)),
         ("commit_conflicts", count(&metrics.commit_conflicts)),
         ("upkeep_runs", count(&metrics.upkeep_runs)),
         ("upkeep_objects", count(&metrics.upkeep_objects)),
@@ -653,6 +662,7 @@ async fn compact_table(
             old_target_rows: args.old_target_rows,
             old_after_ns: (args.old_after_secs * 1e9) as i64,
             fold_late: args.fold_late,
+            max_file_bytes: Policy::bytes_of_gib(args.max_file_gib),
         },
         jobs: args.jobs.unwrap_or(half).max(1),
         old_jobs: args.old_jobs.unwrap_or(half).max(1),

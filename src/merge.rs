@@ -83,6 +83,14 @@ pub struct MergeArgs {
     pub old_target_rows: u64,
     #[arg(long, default_value_t = 86_400.0)]
     pub old_after_secs: f64,
+    /// The most stored bytes the sources of one merged file come to, in
+    /// GiB, their indexes not counted: a merge stops short of it, and a
+    /// file of half as much or more is left as it is, whatever its rows.
+    /// Zero for no bound. Rows of a few hundred bytes never meet it; very
+    /// wide rows are left in more, smaller files than the targets in rows
+    /// ask for.
+    #[arg(long, alias = "merge-max-file-gib", default_value_t = 128.0)]
+    pub max_file_gib: f64,
     /// Merge only what the policy says is due. Without this, the commits
     /// the policy would have wait for more are put together as well, so
     /// that nothing small is left.
@@ -116,6 +124,11 @@ pub(crate) struct Task {
     /// Whether its files' rows are written again, each day's to files of
     /// its own ([`crate::fold`]): the one output names every source.
     pub(crate) fold: bool,
+    /// Whether the bound on a merged file's stored bytes shaped it
+    /// ([`Policy::max_file_bytes`]): it stops short of the rows it would
+    /// have taken, or makes a file that for its bytes no merge takes
+    /// again though its rows are few enough.
+    pub(crate) bound: bool,
 }
 
 /// One merged file, stored.
@@ -201,15 +214,43 @@ pub struct Policy {
     /// not small, or have waited as long as makes a file old
     /// (`old_after_ns`) without becoming so.
     pub fold_late: bool,
+    /// The most stored bytes the sources of one merged file come to, their
+    /// indexes not counted; zero for no bound. The targets are in rows,
+    /// and rows are of any length: spans that carry what a model was asked
+    /// and said are 7 kB stored and more, and forty million of them one
+    /// file of hundreds of GiB, which a question about an hour of it opens
+    /// and a merge that fails near its end reads again whole. So a merge
+    /// takes no more sources than come to this, and a file of half as
+    /// much or more is as large as a file gets: no merge takes it again,
+    /// whatever its rows ([`Policy::small`]). A file of fewer bytes is
+    /// taken as before, so a merge at least doubles what it takes or
+    /// makes a file that is taken no more, and nothing is copied for ever.
+    pub max_file_bytes: u64,
 }
 
 impl Default for Policy {
     fn default() -> Self {
-        Policy { target_rows: 10_000_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_ns: 86_400_000_000_000, fold_late: false }
+        Policy { target_rows: 10_000_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_ns: 86_400_000_000_000, fold_late: false, max_file_bytes: 0 }
     }
 }
 
 impl Policy {
+    /// Whether a file is one a merge behind ingest still takes: of fewer
+    /// than half the rows a merged file aims for and, where merged files
+    /// are bounded in bytes, of fewer than half those.
+    pub(crate) fn small(&self, file: &LiveFile) -> bool {
+        file.rows < self.target_rows / 2 && (self.max_file_bytes == 0 || file.size < self.max_file_bytes / 2)
+    }
+
+    /// The bound in bytes that `gib` GiB are: none for zero or less.
+    pub fn bytes_of_gib(gib: f64) -> u64 {
+        if gib.is_finite() && gib > 0.0 {
+            (gib * (1u64 << 30) as f64) as u64
+        } else {
+            0
+        }
+    }
+
     /// Which commits to put together now. `commits` are those still to be
     /// merged, newest first, each as its rows and its files. What comes back
     /// are ranges of them.
@@ -474,7 +515,7 @@ fn plan_mixed(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i
     let task = |run: Vec<Commit>| {
         let mut files: Vec<LiveFile> = run.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
         files.sort_by(|a, b| (a.min_ts_ns, &a.path).cmp(&(b.min_ts_ns, &b.path)));
-        Task { manifests: run.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs: vec![files], old: true, fold: true }
+        Task { manifests: run.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs: vec![files], old: true, fold: true, bound: false }
     };
     let (mut run, mut rows): (Vec<Commit>, u64) = (Vec::new(), 0);
     for commit in fold {
@@ -533,13 +574,12 @@ fn apart(commits: Vec<Commit>, policy: &Policy) -> (Walls, Vec<Commit>) {
 pub(crate) fn settled(commits: Vec<Commit>, policy: &Policy, newest_ns: i64, busy: &HashSet<String>) -> Vec<ManifestRef> {
     let (walls, commits) = apart(commits, policy);
     let none = Vec::new();
-    let small = policy.target_rows / 2;
     let mut settled: Vec<Commit> = Vec::new();
     for (lane, commits) in lanes_of(commits, policy) {
         if lane == Lane::Mixed && policy.fold_late {
             continue;
         }
-        let rest: Vec<Commit> = commits.into_iter().filter(|(_, files)| !files.is_empty() && !files.iter().all(|f| f.rows < small)).collect();
+        let rest: Vec<Commit> = commits.into_iter().filter(|(_, files)| !files.is_empty() && !files.iter().all(|f| policy.small(f))).collect();
         match policy.old_target_rows {
             0 => settled.extend(rest.into_iter().filter(|(manifest, _)| !busy.contains(&manifest.path))),
             _ => settled.extend(old_runs(rest, policy, Waiting::Wait, newest_ns, busy, walls.get(&lane).unwrap_or(&none)).1),
@@ -575,15 +615,57 @@ fn plan_old(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64
     if policy.old_target_rows == 0 {
         return Vec::new();
     }
-    old_runs(commits, policy, what, newest_ns, busy, walls)
-        .0
+    let (groups, _, cut) = old_runs(commits, policy, what, newest_ns, busy, walls);
+    groups
         .into_iter()
-        .map(|group| {
+        .zip(cut)
+        .map(|(group, cut)| {
             let mut files: Vec<LiveFile> = group.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
             files.sort_by(|a, b| (a.min_ts_ns, &a.path).cmp(&(b.min_ts_ns, &b.path)));
-            Task { manifests: group.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs: vec![files], old: true, fold: false }
+            let bound = cut || kept_by_bytes(&files, policy, policy.old_target_rows);
+            Task { manifests: group.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs: vec![files], old: true, fold: false, bound }
         })
         .collect()
+}
+
+/// Whether the file a merge makes of `files` is one that its bytes keep
+/// out of every later merge and its rows would not: half the bound on a
+/// merged file's stored bytes or more, and fewer than half of `full` rows.
+fn kept_by_bytes(files: &[LiveFile], policy: &Policy, full: u64) -> bool {
+    let (rows, bytes) = files.iter().fold((0u64, 0u64), |(rows, bytes), file| (rows + file.rows, bytes.saturating_add(file.size)));
+    policy.max_file_bytes > 0 && bytes >= policy.max_file_bytes / 2 && rows < full / 2
+}
+
+/// A group of commits a merge behind ingest is to take, as far as the
+/// stored bytes of its files stay within `bound`: all of it where they
+/// do, and else its first stretch that does and has two files or more,
+/// in the table's order, which is then said to be cut short. What comes
+/// after waits as it was, for the next plan: left in commits of their
+/// own, where a second file made of them now would share its commit with
+/// the first and be taken by no merge again. A commit that is past the
+/// bound by itself is in no merge.
+fn within(group: Vec<Commit>, bound: u64) -> (Vec<Commit>, bool) {
+    let bytes_of = |commit: &Commit| commit.1.iter().fold(0u64, |bytes, file| bytes.saturating_add(file.size));
+    if bound == 0 || group.iter().fold(0u64, |bytes, commit| bytes.saturating_add(bytes_of(commit))) <= bound {
+        return (group, false);
+    }
+    let (mut run, mut bytes): (Vec<Commit>, u64) = (Vec::new(), 0);
+    for commit in group {
+        let more = bytes_of(&commit);
+        if bytes.saturating_add(more) > bound {
+            if run.iter().map(|(_, files)| files.len()).sum::<usize>() > 1 {
+                break;
+            }
+            run.clear();
+            bytes = 0;
+            if more > bound {
+                continue;
+            }
+        }
+        bytes += more;
+        run.push(commit);
+    }
+    (run, true)
 }
 
 /// [`plan_old`]'s look at the commits: the runs to put together, and the
@@ -598,8 +680,15 @@ fn plan_old(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64
 /// files, so the run does not grow. A run that ended at a commit a merge is
 /// reading, or at one that is not old yet, may: its commits are not among
 /// them.
-fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, busy: &HashSet<String>, walls: &[Wall]) -> (Vec<Vec<Commit>>, Vec<Commit>) {
+fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, busy: &HashSet<String>, walls: &[Wall]) -> (Vec<Vec<Commit>>, Vec<Commit>, Vec<bool>) {
     let (limit, before) = (policy.old_target_rows / 2, newest_ns.saturating_sub(policy.old_after_ns));
+    // Where merged files are bounded in bytes ([`Policy::max_file_bytes`]):
+    // a file of half the bound or more is taken no more than one of half
+    // the target's rows is, a run ends before the commit that would take
+    // its files past the bound, and which runs ended so is said with them.
+    let bound = policy.max_file_bytes;
+    let bytes_of = |commit: &Commit| commit.1.iter().fold(0u64, |bytes, file| bytes.saturating_add(file.size));
+    let (mut bytes, mut cut): (u64, Vec<bool>) = (0, Vec::new());
     commits.sort_by_key(|(manifest, files)| (files[0].day, files.iter().map(|f| f.min_ts_ns).min(), manifest.path.clone()));
     let count = |run: &[Commit]| run.iter().map(|(_, files)| files.len()).sum::<usize>();
     let (mut groups, mut settled): (Vec<Vec<Commit>>, Vec<Commit>) = (Vec::new(), Vec::new());
@@ -608,6 +697,7 @@ fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns:
     for commit in commits {
         let late = crate::batch::is_late(&commit.1[0].path);
         let fits = commit.1.iter().all(|f| f.rows < limit && f.day == commit.1[0].day && crate::batch::is_late(&f.path) == late);
+        let fits = fits && (bound == 0 || (commit.1.iter().all(|f| f.size < bound / 2) && bytes_of(&commit) <= bound));
         let old = commit.1.iter().all(|f| f.max_ts_ns < before);
         let taken = fits && old && !busy.contains(&commit.0.path);
         // The files of gathered manifests that stand between the commit
@@ -627,10 +717,11 @@ fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns:
             };
             if what == Waiting::All && count(&left) > 1 {
                 groups.push(left);
+                cut.push(false);
             } else if stays {
                 settled.extend(left);
             }
-            rows = 0;
+            (rows, bytes) = (0, 0);
         }
         if !taken {
             if !fits && !busy.contains(&commit.0.path) {
@@ -638,30 +729,42 @@ fn old_runs(mut commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns:
             }
             continue;
         }
+        let more = bytes_of(&commit);
+        if bound > 0 && !run.is_empty() && bytes.saturating_add(more) > bound {
+            let full = std::mem::take(&mut run);
+            if count(&full) > 1 {
+                groups.push(full);
+                cut.push(true);
+            }
+            (rows, bytes) = (0, 0);
+        }
         rows += commit.1.iter().map(|f| f.rows).sum::<u64>();
+        bytes = bytes.saturating_add(more);
         run.push(commit);
         if rows >= policy.old_target_rows {
             let full = std::mem::take(&mut run);
             if count(&full) > 1 {
                 groups.push(full);
+                cut.push(false);
             }
-            rows = 0;
+            (rows, bytes) = (0, 0);
         }
     }
     if what == Waiting::All && count(&run) > 1 {
         groups.push(run);
+        cut.push(false);
     }
-    (groups, settled)
+    (groups, settled, cut)
 }
 
 /// [`plan`], for commits that are all of late rows or all of the others.
 /// `walls` are the files of gathered manifests among them.
 fn plan_alike(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i64, busy: &HashSet<String>, walls: &[Wall]) -> Vec<Task> {
-    let small = policy.target_rows / 2;
     let rows_of = |commit: &Commit| commit.1.iter().map(|f| f.rows).sum::<u64>();
-    // Still to be merged: commits with files, none of them large. The rest
-    // are looked at for files of days long past.
-    let (mut waiting, rest): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(|(_, files)| files.iter().all(|f| f.rows < small));
+    // Still to be merged: commits with files, none of them large, by its
+    // rows or by its bytes ([`Policy::small`]). The rest are looked at for
+    // files of days long past.
+    let (mut waiting, rest): (Vec<Commit>, Vec<Commit>) = commits.into_iter().filter(|(_, files)| !files.is_empty()).partition(|(_, files)| files.iter().all(|f| policy.small(f)));
     waiting.retain(|(manifest, _)| !busy.contains(&manifest.path));
     let mut groups: Vec<Vec<Commit>> = Vec::new();
     loop {
@@ -693,11 +796,16 @@ fn plan_alike(commits: Vec<Commit>, policy: &Policy, what: Waiting, newest_ns: i
             groups.push(run);
         }
     }
+    // A group's files come to no more stored bytes than a merged file may
+    // have sources of ([`within`]): what the group is cut short by waits.
     let mut tasks: Vec<Task> = groups
         .into_iter()
-        .map(|group| {
+        .map(|group| within(group, policy.max_file_bytes))
+        .filter(|(group, cut)| !*cut || group.iter().map(|(_, files)| files.len()).sum::<usize>() > 1)
+        .map(|(group, cut)| {
             let outputs = divide(group.iter().flat_map(|(_, files)| files.iter().cloned()).collect(), policy.target_rows);
-            Task { manifests: group.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs, old: false, fold: false }
+            let bound = cut || outputs.iter().any(|files| kept_by_bytes(files, policy, policy.target_rows));
+            Task { manifests: group.into_iter().map(|(manifest, files)| (manifest, files.as_ref().clone())).collect(), outputs, old: false, fold: false, bound }
         })
         .collect();
     tasks.extend(plan_old(rest, policy, what, newest_ns, busy, walls));
@@ -737,6 +845,7 @@ pub async fn merge_table(store: Store, args: &MergeArgs) -> Result<serde_json::V
         // What rows are written again by is their server's or a
         // compactor's to know: this puts files together and no more.
         fold_late: false,
+        max_file_bytes: Policy::bytes_of_gib(args.max_file_gib),
     };
     let listed = table.list_files().await?;
     let files_before: usize = listed.iter().map(|files| files.len()).sum();
@@ -4594,7 +4703,7 @@ mod tests {
         const DAY: i64 = crate::batch::DAY_NS;
         const HOUR_MS: i64 = 3_600_000;
         let now_ms = 1_800_000_000_000i64;
-        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 100_000, old_after_ns: HOUR_MS * 1_000_000, fold_late: true };
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 100_000, old_after_ns: HOUR_MS * 1_000_000, fold_late: true, max_file_bytes: 0 };
         // A commit written `ago_ms` before now, of late rows of days 3 to
         // 5, in files of these rows. Its name says when it was written.
         let commit = |n: usize, ago_ms: i64, rows: &[u64]| -> Commit {
@@ -4800,7 +4909,7 @@ mod tests {
             }
             table.append(&files, None).await.unwrap();
         }
-        let args = MergeArgs { table: spec, region: "us-west-2".to_string(), shape: Shape::Otel, partition: Partition::None, target_rows: 4000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_secs: 86_400.0, no_leftovers: false, jobs: 2, fetches: 4, no_column_stats: false, dry_run: false, threads: None };
+        let args = MergeArgs { table: spec, region: "us-west-2".to_string(), shape: Shape::Otel, partition: Partition::None, target_rows: 4000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100_000, old_target_rows: 0, old_after_secs: 86_400.0, max_file_gib: 0.0, no_leftovers: false, jobs: 2, fetches: 4, no_column_stats: false, dry_run: false, threads: None };
         let report = merge_table(store.clone(), &args).await.unwrap();
         assert_eq!((report["files_before"].as_u64(), report["files"].as_u64(), report["rows"].as_u64()), (Some(6), Some(2), Some(6000)), "{report}");
 
@@ -4932,7 +5041,7 @@ mod tests {
     /// are, late rows stay apart, and a file so made is not taken again.
     #[test]
     fn the_commits_no_merge_takes_again_are_told_and_a_gathered_manifest_is_left_alone() {
-        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 40_000, old_after_ns: 1000, fold_late: false };
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 40_000, old_after_ns: 1000, fold_late: false, max_file_bytes: 0 };
         let file = |at: i64, rows: u64| LiveFile { path: format!("s3://b/t/data/m-{at:032x}.parquet"), rows, size: 1, min_ts_ns: at, max_ts_ns: at, sorted: false, day: None, index: None };
         let manifest = |name: &str| ManifestRef { path: name.to_string(), length: 0, sequence_number: 0, min_sequence_number: 0, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None };
         let commit = |name: &str, at: i64, rows: u64| -> Commit { (manifest(name), Arc::new(vec![file(at, rows)])) };
@@ -4983,7 +5092,7 @@ mod tests {
 
     #[test]
     fn old_files_are_put_together_and_the_newest_day_is_left() {
-        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 40_000, old_after_ns: 1000, fold_late: false };
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 40_000, old_after_ns: 1000, fold_late: false, max_file_bytes: 0 };
         // A commit of one file of `rows` rows, all of the time `at`.
         let commit = |n: usize, at: i64, rows: u64, late: bool| -> Commit {
             let manifest = ManifestRef { path: format!("m{n:02}"), length: 0, sequence_number: n as i64, min_sequence_number: n as i64, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 100, existing_rows: 0, deleted_rows: 0, days: None };
@@ -5859,12 +5968,12 @@ mod tests {
         // and of indexes the parts of the merged one on their way and what
         // is at hand of each source's.
         let file = |size: u64, index: Option<u64>| LiveFile { path: String::new(), rows: 1, size, min_ts_ns: 0, max_ts_ns: 0, sorted: true, day: None, index: index.map(|size| crate::iceberg::IndexFile { path: String::new(), size, tail: 0 }) };
-        let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)]], old: true, fold: false };
+        let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)]], old: true, fold: false, bound: false };
         let held = Streaming::default().held_bytes();
         assert_eq!(held, 160 << 20);
         let sent = 48 << 20;
         assert_eq!(crate::merger::need_of(&task), held + sent + 20);
-        let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)], vec![file(7, Some(3))]], old: true, fold: false };
+        let task = Task { manifests: Vec::new(), outputs: vec![vec![file(100, Some(20)), file(50, None)], vec![file(7, Some(3))]], old: true, fold: false, bound: false };
         assert_eq!(crate::merger::need_of(&task), 2 * (held + sent) + 23);
         // With nowhere to put them by, the sections that wait are held.
         let holding = Streaming { scratch: None, ..Streaming::default() };
@@ -6230,7 +6339,7 @@ mod tests {
         let of_files = how.sized_for(files.iter());
         assert_eq!(parts(&of_files), parts(&sized(300 * GIB, 50 * GIB)));
         assert_eq!(parts(&of_files), (64_424_510, 2, 10_737_419, 2));
-        let task = Task { manifests: Vec::new(), outputs: vec![files.clone(), vec![file(100, Some(20))]], old: true, fold: false };
+        let task = Task { manifests: Vec::new(), outputs: vec![files.clone(), vec![file(100, Some(20))]], old: true, fold: false, bound: false };
         let index_sizes = || files.iter().filter_map(|file| file.index.as_ref().map(|index| index.size));
         assert_eq!(crate::merger::need_of(&task), of_files.held_bytes() + of_files.index_held_bytes(index_sizes()) + how.held_bytes() + how.index_held_bytes([20].into_iter()));
         assert_eq!(how.index_held_bytes(index_sizes()) - of_files.index_held_bytes(index_sizes()), 48 * MIB - 4 * 10_737_419);
@@ -6416,6 +6525,216 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A commit of one file of `rows` rows and `size` stored bytes whose
+    /// rows are of the time `at`: what the plans by bytes are tried with.
+    fn sized(name: &str, at: i64, rows: u64, size: u64) -> Commit {
+        let manifest = ManifestRef { path: name.to_string(), length: 0, sequence_number: at, min_sequence_number: at, added_snapshot_id: 0, added_files: 0, existing_files: 0, deleted_files: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0, days: None };
+        (manifest, Arc::new(vec![LiveFile { path: format!("s3://b/t/data/f{at:05}.parquet"), rows, size, min_ts_ns: at, max_ts_ns: at, sorted: true, day: None, index: None }]))
+    }
+
+    /// The merges of a plan: the commits of each, the stored bytes each
+    /// file it makes has sources of, whether it is of old files, and
+    /// whether the bound on a merged file's bytes shaped it.
+    fn shapes(tasks: &[Task]) -> Vec<(Vec<String>, Vec<u64>, bool, bool)> {
+        tasks.iter().map(|task| (task.manifests.iter().map(|(m, _)| m.path.clone()).collect(), task.outputs.iter().map(|files| files.iter().map(|f| f.size).sum()).collect(), task.old, task.bound)).collect()
+    }
+
+    fn names(from: usize, to: usize) -> Vec<String> {
+        (from..to).map(|n| format!("c{n:02}")).collect()
+    }
+
+    /// A merge behind ingest takes no more commits than have files of the
+    /// bound's stored bytes between them: the group the policy gives it is
+    /// cut short there, in the table's order, and what it is cut short by
+    /// waits in commits of its own for the next plan. The file it makes
+    /// is of half the bound or more, and is in no merge again.
+    #[test]
+    fn a_merge_stops_short_of_the_bound_on_a_merged_files_bytes() {
+        let bounded = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, max_file_bytes: 100, ..Policy::default() };
+        let commits: Vec<Commit> = (0..12).map(|n| sized(&format!("c{n:02}"), n, 100, 20)).collect();
+        // Twelve commits of a hundred rows and twenty bytes: one merge of
+        // them all by their rows, and of the first five by their bytes.
+        assert_eq!(shapes(&plan(commits.clone(), &bounded, Waiting::Wait)), [(names(0, 5), vec![100], false, true)]);
+        // At the bound exactly the group is whole, and a byte under it
+        // one commit short. Either file is one the bound keeps as it is.
+        assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: 240, ..bounded }, Waiting::Wait)), [(names(0, 12), vec![240], false, true)]);
+        assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: 239, ..bounded }, Waiting::Wait)), [(names(0, 11), vec![220], false, true)]);
+        // The file made is in the table in their place: half the bound or
+        // more, it is in no merge, whatever is to wait. The seven left are
+        // too few to be due, and of a table gone quiet the first five of
+        // them are put together.
+        let after: Vec<Commit> = [sized("made", 0, 500, 100)].into_iter().chain(commits[5..].iter().cloned()).collect();
+        assert!(plan(after.clone(), &bounded, Waiting::Wait).is_empty());
+        for what in [Waiting::Settle, Waiting::All] {
+            assert_eq!(shapes(&plan(after.clone(), &bounded, what)), [(names(5, 10), vec![100], false, true)], "{what:?}");
+        }
+        // A commit that is past the bound by itself is in no merge, and
+        // the plan goes on after it.
+        let wide = |n: usize| -> Commit {
+            let (manifest, files) = sized(&format!("c{n:02}"), n as i64, 100, 40);
+            (manifest, Arc::new(vec![files[0].clone(), LiveFile { path: format!("s3://b/t/data/g{n:05}.parquet"), ..files[0].clone() }, LiveFile { path: format!("s3://b/t/data/h{n:05}.parquet"), ..files[0].clone() }]))
+        };
+        let with_wide: Vec<Commit> = [wide(0)].into_iter().chain(commits[1..].iter().cloned()).collect();
+        assert_eq!(shapes(&plan(with_wide, &bounded, Waiting::Wait)), [(names(1, 6), vec![100], false, true)]);
+        // A file made within the bound of fewer rows than make a file
+        // large, and of half the bound's bytes or more: no merge takes it
+        // again for its bytes, and the merge that makes it is said to be
+        // one the bound shaped.
+        assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: 480, ..bounded }, Waiting::Wait)), [(names(0, 12), vec![240], false, true)]);
+        assert_eq!(shapes(&plan(commits, &Policy { max_file_bytes: 482, ..bounded }, Waiting::Wait)), [(names(0, 12), vec![240], false, false)]);
+    }
+
+    /// A file of half the bound's stored bytes or more is never a source
+    /// again, whatever its rows and whatever is to wait: so nothing is
+    /// copied for ever. It is what it is for good, and is told so.
+    #[test]
+    fn a_file_of_half_the_bound_or_more_is_never_a_source_again() {
+        let bounded = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, max_file_bytes: 100, ..Policy::default() };
+        let taken = |tasks: &[Task], name: &str| tasks.iter().any(|task| task.manifests.iter().any(|(m, _)| m.path == name));
+        let told = |commits: &[Commit], policy: &Policy| -> Vec<String> { settled(commits.to_vec(), policy, newest_ns(commits), &HashSet::new()).into_iter().map(|m| m.path).collect() };
+        // Twelve commits of a hundred rows, one of them of fifty bytes.
+        let commits: Vec<Commit> = (0..12).map(|n| sized(&format!("c{n:02}"), n, 100, if n == 3 { 50 } else { 10 })).collect();
+        for what in [Waiting::Wait, Waiting::Settle, Waiting::All] {
+            let tasks = plan(commits.clone(), &bounded, what);
+            assert!(!tasks.is_empty() && !taken(&tasks, "c03"), "{what:?}: {:?}", shapes(&tasks));
+            assert!(shapes(&tasks).iter().all(|(_, bytes, _, _)| bytes.iter().all(|&bytes| bytes <= 100)), "{what:?}: {:?}", shapes(&tasks));
+            // One byte fewer and it is a source as the others are; with no
+            // bound it is as well.
+            assert!(taken(&plan(commits.clone(), &Policy { max_file_bytes: 102, ..bounded }, what), "c03"), "{what:?}");
+            assert!(taken(&plan(commits.clone(), &Policy { max_file_bytes: 0, ..bounded }, what), "c03"), "{what:?}");
+        }
+        assert_eq!((told(&commits, &bounded), told(&commits, &Policy { max_file_bytes: 0, ..bounded })), (vec!["c03".to_owned()], vec![]));
+        assert!(bounded.small(&commits[2].1[0]) && !bounded.small(&commits[3].1[0]) && Policy { max_file_bytes: 0, ..bounded }.small(&commits[3].1[0]));
+        // Among old files as well: of four that hold a merged file's rows,
+        // the one of fifty bytes is left, and ends the run before it.
+        let old = Policy { old_target_rows: 40_000, old_after_ns: 1000, ..bounded };
+        let commits: Vec<Commit> = (0..4).map(|n| sized(&format!("c{n:02}"), n, 10_000, if n == 1 { 50 } else { 30 })).chain([sized("new", 9000, 40_000, 30)]).collect();
+        for what in [Waiting::Wait, Waiting::Settle, Waiting::All] {
+            assert!(!taken(&plan(commits.clone(), &old, what), "c01"), "{what:?}");
+            assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: 0, ..old }, what)), [(names(0, 4), vec![140], true, false)], "{what:?}");
+        }
+        assert_eq!(shapes(&plan(commits.clone(), &old, Waiting::All)), [(names(2, 4), vec![60], true, false)]);
+        assert!(told(&commits, &old).contains(&"c01".to_owned()));
+    }
+
+    /// A merge of old files takes no more commits than have files of the
+    /// bound's stored bytes between them: its run ends before the commit
+    /// that would take it past, and the next begins there.
+    #[test]
+    fn a_merge_of_old_files_stops_short_of_the_bound_on_a_merged_files_bytes() {
+        let bounded = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 40_000, old_after_ns: 1000, fold_late: false, max_file_bytes: 100 };
+        // Eight old files of ten thousand rows and thirty bytes, and a new
+        // one: by their rows two merges of four, and by their bytes two of
+        // three, with two left that wait for a third.
+        let commits: Vec<Commit> = (0..8).map(|n| sized(&format!("c{n:02}"), n, 10_000, 30)).chain([sized("new", 9000, 40_000, 30)]).collect();
+        let unbounded = Policy { max_file_bytes: 0, ..bounded };
+        assert_eq!(shapes(&plan(commits.clone(), &unbounded, Waiting::Wait)), [(names(0, 4), vec![120], true, false), (names(4, 8), vec![120], true, false)]);
+        assert_eq!(shapes(&plan(commits.clone(), &bounded, Waiting::Wait)), [(names(0, 3), vec![90], true, true), (names(3, 6), vec![90], true, true)]);
+        assert_eq!(shapes(&plan(commits.clone(), &bounded, Waiting::All)), [(names(0, 3), vec![90], true, true), (names(3, 6), vec![90], true, true), (names(6, 8), vec![60], true, false)]);
+        // At the bound exactly a run is whole.
+        assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: 120, ..bounded }, Waiting::Wait)), [(names(0, 4), vec![120], true, false), (names(4, 8), vec![120], true, false)]);
+        // A commit a merge is reading ends a run as it did.
+        let busy: HashSet<String> = ["c02".to_string()].into();
+        let tasks = plan_but(commits, &bounded, Waiting::Wait, 9000, i64::MIN, &busy);
+        assert_eq!(shapes(&tasks), [(names(3, 6), vec![90], true, true)]);
+    }
+
+    /// With no bound every plan is the one made before there was one, and
+    /// the bound a server has unless told (128 GiB) changes no plan of
+    /// files of ordinary rows: the plans of this file's other tests, whose
+    /// files are of a byte each, and those of the tests of the bound.
+    #[test]
+    fn with_no_bound_on_a_merged_files_bytes_the_plans_are_as_they_were() {
+        assert_eq!([128.0, 0.5, 0.0, -1.0, f64::NAN].map(Policy::bytes_of_gib), [137_438_953_472, 536_870_912, 0, 0, 0]);
+        assert_eq!(Policy::default().max_file_bytes, 0);
+        let policy = Policy { target_rows: 10_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, ..Policy::default() };
+        let default = Policy { max_file_bytes: Policy::bytes_of_gib(128.0), ..policy };
+        // Ten commits of late rows and ten of the others, turn about: a
+        // merge of each and no merge of both
+        // (`late_commits_are_merged_with_late_commits_only`).
+        let commit = |n: usize, late: bool| -> Commit {
+            let (manifest, _) = sized(&format!("m{n}"), n as i64, 100, 1);
+            let name = |k: usize| format!("s3://b/t/data/{}c{n}-{k}.parquet", if late { "late-" } else { "" });
+            (manifest, Arc::new((0..4).map(|k| LiveFile { path: name(k), rows: 25, size: 1, min_ts_ns: n as i64, max_ts_ns: n as i64, sorted: true, day: None, index: None }).collect()))
+        };
+        let turn_about: Vec<Commit> = (0..20).map(|n| commit(n, n % 2 == 1)).collect();
+        let tasks = plan(turn_about.clone(), &policy, Waiting::Wait);
+        assert_eq!(tasks.iter().map(|task| (task.manifests.len(), task.outputs.len(), task.bound)).collect::<Vec<_>>(), [(10, 1, false), (10, 1, false)]);
+        // Old files, as `the_commits_no_merge_takes_again_are_told_and_a_gathered_manifest_is_left_alone`
+        // has them: put together before, left beside, waiting for a fourth.
+        let old = Policy { old_target_rows: 40_000, old_after_ns: 1000, ..policy };
+        let rows = [40_000, 10_000, 40_000, 10_000, 10_000, 10_000];
+        let olds: Vec<Commit> = rows.iter().enumerate().map(|(n, &rows)| sized(&format!("c{n:02}"), n as i64, rows, 1)).chain([sized("c06", 6000, 100, 1), sized("c07", 6001, 40_000, 1), sized("c08", 9000, 40_000, 1)]).collect();
+        let told = |commits: &[Commit], policy: &Policy| -> Vec<String> { settled(commits.to_vec(), policy, newest_ns(commits), &HashSet::new()).into_iter().map(|m| m.path).collect() };
+        assert_eq!(told(&olds, &old), ["c00", "c01", "c02", "c03", "c04", "c05", "c07", "c08"]);
+        // And the inputs of the tests of the bound.
+        let fresh: Vec<Commit> = (0..12).map(|n| sized(&format!("c{n:02}"), n, 100, 20)).collect();
+        let aged: Vec<Commit> = (0..8).map(|n| sized(&format!("c{n:02}"), n, 10_000, 30)).chain([sized("new", 9000, 40_000, 30)]).collect();
+        assert_eq!(shapes(&plan(fresh.clone(), &policy, Waiting::Wait)), [(names(0, 12), vec![240], false, false)]);
+        assert_eq!(shapes(&plan(aged.clone(), &old, Waiting::Wait)), [(names(0, 4), vec![120], true, false), (names(4, 8), vec![120], true, false)]);
+        for what in [Waiting::Wait, Waiting::Settle, Waiting::All] {
+            for (commits, policy) in [(&turn_about, policy), (&olds, old), (&fresh, policy), (&aged, old), (&fresh, old)] {
+                let none = shapes(&plan(commits.clone(), &Policy { max_file_bytes: 0, ..policy }, what));
+                assert_eq!(shapes(&plan(commits.clone(), &Policy { max_file_bytes: default.max_file_bytes, ..policy }, what)), none, "{what:?}");
+                assert_eq!(told(commits, &Policy { max_file_bytes: default.max_file_bytes, ..policy }), told(commits, &Policy { max_file_bytes: 0, ..policy }), "{what:?}");
+            }
+        }
+    }
+
+    /// In a table: the merges of old files stop short of the bound, the
+    /// files they make are left as they are, and the server counts the
+    /// merges the bound shaped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_merges_a_bound_on_bytes_shaped_are_counted() {
+        use crate::merger::{MergeConfig, Merger};
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = std::env::temp_dir().join(format!("siglake-merge-bound-{}", uuid::Uuid::now_v7().simple()));
+        let spec: SinkSpec = format!("file://{}", dir.display()).parse().unwrap();
+        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // Eight commits of one file of four thousand rows.
+        let mut largest = 0u64;
+        for commit in 0..8usize {
+            let source = source(&batch(commit * 10_000, 4000), "time-buckets,group-counts,seg3");
+            let name = format!("ab-00-{commit:06}");
+            let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            let sidecar = source.index.clone().unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            largest = largest.max(source.data.len() as u64);
+            let file = DataFile {
+                path: store.url_for(&data),
+                size: source.data.len() as u64,
+                rows: source.file.rows,
+                min_ts_ns: source.file.min_ts_ns,
+                max_ts_ns: source.file.max_ts_ns,
+                sorted: true,
+                day: None,
+                stats: None,
+                index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) }),
+                index_blob: None,
+            };
+            table.append(&[file], None).await.unwrap();
+        }
+        // By their rows the old files go four to a merge. The bound is
+        // what three of them come to and less than four do.
+        let bound = 3 * largest + largest / 2;
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false, max_file_bytes: bound };
+        let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        for _ in 0..6 {
+            merger.plan(&mut table).await;
+            merger.drain_all(&mut table).await;
+        }
+        let mut files: Vec<(u64, u64)> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| (f.rows, f.size))).collect();
+        files.sort();
+        assert_eq!(files.iter().map(|&(rows, _)| rows).collect::<Vec<_>>(), [4000, 4000, 12_000, 12_000]);
+        assert!(files.iter().all(|&(_, size)| size <= bound) && files[2..].iter().all(|&(_, size)| size >= bound / 2), "{files:?} within {bound}");
+        assert_eq!((metrics.old_merges.load(Relaxed), metrics.merges_bound_by_bytes.load(Relaxed), metrics.merge_failures.load(Relaxed)), (2, 2, 0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A merge that fails waits by itself. Its sources are not tried again
     /// before a wait that is longer each time it fails, the table's other
     /// merges go on meanwhile, and the server says that one waits. When it
@@ -6451,7 +6770,7 @@ mod tests {
             };
             table.append(&[file], None).await.unwrap();
         }
-        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false, max_file_bytes: 0 };
         let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
@@ -6543,7 +6862,7 @@ mod tests {
             };
             table.append(&[file], None).await.unwrap();
         }
-        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false, max_file_bytes: 0 };
         let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
@@ -6684,7 +7003,7 @@ mod tests {
         }
         // The test's rows are all of one hour, so every file counts as old:
         // a file is old here whatever its rows' times.
-        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false, max_file_bytes: 0 };
         let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let mut merger = Merger::new(cfg.clone(), store.clone(), Shape::Otel, false, metrics.clone(), None);
@@ -7108,7 +7427,7 @@ mod tests {
         let writers = |table: &Table| table.manifests().iter().map(|m| manifest_writer(&m.path).unwrap_or("").to_string()).collect::<Vec<_>>();
         // The test's rows are all of one hour: a file is old here whatever
         // its rows' times.
-        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false };
+        let policy = Policy { target_rows: 4000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 16_000, old_after_ns: -1, fold_late: false, max_file_bytes: 0 };
         let cfg = MergeConfig { policy, jobs: 1, old_jobs: 2, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
         let mut c = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
         c.write_as(Some("c"));

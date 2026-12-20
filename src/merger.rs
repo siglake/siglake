@@ -688,6 +688,7 @@ impl Merger {
         let (mut folds, mut fold_rows, mut fold_files) = (0u64, 0u64, 0u64);
         // The merges whose files go to the table, should it not take them.
         let mut made: Vec<Tried> = Vec::new();
+        let mut bound = 0u64;
         for (task, bytes, merged) in finished {
             self.under_way -= 1;
             self.old_under_way -= usize::from(task.old);
@@ -725,6 +726,7 @@ impl Merger {
                     }
                     added.extend(files.iter().map(|merged| merged.file.clone()));
                     made.push(Tried::of(&task));
+                    bound += u64::from(task.bound);
                     replaced.extend(task.manifests);
                     if task.fold {
                         folds += 1;
@@ -763,6 +765,7 @@ impl Merger {
                 metrics.fold_rows.fetch_add(fold_rows, Relaxed);
                 metrics.fold_files.fetch_add(fold_files, Relaxed);
                 metrics.merge_commits.fetch_add(1, Relaxed);
+                metrics.merges_bound_by_bytes.fetch_add(bound, Relaxed);
                 metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
                 for path in made.iter().flat_map(|tried| &tried.manifests) {
                     self.after.remove(path);

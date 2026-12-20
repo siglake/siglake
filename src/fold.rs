@@ -874,7 +874,7 @@ mod tests {
 
         // Files of half 16,000 rows are not small. A file is old an hour
         // behind the table's newest row.
-        let policy = Policy { target_rows: 16_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 1_000_000, old_after_ns: 3_600_000_000_000, fold_late: true };
+        let policy = Policy { target_rows: 16_000, merge_factor: 10, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 1_000_000, old_after_ns: 3_600_000_000_000, fold_late: true, max_file_bytes: 0 };
         let cfg = MergeConfig { policy, jobs: 1, old_jobs: 1, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: Some(how.clone()) };
         async fn lanes_of(table: &mut Table) -> Vec<(Lane, u64, bool)> {
             let mut files: Vec<(Lane, u64, bool)> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|f| (lane(&f.path, f.min_ts_ns, f.max_ts_ns), f.rows, crate::merge::was_merged(&f.path))).collect::<Vec<_>>()).collect();

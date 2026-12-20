@@ -265,6 +265,11 @@ counters! {
     /// out of the plans for a while, longer each time it fails, while the
     /// table's other merges go on.
     merges_waiting_after_failure,
+    /// Merges whose files are in the table that the bound on a merged
+    /// file's stored bytes shaped (--merge-max-file-gib): one that stopped
+    /// short of the rows it would have taken, or made a file that for its
+    /// bytes no merge takes again though its rows are few enough.
+    merges_bound_by_bytes,
     /// Times a worker that had nothing to do let go of what it keeps
     /// between batches.
     workers_rested,
