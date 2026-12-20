@@ -6621,7 +6621,7 @@ mod tests {
             parted.refuse_at.store(0, Relaxed);
             assert!(failed.is_err_and(|err| format!("{err:#}").contains("no upload is begun")), "a merge was made of which an upload was not begun");
             assert_eq!((parted.needed.lock().unwrap().last().copied(), needed.load(Relaxed)), (Some(Some(7 + more)), 7));
-            crate::sink::uploads_settled().await;
+            assert_eq!(store.uploads_settled().await, None);
             parted.ended();
             assert_eq!(files(), (0, 0));
 
@@ -6649,7 +6649,7 @@ mod tests {
             // when it was let go of is ended all the same, and is in the
             // store with no table that names it, for a look over the
             // store to find.
-            crate::sink::uploads_settled().await;
+            assert_eq!(store.uploads_settled().await, None);
             let (data, indexes) = parted.ended();
             assert!(data.len() + indexes.len() >= 3 && data.iter().all(|&(_, _, finished)| !finished), "{data:?} {indexes:?}");
             assert_eq!(files().0, 0);
@@ -7315,10 +7315,10 @@ mod tests {
         merger.drain(&mut table).await;
         assert!(!merger.idle());
         // The close is over once that is done, a moment after the store
-        // answers: well inside what it may wait for either.
-        let began = std::time::Instant::now();
-        merger.end(&mut table).await;
-        assert!(began.elapsed() < std::time::Duration::from_secs(10), "the close took {:?}", began.elapsed());
+        // answers: inside what it may wait for either, so that the work
+        // has ended and nothing is said to be left.
+        merger.close(&mut table).await;
+        assert!(merger.idle() && merger.told.is_empty(), "{:?}", merger.told);
         // Every upload begun has ended or been given up, and had when the
         // close was over: the file's, which the merge held when it was let
         // go of, was given up, and the index's, which was being ended, was

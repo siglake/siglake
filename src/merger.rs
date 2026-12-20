@@ -190,7 +190,7 @@ impl std::error::Error for Stopped {}
 
 /// How long a table being closed waits for the work on old files it ends
 /// where it is. It then waits as long again for what that had begun to
-/// send to be given up in the store ([`crate::sink::uploads_settled`]).
+/// send to be given up in the store ([`Store::uploads_settled`]).
 const END_WITHIN: Duration = Duration::from_secs(20);
 
 /// How long a merge that failed is not made again: this long after it
@@ -900,13 +900,12 @@ impl Merger {
     /// with its process; either way the parts it had sent of a file stayed
     /// in the store, which keeps the parts of an upload that is neither
     /// ended nor given up, and no look over the store finds them. So each
-    /// is let go of, what it was sending is given up, and that is waited
-    /// for, a moment as a rule. At the most: [`END_WITHIN`] for the work
-    /// to end, one that had just ended being put in the table, which takes
-    /// what a commit takes; and then as long again for what was being
-    /// sent to be given up ([`crate::sink::uploads_settled`]): the uploads
-    /// that nothing waits for any more, and not those of other tables
-    /// that their senders are waiting for.
+    /// is let go of, and what it was sending is given up by tasks of its
+    /// own. The work is waited for, a moment as a rule and [`END_WITHIN`]
+    /// at the most, one that had just ended being put in the table, which
+    /// takes what a commit takes. What was being sent is not waited for
+    /// here: a server waits for it table by table ([`Merger::close`]), and
+    /// a compactor once, as its program ends ([`crate::sink::settling`]).
     pub(crate) async fn end(&mut self, table: &mut Table) {
         if self.under_way > 0 {
             self.stopping.send_replace(true);
@@ -918,7 +917,26 @@ impl Merger {
             }
             self.stopping.send_replace(false);
         }
-        crate::sink::uploads_settled().await;
+    }
+
+    /// [`Merger::end`], and then a wait for what was being sent to be
+    /// given up, as long again at the most: for a table of a server,
+    /// which closes one table while it goes on and each of them as it
+    /// stops. The table's own uploads that nothing waits for any more are
+    /// waited for ([`Store::uploads_settled`]), and where some have not
+    /// ended by then the log says how many. Not those of the server's
+    /// other tables, whether their senders wait for them or nobody does:
+    /// a store that answers no giving up for a while would else hold the
+    /// close of every table that long, one after another, and have each
+    /// speak of uploads that are not its own. A table with no such upload
+    /// waits for nothing and says nothing.
+    pub(crate) async fn close(&mut self, table: &mut Table) {
+        self.end(table).await;
+        if let Some(said) = self.store.uploads_settled().await {
+            eprintln!("{said}");
+            #[cfg(test)]
+            self.told.push(said);
+        }
     }
 
     /// [`Merger::drain`], waiting for a merge of old files as well.
@@ -1062,19 +1080,46 @@ mod tests {
 
     /// A table that is closed waits for the work on old files it has ended
     /// to say that it is done, [`END_WITHIN`] and no longer; and then for
-    /// the uploads nothing waits for, as long again at the most.
+    /// those of its own uploads that nothing waits for, as long again at
+    /// the most, and says how many it leaves. What another table of its
+    /// process is giving up, into a store that does not answer, it
+    /// neither waits for nor speaks of.
     #[tokio::test(start_paused = true)]
     async fn a_table_that_is_closed_waits_a_bounded_time_for_the_work_it_ends() {
+        use crate::sink::tests::Sent;
+        let near = |waited: Duration, bound: Duration| waited >= bound && waited < bound + Duration::from_secs(1);
+        let cfg = || MergeConfig { policy: Policy::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        // One table lets go of an upload, and its store answers nothing
+        // to the giving up: that upload is nobody's to wait for but the
+        // table's own, when it is closed.
+        let (silent, sent) = Sent::over(u64::MAX);
+        sent.silent.store(true, Relaxed);
+        let mut theirs = Table::open_or_create(silent.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
+        let mut their_merger = Merger::new(cfg(), silent.clone(), Shape::Otel, false, Arc::new(Metrics::default()), None);
+        let mut upload = crate::sink::Upload::begin(&silent, &silent.key("data/let-go.parquet"), 1024).await.unwrap();
+        upload.put(Bytes::from(vec![7u8; 1024]));
+        drop(upload);
+        // Another table of the process, with nothing under way and no
+        // upload of its own: its close takes no time and says nothing.
         let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///closed".to_string(), pointer: None, again: None };
         let mut table = Table::open_or_create(store.clone(), crate::iceberg::TableOptions::default()).await.unwrap();
-        let cfg = MergeConfig { policy: Policy::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
-        let mut merger = Merger::new(cfg, store, Shape::Otel, false, Arc::new(Metrics::default()), None);
-        // Work that never says it is done.
+        let mut merger = Merger::new(cfg(), store, Shape::Otel, false, Arc::new(Metrics::default()), None);
+        let began = tokio::time::Instant::now();
+        merger.close(&mut table).await;
+        assert_eq!((began.elapsed(), merger.told.len()), (Duration::ZERO, 0), "{:?}", merger.told);
+        // The table whose upload it is waits for it as long as a table
+        // may, and says that it leaves one.
+        let began = tokio::time::Instant::now();
+        their_merger.close(&mut theirs).await;
+        assert!(near(began.elapsed(), Duration::from_secs(20)), "{:?}", began.elapsed());
+        assert!(matches!(their_merger.told.as_slice(), [said] if said.starts_with("1 uploads of the table at memory:///sent/") && said.contains("still being ended or given up 20 s after it was closed") && !said.contains("left to the store")), "{:?}", their_merger.told);
+        // With work that never says it is done, the other table waits
+        // that work's bound, and no longer for an upload that is not its
+        // own.
         merger.under_way = 1;
         let began = tokio::time::Instant::now();
-        tokio::time::timeout(Duration::from_secs(3600), merger.end(&mut table)).await.expect("a table was not closed, for work that did not say it was done");
-        let waited = began.elapsed();
-        assert!(waited >= END_WITHIN && waited <= 2 * END_WITHIN + Duration::from_secs(1), "{waited:?}");
+        tokio::time::timeout(Duration::from_secs(3600), merger.close(&mut table)).await.expect("a table was not closed, for work that did not say it was done");
+        assert!(near(began.elapsed(), END_WITHIN) && merger.told.is_empty(), "{:?} {:?}", began.elapsed(), merger.told);
         merger.under_way = 0;
     }
 

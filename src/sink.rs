@@ -1000,10 +1000,34 @@ const UPLOADS_SETTLE: Duration = Duration::from_secs(20);
 /// ([`Upload::settled`]), [`UPLOADS_SETTLE`] at the most: for a process
 /// that is about to end. Its runtime takes those tasks with it, and what
 /// they had not ended or given up stays in the store as parts. One still
-/// under way when the wait runs out is said.
+/// under way when the wait runs out is said. Every table's: a server that
+/// closes one table of many waits for that table's alone
+/// ([`Store::uploads_settled`]).
 pub async fn uploads_settled() {
     if !Upload::settled(UPLOADS_SETTLE).await {
         eprintln!("uploads that were being ended or given up are left to the store: they had not ended after {} s", UPLOADS_SETTLE.as_secs());
+    }
+}
+
+impl Store {
+    /// Wait for this table's uploads that tasks of their own are ending or
+    /// giving up ([`Upload::settled_of`]), [`UPLOADS_SETTLE`] at the most:
+    /// for a table that is closed, in a process that may well go on. What
+    /// other tables are sending is not waited for, whoever waits for it
+    /// or nobody: a store that answers no giving up of one table's would
+    /// else hold the close of every other. A table with no such upload
+    /// waits for nothing. What there is to say where some had not ended:
+    /// they go on with the process, and it is a process's end that leaves
+    /// them to the store.
+    pub(crate) async fn uploads_settled(&self) -> Option<String> {
+        match Upload::settled_of(self, UPLOADS_SETTLE).await {
+            0 => None,
+            left => Some(format!(
+                "{left} uploads of the table at {} were still being ended or given up {} s after it was closed, and go on by themselves: what is left of them when the program ends stays in the store as parts, until a rule of the bucket clears them",
+                self.url,
+                UPLOADS_SETTLE.as_secs()
+            )),
+        }
     }
 }
 
@@ -1767,16 +1791,60 @@ impl Uploader {
 /// tasks have: for that a bucket wants its rule all the same.
 pub(crate) struct Upload {
     writer: Option<WriteMultipart>,
+    /// Its table's count of the uploads that nothing waits for.
+    of: Arc<Unwaited>,
 }
 
 /// The uploads that tasks of their own are ending or giving up with
 /// nothing waiting for them any more, and what is told when there are
-/// none. An upload whose sender still waits for its task is that sender's
-/// and none of these: a server of many tables has such uploads at any
-/// moment, and a table of it that is closed has nothing to wait for in
-/// them, and nothing to say of them.
+/// none: the whole process's, for a program that is about to end. An
+/// upload whose sender still waits for its task is that sender's and none
+/// of these: a server of many tables has such uploads at any moment.
 static SETTLING: AtomicUsize = AtomicUsize::new(0);
 static SETTLED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The same of one table's uploads by themselves, for a table that is
+/// closed in a process that goes on: another table's uploads are nothing
+/// for it to wait for, and nothing for it to speak of. One for a table's
+/// location, there for as long as an upload of that table holds it.
+struct Unwaited {
+    of: String,
+    settling: AtomicUsize,
+    settled: tokio::sync::Notify,
+}
+
+/// Those that uploads hold, by their tables' locations.
+static UNWAITED: Mutex<std::collections::BTreeMap<String, std::sync::Weak<Unwaited>>> = Mutex::new(std::collections::BTreeMap::new());
+
+impl Unwaited {
+    /// The one the uploads of `store`'s table share.
+    fn of(store: &Store) -> Arc<Unwaited> {
+        let mut all = UNWAITED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(held) = all.get(&store.url).and_then(std::sync::Weak::upgrade) {
+            return held;
+        }
+        let of = Arc::new(Unwaited { of: store.url.clone(), settling: AtomicUsize::new(0), settled: tokio::sync::Notify::new() });
+        all.insert(store.url.clone(), Arc::downgrade(&of));
+        of
+    }
+
+    /// The one they hold now, where any of them does.
+    fn held(store: &Store) -> Option<Arc<Unwaited>> {
+        let all = UNWAITED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        all.get(&store.url).and_then(std::sync::Weak::upgrade)
+    }
+}
+
+impl Drop for Unwaited {
+    /// Gone with the last upload that held it, unless an upload of the
+    /// same table has begun another since.
+    fn drop(&mut self) {
+        let mut all = UNWAITED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if all.get(&self.of).is_some_and(|held| held.strong_count() == 0) {
+            all.remove(&self.of);
+        }
+    }
+}
 
 /// Where a task that ends an upload or gives it up stands with what began
 /// it: waited for, let go of while it goes on, or ended.
@@ -1784,22 +1852,32 @@ const AWAITED: u8 = 0;
 const LET_GO: u8 = 1;
 const ENDED: u8 = 2;
 
+/// That, and the table whose upload it is.
+struct Stands {
+    stands: std::sync::atomic::AtomicU8,
+    of: Arc<Unwaited>,
+}
+
 /// Such a task's own hold of that, for as long as the task goes on.
-struct Going(Arc<std::sync::atomic::AtomicU8>);
+struct Going(Arc<Stands>);
 
 /// The hold of whatever waits for the task: its sender, or the task that
 /// began it. Let go of before the task has ended, as by a sender that is
 /// cancelled or has waited long enough, the task is one of [`SETTLING`]
-/// until it ends.
-struct Awaited(Arc<std::sync::atomic::AtomicU8>);
+/// and of its table's until it ends.
+struct Awaited(Arc<Stands>);
 
-/// The two holds of a task that is about to begin.
-fn apart() -> (Going, Awaited) {
-    let stands = Arc::new(std::sync::atomic::AtomicU8::new(AWAITED));
+/// The two holds of a task that is about to begin on an upload of `of`'s
+/// table.
+fn apart(of: &Arc<Unwaited>) -> (Going, Awaited) {
+    let stands = Arc::new(Stands { stands: std::sync::atomic::AtomicU8::new(AWAITED), of: of.clone() });
     (Going(stands.clone()), Awaited(stands))
 }
 
-fn settled_one() {
+fn settled_one(of: &Unwaited) {
+    if of.settling.fetch_sub(1, SeqCst) == 1 {
+        of.settled.notify_waiters();
+    }
     if SETTLING.fetch_sub(1, SeqCst) == 1 {
         SETTLED.notify_waiters();
     }
@@ -1807,24 +1885,44 @@ fn settled_one() {
 
 impl Drop for Awaited {
     fn drop(&mut self) {
-        if self.0.load(SeqCst) == ENDED {
+        if self.0.stands.load(SeqCst) == ENDED {
             return;
         }
         // Counted before it is marked: the task's end, where it comes
         // between the two, takes off what is already there.
         SETTLING.fetch_add(1, SeqCst);
-        if self.0.compare_exchange(AWAITED, LET_GO, SeqCst, SeqCst).is_err() {
-            settled_one();
+        self.0.of.settling.fetch_add(1, SeqCst);
+        if self.0.stands.compare_exchange(AWAITED, LET_GO, SeqCst, SeqCst).is_err() {
+            settled_one(&self.0.of);
         }
     }
 }
 
 impl Drop for Going {
     fn drop(&mut self) {
-        if self.0.swap(ENDED, SeqCst) == LET_GO {
-            settled_one();
+        if self.0.stands.swap(ENDED, SeqCst) == LET_GO {
+            settled_one(&self.0.of);
         }
     }
+}
+
+/// Wait, `within` at the most, until `settling` says none, of which
+/// `settled` tells: whether it does.
+async fn none_left(settling: &AtomicUsize, settled: &tokio::sync::Notify, within: Duration) -> bool {
+    let none = async {
+        loop {
+            // Listening before the look, so that the last one's end
+            // between the look and the wait is not missed.
+            let told = settled.notified();
+            tokio::pin!(told);
+            told.as_mut().enable();
+            if settling.load(SeqCst) == 0 {
+                return;
+            }
+            told.await;
+        }
+    };
+    tokio::time::timeout(within, none).await.is_ok()
 }
 
 /// Said when a store does not take an upload's cancelling.
@@ -1888,8 +1986,8 @@ async fn given_up(mut writer: WriteMultipart) {
 /// [`given_up`] by a task of its own, waited for [`SENDER_WAITS`] at the
 /// most. Past that, or where what waits is cancelled, the task goes on by
 /// itself and is one of those [`Upload::settled`] waits for.
-async fn given_up_apart(writer: WriteMultipart) {
-    let (going, awaited) = apart();
+async fn given_up_apart(writer: WriteMultipart, of: &Arc<Unwaited>) {
+    let (going, awaited) = apart(of);
     let given = tokio::spawn(async move {
         let _going = going;
         given_up(writer).await;
@@ -1902,7 +2000,7 @@ impl Upload {
     /// Begin sending the object `key` in parts of `part_bytes`.
     pub(crate) async fn begin(store: &Store, key: &StorePath, part_bytes: usize) -> Result<Upload> {
         let upload = store.store.put_multipart(key).await?;
-        Ok(Upload { writer: Some(WriteMultipart::new_with_chunk_size(upload, part_bytes)) })
+        Ok(Upload { writer: Some(WriteMultipart::new_with_chunk_size(upload, part_bytes)), of: Unwaited::of(store) })
     }
 
     /// Wait until fewer than `uploads` parts are on their way. A part that
@@ -1947,14 +2045,15 @@ impl Upload {
     /// object or nothing, and not parts.
     pub(crate) async fn finish(mut self) -> Result<()> {
         let Some(mut writer) = self.writer.take() else { bail!("the upload was given up") };
-        let (going, awaited) = apart();
+        let of = self.of.clone();
+        let (going, awaited) = apart(&of);
         let ended = tokio::spawn(async move {
             let _going = going;
             // The wait ends at the first part that failed, with the rest
             // still on their way.
             match writer.wait_for_capacity(0).await {
                 Err(failed) => {
-                    given_up_apart(writer).await;
+                    given_up_apart(writer, &of).await;
                     Err(failed)
                 }
                 Ok(()) => writer.finish().await.map(|_| ()),
@@ -1979,31 +2078,28 @@ impl Upload {
     /// itself, still one of those [`Upload::settled`] waits for.
     async fn give_up(&mut self) {
         if let Some(writer) = self.writer.take() {
-            given_up_apart(writer).await;
+            given_up_apart(writer, &self.of).await;
         }
     }
 
     /// Wait, `within` at the most, until no upload is being ended or given
     /// up by a task that nothing waits for any more: whether there is
-    /// none. What a process does before it ends, and a table that is
-    /// closed, so that they leave no parts behind. An upload whose sender
-    /// waits for it is not waited for here, whatever the store takes over
-    /// it: it is its sender's.
+    /// none. What a process does before it ends, so that it leaves no
+    /// parts behind. An upload whose sender waits for it is not waited for
+    /// here, whatever the store takes over it: it is its sender's.
     pub(crate) async fn settled(within: Duration) -> bool {
-        let none = async {
-            loop {
-                // Listening before the look, so that the last one's end
-                // between the look and the wait is not missed.
-                let told = SETTLED.notified();
-                tokio::pin!(told);
-                told.as_mut().enable();
-                if SETTLING.load(SeqCst) == 0 {
-                    return;
-                }
-                told.await;
-            }
-        };
-        tokio::time::timeout(within, none).await.is_ok()
+        none_left(&SETTLING, &SETTLED, within).await
+    }
+
+    /// The same of the uploads of `store`'s table by themselves: how many
+    /// of them are still being ended or given up, with nothing waiting
+    /// for them, after `within`. What a table that is closed waits for.
+    pub(crate) async fn settled_of(store: &Store, within: Duration) -> usize {
+        let Some(of) = Unwaited::held(store) else { return 0 };
+        if none_left(&of.settling, &of.settled, within).await {
+            return 0;
+        }
+        of.settling.load(SeqCst)
     }
 }
 
@@ -2014,7 +2110,7 @@ impl Drop for Upload {
         let Some(writer) = self.writer.take() else { return };
         let Ok(runtime) = Handle::try_current() else { return };
         // Nothing waits for it, from the first.
-        let (going, awaited) = apart();
+        let (going, awaited) = apart(&self.of);
         drop(awaited);
         runtime.spawn(async move {
             let _going = going;
@@ -2224,7 +2320,7 @@ impl Pace {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A store that counts the uploads in parts begun in it, ended and
@@ -2232,7 +2328,7 @@ mod tests {
     /// `fails_from` on, and holds the ending of an upload while `held`
     /// says so.
     #[derive(Debug)]
-    struct Sent {
+    pub(crate) struct Sent {
         inner: Arc<dyn ObjectStore>,
         fails_from: u64,
         begun: Arc<AtomicU64>,
@@ -2246,7 +2342,7 @@ mod tests {
         late: Arc<AtomicU64>,
         /// While this says so the store never answers a giving up, and how
         /// many of those have been let go of unanswered.
-        silent: Arc<std::sync::atomic::AtomicBool>,
+        pub(crate) silent: Arc<std::sync::atomic::AtomicBool>,
         unanswered: Arc<AtomicU64>,
         /// An object that is refused whenever it is put whole, as a
         /// request the store calls wrong, and how often it has been.
@@ -2259,9 +2355,11 @@ mod tests {
     }
 
     impl Sent {
-        fn over(fails_from: u64) -> (Store, Arc<Sent>) {
+        pub(crate) fn over(fails_from: u64) -> (Store, Arc<Sent>) {
             let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), slow_ms: Default::default(), late: Default::default(), silent: Default::default(), unanswered: Default::default(), wrong: Default::default(), wronged: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0), refusing: Default::default(), refused: Default::default() });
-            (Store { store: sent.clone(), prefix: String::new(), url: "memory:///sent".into(), pointer: None, again: None }, sent)
+            // Each a table of its own, as far as its uploads are counted.
+            static MADE: AtomicU64 = AtomicU64::new(0);
+            (Store { store: sent.clone(), prefix: String::new(), url: format!("memory:///sent/{}", MADE.fetch_add(1, Relaxed)), pointer: None, again: None }, sent)
         }
 
         /// The uploads begun, ended and given up.

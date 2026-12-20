@@ -996,7 +996,14 @@ upload could not be given up. A merge of old files that is under way
 when its server or compactor is told to stop is not waited for: it is ended
 where it is. The program waits up to 20 s for such merges to end, puts one
 that had just ended in the table, which takes what a commit takes, and then
-waits up to 20 s more for what they were sending to be given up. A command
+waits up to 20 s more for what they were sending to be given up. A server
+does both for each table as it closes it, and a compactor waits for the
+uploads once, as it ends. A table that a server closes while it goes on, as
+it does one that has been idle, waits for its own uploads that nothing
+waits for any more and for no other table's: where it has none it waits
+for nothing, and where the 20 s were not enough its line in the log says
+how many it leaves to go on by themselves. Only a program that ends says
+that uploads are left to the store. A command
 that ends by itself (`siglake merge`, `siglake pack`) waits those 20 s as
 well, whether it failed or not: `siglake merge` works on several groups of
 commits at once and lets go of the others at the first that fails. A file a
