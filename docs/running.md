@@ -985,7 +985,14 @@ store's answer together, 10 s at the most, and then goes on: a file of rows
 is sent again, a merge has failed. The giving up goes on by itself for as
 long as the store's client allows a request (two minutes, and two more of
 trying again), and the log says so where the store would not take it or
-answered nothing for five minutes. A merge of old files that is under way
+answered nothing for five minutes. One failure is not held to those 10 s.
+The last part of an upload, where it is short of a whole part, is sent as
+the upload is ended, and where that part or the ending fails the store's
+client gives the upload up itself: whatever was sending it waits for the
+store's answer to that for as long as the client allows a request, and
+where the store does not take the giving up either, it is told that
+refusal in place of the failure, and no line of the log says that the
+upload could not be given up. A merge of old files that is under way
 when its server or compactor is told to stop is not waited for: it is ended
 where it is. The program waits up to 20 s for such merges to end, puts one
 that had just ended in the table, which takes what a commit takes, and then

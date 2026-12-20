@@ -143,16 +143,21 @@
   let go of that upload as it was, and began another. A merge of old files
   under way when its server or its compactor was told to stop was left with
   its process. And whatever was cancelled in the middle of sending left its
-  upload where it stood. Now each is given up: at the failure of a part
-  (the last part, where it is short, is sent as the upload is ended, and
-  there the store's client gives the upload up itself), and by a task of
-  its own when what was sending it is let go of. The
+  upload where it stood. Now each is given up: at the failure of a part,
+  and by a task of its own when what was sending it is let go of. The
   parts of it that are on their way are let arrive first, for 10 s at the
   most: S3 keeps a part that reaches it after its upload was given up, and
   the upload with it. What was sending it waits for the giving up 10 s at
   the most, its parts and the store's answer together, and goes on; the
-  giving up goes on by itself. A server or compactor that stops ends its
-  merges of old files where they are: it waits up to 20 s for them to end,
+  giving up goes on by itself. One failure is not held to those 10 s: the
+  last part of an upload, where it is short of a whole part, is sent as
+  the upload is ended, and where that part or the ending fails the
+  store's client gives the upload up itself. What was sending it then
+  waits for the store's answer for as long as the client allows a
+  request, and where the store does not take the giving up either, it is
+  told that refusal in place of the failure. A server or compactor that
+  stops ends its merges of old files where they are: it waits up to 20 s
+  for them to end,
   and then up to 20 s for what they were sending to be given up; an upload
   whose sender goes while it is being ended is ended by itself. A command
   that ends by itself waits those 20 s too, failed or not: `siglake merge`

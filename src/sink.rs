@@ -1740,7 +1740,11 @@ impl Uploader {
 /// given up, however that comes about:
 ///
 /// - a part fails ([`Upload::room`], [`Upload::finish`]): given up, and
-///   its sender hears of the failure once it is, or [`SENDER_WAITS`] on;
+///   its sender hears of the failure once it is, or [`SENDER_WAITS`] on.
+///   Not so the last part where it is short of a whole one, and the
+///   ending itself: the store's client sends that part as it ends the
+///   upload, gives the upload up itself when either fails, and has the
+///   sender wait for the store's answer to that ([`Upload::finish`]);
 /// - its sender gives it up ([`Upload::abort`]);
 /// - it is let go of unended, as by a task that is cancelled or a merge
 ///   that a stopping server ends where it is: a task of its own gives it
@@ -1921,25 +1925,39 @@ impl Upload {
     }
 
     /// End the upload: the object is in the store when this says so. The
-    /// parts on their way arrive first, and where one of them failed the
-    /// upload is given up then, its sender told once it is or
-    /// [`SENDER_WAITS`] on; where the last part or the ending fails the
-    /// client gives the upload up itself, with nothing else on its way,
-    /// and the sender is told when the store has answered that, which the
-    /// client allows what it allows a request. On a task of its own, so
-    /// that a sender cancelled here leaves an object or nothing, and not
-    /// parts.
+    /// parts on their way arrive first. At the first of them that fails
+    /// the upload is given up as at any part that fails
+    /// ([`given_up_apart`]): the rest are let arrive for [`PARTS_WITHIN`]
+    /// and no longer, and the sender is told once the upload is given up
+    /// or [`SENDER_WAITS`] on. An upload of no more parts than go at once
+    /// is wholly on its way by now, so this is where a failed part of it
+    /// is found, and a store that answers nothing for its other parts
+    /// would else hold the sender for as long as its client allows them.
+    ///
+    /// Where the last part, short of a whole one, or the ending itself
+    /// fails, the client gives the upload up itself, with nothing else on
+    /// its way. The sender is told when the store has answered that,
+    /// which the client allows what it allows a request; and where the
+    /// store does not take the giving up either, the sender is told that
+    /// refusal in place of the failure, and nothing else says that the
+    /// upload could not be given up. Held to the sender's bound it would
+    /// be by parts sent by code of our own, which this is not.
+    ///
+    /// On a task of its own, so that a sender cancelled here leaves an
+    /// object or nothing, and not parts.
     pub(crate) async fn finish(mut self) -> Result<()> {
         let Some(mut writer) = self.writer.take() else { bail!("the upload was given up") };
         let (going, awaited) = apart();
         let ended = tokio::spawn(async move {
             let _going = going;
-            match arrived(&mut writer).await {
-                Some(failed) => {
+            // The wait ends at the first part that failed, with the rest
+            // still on their way.
+            match writer.wait_for_capacity(0).await {
+                Err(failed) => {
                     given_up_apart(writer).await;
                     Err(failed)
                 }
-                None => writer.finish().await.map(|_| ()),
+                Ok(()) => writer.finish().await.map(|_| ()),
             }
         });
         // This sender's while it waits here, and nobody else's to wait for.
@@ -2736,6 +2754,21 @@ mod tests {
             assert_eq!((sent.counted(), sent.unanswered.load(Relaxed)), ((1, 0, 0), 0));
             tokio::time::sleep(ANSWER_WITHIN).await;
             assert_eq!(sent.unanswered.load(Relaxed), 1);
+
+            // Found so with the other two parts still on their way, in a
+            // store that never takes them: the giving up begins at the
+            // failure, waits for those parts their bound and no longer,
+            // and the sender has its error then; or after its own bound,
+            // where the store answers nothing to the giving up either.
+            for (silent, bound) in [(false, PARTS_WITHIN), (true, SENDER_WAITS)] {
+                let (store, sent) = Sent::over(3);
+                sent.slow_ms.store(3_600_000, Relaxed);
+                sent.silent.store(silent, Relaxed);
+                let began = tokio::time::Instant::now();
+                put_multipart(&store, &store.key("refused at its end"), bytes.slice(..3 * 1024), 1024, 8).await.unwrap_err();
+                assert!(near(began.elapsed(), bound), "the sender waited {:?} at the end of an upload with parts on their way", began.elapsed());
+                assert_eq!(sent.counted(), (1, 0, u64::from(!silent)));
+            }
 
             // In turns, the store pushing back: the upload behind such a
             // sender is held for that sender's bound and no longer.
