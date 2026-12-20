@@ -307,19 +307,31 @@ fn going(of: &Mutex<Going>) -> std::sync::MutexGuard<'_, Going> {
 /// and would hold its way out for as long as its connection stays. That is
 /// seen to by a task of its own ([`untaken`]), as a reply sent in parts is
 /// watched.
+///
+/// One piece is handed over in a turn of the connection's task, and the
+/// next in its next turn. All of an answer is here at once, and a
+/// connection that can send takes all it is given before it gives its
+/// thread up: left to, it sent a whole answer in one turn, half a
+/// thousandth of a second for one of the most bytes a call may ask, and
+/// with many such answers going the threads that take requests looked
+/// for requests that had come only between such turns, so that one waited
+/// 11 ms to be taken where it waits a fifth of one (measured, 64 askers).
+/// A reply sent in parts as its rows are read gives way so by itself.
 struct OnItsWay {
     going: Arc<Mutex<Going>>,
     /// The connection the reply is on, where it counts its untaken replies.
     on: Option<Closing>,
     watch: Option<tokio::task::JoinHandle<()>>,
     ended: bool,
+    /// A piece has been handed over in this turn.
+    gave: bool,
 }
 
 impl hyper::body::Body for OnItsWay {
     type Data = Bytes;
     type Error = Cut;
 
-    fn poll_frame(mut self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Bytes>, Cut>>> {
+    fn poll_frame(mut self: Pin<&mut Self>, turn: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Bytes>, Cut>>> {
         use std::task::Poll;
         let this = &mut *self;
         if this.ended {
@@ -332,12 +344,20 @@ impl hyper::body::Body for OnItsWay {
             this.ended = true;
             return Poll::Ready(Some(Err(Cut)));
         }
+        if std::mem::take(&mut this.gave) {
+            // The next piece in the task's next turn, which it asks for
+            // itself: after whatever else waits for the thread.
+            turn.waker().wake_by_ref();
+            return Poll::Pending;
+        }
         let piece = going.rest.len().min(PIECE);
         let piece = going.rest.split_to(piece);
         going.handed += 1;
         if going.rest.is_empty() {
             going.ways.clear();
             this.ended = true;
+        } else {
+            this.gave = true;
         }
         Poll::Ready(Some(Ok(Frame::data(piece))))
     }
@@ -421,7 +441,7 @@ fn said(status: StatusCode, body: String, ways: Vec<OwnedSemaphorePermit>, asker
     let asker = asker.filter(|_| watched);
     let watch = asker.map(|asker| tokio::spawn(untaken(going.clone(), asker.closing.clone(), asker.takes_within)));
     let on = asker.and_then(|asker| asker.closing.as_ref().map(|(closing, _)| closing.clone()));
-    Response::builder().status(status).header("content-type", "application/json").body(OnItsWay { going, on, watch, ended: false }.boxed_unsync()).expect("a response")
+    Response::builder().status(status).header("content-type", "application/json").body(OnItsWay { going, on, watch, ended: false, gave: false }.boxed_unsync()).expect("a response")
 }
 
 /// A reply with nothing to say: a notification was taken.
@@ -1849,6 +1869,35 @@ mod tests {
         // Each was a question, and ended as one whose asker went does.
         assert!(says(at, "siglake_query_questions 2") && says(at, "siglake_query_questions_failed 2") && says(at, "siglake_query_mcp_answers_on_their_way 0"), "{}", over_the_wire(at, get("/metrics")));
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_handed_over_a_piece_in_a_turn_of_its_connections_task() {
+        use hyper::body::Body as _;
+        struct Woken(AtomicU64);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let woken = Arc::new(Woken(AtomicU64::new(0)));
+        let waker = std::task::Waker::from(woken.clone());
+        let mut turn = std::task::Context::from_waker(&waker);
+        let mut body = said(StatusCode::OK, "x".repeat(2 * PIECE + 1), Vec::new(), None).into_body();
+        let mut asked = |turn: &mut std::task::Context<'_>| match Pin::new(&mut body).poll_frame(turn) {
+            std::task::Poll::Ready(Some(Ok(piece))) => Some(piece.into_data().unwrap_or_default().len()),
+            std::task::Poll::Ready(other) => panic!("the answer ended early: cut {}", other.is_some()),
+            std::task::Poll::Pending => None,
+        };
+        // A piece, and then no more in the same turn: the task has asked for another turn, after whatever else waits for its thread.
+        assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (Some(PIECE), 0));
+        assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (None, 1));
+        assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (Some(PIECE), 1));
+        assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (None, 2));
+        // The last piece ends the answer, and no turn is waited for after it.
+        assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (Some(1), 2));
+        assert!(matches!(Pin::new(&mut body).poll_frame(&mut turn), std::task::Poll::Ready(None)));
+        assert_eq!(woken.0.load(Relaxed), 2);
     }
 
     #[test]
