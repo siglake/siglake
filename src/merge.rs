@@ -7326,8 +7326,10 @@ mod tests {
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let mut merger = Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
         // As a compactor has them: as many merges of old files at once as
-        // it is told, whatever the processors are doing.
+        // it is told, whatever the processors are doing. And as one that
+        // keeps the table, which alone plans it and owes what fails.
         merger.take(crate::merger::Scope::All, 1 << 40);
+        merger.keeps(true);
         merger.plan(&mut table).await;
         assert_eq!(count(&metrics.old_merges_in_flight), 2);
         other.refresh().await.unwrap();

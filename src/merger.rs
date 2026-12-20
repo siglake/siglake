@@ -337,6 +337,17 @@ fn said_of(tried: &Tried, did: &str, failed: &Failed, wait: Duration, err: &anyh
     format!("{what} {did}, {times}, and is tried again in {wait:.1} s; the table's other merges go on ({of}): {err:#}")
 }
 
+/// The line of the log for a merge that failed after its merger had
+/// stopped keeping the table, where the merger plans no commits of its
+/// own: nothing here tries it again.
+fn said_of_the_keepers(tried: &Tried, did: &str, err: &anyhow::Error) -> String {
+    let Tried { what, manifests, files, rows, first } = tried;
+    format!(
+        "{what} {did} after this compactor had stopped keeping the table: it is the keeper's to make now, and is not tried again here ({files} files of {} commits, {rows} rows, the first {first}): {err:#}",
+        manifests.len()
+    )
+}
+
 impl Merger {
     pub(crate) fn new(mut cfg: MergeConfig, store: Store, shape: Shape, column_stats: bool, metrics: Arc<Metrics>, writer: Option<String>) -> Merger {
         // Late rows are folded where there is the means to write them
@@ -381,13 +392,16 @@ impl Merger {
     /// nor forgotten, as a plan forgets it, and one told to stop when it
     /// has nothing to do would never stop. So it owes nothing from here
     /// on: those merges are the keeper's to make, which plans the table
-    /// for itself. A server goes on planning its own commits whoever
-    /// keeps the table, and its plans forget what they no longer take.
+    /// for itself. That is so of a merge it has under way as well, which
+    /// it began while it kept the table: put in the table if it goes
+    /// through, and remembered by nobody here if it fails
+    /// ([`Merger::fail`]). A server goes on planning its own commits
+    /// whoever keeps the table, and its plans forget what they no longer
+    /// take.
     pub(crate) fn keeps(&mut self, keeps: bool) {
         self.keeps = keeps;
-        if !keeps && self.scope != Scope::Own && !self.after.is_empty() {
-            let busy = &self.busy;
-            self.after.retain(|path, _| busy.contains(path));
+        if !self.owes() && !self.after.is_empty() {
+            self.after.clear();
             self.gauges();
         }
     }
@@ -493,13 +507,28 @@ impl Merger {
         let wait = wait_after(failures);
         self.failed += 1;
         let failed = Failed { merge: self.failed, failures, alike, way, not_before: Instant::now() + wait, what: tried.what, first: tried.first.clone() };
-        let said = said_of(tried, did, &failed, wait, err);
+        // A merge begun while this merger kept the table may fail after
+        // it has stopped keeping it. Where the merger plans no commits of
+        // its own that merge is the keeper's to make from then on, as
+        // every other of the table is: it is not tried again here, and is
+        // owed by nobody here ([`Merger::keeps`]).
+        let owed = self.owes();
+        let said = if owed { said_of(tried, did, &failed, wait, err) } else { said_of_the_keepers(tried, did, err) };
         eprintln!("{said}");
         #[cfg(test)]
         self.told.push(said);
-        for path in &tried.manifests {
-            self.after.insert(path.clone(), failed.clone());
+        if owed {
+            for path in &tried.manifests {
+                self.after.insert(path.clone(), failed.clone());
+            }
         }
+    }
+
+    /// Whether a merge of this merger's that fails is its own to make
+    /// again: where it keeps the table, and where the commits it merges
+    /// are its own whoever keeps the table.
+    fn owes(&self) -> bool {
+        self.keeps || self.scope == Scope::Own
     }
 
     /// The commits no merge may take now: those a merge is reading, and
@@ -1197,6 +1226,40 @@ mod tests {
             assert_eq!((merger.owed().len(), merger.failing().len()), (owed, owed), "{whose}");
             if scope != Scope::Own {
                 assert_eq!((merger.waits(), metrics.merges_waiting_after_failure.load(Relaxed)), (Duration::ZERO, 0), "{whose}");
+            }
+            // And a merge that is under way when it stops keeping the
+            // table, and fails only after: begun while the table was its
+            // own to keep, twice here, the second time as one that had
+            // failed before.
+            for again in 0..2u32 {
+                merger.keeps(true);
+                tokio::time::sleep(merger.waits() + Duration::from_millis(5)).await;
+                merger.plan(&mut table).await;
+                assert!(!merger.idle(), "{whose}: no merge was begun");
+                if again == 1 && scope != Scope::Own {
+                    // Failed while it kept the table, and so owed; and
+                    // then made again.
+                    merger.drain_all(&mut table).await;
+                    assert_eq!(merger.failing(), vec![(1, 1)], "{whose}");
+                    tokio::time::sleep(merger.waits() + Duration::from_millis(5)).await;
+                    merger.plan(&mut table).await;
+                    assert!(!merger.idle(), "{whose}: the merge was not begun again");
+                }
+                merger.keeps(false);
+                if scope != Scope::Own {
+                    assert!(merger.owed().is_empty(), "{whose}: it owes a merge the moment it does not keep the table");
+                }
+                merger.drain_all(&mut table).await;
+                let said = merger.told.last().unwrap();
+                if scope == Scope::Own {
+                    // The server's own, as it was: the same merge, and
+                    // counted on.
+                    assert_eq!(merger.failing(), vec![(again + 2, again + 2)], "{whose}");
+                    assert!(said.contains("is tried again in"), "{said}");
+                } else {
+                    assert_eq!((merger.owed().len(), merger.failing().len(), merger.waits(), metrics.merges_waiting_after_failure.load(Relaxed)), (0, 0, Duration::ZERO, 0), "{whose}");
+                    assert!(said.contains("after this compactor had stopped keeping the table") && said.contains("the keeper's to make now") && !said.contains("tried again in"), "{said}");
+                }
             }
         }
     }
