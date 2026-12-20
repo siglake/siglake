@@ -1457,10 +1457,14 @@ mod tests {
 
     /// The command waits, before it ends, for the uploads of its process
     /// that nothing waits for any more, as each command does. Here it is
-    /// an upload let go of just before, with a part on its way that never
-    /// lands: it is given up a second on, when the wait for its parts has
-    /// run out, and has been by the time the command is over.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// an upload let go of before the command begins, with a part on its
+    /// way that never lands: it is given up when the wait for its parts
+    /// has run out, by a clock that stands still while anything is at
+    /// work. The command's own work takes none of that clock's time, and
+    /// that is asked first, with the upload let go of already: so a
+    /// command after which the upload has been given up has waited for
+    /// it, on however slow a machine.
+    #[tokio::test(start_paused = true)]
     async fn a_pack_command_that_ends_waits_for_the_uploads_nothing_waits_for() {
         use clap::Parser;
         use std::sync::atomic::Ordering::Relaxed;
@@ -1470,21 +1474,25 @@ mod tests {
             #[command(flatten)]
             args: PackArgs,
         }
-        let dir = std::env::temp_dir().join(format!("siglake-pack-ends-{}", uuid::Uuid::now_v7().simple()));
-        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let store = Store { store: std::sync::Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///pack-ends".to_string(), pointer: None, again: None };
         Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
         let (slow, sent) = crate::sink::tests::Sent::over(u64::MAX);
         sent.slow_ms.store(3_600_000, Relaxed);
         let mut upload = crate::sink::Upload::begin(&slow, &slow.key("index/let-go.ktp"), 1024).await.unwrap();
         upload.put(Bytes::from(vec![7u8; 1024]));
         drop(upload);
-        let args = Cli::parse_from(["pack", "--table", &format!("file://{}", dir.display())]).args;
-        // A table with no file gets no pack, and the command fails: it
-        // waits all the same.
+        // The store is given, and the table's name is for the report.
+        let args = Cli::parse_from(["pack", "--table", "file:///nowhere/pack-ends"]).args;
+        // A table with no file gets no pack, and the command's work fails.
+        // By itself it is over before the upload is given up.
+        let failed = pack_table(store.clone(), &args).await.unwrap_err();
+        assert!(format!("{failed:#}").contains("no file of"), "{failed:#}");
+        assert_eq!(sent.counted(), (1, 0, 0), "the command's own work took time by a clock that stands still");
+        // The command is that work again, and then the wait, failed or
+        // not.
         let failed = pack_command(store, &args).await.unwrap_err();
         assert!(format!("{failed:#}").contains("no file of"), "{failed:#}");
         assert_eq!(sent.counted(), (1, 0, 1), "the command was over before an upload of its process had been given up");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A table of fewer files than a reader would go to a pack for gets

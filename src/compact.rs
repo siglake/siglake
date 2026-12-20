@@ -1076,26 +1076,31 @@ mod tests {
     /// nothing waits for any more, as each command does before its process
     /// ends: its own merges of old files are ended where they are as it
     /// stops, and what they were sending is given up by tasks begun only
-    /// then. Here it is an upload let go of just before the compactor
-    /// begins, with a part on its way that never lands: it is given up a
-    /// second on, when the wait for its parts has run out, and has been
-    /// by the time the compactor is over.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// then. Here it is an upload let go of before the compactor begins,
+    /// with a part on its way that never lands: it is given up when the
+    /// wait for its parts has run out, by a clock that stands still while
+    /// anything is at work. The compactor's own work takes none of that
+    /// clock's time, and that is asked first, with the upload let go of
+    /// already: so a command after which the upload has been given up has
+    /// waited for it, on however slow a machine.
+    #[tokio::test(start_paused = true)]
     async fn a_compactor_that_ends_waits_for_the_uploads_nothing_waits_for() {
-        let dir = std::env::temp_dir().join(format!("siglake-compact-ends-{}", uuid::Uuid::now_v7().simple()));
-        let location = format!("file://{}", dir.display());
-        let spec: SinkSpec = location.parse().unwrap();
-        let store = Store::open(&spec, "us-west-2").unwrap().unwrap();
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///compact-ends".to_string(), pointer: None, again: None };
         Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
         let (slow, sent) = crate::sink::tests::Sent::over(u64::MAX);
         sent.slow_ms.store(3_600_000, Relaxed);
         let mut upload = crate::sink::Upload::begin(&slow, &slow.key("data/let-go.parquet"), 1024).await.unwrap();
         upload.put(Bytes::from(vec![7u8; 1024]));
         drop(upload);
-        let args = Cli::parse_from(["x", "--table", &location, "--name", "c1", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"]).args;
+        // The store is given, and the table's name is for the report.
+        let args = Cli::parse_from(["x", "--table", "file:///nowhere/compact-ends", "--name", "c1", "--look-secs", "0.02", "--until-idle-secs", "0", "--upkeep=false"]).args;
+        // The compactor's work by itself: over before the upload is given
+        // up.
+        compact(store.clone(), &args, Arc::new(Metrics::default())).await.unwrap();
+        assert_eq!(sent.counted(), (1, 0, 0), "the compactor's own work took time by a clock that stands still");
+        // The command is that work again, and then the wait.
         compact_command(Some(store), &args, Arc::new(Metrics::default())).await.unwrap();
         assert_eq!(sent.counted(), (1, 0, 1), "the compactor was over before an upload of its process had been given up");
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A compactor started on a table nobody writes to, with nothing due,
