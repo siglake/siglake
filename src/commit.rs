@@ -130,7 +130,7 @@ pub fn next_pace(pace: Duration, interval: Duration, lost: u64) -> Duration {
 }
 
 pub struct CommitterHandle {
-    task: JoinHandle<Result<()>>,
+    task: JoinHandle<Result<bool>>,
     /// What the table said of this server's write-ahead log as the
     /// committer opened it ([`crate::wal::record`]).
     logged: Option<String>,
@@ -144,7 +144,11 @@ impl CommitterHandle {
     }
 
     /// Wait for the committer to drain its input and make its last commit.
-    pub async fn join(self) -> Result<()> {
+    /// Says whether its merger then waited, as it closed the table, for
+    /// the table's uploads that nothing waits for any more
+    /// ([`Merger::close`]): a server that merges has one, and a server
+    /// that does not has nothing that waited.
+    pub async fn join(self) -> Result<bool> {
         self.task.await?
     }
 }
@@ -542,10 +546,12 @@ pub fn spawn_committer(
         // that still waits for its place has stored nothing, and is left.
         // Work on old files is ended where it is, and what it was sending
         // given up in the store.
+        let mut waited = false;
         if let (Some(merger), Some(table)) = (merger.as_mut(), table.as_mut()) {
             merger.leave();
             merger.drain(table).await;
             merger.close(table).await;
+            waited = true;
         }
         // A look over the store that is under way ends before the server does.
         if let Some(look) = upkeep {
@@ -566,7 +572,7 @@ pub fn spawn_committer(
                 Err(err) => eprintln!("the file list under its fixed name was not checked: {err:#}"),
             }
         }
-        Ok(())
+        Ok(waited)
     });
     Ok(CommitterHandle { task, logged })
 }

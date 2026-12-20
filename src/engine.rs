@@ -662,21 +662,112 @@ impl Engine {
         // in-flight uploads finish, which ends the committer's input.
         self.pipeline.shutdown();
         let (store, committer) = (self.store, self.committer);
-        let done = self.io.runtime().block_on(async {
-            let done = committer.join().await;
-            // The names this table's commits write again, where a write of
-            // one was put off: this table's, and not every table's of a
-            // server that closes one of many and goes on.
-            if let Some(store) = &store {
-                store.rewrites_settled().await;
-            }
-            done
-        });
+        let (done, left) = self.io.runtime().block_on(closed(store.as_ref(), committer));
+        if let Some(left) = left {
+            eprintln!("{left}");
+        }
         // Every merge has ended by now.
         if let Some(merge_rt) = self.merge_rt {
             merge_rt.end();
         }
         self.io.end();
         done
+    }
+}
+
+/// What the close of a table waits for once its workers have flushed. The
+/// committer drains its input and makes its last commit. Then the names
+/// this table's commits write again, where a write of one was put off;
+/// and the uploads of this table that nothing waits for any more, 20 s at
+/// the most ([`Store::uploads_settled`]). A file of rows a part of which
+/// failed is given up by a task of its own, and what was sending it went
+/// on after its 10 s: a server that stopped under that task left the
+/// parts in the store. Both waits are for this table's, and not for every
+/// table's of a server that closes one of many and goes on.
+///
+/// A server that merges has waited for those uploads already, as its
+/// merger closed the table, and has said then what it left
+/// ([`CommitterHandle::join`]): they are waited for once and spoken of
+/// once. Returns how the committer ended, and what there is to say of
+/// uploads left.
+async fn closed(store: Option<&Store>, committer: CommitterHandle) -> (Result<()>, Option<String>) {
+    let done = committer.join().await;
+    let mut left = None;
+    if let Some(store) = store {
+        store.rewrites_settled().await;
+        if !matches!(done, Ok(true)) {
+            left = store.uploads_settled().await;
+        }
+    }
+    (done.map(|_| ()), left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// A table that a server closes waits for its own uploads that nothing
+    /// waits for any more, whether the server merges or not: once, 20 s at
+    /// the most, and it says how many it leaves. Here an upload of the
+    /// table is let go of with a part on its way, into a store that
+    /// answers nothing to the giving up, and the table is closed as a
+    /// server closes it, by a clock that stands still while anything is at
+    /// work. A table with no such upload waits for nothing.
+    #[test]
+    fn a_table_that_a_server_closes_waits_for_its_uploads_whether_the_server_merges_or_not() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        let twenty = Duration::from_secs(20);
+        let near = |waited: Duration, bound: Duration| waited >= bound && waited < bound + Duration::from_secs(1);
+        // Whether the server merges, whether an upload of the table is
+        // let go of, how long the close then takes, and whether what it
+        // leaves is the close's to say: a merger has said it itself.
+        for (merges, lets_go, takes, says) in [(false, false, Duration::ZERO, false), (false, true, twenty, true), (true, true, twenty, false), (true, false, Duration::ZERO, false)] {
+            let (store, sent) = crate::sink::tests::Sent::over(u64::MAX);
+            sent.silent.store(true, Relaxed);
+            sent.slow_ms.store(3_600_000, Relaxed);
+            let merge = merges.then(|| MergeConfig { policy: Policy::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: runtime.handle().clone(), fold: None });
+            let cfg = CommitConfig {
+                interval: Duration::from_secs(5),
+                catalog: true,
+                sorted: true,
+                shape: Shape::Otel,
+                partition: Partition::None,
+                column_stats: false,
+                aggregates: false,
+                positions: false,
+                fields: false,
+                minutes: false,
+                attributes: Default::default(),
+                index: None,
+                merge,
+                upkeep: None,
+                compactor: false,
+                writer: None,
+                log: None,
+                merge_places: None,
+            };
+            let (files, input) = flume::unbounded();
+            let committer = spawn_committer(runtime.handle(), cfg, Some(store.clone()), input, Arc::new(Metrics::default())).unwrap();
+            let (took, (done, left)) = runtime.block_on(async {
+                if lets_go {
+                    let mut upload = crate::sink::Upload::begin(&store, &store.key("data/let-go.parquet"), 1024).await.unwrap();
+                    upload.put(bytes::Bytes::from(vec![7u8; 1024]));
+                    drop(upload);
+                }
+                // The server's workers have flushed, and the committer's
+                // input ends.
+                drop(files);
+                let began = tokio::time::Instant::now();
+                let ended = closed(Some(&store), committer).await;
+                (began.elapsed(), ended)
+            });
+            done.unwrap();
+            assert!(near(took, takes), "merges {merges}, lets go {lets_go}: {took:?}, {left:?}");
+            assert_eq!(left.is_some(), says, "merges {merges}, lets go {lets_go}: {left:?}");
+            if let Some(left) = left {
+                assert!(left.starts_with("1 uploads of the table at memory:///sent/") && left.contains("still being ended or given up 20 s after it was closed") && !left.contains("left to the store"), "{left}");
+            }
+        }
     }
 }
