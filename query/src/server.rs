@@ -151,17 +151,23 @@ pub struct Served {
     nanos: AtomicU64,
     /// Those that took no longer than each of [`WITHIN_SECS`].
     within: [AtomicU64; WITHIN_SECS.len()],
-    /// The questions under way that read each workspace's tables, and
-    /// those told to come back for it: of every workspace that was ever
-    /// held to so many at once ([`Served::place`]).
-    placed: Mutex<std::collections::BTreeMap<String, Placed>>,
+    /// The questions under way that read each workspace's tables: of
+    /// every workspace that is held to so many at once and has any
+    /// ([`Served::place`]). A workspace with none is not kept, so what is
+    /// kept is bounded by the questions under way whatever names are
+    /// asked for.
+    placed: Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Questions told to come back for their workspace's limit.
+    workspaces_refused: AtomicU64,
 }
 
-/// What is counted of one workspace held to so many questions at once.
-#[derive(Default, Clone, Copy)]
-struct Placed {
-    under_way: u64,
-    refused: u64,
+/// Whether a question stands aside from those under way, as one does
+/// while it waits for a place among the long questions
+/// ([`Question::stands_aside`]), and whether it has been let go.
+#[derive(Default)]
+struct Standing {
+    aside: bool,
+    gone: bool,
 }
 
 /// A question's place among those of each workspace it reads that is held
@@ -173,12 +179,7 @@ struct Places {
 
 impl Drop for Places {
     fn drop(&mut self) {
-        let mut placed = self.served.placed.lock().expect("the workspaces' questions");
-        for workspace in &self.workspaces {
-            if let Some(placed) = placed.get_mut(workspace) {
-                placed.under_way -= 1;
-            }
-        }
+        self.served.placed_now(&self.workspaces, false);
     }
 }
 
@@ -202,16 +203,31 @@ impl Served {
         }
         let mut placed = self.placed.lock().expect("the workspaces' questions");
         for (workspace, most) in &held {
-            let of = placed.entry((*workspace).clone()).or_default();
-            if of.under_way >= *most {
-                of.refused += 1;
+            if placed.get(*workspace).copied().unwrap_or(0) >= *most {
+                self.workspaces_refused.fetch_add(1, Relaxed);
                 return Err(NoPlace { workspace: (*workspace).clone(), most: *most });
             }
         }
         for (workspace, _) in &held {
-            placed.get_mut(*workspace).expect("counted above").under_way += 1;
+            *placed.entry((*workspace).clone()).or_default() += 1;
         }
         Ok(Some(Places { served: self.clone(), workspaces: held.into_iter().map(|(workspace, _)| workspace.clone()).collect() }))
+    }
+
+    /// One more (`more`) or one fewer of each of `workspaces`' questions
+    /// under way. A workspace left with none is kept no longer.
+    fn placed_now(&self, workspaces: &[String], more: bool) {
+        let mut placed = self.placed.lock().expect("the workspaces' questions");
+        for workspace in workspaces {
+            if more {
+                *placed.entry(workspace.clone()).or_default() += 1;
+            } else if let Some(under_way) = placed.get_mut(workspace) {
+                *under_way = under_way.saturating_sub(1);
+                if *under_way == 0 {
+                    placed.remove(workspace);
+                }
+            }
+        }
     }
 
     /// A question begun, unless `most` are under way already.
@@ -222,7 +238,7 @@ impl Served {
             self.refused.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Question { served: self.clone(), began: Instant::now(), failed: true, refused: false, places: None })
+        Some(Question { served: self.clone(), began: Instant::now(), failed: true, refused: false, places: None, standing: Arc::default() })
     }
 
     /// Count why a question had no answer, where that is counted apart.
@@ -246,6 +262,7 @@ struct Question {
     /// Its place among its workspaces' questions, where they are held to
     /// so many at once: kept as long as the question is.
     places: Option<Places>,
+    standing: Arc<Mutex<Standing>>,
 }
 
 impl Question {
@@ -262,18 +279,62 @@ impl Question {
         self.refused = true;
     }
 
-    /// Says of what a question came to whether it was refused.
+    /// Says of what a question came to whether it was refused: for its
+    /// token, or as a long question with no place, which is told to come
+    /// back as one over the reader's own limit is and is no more a
+    /// question that failed than that one, nor one whose wait is a time a
+    /// question took.
     fn came_to<T>(&mut self, came_to: &Result<T, Unanswered>) {
-        if matches!(came_to, Err(Unanswered::NotFor)) {
+        if matches!(came_to, Err(Unanswered::NotFor | Unanswered::Busy(_))) {
             self.refused();
         }
+    }
+
+    /// What takes the question out of those under way, the reader's and
+    /// its workspaces', and puts it back: for the task that answers it
+    /// ([`crate::lanes::ASIDE`]), which says when the question begins to
+    /// wait for a place among the long ones and when it waits no more.
+    /// So a question that waits there, and may yet be told to come back,
+    /// holds no place another could be answered in. One that is then
+    /// given its place is under way again beside whatever took the place
+    /// it left: for that while the reader, and a workspace, may have more
+    /// under way than they are held to, by no more than there are places
+    /// for long questions.
+    fn stands_aside(&self) -> Arc<dyn Fn(bool) + Send + Sync> {
+        let (served, standing) = (self.served.clone(), self.standing.clone());
+        let workspaces = self.places.as_ref().map(|places| places.workspaces.clone()).unwrap_or_default();
+        Arc::new(move |aside| {
+            let mut standing = standing.lock().expect("a question's standing");
+            if standing.gone || standing.aside == aside {
+                return;
+            }
+            standing.aside = aside;
+            match aside {
+                true => served.under_way.fetch_sub(1, Relaxed),
+                false => served.under_way.fetch_add(1, Relaxed),
+            };
+            served.placed_now(&workspaces, !aside);
+        })
     }
 }
 
 impl Drop for Question {
     fn drop(&mut self) {
         let (served, took) = (&self.served, self.began.elapsed());
-        served.under_way.fetch_sub(1, Relaxed);
+        // One let go of while it stood aside is out of the count already,
+        // and out of its workspaces'.
+        let aside = {
+            let mut standing = self.standing.lock().expect("a question's standing");
+            standing.gone = true;
+            standing.aside
+        };
+        match (aside, &mut self.places) {
+            (true, Some(places)) => places.workspaces.clear(),
+            (true, None) => {}
+            (false, _) => {
+                served.under_way.fetch_sub(1, Relaxed);
+            }
+        }
         if self.refused {
             served.refused.fetch_add(1, Relaxed);
             return;
@@ -463,9 +524,10 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
         let _ = writeln!(text, "# {} are left out: they name tables, and this reader says them to a token for every workspace", NAMES_TABLES.join(", "));
         return text;
     }
+    workspaces(served, &mut text);
     for (name, table) in &engine.tables() {
         let Some((version, rows, files)) = table.snapshot() else { continue };
-        let name = name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let name = label(name);
         let _ = writeln!(text, "siglake_query_table_version{{table=\"{name}\"}} {version}");
         let _ = writeln!(text, "siglake_query_table_rows{{table=\"{name}\"}} {rows}");
         let _ = writeln!(text, "siglake_query_table_files{{table=\"{name}\"}} {files}");
@@ -473,8 +535,45 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool) -> String {
     text
 }
 
+/// `name` as a label's value is written.
+fn label(name: &str) -> String {
+    name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
+}
+
+/// The lines that name workspaces: the questions under way of each that
+/// is held to so many at once and has any. Said with the lines that name
+/// tables, and to whom those are said.
+fn workspaces(served: &Served, text: &mut String) {
+    use std::fmt::Write;
+    for (workspace, under_way) in served.placed.lock().expect("the workspaces' questions").iter() {
+        let _ = writeln!(text, "siglake_query_workspace_questions_under_way{{workspace=\"{}\"}} {under_way}", label(workspace));
+    }
+}
+
+/// The limits a reader holds its workspaces' questions to: those of the
+/// file it is `given`, which has to be there and to parse; or else those
+/// of the file its environment names (`named`). That name is a server's
+/// first, and a reader may share a server's environment and not its
+/// files: a file that is not there for the reader is said and left, and
+/// no workspace is held to anything, as none was before a reader took any
+/// limit. One that is there has to parse, as it has to for a server.
+pub fn limits_taken(given: Option<&std::path::Path>, named: Option<std::path::PathBuf>) -> anyhow::Result<Option<Arc<siglake::limits::Limits>>> {
+    if let Some(given) = given {
+        return Ok(Some(Arc::new(siglake::limits::Limits::open(given)?)));
+    }
+    let Some(named) = named else { return Ok(None) };
+    if let Err(err) = std::fs::File::open(&named) {
+        eprintln!("the limits the environment names ({}, {}) cannot be read here ({err}): none are taken, and no workspace is held to so many questions at once", siglake::limits::LIMITS_ENV, named.display());
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(siglake::limits::Limits::open(&named)?)))
+}
+
 /// The lines about questions: under way, ended, failed, and how long they
-/// took.
+/// took. Those told to come back are in `refused`: the ones over the
+/// reader's own limit, the ones a token may not ask, and the long ones
+/// with no place, which `siglake_query_long_questions_refused` counts
+/// apart.
 fn questions(served: &Served, text: &mut String) {
     use std::fmt::Write;
     // The buckets before the count of all, which each is counted after.
@@ -486,10 +585,7 @@ fn questions(served: &Served, text: &mut String) {
     let _ = writeln!(text, "siglake_query_questions_out_of_time {}", served.out_of_time.load(Relaxed));
     let _ = writeln!(text, "siglake_query_questions_out_of_memory {}", served.out_of_memory.load(Relaxed));
     let _ = writeln!(text, "siglake_query_questions_refused {}", served.refused.load(Relaxed));
-    for (workspace, placed) in served.placed.lock().expect("the workspaces' questions").iter() {
-        let _ = writeln!(text, "siglake_query_workspace_questions_under_way{{workspace=\"{workspace}\"}} {}", placed.under_way);
-        let _ = writeln!(text, "siglake_query_workspace_questions_refused{{workspace=\"{workspace}\"}} {}", placed.refused);
-    }
+    let _ = writeln!(text, "siglake_query_workspace_questions_refused {}", served.workspaces_refused.load(Relaxed));
     let _ = writeln!(text, "# TYPE siglake_query_question_seconds histogram");
     for (bound, count) in WITHIN_SECS.iter().zip(within) {
         let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"{bound}\"}} {count}");
@@ -569,9 +665,12 @@ fn not_answered(why: Unanswered) -> Response<Body> {
     if matches!(why, Unanswered::Away(_) | Unanswered::Store(_)) {
         response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("1"));
     }
-    // A long question with no place: longer, for a long question ends later.
-    if matches!(why, Unanswered::Busy(_)) {
-        response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from_static("5"));
+    // A long question with no place: longer, for a long question ends
+    // later, and not the same for each, so that those told together do
+    // not come back together.
+    if let Unanswered::Busy(full) = &why {
+        let after = full.downcast_ref::<crate::lanes::Full>().map_or(5, |full| full.again_after);
+        response.headers_mut().insert("retry-after", hyper::header::HeaderValue::from(after));
     }
     response
 }
@@ -1193,7 +1292,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             let (known, served) = (knowing.clone(), counted.clone());
             Arc::new(move |why: &Unanswered| known.tell(&served, why))
         };
-        let rows = engine.rows_known(&asked.query, asked.within, Some(tells)).await;
+        let rows = crate::lanes::ASIDE.scope(question.stands_aside(), engine.rows_known(&asked.query, asked.within, Some(tells))).await;
         question.came_to(&rows);
         let mut rows = match rows {
             Ok(rows) => rows,
@@ -1676,7 +1775,7 @@ where
             let (knowing, counted) = (known.clone(), served.clone());
             let ran = endpoint.begin(async move {
                 let in_time = |question: &Question| limit.is_none_or(|limit| question.began.elapsed() <= limit);
-                let answer = engine.run_known(&asked.query, asked.within, &|why| knowing.tell(&counted, why)).await;
+                let answer = crate::lanes::ASIDE.scope(question.stands_aside(), engine.run_known(&asked.query, asked.within, &|why| knowing.tell(&counted, why))).await;
                 #[cfg(test)]
                 std::thread::sleep(writing_takes.0);
                 let answer = answer.and_then(|answer| match answer.to_json_while(|| in_time(&question)) {
@@ -2576,12 +2675,13 @@ mod tests {
         let (path, held_to) = held_to("places", r#"{"default": {"questions_at_once": 2}, "workspaces": {"acme": {"questions_at_once": 1}, "free": {}}}"#);
         let served = Arc::new(Served::default());
         let of = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
-        let counted = |name: &str| served.placed.lock().unwrap().get(name).map(|placed| (placed.under_way, placed.refused));
+        let counted = |name: &str| served.placed.lock().unwrap().get(name).copied();
+        let refused = || served.workspaces_refused.load(Relaxed);
         let first = served.place(&of(&["acme", "other"]), &held_to).unwrap().unwrap();
-        assert_eq!((counted("acme"), counted("other")), (Some((1, 0)), Some((1, 0))));
+        assert_eq!((counted("acme"), counted("other"), refused()), (Some(1), Some(1), 0));
         // acme has as many as it may: one that reads it and another's has a place in neither.
         assert!(matches!(served.place(&of(&["acme", "other"]), &held_to), Err(NoPlace { workspace, most: 1 }) if workspace == "acme"));
-        assert_eq!((counted("acme"), counted("other")), (Some((1, 1)), Some((1, 0))));
+        assert_eq!((counted("acme"), counted("other"), refused()), (Some(1), Some(1), 1));
         // A workspace the file does not name is held to the default, each on its own.
         let second = served.place(&of(&["other"]), &held_to).unwrap().unwrap();
         assert!(matches!(served.place(&of(&["other"]), &held_to), Err(NoPlace { workspace, most: 2 }) if workspace == "other"));
@@ -2591,11 +2691,13 @@ mod tests {
         assert_eq!(counted("free"), None);
         // Let go, a place is the next one's.
         drop(first);
-        assert_eq!((counted("acme"), counted("other"), counted("third")), (Some((0, 1)), Some((1, 1)), Some((1, 0))));
+        assert_eq!((counted("acme"), counted("other"), counted("third"), refused()), (None, Some(1), Some(1), 2));
         let next = served.place(&of(&["acme", "other"]), &held_to).unwrap().unwrap();
-        assert_eq!((counted("acme"), counted("other")), (Some((1, 1)), Some((2, 1))));
+        assert_eq!((counted("acme"), counted("other")), (Some(1), Some(2)));
         drop((second, third, next));
-        assert_eq!((counted("acme"), counted("other"), counted("third")), (Some((0, 1)), Some((0, 1)), Some((0, 0))));
+        // A workspace with none under way is kept no longer; what was refused is.
+        assert_eq!((counted("acme"), counted("other"), counted("third"), refused()), (None, None, None, 2));
+        assert!(served.placed.lock().unwrap().is_empty());
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -2612,6 +2714,7 @@ mod tests {
         let said = |endpoint: &Arc<Endpoint>| {
             let mut text = String::new();
             questions(&endpoint.served, &mut text);
+            workspaces(&endpoint.served, &mut text);
             text
         };
         // One of acme's that runs as long as it may: more rows than are summed in the time, and a table of acme's named.
@@ -2638,7 +2741,7 @@ mod tests {
         assert_eq!(whole(&endpoint, r#"{"query": "select 1"}"#).await.0, StatusCode::OK);
         assert_eq!(sent(&endpoint, Request::post("/api/v1/explain"), r#"{"query": "select count(*) as n from acme.logs"}"#).await.0, StatusCode::OK);
         let text = said(&endpoint);
-        assert!(text.contains("siglake_query_workspace_questions_under_way{workspace=\"acme\"} 1\n") && text.contains("siglake_query_workspace_questions_refused{workspace=\"acme\"} 3\n"), "{text}");
+        assert!(text.contains("siglake_query_workspace_questions_under_way{workspace=\"acme\"} 1\n") && text.contains("siglake_query_workspace_questions_refused 3\n"), "{text}");
         assert!(!text.contains("workspace=\"ours\"") && metric(&endpoint, "siglake_query_questions_refused") == 3, "{text}");
         // When acme's own has ended its next is answered.
         assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
@@ -2646,8 +2749,148 @@ mod tests {
         assert_eq!(whole(&endpoint, r#"{"query": "select count(*) as n from acme.logs"}"#).await.0, StatusCode::OK);
         settled(&endpoint).await;
         let text = said(&endpoint);
-        assert!(text.contains("siglake_query_workspace_questions_under_way{workspace=\"acme\"} 0\n") && text.contains("siglake_query_workspace_questions_refused{workspace=\"acme\"} 3\n"), "{text}");
+        assert!(!text.contains("workspace=\"acme\"") && text.contains("siglake_query_workspace_questions_refused 3\n"), "{text}");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Long questions that wait for a place among the long ones, and will
+    /// be told to come back, hold no place among the questions the reader
+    /// answers at once: a short one is answered meanwhile. Each is then
+    /// counted as refused and not as a question that failed, and is told
+    /// another time to come back at.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn long_questions_that_wait_for_a_place_are_in_no_short_questions_way() {
+        use crate::short::tests::{made, put_as, records};
+        use siglake::parquet_out::ParquetOptions;
+        let dir = std::env::temp_dir().join(format!("siglake-server-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, 6_000, "prompt"), siglake::batch::Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+        let lanes = crate::lanes::Settings { long_bytes: 1 << 20, at_once: 1, wait: Duration::from_secs(2), ..Default::default() };
+        let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), at)], &crate::Options { lanes, ..crate::Options::default() }, None).unwrap());
+        let endpoint = Endpoint::held_to(engine.clone(), None, true, Limits { at_once: Some(2), ..Limits::default() }, None);
+        assert_eq!(whole(&endpoint, r#"{"query": "select 1"}"#).await.0, StatusCode::OK);
+        // The one place among the long questions is taken.
+        let held = engine.lanes.question();
+        engine.lanes().seat(&held, crate::lanes::Why::Bytes).await.unwrap();
+        // Two long questions, a word looked for in every row's long text:
+        // as many as the reader answers at once.
+        let asked: Vec<_> = (0..2)
+            .map(|_| {
+                let endpoint = endpoint.clone();
+                tokio::spawn(async move {
+                    let long = r#"{"query": "select count(*) as n from logs where log_attributes['prompt'] like '%abc%'"}"#;
+                    handle(endpoint, Request::post("/api/v1/sql").body(Full::new(Bytes::from(long))).unwrap()).await.unwrap()
+                })
+            })
+            .collect();
+        let began = Instant::now();
+        while engine.lanes().counted.waited.load(Relaxed) < 2 {
+            assert!(began.elapsed() < Duration::from_secs(10), "the long questions never came to wait");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // While they wait they are among no questions under way, and a
+        // short one is answered, and one that reads no table.
+        assert_eq!(metric(&endpoint, "siglake_query_questions_under_way"), 0);
+        assert_eq!(whole(&endpoint, r#"{"query": "select body from logs limit 1"}"#).await.0, StatusCode::OK);
+        assert_eq!(whole(&endpoint, r#"{"query": "select 1"}"#).await.0, StatusCode::OK);
+        assert!(asked.iter().all(|asked| !asked.is_finished()), "the long questions were to be waiting still, {:?} on", began.elapsed());
+        // Then each is told to come back, at a time of its own.
+        let mut after = Vec::new();
+        for asked in asked {
+            let response = asked.await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            after.push(response.headers().get("retry-after").and_then(|after| after.to_str().ok()?.parse::<u64>().ok()).unwrap());
+            let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(reply["kind"], "long", "{reply}");
+        }
+        after.sort();
+        assert_eq!(after, [crate::lanes::AGAIN_AFTER[0], crate::lanes::AGAIN_AFTER[1]]);
+        // Told to come back is refused: no question that ended, none that
+        // failed, and no time among the times questions took.
+        settled(&endpoint).await;
+        assert_eq!((metric(&endpoint, "siglake_query_questions"), metric(&endpoint, "siglake_query_questions_failed"), metric(&endpoint, "siglake_query_questions_refused")), (3, 0, 2));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A question that stands aside is out of the reader's count and of
+    /// its workspaces', and in again when it stands aside no more. Let go
+    /// of while it stands aside it is counted out once, and what is said
+    /// of it after that counts for nothing.
+    #[test]
+    fn a_question_that_stands_aside_is_counted_out_once_and_in_again_once() {
+        let (path, held_to) = held_to("standing", r#"{"workspaces": {"acme": {"questions_at_once": 1}}}"#);
+        let served = Arc::new(Served::default());
+        let acme = vec!["acme".to_string()];
+        let counted = |served: &Arc<Served>| (served.under_way.load(Relaxed), served.placed.lock().unwrap().get("acme").copied());
+        let mut question = served.begin(None).unwrap();
+        question.places = served.place(&acme, &held_to).unwrap();
+        let stands = question.stands_aside();
+        assert_eq!(counted(&served), (1, Some(1)));
+        // Aside, its place is another's to take; said twice, it is out once.
+        stands(true);
+        stands(true);
+        assert_eq!(counted(&served), (0, None));
+        let other = served.place(&acme, &held_to).unwrap().unwrap();
+        // In again, it is under way beside the one that took its place.
+        stands(false);
+        stands(false);
+        assert_eq!(counted(&served), (1, Some(2)));
+        // Let go of while aside: out once, and nothing said afterwards counts.
+        stands(true);
+        drop(question);
+        assert_eq!(counted(&served), (0, Some(1)));
+        stands(false);
+        stands(true);
+        assert_eq!(counted(&served), (0, Some(1)));
+        drop(other);
+        assert_eq!(counted(&served), (0, None));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The lines that name workspaces are said with those that name
+    /// tables and to no one else; a name is said as a label's value is;
+    /// and none is kept once its questions have ended.
+    #[tokio::test]
+    async fn a_workspaces_questions_are_named_with_the_tables_and_no_name_is_kept_or_said_as_it_came() {
+        let (path, held_to) = held_to("named", r#"{"default": {"questions_at_once": 1}}"#);
+        let engine = Engine::with_catalog(&[], &crate::Options::default(), None).unwrap();
+        let served = Arc::new(Served::default());
+        let name = "x\"} 1\nfake_metric 1\n#".to_string();
+        let place = served.place(std::slice::from_ref(&name), &held_to).unwrap().unwrap();
+        assert!(served.place(std::slice::from_ref(&name), &held_to).is_err());
+        // Without the tables' lines no workspace is named; how many were
+        // told to come back is one number.
+        let open = prometheus(&engine, &served, false);
+        assert!(!open.contains("workspace=") && !open.contains("fake_metric") && open.contains("\nsiglake_query_workspace_questions_refused 1\n"), "{open}");
+        // With them the name is on one line, as a label's value is written.
+        let all = prometheus(&engine, &served, true);
+        assert!(all.contains("\nsiglake_query_workspace_questions_under_way{workspace=\"x\\\"} 1\\nfake_metric 1\\n#\"} 1\n"), "{all}");
+        assert!(!all.lines().any(|line| line.starts_with("fake_metric")), "{all}");
+        // Let go, the name is kept nowhere.
+        drop(place);
+        assert!(served.placed.lock().unwrap().is_empty());
+        assert!(!prometheus(&engine, &served, true).contains("workspace="));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_reader_starts_without_the_limits_its_environment_names_when_the_file_is_not_there_for_it() {
+        let named = std::env::temp_dir().join(format!("siglake-query-limits-named-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&named);
+        // Named by the environment, which may be a server's: none are
+        // taken, and the reader goes on.
+        assert!(limits_taken(None, Some(named.clone())).unwrap().is_none());
+        assert!(limits_taken(None, None).unwrap().is_none());
+        // Given to the reader itself, the file has to be there.
+        assert!(limits_taken(Some(&named), None).is_err());
+        // There and not limits: an error however it was named, as it is a server's.
+        std::fs::write(&named, "{").unwrap();
+        assert!(limits_taken(None, Some(named.clone())).is_err() && limits_taken(Some(&named), None).is_err());
+        std::fs::write(&named, r#"{"default": {"questions_at_once": 3}}"#).unwrap();
+        assert_eq!(limits_taken(None, Some(named.clone())).unwrap().unwrap().of("any").questions_at_once, Some(3));
+        std::fs::remove_file(&named).unwrap();
     }
 
     /// A question is under way until it is let go, then ended, and failed
@@ -2672,7 +2915,7 @@ mod tests {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
-        assert_eq!(text.lines().count(), 7 + WITHIN_SECS.len() + 3);
+        assert_eq!(text.lines().count(), 8 + WITHIN_SECS.len() + 3);
     }
 
     /// An endpoint served, with `threads` threads for its questions: where

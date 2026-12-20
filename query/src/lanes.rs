@@ -51,10 +51,21 @@
 //! question whatever kind it is ([`crate::parquet_io::ScanRoom`],
 //! [`crate::store`]).
 //!
+//! A question that waits for a place among the long ones holds none among
+//! the questions the reader answers at once, nor among its workspace's,
+//! while it waits ([`ASIDE`]): a crowd of long questions that will be told
+//! to come back is not in the way of a short one. Those told to come back
+//! are told to at different times ([`AGAIN_AFTER`]), so that they do not
+//! all come back together.
+//!
 //! What none of this does: a question that becomes long while it runs
 //! stays on the threads it began on and keeps the partitions it was
 //! planned for; and the work a plan's making does in the indexes is done
-//! before the plan can say anything.
+//! before the plan can say anything. And what a plan cannot say: a filter
+//! between a limit and a scan keeps as many rows as it keeps, so a
+//! question for the latest few rows that a filter lets through is short
+//! by its plan whatever the filter keeps, and long by what it reads when
+//! the filter keeps few ([`Shape::walk`]).
 
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -183,8 +194,23 @@ impl Shape {
             }
             return;
         }
+        // A limit that skips rows wants those as well as the ones it keeps.
+        let wanted = match node.downcast_ref::<GlobalLimitExec>() {
+            Some(limit) => limit.fetch().map(|fetch| fetch.saturating_add(limit.skip())),
+            None => node.fetch(),
+        };
         // What hands its rows on as they come, or keeps a few of them and
-        // says so to what is under it; anything else needs every row.
+        // says so to what is under it; anything else needs every row. A
+        // sort that keeps a few says so to a scan only where it sorts by
+        // the table's time, which the scan reads its row groups in the
+        // order of ([`crate::soon`]): by anything else it reads every row
+        // before it can say which it keeps. A filter hands on what it
+        // keeps, which the plan does not know: under it a scan that is to
+        // give a few rows may read all there are to find them. It is
+        // counted as handing rows on all the same, for the latest few rows
+        // of a service or a severity are the commonest short question
+        // there is, and such a question is long by what it reads when its
+        // filter keeps few ([`Question::read`]).
         let hands_on = node.is::<FilterExec>()
             || node.is::<ProjectionExec>()
             || node.is::<CooperativeExec>()
@@ -194,14 +220,55 @@ impl Shape {
             || node.is::<SortPreservingMergeExec>()
             || node.is::<GlobalLimitExec>()
             || node.is::<LocalLimitExec>()
-            || (node.is::<SortExec>() && node.fetch().is_some());
+            || node.downcast_ref::<SortExec>().is_some_and(|sort| sort.fetch().is_some() && by_time(sort));
         let keeps = match hands_on {
-            true => fewest(keeps, node.fetch()),
+            true => fewest(keeps, wanted),
             false => None,
         };
         let grouped = grouped || node.is::<AggregateExec>();
         for child in node.children() {
             self.walk(child, keeps, grouped);
+        }
+    }
+}
+
+/// Whether a sort's first key is a column that is a table's time, by its
+/// name where the sort is.
+fn by_time(sort: &SortExec) -> bool {
+    sort.expr().first().expr.downcast_ref::<datafusion::physical_expr::expressions::Column>().is_some_and(|column| crate::newest::is_a_time(column.name()))
+}
+
+/// The seconds after which a long question told to come back is told to
+/// ask again, one after another in turn: those refused together come back
+/// apart, five and a half seconds on at the mean.
+pub const AGAIN_AFTER: [u64; 6] = [3, 6, 4, 7, 5, 8];
+
+tokio::task_local! {
+    /// What whoever counts a question among those under way gives the
+    /// task that answers it: called with `true` when the question begins
+    /// to wait for a place among the long ones and with `false` when it
+    /// waits no more, whichever way that ends.
+    pub static ASIDE: Arc<dyn Fn(bool) + Send + Sync>;
+}
+
+/// A question out of the count of those under way for as long as this is
+/// held ([`ASIDE`]).
+struct Aside(Option<Arc<dyn Fn(bool) + Send + Sync>>);
+
+impl Aside {
+    fn stood() -> Aside {
+        let told = ASIDE.try_with(Arc::clone).ok();
+        if let Some(told) = &told {
+            told(true);
+        }
+        Aside(told)
+    }
+}
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        if let Some(told) = &self.0 {
+            told(false);
         }
     }
 }
@@ -218,7 +285,9 @@ pub struct Counted {
     pub waited: AtomicU64,
     pub waited_ns: AtomicU64,
     pub refused: AtomicU64,
-    /// Questions that became long with every place taken: they go on.
+    /// Questions that became long with every place taken and went on
+    /// without one. One that then had a place by its plan, or was told to
+    /// come back, is not among them.
     pub over: AtomicU64,
     /// Bytes read of the store for each kind, and how long their reads
     /// waited for their turn at it.
@@ -280,7 +349,19 @@ impl Lanes {
     /// planned to read is counted there as its scans are made
     /// ([`RoomShare::plans`]), and the question is long or not by that.
     pub fn question_of(self: &Arc<Self>, share: Arc<RoomShare>) -> Arc<Question> {
-        Arc::new(Question { lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None) })
+        Arc::new(Question { lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: false })
+    }
+
+    /// One whose plan is made and no row read, as for `EXPLAIN`: what its
+    /// plan's making reads is counted to it, and it is never a long
+    /// question for that, takes no place and is in no count of them.
+    pub fn plan_only(self: &Arc<Self>) -> Arc<Question> {
+        Arc::new(Question { lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share: Arc::default(), shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: true })
+    }
+
+    /// The places among the long questions that are taken now.
+    pub fn places_taken(&self) -> usize {
+        self.seats.as_ref().map_or(0, |seats| self.settings.at_once.saturating_sub(seats.available_permits()))
     }
 
     /// Whether `question`, whose plan of `shape` is made, is a long one by
@@ -288,6 +369,13 @@ impl Lanes {
     pub fn class(&self, question: &Question, shape: Shape) -> Option<Why> {
         let settings = &self.settings;
         *question.shape.lock().expect("shape") = shape;
+        // No scan is left in the plan: what the question reads was read
+        // while its plan was made, and the answer is there. It is long by
+        // that or not at all ([`Question::read`]); to wait for a place now,
+        // or to be told to come back, would be after the work.
+        if shape.scans == 0 {
+            return None;
+        }
         let [_, _, rows, _, most] = question.planned();
         if settings.long_bytes > 0 && !shape.few && most > settings.long_bytes {
             return Some(Why::Bytes);
@@ -314,18 +402,24 @@ impl Lanes {
             Ok(seat) => seat,
             Err(_) => {
                 let began = Instant::now();
+                // Out of the questions under way while it waits, and back
+                // among them however the wait ends.
+                let aside = Aside::stood();
                 self.counted.waited.fetch_add(1, Relaxed);
                 let seat = tokio::time::timeout(self.settings.wait, seats.clone().acquire_owned()).await;
+                drop(aside);
                 self.counted.waited_ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
                 match seat {
                     Ok(Ok(seat)) => seat,
                     _ => {
-                        self.counted.refused.fetch_add(1, Relaxed);
-                        return Err(Full { at_once: self.settings.at_once, waited: self.settings.wait });
+                        let refused = self.counted.refused.fetch_add(1, Relaxed);
+                        question.not_over();
+                        return Err(Full { at_once: self.settings.at_once, waited: self.settings.wait, again_after: AGAIN_AFTER[refused as usize % AGAIN_AFTER.len()] });
                     }
                 }
             }
         };
+        question.not_over();
         *question.seat.lock().expect("seat") = Some(seat);
         Ok(())
     }
@@ -339,11 +433,20 @@ impl Lanes {
     /// run and when its rows are asked for is begun there, and ended when
     /// the stream is let go of.
     pub fn stream_on(threads: &tokio::runtime::Handle, plan: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        use futures::StreamExt;
         let schema = plan.schema();
+        Lanes::read_on(threads, schema, move || datafusion::physical_plan::execute_stream(plan, context))
+    }
+
+    /// The rows of the stream `begun` makes, made and read on `threads`.
+    /// A reading that a panic ends ends the rows with that as their
+    /// error, as a panic on the reader's own threads ends the question:
+    /// its channel closes as it does at the last row, and the rows read
+    /// until then would be an answer, whole to all appearance.
+    fn read_on(threads: &tokio::runtime::Handle, schema: arrow::datatypes::SchemaRef, begun: impl FnOnce() -> datafusion::error::Result<SendableRecordBatchStream> + Send + 'static) -> SendableRecordBatchStream {
+        use futures::StreamExt;
         let (send, rows) = tokio::sync::mpsc::channel(2);
         let reading = threads.spawn(async move {
-            let mut stream = match datafusion::physical_plan::execute_stream(plan, context) {
+            let mut stream = match begun() {
                 Ok(stream) => stream,
                 Err(err) => {
                     let _ = send.send(Err(err)).await;
@@ -356,7 +459,17 @@ impl Lanes {
                 }
             }
         });
-        let rows = futures::stream::unfold((rows, Ended(reading)), |(mut rows, ended)| async move { rows.recv().await.map(|next| (next, (rows, ended))) });
+        let rows = futures::stream::unfold((rows, Some(Ended(reading))), |(mut rows, mut reading)| async move {
+            if let Some(next) = rows.recv().await {
+                return Some((next, (rows, reading)));
+            }
+            // No more rows: the reading has ended, or a panic has ended it.
+            let mut ended = reading.take()?;
+            match (&mut ended.0).await {
+                Err(gone) if gone.is_panic() => Some((Err(datafusion::error::DataFusionError::External(Box::new(gone))), (rows, None))),
+                _ => None,
+            }
+        });
         Box::pin(RecordBatchStreamAdapter::new(schema, rows))
     }
 }
@@ -385,6 +498,8 @@ impl Drop for Ended {
 pub struct Full {
     pub at_once: usize,
     pub waited: Duration,
+    /// The seconds after which to ask again ([`AGAIN_AFTER`]).
+    pub again_after: u64,
 }
 
 impl std::fmt::Display for Full {
@@ -408,6 +523,14 @@ pub struct Question {
     /// The bytes read of the store for it so far.
     read: AtomicU64,
     seat: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// It became long with every place taken and is counted as gone on
+    /// without one ([`Counted::over`]).
+    over: std::sync::atomic::AtomicBool,
+    /// What the reader had counted of its tables when this question's
+    /// plan was begun a second time ([`Question::planned_again_from`]).
+    again_from: Mutex<Option<serde_json::Value>>,
+    /// Its plan is made and no row read ([`Lanes::plan_only`]).
+    plan_only: bool,
 }
 
 impl std::fmt::Debug for Question {
@@ -472,6 +595,21 @@ impl Question {
         self.share.plans_again();
     }
 
+    /// Its plan is made again, and `counted` is what the reader had
+    /// counted of its tables until now: what is said of this question's
+    /// plan that is not its own count ([`Question::planned`]) is counted
+    /// from there, and so is the second plan's alone.
+    pub fn planned_again_from(&self, counted: serde_json::Value) {
+        self.planned_again();
+        *self.again_from.lock().expect("again from") = Some(counted);
+    }
+
+    /// What the reader had counted of its tables when the plan was begun
+    /// a second time, if it was.
+    pub fn again_from(&self) -> Option<serde_json::Value> {
+        self.again_from.lock().expect("again from").clone()
+    }
+
     /// `bytes` were read of the store for it, after waiting `paced` for
     /// their turn. A question that has read as much as makes one long, or
     /// run as long, is long from here on.
@@ -482,7 +620,7 @@ impl Question {
         counted.pace_ns[kind].fetch_add(paced.as_nanos() as u64, Relaxed);
         let read = self.read.fetch_add(bytes, Relaxed) + bytes;
         let settings = &self.lanes.settings;
-        if kind == LONG {
+        if kind == LONG || self.plan_only {
             return;
         }
         if settings.long_bytes > 0 && read > settings.long_bytes {
@@ -511,9 +649,18 @@ impl Question {
             match seats.clone().try_acquire_owned() {
                 Ok(seat) => *self.seat.lock().expect("seat") = Some(seat),
                 Err(_) => {
+                    self.over.store(true, Relaxed);
                     counted.over.fetch_add(1, Relaxed);
                 }
             }
+        }
+    }
+
+    /// It has a place by its plan, or is told to come back: not one that
+    /// went on without a place, if it was counted as one.
+    fn not_over(&self) {
+        if self.over.swap(false, Relaxed) {
+            self.lanes.counted.over.fetch_sub(1, Relaxed);
         }
     }
 }
@@ -586,13 +733,13 @@ mod tests {
     }
 
     #[test]
-    fn a_long_question_told_to_come_back_is_said_again_as_it_was_told() {
+    fn a_long_question_told_to_come_back_is_said_again_with_when_to_ask() {
         // Whoever tells it in the place of the one that holds it tells
-        // the same: its kind, its words and what it was told of.
-        let why = crate::Unanswered::Busy(anyhow::Error::new(Full { at_once: 2, waited: Duration::from_secs(2) }));
+        // the same: its kind, its words and the seconds to ask again after.
+        let why = crate::Unanswered::Busy(anyhow::Error::new(Full { at_once: 2, waited: Duration::from_secs(2), again_after: 7 }));
         let crate::Unanswered::Busy(again) = why.again() else { panic!("its kind") };
         assert_eq!(again.to_string(), why.to_string());
-        assert_eq!(again.downcast_ref::<Full>().map(|full| (full.at_once, full.waited)), Some((2, Duration::from_secs(2))));
+        assert_eq!(again.downcast_ref::<Full>().map(|full| full.again_after), Some(7));
     }
 
     #[test]
@@ -665,8 +812,12 @@ mod tests {
         let (at, store, mut table) = made(&dir, "logs").await;
         put_as(&store, &mut table, "f0", &records(0, ROWS, "prompt"), siglake::batch::Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
         let settings = Settings { long_bytes: 1 << 20, long_rows: 1_000, at_once: 1, wait: Duration::from_millis(30), partitions: 2, scan_streams: 2, ..Settings::default() };
-        let engine = Engine::with_catalog(&[("logs".to_string(), at)], &Options { scan_partitions: 3, lanes: settings, ..Options::default() }, None).unwrap();
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { scan_partitions: 3, lanes: settings, ..Options::default() }, None).unwrap();
         engine.run("select count(*) from logs").await.unwrap();
+        // A reader of the same table that holds no question apart, and so
+        // makes each plan once.
+        let plain = Engine::with_catalog(&[("logs".to_string(), at)], &Options { scan_partitions: 3, ..Options::default() }, None).unwrap();
+        plain.run("select count(*) from logs").await.unwrap();
         let time = |row: usize| 1_700_000_000_000_000_000 + row as i64 * 1_000_000_000;
         let holds = "log_attributes['prompt'] like '%abc%'";
 
@@ -675,8 +826,17 @@ mod tests {
         let every = stats(&engine, &every_sql).await;
         let read = every["read_bytes"].as_u64().unwrap();
         assert_eq!(every["long_by"], "bytes", "{every}");
+        // Its plan was made a second time, for a long question's
+        // partitions: what its plan found to read is said once.
+        let of_the_table = |key: &str| every.get(key).or_else(|| every.get(format!("logs.{key}"))).cloned().unwrap_or_default();
+        assert_eq!((of_the_table("row_groups_to_read"), of_the_table("rows_to_read")), (every["planned"]["row_groups"].clone(), every["planned"]["rows"].clone()), "{every}");
         assert!(every["planned"]["bytes_at_most"].as_u64().unwrap() > 5_000_000 && every["planned"]["row_groups"] == 12 && every["planned"]["keeps_few"] == false, "{every}");
         assert!(read > 5_000_000, "{every}");
+        // So is what else says how much a plan found, which is counted on
+        // the table: as the reader that made the plan once says it.
+        let once = stats(&plain, &every_sql).await;
+        let found = |stats: &serde_json::Value| ["files_in_range", "files_asked", "files_by_minute", "rows_from_index", "row_groups_in_range", "row_groups_out_of_range"].map(|key| stats.get(key).or_else(|| stats.get(format!("logs.{key}"))).and_then(serde_json::Value::as_u64).unwrap_or(0));
+        assert!(found(&every) == found(&once) && found(&once).iter().any(|found| *found > 0), "{every} {once}");
         let plan = engine.explained(&every_sql, None).await.unwrap();
         assert!(plan.contains("\nplanned: 1 files, 12 row groups, ") && plan.ends_with("\nkind: long, by its bytes\n"), "{plan}");
 
@@ -699,6 +859,18 @@ mod tests {
         let few = stats(&engine, &few_sql).await;
         assert!(few.get("long_by").is_none() && few["planned"]["rows"].as_u64().unwrap() <= 500, "{few}");
 
+        // What the plan's shape says of a sort or a limit over a scan. A
+        // sort by the table's time that keeps a few stops its scans early;
+        // a sort by anything else reads every row to say which it keeps;
+        // a limit that skips rows wants those as well; and a filter under
+        // the sort is taken to hand rows on, whatever it keeps.
+        let keeps_few = |stats: serde_json::Value| stats["planned"]["keeps_few"].clone();
+        assert_eq!(keeps_few(stats(&engine, "select timestamp_ns from logs order by timestamp_ns desc limit 5").await), true);
+        assert_eq!(keeps_few(stats(&engine, "select body from logs order by body limit 5").await), false);
+        assert_eq!(keeps_few(stats(&engine, "select body from logs limit 5 offset 5").await), true);
+        assert_eq!(keeps_few(stats(&engine, "select body from logs limit 5 offset 20000").await), false);
+        assert_eq!(keeps_few(stats(&engine, "select timestamp_ns from logs where length(body) > 1000000 order by timestamp_ns desc limit 5").await), true);
+
         // One long question at a time: while one's rows are still to be
         // read another is told to come back, and a short one is answered.
         let held = engine.rows_within(&every_sql, Within::default()).await.unwrap_or_else(|err| panic!("{err}"));
@@ -713,6 +885,168 @@ mod tests {
         // footers and the index, was read before it was known to be one.
         let (long, short) = (lanes.counted.bytes[LONG].load(Relaxed), lanes.counted.bytes[SHORT].load(Relaxed));
         assert!(long > 4_000_000 && long + short >= read, "{long} and {short} of {read}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rows_read_on_threads_of_their_own_end_in_an_error_when_the_reading_panics() {
+        use futures::StreamExt;
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new("n", arrow::datatypes::DataType::Int64, false)]));
+        let batch = arrow::array::RecordBatch::try_new(schema.clone(), vec![Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3]))]).unwrap();
+        let lanes = lanes(Settings { long_bytes: 1, threads: 1, ..Settings::default() });
+        let threads = lanes.threads().unwrap();
+        let read = |panics: bool| {
+            let (schema, batch) = (schema.clone(), batch.clone());
+            Lanes::read_on(threads, schema.clone(), move || {
+                let rows = futures::stream::unfold(0, move |at| {
+                    let batch = batch.clone();
+                    async move {
+                        match at {
+                            0 => Some((Ok::<_, datafusion::error::DataFusionError>(batch), 1)),
+                            1 if panics => panic!("the reading of the second batch"),
+                            _ => None,
+                        }
+                    }
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(schema, rows)) as SendableRecordBatchStream)
+            })
+        };
+        // Read to its end, the rows are the rows.
+        let whole: Vec<_> = read(false).collect().await;
+        assert!(whole.len() == 1 && whole[0].as_ref().is_ok_and(|batch| batch.num_rows() == 3));
+        // A panic after the first batch: the batch, then an error, and no
+        // more. Not the end of the rows.
+        let cut: Vec<_> = read(true).collect().await;
+        assert_eq!(cut.len(), 2, "{cut:?}");
+        assert!(cut[0].is_ok() && cut[1].as_ref().is_err_and(|err| matches!(err, datafusion::error::DataFusionError::External(_))), "{cut:?}");
+    }
+
+    #[tokio::test]
+    async fn a_long_question_that_waits_for_a_place_stands_aside_and_those_told_to_come_back_are_told_apart() {
+        let lanes = lanes(Settings { long_bytes: 1000, at_once: 1, wait: Duration::from_millis(40), ..Settings::default() });
+        let (first, why) = planned(&lanes, 10, 1200, SCANNED);
+        lanes.seat(&first, why.unwrap()).await.unwrap();
+        assert_eq!(lanes.places_taken(), 1);
+        // Whoever counts the questions under way is told when one begins
+        // to wait and when it waits no more, here refused: out and in again.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let telling: Arc<dyn Fn(bool) + Send + Sync> = Arc::new({
+            let told = told.clone();
+            move |aside| told.lock().unwrap().push(aside)
+        });
+        let mut after = Vec::new();
+        for _ in 0..AGAIN_AFTER.len() + 1 {
+            let (next, why) = planned(&lanes, 10, 1200, SCANNED);
+            let full = ASIDE.scope(telling.clone(), lanes.seat(&next, why.unwrap())).await.unwrap_err();
+            after.push(full.again_after);
+        }
+        assert_eq!(*told.lock().unwrap(), [true, false].repeat(AGAIN_AFTER.len() + 1));
+        // One after another is told another time to come back at, in turn.
+        assert_eq!(after[..AGAIN_AFTER.len()], AGAIN_AFTER);
+        assert_eq!(after[AGAIN_AFTER.len()], AGAIN_AFTER[0]);
+        // One that waits and is given the place is told the same, and one
+        // let go of while it waits is counted in again.
+        told.lock().unwrap().clear();
+        let (next, why) = planned(&lanes, 10, 1200, SCANNED);
+        let waiting = tokio::spawn({
+            let (lanes, telling, next) = (lanes.clone(), telling.clone(), next.clone());
+            async move { ASIDE.scope(telling, lanes.seat(&next, why.unwrap())).await.is_ok() }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(first);
+        assert!(waiting.await.unwrap());
+        assert_eq!((*told.lock().unwrap()).clone(), [true, false]);
+        let (last, why) = planned(&lanes, 10, 1200, SCANNED);
+        let let_go = tokio::spawn({
+            let (lanes, telling) = (lanes.clone(), telling.clone());
+            async move { ASIDE.scope(telling, lanes.seat(&last, why.unwrap())).await.is_ok() }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let_go.abort();
+        assert!(let_go.await.is_err());
+        assert_eq!((*told.lock().unwrap()).clone(), [true, false, true, false]);
+        // With no one counting, nothing is told and nothing differs.
+        let (alone, why) = planned(&lanes, 10, 1200, SCANNED);
+        assert!(lanes.seat(&alone, why.unwrap()).await.is_err());
+        drop(next);
+        assert_eq!(lanes.places_taken(), 0);
+    }
+
+    #[tokio::test]
+    async fn what_is_counted_of_long_questions_is_what_they_were() {
+        let lanes = lanes(Settings { long_bytes: 1000, at_once: 1, wait: Duration::from_millis(20), ..Settings::default() });
+        let (held, why) = planned(&lanes, 10, 1200, SCANNED);
+        lanes.seat(&held, why.unwrap()).await.unwrap();
+        // One that becomes long as it reads, with the place taken, goes on
+        // and is counted as over.
+        let ran = lanes.question();
+        ran.read(2000, Duration::ZERO);
+        assert_eq!((ran.long_by(), lanes.counted.over.load(Relaxed)), (Some(Why::Read), 1));
+        // One that became long while its plan was made and is long by its
+        // plan as well waits for a place like any other: told to come
+        // back, it is not one that went on.
+        let (planned_long, why) = planned(&lanes, 10, 1200, SCANNED);
+        planned_long.read(2000, Duration::ZERO);
+        assert_eq!(lanes.counted.over.load(Relaxed), 2);
+        assert!(lanes.seat(&planned_long, why.unwrap()).await.is_err());
+        assert_eq!((lanes.counted.over.load(Relaxed), lanes.counted.refused.load(Relaxed)), (1, 1));
+        // A plan with no scan left in it is of a question answered while
+        // its plan was made: not long by the plan, whatever the plan's
+        // making counted, and it waits for nothing.
+        let (answered, why) = planned(&lanes, 5000, 8000, Shape { scans: 0, ..SCANNED });
+        assert_eq!(why, None);
+        assert_eq!(lanes.class(&answered, SCANNED), Some(Why::Bytes));
+        // A plan that is made and not run: what its making reads is
+        // counted, and it is no long question for it.
+        let explained = lanes.plan_only();
+        explained.read(5000, Duration::ZERO);
+        assert_eq!((explained.is_long(), explained.bytes_read(), lanes.counted.over.load(Relaxed)), (false, 5000, 1));
+        drop((held, ran, planned_long));
+        assert_eq!(lanes.places_taken(), 0);
+    }
+
+    /// A long question planned again for a long question's partitions has
+    /// the answer it has on a reader that holds none apart, from a plan
+    /// that is no wider than those partitions.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_question_planned_for_fewer_partitions_has_the_same_answer_from_a_narrower_plan() {
+        use crate::short::tests::{made, put_as, records};
+        use crate::{Engine, Options};
+        use datafusion::physical_plan::ExecutionPlanProperties;
+        use siglake::parquet_out::ParquetOptions;
+        fn widest(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            plan.children().into_iter().map(widest).max().unwrap_or(0).max(plan.output_partitioning().partition_count())
+        }
+        async fn asked(engine: &Engine, sql: &str) -> (usize, bool, arrow::array::RecordBatch) {
+            let question = engine.lanes.question();
+            crate::parquet_io::PLANNED_FOR
+                .scope(question.share().clone(), async {
+                    // The question's count of what it holds, kept until its rows are read.
+                    let mine = engine.mine();
+                    let frame = engine.ctx.sql(sql).await.unwrap();
+                    let (plan, context) = engine.planned_for(frame, &question, &mine).await.unwrap_or_else(|err| panic!("{err}"));
+                    let (widest, schema) = (widest(&plan), plan.schema());
+                    let batches = datafusion::physical_plan::collect(plan, context).await.unwrap();
+                    (widest, question.is_long(), arrow::compute::concat_batches(&schema, &batches).unwrap())
+                })
+                .await
+        }
+        let dir = std::env::temp_dir().join(format!("siglake-lanes-narrower-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, 6_000, "prompt"), siglake::batch::Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+        let reader = |lanes: Settings| Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { scan_partitions: 3, lanes, ..Options::default() }, None).unwrap();
+        let (plain, apart) = (reader(Settings::default()), reader(Settings { long_bytes: 1 << 20, at_once: 1, partitions: 2, scan_streams: 2, ..Settings::default() }));
+        let sql = "select length(body) as l, count(*) as n from logs where log_attributes['prompt'] like '%abc%' group by 1 order by 1";
+        for engine in [&plain, &apart] {
+            engine.run("select count(*) from logs").await.unwrap();
+        }
+        let (wide, long, whole) = asked(&plain, sql).await;
+        assert!(!long && whole.num_rows() > 0, "{whole:?}");
+        let (narrow, long, same) = asked(&apart, sql).await;
+        assert!(long, "the question was to be a long one");
+        assert_eq!(whole, same);
+        assert!(narrow <= 2 && narrow <= wide, "{narrow} partitions at the widest, {wide} on a reader that holds no question apart");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

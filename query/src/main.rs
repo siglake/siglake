@@ -319,8 +319,13 @@ struct Common {
     /// as any question's (--scan-partitions).
     #[arg(long, default_value_t = 0)]
     long_scan_partitions: usize,
-    /// Threads of their own that long questions are answered on, so that
-    /// the reader's threads are left to the others. 0: the reader's.
+    /// Threads of their own that long questions' rows are read on. 0: the
+    /// reader's, as what is said of long questions was measured. They are
+    /// no wall: a long question's plan is made on the reader's threads; a
+    /// connection to the store that one of these threads opens is driven
+    /// by it for whoever uses the connection next; and what a long
+    /// question holds of the scans' room and of memory comes back when
+    /// one of these threads lets go of it. Not measured under load.
     #[arg(long, default_value_t = 0)]
     long_threads: usize,
     /// The niceness of those threads, 0 to 19: with as many of them as the
@@ -596,7 +601,7 @@ fn main() -> Result<()> {
                 taken: siglake_query::server::TAKEN,
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
-            let held_to = siglake::limits::Limits::named(held_to.as_deref())?;
+            let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
                 let (bytes, took) = siglake_query::program::read();
                 eprintln!("read {} MiB of the program in {:.0} ms", bytes >> 20, took.as_secs_f64() * 1e3);

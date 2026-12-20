@@ -615,7 +615,7 @@ impl Unanswered {
             Unanswered::Away(_) => Unanswered::Away(said()),
             Unanswered::Time(limit) => Unanswered::Time(*limit),
             Unanswered::NotFor => Unanswered::NotFor,
-            // As it was told: what it says of the places is told with it.
+            // With when to ask again, which is told with it.
             Unanswered::Busy(full) => Unanswered::Busy(match full.downcast_ref::<lanes::Full>() {
                 Some(full) => anyhow::Error::new(*full),
                 None => said(),
@@ -1757,7 +1757,11 @@ impl Engine {
         if settings.partitions > 0 {
             state.config_mut().options_mut().execution.target_partitions = settings.partitions;
         }
-        question.planned_again();
+        // What the question has counted of its plan until here is the
+        // first plan's, and so is what the reader has counted of its
+        // tables: what is said of this question's plan is counted from
+        // here, and so said once ([`Engine::stats`]).
+        question.planned_again_from(self.totals());
         let plan = lanes::QUESTION.scope(question.clone(), state.create_physical_plan(&logical)).await.map_err(Unanswered::of)?;
         Ok((plan, Arc::new(datafusion::execution::TaskContext::from(&state).with_runtime(mine.env()))))
     }
@@ -1829,7 +1833,7 @@ impl Engine {
         // reckoned and at the most. Counted to this plan as its scans
         // were made ([`parquet_io::RoomShare::plans`]): nothing of a question
         // planned at the same instant is in it, whoever asked that one.
-        let question = self.lanes.question();
+        let question = self.lanes.plan_only();
         let plan = parquet_io::PLANNED_FOR.scope(question.share().clone(), lanes::QUESTION.scope(question.clone(), frame.create_physical_plan())).await.map_err(Unanswered::of)?;
         let [files, row_groups, rows, bytes, most] = question.planned();
         let mut text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
@@ -2126,6 +2130,19 @@ impl Engine {
             let get = |root: &Value| path.iter().fold(Some(root), |v, key| v?.get(key)).and_then(Value::as_u64).unwrap_or(0);
             json!(get(&after).saturating_sub(get(before)))
         };
+        // What says how much a plan found to read, beside what it was
+        // planned to read, which is the question's own count (below): of
+        // a long question whose plan was made a second time, for fewer
+        // partitions, this is the second plan's, counted on the table
+        // from where that began. Counted from the question's beginning it
+        // would be said twice over. The times and the reads of both plans
+        // are the question's, and stay whole.
+        const OF_THE_PLAN: [&str; 7] = ["files_in_range", "files_asked", "files_by_minute", "rows_from_index", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range"];
+        let again_from = question.as_ref().and_then(|question| question.again_from());
+        let of_the_plan = |path: &[&str]| -> Value {
+            let get = |root: &Value| path.iter().fold(Some(root), |v, key| v?.get(key)).and_then(Value::as_u64).unwrap_or(0);
+            json!(get(&after).saturating_sub(get(again_from.as_ref().unwrap_or(before))))
+        };
         let mut stats = serde_json::Map::new();
         stats.insert("elapsed_ms".into(), json!(elapsed.as_secs_f64() * 1e3));
         stats.insert("plan_ms".into(), json!(planned.as_secs_f64() * 1e3));
@@ -2220,6 +2237,7 @@ impl Engine {
             for key in ["files_in_range", "files_asked", "files_by_minute", "files_to_read", "row_groups_to_read", "rows_from_index", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most", "row_groups_out_of_reach", "row_groups_out_of_range", "row_groups_in_range", "lookups_us", "footers_us", "index_files_opened", "index_open_us", "dictionary_blocks", "dictionary_blocks_kept", "postings_blocks", "postings_rows", "footers_read", "scan_reads", "scan_read_us", "pack_answered", "pack_passed", "pack_terms", "pack_directory_us", "pack_read_us", "pack_terms_us", "tally_answered", "tally_passed", "tallies_read", "tally_us"] {
                 let value = match ["files_to_read", "row_groups_to_read", "rows_to_read", "bytes_to_read", "bytes_to_read_at_most"].iter().position(|planned| *planned == key) {
                     Some(nth) => json!(own[nth]),
+                    None if OF_THE_PLAN.contains(&key) => of_the_plan(&["tables", name, key]),
                     None => delta(&["tables", name, key]),
                 };
                 if value != json!(0) {
