@@ -34,11 +34,12 @@ struct Common {
     #[arg(long, default_value = "us-west-2")]
     region: String,
     /// Streams a scan reads its row groups in: the reads of the store in the
-    /// air at once. A scan under a sort that keeps the latest or the
-    /// earliest few rows has no more than 32 of them, or two a processor
-    /// where that is more, since every stream begins a row group before
-    /// the sort can say it is not needed; one of no more than half as many
-    /// row groups again has the streams it would have under any other sort.
+    /// air at once. The scans under a sort that keeps the latest or the
+    /// earliest few rows have no more than 32 of them between them,
+    /// whatever the threads, since every stream begins a row group before
+    /// the sort can say it is not needed; where they have no more than 48
+    /// row groups, or no more rows than the sort keeps, they have the
+    /// streams they would have under any other sort.
     #[arg(long, default_value_t = 128)]
     scan_partitions: usize,
     /// Index files asked at once.

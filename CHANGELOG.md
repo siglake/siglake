@@ -38,25 +38,49 @@
   its streams, and every stream begins one before the sort has said what it
   no longer needs; what is begun is read as it was chosen. With the 128
   streams a scan has (`--scan-partitions`) that was up to 128 row groups
-  begun for rows the first few held. Such a scan has 32 streams now, or two
-  a processor where that is more. A scan the table leaves no more than half
-  as many row groups again (48) has the streams it had: the hundred latest
-  rows that hold a rare word, of a billion rows of logs, are spread over 41
-  row groups, 35 of which reach as late as the hundredth of them, and those
-  are read soonest together (217 ms by a stream each, 253 ms by 32). On a
-  machine of sixteen processors, each asked again of a reader that keeps
-  nothing of the data and each with the same rows: of ten billion rows of
-  logs, the hundred latest rows that hold a common word took 0.80 to 0.96 s
-  and take 0.33 to 0.47 s (662 to 720 MiB read, and 138 to 166), those of a
-  rare word in 71 row groups 0.44 to 0.49 s and 0.40 to 0.41 (239 to 243
+  begun for rows the first few held. The scans under such a sort have 32
+  streams between them now, whatever the reader's threads and the machine's
+  processors: what a stream waits for is the store, and 32 answered a common
+  word soonest on sixteen processors and on 32. A question that bounds the
+  time inside a file is answered by two scans, of the row groups its range
+  holds whole and of those it ends within, and they share the 32 by their
+  row groups. Three kinds of sort have the streams they had. One whose scans
+  are left no more than 48 row groups, half as many again as 32: the hundred
+  latest rows that hold a rare word, of a billion rows of logs, are spread
+  over 41 row groups, 35 of which reach as late as the hundredth of them,
+  and those are read soonest together (217 ms by a stream each, 253 ms by
+  32, on sixteen processors). One that keeps as many rows as its scans give,
+  or more, which reads every row group whatever it is told: a hundred
+  thousand rows asked of a word that 50,565 hold, in 117 row groups, took
+  410 ms by a stream each and 506 by 32. And one whose scans were told of
+  fewer streams.
+
+  On a machine of sixteen processors, each asked again of a reader that
+  keeps nothing of the data and each with the same rows: of ten billion rows
+  of logs, the hundred latest rows that hold a common word took 0.80 to 0.96
+  s and take 0.33 to 0.47 s (662 to 720 MiB read, and 138 to 166), those of
+  a rare word in 71 row groups 0.44 to 0.49 s and 0.40 to 0.41 (239 to 243
   MiB, and 140 to 149), and those of one service of many, a few rows in each
-  of 208 row groups, 0.33 to 0.34 s and 0.29 to 0.30 (54 MiB, and 17). Of
-  109 GiB of spans with long text, the twenty latest calls that hold a word,
-  asked of a reader just started, took 2.8 s and take 2.7 (1.49 GiB read in
-  230 requests, and 1.47 in 106), and on a reader whose scans have room for
+  of 208 row groups, 0.33 to 0.34 s and 0.29 to 0.30 (54 MiB, and 17). The
+  hundred thousand latest that hold a common word took 1.31 s and take 0.62.
+  Asked since a time inside a file, of a word with a comparison beside it
+  that each row is read for, the hundred latest rows of ten billion took
+  1.36 s and take 0.32 (1,155 MiB read, and 167: 279 row groups in two
+  scans), and of a billion 0.47 s and 0.28 (355 MiB, and 169). Of 109 GiB of
+  spans with long text, the twenty latest calls that hold a word, asked of a
+  reader just started, took 2.8 s and take 2.7 (1.49 GiB read in 230
+  requests, and 1.47 in 106), and on a reader whose scans have room for
   every stream at once 4.4 s and 2.8 (3.50 GiB, and 1.68). The same question
   for a word no call holds, which reads every row group, takes what it took
-  (101 s, and 102; one asking each). Scans under no such sort have the
+  (101 s, and 102; one asking each).
+
+  On a machine of 32 processors, the same three tables of ten billion rows
+  asked by 128 streams and by 32: a common word's hundred latest rows took
+  0.80 to 0.81 s and 0.32, a rare word's 0.45 to 0.51 s and 0.39 to 0.53,
+  one table of the three the slower by 32, and one service's 0.31 to 0.33 s
+  and 0.29 to 0.31. That last is the one kind of question more streams
+  answered sooner there, 0.26 to 0.28 s by a stream for each of its row
+  groups, which read 55 MiB for 17. Scans under no such sort have the
   streams they had.
 
 ## 1.0.1, 20 December 2026
