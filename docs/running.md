@@ -24,6 +24,20 @@ prototype's repository, before the code moved here.
   (`gs://bucket/prefix`) is taken wherever S3 is: how its credentials
   are found and what has been run there is under
   [Google Cloud Storage](#google-cloud-storage).
+  A table with no catalog is kept by its own directory, and each of its
+  versions goes to one writer by a write the store makes only where no
+  object has the name yet (`If-None-Match: *`). S3 and Google Cloud
+  Storage have it. Of a store that answers that it has no such write
+  (501), a server says so: it ends when it is to make the table, and at a
+  commit it says it each time it tries. Such a store takes tables kept in
+  a catalog, where the catalog says whose each version is. A store that
+  takes the write and does not hold to its condition says nothing, and a
+  server does not tell it from one that does: that takes writing one name
+  twice, which it does not do, and there two writers of one table would
+  each take a version for its own. Before a table without a catalog goes
+  to a store that is neither of the two, write one name twice with the
+  condition (`aws s3api put-object --if-none-match '*'`, with the
+  store's endpoint): the second has to be refused (412).
 - **A disk for each ingest server's write-ahead log** (`--wal-dir`). A
   request is acknowledged once it is synced there, so the disk's sync rate
   bounds the ingest rate. Measured on local NVMe and on EBS gp3 at 8,000 IOPS
@@ -1402,7 +1416,14 @@ request the client has given up on.
 
 - **A server** tries the upload of a file again until it is stored, and a
   commit likewise: the rows are acknowledged, and until they are committed
-  they are in its log. A merge that fails leaves its sources as they were
+  they are in its log. While a store pushes back, the uploads to its
+  bucket take turns. The store's client sends a request again by itself
+  (after 100 ms, later each time, as often as it may), each request by
+  itself; once it has given up on one, refused with 429 or 5xx or not
+  answered, one upload is tried at a time, 200 ms after the last and twice
+  as long after each that fails, five seconds at the most, until one goes
+  through. Then the rest go on together, and the log says when this
+  begins and when it ends. A merge that fails leaves its sources as they were
   and is made again after a wait of its own: half a second after it first
   fails, twice as long after each time more, five minutes at the most, so
   that a store that refuses everything at once is not asked for the same

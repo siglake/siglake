@@ -3668,15 +3668,39 @@ async fn put_new(store: &Store, key: &StorePath, body: Vec<u8>) -> Result<bool> 
     match store.store.put_opts(key, PutPayload::from(body), opts).await {
         Ok(_) => Ok(true),
         Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
-        Err(err) => Err(anyhow!(err).context(format!("put {key}"))),
+        Err(err) => {
+            let none = no_conditional_write(&err);
+            let err = anyhow!(err).context(format!("put {key}"));
+            Err(if none { err.context(NO_CONDITIONAL_WRITE) } else { err })
+        }
     }
+}
+
+/// What is said when a store answers such a write that it has none.
+const NO_CONDITIONAL_WRITE: &str = "the store says it has no write that is made only where no object has the name yet (`If-None-Match: *`). A table kept by its own directory gives each of its versions to one writer by such a write, so it cannot be written in this store: keep the table in a catalog (SIGLAKE_CATALOG), which then says whose each version is, or use a store that has the write";
+
+/// Whether a store's answer to a write made only where no object has the
+/// name says that it has no such write: the client's own word for it, or
+/// the store's 501. A store that takes the write and does not hold to its
+/// condition says nothing, and is not told from one that does but by
+/// writing a name twice.
+fn no_conditional_write(err: &object_store::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(said) = cause {
+        if said.to_string().contains("501 Not Implemented") {
+            return true;
+        }
+        cause = said.source();
+    }
+    matches!(err, object_store::Error::NotImplemented { .. })
 }
 
 /// An unconditional put of a uniquely named file, retried until it lands.
 async fn put_retry(store: &Store, key: &StorePath, body: Vec<u8>) {
-    let body = Bytes::from(body);
+    let (body, pace) = (Bytes::from(body), crate::sink::Pace::of(store));
     let mut attempt = 0u64;
-    while let Err(err) = store.store.put(key, PutPayload::from(body.clone())).await {
+    // In its turn among the uploads to the store, while it pushes back.
+    while let Err(err) = pace.tried(|| async { Ok(store.store.put(key, PutPayload::from(body.clone())).await?) }).await {
         attempt += 1;
         eprintln!("put {key} failed (attempt {attempt}): {err:#}");
         tokio::time::sleep(Duration::from_millis(200 * attempt.min(25))).await;
@@ -3690,8 +3714,8 @@ async fn put_large_retry(store: &Store, key: &StorePath, body: Bytes) {
     if body.len() <= 2 * PART_BYTES {
         return put_retry(store, key, body.to_vec()).await;
     }
-    let mut attempt = 0u64;
-    while let Err(err) = crate::sink::put_multipart(store, key, body.clone(), PART_BYTES, 16).await {
+    let (mut attempt, pace) = (0u64, crate::sink::Pace::of(store));
+    while let Err(err) = pace.tried(|| crate::sink::put_multipart(store, key, body.clone(), PART_BYTES, 16)).await {
         attempt += 1;
         eprintln!("put {key} failed (attempt {attempt}): {err:#}");
         tokio::time::sleep(Duration::from_millis(200 * attempt.min(25))).await;
@@ -3753,6 +3777,80 @@ mod tests {
 
     use super::*;
     use crate::sink::SinkSpec;
+
+    /// A store that answers a write made only where no object has the name
+    /// as `says`: with the 501 of a store that has no such write, with the
+    /// client's own word for that, or with a refusal for having too much.
+    #[derive(Debug)]
+    struct Unconditional(Arc<dyn ObjectStore>, &'static str);
+
+    impl std::fmt::Display for Unconditional {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "unconditional({})", self.0)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Unconditional {
+        async fn put_opts(&self, location: &StorePath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
+            if !matches!(opts.mode, PutMode::Create) {
+                return self.0.put_opts(location, payload, opts).await;
+            }
+            let gave_up = |status: &str| object_store::Error::Generic {
+                store: "S3",
+                source: format!("Error performing PUT {location} in 3.1s, after 6 retries, max_retries: 6, retry_timeout: 120s  - Server returned non-2xx status code: {status}").into(),
+            };
+            Err(match self.1 {
+                "501" => gave_up("501 Not Implemented: <Error><Code>NotImplemented</Code></Error>"),
+                "own" => object_store::Error::NotImplemented { operation: "a put with a condition".into(), implementer: "Unconditional".into() },
+                _ => gave_up("503 Service Unavailable: <Error><Code>SlowDown</Code></Error>"),
+            })
+        }
+
+        async fn put_multipart_opts(&self, location: &StorePath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &StorePath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.0.get_opts(location, options).await
+        }
+
+        fn delete_stream(&self, locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+            self.0.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&StorePath>) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.0.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&StorePath>) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(&self, from: &StorePath, to: &StorePath, options: object_store::CopyOptions) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A table kept by its own directory is not made in a store that says
+    /// it has no write made only where no object has the name, and what
+    /// ends the program says so, and what to do, before what the store
+    /// said. Any other failure of that write is said as it was.
+    #[tokio::test]
+    async fn a_store_that_says_it_has_no_conditional_write_is_said_to_have_none() {
+        let made = |says: &'static str| async move {
+            let store = Store { store: Arc::new(Unconditional(Arc::new(object_store::memory::InMemory::new()), says)), prefix: String::new(), url: format!("memory:///unconditional-{says}"), pointer: None, again: None };
+            let failed = Table::open_or_create(store, TableOptions::default()).await.err().expect("a table made without the write that makes it");
+            format!("{failed:#}")
+        };
+        for (says, with) in [("501", "501 Not Implemented"), ("own", "a put with a condition")] {
+            let said = made(says).await;
+            assert!(said.starts_with("the store says it has no write that is made only where no object has the name yet (`If-None-Match: *`)."), "{said}");
+            assert!(said.contains("keep the table in a catalog (SIGLAKE_CATALOG)") && said.contains(": put ") && said.to_lowercase().contains(&with.to_lowercase()), "{said}");
+        }
+        let said = made("503").await;
+        assert!(said.starts_with("put ") && said.contains("503 Service Unavailable") && !said.contains("no write"), "{said}");
+    }
 
     #[test]
     fn a_retention_that_cannot_be_read_keeps_every_row() {

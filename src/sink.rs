@@ -1675,27 +1675,7 @@ impl Uploader {
                 // The index first, so a data file is never visible without it.
                 let objects = job.sidecar.iter().map(|(path, bytes)| (path.as_str(), bytes)).chain([(job.relative_path.as_str(), &job.bytes)]);
                 for (path, bytes) in objects {
-                    let key = store.key(path);
-                    let mut attempt = 0u32;
-                    loop {
-                        let result = if bytes.len() > threshold {
-                            put_multipart(store, &key, bytes.clone(), part_bytes, part_concurrency).await
-                        } else {
-                            store.store.put(&key, PutPayload::from(bytes.clone())).await.map(|_| ()).map_err(Into::into)
-                        };
-                        match result {
-                            Ok(()) => break,
-                            Err(err) => {
-                                // The client already retries transient failures.
-                                // Keep trying here too: the rows are acknowledged
-                                // and this is the only copy outside the WAL.
-                                attempt += 1;
-                                metrics.upload_retries.fetch_add(1, Relaxed);
-                                eprintln!("upload {key} failed (attempt {attempt}): {err:#}");
-                                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt.min(25)))).await;
-                            }
-                        }
-                    }
+                    put_until_stored(store, &store.key(path), bytes, threshold, part_bytes, part_concurrency, &metrics).await;
                 }
             }
             metrics.upload_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
@@ -1888,6 +1868,125 @@ pub(crate) async fn put_multipart(store: &Store, key: &StorePath, bytes: Bytes, 
     upload.finish().await
 }
 
+/// Store `bytes` under `key`, however many tries it takes: the rows are
+/// acknowledged, and this is their only copy outside the write-ahead log.
+/// The client has already sent again what failed for a moment; what it
+/// gave up on is tried again here, later each time, and in its turn among
+/// the uploads to the store while the store pushes back ([`Pace`]).
+async fn put_until_stored(store: &Store, key: &StorePath, bytes: &Bytes, threshold: usize, part_bytes: usize, part_concurrency: usize, metrics: &Metrics) {
+    let pace = Pace::of(store);
+    let mut attempt = 0u32;
+    loop {
+        let tried = pace.tried(|| async {
+            match bytes.len() > threshold {
+                true => put_multipart(store, key, bytes.clone(), part_bytes, part_concurrency).await,
+                false => Ok(store.store.put(key, PutPayload::from(bytes.clone())).await.map(|_| ())?),
+            }
+        });
+        let Err(err) = tried.await else { break };
+        attempt += 1;
+        metrics.upload_retries.fetch_add(1, Relaxed);
+        eprintln!("upload {key} failed (attempt {attempt}): {err:#}");
+        tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt.min(25)))).await;
+    }
+}
+
+/// What the uploads to one store share of its pushing back.
+///
+/// The store's client sends a request again by itself: after 100 ms, twice
+/// as long after each time more up to 15 s, each wait spread at random, as
+/// many times as [`StoreOptions::retries`] says and for two minutes at the
+/// most; a request the store refuses for having too much (429, 5xx) or
+/// that got no answer. It does so for each request by itself. What is left
+/// when it gives up is tried again by whoever must have the object stored,
+/// each upload by itself too: a server with thirty-two uploads under way,
+/// all of them refused, sent thirty-two again, and again, into a store
+/// that was saying it had too much.
+///
+/// So the uploads to one store take turns while it pushes back. From a
+/// try that the client gave up on until a try goes through, one upload is
+/// tried at a time, 200 ms after the last and twice as long after each
+/// that fails, five seconds at the most. The first that goes through lets
+/// the rest go on together. Nothing waits while the store takes what it
+/// is sent.
+///
+/// Only what the client gave up on counts. A refusal that is an answer
+/// (no such object, no permission, a condition not met) says nothing of
+/// how much the store will take.
+pub(crate) struct Pace {
+    /// The store, as far as it is one to whoever limits it: the bucket.
+    of: String,
+    /// How many tries running the store has pushed back: none while it
+    /// takes what it is sent.
+    pushed: std::sync::atomic::AtomicU32,
+    turn: tokio::sync::Mutex<()>,
+}
+
+static PACES: Mutex<Vec<Arc<Pace>>> = Mutex::new(Vec::new());
+
+const PUSHED_PAUSE: Duration = Duration::from_millis(200);
+const PUSHED_PAUSE_MOST: Duration = Duration::from_secs(5);
+
+/// How long after the last try the next is made, the store having pushed
+/// back `pushed` tries running.
+fn pause_after(pushed: u32) -> Duration {
+    PUSHED_PAUSE.saturating_mul(1 << (pushed.max(1) - 1).min(16)).min(PUSHED_PAUSE_MOST)
+}
+
+/// Whether a try failed for the store's pushing back: the store's error is
+/// the one its client ends with when it has sent a request as often as it
+/// may, or got no answer in time.
+fn pushes_back(err: &anyhow::Error) -> bool {
+    err.chain().find_map(|cause| cause.downcast_ref::<object_store::Error>()).is_some_and(|err| matches!(err, object_store::Error::Generic { .. }))
+}
+
+impl Pace {
+    /// The one the uploads to `store` share: one for a bucket, whatever the
+    /// table, and one for each directory of a store on disk.
+    pub(crate) fn of(store: &Store) -> Arc<Pace> {
+        let of = match store.url.split_once("://") {
+            Some((scheme, rest)) if !matches!(scheme, "file" | "memory") => format!("{scheme}://{}", rest.split('/').next().unwrap_or(rest)),
+            _ => store.url.clone(),
+        };
+        let mut paces = PACES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pace) = paces.iter().find(|pace| pace.of == of) {
+            return pace.clone();
+        }
+        let pace = Arc::new(Pace { of, pushed: Default::default(), turn: Default::default() });
+        paces.push(pace.clone());
+        pace
+    }
+
+    /// One try of an upload: at once while the store takes what it is
+    /// sent, and in its turn while it pushes back.
+    pub(crate) async fn tried<T, Tried: std::future::Future<Output = Result<T>>>(&self, go: impl FnOnce() -> Tried) -> Result<T> {
+        let turn = match self.pushed.load(Relaxed) {
+            0 => None,
+            _ => Some(self.turn.lock().await),
+        };
+        // Whoever had the turn before may have got through.
+        let pushed = self.pushed.load(Relaxed);
+        let Some(_turn) = turn.filter(|_| pushed > 0) else {
+            let went = go().await;
+            if went.as_ref().is_err_and(pushes_back) && self.pushed.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() {
+                eprintln!("{} pushes back: uploads to it are tried one at a time until one goes through", self.of);
+            }
+            return went;
+        };
+        tokio::time::sleep(pause_after(pushed)).await;
+        let went = go().await;
+        match &went {
+            Ok(_) => {
+                self.pushed.store(0, Relaxed);
+                eprintln!("uploads to {} go through again", self.of);
+            }
+            Err(err) if pushes_back(err) => self.pushed.store(pushed.saturating_add(1), Relaxed),
+            Err(_) => {}
+        }
+        went
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1904,11 +2003,15 @@ mod tests {
         ended: Arc<AtomicU64>,
         given_up: Arc<AtomicU64>,
         held: Arc<tokio::sync::watch::Sender<bool>>,
+        /// While this says so every object put whole is refused as by a
+        /// store that has too much, and how many have been.
+        refusing: std::sync::atomic::AtomicBool,
+        refused: AtomicU64,
     }
 
     impl Sent {
         fn over(fails_from: u64) -> (Store, Arc<Sent>) {
-            let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0) });
+            let sent = Arc::new(Sent { inner: Arc::new(object_store::memory::InMemory::new()), fails_from, begun: Default::default(), ended: Default::default(), given_up: Default::default(), held: Arc::new(tokio::sync::watch::channel(false).0), refusing: Default::default(), refused: Default::default() });
             (Store { store: sent.clone(), prefix: String::new(), url: "memory:///sent".into(), pointer: None, again: None }, sent)
         }
 
@@ -1927,6 +2030,12 @@ mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for Sent {
         async fn put_opts(&self, location: &StorePath, payload: PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            if self.refusing.load(Relaxed) {
+                // As long in the answering as lets the tries made together be under way together.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.refused.fetch_add(1, Relaxed);
+                return Err(object_store::Error::Generic { store: "sent", source: "Error performing PUT after 6 retries - Server returned non-2xx status code: 503 Service Unavailable: SlowDown".into() });
+            }
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -1990,6 +2099,48 @@ mod tests {
             self.given_up.fetch_add(1, Relaxed);
             self.upload.abort().await
         }
+    }
+
+    /// While a store pushes back, the uploads to it take turns: after the
+    /// tries it refused, one upload is tried at a time, later each time,
+    /// until one goes through, and then the rest go on together. Twelve
+    /// uploads refused for a second and a half are refused fourteen times
+    /// between them, where each trying by itself they were refused four
+    /// times each.
+    #[tokio::test(start_paused = true)]
+    async fn uploads_to_a_store_that_pushes_back_take_turns() {
+        use futures_util::TryStreamExt;
+        assert_eq!([1, 2, 3, 5, 6, 40].map(|pushed| pause_after(pushed).as_millis()), [200, 400, 800, 3200, 5000, 5000]);
+        let refused = || object_store::Error::Generic { store: "S3", source: "503 Slow Down".into() };
+        assert!(pushes_back(&anyhow::Error::new(refused())) && pushes_back(&anyhow::Error::new(refused()).context("put data/a")));
+        assert!(!pushes_back(&anyhow::Error::new(object_store::Error::NotFound { path: "a".into(), source: "none".into() })) && !pushes_back(&anyhow::anyhow!("no")));
+
+        let (store, sent) = Sent::over(u64::MAX);
+        let store = Store { url: "memory:///pushing-back".into(), ..store };
+        let metrics = Arc::new(Metrics::default());
+        let bytes = Bytes::from(vec![7u8; 512]);
+        sent.refusing.store(true, Relaxed);
+        let uploads: Vec<_> = (0..12)
+            .map(|upload| {
+                let (store, bytes, metrics) = (store.clone(), bytes.clone(), metrics.clone());
+                tokio::spawn(async move { put_until_stored(&store, &store.key(&format!("data/{upload}")), &bytes, usize::MAX, 1024, 2, &metrics).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let refused = sent.refused.load(Relaxed);
+        assert_eq!(refused, 14, "the twelve that were under way together, and two tries after them");
+        assert!(Pace::of(&store).pushed.load(Relaxed) > 0);
+        // The store takes what it is sent again: the next in turn goes
+        // through, and all of them are stored.
+        sent.refusing.store(false, Relaxed);
+        for upload in uploads {
+            upload.await.unwrap();
+        }
+        assert_eq!(store.store.list(None).try_collect::<Vec<_>>().await.unwrap().len(), 12);
+        assert_eq!((sent.refused.load(Relaxed), Pace::of(&store).pushed.load(Relaxed), metrics.upload_retries.load(Relaxed)), (refused, 0, refused));
+        // One pace for a bucket, whatever the table in it.
+        let of = |url: &str| Pace::of(&Store { url: url.into(), ..store.clone() }).of.clone();
+        assert_eq!((of("s3://bucket/a/logs"), of("s3://bucket/b"), of("file:///tmp/a/logs")), ("s3://bucket".to_owned(), "s3://bucket".to_owned(), "file:///tmp/a/logs".to_owned()));
     }
 
     /// An upload in parts that will not be ended is given up in the store,

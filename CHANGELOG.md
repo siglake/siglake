@@ -162,6 +162,27 @@
   long as it lasts, with what the merges of old files need together: no
   other begins that does not fit beside it. Those already under way are
   not stopped. In 1.0.1.
+- **A store that says it has no conditional write is said to have none.** A
+  table with no catalog gives each of its versions to one writer by a
+  write the store makes only where no object has the name yet
+  (`If-None-Match: *`). In a store that answers 501 to that, a server
+  ended with the store's own words, which named neither the write nor
+  what to do. It now says that the store has no such write, that a table
+  kept by its own directory cannot be written there, and that a catalog
+  (`SIGLAKE_CATALOG`) or a store with the write is the way. A store that
+  takes the write without holding to its condition is still not told
+  from one that does: how to try one is under "What it needs" in
+  [running.md](docs/running.md).
+- **Uploads to a store that pushes back take turns.** A server tries an
+  upload again until it is stored, each upload by itself, on top of what
+  the store's client sends again: with thirty-two under way and a store
+  refusing for having too much, thirty-two were sent again each time.
+  Once the client has given up on a request (429, 5xx, no answer), the
+  uploads to that bucket now go one at a time, 200 ms after the last and
+  twice as long after each that fails, five seconds at the most, until
+  one goes through; then they go on together. Files of rows and the
+  files of a commit alike. Nothing waits while the store takes what it
+  is sent.
 
 ## 1.0.1, 20 December 2026
 
