@@ -29,7 +29,8 @@ pub const MODERN: &str = "2026-07-28";
 /// The revisions that begin with `initialize`, the newest first.
 pub const LEGACY: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+/// Where a request of the modern era bears its protocol version, in `params._meta`.
+pub const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
@@ -229,6 +230,23 @@ impl Answered {
     }
 }
 
+/// An answer to a request: its line, and what a transport that says more
+/// than the line, as HTTP does with a status, needs to know of it.
+#[derive(Debug)]
+pub struct Answer {
+    pub line: String,
+    /// The code of the JSON-RPC error the line is, where it is one.
+    pub error: Option<i64>,
+    /// The line is a tool's result that says its call failed (`isError`).
+    pub tool_failed: bool,
+}
+
+impl Answer {
+    fn refused(id: &str, refusal: Refusal) -> Answer {
+        Answer { error: Some(refusal.code), tool_failed: false, line: refusal_line(id, refusal) }
+    }
+}
+
 /// What a tool tells: text for a model to read, and the same as JSON on one line.
 #[derive(Debug)]
 struct Told {
@@ -239,7 +257,8 @@ struct Told {
     beside: Option<String>,
 }
 
-fn supported() -> Vec<&'static str> {
+/// The revisions served, the newest first.
+pub fn supported() -> Vec<&'static str> {
     std::iter::once(MODERN).chain(LEGACY).collect()
 }
 
@@ -297,8 +316,14 @@ struct Written<'a> {
 }
 
 /// A message's id as the message wrote it.
-fn id_as_written(message: &str) -> Option<&str> {
+pub fn id_as_written(message: &str) -> Option<&str> {
     serde_json::from_str::<Written>(message).ok()?.id.map(RawValue::get)
+}
+
+/// The messages of a batch, each as it was written; none where `batch` is
+/// no list.
+pub fn batch_as_written(batch: &str) -> Vec<&str> {
+    serde_json::from_str::<Vec<&RawValue>>(batch).unwrap_or_default().into_iter().map(RawValue::get).collect()
 }
 
 fn result_line(id: &str, answered: Answered, era: Era) -> String {
@@ -492,17 +517,29 @@ impl Arguments<'_> {
     }
 }
 
+/// What a failure of the kind `token` is told to do, by the server an
+/// agent's host starts: the transport knows where its token is set.
+const TOKEN_OF_A_STARTED_SERVER: &str = "the token is given where this server is started (SIGLAKE_TOKEN, --token-file or a profile), not in a call";
+
 pub struct Server {
     client: Client,
     limits: Limits,
     retries: u32,
+    token_hint: Cow<'static, str>,
     /// A turn for each call that may ask the reader at once.
     turns: tokio::sync::Semaphore,
 }
 
 impl Server {
     pub fn new(client: Client, limits: Limits, retries: u32) -> Server {
-        Server { client, limits, retries, turns: tokio::sync::Semaphore::new(MOST_CALLS) }
+        Server { client, limits, retries, token_hint: Cow::Borrowed(TOKEN_OF_A_STARTED_SERVER), turns: tokio::sync::Semaphore::new(MOST_CALLS) }
+    }
+
+    /// The same server, telling a failure of the kind `token` these words
+    /// for what to do: where the token is set is the transport's to know.
+    pub fn hinting_of_a_token(mut self, hint: impl Into<Cow<'static, str>>) -> Server {
+        self.token_hint = hint.into();
+        self
     }
 
     /// Wait for a turn to ask the reader: `MOST_CALLS` calls ask at once.
@@ -519,8 +556,13 @@ impl Server {
     /// The same, with the message's id as the message wrote it, where its
     /// own text is at hand: the answer says the id back exactly so.
     pub async fn answer_as(&self, message: &Value, written: Option<&str>) -> Option<String> {
+        self.answered(message, written).await.map(|answer| answer.line)
+    }
+
+    /// The same, with what the answer is beside its line ([`Answer`]).
+    pub async fn answered(&self, message: &Value, written: Option<&str>) -> Option<Answer> {
         let Some(object) = message.as_object() else {
-            return Some(refusal_line(NO_ID, Refusal::request("a message is a JSON object")));
+            return Some(Answer::refused(NO_ID, Refusal::request("a message is a JSON object")));
         };
         let id: Option<String> = match object.get("id") {
             Some(id) if id.is_string() || id.is_number() => Some(written.map(str::to_string).unwrap_or_else(|| id.to_string())),
@@ -528,32 +570,35 @@ impl Server {
             // An answer to a request this server never made: not a request.
             Some(Value::Null) if !object.contains_key("method") => None,
             // A notification has no id. One that is null is a request made wrong, and is told so.
-            Some(Value::Null) => return Some(refusal_line(NO_ID, Refusal::request("an id is text or a number, and this one is null: a notification has no id at all"))),
-            Some(_) => return Some(refusal_line(NO_ID, Refusal::request("an id is text or a number"))),
+            Some(Value::Null) => return Some(Answer::refused(NO_ID, Refusal::request("an id is text or a number, and this one is null: a notification has no id at all"))),
+            Some(_) => return Some(Answer::refused(NO_ID, Refusal::request("an id is text or a number"))),
         };
         let id = id.as_deref();
         if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return Some(refusal_line(id.unwrap_or(NO_ID), Refusal::request("a message says \"jsonrpc\": \"2.0\"")));
+            return Some(Answer::refused(id.unwrap_or(NO_ID), Refusal::request("a message says \"jsonrpc\": \"2.0\"")));
         }
         let Some(method) = object.get("method").and_then(Value::as_str) else {
             if object.contains_key("result") || object.contains_key("error") {
                 return None;
             }
-            return Some(refusal_line(id.unwrap_or(NO_ID), Refusal::request("a message has a method")));
+            return Some(Answer::refused(id.unwrap_or(NO_ID), Refusal::request("a message has a method")));
         };
         // Without an id it is a notification: nothing is answered, whatever it says.
         let id = id?;
         let params = object.get("params").filter(|params| !params.is_null());
         if params.is_some_and(|params| !params.is_object()) {
-            return Some(refusal_line(id, Refusal::params("params is an object")));
+            return Some(Answer::refused(id, Refusal::params("params is an object")));
         }
         let era = match era_of(method, params) {
             Ok(era) => era,
-            Err(refusal) => return Some(refusal_line(id, refusal)),
+            Err(refusal) => return Some(Answer::refused(id, refusal)),
         };
         Some(match self.request(method, params, era).await {
-            Ok(answered) => result_line(id, answered, era),
-            Err(refusal) => refusal_line(id, refusal),
+            Ok(answered) => {
+                let tool_failed = answered.fields.get("isError").and_then(Value::as_bool) == Some(true);
+                Answer { line: result_line(id, answered, era), error: None, tool_failed }
+            }
+            Err(refusal) => Answer::refused(id, refusal),
         })
     }
 
@@ -754,7 +799,7 @@ impl Server {
     /// A failure as a model is told it: one JSON object, its kind a word.
     fn wrong(&self, failure: Failure) -> String {
         let hint = failure.hint.clone().or_else(|| match failure.kind {
-            Kind::Token => Some("the token is given where this server is started (SIGLAKE_TOKEN, --token-file or a profile), not in a call".to_string()),
+            Kind::Token => Some(self.token_hint.to_string()),
             Kind::Time => Some(format!("narrow the question (fewer rows to read, an aggregate), or let it run longer with timeout_seconds, {} at the most", self.limits.most_seconds)),
             Kind::Memory => Some("the question holds too much at once: fewer groups, a narrower WHERE, or no sort of many rows".to_string()),
             Kind::Table => Some("a table the question names is not there: list_tables has them all".to_string()),
@@ -1479,5 +1524,53 @@ mod tests {
         assert_eq!((low.rows, low.bytes, low.seconds), (50, 4096, 10), "a default above the most is the most");
         assert_eq!(Limits::of(&args(50, 0, 10)).unwrap_err().kind, Kind::Usage);
         assert_eq!(Limits::of(&args(50, 4096, 0)).unwrap_err().kind, Kind::Usage);
+    }
+
+    /// A server whose reader is in its own process and answers every request with `status` and `body`.
+    fn within(status: u16, body: &'static str) -> Server {
+        use crate::http::{Fault, Handed, Takes};
+        use http_body_util::BodyExt;
+        let takes: Takes = Arc::new(move |_| -> std::pin::Pin<Box<dyn Future<Output = http::Response<Handed>> + Send>> {
+            Box::pin(async move { http::Response::builder().status(status).header("content-type", "application/json").body(http_body_util::Full::new(bytes::Bytes::from_static(body.as_bytes())).map_err(Fault::from).boxed_unsync()).unwrap() })
+        });
+        Server::new(Client::within(takes, Some(http::HeaderValue::from_static("Bearer a token"))), Limits::default(), 0)
+    }
+
+    #[tokio::test]
+    async fn an_answer_says_what_it_is_beside_its_line_for_a_transport_that_says_more() {
+        let server = within(200, r#"{"tables": [{"name": "acme.logs", "workspace": "acme", "table": "logs"}]}"#);
+        let listed = server.answered(&legacy("tools/call", json!({"name": "list_tables", "arguments": {}})), None).await.unwrap();
+        assert_eq!((listed.error, listed.tool_failed), (None, false), "{}", listed.line);
+        assert!(listed.line.contains("acme.logs") && listed.line.contains(r#""isError":false"#), "{}", listed.line);
+        // A method the server has not, a call of no tool, a version not served: each an error, by its code.
+        for (message, code) in [(legacy("prompts/list", json!({})), -32601), (legacy("tools/call", json!({"name": "no_such_tool"})), -32602), (json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}), -32600), (json!(7), -32600)] {
+            let refused = server.answered(&message, None).await.unwrap();
+            assert_eq!((refused.error, refused.tool_failed), (Some(code), false), "{}", refused.line);
+            assert_eq!(serde_json::from_str::<Value>(&refused.line).unwrap()["error"]["code"], code);
+        }
+        let mut other = modern("tools/list", json!({}));
+        other["params"]["_meta"][VERSION_KEY] = "2030-01-01".into();
+        assert_eq!(server.answered(&other, None).await.unwrap().error, Some(-32022));
+        // What is not answered has none, and the line alone is as it was.
+        assert!(server.answered(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), None).await.is_none());
+        let message = legacy("tools/list", json!({}));
+        assert_eq!(server.answered(&message, Some("1.0")).await.unwrap().line, server.answer_as(&message, Some("1.0")).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn where_a_token_is_set_is_said_by_whoever_holds_the_server() {
+        let refused = || within(403, r#"{"error": "the token is not for this workspace", "kind": "token"}"#);
+        let call = legacy("tools/call", json!({"name": "query_sql", "arguments": {"sql": "select 1"}}));
+        let hint = |answer: Answer| {
+            assert!(answer.tool_failed && answer.error.is_none(), "{}", answer.line);
+            let line: Value = serde_json::from_str(&answer.line).unwrap();
+            let text: Value = serde_json::from_str(line["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(text["kind"], "token");
+            text["hint"].as_str().unwrap().to_string()
+        };
+        // The program an agent's host starts says where it is started; another holder says its own.
+        assert_eq!(hint(refused().answered(&call, None).await.unwrap()), TOKEN_OF_A_STARTED_SERVER);
+        assert!(TOKEN_OF_A_STARTED_SERVER.contains("SIGLAKE_TOKEN"));
+        assert_eq!(hint(refused().hinting_of_a_token("it is set elsewhere").answered(&call, None).await.unwrap()), "it is set elsewhere");
     }
 }

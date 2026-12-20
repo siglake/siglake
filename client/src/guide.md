@@ -155,7 +155,7 @@ own words.
 | `time` | the question ran as long as it may | narrow it, or give it longer |
 | `memory` | the question needs more than questions may hold | fewer groups, a narrower question |
 | `busy`, `catalog`, `store` | the reader has as many questions as it takes, or could not reach its catalog or its store | nothing is wrong with the question: ask again |
-| `token` | the reader has tokens and knows none that was sent, or the token is not for a workspace the question names | it is set where this server is started, not in a call |
+| `token` | the reader has tokens and knows none that was sent, or the token is not for a workspace the question names | it is not set in a call, but where this server was set up for its host: tell the person |
 | `connect`, `reply`, `incomplete` | the reader could not be reached, what answered is not a reader, or the reply ended short | tell the person: it is not the question |
 | `size` | the question is longer than the reader takes | a shorter question |
 | `failed` | the reader itself failed | tell the person |
