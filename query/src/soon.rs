@@ -205,12 +205,21 @@ fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bo
 /// Whether a scan checks its rows: it is given something to ask of them
 /// that each row is read for. Two things it is given are not that. The
 /// sort's own word of what it still wants, whatever its keys. And a
-/// comparison of the table's time with a time ([`of_a_time`]), a bound of
-/// the question's range: the table has left out what the times of files,
-/// row groups and pages put outside it, and the rows are asked only where
-/// the range ends within a row group. Anything else asked of a time, the
-/// hour of its day or what is left of it by a thousand, no index answers,
-/// and every row is read for it as for a comparison of the text.
+/// bound of the question's range, the table's time before a time or
+/// after it ([`of_a_time`]): the table has left out what the times of
+/// files, row groups and pages put outside it, and the rows are asked
+/// only where the range ends within a row group. Anything else asked of
+/// a time is taken for a check: that it be a certain time, the hour of
+/// its day, what is left of it by a thousand. For the last two no index
+/// answers, and every row is read as for a comparison of the text.
+///
+/// A known limit, not measured: where row groups lie over one another in
+/// time a bound can end within many of them, and its form does not tell
+/// how many. A range that no row is in, between two times that each of a
+/// hundred row groups spans, is read for in every one of them by the
+/// few, at the cost of a search for what is not there. That was so
+/// before a scan's checks were looked at, and is so only where row groups
+/// overlap widely.
 fn asks_of_rows(source: &ParquetSource) -> bool {
     let Some(asked) = source.filter() else { return false };
     split_conjunction(&asked).into_iter().any(|part| !part.is::<DynamicFilterPhysicalExpr>() && of_a_time(part).is_none())
@@ -391,8 +400,8 @@ fn of_a_time(comparison: &Arc<dyn PhysicalExpr>) -> Option<(&str, Operator, i128
 ///
 /// A scan that checks its rows is left the streams it was planned with,
 /// and takes no part in the few: one given something to ask of each row
-/// that the table's indexes did not answer, and one under a filter. A
-/// comparison of the time with a time is no such thing: it is a bound of
+/// that the table's indexes did not answer, and one under a filter. The
+/// time before a time or after it is no such thing: it is a bound of
 /// the question's range, which the times of files, row groups and pages
 /// have answered but where the range ends within a row group. Anything
 /// else asked of the time is one, the hour of its day or what is left of
@@ -898,6 +907,24 @@ mod tests {
             let (found, _) = asked_with(&at, "logs", &sql, &options).await;
             assert_eq!(column(&found, "timestamp_ns"), wanted, "{sql}");
         }
+        // The same bounds asked of the table's time as a question has them: times written out, and
+        // BETWEEN, which takes in its last time. Each reaches the scan as the time before a time or after
+        // it, and the scans are the same two.
+        for said in ["timestamp >= '2023-11-14T22:22:05.5Z' and timestamp < '2023-11-14T23:28:45.5Z'", "timestamp between '2023-11-14T22:22:05.5Z' and '2023-11-14T23:28:45.5Z'"] {
+            let sql = format!("select timestamp_ns from logs where {said} order by timestamp_ns desc limit 5");
+            let plan = planned(&at, &sql, &options).await;
+            assert_eq!(streams_of(&plan), [30, 2], "{said}: {plan}");
+            let (found, _) = asked_with(&at, "logs", &sql, &options).await;
+            assert_eq!(column(&found, "timestamp_ns"), (4_521..4_526).rev().map(time).collect::<Vec<i64>>(), "{sql}");
+        }
+        // And a time worked out from the clock's, which is one time by when the table is asked. Whatever
+        // the clock says, every row is more than an hour before it, the rows being of 2023: from within
+        // the eleventh row group to the last, 89 row groups whole and the one the range begins within.
+        let sql = "select timestamp_ns from logs where timestamp >= '2023-11-14T22:22:05.5Z' and timestamp < now() - interval '1 hour' order by timestamp_ns desc limit 5";
+        let plan = planned(&at, sql, &options).await;
+        assert_eq!(streams_of(&plan), [31, 1], "{plan}");
+        let (found, _) = asked_with(&at, "logs", sql, &options).await;
+        assert_eq!(column(&found, "timestamp_ns"), (ROWS - 5..ROWS).rev().map(time).collect::<Vec<i64>>(), "{sql}");
         // Under no sort that keeps a few rows, the streams of each scan as it was planned.
         let plan = planned(&at, &format!("select timestamp_ns from logs where {within}"), &options).await;
         assert_eq!(streams_of(&plan), [79, 2], "{plan}");
@@ -921,7 +948,7 @@ mod tests {
     /// be checked: their scan has 32 streams whatever the reader's
     /// threads, and one that reads each row to check it has the streams it
     /// was planned with, whether what it checks is of the text or of the
-    /// time: only a comparison of the time with a time is no check. The
+    /// time: only that the time be before a time or after it is no check. The
     /// sort's own word of what it still wants is none either, though with
     /// a second key it names another column than the time. A hundred row
     /// groups that each span the same fifty seconds, so that none ends
@@ -944,7 +971,7 @@ mod tests {
             assert_eq!(streams_of(&plan), [100], "{threads} threads: {plan}");
         }
         let options = Options { scan_partitions: 128, target_partitions: 16, ..Options::default() };
-        // What is asked of the time and is no comparison of it with a time is read for in every row: what
+        // What is asked of the time, and is not that it be before a time or after it, is read for in every row: what
         // is left of it by a thousand, and the hour of its day.
         for check in ["timestamp_ns % 1000 = 0", "extract(hour from timestamp) < 24"] {
             let plan = planned(&at, &format!("select timestamp_ns from logs where {check} order by timestamp_ns desc limit 5"), &options).await;

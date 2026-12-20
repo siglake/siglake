@@ -50,9 +50,9 @@
 
   A scan that checks the rows it reads has the streams it had: one given
   something to ask of each row that no index answers (`body like '%…%'`,
-  and anything asked of the time but a comparison of it with a time, which
-  is a bound of the question's range). Where an index's answer is not exact,
-  the rows it names are checked: a phrase where the index holds no
+  and anything asked of the time but that it be before a time or after it,
+  which is a bound of the question's range). Where an index's answer is not
+  exact, the rows it names are checked: a phrase where the index holds no
   positions, and a short word, make every scan of the question such a scan,
   and an attribute a file's keys name the scan of those files. The figures
   below for a word are of words the index answers, and do not hold for
