@@ -239,11 +239,17 @@ pub struct Answer {
     pub error: Option<i64>,
     /// The line is a tool's result that says its call failed (`isError`).
     pub tool_failed: bool,
+    /// The line refuses a request for lacking what every request of
+    /// revision 2026-07-28 bears in its own words (its version, what its
+    /// client can do). The code is the one a tool's wrong arguments have,
+    /// and the revision has a transport tell the two apart: over HTTP
+    /// this one has a status of its own.
+    pub lacks_a_field: bool,
 }
 
 impl Answer {
     fn refused(id: &str, refusal: Refusal) -> Answer {
-        Answer { error: Some(refusal.code), tool_failed: false, line: refusal_line(id, refusal) }
+        Answer { error: Some(refusal.code), tool_failed: false, lacks_a_field: false, line: refusal_line(id, refusal) }
     }
 }
 
@@ -270,13 +276,28 @@ fn capabilities() -> Value {
     json!({"tools": {"listChanged": false}, "resources": {"subscribe": false, "listChanged": false}})
 }
 
-/// Which era a request is of, by how it is written.
+/// Which era a request is of, by how it is written. Every refusal here
+/// with the code of wrong params is of a request that lacks what each
+/// request of revision 2026-07-28 bears ([`Answer::lacks_a_field`]).
 fn era_of(method: &str, params: Option<&Value>) -> Result<Era, Refusal> {
-    if method == "initialize" {
-        return Ok(Era::Legacy);
-    }
     let meta = params.and_then(|params| params.get("_meta")).and_then(Value::as_object);
     let version = meta.and_then(|meta| meta.get(VERSION_KEY));
+    if method == "initialize" {
+        // The handshake of the revisions before 2026-07-28, which that
+        // revision has not. One that names that revision as its own asks
+        // for both. The specification says nothing of it; decided here:
+        // it is told that the revision it names has no such method, and
+        // which revisions are served, since that may be all its sender
+        // can show whoever set it up.
+        if version.and_then(Value::as_str) == Some(MODERN) {
+            return Err(Refusal {
+                code: -32601,
+                message: format!("Method not found: initialize is the handshake of the revisions before {MODERN}, and this request names {MODERN} as its own, which has none: a request of it bears its version itself"),
+                data: Some(json!({"supported": supported()})),
+            });
+        }
+        return Ok(Era::Legacy);
+    }
     let capabilities = meta.and_then(|meta| meta.get(CAPABILITIES_KEY));
     if version.is_none() && capabilities.is_none() {
         if method == "server/discover" {
@@ -313,6 +334,40 @@ fn refusal_line(id: &str, refusal: Refusal) -> String {
 struct Written<'a> {
     #[serde(borrow, default)]
     id: Option<&'a RawValue>,
+}
+
+/// Whether `id` is one a request may have: text, or a whole number, as the
+/// specification has an id be "a string or integer". A number is whole by
+/// its value, however it is written (`1.0` and `1e2` are, as few programs
+/// write them); one with a fraction is not. `written` is the id as its
+/// message wrote it, where that is at hand: it is then judged digit for
+/// digit, however long, and without it as nearly as a number of 64 bits
+/// tells.
+pub fn is_an_id(id: &Value, written: Option<&str>) -> bool {
+    match (id, written) {
+        (Value::String(_), _) => true,
+        (Value::Number(_), Some(written)) => is_whole(written),
+        (Value::Number(number), None) => number.is_i64() || number.is_u64() || number.as_f64().is_some_and(|value| value.fract() == 0.0),
+        _ => false,
+    }
+}
+
+/// Whether the number `written`, as JSON writes one, has no fraction: no
+/// digit that is not 0 is left past the point once the exponent has moved
+/// it.
+fn is_whole(written: &str) -> bool {
+    let unsigned = written.strip_prefix('-').unwrap_or(written);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()),
+        None => (unsigned, Some(0)),
+    };
+    let (before, after) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if before.is_empty() || !before.bytes().chain(after.bytes()).all(|digit| digit.is_ascii_digit()) {
+        return false;
+    }
+    // An exponent longer than 64 bits hold moves the point past every digit one way or the other: only nothing is whole then.
+    let point = exponent.map_or(i64::MIN, |exponent| exponent.saturating_add(before.len() as i64));
+    before.bytes().chain(after.bytes()).enumerate().all(|(at, digit)| (at as i64) < point || digit == b'0')
 }
 
 /// A message's id as the message wrote it.
@@ -565,12 +620,14 @@ impl Server {
             return Some(Answer::refused(NO_ID, Refusal::request("a message is a JSON object")));
         };
         let id: Option<String> = match object.get("id") {
-            Some(id) if id.is_string() || id.is_number() => Some(written.map(str::to_string).unwrap_or_else(|| id.to_string())),
+            Some(id) if is_an_id(id, written) => Some(written.map(str::to_string).unwrap_or_else(|| id.to_string())),
             None => None,
             // An answer to a request this server never made: not a request.
             Some(Value::Null) if !object.contains_key("method") => None,
             // A notification has no id. One that is null is a request made wrong, and is told so.
             Some(Value::Null) => return Some(Answer::refused(NO_ID, Refusal::request("an id is text or a number, and this one is null: a notification has no id at all"))),
+            // No request, then, and it is told so with no id: none of its own can be said back.
+            Some(Value::Number(_)) => return Some(Answer::refused(NO_ID, Refusal::request("an id is text or a whole number, and this one has a fraction"))),
             Some(_) => return Some(Answer::refused(NO_ID, Refusal::request("an id is text or a number"))),
         };
         let id = id.as_deref();
@@ -591,12 +648,12 @@ impl Server {
         }
         let era = match era_of(method, params) {
             Ok(era) => era,
-            Err(refusal) => return Some(Answer::refused(id, refusal)),
+            Err(refusal) => return Some(Answer { lacks_a_field: refusal.code == -32602, ..Answer::refused(id, refusal) }),
         };
         Some(match self.request(method, params, era).await {
             Ok(answered) => {
                 let tool_failed = answered.fields.get("isError").and_then(Value::as_bool) == Some(true);
-                Answer { line: result_line(id, answered, era), error: None, tool_failed }
+                Answer { line: result_line(id, answered, era), error: None, tool_failed, lacks_a_field: false }
             }
             Err(refusal) => Answer::refused(id, refusal),
         })
@@ -1554,7 +1611,74 @@ mod tests {
         // What is not answered has none, and the line alone is as it was.
         assert!(server.answered(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), None).await.is_none());
         let message = legacy("tools/list", json!({}));
-        assert_eq!(server.answered(&message, Some("1.0")).await.unwrap().line, server.answer_as(&message, Some("1.0")).await.unwrap());
+        let long = "12345678901234567890123";
+        assert_eq!(server.answered(&message, Some(long)).await.unwrap().line, server.answer_as(&message, Some(long)).await.unwrap());
+        assert!(server.answer_as(&message, Some(long)).await.unwrap().starts_with(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{long},")));
+    }
+
+    #[tokio::test]
+    async fn an_id_is_text_or_a_whole_number() {
+        let server = within(200, "{}");
+        for (id, written, is) in [
+            (json!("a"), None, true), (json!(7), None, true), (json!(-7), Some("-7"), true), (json!(7), Some("12345678901234567890123"), true), (json!(1.0), None, true), (json!(1.0), Some("1.0"), true), (json!(100.0), Some("1e2"), true), (json!(15.0), Some("1.50E+1"), true), (json!(0.0), Some("-0.000e-7"), true), (json!(0.0), Some("0e99999999999999999999"), true),
+            // A fraction, however it is written; the last is whole as 64 bits tell it and not as it is written.
+            (json!(1.5), None, false), (json!(1.5), Some("1.5"), false), (json!(0.1), Some("1e-1"), false), (json!(1.05), Some("10.5e-1"), false), (json!(1.0), Some("1.0000000000000000000000001"), false),
+            (json!(true), None, false), (json!([1]), None, false),
+        ] {
+            assert_eq!(is_an_id(&id, written), is, "{id} written {written:?}");
+            let mut message = legacy("tools/list", json!({}));
+            message["id"] = id.clone();
+            let answer = server.answered(&message, written).await.unwrap();
+            // What has no id a request may have is no request, and is told so with none.
+            assert_eq!(answer.error, if is { None } else { Some(-32600) }, "{}", answer.line);
+            assert_eq!(answer.line.contains("\"id\":null"), !is, "{}", answer.line);
+        }
+        let mut fraction = legacy("ping", json!({}));
+        fraction["id"] = json!(2.5);
+        assert!(server.answered(&fraction, Some("2.5")).await.unwrap().line.contains("this one has a fraction"));
+    }
+
+    #[tokio::test]
+    async fn a_request_that_lacks_what_each_of_its_revision_bears_is_marked_for_a_transport() {
+        let server = within(200, r#"{"tables": []}"#);
+        let lacks = |message: Value| {
+            let server = &server;
+            async move {
+                let answer = server.answered(&message, None).await.unwrap();
+                (answer.error, answer.lacks_a_field)
+            }
+        };
+        // Its version without what its client can do, that not an object, its version no text, and a request only that revision has with neither.
+        let mut no_capabilities = modern("tools/list", json!({}));
+        no_capabilities["params"]["_meta"].as_object_mut().unwrap().remove(CAPABILITIES_KEY);
+        let mut not_an_object = modern("tools/list", json!({}));
+        not_an_object["params"]["_meta"][CAPABILITIES_KEY] = "none".into();
+        let mut no_text = modern("tools/list", json!({}));
+        no_text["params"]["_meta"][VERSION_KEY] = 7.into();
+        for message in [no_capabilities, not_an_object, no_text, legacy("server/discover", json!({}))] {
+            assert_eq!(lacks(message.clone()).await, (Some(-32602), true), "{message}");
+        }
+        // The same code for what a call says wrong, which lacks nothing of the kind; and no mark on any other refusal or on an answer.
+        for (message, code) in [(modern("tools/call", json!({"name": "no_such_tool"})), Some(-32602)), (modern("tools/call", json!({"name": "list_tables", "arguments": 7})), Some(-32602)), (modern("resources/read", json!({"uri": "siglake://nothing"})), Some(-32602)), (modern("prompts/list", json!({})), Some(-32601)), (modern("tools/list", json!({})), None)] {
+            assert_eq!(lacks(message.clone()).await, (code, false), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_that_names_the_revision_without_a_handshake_as_its_own_is_refused() {
+        let server = within(200, "{}");
+        let mut dressed = modern("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "a test", "version": "0"}}));
+        let answer = server.answered(&dressed, None).await.unwrap();
+        let said: Value = serde_json::from_str(&answer.line).unwrap();
+        assert_eq!((answer.error, answer.lacks_a_field), (Some(-32601), false), "{}", answer.line);
+        assert_eq!(said["error"]["data"]["supported"], json!(supported()), "{said}");
+        assert!(said["error"]["message"].as_str().unwrap().starts_with("Method not found: initialize"), "{said}");
+        // One that names no revision as its own in its words, or another there, is the handshake it was.
+        dressed["params"]["_meta"][VERSION_KEY] = "2025-11-25".into();
+        assert_eq!(server.answered(&dressed, None).await.unwrap().error, None);
+        let plain = legacy("initialize", json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "a test", "version": "0"}}));
+        let answer = server.answered(&plain, None).await.unwrap();
+        assert!(answer.error.is_none() && answer.line.contains("\"protocolVersion\":\"2025-11-25\""), "{}", answer.line);
     }
 
     #[tokio::test]

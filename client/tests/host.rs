@@ -26,8 +26,8 @@ fn cancel(id: Value) -> Value {
 #[test]
 fn an_id_is_said_back_as_it_was_written_and_what_is_no_id_is_refused() {
     let mut mcp = Mcp::start("http://127.0.0.1:1", &[]);
-    // Whole numbers, one longer than any machine's; numbers that are not whole; texts.
-    for id in ["1", "0", "-7", "12345678901234567890123", "1.5", "1.0", "1e2", "\"abc\"", "\"with a \\\"quote\\\", \\u00e9 and \u{65e5}\u{672c}\"", "\"\""] {
+    // Whole numbers, one longer than any machine's and two written as few programs write them; texts.
+    for id in ["1", "0", "-7", "12345678901234567890123", "1.0", "1e2", "\"abc\"", "\"with a \\\"quote\\\", \\u00e9 and \u{65e5}\u{672c}\"", "\"\""] {
         mcp.say_bytes(ping(id).as_bytes());
         let line = mcp.hear_line(WAIT).expect("an answer");
         assert_eq!(line, format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}"), "{id}");
@@ -37,8 +37,8 @@ fn an_id_is_said_back_as_it_was_written_and_what_is_no_id_is_refused() {
     let line = mcp.hear_line(WAIT).unwrap();
     assert!(line.starts_with("{\"jsonrpc\":\"2.0\",\"id\":12345678901234567890123,\"error\":{\"code\":-32601,"), "{line}");
 
-    // What is no id: none of these is a notification, and each is told it is wrong.
-    for id in ["null", "true", "[1]", "{\"a\":1}"] {
+    // What is no id, a number with a fraction among them: none of these is a notification, and each is told it is wrong.
+    for id in ["null", "true", "[1]", "{\"a\":1}", "1.5", "-0.25", "1e-1"] {
         mcp.say_bytes(ping(id).as_bytes());
         let refused = mcp.hear(WAIT).unwrap_or_else(|| panic!("an id of {id} is answered"));
         assert_eq!((refused["error"]["code"].as_i64(), refused["id"].is_null()), (Some(-32600), true), "{id}: {refused}");

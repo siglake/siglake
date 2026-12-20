@@ -368,22 +368,26 @@ enum Command {
         /// Do not answer the Model Context Protocol. Without this the
         /// reader answers it itself at `/mcp` (POST), to whoever it would
         /// answer a question: the same token, held to the same workspaces,
-        /// and every call of a tool one of the reader's questions.
+        /// and a call of a tool what it would be at the reader's other
+        /// addresses with that token.
         #[arg(long)]
         no_mcp: bool,
         /// An origin whose pages may ask at `/mcp`, as a browser names it
-        /// (`https://app.example.com`); may be given more than once. A
-        /// request that names an origin not given here is refused (403).
-        /// One that names none is answered: an agent's client names none.
-        #[arg(long, value_name = "ORIGIN")]
+        /// (`https://app.example.com`: a scheme, a host, a port where the
+        /// scheme has not its own, and no path); may be given more than
+        /// once. A request that names an origin not given here is refused
+        /// (403). One that names none is answered: an agent's client
+        /// names none.
+        #[arg(long, value_name = "ORIGIN", value_parser = siglake_query::server::mcp::origin)]
         mcp_origin: Vec<String>,
         /// The most rows a call at `/mcp` may ask for in its answer. Told
         /// nothing, a call is answered 100.
         #[arg(long, default_value_t = 10_000)]
         mcp_max_rows: u64,
         /// The most bytes of rows a call at `/mcp` may ask for in its
-        /// answer, which the reader holds whole until it is sent, about
-        /// three times over. Told nothing, a call is answered 32,768.
+        /// answer. The reader holds an answer whole until it is sent: its
+        /// rows twice over, and up to three times where they are full of
+        /// what JSON escapes. Told nothing, a call is answered 32,768.
         #[arg(long, default_value_t = 1 << 20, value_parser = clap::value_parser!(u64).range(1..))]
         mcp_max_bytes: u64,
     },
@@ -654,5 +658,40 @@ fn main() -> Result<()> {
                 Ok(())
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `serve` was told of the Model Context Protocol: whether not to
+    /// answer it, the origins, and the most rows and bytes of a call.
+    fn told(flags: &[&str]) -> Result<(bool, Vec<String>, u64, u64), String> {
+        let cli = Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?;
+        match cli.command {
+            Command::Serve { no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes, .. } => Ok((no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes)),
+            _ => Err("not the command that serves".to_string()),
+        }
+    }
+
+    #[test]
+    fn serve_is_told_of_the_model_context_protocol_in_four_flags() {
+        // Told nothing: answered, to no page, and a call given 10,000 rows and 1 MiB of them at the most.
+        assert_eq!(told(&[]), Ok((false, Vec::new(), 10_000, 1 << 20)));
+        let all = told(&["--no-mcp", "--mcp-origin", "https://app.example.com", "--mcp-origin", " http://localhost:7280/ ", "--mcp-max-rows", "5", "--mcp-max-bytes", "4096"]);
+        assert_eq!(all, Ok((true, vec!["https://app.example.com".to_string(), "http://localhost:7280".to_string()], 5, 4096)));
+        assert_eq!(told(&["--mcp-max-rows", "0"]).map(|told| told.2), Ok(0));
+        // What no browser could send as an origin is refused where it is written, with why; and a call's bytes are one or more.
+        for (flags, why) in [(["--mcp-origin", "app.example.com"], "no scheme"), (["--mcp-origin", "https://app.example.com/mcp"], "a path"), (["--mcp-max-bytes", "0"], "'0'"), (["--mcp-max-rows", "many"], "'many'")] {
+            let refused = told(&flags).unwrap_err();
+            assert!(refused.contains(why) && refused.contains(flags[0]), "{flags:?}: {refused}");
+        }
+        // What they come to is what the protocol is answered with.
+        let (no_mcp, origins, most_rows, most_bytes) = all.unwrap();
+        let settings = siglake_query::server::mcp::Settings::of(!no_mcp, origins, most_rows, most_bytes, Some(std::time::Duration::from_secs(20)));
+        assert!(!settings.served);
+        assert_eq!(settings.origins, ["https://app.example.com", "http://localhost:7280"]);
+        assert_eq!((settings.limits.most_rows, settings.limits.most_bytes, settings.limits.most_seconds), (5, 4096, 20));
     }
 }

@@ -20,11 +20,23 @@
 //! the status each answer is sent with, and how many answers may be on
 //! their way at once. Nothing is kept between requests, and nothing is
 //! streamed: an answer is one JSON object.
+//!
+//! Where a request is answered is the reader's rule ([`super`]) kept for
+//! the protocol. What is small is done where the request is taken: the
+//! door, a method that asks the reader nothing, and the asking of the
+//! reader itself, whose time is kept there as any question's is. What is
+//! not small is the reading of an answer's rows as JSON and the writing of
+//! them out twice, and that is done on the threads questions are answered
+//! on, from the moment an answer in parts begins ([`carried`]). When the
+//! question's time is over the threads that take requests take the rest
+//! to themselves again, so that a call is told so when a question is,
+//! whatever has the other threads.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -35,10 +47,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
 use siglake::tokens::Right;
 use siglake_client::http::{Client, Fault, Handed, Takes};
-use siglake_client::mcp::{batch_as_written, id_as_written, supported, Limits, Server, LEGACY, MODERN, VERSION_KEY};
+use siglake_client::mcp::{batch_as_written, id_as_written, is_an_id, supported, Limits, Server, LEGACY, MODERN, VERSION_KEY};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{body_within, denied, discard, handle, task_ended, unanswered, Body, Closing, Cut, Endpoint};
+use super::{body_within, denied, discard, handle, task_ended, unanswered, Body, Closing, Cut, Endpoint, InParts};
 
 /// The path the protocol is asked at.
 pub const PATH: &str = "/mcp";
@@ -57,7 +69,9 @@ const BATCHES: &str = "2025-03-26";
 /// The bytes of an answer given to the connection at a time. An answer is
 /// handed over in pieces so that what its asker has not taken stays here,
 /// with the way out it holds ([`OnItsWay`]), and not in the connection's
-/// own buffers, which hold what they are given.
+/// own buffers, which hold what they are given. And the bytes of the
+/// reader's own reply given at a time to the code that reads it for a
+/// call ([`InPieces`]).
 const PIECE: usize = 64 << 10;
 
 /// What a failure of the kind `token` is told to do, here.
@@ -69,6 +83,14 @@ const TOKEN_HINT: &str = "the token is the one this server's host sends with eac
 /// it treats the other. A test holds the two to the same bytes.
 const BUSY: &str = "as many questions are being answered as may be at once: ask again";
 
+/// What an answer that finds no way out is told by a reader that was told
+/// of no most of questions (`--max-questions 0`). Such a reader turns no
+/// question away, and [`BUSY`] would be untrue of it: what it has a most of
+/// is answers of the protocol held for their askers ([`Desk::ways`]).
+fn no_way_out(most: usize) -> String {
+    format!("as many answers of the Model Context Protocol are held for their askers as this reader holds at once ({most}): ask again")
+}
+
 /// What a token that may ask of no workspace is told, as `/api/v1/sql` says
 /// it. A test holds the two to the same bytes.
 const NOT_FOR_ASKING: &str = "the token is not for asking: it may ask of no workspace";
@@ -79,6 +101,7 @@ const HEADER_MISMATCH: i64 = -32020;
 /// A protocol version that is not served, as revision 2026-07-28 numbers it.
 const UNSUPPORTED_VERSION: i64 = -32022;
 const INVALID_REQUEST: i64 = -32600;
+const INVALID_PARAMS: i64 = -32602;
 const METHOD_NOT_FOUND: i64 = -32601;
 const PARSE_ERROR: i64 = -32700;
 
@@ -106,6 +129,36 @@ impl Default for Settings {
     }
 }
 
+/// An origin as the reader is told of one (`--mcp-origin`): a scheme, a
+/// host and, where it is not the scheme's own, a port, as a browser names
+/// the page that asks. One written with the slash an address bar shows is
+/// the same. Anything else could never be what a browser sends, and a
+/// reader started with it would refuse the pages it was meant to answer
+/// without a word of why: it is refused here, where it is written.
+pub fn origin(written: &str) -> Result<String, String> {
+    let origin = written.trim();
+    let origin = origin.strip_suffix('/').filter(|rest| !rest.ends_with(":/")).unwrap_or(origin);
+    let not_one = |why: &str| Err(format!("an origin is a scheme, a host and a port where the scheme has not its own, as a browser sends it (https://app.example.com): {why}"));
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return not_one("this one has no scheme");
+    };
+    if scheme.is_empty() || !scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
+        return not_one("this one's scheme is none");
+    }
+    if rest.is_empty() {
+        return not_one("this one has no host");
+    }
+    if let Some(byte) = rest.bytes().find(|byte| matches!(byte, b'/' | b'?' | b'#' | b'@') || !(0x21..=0x7e).contains(byte)) {
+        return not_one(match byte {
+            b'/' => "this one has a path",
+            b'?' | b'#' => "this one has more than an address after its host",
+            b'@' => "this one names a user",
+            _ => "this one has a character no origin has",
+        });
+    }
+    Ok(origin.to_string())
+}
+
 impl Settings {
     /// What the reader's own words come to: whether the protocol is
     /// answered, the origins named, the most rows and bytes of a call's
@@ -119,9 +172,9 @@ impl Settings {
         let most_bytes = most_bytes.max(1);
         let most_seconds = time.map_or(unless_told.most_seconds, |time| (time.as_secs_f64().ceil() as u64).max(1));
         let limits = Limits { rows: unless_told.rows.min(most_rows), bytes: unless_told.bytes.min(most_bytes), seconds: unless_told.seconds.min(most_seconds), most_rows, most_bytes, most_seconds };
-        // An origin is a scheme, a host and a port, with no path: one
-        // written with the slash a browser's address bar shows is the same.
-        let origins = origins.into_iter().map(|origin| origin.trim().trim_end_matches('/').to_string()).filter(|origin| !origin.is_empty()).collect();
+        // As each is written where the reader is started ([`origin`]);
+        // what is none is not kept, since nothing a browser sends is it.
+        let origins = origins.iter().filter_map(|written| origin(written).ok()).collect();
         Settings { served, origins, limits, asked_again: 2 }
     }
 }
@@ -199,6 +252,16 @@ impl Desk {
     /// that their askers take slowly, or not at all, would be held in any
     /// number. Where the reader was told of no most of questions, four a
     /// processor, as it takes told nothing.
+    ///
+    /// A way is held from when a call's tool first asks the reader until
+    /// the last piece of its answer has been handed to its connection, or
+    /// the answer is let go of. So what is counted is the calls that have
+    /// asked the reader and whose answers are not yet with their
+    /// connections: being answered, being put together, or waiting to be
+    /// taken. Not counted: what a connection itself holds to send (hyper
+    /// keeps up to 0.4 MiB ahead for one of HTTP/1, so an answer shorter
+    /// than that leaves the count before its asker has it), and the
+    /// answers that asked the reader nothing.
     fn ways(&self, endpoint: &Endpoint) -> &(Arc<Semaphore>, usize) {
         self.ways.get_or_init(|| {
             let most = endpoint.limits.at_once.unwrap_or_else(|| crate::held::AT_ONCE_A_THREAD * std::thread::available_parallelism().map_or(1, |n| n.get()) as u64);
@@ -238,9 +301,21 @@ impl Desk {
 
 /// The ways out that one request's answers hold: one for each of its
 /// messages whose tool asked the reader, taken when the tool first asks and
-/// kept until the answer has been sent, or its asker has gone.
+/// kept until the request's reply has been handed to its connection, or
+/// its asker has gone. The answers of messages that came several together
+/// go out as one reply, so each holds its way until all are answered.
 #[derive(Clone, Default)]
 struct Ways(Arc<Mutex<Held>>);
+
+/// Whether the message being answered has a way out for its answer.
+enum Way {
+    Has,
+    /// Every way is taken, and not all of them by this request.
+    None,
+    /// Every way the reader has is held by the answers this request has
+    /// already: asking again finds none either, until it is answered.
+    AllItsOwn(usize),
+}
 
 #[derive(Default)]
 struct Held {
@@ -255,15 +330,19 @@ impl Ways {
     }
 
     /// A way out for the answer of the message being answered: the one it
-    /// has, or one taken now. False when every way is taken.
-    fn taken(&self, endpoint: &Endpoint) -> bool {
+    /// has, or one taken now.
+    fn taken(&self, endpoint: &Endpoint) -> Way {
         let mut held = self.held();
         if !held.this {
-            let Ok(way) = endpoint.mcp.ways(endpoint).0.clone().try_acquire_owned() else { return false };
-            held.ways.push(way);
+            let (ways, most) = endpoint.mcp.ways(endpoint);
+            match ways.clone().try_acquire_owned() {
+                Ok(way) => held.ways.push(way),
+                Err(_) if held.ways.len() >= *most => return Way::AllItsOwn(*most),
+                Err(_) => return Way::None,
+            }
             held.this = true;
         }
-        true
+        Way::Has
     }
 
     /// The next message of the request is answered from here on.
@@ -308,8 +387,9 @@ fn going(of: &Mutex<Going>) -> std::sync::MutexGuard<'_, Going> {
 /// seen to by a task of its own ([`untaken`]), as a reply sent in parts is
 /// watched.
 ///
-/// One piece is handed over in a turn of the connection's task, and the
-/// next in its next turn. All of an answer is here at once, and a
+/// One piece is handed over each time it is asked, and the task is then
+/// told to come again: what asks next in the same turn is given nothing.
+/// All of an answer is here at once, and a
 /// connection that can send takes all it is given before it gives its
 /// thread up: left to, it sent a whole answer in one turn, half a
 /// thousandth of a second for one of the most bytes a call may ask, and
@@ -317,6 +397,11 @@ fn going(of: &Mutex<Going>) -> std::sync::MutexGuard<'_, Going> {
 /// for requests that had come only between such turns, so that one waited
 /// 11 ms to be taken where it waits a fifth of one (measured, 64 askers).
 /// A reply sent in parts as its rows are read gives way so by itself.
+///
+/// How many pieces go in a turn is then the connection's doing. hyper
+/// 1.13 asks a reply of HTTP/1 for more a second time in one turn when
+/// what it had written went out at once, so two pieces, 128 KiB, may go
+/// in a turn of such a connection, and no more.
 struct OnItsWay {
     going: Arc<Mutex<Going>>,
     /// The connection the reply is on, where it counts its untaken replies.
@@ -388,23 +473,37 @@ impl Drop for OnItsWay {
 }
 
 /// The watch on an answer on its way, a task of its own on the threads
-/// that take requests. An answer of which no piece is taken for `within`
-/// is let go of with the ways out it holds: its asker takes nothing, and
-/// the ways are for askers that do. Its connection is then seen to as one
-/// is whose reply in parts is overdue: one of HTTP/1 is closed, and on one
-/// of HTTP/2 the reply is counted among the untaken, for which the
-/// connection is closed when it carries nothing else or too many of them.
-/// An asker that takes a piece in each such time, however slowly, is left
-/// to take them all.
-async fn untaken(going_of: Arc<Mutex<Going>>, closing: Option<(Closing, bool)>, within: Duration) {
+/// that take requests ([`Endpoint::watching`]): so it is run when its time
+/// comes whatever has the threads questions are answered on.
+///
+/// An answer is let go of, with the ways out it holds, in two cases. No
+/// piece of it was taken for `within`: its asker takes nothing, and the
+/// ways are for askers that do. Or it has not been taken whole by
+/// `whole_by`, however steadily its asker takes a piece now and then: that
+/// is when a reply sent in parts would be overdue, `within` after its
+/// question's time was over ([`super::watched`]), so an asker that takes
+/// slowly has as long here as it has there and holds a way no longer.
+///
+/// The answer's connection is then seen to as one is whose reply in parts
+/// is overdue: one of HTTP/1 is closed, and on one of HTTP/2 the reply is
+/// counted among the untaken, for which the connection is closed when it
+/// carries nothing else or too many of them.
+async fn untaken(going_of: Arc<Mutex<Going>>, closing: Option<(Closing, bool)>, within: Duration, whole_by: Option<tokio::time::Instant>) {
     let mut seen = 0;
     loop {
-        tokio::time::sleep(within).await;
+        let idle = tokio::time::sleep(within);
+        let overdue = match whole_by {
+            Some(whole_by) => tokio::time::timeout_at(whole_by, idle).await.is_err(),
+            None => {
+                idle.await;
+                false
+            }
+        };
         let mut going = going(&going_of);
         if going.ended || going.rest.is_empty() {
             return;
         }
-        if going.handed != seen {
+        if !overdue && going.handed != seen {
             seen = going.handed;
             continue;
         }
@@ -432,15 +531,30 @@ struct Asker {
     takes_within: Duration,
 }
 
+/// What an answer that holds ways out is watched by: where watches are
+/// run, whom the answer is for, and when the time of the last question
+/// asked for it is over, where one had a time.
+struct Watched<'a> {
+    endpoint: &'a Endpoint,
+    asker: &'a Asker,
+    due: Option<tokio::time::Instant>,
+}
+
 /// A reply of the protocol: JSON, with the ways out its answers hold. One
 /// that holds none is watched by nothing: it is held as any reply sent
 /// whole is, and is a refusal's few words or what answers no tool.
-fn said(status: StatusCode, body: String, ways: Vec<OwnedSemaphorePermit>, asker: Option<&Asker>) -> Response<Body> {
-    let watched = !ways.is_empty();
+fn said(status: StatusCode, body: String, ways: Vec<OwnedSemaphorePermit>, watched: Option<Watched<'_>>) -> Response<Body> {
+    let watched = watched.filter(|_| !ways.is_empty());
     let going = Arc::new(Mutex::new(Going { rest: Bytes::from(body), ways, ..Going::default() }));
-    let asker = asker.filter(|_| watched);
-    let watch = asker.map(|asker| tokio::spawn(untaken(going.clone(), asker.closing.clone(), asker.takes_within)));
-    let on = asker.and_then(|asker| asker.closing.as_ref().map(|(closing, _)| closing.clone()));
+    let watch = watched.as_ref().map(|Watched { endpoint, asker, due }| {
+        // Taken whole by when a reply in parts would be overdue; for an
+        // answer whose questions had no time, or whose time is past, the
+        // same long from now.
+        let now = tokio::time::Instant::now();
+        let whole_by = due.map_or(now, |due| due.max(now)).checked_add(asker.takes_within);
+        endpoint.watching(untaken(going.clone(), asker.closing.clone(), asker.takes_within, whole_by))
+    });
+    let on = watched.and_then(|watched| watched.asker.closing.as_ref().map(|(closing, _)| closing.clone()));
     Response::builder().status(status).header("content-type", "application/json").body(OnItsWay { going, on, watch, ended: false, gave: false }.boxed_unsync()).expect("a response")
 }
 
@@ -459,8 +573,11 @@ fn error_line(id: &str, code: i64, message: impl Into<String>, data: Option<Valu
     format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}")
 }
 
-fn busy() -> Response<Body> {
-    let mut response = unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", BUSY);
+fn busy(endpoint: &Endpoint) -> Response<Body> {
+    let mut response = match endpoint.limits.at_once {
+        Some(_) => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", BUSY),
+        None => unanswered(StatusCode::SERVICE_UNAVAILABLE, "busy", no_way_out(endpoint.mcp.ways(endpoint).1)),
+    };
     response.headers_mut().insert("retry-after", HeaderValue::from_static("1"));
     response
 }
@@ -471,28 +588,132 @@ fn a_tools(method: &Method, path: &str) -> bool {
     matches!((method, path), (&Method::POST, "/api/v1/sql") | (&Method::POST, "/api/v1/explain") | (&Method::GET, "/api/v1/tables"))
 }
 
+/// Where the answering of one request stands, between the door it came in
+/// by and the reader it asks ([`carried`]).
+struct Course {
+    /// The door has the answering in hand: it is carried on where the
+    /// request was taken.
+    at_the_door: AtomicBool,
+    /// An answer in parts has begun under the door's hand: the answering
+    /// asks to be carried on where questions are answered.
+    moves: AtomicBool,
+    /// When the time of the question whose answer is being read is over,
+    /// by the threads that take requests ([`InParts`]): none while the
+    /// reader is being asked, and none for a question that has no time.
+    due: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    /// The latest such time of the request's questions.
+    latest: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Course {
+    fn new() -> Course {
+        Course { at_the_door: AtomicBool::new(false), moves: AtomicBool::new(false), due: tokio::sync::watch::channel(None).0, latest: Mutex::new(None) }
+    }
+
+    /// The reader is about to be asked: no answer is being read.
+    fn asks(&self) {
+        self.due.send_replace(None);
+    }
+
+    /// An answer in parts has begun, its question's time over at `due`.
+    /// Under the door's hand this gives way once, for the door to see that
+    /// it is asked to hand the answering over; under the other threads'
+    /// it goes on.
+    async fn in_parts(&self, due: Option<tokio::time::Instant>) {
+        self.due.send_replace(due);
+        if let Some(due) = due {
+            let mut latest = self.latest.lock().unwrap_or_else(|held| held.into_inner());
+            *latest = Some(latest.map_or(due, |latest| latest.max(due)));
+        }
+        let mut asked = false;
+        std::future::poll_fn(|_| {
+            if !asked && self.at_the_door.load(Relaxed) {
+                asked = true;
+                self.moves.store(true, Relaxed);
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await
+    }
+
+    fn latest(&self) -> Option<tokio::time::Instant> {
+        *self.latest.lock().unwrap_or_else(|held| held.into_inner())
+    }
+}
+
+/// The reader's reply to a tool's request, given to the code that reads it
+/// a piece at a time, as a reply comes over a wire. A reply in parts comes
+/// from the reader a record batch a part, and the code that reads it reads
+/// all it is given before it looks at what it has: given a part whole it
+/// read every row of a batch as JSON to keep the few a call had asked for.
+struct InPieces {
+    of: Body,
+    /// What is left of the part in hand.
+    part: Bytes,
+}
+
+impl hyper::body::Body for InPieces {
+    type Data = Bytes;
+    type Error = Fault;
+
+    fn poll_frame(mut self: Pin<&mut Self>, turn: &mut std::task::Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Fault>>> {
+        loop {
+            if !self.part.is_empty() {
+                let piece = self.part.len().min(PIECE);
+                return Poll::Ready(Some(Ok(Frame::data(self.part.split_to(piece)))));
+            }
+            match std::task::ready!(Pin::new(&mut self.of).poll_frame(turn)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(part) => self.part = part,
+                    Err(said_after) => return Poll::Ready(Some(Ok(said_after))),
+                },
+                Some(Err(cut)) => return Poll::Ready(Some(Err(Box::new(cut) as Fault))),
+                None => return Poll::Ready(None),
+            }
+        }
+    }
+}
+
 /// What takes the tools' requests in place of a connection to a reader:
 /// this reader's own taking of requests. A request is the tools' own, has
 /// a way out for its answer, and is then answered as it would be had it
-/// come from outside, by what it bears and by nothing else.
+/// come from outside, by what it bears and by nothing else: on the threads
+/// that take requests, whichever threads the tool asks from
+/// ([`Endpoint::taken`]), so that its time is kept where a question's is.
 ///
 /// `#[inline]` for where it is compiled, as [`answer`] says.
 #[inline]
-fn asks_itself(endpoint: Arc<Endpoint>, ways: Ways) -> Takes {
+fn asks_itself(endpoint: Arc<Endpoint>, ways: Ways, course: Arc<Course>) -> Takes {
     Arc::new(move |request: Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = Response<Handed>> + Send>> {
-        let (endpoint, ways) = (endpoint.clone(), ways.clone());
+        let (endpoint, ways, course) = (endpoint.clone(), ways.clone(), course.clone());
         Box::pin(async move {
             let response = if !a_tools(request.method(), request.uri().path()) {
                 unanswered(StatusCode::NOT_FOUND, "request", "not found")
-            } else if !ways.taken(&endpoint) {
-                busy()
             } else {
-                match handle(endpoint, request).await {
-                    Ok(response) => response,
-                    Err(never) => match never {},
+                match ways.taken(&endpoint) {
+                    Way::None => busy(&endpoint),
+                    // Not to be asked again, as one told busy is: it would find the same.
+                    Way::AllItsOwn(most) => unanswered(
+                        StatusCode::BAD_REQUEST,
+                        "request",
+                        format!("the calls before this one in the same request hold every answer this reader holds for its askers at once ({most}), until the request is answered: send fewer calls together, or this one in a request of its own"),
+                    ),
+                    Way::Has => {
+                        course.asks();
+                        let response = match endpoint.taken(handle(endpoint.clone(), request)).await {
+                            Ok(Ok(response)) => response,
+                            Ok(Err(never)) => match never {},
+                            Err(err) => task_ended(err),
+                        };
+                        if let Some(InParts(due)) = response.extensions().get::<InParts>().copied() {
+                            course.in_parts(due).await;
+                        }
+                        response
+                    }
                 }
             };
-            response.map(|body| body.map_err(|cut| Box::new(cut) as Fault).boxed_unsync())
+            response.map(|body| InPieces { of: body, part: Bytes::new() }.boxed_unsync())
         })
     })
 }
@@ -681,7 +902,8 @@ fn counted_as(message: &Value) -> usize {
 
 /// The id of a message as it wrote it, where it is one a request has.
 fn id_of<'a>(message: &Value, written: &'a str) -> Option<&'a str> {
-    message.get("id").filter(|id| id.is_string() || id.is_number()).and_then(|_| id_as_written(written))
+    let written = id_as_written(written)?;
+    message.get("id").is_some_and(|id| is_an_id(id, Some(written))).then_some(written)
 }
 
 /// What one message came to.
@@ -695,16 +917,21 @@ enum Came {
 /// The status an answer is sent with, by the code of the error it is.
 ///
 /// The specification names a status for a few: revision 2026-07-28 has a
-/// method the server does not have answered 404, and a version not served
-/// or headers that say what the body does not, 400. What is no message at
-/// all (Invalid Request) is 400 as well, in every revision: the ones that
-/// begin with `initialize` have a server say so of input it cannot accept.
-/// Of every other error the specification says nothing, and it is sent 200
+/// method the server does not have answered 404; a version not served,
+/// headers that say what the body does not, and a request that lacks what
+/// every request of the revision bears in its own words (`lacks`, which
+/// has the code of wrong params), 400. What is no message at all (Invalid
+/// Request) is 400 as well, in every revision: the ones that begin with
+/// `initialize` have a server say so of input it cannot accept. For every
+/// other error the specification names no status, and it is sent 200
 /// (decided here): it is the answer to its request, as a tool's failure is
-/// the result of its call.
-fn status_of(modern: bool, error: Option<i64>) -> StatusCode {
+/// the result of its call. That is so of the other wrong params too: a
+/// tool that is not there, arguments that are no object, a resource that
+/// is not there.
+fn status_of(modern: bool, error: Option<i64>, lacks: bool) -> StatusCode {
     match error {
         Some(METHOD_NOT_FOUND) if modern => StatusCode::NOT_FOUND,
+        Some(INVALID_PARAMS) if lacks => StatusCode::BAD_REQUEST,
         Some(UNSUPPORTED_VERSION | HEADER_MISMATCH | INVALID_REQUEST | PARSE_ERROR) => StatusCode::BAD_REQUEST,
         _ => StatusCode::OK,
     }
@@ -738,10 +965,7 @@ async fn one_message(endpoint: &Endpoint, server: &Server, headers: &HeaderMap, 
         }
         Some(answer) => {
             counts.answered(modern, method, if answer.tool_failed { 1 } else { usize::from(answer.error.is_some()) * 2 });
-            // The statuses the specification names, and 200 for the rest,
-            // of which it says nothing: an error of the protocol is the
-            // answer to its request, and a tool's failure is its result.
-            Came::Answer(status_of(modern, answer.error), answer.line)
+            Came::Answer(status_of(modern, answer.error, answer.lacks_a_field), answer.line)
         }
     }
 }
@@ -769,6 +993,17 @@ pub(super) fn answer(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Pin<B
 
 async fn answered(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Response<Body> {
     let (settings, counts) = (endpoint.mcp.settings(), &endpoint.mcp.counts);
+    // A request a browser makes for a page bears the page's origin: held
+    // to the origins the reader was told of before anything else of the
+    // request is looked at, its method too, since the specification has
+    // the origin of every request held so. Each `Origin` header that came
+    // is held to them, and one that says nothing is one that names none of
+    // them. Not held against the request's own Host: where a name has been
+    // made to lead here, the Host is that name too.
+    if request.headers().get_all(hyper::header::ORIGIN).iter().any(|origin| !settings.origins.iter().any(|known| known.as_bytes().eq_ignore_ascii_case(origin.as_bytes()))) {
+        counts.refused(Why::Origin);
+        return unanswered(StatusCode::FORBIDDEN, "request", "the request bears an Origin, as one a browser makes for a page does, and this reader was told of no such origin (--mcp-origin)");
+    }
     // One address that takes POST: nothing is streamed from it, and no
     // session is kept that could be ended at it.
     if request.method() != Method::POST {
@@ -776,13 +1011,6 @@ async fn answered(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Response
         let mut response = unanswered(StatusCode::METHOD_NOT_ALLOWED, "request", "the Model Context Protocol is asked here by POST, a message a request: nothing is streamed from this address, and no session is kept at it");
         response.headers_mut().insert("allow", HeaderValue::from_static("POST"));
         return response;
-    }
-    // A request a browser makes for a page bears the page's origin. Not
-    // held against the request's own Host: where a name has been made to
-    // lead here, the Host is that name too.
-    if request.headers().get_all(hyper::header::ORIGIN).iter().any(|origin| !settings.origins.iter().any(|known| known.as_bytes().eq_ignore_ascii_case(origin.as_bytes()))) {
-        counts.refused(Why::Origin);
-        return unanswered(StatusCode::FORBIDDEN, "request", "the request bears an Origin, as one a browser makes for a page does, and this reader was told of no such origin (--mcp-origin)");
     }
     // Before the body is read, as a question's is: without a token the
     // file names, nothing of the request is.
@@ -822,23 +1050,122 @@ async fn answered(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Response
         }
     };
     let asker = Asker { closing: parts.extensions.get::<Closing>().cloned().map(|closing| (closing, parts.version >= hyper::Version::HTTP_2)), takes_within: endpoint.limits.taken };
-    // Answered on the threads questions are answered on, as what it asks
-    // is, and not on the few a request is taken on: an answer is read as
-    // JSON and written as JSON twice over, a few thousandths of a second
-    // of a processor for one of the most bytes a call may ask, and that
-    // many calls at once would have every other request wait to be taken
-    // behind them (measured: one waited 73 ms where it waits a quarter of
-    // one beside the same questions asked at the reader's own address).
-    // Let go of with the request, as a question's work is.
-    match endpoint.begin(messages(endpoint.clone(), headers, authorization, body, asker)).await {
-        Ok(response) => response,
-        Err(err) => task_ended(err),
+    let course = Arc::new(Course::new());
+    let answering: Answering = Box::pin(messages(endpoint.clone(), headers, authorization, body, asker, course.clone()));
+    carried(&endpoint, answering, course).await
+}
+
+/// The answering of a request that is through the door, wherever it is
+/// carried on.
+type Answering = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
+
+/// Carry the answering of a request to its end.
+///
+/// It begins here, where the request was taken, as a question's does: the
+/// message is read, a method that asks the reader nothing is answered, and
+/// a tool's request is given to the reader. What the reader does with it
+/// is done as for any request ([`asks_itself`]), so with every thread that
+/// answers questions taken a call is still told that the reader is busy,
+/// that its question is wrong, or that its time is over, when a question
+/// would be.
+///
+/// When an answer in parts begins ([`Course::in_parts`]) the answering is
+/// handed to the threads questions are answered on. From there on it is
+/// the reading of rows as JSON and the writing of them out twice, a few
+/// thousandths of a second of a processor for an answer of the most bytes
+/// a call may ask, and many calls doing that on the few threads a request
+/// is taken on had every other request wait to be taken behind them
+/// (measured: one waited 73 ms where it waits a quarter of one beside the
+/// same questions asked at the reader's own address).
+///
+/// When the question's time is over, as the threads that take requests
+/// count it ([`InParts`]), and the answering has not ended, it is taken
+/// back and carried on here. By then the question has been ended by its
+/// watch ([`super::watched`]): what is left to read is the parts already
+/// made, two at the most, and the line that says why, so that is the most
+/// of an answer's JSON that is ever read on a thread that takes requests,
+/// once a call, and a call whose rows were all read in time is given its
+/// answer and not told otherwise. It is let go of with the request, on
+/// whichever threads it is, as a question's work is.
+async fn carried(endpoint: &Endpoint, mut answering: Answering, course: Arc<Course>) -> Response<Body> {
+    let mut due = course.due.subscribe();
+    loop {
+        course.at_the_door.store(true, Relaxed);
+        let ended = std::future::poll_fn(|turn| match answering.as_mut().poll(turn) {
+            Poll::Ready(response) => Poll::Ready(Some(response)),
+            Poll::Pending if course.moves.swap(false, Relaxed) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await;
+        if let Some(response) = ended {
+            return response;
+        }
+        course.at_the_door.store(false, Relaxed);
+        // Held by both sides, so that this one can have it back: the
+        // other's work is to ask it on, while it is there to be asked.
+        let shared = Arc::new(Mutex::new(Some(answering)));
+        let theirs = shared.clone();
+        let mut work = endpoint.begin(std::future::poll_fn(move |turn| {
+            let mut held = theirs.lock().unwrap_or_else(|held| held.into_inner());
+            let Some(answering) = held.as_mut() else { return Poll::Ready(None) };
+            let ended = answering.as_mut().poll(turn);
+            if ended.is_ready() {
+                *held = None;
+            }
+            ended.map(Some)
+        }));
+        let ended_there = |ended: Result<Option<Response<Body>>, tokio::task::JoinError>| match ended {
+            Ok(Some(response)) => response,
+            Ok(None) => task_ended("its answering was taken from it"),
+            Err(err) => task_ended(err),
+        };
+        let over = async {
+            loop {
+                let at = *due.borrow_and_update();
+                let time = async {
+                    match at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = time => return,
+                    changed = due.changed() => {
+                        if changed.is_err() {
+                            return std::future::pending().await;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            ended = &mut work => return ended_there(ended),
+            () = over => {}
+        }
+        // The time is over. What has the answering in its hands this
+        // moment is left the moment: it is not starved.
+        answering = loop {
+            // `None` while the other side is asking it on.
+            let taken = match shared.try_lock() {
+                Ok(mut held) => Some(held.take()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+                // It panicked there, and its work says so.
+                Err(std::sync::TryLockError::Poisoned(_)) => Some(None),
+            };
+            match taken {
+                Some(Some(answering)) => break answering,
+                // It ended there in this moment.
+                Some(None) => return ended_there(work.await),
+                None => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        };
     }
 }
 
 /// Answer the messages of a request that is through the door: one, or the
 /// several that revision 2025-03-26 has come together.
-async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Option<HeaderValue>, body: Bytes, asker: Asker) -> Response<Body> {
+async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Option<HeaderValue>, body: Bytes, asker: Asker, course: Arc<Course>) -> Response<Body> {
     let (settings, counts) = (endpoint.mcp.settings(), &endpoint.mcp.counts);
     let turned_away = |why: Why, code: i64, words: &str| {
         counts.refused(why);
@@ -855,11 +1182,11 @@ async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Op
         }
     };
     let ways = Ways::default();
-    let client = Client::within(asks_itself(endpoint.clone(), ways.clone()), authorization);
+    let client = Client::within(asks_itself(endpoint.clone(), ways.clone(), course.clone()), authorization);
     let server = Server::new(client, settings.limits, settings.asked_again).hinting_of_a_token(TOKEN_HINT);
     let Value::Array(batch) = &message else {
         return match one_message(&endpoint, &server, &headers, by_header, &message, written).await {
-            Came::Answer(status, line) => said(status, line, ways.all(), Some(&asker)),
+            Came::Answer(status, line) => said(status, line, ways.all(), Some(Watched { endpoint: &endpoint, asker: &asker, due: course.latest() })),
             Came::Accepted => accepted(),
         };
     };
@@ -878,7 +1205,8 @@ async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Op
     }
     // One after another, each answered before the next is begun: a batch
     // has one place among the reader's questions at a time, as its sender
-    // would have had by sending them so.
+    // would have had by sending them so. Their answers go out together, so
+    // each call's answer keeps its way out until the last is made.
     let as_written = batch_as_written(written);
     let mut answers = Vec::new();
     for (message, written) in batch.iter().zip(as_written) {
@@ -890,7 +1218,16 @@ async fn messages(endpoint: Arc<Endpoint>, headers: HeaderMap, authorization: Op
     if answers.is_empty() {
         return accepted();
     }
-    said(StatusCode::OK, format!("[{}]", answers.join(",")), ways.all(), Some(&asker))
+    // Put together in the room they need and no more, each let go of as it
+    // is copied: the answers are held twice over while that is done, and
+    // once after.
+    let mut together = String::with_capacity(answers.iter().map(String::len).sum::<usize>() + answers.len() + 1);
+    for answer in answers {
+        together.push(if together.is_empty() { '[' } else { ',' });
+        together.push_str(&answer);
+    }
+    together.push(']');
+    said(StatusCode::OK, together, ways.all(), Some(Watched { endpoint: &endpoint, asker: &asker, due: course.latest() }))
 }
 
 #[cfg(test)]
@@ -1041,6 +1378,52 @@ mod tests {
         for origin in ["https://app.example.com.evil.example", "http://app.example.com", "https://app.example.com:8443"] {
             assert_eq!(ask(told.clone(), Some(origin)).await.0, StatusCode::FORBIDDEN, "{origin}");
         }
+        // The origin is held to before the method is: what the address does not take is refused for its origin, and for its method only where it names no origin or one the reader was told of.
+        for method in [Method::GET, Method::DELETE, Method::OPTIONS] {
+            let by = |origin: Option<&'static str>| {
+                let request = Request::builder().method(method.clone()).uri(PATH);
+                (origin.into_iter().fold(request, |request, origin| request.header("origin", origin)), String::new())
+            };
+            assert_eq!(replied(&told, by(Some("https://evil.example"))).await.status(), StatusCode::FORBIDDEN, "{method}");
+            assert_eq!(replied(&told, by(Some("https://app.example.com"))).await.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+            assert_eq!(replied(&told, by(None)).await.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
+        assert_eq!((counted(&told, "siglake_query_mcp_refused{why=\"origin\"}"), counted(&told, "siglake_query_mcp_refused{why=\"method\"}")), (Some(6), Some(6)));
+        // An Origin that says nothing names none the reader was told of; and where two came, each is held to them.
+        let twice = |first: &'static str, second: Option<&'static str>| {
+            let (request, body) = legacy("tools/list", json!({}));
+            (second.into_iter().fold(request.header("origin", first), |request, second| request.header("origin", second)), body)
+        };
+        assert_eq!(asked(&told, twice("", None)).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(asked(&told, twice("https://app.example.com", Some("https://evil.example"))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(asked(&told, twice("https://evil.example", Some("https://app.example.com"))).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(asked(&told, twice("https://app.example.com", Some("https://APP.example.com"))).await.0, StatusCode::OK);
+    }
+
+    #[test]
+    fn an_origin_no_browser_could_send_is_refused_where_it_is_written() {
+        for (written, is) in [("https://app.example.com", "https://app.example.com"), (" https://App.Example.com/ ", "https://App.Example.com"), ("http://localhost:7280", "http://localhost:7280"), ("vscode-webview://0a1b", "vscode-webview://0a1b")] {
+            assert_eq!(origin(written).as_deref(), Ok(is), "{written}");
+        }
+        for (written, why) in [
+            ("app.example.com", "no scheme"),
+            ("", "no scheme"),
+            ("null", "no scheme"),
+            ("*", "no scheme"),
+            ("://app.example.com", "scheme is none"),
+            ("https://", "no host"),
+            ("https://app.example.com/mcp", "a path"),
+            ("https://app.example.com/?page=1", "a path"),
+            ("https://app.example.com?page=1", "more than an address"),
+            ("https://app.example.com#top", "more than an address"),
+            ("https://someone@app.example.com", "names a user"),
+            ("https://app example.com", "a character no origin has"),
+        ] {
+            let refused = origin(written).unwrap_err();
+            assert!(refused.contains(why) && refused.contains("https://app.example.com"), "{written}: {refused}");
+        }
+        // What is none is not kept by a reader told of it some other way than where it is started: nothing a browser sends is it.
+        assert_eq!(Settings::of(true, vec!["https://app.example.com/mcp".into(), "https://b.example".into()], 1, 1, None).origins, ["https://b.example"]);
     }
 
     #[tokio::test]
@@ -1069,6 +1452,46 @@ mod tests {
         // The first bears the later revision's version in its words and none in a header.
         assert_eq!(said, [StatusCode::BAD_REQUEST, StatusCode::OK, StatusCode::BAD_REQUEST, StatusCode::PAYLOAD_TOO_LARGE]);
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The test above holds the order of the refusals, with each body there
+    /// whole. This one holds that the body is not waited for: it never comes.
+    #[test]
+    fn a_request_without_a_token_is_refused_while_its_body_has_not_come() {
+        use std::io::{Read, Write};
+        let (tokens, file) = tokens("unread");
+        let engine = Arc::new(Engine::with_catalog(&[], &crate::Options::default(), None).unwrap());
+        let (at, questions) = served(Endpoint::new(engine, Some(tokens), true, Readers::default()), 2);
+        // A body said to be long, of which a little comes and then no more.
+        let begun = |token: Option<&str>| {
+            let mut asker = std::net::TcpStream::connect(at).unwrap();
+            let token = token.map(|token| format!("authorization: Bearer {token}\r\n")).unwrap_or_default();
+            asker.write_all(format!("POST {PATH} HTTP/1.1\r\nhost: reader\r\n{token}content-type: application/json\r\ncontent-length: 4096\r\n\r\n{{\"jsonrpc\":").as_bytes()).unwrap();
+            asker
+        };
+        // What comes back within a time: to the reply's end where the reader ends it, as it does one whose body it has not read.
+        let told = |asker: &mut std::net::TcpStream, within: Duration| {
+            asker.set_read_timeout(Some(within)).unwrap();
+            let (mut reply, mut piece) = (Vec::new(), [0u8; 4096]);
+            while let Ok(read @ 1..) = asker.read(&mut piece) {
+                reply.extend_from_slice(&piece[..read]);
+            }
+            String::from_utf8_lossy(&reply).into_owned()
+        };
+        let began = Instant::now();
+        for (token, status) in [(None, "401"), (Some("nobodys"), "401"), (Some("send-all"), "403")] {
+            let reply = told(&mut begun(token), Duration::from_secs(5));
+            assert!(reply.starts_with(&format!("HTTP/1.1 {status}")) && reply.contains(r#""kind":"token""#), "{token:?}: {reply}");
+            assert_eq!(reply.to_ascii_lowercase().contains("www-authenticate: bearer"), status == "401", "{reply}");
+        }
+        assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+        // One whose token may ask is not answered before its body is there: the reader waits for it.
+        let mut asker = begun(Some("ask-acme"));
+        assert_eq!(told(&mut asker, Duration::from_millis(300)), "");
+        asker.write_all(" 7}".as_bytes()).unwrap();
+        assert_eq!(told(&mut asker, Duration::from_millis(300)), "");
+        std::fs::remove_file(&file).unwrap();
+        questions.shutdown_timeout(Duration::from_secs(2));
     }
 
     #[tokio::test]
@@ -1112,6 +1535,20 @@ mod tests {
             let (status, said) = asked(&endpoint, (Request::post(PATH), body.to_string())).await;
             assert_eq!((status, said["error"]["code"].as_i64()), (StatusCode::BAD_REQUEST, Some(INVALID_REQUEST)), "{body}: {said}");
         }
+        // An id is text or a whole number: with a fraction, or anything else, it is no request, and no id of its own is said back.
+        for id in ["1.5", "-0.5", "1e-1", "true", "[1]", "{}"] {
+            let (status, said) = asked(&endpoint, (Request::post(PATH), format!(r#"{{"jsonrpc": "2.0", "id": {id}, "method": "tools/list"}}"#))).await;
+            assert_eq!((status, said["error"]["code"].as_i64(), &said["id"]), (StatusCode::BAD_REQUEST, Some(INVALID_REQUEST), &Value::Null), "{id}: {said}");
+        }
+        // A whole number however long or written is one, said back as it was written, as text is.
+        for id in ["7", "-7", "0", "123456789012345678901234567890", "1.0", "1e2", "\"1.5\""] {
+            let reply = whole(replied(&endpoint, (Request::post(PATH), format!(r#"{{"jsonrpc": "2.0", "id": {id}, "method": "tools/list"}}"#))).await).await;
+            assert!(reply.starts_with(&format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":")), "{id}: {reply}");
+        }
+        // The same of a request refused for its headers before any of it is answered.
+        let (request, _) = modern("tools/list", json!({}));
+        let (status, said) = asked(&endpoint, (request.header("mcp-protocol-version", "2025-11-25"), r#"{"jsonrpc": "2.0", "id": 1.5, "method": "tools/list"}"#.to_string())).await;
+        assert_eq!((status, &said["id"]), (StatusCode::BAD_REQUEST, &Value::Null), "{said}");
     }
 
     #[tokio::test]
@@ -1293,19 +1730,56 @@ mod tests {
         // The later revision took ping away.
         assert_eq!(asked(&endpoint, modern("ping", json!({}))).await.0, StatusCode::NOT_FOUND);
         assert_eq!(asked(&endpoint, legacy("ping", json!({}))).await, (StatusCode::OK, json!({"jsonrpc": "2.0", "id": "a", "result": {}})));
-        // Every other error of the protocol is the answer to its request, in each revision.
-        for request in [modern("tools/call", json!({"name": "no_such_tool", "arguments": {}})), legacy("tools/call", json!({"name": "no_such_tool", "arguments": {}})), legacy("resources/read", json!({"uri": "siglake://another"})), legacy("server/discover", json!({}))] {
+        // A request that lacks what each request of the later revision bears in its own words: 400, with the code wrong params have.
+        let without = |key: &str| {
+            let (request, body) = modern("tools/list", json!({}));
+            let mut message: Value = serde_json::from_str(&body).unwrap();
+            message["params"]["_meta"].as_object_mut().unwrap().remove(key).unwrap();
+            (request, message.to_string())
+        };
+        let no_text = {
+            let (request, body) = modern("tools/list", json!({}));
+            let mut message: Value = serde_json::from_str(&body).unwrap();
+            message["params"]["_meta"][VERSION_KEY] = 7.into();
+            (request, message.to_string())
+        };
+        for (what, request) in [("what its client can do", without("io.modelcontextprotocol/clientCapabilities")), ("a request only that revision has, with neither", (Request::post(PATH), legacy("server/discover", json!({})).1))] {
+            let (status, said) = asked(&endpoint, request).await;
+            assert_eq!((status, said["error"]["code"].as_i64(), said.get("result")), (StatusCode::BAD_REQUEST, Some(INVALID_PARAMS), None), "{what}: {said}");
+        }
+        // Its version there and no text: the header says one and its words none that can be read, which is the header's refusal, 400 as well.
+        let (status, said) = asked(&endpoint, no_text).await;
+        assert_eq!((status, said["error"]["code"].as_i64()), (StatusCode::BAD_REQUEST, Some(HEADER_MISMATCH)), "{said}");
+        // Every other error of the protocol is the answer to its request, in each revision: the other wrong params among them.
+        for request in [
+            modern("tools/call", json!({"name": "no_such_tool", "arguments": {}})),
+            legacy("tools/call", json!({"name": "no_such_tool", "arguments": {}})),
+            modern("tools/call", json!({"name": "list_tables", "arguments": 7})),
+            legacy("resources/read", json!({"uri": "siglake://another"})),
+            modern("resources/read", json!({"uri": "siglake://another"})),
+            modern("tools/list", json!({"cursor": "2"})),
+        ] {
             let (status, said) = asked(&endpoint, request).await;
             assert!(status == StatusCode::OK && said["error"]["code"].is_i64() && said.get("result").is_none(), "{said}");
         }
+        // The handshake of the earlier revisions, sent as a request of the later one: that revision has no such method, and which are served is said.
+        let handshake = json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "a test", "version": "0"}});
+        let (status, said) = asked(&endpoint, modern("initialize", handshake.clone())).await;
+        assert_eq!((status, said["error"]["code"].as_i64(), &said["error"]["data"]["supported"]), (StatusCode::NOT_FOUND, Some(METHOD_NOT_FOUND), &json!(supported())), "{said}");
+        let (status, said) = asked(&endpoint, legacy("initialize", handshake.clone())).await;
+        assert_eq!((status, said["result"]["protocolVersion"].as_str()), (StatusCode::OK, Some("2025-11-25")), "{said}");
+        let (status, said) = asked(&endpoint, (Request::post(PATH), legacy("initialize", handshake).1)).await;
+        assert_eq!((status, said["result"]["protocolVersion"].as_str()), (StatusCode::OK, Some("2025-11-25")), "{said}");
         // A tool's failure is the result of its call.
         for request in [call("query_sql", json!({"sql": "select from where"})), modern("tools/call", json!({"name": "query_sql", "arguments": {"sql": "select from where"}})), call("query_sql", json!({}))] {
             let (status, said) = asked(&endpoint, request).await;
             assert!(status == StatusCode::OK && said["result"]["isError"] == true, "{said}");
         }
-        assert_eq!(status_of(true, Some(-32603)), StatusCode::OK);
-        assert_eq!(status_of(false, Some(-32602)), StatusCode::OK);
-        assert_eq!(status_of(false, None), StatusCode::OK);
+        assert_eq!(status_of(true, Some(-32603), false), StatusCode::OK);
+        for modern in [true, false] {
+            assert_eq!((status_of(modern, Some(INVALID_PARAMS), false), status_of(modern, Some(INVALID_PARAMS), true)), (StatusCode::OK, StatusCode::BAD_REQUEST));
+        }
+        assert_eq!(status_of(false, None, false), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1439,7 +1913,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_reader_is_asked_only_what_a_tool_asks_whoever_asks_it() {
         let endpoint = endpoint(Readers::default());
-        let takes = asks_itself(endpoint.clone(), Ways::default());
+        let takes = asks_itself(endpoint.clone(), Ways::default(), Arc::new(Course::new()));
         let ask = |method: Method, path: &'static str| {
             let asked = takes(Request::builder().method(method).uri(path).body(Full::new(Bytes::from(r#"{"query": "select 1 as one"}"#))).unwrap());
             async move {
@@ -1531,7 +2005,7 @@ mod tests {
         }
         // What a question is told then, to the byte: what an answer with no way out is told too.
         let there = handle(endpoint.clone(), Request::post("/api/v1/sql").body(Full::new(Bytes::from(r#"{"query": "select 1 as one"}"#))).unwrap()).await.unwrap();
-        let here = busy();
+        let here = busy(&endpoint);
         assert_eq!((here.status(), here.headers().get("retry-after"), here.headers().get("content-type")), (there.status(), there.headers().get("retry-after"), there.headers().get("content-type")));
         assert_eq!(there.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(whole(here).await, whole(there).await);
@@ -1574,13 +2048,121 @@ mod tests {
         assert_eq!(on_their_way(), (Some(1), Some(2)));
         assert!(whole(second).await.contains("\"one\""));
         assert_eq!(on_their_way(), (Some(0), Some(2)));
-        // The messages of a batch each have one: with two ways, the third call of a batch is told busy.
+        // The messages of a batch each have one until all are answered: with two ways, the third call of a batch can have none,
+        // and is told so at once in words of its own, which it is not to be asked again for.
         let several = Value::Array((0..3).map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "query_sql", "arguments": {"sql": "select 1 as one"}}})).collect()).to_string();
         let response = replied(&endpoint, (Request::post(PATH), several)).await;
         assert_eq!(on_their_way(), (Some(2), Some(2)));
         let said: Value = serde_json::from_str(&whole(response).await).unwrap();
         assert_eq!(said.as_array().unwrap().iter().map(|answer| answer["result"]["isError"].as_bool().unwrap()).collect::<Vec<_>>(), [false, false, true]);
-        assert_eq!(on_their_way(), (Some(0), Some(2)));
+        let third = text_of(&said[2]);
+        assert!(third["kind"] == "request" && third["error"].as_str().unwrap().contains("in a request of its own") && third["error"].as_str().unwrap().contains("(2)") && third.get("retry_after_s").is_none(), "{third}");
+        assert_eq!((on_their_way(), endpoint.served.refused.load(Relaxed)), ((Some(0), Some(2)), 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_told_of_no_most_of_questions_holds_four_answers_a_processor_and_says_so_in_its_own_words() {
+        let endpoint = endpoint(Readers::default());
+        assert_eq!(endpoint.limits.at_once, None);
+        endpoint.mcp.told(Settings { asked_again: 0, ..Settings::default() });
+        let most = crate::held::AT_ONCE_A_THREAD * std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+        let on_their_way = || (counted(&endpoint, "siglake_query_mcp_answers_on_their_way"), counted(&endpoint, "siglake_query_mcp_answers_on_their_way_limit"));
+        assert_eq!(on_their_way(), (Some(0), Some(most)));
+        let one = || call("query_sql", json!({"sql": "select 1 as one"}));
+        let mut untaken = Vec::new();
+        for _ in 0..most {
+            untaken.push(replied(&endpoint, one()).await);
+        }
+        assert_eq!(on_their_way(), (Some(most), Some(most)));
+        // One more is told to come back, and why: not that questions are as many as may be, which this reader has no most of.
+        let (status, said) = asked(&endpoint, one()).await;
+        assert!(status == StatusCode::OK && said["result"]["isError"] == true, "{said}");
+        let said = text_of(&said);
+        assert_eq!((said["kind"].as_str(), said["error"].as_str(), said["retry_after_s"].as_u64()), (Some("busy"), Some(no_way_out(most as usize).as_str()), Some(1)), "{said}");
+        assert!(no_way_out(most as usize) != BUSY && no_way_out(most as usize).contains(&format!("({most})")));
+        // A question at the reader's own address is turned away by nothing.
+        assert_eq!(sent(&endpoint, Request::post("/api/v1/sql"), r#"{"query": "select 1 as one"}"#).await.0, StatusCode::OK);
+        drop(untaken);
+        assert_eq!(on_their_way(), (Some(0), Some(most)));
+    }
+
+    /// The watch on an answer by a clock held still, which moves when
+    /// nothing else can: each time is exact, and held from both sides.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_let_go_of_when_no_piece_is_taken_in_time_and_when_the_whole_is_not() {
+        let within = Duration::from_secs(30);
+        let answer = || Arc::new(Mutex::new(Going { rest: Bytes::from(vec![b'x'; 10 * PIECE]), ..Going::default() }));
+        let cut = |answer: &Arc<Mutex<Going>>| going(answer).cut;
+        let take = |answer: &Arc<Mutex<Going>>| going(answer).handed += 1;
+        let from_now = |seconds: u64| tokio::time::Instant::now().checked_add(Duration::from_secs(seconds));
+        let ms = Duration::from_millis;
+        // Nothing of it taken: let go of when that long has passed, and not a moment before. Its connection of HTTP/1 is told to close.
+        let (untouched, closing) = (answer(), Closing::default());
+        let watch = tokio::spawn(untaken(untouched.clone(), Some((closing.clone(), false)), within, from_now(3600)));
+        tokio::time::sleep(within - ms(1)).await;
+        assert!(!cut(&untouched) && !watch.is_finished());
+        tokio::time::sleep(ms(2)).await;
+        assert!(cut(&untouched) && going(&untouched).rest.is_empty() && watch.is_finished());
+        tokio::time::timeout(ms(1), closing.0.close.notified()).await.expect("the connection was not told to close");
+        // A piece taken in each such time, for ten minutes: left to its asker. Then none: let go of that long after the last.
+        let slow = answer();
+        let watch = tokio::spawn(untaken(slow.clone(), None, within, None));
+        for _ in 0..20 {
+            tokio::time::sleep(within - ms(1)).await;
+            take(&slow);
+            assert!(!cut(&slow));
+        }
+        tokio::time::sleep(within).await;
+        assert!(!cut(&slow), "let go of before a whole time without a piece taken");
+        tokio::time::sleep(ms(40)).await;
+        assert!(cut(&slow) && watch.is_finished());
+        // Taken as steadily, and a time by which the whole was to be taken: let go of at that time, and not before it.
+        let (steady, closing) = (answer(), Closing::default());
+        let (_this, _another) = (closing.request(), closing.request());
+        let watch = tokio::spawn(untaken(steady.clone(), Some((closing.clone(), true)), within, from_now(100)));
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_secs(29)).await;
+            take(&steady);
+        }
+        tokio::time::sleep(Duration::from_secs(13) - ms(1)).await;
+        take(&steady);
+        assert!(!cut(&steady) && !watch.is_finished());
+        tokio::time::sleep(ms(2)).await;
+        assert!(cut(&steady) && watch.is_finished());
+        // On a connection of HTTP/2 that carries another request it is counted among the untaken, and the connection is left.
+        assert_eq!(closing.0.carries.lock().unwrap().untaken, 1);
+        assert!(tokio::time::timeout(ms(1), closing.0.close.notified()).await.is_err(), "closed under what else it carries");
+        // One handed to its connection whole before either time is not looked at again.
+        let taken_whole = answer();
+        let watch = tokio::spawn(untaken(taken_whole.clone(), None, within, from_now(100)));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        going(&taken_whole).rest = Bytes::new();
+        tokio::time::sleep(Duration::from_secs(21)).await;
+        assert!(watch.is_finished() && !cut(&taken_whole));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_is_to_be_taken_whole_by_when_a_reply_in_parts_would_be_overdue() {
+        let endpoint = endpoint(Readers::default());
+        let asker = Asker { closing: None, takes_within: Duration::from_secs(30) };
+        let ways = || vec![endpoint.mcp.ways(&endpoint).0.clone().try_acquire_owned().unwrap()];
+        let on_their_way = || counted(&endpoint, "siglake_query_mcp_answers_on_their_way");
+        let long = || "x".repeat(200 * PIECE);
+        let now = tokio::time::Instant::now();
+        // The time of its question over in 60 s; none; and one that is past already: 30 s after the later of that time and now.
+        let later = said(StatusCode::OK, long(), ways(), Some(Watched { endpoint: &endpoint, asker: &asker, due: Some(now + Duration::from_secs(60)) })).into_body();
+        let timeless = said(StatusCode::OK, long(), ways(), Some(Watched { endpoint: &endpoint, asker: &asker, due: None })).into_body();
+        let past = said(StatusCode::OK, long(), ways(), Some(Watched { endpoint: &endpoint, asker: &asker, due: now.checked_sub(Duration::from_secs(5)) })).into_body();
+        let mut answers = [later, timeless, past];
+        assert_eq!(on_their_way(), Some(3));
+        // Each taken a piece of every 20 s, which is often enough never to be let go of for that.
+        for (seconds, held) in [(20, 3), (40, 1), (60, 1), (80, 1), (100, 0)] {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            for answer in &mut answers {
+                let _ = answer.frame().await;
+            }
+            assert_eq!(on_their_way(), Some(held), "after {seconds} s");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1790,7 +2372,9 @@ mod tests {
                 let (status, over_http) = parted(&over_the_wire(at, posted(&headers, &body)));
                 let by_the_program = asker.block_on(started.answer_as(&serde_json::from_str(&body).unwrap(), id_as_written(&body))).unwrap();
                 assert!(over_http.contains(r#""id":1.0e0"#), "{over_http}");
-                assert!(matches!(status, 200 | 404), "{status}: {over_http}");
+                // A request only the later revision has, sent without what each request of it bears, is 400 by the specification; the program says the same words.
+                let lacks = *method == "server/discover" && !modern;
+                assert!(if lacks { status == 400 } else { matches!(status, 200 | 404) }, "{status}: {over_http}");
                 let parsed: Value = serde_json::from_str(&by_the_program).unwrap();
                 let refused_for_its_token = parsed["result"]["isError"] == true && text_of(&parsed)["kind"] == "token";
                 assert!(refused_for_its_token || !params.to_string().contains("other.logs"), "{by_the_program}");
@@ -1871,8 +2455,13 @@ mod tests {
         questions.shutdown_timeout(Duration::from_secs(2));
     }
 
+    /// What the answer does when it is asked, by a task that is none: a
+    /// piece, and then nothing until the task it has woken asks again. How
+    /// often a connection asks in one of its turns is not held here: hyper
+    /// asks one of HTTP/1 a second time where what it wrote went out at
+    /// once, so on a wire two pieces may go in a turn ([`OnItsWay`]).
     #[tokio::test]
-    async fn an_answer_is_handed_over_a_piece_in_a_turn_of_its_connections_task() {
+    async fn an_answer_gives_a_piece_when_it_is_asked_and_then_none_until_its_task_comes_again() {
         use hyper::body::Body as _;
         struct Woken(AtomicU64);
         impl std::task::Wake for Woken {
@@ -1889,7 +2478,7 @@ mod tests {
             std::task::Poll::Ready(other) => panic!("the answer ended early: cut {}", other.is_some()),
             std::task::Poll::Pending => None,
         };
-        // A piece, and then no more in the same turn: the task has asked for another turn, after whatever else waits for its thread.
+        // A piece, and then none to the next asking: the task has been told to come again, after whatever else waits for its thread.
         assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (Some(PIECE), 0));
         assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (None, 1));
         assert_eq!((asked(&mut turn), woken.0.load(Relaxed)), (Some(PIECE), 1));
@@ -1901,32 +2490,169 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_answered_on_the_threads_questions_are_answered_on() {
-        use std::io::Write;
+    fn what_asks_the_reader_nothing_is_answered_while_questions_have_every_thread() {
         let endpoint = endpoint(Readers::default());
         let (at, questions) = served(endpoint.clone(), 2);
-        let run = || endpoint.work_run.load(Relaxed);
-        let list = || posted(&[], &legacy("tools/list", json!({})).1);
-        // What asks the reader nothing is work begun on those threads all the same: one piece of it.
-        assert!(over_the_wire(at, list()).starts_with("HTTP/1.1 200"));
-        assert_eq!(run(), 1);
-        // With every one of those threads taken it waits for one,
         let taken = every_thread_taken(&questions, 2);
-        let mut asker = std::net::TcpStream::connect(at).unwrap();
-        asker.write_all(list().as_bytes()).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(run(), 1);
-        // while the reader takes requests as it did, and turns away at the door what it turns away there.
-        assert!(over_the_wire(at, get("/api/v1/version")).starts_with("HTTP/1.1 200"));
-        assert!(over_the_wire(at, get(PATH)).starts_with("HTTP/1.1 405"));
-        assert_eq!(run(), 1);
-        // Given a thread, it is answered.
+        let began = Instant::now();
+        let later = |method: &'static str, params: Value| posted(&[("mcp-protocol-version", MODERN), ("mcp-method", method)], &modern(method, params).1);
+        let handshake = json!({"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "a test", "version": "0"}});
+        for (what, request, status) in [
+            ("tools/list", posted(&[], &legacy("tools/list", json!({})).1), 200),
+            ("ping", posted(&[], &legacy("ping", json!({})).1), 200),
+            ("initialize", posted(&[], &legacy("initialize", handshake).1), 200),
+            ("resources/list", posted(&[], &legacy("resources/list", json!({})).1), 200),
+            ("server/discover", later("server/discover", json!({})), 200),
+            ("tools/list of the later revision", later("tools/list", json!({})), 200),
+            ("a method the server has not", later("prompts/list", json!({})), 404),
+            ("a notification", posted(&[], r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#), 202),
+            ("what is no message", posted(&[], "{}"), 400),
+        ] {
+            assert_eq!(parted(&over_the_wire(at, request)).0, status, "{what}");
+        }
+        // The guide whole, which is the longest of what asks the reader nothing.
+        let (status, guide) = parted(&over_the_wire(at, posted(&[], &legacy("resources/read", json!({"uri": siglake_client::mcp::GUIDE_URI})).1)));
+        assert!(status == 200 && guide.len() > siglake_client::mcp::GUIDE.len(), "{status}: {} bytes", guide.len());
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        // No work was begun for any of it on the threads questions are answered on.
+        assert_eq!(endpoint.work_run.load(Relaxed), 0);
         drop(taken);
-        let mut reply = String::new();
-        asker.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        std::io::Read::read_to_string(&mut asker, &mut reply).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 200") && run() == 2, "{reply}");
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_call_is_told_that_its_time_is_over_while_questions_have_every_thread() {
+        let endpoint = endpoint(Readers::default());
+        let (at, questions) = served(endpoint.clone(), 2);
+        let taken = every_thread_taken(&questions, 2);
+        // What a question is told then, and how soon.
+        let began = Instant::now();
+        let question = over_the_wire(at, post("application/x-ndjson", r#"{"query": "select 7 as seven", "timeout_ms": 1000}"#));
+        let a_question_waited = began.elapsed();
+        assert!(question.starts_with("HTTP/1.1 504") && question.contains(r#""kind":"time""#), "{question}");
+        // A call is told the same as its result, as soon: each of them a tenth of a second after its time.
+        let began = Instant::now();
+        let (status, said) = parted(&over_the_wire(at, posted(&[], &call("query_sql", json!({"sql": "select 7 as seven", "timeout_seconds": 1})).1)));
+        let a_call_waited = began.elapsed();
+        let said: Value = serde_json::from_str(&said).unwrap();
+        assert!(status == 200 && said["result"]["isError"] == true, "{said}");
+        let failure = text_of(&said);
+        assert!(failure["kind"] == "time" && question.contains(failure["error"].as_str().unwrap()), "{failure} and {question}");
+        for waited in [a_question_waited, a_call_waited] {
+            assert!((Duration::from_millis(1000)..Duration::from_millis(1600)).contains(&waited), "a question {a_question_waited:?}, a call {a_call_waited:?}");
+        }
+        // Each is counted as a question out of its time, and nothing of the call was done on the threads questions are answered on.
+        assert!(says(at, "siglake_query_questions_out_of_time 2"), "{}", over_the_wire(at, get("/metrics")));
+        assert_eq!(endpoint.work_run.load(Relaxed), 0);
+        drop(taken);
+        until("each is let go of", Duration::from_secs(2), || under_way(at, 0));
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_call_whose_rows_are_flowing_is_told_that_its_time_is_over_while_questions_have_every_thread() {
+        let endpoint = endpoint(Readers { rows: None, ..Readers::default() });
+        // A call may ask for rows without end here, so that its answer is being read for as long as its question runs.
+        endpoint.mcp.told(Settings::of(true, Vec::new(), u64::MAX >> 1, 1 << 40, None));
+        let (at, questions) = served(endpoint.clone(), 2);
+        let began = Instant::now();
+        // One row in a thousand and some, cheaply told, so that each thread comes by often enough to be taken below; and two seconds, for the time that takes.
+        let endless = call("query_sql", json!({"sql": "select value from generate_series(1, 1000000000000) where (value & 1023) = 0", "max_rows": 1u64 << 40, "max_bytes": 1u64 << 40, "timeout_seconds": 2})).1;
+        let asking = std::thread::spawn(move || over_the_wire(at, posted(&[], &endless)));
+        until("the call's question is under way", Duration::from_secs(5), || under_way(at, 1));
+        // Rows flow, and the answering has gone to the threads they are read on: two pieces of work there, the reading of the rows and of the answer.
+        until("the answering has gone where the rows are read", Duration::from_secs(1), || endpoint.work_run.load(Relaxed) == 2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(endpoint.work_run.load(Relaxed), 2);
+        // Then every one of those threads is taken.
+        let taken = every_thread_taken(&questions, 2);
+        assert!(began.elapsed() < Duration::from_millis(1900), "{:?}", began.elapsed());
+        let (status, said) = parted(&asking.join().unwrap());
+        let waited = began.elapsed();
+        let said: Value = serde_json::from_str(&said).unwrap();
+        assert!(status == 200 && said["result"]["isError"] == true && text_of(&said)["kind"] == "time", "{said}");
+        assert!((Duration::from_millis(2000)..Duration::from_millis(2800)).contains(&waited), "{waited:?}");
+        assert!(says(at, "siglake_query_questions_out_of_time 1"), "{}", over_the_wire(at, get("/metrics")));
+        drop(taken);
+        until("the question is let go of", Duration::from_secs(2), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_call_whose_rows_are_flowing_and_whose_asker_goes_ends_its_question() {
+        use std::io::Write;
+        let endpoint = endpoint(Readers { rows: None, ..Readers::default() });
+        endpoint.mcp.told(Settings::of(true, Vec::new(), u64::MAX >> 1, 1 << 40, None));
+        let (at, questions) = served(endpoint.clone(), 2);
+        // Rows without end, and five minutes for them.
+        let endless = call("query_sql", json!({"sql": "select value from generate_series(1, 1000000000000) where (value & 1023) = 0", "max_rows": 1u64 << 40, "max_bytes": 1u64 << 40, "timeout_seconds": 300})).1;
+        let mut gone = std::net::TcpStream::connect(at).unwrap();
+        gone.write_all(posted(&[], &endless).replace("connection: close\r\n", "").as_bytes()).unwrap();
+        until("the call's question is under way", Duration::from_secs(5), || under_way(at, 1));
+        // Its answer is being read on the threads its rows are read on, away from where its request was taken.
+        until("the answering has gone where the rows are read", Duration::from_secs(1), || endpoint.work_run.load(Relaxed) == 2);
+        std::thread::sleep(Duration::from_millis(100));
+        // The asker goes: the reading there is let go of with the request, and the question ended with it.
+        drop(gone);
+        until("the question of a call whose asker went is ended", Duration::from_secs(2), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
+        assert!(says(at, "siglake_query_questions_out_of_time 0"), "{}", over_the_wire(at, get("/metrics")));
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_tools_request_is_taken_and_watched_where_requests_are_and_its_answer_read_where_questions_are() {
+        let endpoint = endpoint(Readers { at_once: Some(4), ..Readers::default() });
+        let (at, questions) = served(endpoint.clone(), 2);
+        let run = || endpoint.work_run.load(Relaxed);
+        let ran_on = |what: &str| endpoint.ran_on.lock().unwrap().iter().filter(|ran| ran.starts_with(what)).cloned().collect::<Vec<_>>();
+        let one = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "query_sql", "arguments": {"sql": "select 1 as one"}}});
+        // What asks the reader nothing begins no work on the threads questions are answered on.
+        assert!(over_the_wire(at, posted(&[], &legacy("tools/list", json!({})).1)).starts_with("HTTP/1.1 200"));
+        assert_eq!(run(), 0);
+        // A call begins two pieces of work there: the reading of its question's rows, and the reading of its answer.
+        let (status, said) = parted(&over_the_wire(at, posted(&[], &one.to_string())));
+        assert!(status == 200 && said.contains(r#""isError":false"#), "{said}");
+        assert_eq!(run(), 2);
+        // Two calls together: the second is asked from those threads, where the answering went with the first, and adds the reading of its rows.
+        let (status, said) = parted(&over_the_wire(at, posted(&[], &json!([one, one]).to_string())));
+        assert!(status == 200 && said.matches(r#""isError":false"#).count() == 2, "{said}");
+        assert_eq!(run(), 5);
+        // The time of each of the three questions was kept on a thread that takes requests, whichever threads asked,
+        // and the watch on each of the two replies begun there.
+        assert_eq!(ran_on("a question"), vec!["a question on siglake-http"; 3]);
+        assert_eq!(ran_on("a watch"), vec!["a watch on the threads that take requests"; 2]);
+        // A list of tables and a plan are whole when they come, and are put into their answers where the request is taken.
+        for tool in [json!({"name": "list_tables", "arguments": {}}), json!({"name": "explain_query", "arguments": {"sql": "select 1 as one"}})] {
+            let (status, said) = parted(&over_the_wire(at, posted(&[], &legacy("tools/call", tool).1)));
+            assert!(status == 200 && said.contains(r#""isError":false"#), "{said}");
+        }
+        assert_eq!(ran_on("a question").len(), 3);
+        questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_readers_reply_is_given_to_a_tool_a_piece_at_a_time() {
+        let endpoint = endpoint(Readers::default());
+        let takes = asks_itself(endpoint.clone(), Ways::default(), Arc::new(Course::new()));
+        let rows = || Request::post("/api/v1/sql").header("accept", "application/x-ndjson").body(Full::new(Bytes::from(r#"{"query": "select repeat('x', 1000) as s from generate_series(1, 2000)"}"#))).unwrap();
+        // As the reader gives it: a part a record batch, and this one two million bytes.
+        let mut there = handle(endpoint.clone(), rows()).await.unwrap().into_body();
+        let (mut longest_part, mut bytes_there) = (0, 0);
+        while let Some(part) = there.frame().await {
+            let part = part.unwrap().into_data().unwrap_or_default();
+            (longest_part, bytes_there) = (longest_part.max(part.len()), bytes_there + part.len());
+        }
+        assert!(longest_part > 16 * PIECE, "{longest_part}");
+        // As a tool is given it: the same bytes, none of them in a piece longer than a piece is.
+        let mut here = takes(rows()).await.into_body();
+        let (mut longest_piece, mut bytes_here) = (0, 0);
+        while let Some(piece) = here.frame().await {
+            let piece = piece.unwrap().into_data().unwrap_or_default();
+            (longest_piece, bytes_here) = (longest_piece.max(piece.len()), bytes_here + piece.len());
+        }
+        assert_eq!(longest_piece, PIECE);
+        // But for the digits of how long the answering and its parts took, which the last line says.
+        assert!(bytes_here.abs_diff(bytes_there) < 64 && bytes_here > 2_000_000, "{bytes_here} and {bytes_there}");
     }
 
     #[test]

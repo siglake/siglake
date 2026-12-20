@@ -51,6 +51,8 @@ zstd = "0.13"
 # A test asks over HTTP/2 as an asker's client would: the reader answers it
 # by the features its store's client turns on in hyper.
 hyper = { version = "1", features = ["client", "http2"] }
+# A test of a watch holds the clock still.
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 opt-level = 3

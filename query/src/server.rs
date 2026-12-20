@@ -891,6 +891,13 @@ async fn watched(watch: Watch) {
     }
 }
 
+/// The mark on a reply sent in parts as its rows are read: when the threads
+/// that take requests say that its question's time is over, where it has a
+/// time. For what reads such a reply inside the reader ([`mcp`]); nothing
+/// of it is sent.
+#[derive(Clone, Copy)]
+struct InParts(Option<tokio::time::Instant>);
+
 /// What is said after an answer in a form that does not count its own rows,
 /// to an asker that takes trailers (`TE: trailers`).
 const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
@@ -903,6 +910,8 @@ const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 /// its rows. The other forms have no place for it: the reply ends short,
 /// and an answer is whole only if its reply ended as HTTP ends a body.
 async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool, closing: Option<(Closing, bool)>) -> Response<Body> {
+    #[cfg(test)]
+    endpoint.ran_on.lock().expect("a test's threads").push(format!("a question on {}", std::thread::current().name().unwrap_or_default()));
     let (engine, served) = (endpoint.engine.clone(), endpoint.served.clone());
     let (head, begun) = tokio::sync::oneshot::channel::<Result<(), Unanswered>>();
     // The parts wait in the reader for the asker to take them: no more
@@ -1025,7 +1034,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     };
     match begun {
         Ok(Ok(())) => {
-            let response = Response::builder().status(StatusCode::OK).header("content-type", form.content_type());
+            let response = Response::builder().status(StatusCode::OK).header("content-type", form.content_type()).extension(InParts(due.map(|(at, _)| at)));
             let response = if after { response.header("trailer", SAID_AFTER) } else { response };
             // From here on the time is watched by a task of its own: see [`watched`].
             let timed = Arc::new(AtomicBool::new(false));
@@ -1055,6 +1064,8 @@ pub struct Endpoint {
     /// The threads questions are answered on, once the endpoint is served
     /// ([`serve`]): the ones it was started on.
     questions: OnceLock<tokio::runtime::Handle>,
+    /// The threads requests are taken on, once the endpoint is served.
+    taking: OnceLock<tokio::runtime::Handle>,
     /// The turn of whoever asks what takes work to say ([`diagnosed`]).
     diagnosing: Arc<tokio::sync::Semaphore>,
     /// How long that work takes besides, for a test of where it is done.
@@ -1074,6 +1085,12 @@ pub struct Endpoint {
     /// how such a reply ends.
     #[cfg(test)]
     reading_ends_after: std::sync::Mutex<Option<usize>>,
+    /// The name of the thread each answer sent in parts was begun on,
+    /// which is where its question's time is kept, and each watch begun
+    /// on the threads that take requests ([`Endpoint::watching`]): for a
+    /// test of where each is.
+    #[cfg(test)]
+    ran_on: std::sync::Mutex<Vec<String>>,
 }
 
 impl Endpoint {
@@ -1086,6 +1103,7 @@ impl Endpoint {
             limits,
             mcp: mcp::Desk::default(),
             questions: OnceLock::new(),
+            taking: OnceLock::new(),
             diagnosing: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             diagnosing_takes: std::sync::Mutex::default(),
@@ -1095,6 +1113,8 @@ impl Endpoint {
             writing_takes: std::sync::Mutex::default(),
             #[cfg(test)]
             reading_ends_after: std::sync::Mutex::default(),
+            #[cfg(test)]
+            ran_on: std::sync::Mutex::default(),
         })
     }
 
@@ -1121,6 +1141,38 @@ impl Endpoint {
             // Not served: asked as it is, on the threads of whoever asks.
             None => tokio::spawn(work),
         })
+    }
+
+    /// Do `work` on the threads requests are taken on, whichever threads
+    /// ask for it: what keeps a question's time is there, where something
+    /// is certain to be run when the time is over. Ended when it is let go
+    /// of, as work begun for a request is.
+    fn taken<W>(&self, work: W) -> Work<W::Output>
+    where
+        W: Future + Send + 'static,
+        W::Output: Send + 'static,
+    {
+        Work(match self.taking.get() {
+            Some(taking) => taking.spawn(work),
+            // Not served: on the threads of whoever asks.
+            None => tokio::spawn(work),
+        })
+    }
+
+    /// A task of its own on the threads requests are taken on, as a watch
+    /// is ([`watched`]).
+    fn watching<W>(&self, watch: W) -> tokio::task::JoinHandle<()>
+    where
+        W: Future<Output = ()> + Send + 'static,
+    {
+        match self.taking.get() {
+            Some(taking) => {
+                #[cfg(test)]
+                self.ran_on.lock().expect("a test's threads").push("a watch on the threads that take requests".to_string());
+                taking.spawn(watch)
+            }
+            None => tokio::spawn(watch),
+        }
     }
 }
 
@@ -1367,6 +1419,7 @@ async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Optio
         });
     }
     let http = HttpSide(Some(tokio::runtime::Builder::new_multi_thread().worker_threads(HTTP_THREADS).thread_name("siglake-http").enable_all().build()?));
+    let _ = endpoint.taking.set(http.0.as_ref().expect("the threads").handle().clone());
     let taking = http.0.as_ref().expect("the threads").spawn(take(endpoint, listen, bound));
     taking.await?
 }
