@@ -1055,7 +1055,7 @@ For `siglake ingest`:
 | `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
 | `--order` | `service-severity-body` | The order of rows in a file. The default puts rows whose text begins alike together: an index a third smaller and questions that read less, for about 8% of the ingest rate. |
-| `--max-file-terms` | 4,194,304 | The most different terms the text of one row group of a file may hold, in the index a server builds by default; a file is one row group unless `--row-group-rows` is under the rows of a batch. A file is ended where its rows hold as many, and the rows of the batch after them are written as files of their own, in the same commit. Rows whose words are mostly their own (ids, addresses, hashes, encoded bytes) otherwise fill a worker's table of terms by the row: a load of rows with 32 or 64 such words each killed a server within seconds, and one of 16 killed a server of nine workers in 32 GiB 26 s in, which with the bound held 18.86 GiB. A term longer than sixteen bytes counts as four: counted as one, rows of 64 words of 32 hexadecimal digits held 28.61 GiB of such a server's 32, and counted as four 15.53 GiB, in 2.5 times the files, whose first merge took 2.9 times as long (3,331 s against 1,147 s for ten million rows), since a merge's time for a term grows with the files it merges. The default has a cost for rows with eight or more words of their own each (two, where the words are longer than sixteen bytes), which fill it in a batch: nothing with 4 such words a row, 1.9 times the files with 8, and 3 times with 16, whose merges ended 49 to 121 s later. The bound keeps a server alive and its senders waiting; it does not make merges keep up: after 25 minutes of rows of 64 such words at 392,501 a second, 3 of 55 merges had ended and the table was of 11,995 files, and an hour later 14 had. A file of Hippodrome's logs or of the hard corpus's holds a tenth of it or less and is not cut. `0` is no bound; any other value under 1,048,576 is refused, since a bound near what ordinary files hold ends their files early and shrinks every worker's batches. It does not bound `--index inverted` or `all`, the filter of terms of a file of several row groups, the values of attributes and of fields, the files made of late rows, or what a merge holds. See "Rows whose words are mostly their own". |
+| `--max-file-terms` | 4,194,304 | The most different terms the text of one row group of a file may hold, in the index of words by row group (`seg2` or `seg3` in `--index`; the default list holds `seg3`); a file is one row group unless `--row-group-rows` is under the rows of a batch. A file is ended where its rows hold as many, and the rows of the batch after them are written as files of their own, in the same commit. Rows whose words are mostly their own (ids, addresses, hashes, encoded bytes) otherwise fill a worker's table of terms by the row: a load of rows with 32 or 64 such words each killed a server within seconds, and one of 16 killed a server of nine workers in 32 GiB 26 s in, which with the bound held 18.86 GiB. A term longer than sixteen bytes counts as four: counted as one, rows of 64 words of 32 hexadecimal digits held 28.61 GiB of such a server's 32, and counted as four 15.53 GiB, in 2.5 times the files, whose first merge took 2.9 times as long (3,331 s against 1,147 s for ten million rows), since a merge's time for a term grows with the files it merges. The default has a cost for rows with eight or more words of their own each (two, where the words are longer than sixteen bytes), which fill it in a batch: nothing with 4 such words a row, 1.9 times the files with 8, and 3 times with 16, whose merges ended 49 to 121 s later. The bound keeps a server alive and its senders waiting; it does not make merges keep up: after 25 minutes of rows of 64 such words at 392,501 a second, 3 of 55 merges had ended and the table was of 11,995 files, and an hour later 14 had. A file of Hippodrome's logs or of the hard corpus's holds a tenth of it or less with every term counted as one, so under four tenths of it however many of its terms are longer than sixteen bytes, and is not cut. `0` is no bound; any other value under 1,048,576 is refused, since a bound near what ordinary files hold ends their files early and shrinks every worker's batches: a file of those logs as full as the fullest would reach 1,048,576 were five in nine of its terms longer than sixteen bytes. It does not bound `--index inverted` or `all`, the filter of a file's terms (`term-bloom` in `--index`, which the default list does not hold) where the file has several row groups, the values of attributes and of fields, the files that a fold makes of late rows, or what a merge holds. See "Rows whose words are mostly their own". |
 | `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
 | `--compactor` | off | Say it when a compactor is beside the server. |
 | `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
@@ -2077,40 +2077,60 @@ worker whose file was ended so takes batches of half the rows that file
 was left from then on, though no fewer than a sixty-fourth of
 `--batch-rows` (8,192 rows of the default), and of twice as many again
 after each batch whose file holds under a quarter of the bound. A worker
-with nothing to do for 30 s ends, and the one begun in its place starts
-at `--batch-rows`: its first batch of such rows is cut again. The server
-says it once for a table, and counts the files at `/metrics`
-(`siglake_files_cut_by_terms`):
+that joined for a backlog ends when none has come for 30 s, and begins
+again with the next at `--batch-rows`: its first batch of such rows is
+cut once more. A table's first worker does not end, and keeps its
+smaller batches. The server says it once each time it opens the table,
+which is when it starts and each time a table it closed for want of
+requests (`--table-idle-secs`) is opened again, and counts the files at
+`/metrics` (`siglake_files_cut_by_terms`):
 
 ```
-table s3://my-bucket/tables/logs: a file was ended at 65512 rows, where its index's table of terms held 4194318 different terms of their text as --max-file-terms counts them (4194304; a term longer than sixteen bytes is counted as 4), and the batch's rows after them were written as files of their own, in the same commit. Rows whose words are mostly their own do this. Worker 1's batches are of 32756 rows from now on, and of more again when its files hold few terms. Said once for the table; counted at /metrics as siglake_files_cut_by_terms.
+table s3://my-bucket/tables/logs: a file was ended at 65512 rows, where its index's table of terms held 4194318 different terms of their text as --max-file-terms counts them (4194304; a term longer than sixteen bytes is counted as 4), and the batch's rows after them were written as files of their own, in the same commit. Rows whose words are mostly their own do this. Worker 1's batches are of 32756 rows from now on, and of more again when its files hold few terms. Said once each time the table is opened; counted at /metrics as siglake_files_cut_by_terms.
 ```
 
 `--max-file-terms 0` is no bound. Any other value under 1,048,576 is
 refused when the server starts. Lowering the bound toward what ordinary
 files hold ends their files early too, and every worker's batches shrink
 with them; 1,048,576 is more than twice what any file of the two corpora
-above held.
+above held, with every term counted as one.
+
+**The margins are of counts with every term as one.** The 167,000 and
+102,000 above are the server's own count of its files' terms, and
+393,216 is the most that a table of the size the fullest file's came to
+holds. The flag counts a term longer than sixteen bytes as four, and how
+many of those files' terms are that long was not recorded. What follows
+without it: a file counts four times its terms at the most. A file of
+the mean so counts 668,000 or 408,000 at the most, a sixth and a tenth
+of the default, and a file as full as the fullest 1,572,864, under four
+tenths of it: neither reaches the default, whatever share of its terms
+is long, and of the 192 and 368 files of a tenth of each corpus that the
+program as it is now wrote, none was cut. The floor of 1,048,576 is
+nearer: a file of 393,216 terms reaches it where five in nine of them
+are longer than sixteen bytes, and a file of the mean of either corpus
+never.
 
 **What the bound does not hold.** It is the bound of one table: the
-terms of the text column (a log's body) of one row group, in the index a
-server builds by default. A file is one row group unless
-`--row-group-rows` is under the rows of a batch. A server has other
-tables that grow with the terms of what it is sent, and the flag bounds
-none of them:
+terms of the text column (a log's body) of one row group, in the index
+of words by row group (`seg2` or `seg3` in `--index`; the default list
+holds `seg3`). A file is one row group unless `--row-group-rows` is
+under the rows of a batch. A server has other tables that grow with the
+terms of what it is sent, and the flag bounds none of them:
 
 - `--index inverted` and `--index all` build an index of words from a
   table of the whole batch's terms. The flag cuts nothing there and says
   nothing.
-- A file of several row groups has a filter of its terms, built from a
-  table of the whole file's.
+- Where a filter of a file's terms is asked for (`term-bloom` in
+  `--index`, which the default list does not hold), a file of several
+  row groups has it built from a table of the whole file's terms.
 - The values of attributes (the resource's and the scope's in a table of
   logs or of spans, every attribute's in a table of metric data points)
   and of the service, severity and scope columns have tables of their
   own.
 - Late rows that are folded into their days ("Rows that come late") are
   written as files of up to 262,144 rows or 512 MiB with no bound on
-  their terms, by a server that merges and by a compactor.
+  their terms, by a server that merges and by a compactor. A worker's
+  own file of a batch's late rows is bounded as its other files are.
 - A merge builds its file's index of every term of its sources' rows,
   and nothing here bounds what it holds; what the merges measured below
   held is said there.
@@ -2305,10 +2325,11 @@ load each beside one of this release's program before the change:
 most against 6,456,119 (2,635.1) with 17.5 GiB for Hippodrome's, and
 4,084,501 (3,194.3 MiB/s) with 19.8 GiB against 3,989,574 (3,120.1) with
 18.9 GiB for the hard corpus's. That is so for these two, whose files
-hold a tenth of the bound at the most, and for the made-up rows of four
-words above; it is not so for logs in general. Logs with an id or two in
-every line reach eight terms of their own a row, and are written as the
-table above shows.
+hold a tenth of the bound at the most with every term counted as one
+(under four tenths of it were every term long), and for the made-up rows
+of four words above; it is not so for logs in general. Logs with an id
+or two in every line reach eight terms of their own a row, and are
+written as the table above shows.
 
 ### What a compactor holds
 

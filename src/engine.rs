@@ -53,26 +53,33 @@ pub struct EngineArgs {
     #[arg(long, default_value_t = 512)]
     pub batch_mb: usize,
     /// The most different terms the text of one row group of a file may
-    /// hold (a file is one row group unless --row-group-rows is under
-    /// --batch-rows): a file is ended where its rows hold as many, and
+    /// hold (a file is one row group unless --row-group-rows is under the
+    /// rows of a batch): a file is ended where its rows hold as many, and
     /// the batch's rows after them begin another, in the same commit. A
     /// worker builds a file's index of terms in a table of them, which
     /// rows whose words are mostly their own (ids, addresses, encoded
-    /// bytes) fill by the row, and this holds that table to about half a
-    /// GiB a worker. A term longer than sixteen bytes holds several times
-    /// what a shorter one does and counts as four. A worker whose file
-    /// was cut takes fewer rows a batch from then on, and more again when
-    /// its files hold few terms. Rows with eight or more words of their
-    /// own each (two, where the words are longer than sixteen bytes) are
-    /// cut at the default batch and written as two to three times the
-    /// files; the logs of the two corpora this was measured on hold a
-    /// tenth of the default a file at the most and are not. Zero is no
-    /// bound; any other value under 1048576 is refused, since a bound
-    /// near what ordinary files hold ends every file early. It bounds the
-    /// text column's terms in the default index only: not --index
-    /// inverted or all, not the values of attributes and fields, not a
-    /// file of several row groups' filter of terms, and not the files a
-    /// compactor or a merge makes of late rows.
+    /// bytes) fill by the row, and this holds that table to a quarter of a
+    /// GiB a worker, half a GiB with what puts its terms in order and
+    /// places their rows. A term longer than sixteen bytes holds several
+    /// times what a shorter one does and counts as four. A worker whose
+    /// file was cut takes fewer rows a batch from then on, and more again
+    /// when its files hold few terms. Rows with eight or more words of
+    /// their own each (two, where the words are longer than sixteen bytes)
+    /// are cut at the default batch and written as two to three times the
+    /// files. A file of the logs of the two corpora this was measured on
+    /// holds a tenth of the default at the most with every term counted as
+    /// one, so under four tenths of it however many of its terms are
+    /// longer than sixteen bytes, and is not cut. Zero is no bound; any
+    /// other value under 1048576 is refused, since a bound near what
+    /// ordinary files hold ends every file early: a file of those logs as
+    /// full as the fullest would reach 1048576 were five in nine of its
+    /// terms longer than sixteen bytes. It bounds the text column's terms
+    /// in the index of words by row group (seg2 or seg3 in --index; the
+    /// default holds seg3): not --index inverted or all, not the values of
+    /// attributes and fields, not the filter of a file's terms (term-bloom
+    /// in --index, which the default does not hold) where the file has
+    /// several row groups, and not the files that a fold makes of late
+    /// rows, in a server that merges or in a compactor.
     #[arg(long, default_value_t = crate::pipeline::MAX_FILE_TERMS, value_parser = crate::pipeline::file_terms_asked)]
     pub max_file_terms: usize,
     /// Flush a worker's batch when its oldest row is this many seconds old.
@@ -806,6 +813,32 @@ mod tests {
             assert!(refused.contains("no fewer than 1048576 different terms, or 0 for no bound"), "{under}: {refused}");
         }
         assert!(asked("many").is_err() && asked("-1").is_err() && asked("").is_err());
+    }
+
+    /// A worker names its table in what it says of the table's files in
+    /// the log, and it is the engine that tells the table's pipeline the
+    /// place: the store's, and none where there is no store.
+    #[test]
+    fn an_engine_tells_its_pipeline_the_tables_place() {
+        #[derive(clap::Parser)]
+        struct Program {
+            #[command(flatten)]
+            engine: EngineArgs,
+        }
+        let _one = crate::sink::one_at_a_time().blocking_lock();
+        let started = |sink: &str| {
+            let args = <Program as clap::Parser>::try_parse_from(["siglake", "--sink", sink, "--workers", "1"]).unwrap().engine;
+            Engine::start(&args, Arc::new(Metrics::default())).unwrap()
+        };
+        let under = format!("named-{}", std::process::id());
+        let engine = started(&format!("file://{}/{under}", crate::sink::MEMORY_FOR_TESTS));
+        let place = engine.store.as_ref().expect("a store").url.clone();
+        assert_eq!(place, format!("memory:///{under}"));
+        assert_eq!(engine.pipeline.table(), place);
+        engine.shutdown().unwrap();
+        let engine = started("null");
+        assert!(engine.store.is_none() && engine.pipeline.table().is_empty());
+        engine.shutdown().unwrap();
     }
 
     /// A table that a server closes waits for its own uploads that nothing

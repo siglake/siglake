@@ -5669,6 +5669,82 @@ mod tests {
         }
     }
 
+    /// A table of terms begins at the size the terms of the file before it
+    /// ask for, and at no more than its own bound asks: a file of few
+    /// terms after one of many has a table of twice its bound at the most,
+    /// and of twice the file before where there is no bound, or one above
+    /// what the file before held.
+    #[test]
+    fn a_table_of_terms_begins_no_larger_than_its_bound_asks() {
+        for names in [crate::engine::DEFAULT_INDEX, "time-buckets,group-counts,seg3,fields,minutes,keys"] {
+            let set: IndexSet = names.parse().unwrap();
+            let many = rows_with_words_of_their_own(1000, |_| 16);
+            let few = rows_with_words_of_their_own(10, |_| 0);
+            let mut scratch = Scratch::default();
+            // The places of the table after a file of all of `batch`'s rows.
+            let mut places = |batch: &RecordBatch, most: usize| {
+                let (_, rows) = build_within(batch, Shape::Otel, &set, 1 << 20, most, &mut scratch).unwrap();
+                assert_eq!(rows, batch.num_rows(), "{names}: {most}");
+                scratch.inverted.slots.len()
+            };
+            // Some 16,000 terms: a table of 32,768 places, which the file
+            // after it begins with where nothing holds it to fewer.
+            let mut bounds = vec![0, 1 << 22];
+            #[cfg(target_pointer_width = "64")]
+            bounds.push(1 << 33);
+            for most in bounds {
+                assert_eq!(places(&many, 0), 1 << 15, "{names}: {most}");
+                assert_eq!(places(&few, most), 1 << 15, "{names}: {most}");
+                // And the one after that with what its few terms ask.
+                assert_eq!(places(&few, most), 1 << 12, "{names}: {most}");
+            }
+            // Held to 4,000 terms, it begins with 8,192 places and not
+            // with the 32,768 of the file before.
+            assert_eq!(places(&many, 0), 1 << 15, "{names}");
+            assert_eq!(places(&few, 4000), 1 << 13, "{names}");
+        }
+    }
+
+    /// The row groups of a file have a table each, and a term longer than
+    /// sixteen bytes is weighed in every one of them, by both readers: a
+    /// file is ended in its second row group at a quarter of the rows of
+    /// long words that it is of short ones. The bound is of a row group
+    /// and not of a file: where no group's rows reach it nothing is cut,
+    /// though the file's rows hold several times as much together.
+    #[test]
+    fn long_terms_are_weighed_in_every_row_group_of_a_file() {
+        let same = |a: &FileIndexes, b: &FileIndexes| a.sidecar == b.sidecar && a.footer == b.footer && a.summary == b.summary;
+        for names in [crate::engine::DEFAULT_INDEX, "time-buckets,group-counts,seg3,fields,minutes,keys,any-script"] {
+            let set: IndexSet = names.parse().unwrap();
+            let grouped = |batch: &RecordBatch, most: usize| build_within(batch, Shape::Otel, &set, 100, most, &mut Scratch::default()).unwrap();
+            // 400 rows in groups of 100: no word of its own in the first
+            // 150, sixteen in each of the others, of 16 bytes and of 26.
+            let own = |row: usize| if row < 150 { 0 } else { 16 };
+            let short = rows_with_words(400, own, |row, word| format!("r{row:07}w{word:07}"));
+            let long = rows_with_words(400, own, |row, word| format!("r{row:012}w{word:012}"));
+            let (_, of_short) = grouped(&short, 500);
+            let (head, of_long) = grouped(&long, 500);
+            assert!((175..=185).contains(&of_short), "{names}: {of_short}");
+            assert!((156..=159).contains(&of_long) && (of_short - 150).abs_diff((of_long - 150) * LONG_TERM_COUNTS) < LONG_TERM_COUNTS, "{names}: {of_long} against {of_short}");
+            assert!(same(&head, &grouped(&long.slice(0, of_long), 0).0), "{names}");
+            assert!((500..500 + 16 * LONG_TERM_COUNTS as u64 + 8).contains(&head.stats.table_terms), "{names}: {}", head.stats.table_terms);
+            // What is left is cut the same way, group by group, until
+            // nothing is: every row in one file.
+            let (mut at, mut files) = (0, Vec::new());
+            while at < 400 {
+                let (_, rows) = grouped(&long.slice(at, 400 - at), 500);
+                files.push(rows);
+                at += rows;
+            }
+            assert!(files[0] == of_long && files.iter().sum::<usize>() == 400 && files[1..files.len() - 1].iter().all(|rows| (7..=8).contains(rows)), "{names}: {files:?}");
+            // A group of 100 such rows counts some 6,400: under a bound of
+            // 7,000 no group is full and the file is whole, with 16,000
+            // counted in its rows together.
+            let (whole, rows) = grouped(&long, 7000);
+            assert!(rows == 400 && (6400..6500).contains(&whole.stats.table_terms), "{names}: {rows} {}", whole.stats.table_terms);
+        }
+    }
+
     fn uvarint(buf: &[u8], pos: &mut usize) -> u64 {
         let (mut value, mut shift) = (0u64, 0);
         loop {

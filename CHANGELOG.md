@@ -882,18 +882,23 @@
   second against 6,456,119 before the change for Hippodrome's, 4,084,501
   against 3,989,574 for the hard corpus's, one load each).
 
-  What the flag does not bound, none of it loaded with such rows: `--index
-  inverted` and `all`, the filter of terms of a file of several row groups,
-  the values of attributes and of fields, the files made of late rows, and
-  what a merge holds. Not measured either: a server under such a load for
-  longer than 25 minutes, and what a reader makes of a table of thousands of
-  such files beyond the one count and the one word above. Every load here
-  but those said to count a long term as four was run on this change as it
-  was first made, a term counted as one and no floor under the bound, on
-  rows with no term longer than sixteen bytes, which the program as it is
-  now cuts where that one did. The server says so once for a table at the
-  first file it cuts, and `siglake_files_cut_by_terms` counts them ("Rows
-  whose words are mostly their own" in docs/running.md).
+  What the flag does not bound: `--index inverted` and `all`, the filter of a
+  file's terms (`term-bloom` in `--index`, which the default list does not
+  hold) where the file has several row groups, the values of attributes and
+  of fields, the files that a fold makes of late rows (a worker's own file
+  of a batch's late rows is bounded as its others are), and what a merge
+  holds; none of the first four was loaded with such rows. Not measured
+  either: a server under such a load for longer than 25 minutes, and what a
+  reader makes of a table of thousands of such files beyond the one count
+  and the one word above. Every load here but those said to count a long
+  term as four was run on this change as it was first made, a term counted
+  as one and no floor under the bound. But for the one load of words of 32
+  hexadecimal digits counted as one, which the weighing was made for, their
+  rows have no term longer than sixteen bytes, and the program as it is now
+  cuts such rows where that one did. The server says that it cut a file once
+  each time it opens the table, at the first it cuts, and
+  `siglake_files_cut_by_terms` counts them ("Rows whose words are mostly
+  their own" in docs/running.md).
 
 - **A reader without tokens answers no question that a web page has a
   browser send it.** In 1.0.0 and 1.0.1 a reader without tokens took a

@@ -261,20 +261,28 @@ impl Busy {
 }
 
 /// The different terms the text of one file's rows may hold unless told
-/// otherwise: ten times the most a file of Hippodrome's logs or of the
-/// hard corpus's held, and a table of terms of a quarter of a GiB in each
-/// worker. Rows with eight words of their own each fill it in a batch of
-/// 524,288, and rows with two words longer than sixteen bytes, which
-/// count as [`index::LONG_TERM_COUNTS`] each.
+/// otherwise: ten times the most a file of Hippodrome's logs or of the hard
+/// corpus's held with every term counted as one (393,216), and over two and
+/// a half times what such a file counts were every one of its terms longer
+/// than sixteen bytes, which count as [`index::LONG_TERM_COUNTS`] each. A
+/// table of as many terms is a quarter of a GiB in each worker, half a GiB
+/// with what puts its terms in order and places their rows. Rows with eight
+/// words of their own each fill it in a batch of 524,288, and rows with two
+/// words longer than sixteen bytes.
 pub const MAX_FILE_TERMS: usize = 1 << 22;
 
 /// The fewest `--max-file-terms` may be where it is not zero: more than
 /// twice the different terms any file of Hippodrome's logs or of the hard
 /// corpus's held (393,216 at the most, in files of half a million rows),
 /// six times what a file of the first held on average (167,000) and ten
-/// times one of the second (102,000). A bound near what ordinary files
-/// hold ends every file early and leaves each worker with small batches
-/// for good, and a bound of a few terms is a file for every row.
+/// times one of the second (102,000). Those are counts with every term as
+/// one, where the bound counts a term longer than sixteen bytes as
+/// [`index::LONG_TERM_COUNTS`], and how many of those files' terms are
+/// that long was not counted: a file of 393,216 terms reaches this floor
+/// where five in nine of them are, and one of 167,000 or of 102,000 never
+/// does (668,000 and 408,000 at the most). A bound near what ordinary
+/// files hold ends every file early and leaves each worker with small
+/// batches for good, and a bound of a few terms is a file for every row.
 pub const LEAST_FILE_TERMS: usize = 1 << 20;
 
 /// `--max-file-terms` as a server is asked for it: zero, which is no bound,
@@ -388,8 +396,11 @@ struct Turns {
     files: Vec<AtomicU64>,
     /// Whether a worker has said that a file of the table was ended by its
     /// terms ([`Worker::flush`]). The pipeline's and not the worker's: it
-    /// is said once for the table, whichever worker is first and however
-    /// often its thread ends and begins again.
+    /// is said once for the pipeline, whichever worker is first and however
+    /// often its thread ends and begins again. A table has a new pipeline
+    /// each time its server starts, and each time the server opens it
+    /// again after closing it for want of requests: it is said once more
+    /// then.
     said_cut: AtomicBool,
 }
 
@@ -674,6 +685,12 @@ impl Pipeline {
     /// A handle producers use to queue segments.
     pub fn sender(&self) -> SegmentSender {
         SegmentSender { tx: self.tx.clone(), metrics: self.metrics.clone(), turns: self.turns.clone() }
+    }
+
+    /// The table's place as this pipeline's workers say it in the log.
+    #[cfg(test)]
+    pub(crate) fn table(&self) -> String {
+        self.turns.parts.lock().unwrap().as_ref().map_or(String::new(), |parts| parts.cfg.table.clone())
     }
 
     /// Stop accepting segments, let the workers flush, and wait for them.
@@ -1091,7 +1108,7 @@ impl Worker {
             m.files_cut_by_terms.fetch_add(cut, Relaxed);
             if let (Some((rows, terms)), false) = (first_cut, self.turns.said_cut.swap(true, SeqCst)) {
                 say(format!(
-                    "table {}: a file was ended at {rows} rows, where its index's table of terms held {terms} different terms of their text as --max-file-terms counts them ({}; a term longer than sixteen bytes is counted as {}), and the batch's rows after them were written as files of their own, in the same commit. Rows whose words are mostly their own do this. Worker {}'s batches are of {} rows from now on, and of more again when its files hold few terms. Said once for the table; counted at /metrics as siglake_files_cut_by_terms.",
+                    "table {}: a file was ended at {rows} rows, where its index's table of terms held {terms} different terms of their text as --max-file-terms counts them ({}; a term longer than sixteen bytes is counted as {}), and the batch's rows after them were written as files of their own, in the same commit. Rows whose words are mostly their own do this. Worker {}'s batches are of {} rows from now on, and of more again when its files hold few terms. Said once each time the table is opened; counted at /metrics as siglake_files_cut_by_terms.",
                     if self.cfg.table.is_empty() { "(not stored)" } else { &self.cfg.table },
                     self.cfg.max_file_terms,
                     index::LONG_TERM_COUNTS,
@@ -1217,6 +1234,18 @@ mod tests {
         }
     }
 
+    /// What a file's table of terms held as `--max-file-terms` counts it,
+    /// reckoned here from the file's own rows: the different words of
+    /// letters and digits in their texts that are no shorter than `least`
+    /// bytes, each longer than sixteen bytes as [`index::LONG_TERM_COUNTS`].
+    /// An index of words with their places holds every word, and one
+    /// without them the words of [`index::MIN_TOKEN_LEN`] bytes and more.
+    fn counted_of(file: &Made, least: usize) -> u64 {
+        let words: std::collections::HashSet<String> =
+            file.read.iter().flat_map(|row| row.1.split(|c: char| !c.is_ascii_alphanumeric())).filter(|word| word.len() >= least).map(str::to_ascii_lowercase).collect();
+        words.iter().map(|word| if word.len() > 16 { index::LONG_TERM_COUNTS as u64 } else { 1 }).sum()
+    }
+
     /// One flush of `rows`, each a time and a text: the files it made in
     /// the order the worker made them, the files their commit waits for,
     /// and the files the batch counted at each hand-over.
@@ -1327,8 +1356,8 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line = &lines[0];
         assert!(line.starts_with(&format!("table s3://bucket/logs: a file was ended at {} rows, where", made[0].rows)), "{line}");
-        let held: usize = line.split(" held ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|terms| terms.parse().ok()).expect("the terms held");
-        assert!((4096..4096 + 32).contains(&held), "{line}");
+        let held: u64 = line.split(" held ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|terms| terms.parse().ok()).expect("the terms held");
+        assert!(held == counted_of(&made[0], 1) && (4097..4096 + 32).contains(&held), "{line}: {}", counted_of(&made[0], 1));
         assert!(line.contains("as --max-file-terms counts them (4096; a term longer than sixteen bytes is counted as 4)") && line.contains(&format!("Worker 0's batches are of {} rows from now on", least / 2)), "{line}");
         // A batch of as many rows again, as a worker that began again
         // would take: cut as before, and nothing more is said.
@@ -1385,6 +1414,91 @@ mod tests {
         flush_of(&other, &files, &rows, &mut other.cfg.batch_rows.clone());
         let lines = said();
         assert!(lines.len() == 1 && lines[0].starts_with("table (not stored): a file was ended at "), "{lines:?}");
+    }
+
+    /// What a table says of its files ended by their terms is of the first
+    /// of them: that file's rows, and what its table held. Here the first
+    /// file is the longest by far, so its rows are not the fewest a file
+    /// was left, and its table held more than the bound.
+    #[test]
+    fn what_a_table_says_is_of_the_first_file_that_was_ended() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        said();
+        let (worker, metrics, files) = worker_alone(&rt, PipelineConfig { max_file_terms: 4096, batch_rows: 4096, ..PipelineConfig::default() });
+        // 600 rows of 8 words of their own, then 600 of 16.
+        let rows: Vec<(i64, String)> = (0..1200).map(|row| (T0 + row as i64 * 1_000_000, text_of(row, if row < 600 { 8 } else { 16 }))).collect();
+        let mut batch_rows = worker.cfg.batch_rows;
+        let (made, ..) = flush_of(&worker, &files, &rows, &mut batch_rows);
+        assert_eq!(Made::texts(&made), rows.iter().map(|row| row.1.clone()).collect::<Vec<_>>());
+        // Every file but the last was ended by its terms.
+        let cut: Vec<usize> = made[..made.len() - 1].iter().map(|file| file.rows as usize).collect();
+        let least = *cut.iter().min().unwrap();
+        assert_eq!(metrics.files_cut_by_terms.load(Relaxed), cut.len() as u64);
+        assert!(cut.len() >= 3 && (500..=512).contains(&cut[0]) && (250..=256).contains(&least), "{cut:?}");
+        let held = counted_of(&made[0], 1);
+        assert!((4097..4096 + 32).contains(&held), "{held}");
+        let lines = said();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!("table s3://bucket/logs: a file was ended at {} rows, where its index's table of terms held {held} different terms of their text as --max-file-terms counts them (4096; ", cut[0])),
+            "{}",
+            lines[0]
+        );
+        // The worker's batches are of half the fewest rows a file was left.
+        assert_eq!(batch_rows, least / 2);
+        assert!(lines[0].contains(&format!("Worker 0's batches are of {} rows from now on", least / 2)), "{}", lines[0]);
+    }
+
+    /// Rows of words longer than sixteen bytes through a worker, by each of
+    /// the two readers of a file's terms: such a word counts as four
+    /// toward the bound, so their files are of a quarter of the rows that
+    /// files of as many shorter words are, every row is in one of them, and
+    /// what the worker says the first file's table held is that count.
+    #[test]
+    fn a_worker_ends_files_of_long_terms_at_a_quarter_of_the_rows() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        // Sixteen words of its own a row, of 11 bytes and of 26.
+        let long_of = |row: usize| {
+            let words: Vec<String> = (0..16).map(|word| format!("r{row:012}w{word:012}")).collect();
+            format!("request from host-{:02} took {}ms {}", row % 7, row % 10, words.join(" "))
+        };
+        let short: Vec<(i64, String)> = (0..600).map(|row| (T0 + row as i64 * 1_000_000, text_of(row, 16))).collect();
+        let long: Vec<(i64, String)> = (0..600).map(|row| (T0 + row as i64 * 1_000_000, long_of(row))).collect();
+        for (names, least) in [(crate::engine::DEFAULT_INDEX, 1), ("time-buckets,group-counts,seg3,fields,minutes,keys,any-script", index::MIN_TOKEN_LEN)] {
+            // The files of one batch of `rows`, what the worker's batches
+            // are of after it, and what it said.
+            let files_of = |rows: &[(i64, String)]| {
+                said();
+                let (mut worker, metrics, files) = worker_alone(&rt, PipelineConfig { max_file_terms: 4096, batch_rows: 4096, ..PipelineConfig::default() });
+                worker.cfg.index = names.parse().unwrap();
+                let mut batch_rows = worker.cfg.batch_rows;
+                let (made, waits_for, handed) = flush_of(&worker, &files, rows, &mut batch_rows);
+                assert_eq!(Made::texts(&made), rows.iter().map(|row| row.1.clone()).collect::<Vec<_>>(), "{names}");
+                assert!(waits_for == made.len() && counted_before_handed(&handed), "{names}: {waits_for} {handed:?}");
+                assert_eq!(metrics.files_cut_by_terms.load(Relaxed), made.len() as u64 - 1, "{names}");
+                let lines = said();
+                assert_eq!(lines.len(), 1, "{names}: {lines:?}");
+                (made, batch_rows, lines[0].clone())
+            };
+            let (of_short, ..) = files_of(&short);
+            let (of_long, batch_rows, line) = files_of(&long);
+            let per_file = of_short[0].rows as usize;
+            assert!((250..=256).contains(&per_file) && of_short.len() == 3, "{names}: {:?}", of_short.iter().map(|file| file.rows).collect::<Vec<_>>());
+            // A quarter of the rows a file, and so four times the files.
+            let cut = &of_long[..of_long.len() - 1];
+            assert!(cut.len() >= 9 && cut.iter().all(|file| per_file.abs_diff(file.rows as usize * index::LONG_TERM_COUNTS) < 2 * index::LONG_TERM_COUNTS), "{names}: {:?}", of_long.iter().map(|file| file.rows).collect::<Vec<_>>());
+            // The first file's table held the bound and what its last row
+            // added, as the bound counts it: sixteen long words are 64.
+            let held = counted_of(&of_long[0], least);
+            assert!((4097..4096 + 64 + 32).contains(&held), "{names}: {held}");
+            assert!(
+                line.starts_with(&format!("table s3://bucket/logs: a file was ended at {} rows, where its index's table of terms held {held} different terms of their text as --max-file-terms counts them (4096; a term longer than sixteen bytes is counted as 4)", of_long[0].rows)),
+                "{names}: {line}"
+            );
+            // Half the rows of the shortest file are fewer than a
+            // sixty-fourth of what was asked: the worker keeps that.
+            assert_eq!(batch_rows, 64, "{names}");
+        }
     }
 
     #[test]
