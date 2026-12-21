@@ -5127,6 +5127,29 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_with_tokens_told_of_a_name_refuses_for_the_name_before_it_looks_at_a_token() {
+        let (closed, path) = with_tokens("name-before-token");
+        let closed = allowing(closed, &["reader.internal"]);
+        // Where a token is asked for, a question's address and one at which the reader says of itself what names its tables: under a
+        // name that was not listed, a request that bears no token, or one the file does not name, is refused for the name, in the words
+        // every such refusal has, and is not asked for a token. Under the listed name the same request is asked for one.
+        for (method, at, body) in [("POST", "/api/v1/sql", QUESTION), ("GET", "/stats", "")] {
+            for bearer in [None, Some("Bearer nobody's")] {
+                let under = |host: &str| bearer.into_iter().fold(by(method, at).header("host", host), |request, bearer| request.header("authorization", bearer));
+                let (status, headers, said) = replied(&closed, under("evil.example:7280"), body).await;
+                assert!(status == StatusCode::FORBIDDEN && said.contains(r#""kind":"request""#) && said.contains("(evil.example)") && said.contains("--allow"), "{method} {at} {bearer:?}: {status} {said}");
+                assert!(!headers.contains_key("www-authenticate"), "{method} {at} {bearer:?}: {headers:?}");
+                let (status, headers, said) = replied(&closed, under("reader.internal:7280"), body).await;
+                assert!(status == StatusCode::UNAUTHORIZED && headers.contains_key("www-authenticate") && said.contains(r#""kind":"token""#), "{method} {at} {bearer:?}: {status} {said}");
+            }
+        }
+        // Each of the four was counted as refused for its name.
+        let (_, _, metrics) = replied(&closed, Request::get("/metrics"), "").await;
+        assert!(metrics.contains("siglake_query_requests_refused{why=\"name\"} 4\n"), "{metrics}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// What comes back to a request of HTTP/1.1 on a connection of its own:
     /// its first line and `lines` after it.
     fn asked_by(at: SocketAddr, first: &str, lines: &[&str]) -> String {

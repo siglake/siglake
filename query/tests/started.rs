@@ -1,6 +1,7 @@
 //! The reader's program, started as a person starts it: what it says when
 //! it starts, and whom it answers then, of what it was told where it was
-//! started (`--allow`) or by its environment (`SIGLAKE_ALLOW`).
+//! started (`--allow`, and in one test `--tokens`) or by its environment
+//! (`SIGLAKE_ALLOW`).
 //!
 //! The tests beside the code hold the rule and the reader's door. These
 //! hold what only the program shows: that it tells the door what it was
@@ -116,21 +117,41 @@ fn started(what: &str, flags: &[&str], environment: &[(&str, &str)]) -> Started 
 }
 
 /// What comes back to a request of HTTP/1.1 on a connection of its own:
-/// its first line, `lines` after it, and `body`.
+/// its first line, `lines` after it, and `body`. The request asks that
+/// the connection be ended after the reply, and the reply is read to that
+/// end. A read that fails before it (no reply in the time, a connection
+/// cut) fails the test here, with what had come: it is no empty reply
+/// for a test to judge.
 fn asked(at: SocketAddr, first: &str, lines: &[&str], body: &str) -> String {
     let mut stream = TcpStream::connect_timeout(&at, Duration::from_secs(10)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     let lines: String = lines.iter().map(|line| format!("{line}\r\n")).collect();
     stream.write_all(format!("{first}\r\n{lines}content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
-    // What came before the connection ended, however it ended: one that
-    // is refused is answered before anything more of it is read.
     let mut reply = Vec::new();
-    let _ = stream.read_to_end(&mut reply);
+    if let Err(why) = stream.read_to_end(&mut reply) {
+        panic!("{first}: the reply was not read to its end ({why}); {} bytes of it had come: {}", reply.len(), String::from_utf8_lossy(&reply));
+    }
     String::from_utf8_lossy(&reply).into_owned()
 }
 
 fn status(reply: &str) -> &str {
     reply.split(' ').nth(1).unwrap_or_default()
+}
+
+/// The body of a reply that was sent in parts, its parts put together.
+fn in_parts(reply: &str) -> String {
+    let mut rest = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let mut whole = String::new();
+    while let Some((length, after)) = rest.split_once("\r\n") {
+        match usize::from_str_radix(length, 16) {
+            Ok(length) if length > 0 && length <= after.len() => {
+                whole.push_str(&after[..length]);
+                rest = after[length..].strip_prefix("\r\n").unwrap_or_default();
+            }
+            _ => break,
+        }
+    }
+    whole
 }
 
 /// A reader on loopback told of the origin `https://app.example.com` and
@@ -193,6 +214,39 @@ fn given_the_flag_the_program_leaves_out_the_whole_of_what_the_environment_lists
     let said = reader.ended();
     assert!(said.iter().any(|line| line.starts_with("names listed (--allow): other.internal. ")), "{said:#?}");
     assert!(!said.iter().any(|line| line.contains("origins listed") || line.contains("reader.internal")), "{said:#?}");
+}
+
+#[test]
+fn told_of_tokens_and_of_a_name_the_program_holds_every_request_to_the_name_before_it_asks_for_a_token() {
+    let dir = directory("tokens-file");
+    let tokens = dir.join("tokens.json");
+    std::fs::write(&tokens, r#"{"tokens": [{"name": "operators", "token": "all of it", "ask": ["*"]}]}"#).unwrap();
+    let reader = started("tokens", &["--listen", "127.0.0.1:0", "--tokens", tokens.to_str().unwrap(), "--allow", "reader.internal"], &[]);
+    let at = reader.at;
+    let question = r#"{"query": "select 1 as n"}"#;
+    // Under a name that was not listed every request is refused for the name, in the words such a refusal has: where no token is asked
+    // for and where one is, with a token, with one the file does not name or with none, and none is asked for a token.
+    for (first, body) in [("GET /api/v1/version HTTP/1.1", ""), ("GET /stats HTTP/1.1", ""), ("POST /api/v1/sql HTTP/1.1", question)] {
+        for bearer in [None, Some("authorization: Bearer nobody's"), Some("authorization: Bearer all of it")] {
+            let lines: Vec<&str> = ["host: evil.example:7280"].into_iter().chain(bearer).collect();
+            let reply = asked(at, first, &lines, body);
+            assert!(status(&reply) == "403" && reply.contains("(evil.example)") && reply.contains("--allow"), "{first} {bearer:?}: {reply}");
+            assert!(!reply.to_ascii_lowercase().contains("www-authenticate"), "{first} {bearer:?}: {reply}");
+        }
+    }
+    // Under the listed name what asks for no token is answered, and what asks for one is asked for it, and answered with it.
+    assert_eq!(status(&asked(at, "GET /api/v1/version HTTP/1.1", &["host: reader.internal:7280"], "")), "200");
+    for (first, body) in [("GET /stats HTTP/1.1", ""), ("POST /api/v1/sql HTTP/1.1", question)] {
+        let reply = asked(at, first, &["host: reader.internal"], body);
+        assert!(status(&reply) == "401" && reply.to_ascii_lowercase().contains("www-authenticate: bearer"), "{first}: {reply}");
+    }
+    let reply = asked(at, "POST /api/v1/sql HTTP/1.1", &["host: reader.internal", "authorization: Bearer all of it", "accept: text/csv"], question);
+    assert!(status(&reply) == "200" && in_parts(&reply) == "n\n1\n", "{reply}");
+    let said = reader.ended();
+    let _ = std::fs::remove_dir_all(&dir);
+    // It said the name as a name, and that the name is held with a token as without; and nothing of being open, which it is not.
+    assert!(said.iter().any(|line| line.starts_with("names listed (--allow): reader.internal. ") && line.ends_with("and under no other name, with a token or without")), "{said:#?}");
+    assert!(!said.iter().any(|line| line.contains("no token is asked for") || line.contains("origins listed")), "{said:#?}");
 }
 
 #[test]

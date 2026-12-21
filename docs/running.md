@@ -466,8 +466,8 @@ workspace's or a table's name (`siglake_table_requests`,
 workspace, the one the reader takes for its operators, and a scrape
 without it is answered the server's own sums and one comment line that
 says what is left out. Prometheus sends it to the server as it does to
-the reader. A server's `/stats` and `/heap` and the compactor's pages
-name nothing, and stay open.
+the reader. A server's `/stats`, `/heap` and `/heap/allocator` and the
+compactor's pages name nothing, and stay open.
 
 **Apart from `/api/v1` a reader's port is for its operators, and is not
 to be reachable by those who hold tokens.** What `/metrics` and the other
@@ -578,7 +578,10 @@ their reader is asked under are not theirs to know.
   `Host`, the reader on `127.0.0.1`), and a name of your own that leads
   to the reader's loopback address (one in the machine's own file of
   names, `host.docker.internal` from a container, a name under
-  `.localhost`), is refused until the name is listed.
+  `.localhost`), is refused until the name is listed. So is a proxy
+  that asks under a name of its own making, as nginx does where its
+  `proxy_pass` names a group of servers
+  ([below](#what-stays-open-and-what-closes-it)).
 - A dashboard that asks the reader straight from the browser, and one
   whose backend hands the browser's `Origin` on, is refused until its
   origin is listed.
@@ -629,6 +632,17 @@ has pointed at the proxy then reads by GET through it; the reader sees
 its own address, and says nothing of this when it starts. Hold the name
 at the proxy: have it answer only under the names that are yours.
 
+What nginx sends unless told otherwise is what its `proxy_pass` names
+(`$proxy_host`, by its documentation). Where that is the reader's
+address in figures, or `localhost`, the reader answers, as above. Where
+it is a group of servers (`upstream readers { server 127.0.0.1:7280; }`
+with `proxy_pass http://readers;`), the reader is asked under the
+group's name, and a reader that holds names (one without tokens on
+loopback, and any once a name is listed) refuses every request (403)
+until that name is listed: `--allow readers`. Listed, it has the reader
+answer nginx; the name nginx itself was asked under is hidden from the
+reader as before, and is held at the proxy.
+
 **A page of a listed origin** is answered, and told that it may read
 its answer: every reply to it bears `Access-Control-Allow-Origin` with
 its origin and `Access-Control-Expose-Headers` (`Retry-After`,
@@ -667,13 +681,20 @@ release, with tokens or without: what is above is the reader's. A
 server without tokens takes what a page can have a browser send it. A
 page under a name it has pointed at the server's address is to the
 browser the server's own site: it posts rows as any sender does, and
-reads `/stats`, `/metrics` and `/heap`. A page of another site reads
+reads `/stats`, `/metrics`, `/heap` and `/heap/allocator`. A page of
+another site reads
 nothing and cannot post rows: a browser asks ahead of a POST of JSON,
 of protobuf or of gRPC to another site, the server answers that asking
 404, and the browser sends nothing; and what a page may post unasked,
 plain bytes with no content type, plain text or a form, is taken at no
 address (415). Run a server with tokens, with which a page has nothing
-it may send, or keep its port from networks that browsers are on.
+it may send. Tokens close the posting and not the reading: `/stats`,
+`/heap`, `/heap/allocator` and the sums of `/metrics` ask for no token
+([Tokens](#tokens)), and a page under a name it has pointed at a server
+with tokens reads them still: the server's own counts, where its memory
+is held and what its allocator says, with no workspace's or table's
+name and no row. To close that as well, keep the server's port from
+networks that browsers are on.
 
 ## What a workspace may send
 
@@ -2025,6 +2046,15 @@ To see what holds a server's or a reader's memory:
   `commit_current` what `heap_committed_bytes` says. Of a reader that
   has tokens both
   are asked with one for every workspace (`TOKEN=<token>` for the script).
+- `POST /heap/collect` has the allocator of a server started with
+  either of the two let go of what the answering thread holds free and
+  give back to the system what waits to be, and says what the allocator
+  held before and after and what it gave back meanwhile (`curl -X POST
+  host:4318/heap/collect`). It is for finding out whose the memory is
+  that is neither live nor given back. Only a POST is taken there, and
+  none that bears an `Origin`, so that no page in a browser can have it
+  asked; a server that was not started so has no such address, and a
+  reader has none.
 
 ### What a reader holds
 

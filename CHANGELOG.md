@@ -13,7 +13,10 @@
     `Host`, the reader on `127.0.0.1`), and a name of your own that
     leads to its loopback address (`host.docker.internal` from a
     container among them), is refused (403) until the name is listed
-    where the reader is started: `--allow logs.example.com`. A reader
+    where the reader is started: `--allow logs.example.com`. So is a
+    proxy that asks under a name of its own making: nginx sends what its
+    `proxy_pass` names, which is the name of a group of servers
+    (`upstream`) where it names one, until that name is listed. A reader
     that listens on loopback only, which is the default, answers under
     `localhost` and under an address in figures, and under no other
     name it was not told of. A name under `.localhost` is such another:
@@ -37,6 +40,10 @@
   type begins `application/grpc`, as every gRPC client's does. One sent
   by hand without it (`curl`) is refused with 415 until it says so. Why
   is under Fixed.
+- **A server's `/heap/collect` is asked by POST** (`curl -X POST
+  host:4318/heap/collect`), where 1.0.1 took a GET. It is there, as
+  before, only of a server started to be looked into
+  (`SIGLAKE_HEAP_COUNT`, `SIGLAKE_HEAP_SITES`). Why is under Fixed.
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
   file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
   directory takes no hold and is not stopped by one: do not run the two
@@ -106,8 +113,9 @@
   origin or allows credentials. What is written without a scheme is a
   name, whatever was meant, and the reader says when it starts what it
   took as origins and what as names. A reader with tokens refuses no
-  request for its origin, since a page has no token, and told of
-  nothing it answers as it would without the flag, byte for byte. Told
+  request for its origin but at `/mcp` (below), since a page has no
+  token, and told of nothing it answers as it would without the flag,
+  byte for byte. Told
   of a name it holds every request to its name as a reader without
   tokens does, `/readyz`, `/api/v1/version` and `/metrics` among them,
   which ask for no token. **What is still open:**
@@ -127,10 +135,13 @@
     hold the name at the proxy.
   - A server is not held so in this release. Without tokens, a page
     under a name pointed at a server posts rows to it and reads its
-    `/stats` and `/metrics`; a page of another site cannot post (it
-    could through a gRPC address, which is mended: see Fixed). Run a
-    server with tokens, or keep its port from networks that browsers
-    are on.
+    `/stats`, `/metrics`, `/heap` and `/heap/allocator`; a page of
+    another site cannot post (it could through a gRPC address, which is
+    mended: see Fixed). Tokens close the posting and not the reading:
+    those four ask for no token, and such a page reads them of a server
+    with tokens too, which is the server's own counts and no
+    workspace's or table's name. Run a server with tokens, and to close
+    the reading keep its port from networks that browsers are on.
 - **A reader answers the Model Context Protocol itself, over HTTP at
   `POST /mcp`.** A host that reaches a server by an address is given the
   reader's and a header with a token, and installs nothing. The tools,
@@ -749,6 +760,21 @@
   load's first request, and "at the most" is the kernel's high-water
   mark for the process.
 
+- **A reader without tokens answers no question that a web page has a
+  browser send it.** In 1.0.0 and 1.0.1 a reader without tokens took a
+  POST of `/api/v1/sql` from whoever reached its address, whatever its
+  `Origin`, the name it was asked under and its content type, and a
+  browser sends a page's POST of plain text to another site without
+  asking ahead. So a page of any site, open in a browser that could
+  reach such a reader, had it run a question the page wrote, and read
+  nothing of the answer; and a page under a name it had pointed at the
+  reader's address, which is to the browser the reader's own site, read
+  the rows, the names of the tables and what the reader says of itself.
+  Now such a reader refuses a request that bears an `Origin` it was not
+  told of, at every address, and where it listens on loopback only, or
+  once a name is listed, a request under a name it does not know:
+  `--allow`, under New, with what is still open. A reader with tokens
+  was not open so: a page has no token.
 - **A server takes a request at a gRPC address only where it says that
   it is gRPC.** In 1.0.0 and 1.0.1 a page of any site, open in a browser
   that could reach a server without tokens, could post rows to it
@@ -768,6 +794,18 @@
   a page has no token. The addresses of OTLP over HTTP were not either:
   they take protobuf and JSON alone, neither of which a browser sends
   to another site unasked.
+- **A server has its allocator give back for a POST that bears no
+  `Origin`, and for nothing else.** In 1.0.0 and 1.0.1 a server started
+  to be looked into (`SIGLAKE_HEAP_COUNT`, `SIGLAKE_HEAP_SITES`), with
+  tokens or without, answered `GET /heap/collect` by having its
+  allocator give back what it held free; and a browser makes a GET of
+  any address a page names (an image's, a frame's) without asking,
+  whatever site the page is of. A page open in a browser that could
+  reach such a server could have it do so as often as the page asked,
+  and read nothing. Now the address takes a POST alone, and none that
+  bears an `Origin`, as a page's POST does; any other request there is
+  answered 404, as one for no address of the server's. A server that
+  was not started to be looked into has no such address, as before.
 - **An upload in parts that will not be ended is given up in the store.** A
   store keeps the parts of an upload that is neither ended nor given up, in
   no listing and charged for, until a rule of the bucket clears them. Three

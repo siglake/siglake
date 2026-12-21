@@ -395,6 +395,17 @@ pub fn counting() -> bool {
     ON.load(Relaxed)
 }
 
+/// For a test elsewhere in the crate that asks whether the program was
+/// started to be looked into, or has the allocator give back: the counting
+/// as `counting` says, and the test alone among those that ask of the
+/// allocator or read what it counts, for as long as what this gives is
+/// held. Let go of, however the test ends, it leaves the counting as it
+/// found it.
+#[cfg(test)]
+pub(crate) fn alone_with_counting(counting: bool) -> impl Drop {
+    tests::alone_with_counting(counting)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering::SeqCst;
@@ -410,6 +421,25 @@ mod tests {
     /// a thread that ends (it lets the thread's pages go, and may give
     /// back what waits) is not within the hold.
     static ALONE: Mutex<()> = Mutex::new(());
+
+    /// The tests' hold with the counting set for it: put back as it was
+    /// found when this is dropped, a test's panic included, and before
+    /// the hold ends.
+    pub(super) struct Counting {
+        found: bool,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    pub(super) fn alone_with_counting(counting: bool) -> Counting {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        Counting { found: ON.swap(counting, Relaxed), _alone }
+    }
+
+    impl Drop for Counting {
+        fn drop(&mut self) {
+            ON.store(self.found, Relaxed);
+        }
+    }
 
     /// The calls of [`collect`] that have come to ask, those the
     /// allocator is being asked by, and the most of those there were at
