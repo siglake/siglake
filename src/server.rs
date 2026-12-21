@@ -729,9 +729,59 @@ struct Tables {
 /// answer, or answered that it could not, as far as the failure says so
 /// (the store's own error of no other kind, anywhere among its causes). A
 /// table that is not there, or one the store refuses to whoever asks, is
-/// the table's own.
+/// the table's own. Nor is it the table's own that a directory of its
+/// log could not be listed ([`NotListed`]).
 fn not_its_own(err: &anyhow::Error) -> bool {
-    crate::catalog::away(err) || err.chain().any(|cause| matches!(cause.downcast_ref::<object_store::Error>(), Some(object_store::Error::Generic { .. })))
+    err.downcast_ref::<NotListed>().is_some() || crate::catalog::away(err) || err.chain().any(|cause| matches!(cause.downcast_ref::<object_store::Error>(), Some(object_store::Error::Generic { .. })))
+}
+
+/// A directory of the log that could not be listed, or something in one
+/// that could not be looked at: which, and the error. That is not a
+/// directory that holds nothing: rows may be left in the log there, and
+/// the look that finds it so fails. It is no table's own reason
+/// ([`not_its_own`]) but the volume's, as far as anybody can tell, and
+/// the next look lists again.
+#[derive(Debug)]
+struct NotListed(String);
+
+impl std::fmt::Display for NotListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotListed {}
+
+/// Whether a file of a log (`.wal`) lies under `dir`, the directory of
+/// one table's log. Every directory under it is listed, and one that
+/// cannot be, or something in one that cannot be looked at, is an error
+/// that names it: a table whose log could not be looked for is not a
+/// table without one. Only what is not there holds nothing: a directory
+/// taken away since it was listed, or `dir` where it is no directory.
+fn holds_log(dir: &std::path::Path) -> Result<bool, NotListed> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let is_log = |path: &std::path::Path| path.extension().is_some_and(|e| e == "wal");
+    let mut found = false;
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let not_listed = |err: std::io::Error| NotListed(format!("the directory {} of the log could not be listed: {err}", dir.display()));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if matches!(err.kind(), NotFound | NotADirectory) => continue,
+            Err(err) => return Err(not_listed(err)),
+        };
+        for entry in entries {
+            let path = entry.map_err(not_listed)?.path();
+            match std::fs::metadata(&path) {
+                Ok(of) if of.is_dir() => dirs.push(path),
+                Ok(_) => found |= is_log(&path),
+                // Gone since it was listed: by its name, as before.
+                Err(err) if err.kind() == NotFound => found |= is_log(&path),
+                Err(err) => return Err(NotListed(format!("{} in the log could not be looked at: {err}", path.display()))),
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The tables whose opening fails as it does with the catalog away, for
@@ -795,19 +845,32 @@ impl std::error::Error for Held {}
 /// What `err` says, in [`REASON_MOST`] bytes at the most and in no more
 /// memory than that ([`held`]). This is what is said of a failure to
 /// open a table, what is kept of it, and what one reason is told from
-/// another by.
+/// another by. A [`Held`] is given back as it is: what was kept of a
+/// failure, which is within the size, and before it the words that say
+/// which table, which are over the size by their own length and the
+/// table's name.
 fn reason(err: &anyhow::Error) -> String {
     match err.downcast_ref::<Held>() {
-        Some(Held(said)) => said.clone(),
-        None => held(&format!("{err:#}")),
+        // Only where the held words are the error's own. Under words put
+        // over them they are found as well, and those words are not to
+        // be dropped: such an error is said whole, as any other is.
+        Some(Held(said)) if err.chain().len() == 1 => said.clone(),
+        _ => held(&format!("{err:#}")),
     }
+}
+
+/// What a start says where the catalog is away for the tables with rows
+/// left in the log: why, as a look says a reason ([`reason`]).
+fn away_at_start(err: &anyhow::Error) -> String {
+    format!("the catalog is away, and the tables with rows left in the log are opened when it is back: {}", reason(err))
 }
 
 /// `whole` in [`REASON_MOST`] bytes at the most, [`CUT`] among them
 /// where its end was cut, which is where a character ends: so what was
-/// cut once is not cut again. On one line: a line's end, or another
-/// character that is none to print, is a space, whatever a store
-/// answered with. And in a place of its own that is no larger than it
+/// cut once is not cut again. On one line: a control character, a
+/// line's end among them, is a space, and so is either of the two
+/// separators of lines and of paragraphs that are none (U+2028, U+2029),
+/// whatever a store answered with. And in a place of its own that is no larger than it
 /// is long: a failure that says a MiB is formatted whole, and what is
 /// kept for each table is not to hold that MiB.
 fn held(whole: &str) -> String {
@@ -820,7 +883,7 @@ fn held(whole: &str) -> String {
     }
     let end = if cut < whole.len() { CUT } else { "" };
     let mut kept = String::with_capacity(cut + end.len());
-    kept.extend(whole[..cut].chars().map(|c| if c.is_control() { ' ' } else { c }));
+    kept.extend(whole[..cut].chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }));
     kept.push_str(end);
     kept
 }
@@ -1095,11 +1158,20 @@ impl Tables {
     /// wait of one that could not be opened begins.
     fn reopen_by(&self, starting: bool, clock: &dyn Fn() -> Instant) -> Result<()> {
         let Some((dir, _)) = &self.wal else { return Ok(()) };
-        let Ok(entries) = std::fs::read_dir(dir.join("tables")) else {
-            // No table has a log here: none is left to open, and none is
-            // remembered as one that could not be.
-            self.unopened.lock().expect("the tables not opened").clear();
-            return Ok(());
+        let tables_dir = dir.join("tables");
+        let entries = match std::fs::read_dir(&tables_dir) {
+            Ok(entries) => entries,
+            // It is not there: no table has a log here, none is left to
+            // open, and none is remembered as one that could not be.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.unopened.lock().expect("the tables not opened").clear();
+                return Ok(());
+            }
+            // It could not be listed, which is not the same: rows may be
+            // left in the logs under it. The look fails and says so, and
+            // a start ends there; nothing is forgotten, and the next look
+            // lists again.
+            Err(err) => return Err(NotListed(format!("the directory {} of the tables' logs could not be listed, and whether rows are left in it is not known: {err}", tables_dir.display())).into()),
         };
         let mut open = self.open.blocking_lock();
         if self.told.lock().expect("the closer of tables").leaving {
@@ -1108,12 +1180,14 @@ impl Tables {
         let mut left: Vec<(TableName, Signal)> = Vec::new();
         // Those left alone by this look, and what was last said of each.
         let mut waiting: Vec<(String, String)> = Vec::new();
+        // Those whose directories could not be listed, and why.
+        let mut unlisted: Vec<(String, NotListed)> = Vec::new();
         // Those a request is opening, and those being closed.
         let (mut opening, mut closing): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let mut unopened = self.unopened.lock().expect("the tables not opened");
         let now = clock();
         for entry in entries {
-            let path = entry?.path();
+            let path = entry.map_err(|err| NotListed(format!("the directory {} of the tables' logs could not be read to its end, and whether rows are left in it is not known: {err}", tables_dir.display())))?.path();
             let Some(name) = path.file_name().and_then(|name| name.to_str()).and_then(|name| TableName::parse(name).ok()) else { continue };
             let slot = open.get(&name.to_string());
             if matches!(slot, Some(Slot::Open(_) | Slot::Closing(_))) {
@@ -1123,8 +1197,15 @@ impl Tables {
             if matches!(slot, Some(Slot::Open(_))) {
                 continue;
             }
-            if !walkdir(&path).iter().any(|file| file.extension().is_some_and(|e| e == "wal")) {
-                continue;
+            match holds_log(&path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                // Not a table without a log: one whose log could not be
+                // looked for, which is a failure of it, and not its own.
+                Err(not_listed) => {
+                    unlisted.push((name.to_string(), not_listed));
+                    continue;
+                }
             }
             match slot {
                 // Being closed, which commits its last rows, and that may
@@ -1162,8 +1243,18 @@ impl Tables {
         // server runs, is forgotten: it keeps no server from being ready
         // (the look counts the logs it finds), and nothing more is said
         // of it. So nothing is remembered once a look finds every table
-        // open, which is the last look.
-        let here: std::collections::HashSet<String> = left.iter().map(|(name, _)| name.to_string()).chain(waiting.iter().map(|(name, _)| name.clone())).chain(opening.iter().cloned()).collect();
+        // open, which is the last look. A table whose directory could
+        // not be listed is none of these, and one that a request is
+        // opening may be left unopened by the request yet.
+        unlisted.sort_by(|a, b| a.0.cmp(&b.0));
+        // A start that could not look for a table's log does not begin as
+        // if the table had none: it ends there, and says which.
+        if starting && !unlisted.is_empty() {
+            let (key, not_listed) = unlisted.remove(0);
+            return Err(anyhow::Error::new(not_listed).context(format!("opening the table {key}")));
+        }
+        let here: std::collections::HashSet<String> =
+            left.iter().map(|(name, _)| name.to_string()).chain(waiting.iter().map(|(name, _)| name.clone())).chain(opening.iter().cloned()).chain(unlisted.iter().map(|(name, _)| name.clone())).collect();
         unopened.retain(|key, _| here.contains(key));
         // A few at once, as long as each can be: a server that was writing
         // hundreds of tables is not ready until all of them are open.
@@ -1185,6 +1276,9 @@ impl Tables {
         });
         let mut first = Ok(());
         let mut started = started.into_inner().expect("the tables opened");
+        // Each table whose directory could not be listed has failed as
+        // one whose opening did, for no reason of its own.
+        started.extend(unlisted.into_iter().map(|(key, not_listed)| (key, Err(anyhow::Error::new(not_listed)))));
         started.sort_by(|a, b| a.0.cmp(&b.0));
         for (key, table) in started {
             match table {
@@ -1776,7 +1870,8 @@ fn watch_damaged(metrics: Arc<Metrics>, root: PathBuf, stop: Arc<AtomicBool>, ev
     Ok(())
 }
 
-/// Every file under `dir`.
+/// Every file under `dir` that can be listed, for the tests.
+#[cfg(test)]
 fn walkdir(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
@@ -2833,7 +2928,7 @@ fn begin(args: &ServeArgs, metrics: &Arc<Metrics>) -> Result<(Engine, Option<Arc
             // starts all the same, and opens them when it is back.
             match tables.reopen(true) {
                 Ok(()) => {}
-                Err(err) if crate::catalog::away(&err) => eprintln!("the catalog is away, and the tables with rows left in the log are opened when it is back: {}", reason(&err)),
+                Err(err) if crate::catalog::away(&err) => eprintln!("{}", away_at_start(&err)),
                 Err(err) => return Err(err),
             }
             let tables = Arc::new(tables);
@@ -4497,6 +4592,17 @@ mod tests {
         assert_eq!(reason(&anyhow::anyhow!("{kept}")), kept);
         let short = reason(&anyhow::anyhow!("short,\r\nof two lines"));
         assert_eq!((short.as_str(), short.capacity()), ("short,  of two lines", 20));
+        // The two separators of lines that are no control characters are
+        // spaces as those are.
+        assert_eq!(reason(&anyhow::anyhow!("a\u{2028}b\u{2029}c\u{85}d")), "a b c d");
+        // Words held already are given back as they are, and only where
+        // no words were put over them: those are not dropped.
+        let over = anyhow::Error::new(Held("held words".to_string()));
+        assert_eq!(reason(&over), "held words");
+        assert_eq!(reason(&over.context("words over them")), "words over them: held words");
+        // What a start says where the catalog is away is held the same.
+        let away = away_at_start(&anyhow::anyhow!("{long}"));
+        assert!(away.starts_with("the catalog is away") && away.ends_with(&kept) && !away.contains('\n'), "{}", away.len());
         // And through a look and a pass: a table whose opening fails and
         // says a MiB of why.
         let dir = scratch("reason-to-a-size");
@@ -4518,12 +4624,13 @@ mod tests {
         let mut unready = Unready::default();
         let (ready, say) = tables.ready_at(&mut unready, now);
         let say = say.expect("why it is not ready");
-        // What is kept of the table's failure: within the size, in length
-        // and in memory, and said of the table in a line of its own.
+        // What is kept of the table's failure: within the size (its
+        // memory is what a reason is made in, above), and said of the
+        // table in a line of its own.
         let (kept, left_alone_until) = {
             let unopened = tables.unopened.lock().unwrap();
             let before = unopened.get("acme.a").expect("a table that was not opened");
-            assert!(before.told.as_deref() == Some(before.said.as_str()) && before.said.len() <= REASON_MOST && before.said.capacity() <= REASON_MOST && before.said.ends_with(CUT), "{} {}", before.said.len(), before.said.capacity());
+            assert!(before.told.as_deref() == Some(before.said.as_str()) && before.said.len() <= REASON_MOST && before.said.ends_with(CUT), "{}", before.said.len());
             (before.said.clone(), before.not_before)
         };
         let lines: Vec<String> = SAID_OF_UNOPENED.lock().unwrap().iter().filter(|(log, _)| log == &wal).map(|(_, line)| line.clone()).collect();
@@ -4531,7 +4638,7 @@ mod tests {
         // The line of why the server is not ready says that under the
         // words that say which table: cut once, and not again for them.
         assert!(!ready && say.starts_with("not ready") && say.contains("opening the table acme.a: the opening of the table acme.a was made to fail and says so at length") && say.ends_with(&kept) && say.len() <= REASON_MOST + 128, "{}", say.len());
-        assert!(unready.said.as_ref().is_some_and(|(said, _)| said.ends_with(&kept) && said.capacity() <= REASON_MOST + 64));
+        assert!(unready.said.as_ref().is_some_and(|(said, _)| said.ends_with(&kept) && said.len() <= REASON_MOST + 64));
         // So where the table is left alone, and the look gives back what
         // is kept under more words.
         let at = left_alone_until - Duration::from_millis(1);
@@ -4543,6 +4650,114 @@ mod tests {
         tables.shutdown().unwrap();
         engine.shutdown().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_directory_of_the_log_that_cannot_be_listed_is_not_one_that_holds_nothing() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("log-not-listed");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        passes_over(&tables);
+        // The log of a table whose opening fails, so that the looks know
+        // something of it.
+        let (all, its) = (wal.join("tables"), wal.join("tables").join("acme.b"));
+        let file = its.join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        OPENING_FAILS_FOR.lock().unwrap().push((wal.clone(), "acme.b".to_string()));
+        let now = std::cell::Cell::new(Instant::now());
+        let look = || tables.reopen_by(false, &|| now.get());
+        let before = || tables.unopened.lock().unwrap().get("acme.b").map(|before| (before.failures, before.own));
+        assert!(look().is_err());
+        assert_eq!(before(), Some((1, true)));
+        // A file where the directory of the tables' logs was: it cannot
+        // be listed, which is not that it holds nothing. The look fails
+        // and says which directory and why, a server that looks so is not
+        // ready, and nothing is forgotten of the table.
+        let aside = dir.join("aside");
+        std::fs::rename(&all, &aside).unwrap();
+        std::fs::write(&all, b"no directory").unwrap();
+        let err = format!("{:#}", look().err().expect("a directory that cannot be listed"));
+        assert!(err.contains(&format!("the directory {} of the tables' logs could not be listed", all.display())), "{err}");
+        assert_eq!(before(), Some((1, true)));
+        let mut unready = Unready::default();
+        let (ready, say) = tables.ready_at(&mut unready, now.get());
+        assert!(!ready && say.is_some_and(|say| say.starts_with("not ready") && say.contains("of the tables' logs could not be listed")));
+        std::fs::remove_file(&all).unwrap();
+        std::fs::rename(&aside, &all).unwrap();
+        // The table's own directory cannot be listed, and then can be and
+        // what is in it cannot be looked at: each a failure of the table
+        // that is not its own (its wait does not grow), said by the look,
+        // and the table is not forgotten as one whose log is gone.
+        // Whoever may list everything, as root may, cannot be shown it.
+        for (mode, what) in [(0o000, format!("the directory {} of the log could not be listed", its.display())), (0o400, format!("{} in the log could not be looked at", its.join("shard-00").display()))] {
+            std::fs::set_permissions(&its, std::fs::Permissions::from_mode(mode)).unwrap();
+            if std::fs::metadata(its.join("shard-00")).is_err() {
+                for _ in 0..3 {
+                    now.set(now.get() + AFTER_UNOPENED_MOST);
+                    let err = format!("{:#}", look().err().expect("a table whose directory cannot be listed"));
+                    assert!(err.contains("opening the table acme.b") && err.contains(&what), "{err}");
+                    assert_eq!(before(), Some((1, false)));
+                }
+                let (ready, say) = tables.ready_at(&mut unready, now.get());
+                assert!(!ready && say.is_some_and(|say| say.contains("opening the table acme.b") && say.contains(&what)));
+            }
+        }
+        std::fs::set_permissions(&its, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // It can be listed again, and its opening fails no longer: the
+        // next look opens it.
+        OPENING_FAILS_FOR.lock().unwrap().retain(|(log, _)| log != &wal);
+        now.set(now.get() + AFTER_UNOPENED_MOST);
+        look().unwrap();
+        assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed), before()), (1, 3, None));
+        drop(shards);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        // And a start that cannot list the directory of the tables' logs
+        // ends there: it does not begin as if no table had a log.
+        let _ = std::fs::remove_dir_all(&all);
+        std::fs::write(&all, b"no directory").unwrap();
+        let err = format!("{:#}", begin(&asked.serve, &metrics).err().expect("a start that cannot list the tables' logs"));
+        assert!(err.contains(&format!("the directory {} of the tables' logs could not be listed", all.display())), "{err}");
+        // So does one that cannot list a single table's directory,
+        // whatever else it finds: with the catalog away for a table
+        // earlier by its name, for which alone a start begins and opens
+        // the tables later, it ends at the table it could not look for.
+        std::fs::remove_file(&all).unwrap();
+        let away = "acme.a_away_where_another_is_not_listed";
+        for table in [away, "acme.b"] {
+            let file = all.join(table).join("shard-00").join("0000000000001-00000000.wal");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        }
+        CATALOG_AWAY_FOR.lock().unwrap().push(away.to_string());
+        std::fs::set_permissions(&its, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let ended = match std::fs::metadata(its.join("shard-00")) {
+            Err(_) => Some(match begin(&asked.serve, &metrics) {
+                Ok(began) => {
+                    std::mem::forget(began);
+                    Ok(())
+                }
+                Err(err) => Err(format!("{err:#}")),
+            }),
+            Ok(_) => None,
+        };
+        std::fs::set_permissions(&its, std::fs::Permissions::from_mode(0o755)).unwrap();
+        CATALOG_AWAY_FOR.lock().unwrap().retain(|table| table != away);
+        if let Some(ended) = ended {
+            let err = ended.expect_err("a start that cannot list a table's log");
+            assert!(err.contains("opening the table acme.b") && err.contains(&format!("the directory {} of the log could not be listed", its.display())), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4578,30 +4793,54 @@ mod tests {
         let before = || tables.unopened.lock().unwrap().get("acme.said_once").map(|before| (before.failures, before.own, before.not_before));
         let said = || SAID_OF_UNOPENED.lock().unwrap().iter().filter(|(log, _)| log == &wal).count();
         let mut waits = Vec::new();
-        for _ in 0..12 {
+        for n in 1..=12 {
             assert!(look().is_err());
             let (_, _, not_before) = before().expect("a table that was not opened");
             waits.push(not_before - now.get());
             now.set(not_before);
+            if n == 3 {
+                // A look that finds the catalog away for it, between two
+                // that fail for the table's own reason: the wait does not
+                // grow (it is what three failures brought it to, and not
+                // what a fourth would), and the table is not said again
+                // by the look after it, since its reason is the one last
+                // said of it.
+                CATALOG_AWAY_FOR.lock().unwrap().push("acme.said_once".to_string());
+                assert!(look().is_err());
+                assert_eq!(before().map(|(failures, own, not_before)| (failures, own, not_before - now.get())), Some((3, false, AFTER_UNOPENED * 4)));
+                CATALOG_AWAY_FOR.lock().unwrap().retain(|table| table != "acme.said_once");
+                now.set(now.get() + AFTER_UNOPENED * 4);
+            }
         }
         assert_eq!(waits, (1..=12).map(|failures| left_alone_for(failures, AFTER_UNOPENED)).collect::<Vec<_>>());
         assert_eq!((waits[0], waits[1], waits[10], waits[11]), (AFTER_UNOPENED, AFTER_UNOPENED * 2, AFTER_UNOPENED_MOST, AFTER_UNOPENED_MOST));
-        // Twelve looks that tried it, and one line of it.
-        assert_eq!(said(), 1);
-        // A look that finds the catalog away for it, between two that
-        // fail for the table's own reason: the wait does not grow, and
-        // the table is not said again, since its reason is the one last
-        // said of it.
-        CATALOG_AWAY_FOR.lock().unwrap().push("acme.said_once".to_string());
-        assert!(look().is_err());
-        assert_eq!(before().map(|(failures, own, not_before)| (failures, own, not_before - now.get())), Some((12, false, AFTER_UNOPENED_MOST)));
-        CATALOG_AWAY_FOR.lock().unwrap().retain(|table| table != "acme.said_once");
-        now.set(now.get() + AFTER_UNOPENED_MOST);
-        assert!(look().is_err());
-        assert_eq!((before().map(|(failures, own, _)| (failures, own)), said()), (Some((13, true)), 1));
+        // Twelve looks that failed for the table's own reason and one
+        // for the catalog's, and one line of the table.
+        assert_eq!((before().map(|(failures, own, _)| (failures, own)), said()), (Some((12, true)), 1));
+        // A request is opening the table: the look leaves it to the
+        // request, and forgets nothing of the table, whose opening the
+        // request may fail at as the looks did.
+        let (opened, opening) = watch::channel(false);
+        tables.open.blocking_lock().insert("acme.said_once".to_string(), Slot::Opening(opening));
+        let err = format!("{:#}", look().err().expect("a table that a request is opening"));
+        assert!(err.contains("is being opened for a request"), "{err}");
+        assert_eq!(before().map(|(failures, own, _)| (failures, own)), Some((12, true)));
+        tables.open.blocking_lock().remove("acme.said_once");
+        drop(opened);
         // Its log is taken away while the server runs: the next look
         // finds nothing left to open, and remembers nothing of the table.
-        std::fs::remove_dir_all(wal.join("tables").join("acme.said_once")).unwrap();
+        let aside = dir.join("aside");
+        std::fs::rename(wal.join("tables").join("acme.said_once"), &aside).unwrap();
+        look().unwrap();
+        assert!(tables.unopened.lock().unwrap().is_empty());
+        // And put back: the table is new to the look, which says it
+        // again and leaves it alone as after a first failure.
+        std::fs::rename(&aside, wal.join("tables").join("acme.said_once")).unwrap();
+        assert!(look().is_err());
+        assert_eq!((before().map(|(failures, own, not_before)| (failures, own, not_before - now.get())), said()), (Some((1, true, AFTER_UNOPENED)), 2));
+        // The directory of every table's log is gone: nothing is left to
+        // open, and nothing is remembered.
+        std::fs::remove_dir_all(wal.join("tables")).unwrap();
         look().unwrap();
         assert!(tables.unopened.lock().unwrap().is_empty());
         OPENING_FAILS_FOR.lock().unwrap().retain(|(log, _)| log != &wal);
@@ -4781,6 +5020,19 @@ mod tests {
         for spoiled in ["acme.a_spoiled", "acme.z_spoiled"] {
             assert_eq!(std::fs::read(file(spoiled)).unwrap(), damaged);
         }
+        // The log of one of the two is taken away while the server runs.
+        // The look forgets that table and fails for the other alone; and
+        // the table is not opened for a request even so, by a server told
+        // to stop at damage that found it: until it is started again.
+        std::fs::remove_dir_all(wal.join("tables").join("acme.z_spoiled")).unwrap();
+        now.set(now.get() + AFTER_UNOPENED_MOST);
+        let err = format!("{:#}", look().err().expect("the one whose log is there"));
+        assert!(err.contains("opening the table acme.a_spoiled"), "{err}");
+        let unopened: Vec<String> = tables.unopened.lock().unwrap().keys().cloned().collect();
+        assert_eq!(unopened, ["acme.a_spoiled"]);
+        let refused = format!("{:#}", tables.start(&TableName::parse("acme.z_spoiled").unwrap(), Signal::Logs).err().expect("a table whose log was found damaged"));
+        assert!(refused.contains("the log is damaged in") && refused.contains("acme.z_spoiled"), "{refused}");
+        assert_eq!(tables.damaged.lock().unwrap().len(), 2);
         drop(shards);
         tables.shutdown().unwrap();
         engine.shutdown().unwrap();
