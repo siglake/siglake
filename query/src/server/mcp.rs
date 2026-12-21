@@ -111,9 +111,10 @@ pub struct Settings {
     /// Whether the protocol is answered at all. Where it is not, [`PATH`]
     /// is no path of the reader's.
     pub served: bool,
-    /// The origins a request may bear (`--mcp-origin`). A request that
-    /// bears none is taken: an agent's client sends none, and a browser
-    /// sends one with every request a page makes of another address.
+    /// The origins a request may bear (`--allow`, and `--mcp-origin` as
+    /// it was before that). A request that bears none is taken: an
+    /// agent's client sends none, and a browser sends one with every
+    /// request a page makes of another address.
     pub origins: Vec<String>,
     /// What a call takes unless it says, and the most it may say.
     pub limits: Limits,
@@ -129,76 +130,12 @@ impl Default for Settings {
     }
 }
 
-/// An origin as the reader is told of one (`--mcp-origin`): a scheme, a
-/// host and, where it is not the scheme's own, a port, as a browser names
-/// the page that asks. One written with the slash an address bar shows is
-/// the same, and so is one of `http` or `https` written with the port that
-/// is the scheme's own (80, 443), which a browser leaves out: each is kept
-/// as a browser sends it. What its form shows to be no origin (no scheme,
-/// no host, a port that is none, a path or more after it) could never be
-/// what a browser sends, and a reader started with it would refuse the
-/// pages it was meant to answer without a word of why: it is refused here,
-/// where it is written. The host itself is not judged: one no browser
-/// would write (an address of IPv6 written at length, `127.1`, one with
-/// `%` escapes, words in brackets) is taken as it is written, and matches
-/// no request.
+/// An origin as the reader is told of one (`--mcp-origin`, and `--allow`
+/// with an origin, which is the same): as [`siglake::allowed::origin`]
+/// reads it, which is where the reading is, for every program that is
+/// told of origins.
 pub fn origin(written: &str) -> Result<String, String> {
-    let origin = written.trim();
-    let origin = origin.strip_suffix('/').filter(|rest| !rest.ends_with(":/")).unwrap_or(origin);
-    let not_one = |why: &str| Err(format!("an origin is a scheme, a host and a port where the scheme has not its own, as a browser sends it (https://app.example.com): {why}"));
-    let Some((scheme, rest)) = origin.split_once("://") else {
-        return not_one("this one has no scheme");
-    };
-    if scheme.is_empty() || !scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')) {
-        return not_one("this one's scheme is none");
-    }
-    if rest.is_empty() {
-        return not_one("this one has no host");
-    }
-    if let Some(byte) = rest.bytes().find(|byte| matches!(byte, b'/' | b'?' | b'#' | b'@') || !(0x21..=0x7e).contains(byte)) {
-        return not_one(match byte {
-            b'/' => "this one has a path",
-            b'?' | b'#' => "this one has more than an address after its host",
-            b'@' => "this one names a user",
-            _ => "this one has a character no origin has",
-        });
-    }
-    // The host, and the port after it where one is written. An address of
-    // IPv6 is in brackets, its colons with it.
-    let (host, port) = if rest.starts_with('[') {
-        let Some(end) = rest.find(']') else {
-            return not_one("this one's host begins an address in brackets and does not end it");
-        };
-        match rest[end + 1..].strip_prefix(':') {
-            Some(port) => (&rest[..=end], Some(port)),
-            None if rest.len() == end + 1 => (rest, None),
-            None => return not_one("this one has more after its host than a port"),
-        }
-    } else {
-        match rest.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (rest, None),
-        }
-    };
-    if host.is_empty() || host == "[]" {
-        return not_one("this one has no host");
-    }
-    let Some(port) = port else {
-        return Ok(origin.to_string());
-    };
-    if port.is_empty() {
-        return not_one("this one has a colon and no port after it");
-    }
-    // The port as the number it is: a browser writes no zeros before it.
-    let Some(number) = port.parse::<u16>().ok().filter(|number| *number > 0 && port.bytes().all(|digit| digit.is_ascii_digit())) else {
-        return not_one("this one's port is no number a port has");
-    };
-    let the_schemes_own = match scheme.to_ascii_lowercase().as_str() {
-        "http" => Some(80),
-        "https" => Some(443),
-        _ => None,
-    };
-    Ok(if the_schemes_own == Some(number) { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{number}") })
+    siglake::allowed::origin(written)
 }
 
 impl Settings {
@@ -1172,7 +1109,11 @@ async fn answered(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Response
     // the origin of every request held so. Each `Origin` header that came
     // is held to them, and one that says nothing is one that names none of
     // them. Not held against the request's own Host: where a name has been
-    // made to lead here, the Host is that name too.
+    // made to lead here, the Host is that name too. (The name a request
+    // asks under is held before it comes here, where the reader asks for
+    // no token: [`siglake::allowed`].) The words of the refusal are kept
+    // as they were, the flag they name too, which still lists an origin:
+    // a reader with tokens answers here as it did, to the byte.
     if request.headers().get_all(hyper::header::ORIGIN).iter().any(|origin| !settings.origins.iter().any(|known| known.as_bytes().eq_ignore_ascii_case(origin.as_bytes()))) {
         counts.refused(Why::Origin);
         return unanswered(StatusCode::FORBIDDEN, "request", "the request bears an Origin, as one a browser makes for a page does, and this reader was told of no such origin (--mcp-origin)");
@@ -1766,7 +1707,7 @@ mod tests {
         let begun = |token: Option<&str>| {
             let mut asker = std::net::TcpStream::connect(at).unwrap();
             let token = token.map(|token| format!("authorization: Bearer {token}\r\n")).unwrap_or_default();
-            asker.write_all(format!("POST {PATH} HTTP/1.1\r\nhost: reader\r\n{token}content-type: application/json\r\ncontent-length: 4096\r\n\r\n{{\"jsonrpc\":").as_bytes()).unwrap();
+            asker.write_all(format!("POST {PATH} HTTP/1.1\r\nhost: localhost\r\n{token}content-type: application/json\r\ncontent-length: 4096\r\n\r\n{{\"jsonrpc\":").as_bytes()).unwrap();
             asker
         };
         // What comes back within a time: to the reply's end where the reader ends it, as it does one whose body it has not read.
@@ -2195,6 +2136,46 @@ mod tests {
         assert_eq!(here, sent(&endpoint, Request::post("/no-such-address"), &body).await);
         assert_eq!(sent(&endpoint, Request::get(PATH), "").await.0, StatusCode::NOT_FOUND);
         assert!(!sent(&endpoint, Request::get("/metrics"), "").await.1.contains("mcp"));
+    }
+
+    #[tokio::test]
+    async fn where_the_reader_holds_every_request_this_address_holds_the_origin_itself_and_a_listed_page_may_read_and_ask_here() {
+        use super::super::tests::allowing;
+        // Told as the program tells it: the reader and this address of the same origins.
+        let open = allowing(endpoint(Readers::default()), &["https://app.example.com"]);
+        let from = |origin: &'static str| {
+            let (request, body) = legacy("tools/list", json!({}));
+            (request.header("origin", origin), body)
+        };
+        // An origin that is not listed is refused in this address's own words, which are the words it had, and by its own count: the reader's
+        // count of what it refused for an origin is of its other addresses.
+        let response = replied(&open, from("https://evil.example")).await;
+        assert_eq!((response.status(), response.headers().contains_key("access-control-allow-origin")), (StatusCode::FORBIDDEN, false));
+        let said = whole(response).await;
+        assert_eq!(said, r#"{"error":"the request bears an Origin, as one a browser makes for a page does, and this reader was told of no such origin (--mcp-origin)","kind":"request"}"#);
+        assert_eq!(counted(&open, "siglake_query_mcp_refused{why=\"origin\"}"), Some(1));
+        let metrics = sent(&open, Request::get("/metrics"), "").await.1;
+        assert!(metrics.contains("siglake_query_requests_refused{why=\"origin\"} 0\n"), "{metrics}");
+        // The listed page is answered, and told that it may read the answer.
+        let response = replied(&open, from("https://app.example.com")).await;
+        assert_eq!((response.status(), response.headers().get("access-control-allow-origin").map(HeaderValue::as_bytes)), (StatusCode::OK, Some(&b"https://app.example.com"[..])));
+        // Its asking whether it may ask is answered, though the address takes POST and nothing else.
+        let asking = Request::builder().method(Method::OPTIONS).uri(PATH).header("origin", "https://app.example.com").header("access-control-request-method", "POST").header("access-control-request-headers", "content-type, mcp-protocol-version");
+        let response = replied(&open, (asking, String::new())).await;
+        assert_eq!((response.status(), response.headers().get("access-control-allow-headers").map(HeaderValue::as_bytes)), (StatusCode::NO_CONTENT, Some(&b"content-type, mcp-protocol-version"[..])));
+        // The name a request asks under is held before it comes here: refused by the reader, and nothing is counted here.
+        let (request, body) = legacy("tools/list", json!({}));
+        let response = replied(&open, (request.header("host", "evil.example:7280"), body)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(whole(response).await.contains("(evil.example)"));
+        assert_eq!(counted(&open, "siglake_query_mcp_refused{why=\"origin\"}"), Some(1));
+        assert!(sent(&open, Request::get("/metrics"), "").await.1.contains("siglake_query_requests_refused{why=\"name\"} 1\n"));
+        // A reader told not to answer the protocol holds a request to this address as it holds one to any.
+        let none = endpoint(Readers::default());
+        none.mcp.told(Settings::of(false, Vec::new(), 10_000, 1 << 20, None));
+        let response = replied(&none, from("https://evil.example")).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(whole(response).await.contains("was told of no such origin where it was started (--allow)"));
     }
 
     #[test]
@@ -2660,7 +2641,7 @@ mod tests {
     /// A request to the protocol's address as it goes over a connection of
     /// its own, which is closed after it.
     fn posted(headers: &[(&str, &str)], body: &str) -> String {
-        let mut request = format!("POST {PATH} HTTP/1.1\r\nhost: reader\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n", body.len());
+        let mut request = format!("POST {PATH} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n", body.len());
         for (name, value) in headers {
             request += &format!("{name}: {value}\r\n");
         }

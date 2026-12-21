@@ -105,6 +105,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use hyper_util::server::graceful::GracefulShutdown;
 use serde_json::json;
+use siglake::allowed::{Allowed, Judged};
 use siglake::tokens::{Denied, Right, Tokens};
 use tokio::net::TcpListener;
 
@@ -1446,6 +1447,9 @@ pub struct Endpoint {
     pub limits: Limits,
     /// What the Model Context Protocol is answered with ([`mcp`]).
     pub mcp: mcp::Desk,
+    /// Whom the reader answers ([`siglake::allowed`]): what it was told
+    /// is allowed ([`Endpoint::allows`]), or nothing.
+    allowed: OnceLock<Allowed>,
     /// What each workspace may ask at once, where a file says
     /// ([`siglake::limits`]).
     pub held_to: Option<Arc<siglake::limits::Limits>>,
@@ -1519,6 +1523,7 @@ impl Endpoint {
             ready_unread,
             limits,
             mcp: mcp::Desk::default(),
+            allowed: OnceLock::new(),
             held_to,
             questions: OnceLock::new(),
             taking: OnceLock::new(),
@@ -1542,6 +1547,19 @@ impl Endpoint {
             #[cfg(test)]
             writing_fails_at: std::sync::Mutex::default(),
         })
+    }
+
+    /// What the reader was told is allowed (`--allow`, and `--mcp-origin`
+    /// as it was before that): said once, before the endpoint is served.
+    /// Told nothing, a reader that asks for no token answers no request
+    /// that bears an origin, and one on loopback none under a name that is
+    /// not the machine's own ([`siglake::allowed`]).
+    pub fn allows(&self, listed: Vec<siglake::allowed::Listed>) {
+        let _ = self.allowed.set(Allowed::of("reader", listed, self.tokens.is_some()));
+    }
+
+    fn allowed(&self) -> &Allowed {
+        self.allowed.get_or_init(|| Allowed::of("reader", Vec::new(), self.tokens.is_some()))
     }
 
     /// Begin `work` on the threads questions are answered on, which are not
@@ -1602,7 +1620,54 @@ impl Endpoint {
     }
 }
 
+/// What of the reader a GET reads, as the reader says at start where a
+/// page in a browser can read it ([`Allowed::said_at_start`]).
+const BY_GET: &str = "what the reader says of itself and the names of its tables (no rows: a question is a POST, and a page's POST bears the page's origin and is refused)";
+
+/// Answer `request`, unless it shows a web page behind it that the reader
+/// was not told of ([`siglake::allowed`]): held to that before anything
+/// else of it is looked at, at every address and by every method, so that
+/// nothing of a refused request is read, planned or run. A page of a
+/// listed origin is told with its reply that it may read it, and its
+/// asking whether it may ask is answered here, before a token is asked
+/// for: a browser sends that asking without one.
+///
+/// A reader that asks for a token and was told of no origin answers as it
+/// did before any of this: nothing of a request is looked at here, and
+/// nothing is added to a reply.
 async fn handle<B>(endpoint: Arc<Endpoint>, request: Request<B>) -> Result<Response<Body>, Infallible>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let allowed = endpoint.allowed();
+    if allowed.holds_to_nothing() {
+        return handled(endpoint, request).await;
+    }
+    // The protocol's address holds a request's origin to the same list
+    // itself, counts it and says so in its own words ([`mcp`]).
+    let held_there = request.uri().path() == mcp::PATH && endpoint.mcp.served();
+    let page = match allowed.judge(request.method(), request.uri(), request.headers(), held_there) {
+        Judged::Answered(page) => page,
+        Judged::MayAsk(said) => {
+            let mut response = Response::new(Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync());
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            *response.headers_mut() = said;
+            return Ok(response);
+        }
+        Judged::Refused(why) => {
+            let mut response = unanswered(StatusCode::FORBIDDEN, "request", why.words("reader"));
+            allowed.said(None, response.headers_mut());
+            return Ok(response);
+        }
+    };
+    let mut response = handled(endpoint.clone(), request).await?;
+    endpoint.allowed().said(page.as_ref(), response.headers_mut());
+    Ok(response)
+}
+
+/// Answer `request`, which [`handle`] has let through.
+async fn handled<B>(endpoint: Arc<Endpoint>, request: Request<B>) -> Result<Response<Body>, Infallible>
 where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -1630,7 +1695,7 @@ where
         // tables, which are for whoever may be told of every workspace.
         (&Method::GET, "/metrics") => {
             let tables = of_itself(tokens.as_deref(), request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes())).is_ok();
-            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.mcp.counted(&endpoint))
+            reply(StatusCode::OK, "text/plain; version=0.0.4", prometheus(&engine, &served, tables) + &endpoint.allowed().counted("siglake_query") + &endpoint.mcp.counted(&endpoint))
         }
         (&Method::GET, "/held") => diagnosed(&endpoint, "application/json", move || engine.held().to_string()).await,
         (&Method::GET, "/heap") => diagnosed(&endpoint, "text/plain", || siglake::heap::sites(80)).await,
@@ -1877,6 +1942,12 @@ async fn serve_and_say(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Optio
 async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::sync::oneshot::Sender<SocketAddr>>) -> Result<()> {
     let listener = TcpListener::bind(listen).await?;
     eprintln!("siglake-query listening on {}", listener.local_addr()?);
+    // Whether that is loopback only is told from the address itself, as
+    // it was bound, and not from how it was written.
+    endpoint.allowed().listens_on(listener.local_addr()?);
+    for said in endpoint.allowed().said_at_start(BY_GET) {
+        eprintln!("{said}");
+    }
     if let Some(bound) = bound {
         let _ = bound.send(listener.local_addr()?);
     }
@@ -2982,10 +3053,17 @@ mod tests {
 
     /// `endpoint` served, its questions answered on `threads` threads.
     pub(super) fn served(endpoint: Arc<Endpoint>, threads: usize) -> (SocketAddr, tokio::runtime::Runtime) {
+        served_at(endpoint, threads, "127.0.0.1:0")
+    }
+
+    /// `endpoint` served where `listen` says: where this machine reaches
+    /// it, which for one that listens on every address is loopback's.
+    pub(super) fn served_at(endpoint: Arc<Endpoint>, threads: usize, listen: &str) -> (SocketAddr, tokio::runtime::Runtime) {
         let questions = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).enable_all().build().unwrap();
         let (bound, at) = tokio::sync::oneshot::channel();
-        questions.spawn(serve_and_say(endpoint, "127.0.0.1:0".parse().unwrap(), Some(bound)));
-        (at.blocking_recv().unwrap(), questions)
+        questions.spawn(serve_and_say(endpoint, listen.parse().unwrap(), Some(bound)));
+        let at: SocketAddr = at.blocking_recv().unwrap();
+        (if at.ip().is_unspecified() { SocketAddr::from(([127, 0, 0, 1], at.port())) } else { at }, questions)
     }
 
     #[test]
@@ -3044,11 +3122,11 @@ mod tests {
     }
 
     pub(super) fn get(path: &str) -> String {
-        format!("GET {path} HTTP/1.1\r\nhost: reader\r\nconnection: close\r\n\r\n")
+        format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
     }
 
     pub(super) fn post(accept: &str, body: &str) -> String {
-        format!("POST /api/v1/sql HTTP/1.1\r\nhost: reader\r\nconnection: close\r\naccept: {accept}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+        format!("POST /api/v1/sql HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\naccept: {accept}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len())
     }
 
     #[test]
@@ -4439,5 +4517,347 @@ mod tests {
         // The commit it was built from, where the build was told it.
         assert_eq!(reply["commit"].as_str(), siglake::version::commit());
         assert!(reply["commit"].is_null() || reply["commit"].as_str().is_some_and(|commit| !commit.is_empty()));
+    }
+
+    /// `endpoint`, told that `listed` is allowed as the program tells it:
+    /// the protocol's address is told of the origins too.
+    pub(super) fn allowing(endpoint: Arc<Endpoint>, listed: &[&str]) -> Arc<Endpoint> {
+        let listed: Vec<_> = listed.iter().map(|written| siglake::allowed::listed(written).unwrap()).collect();
+        endpoint.mcp.told(mcp::Settings::of(true, siglake::allowed::origins(&listed), 10_000, 1 << 20, None));
+        endpoint.allows(listed);
+        endpoint
+    }
+
+    /// A reader that asks for a token, `all of it` being one for every
+    /// workspace, and the file of its tokens.
+    fn with_tokens(what: &str) -> (Arc<Endpoint>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("siglake-query-allowed-{what}-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"tokens": [{"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]}]}"#).unwrap();
+        let engine = Engine::with_catalog(&[], &crate::Options::default(), None).unwrap();
+        (Endpoint::new(Arc::new(engine), Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default()), path)
+    }
+
+    /// The reply to `request`, whole: its status, its headers and its body.
+    async fn replied(endpoint: &Arc<Endpoint>, request: hyper::http::request::Builder, body: &str) -> (StatusCode, hyper::HeaderMap, String) {
+        let response = handle(endpoint.clone(), request.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn header<'a>(headers: &'a hyper::HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).map(|value| value.to_str().unwrap())
+    }
+
+    /// A body that says when anything of it is asked for.
+    struct Seen(Arc<AtomicBool>, Full<Bytes>);
+
+    impl hyper::body::Body for Seen {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            self.0.store(true, Relaxed);
+            hyper::body::Body::poll_frame(std::pin::Pin::new(&mut self.1), cx)
+        }
+    }
+
+    /// Every address of the reader and the method it takes, one that is
+    /// none of its addresses, and methods it takes nowhere.
+    const ADDRESSES: [(&str, &str); 15] = [
+        ("GET", "/readyz"),
+        ("GET", "/stats"),
+        ("GET", "/metrics"),
+        ("GET", "/held"),
+        ("GET", "/heap"),
+        ("GET", "/heap/allocator"),
+        ("GET", "/api/v1/version"),
+        ("GET", "/api/v1/tables"),
+        ("POST", "/api/v1/sql"),
+        ("POST", "/api/v1/explain"),
+        ("GET", "/no/such/address"),
+        ("HEAD", "/stats"),
+        ("OPTIONS", "/api/v1/sql"),
+        ("DELETE", "/api/v1/sql"),
+        ("PUT", "/stats"),
+    ];
+
+    const QUESTION: &str = r#"{"query": "select 1 as n"}"#;
+
+    fn by(method: &str, path: &str) -> hyper::http::request::Builder {
+        Request::builder().method(method).uri(path)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_without_tokens_refuses_what_a_page_sends_at_every_address_and_looks_at_nothing_of_it() {
+        let endpoint = allowing(endpoint(Limits::default()), &[]);
+        for (method, path) in ADDRESSES {
+            // An origin the reader was not told of: another site's, the reader's own address as a page would name it, and that of a page with none.
+            for origin in ["https://evil.example", "http://127.0.0.1:7280", "null"] {
+                let (status, headers, said) = replied(&endpoint, by(method, path).header("origin", origin), QUESTION).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path} from {origin}");
+                // Said as JSON, with the origin and the flag that lists one; and nothing in the reply lets a page read it.
+                assert_eq!(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())).collect::<Vec<_>>(), [("content-type", &b"application/json"[..])]);
+                let said: Value = serde_json::from_str(&said).unwrap();
+                let why = said["error"].as_str().unwrap();
+                assert!(said["kind"] == "request" && why.contains(&format!("({origin})")) && why.contains("--allow"), "{said}");
+            }
+            // A name that is not the machine's own: a reader is held as one on loopback is until it listens elsewhere.
+            let (status, _, said) = replied(&endpoint, by(method, path).header("host", "evil.example:7280"), QUESTION).await;
+            assert!(status == StatusCode::FORBIDDEN && said.contains("(evil.example)") && said.contains("--allow"), "{method} {path}: {said}");
+        }
+        // Nothing of a refused request is read: a question's body is never asked for, and no question is counted.
+        let read = Arc::new(AtomicBool::new(false));
+        for (name, value) in [("origin", "https://evil.example"), ("host", "evil.example")] {
+            let response = handle(endpoint.clone(), Request::post("/api/v1/sql").header(name, value).body(Seen(read.clone(), Full::new(Bytes::from(QUESTION)))).unwrap()).await.unwrap();
+            assert_eq!((response.status(), read.load(Relaxed)), (StatusCode::FORBIDDEN, false), "{name}");
+        }
+        assert_eq!(metric(&endpoint, "siglake_query_questions"), 0);
+        // Each refusal is counted, by what it was for.
+        let (_, _, metrics) = replied(&endpoint, Request::get("/metrics"), "").await;
+        let counted = format!("siglake_query_requests_refused{{why=\"origin\"}} {}\nsiglake_query_requests_refused{{why=\"name\"}} {}\n", 3 * ADDRESSES.len() + 1, ADDRESSES.len() + 1);
+        assert!(metrics.contains(&counted), "{counted} in {metrics}");
+        // The same body is read where the request shows no page, and the same addresses answer as they did, under the machine's own names.
+        let response = handle(endpoint.clone(), Request::post("/api/v1/sql").header("host", "localhost:7280").body(Seen(read.clone(), Full::new(Bytes::from(QUESTION)))).unwrap()).await.unwrap();
+        assert_eq!((response.status(), read.load(Relaxed)), (StatusCode::OK, true));
+        for (method, path) in ADDRESSES {
+            for host in [Some("127.0.0.1:7280"), Some("localhost"), None] {
+                let request = host.into_iter().fold(by(method, path), |request, host| request.header("host", host));
+                let (status, headers, _) = replied(&endpoint, request, QUESTION).await;
+                let as_it_was = handled(endpoint.clone(), by(method, path).body(Full::new(Bytes::from(QUESTION))).unwrap()).await.unwrap();
+                assert_eq!((status, &headers), (as_it_was.status(), as_it_was.headers()), "{method} {path} under {host:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_of_a_listed_origin_is_answered_may_read_its_answer_and_is_told_that_it_may_ask() {
+        let endpoint = allowing(endpoint(Limits::default()), &["https://app.example.com"]);
+        let page = |request: hyper::http::request::Builder| request.header("origin", "https://app.example.com");
+        // What it asks is answered, and the reply names its origin, and no other and not every one; and never says that the request may bear what
+        // the browser keeps for the reader's address.
+        for (method, path, status) in [("GET", "/stats", StatusCode::OK), ("POST", "/api/v1/sql", StatusCode::OK), ("GET", "/api/v1/tables", StatusCode::OK), ("GET", "/no/such/address", StatusCode::NOT_FOUND), ("POST", "/api/v1/explain", StatusCode::OK)] {
+            let (answered, headers, _) = replied(&endpoint, page(by(method, path)), QUESTION).await;
+            assert_eq!(answered, status, "{method} {path}");
+            assert_eq!(header(&headers, "access-control-allow-origin"), Some("https://app.example.com"), "{method} {path}");
+            assert_eq!((header(&headers, "vary"), header(&headers, "access-control-expose-headers")), (Some("Origin"), Some(siglake::allowed::READ)));
+            assert!(!headers.contains_key("access-control-allow-credentials"), "{headers:?}");
+        }
+        // So is what is no answer, which the page is to read as well: a question that is none, and one told to come back.
+        let (status, headers, _) = replied(&endpoint, page(Request::post("/api/v1/sql")), "not a question").await;
+        assert_eq!((status.is_client_error(), header(&headers, "access-control-allow-origin")), (true, Some("https://app.example.com")), "{status}");
+        let busy = allowing(super::tests::endpoint(Limits { at_once: Some(0), ..Limits::default() }), &["https://app.example.com"]);
+        let (status, headers, _) = replied(&busy, page(Request::post("/api/v1/sql")), QUESTION).await;
+        assert!(matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) && header(&headers, "retry-after").is_some() && header(&headers, "access-control-allow-origin") == Some("https://app.example.com"), "{status} {headers:?}");
+        assert!(siglake::allowed::READ.contains("Retry-After"));
+        // Its asking whether it may ask is answered at once, with nothing after it: by GET and POST, with the headers it asked to send.
+        for path in ["/api/v1/sql", "/stats", "/mcp", "/no/such/address"] {
+            let (status, headers, body) = replied(&endpoint, page(by("OPTIONS", path)).header("access-control-request-method", "POST").header("access-control-request-headers", "authorization, content-type"), "").await;
+            assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""), "{path}");
+            let mut said: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (name.as_str(), value.to_str().unwrap())).collect();
+            said.sort();
+            assert_eq!(
+                said,
+                [
+                    ("access-control-allow-headers", "authorization, content-type"),
+                    ("access-control-allow-methods", "GET, POST"),
+                    ("access-control-allow-origin", "https://app.example.com"),
+                    ("access-control-max-age", "600"),
+                    ("vary", "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"),
+                ],
+                "{path}"
+            );
+        }
+        // A request that bears no origin is answered as ever, but that its reply says that replies differ by origin.
+        let (status, headers, _) = replied(&endpoint, Request::get("/stats"), "").await;
+        assert_eq!((status, header(&headers, "vary"), headers.contains_key("access-control-allow-origin")), (StatusCode::OK, Some("Origin"), false));
+        // Another origin is refused as before, its asking whether it may ask too, and is told nothing that lets it read.
+        for request in [Request::get("/stats"), by("OPTIONS", "/api/v1/sql").header("access-control-request-method", "POST")] {
+            let (status, headers, _) = replied(&endpoint, request.header("origin", "https://evil.example"), "").await;
+            assert_eq!((status, header(&headers, "vary"), headers.len()), (StatusCode::FORBIDDEN, Some("Origin"), 2), "{headers:?}");
+        }
+        // No reply to anyone names every origin, or says that what the browser keeps may be sent.
+        for origin in [None, Some("https://app.example.com"), Some("https://evil.example"), Some("null")] {
+            for (method, path) in ADDRESSES {
+                let request = origin.into_iter().fold(by(method, path), |request, origin| request.header("origin", origin));
+                let (_, headers, _) = replied(&endpoint, request.header("access-control-request-method", "POST"), QUESTION).await;
+                assert!(!headers.contains_key("access-control-allow-credentials") && header(&headers, "access-control-allow-origin").is_none_or(|named| named == "https://app.example.com" && origin == Some(named)), "{origin:?} {method} {path}: {headers:?}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_with_tokens_told_of_nothing_answers_byte_for_byte_as_it_did() {
+        let (closed, path) = with_tokens("as-it-did");
+        let closed = allowing(closed, &[]);
+        // What a page sends and what no page sends, with a token, without one and with one that is nobody's: each reply is the one the reader
+        // made before it held any request to its origin or its name, in its status, in every header and in its body.
+        let shows: [&[(&str, &str)]; 7] = [
+            &[],
+            &[("origin", "https://evil.example")],
+            &[("origin", "null"), ("host", "evil.example:7280")],
+            &[("host", "evil.example")],
+            &[("host", "127.0.0.1:7280"), ("host", "evil.example")],
+            &[("origin", "https://evil.example"), ("access-control-request-method", "POST"), ("access-control-request-headers", "authorization")],
+            &[("origin", "https://app.example.com"), ("origin", "https://evil.example")],
+        ];
+        let mut compared = 0;
+        for (method, path) in ADDRESSES.into_iter().chain([("POST", "/mcp"), ("OPTIONS", "/mcp"), ("GET", "/mcp")]) {
+            // What changes from one asking to the next of itself (the counts, what is held) is left out of the bodies compared, and nothing else is.
+            let steady = !matches!(path, "/stats" | "/metrics" | "/held" | "/heap" | "/heap/allocator");
+            for shows in shows {
+                for token in [None, Some("Bearer all of it"), Some("Bearer nobodys")] {
+                    let asked = || {
+                        let request = shows.iter().fold(by(method, path), |request, (name, value)| request.header(*name, *value));
+                        let request = token.into_iter().fold(request, |request, token| request.header("authorization", token));
+                        request.header("accept", "text/csv").body(Full::new(Bytes::from(QUESTION))).unwrap()
+                    };
+                    let (now, before) = (handle(closed.clone(), asked()).await.unwrap(), handled(closed.clone(), asked()).await.unwrap());
+                    assert_eq!((now.status(), now.headers()), (before.status(), before.headers()), "{method} {path} {shows:?} {token:?}");
+                    let (now, before) = (now.into_body().collect().await.unwrap().to_bytes(), before.into_body().collect().await.unwrap().to_bytes());
+                    assert!(!steady || now == before, "{method} {path} {shows:?} {token:?}: {now:?} and {before:?}");
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 18 * 7 * 3);
+        // Among them a page's question with a token is answered, and one without is asked for the token: nothing is refused for what shows a page.
+        let (status, headers, body) = replied(&closed, Request::post("/api/v1/sql").header("origin", "https://evil.example").header("host", "evil.example").header("authorization", "Bearer all of it").header("accept", "text/csv"), QUESTION).await;
+        assert_eq!((status, body.as_str(), headers.contains_key("vary"), headers.contains_key("access-control-allow-origin")), (StatusCode::OK, "n\n1\n", false, false));
+        assert_eq!(replied(&closed, Request::post("/api/v1/sql").header("origin", "https://evil.example"), QUESTION).await.0, StatusCode::UNAUTHORIZED);
+        // And it counts nothing as refused for either.
+        let (_, _, metrics) = replied(&closed, Request::get("/metrics").header("authorization", "Bearer all of it"), "").await;
+        assert!(!metrics.contains("siglake_query_requests_refused"), "{metrics}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn over_the_wire_a_reader_with_tokens_told_of_nothing_refuses_no_page_and_says_nothing_of_one() {
+        let (closed, path) = with_tokens("over-the-wire");
+        let (at, _questions) = served(allowing(closed, &[]), 1);
+        // On loopback, under a name that is not the machine's own and from an origin it was never told of: what any request is answered, and no line of it is of this.
+        for (first, lines) in [("GET /api/v1/version HTTP/1.1", ["host: evil.example", "origin: https://evil.example"]), ("OPTIONS /api/v1/sql HTTP/1.1", ["origin: https://evil.example", "access-control-request-method: POST"]), ("POST /api/v1/sql HTTP/1.1", ["origin: null", "content-length: 0"])] {
+            let reply = asked_by(at, first, &lines).to_ascii_lowercase();
+            assert!(reply.starts_with("http/1.1 ") && !reply.starts_with("http/1.1 403") && !reply.contains("vary") && !reply.contains("access-control"), "{first}: {reply}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_with_tokens_refuses_no_origin_and_no_name_and_tells_a_listed_page_that_it_may_ask_before_it_asks_for_the_token() {
+        let (closed, path) = with_tokens("a-listed-page");
+        let closed = allowing(closed, &["https://app.example.com", "reader.internal"]);
+        let token = |request: hyper::http::request::Builder| request.header("authorization", "Bearer all of it").header("accept", "text/csv");
+        // An origin that is not listed is not refused: the token is asked of it as of anyone, and with one it is answered. Nothing lets its page read the reply.
+        for origin in ["https://evil.example", "null"] {
+            let (status, headers, _) = replied(&closed, Request::post("/api/v1/sql").header("origin", origin), QUESTION).await;
+            assert_eq!((status, headers.contains_key("www-authenticate"), headers.contains_key("access-control-allow-origin")), (StatusCode::UNAUTHORIZED, true, false), "{origin}");
+            let (status, headers, body) = replied(&closed, token(Request::post("/api/v1/sql")).header("origin", origin), QUESTION).await;
+            assert_eq!((status, body.as_str(), headers.contains_key("access-control-allow-origin"), header(&headers, "vary")), (StatusCode::OK, "n\n1\n", false, Some("Origin")), "{origin}");
+        }
+        // Nor is a name, though one is listed: whoever bears a token is answered under any.
+        for host in ["evil.example:7280", "reader.internal", "localhost"] {
+            assert_eq!(replied(&closed, token(Request::post("/api/v1/sql")).header("host", host), QUESTION).await.0, StatusCode::OK, "{host}");
+        }
+        assert_eq!(replied(&closed, token(Request::get("/stats")).header("host", "a").header("host", "b"), "").await.0, StatusCode::OK);
+        // The listed page is told that it may read: its answer, and that it is asked for a token where it bears none.
+        let (status, headers, _) = replied(&closed, token(Request::post("/api/v1/sql")).header("origin", "https://app.example.com"), QUESTION).await;
+        assert_eq!((status, header(&headers, "access-control-allow-origin"), header(&headers, "vary")), (StatusCode::OK, Some("https://app.example.com"), Some("Origin")));
+        let (status, headers, _) = replied(&closed, Request::post("/api/v1/sql").header("origin", "https://app.example.com"), QUESTION).await;
+        assert_eq!((status, headers.contains_key("www-authenticate"), header(&headers, "access-control-allow-origin")), (StatusCode::UNAUTHORIZED, true, Some("https://app.example.com")));
+        assert!(siglake::allowed::READ.contains("WWW-Authenticate") && !headers.contains_key("access-control-allow-credentials"));
+        // Its asking whether it may ask bears no token, as a browser sends it, and is answered before one is asked for: at an address that asks for one of every request too.
+        for path in ["/api/v1/sql", "/stats", "/mcp"] {
+            let (status, headers, _) = replied(&closed, by("OPTIONS", path).header("origin", "https://app.example.com").header("access-control-request-method", "POST").header("access-control-request-headers", "authorization"), "").await;
+            assert_eq!((status, header(&headers, "access-control-allow-origin"), header(&headers, "access-control-allow-headers")), (StatusCode::NO_CONTENT, Some("https://app.example.com"), Some("authorization")), "{path}");
+        }
+        // Only that asking, and only the listed origin's: what is no such asking goes where every request goes, and so does another origin's.
+        let (status, _, _) = replied(&closed, by("OPTIONS", "/stats").header("origin", "https://app.example.com"), "").await;
+        assert_ne!(status, StatusCode::NO_CONTENT);
+        let (status, headers, _) = replied(&closed, by("OPTIONS", "/api/v1/sql").header("origin", "https://evil.example").header("access-control-request-method", "POST"), "").await;
+        assert!(status != StatusCode::NO_CONTENT && !headers.contains_key("access-control-allow-origin") && !headers.contains_key("access-control-allow-methods"), "{status} {headers:?}");
+        let (status, _, _) = replied(&closed, Request::get("/stats").header("origin", "https://app.example.com").header("access-control-request-method", "POST"), "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// What comes back to a request of HTTP/1.1 on a connection of its own:
+    /// its first line and `lines` after it.
+    fn asked_by(at: SocketAddr, first: &str, lines: &[&str]) -> String {
+        over_the_wire(at, format!("{first}\r\n{}connection: close\r\n\r\n", lines.iter().map(|line| format!("{line}\r\n")).collect::<String>()))
+    }
+
+    #[test]
+    fn over_the_wire_a_reader_on_loopback_holds_a_request_to_the_name_of_its_host() {
+        // Where it listens is told from the address it was bound to: loopback's own, and another of loopback's.
+        for listen in ["127.0.0.1:0", "127.0.0.2:0"] {
+            let (at, _questions) = served_at(allowing(endpoint(Limits::default()), &["reader.internal"]), 1, listen);
+            let at_itself = format!("host: {at}");
+            // Under the machine's own names, an address in figures or the listed name, in any case: answered.
+            for host in [at_itself.as_str(), "host: localhost", "host: LocalHost.:7280", "host: reader.localhost", "host: [::1]:7280", "host: 10.0.0.5", "host: READER.internal:7280", "host:"] {
+                let reply = asked_by(at, "GET /api/v1/version HTTP/1.1", &[host]);
+                assert!(reply.starts_with("HTTP/1.1 200"), "{listen} {host}: {reply}");
+            }
+            // With no Host at all, as HTTP/1.0 asks: answered.
+            let reply = asked_by(at, "GET /api/v1/version HTTP/1.0", &[]);
+            assert!(reply.starts_with("HTTP/1.0 200"), "{listen}: {reply}");
+            // Under another name: refused, with the name and the flag, whatever is asked.
+            for (first, host) in [("GET /api/v1/version HTTP/1.1", "host: evil.example:7280"), ("GET /stats HTTP/1.1", "host: evil.example"), ("GET /api/v1/tables HTTP/1.0", "host: other.internal"), ("POST /api/v1/sql HTTP/1.1", "host: localhost.evil.example")] {
+                let reply = asked_by(at, first, &[host, "content-length: 0"]);
+                let name = host.trim_start_matches("host: ").split(':').next().unwrap();
+                assert!(reply.starts_with("HTTP/1.") && reply[9..].starts_with("403") && reply.contains(&format!("({name})")) && reply.contains("--allow"), "{listen} {host}: {reply}");
+            }
+            // A name in the request's first line is held as the Host is.
+            let reply = asked_by(at, "GET http://evil.example:7280/api/v1/version HTTP/1.1", &[at_itself.as_str()]);
+            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("(evil.example)"), "{listen}: {reply}");
+            // More than one Host is no one name.
+            let reply = asked_by(at, "GET /api/v1/version HTTP/1.1", &[at_itself.as_str(), at_itself.as_str()]);
+            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("2 Host headers"), "{listen}: {reply}");
+        }
+    }
+
+    #[test]
+    fn over_http2_a_reader_on_loopback_holds_a_request_to_the_name_of_its_authority() {
+        let (at, _questions) = served(allowing(endpoint(Limits::default()), &["reader.internal"]), 1);
+        let asker = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        asker.block_on(async {
+            let stream = tokio::net::TcpStream::connect(at).await.unwrap();
+            let (mut ask, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(stream)).await.unwrap();
+            let connection = tokio::spawn(connection);
+            for (authority, status) in [(at.to_string(), StatusCode::OK), ("localhost:7280".to_string(), StatusCode::OK), ("[::1]:7280".to_string(), StatusCode::OK), ("Reader.Internal".to_string(), StatusCode::OK), ("evil.example:7280".to_string(), StatusCode::FORBIDDEN), ("other.internal".to_string(), StatusCode::FORBIDDEN)] {
+                let response = ask.send_request(Request::get(format!("http://{authority}/api/v1/version")).body(Full::new(Bytes::new())).unwrap()).await.unwrap();
+                assert_eq!((response.status(), response.version()), (status, hyper::Version::HTTP_2), "{authority}");
+                let said = String::from_utf8(response.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+                let name = authority.split(':').next().unwrap();
+                assert!(status == StatusCode::OK || said.contains(&format!("({name})")) && said.contains("--allow"), "{authority}: {said}");
+            }
+            // A Host beside the authority is held as well.
+            let response = ask.send_request(Request::get(format!("http://{at}/api/v1/version")).header("host", "evil.example").body(Full::new(Bytes::new())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            connection.abort();
+        });
+    }
+
+    #[test]
+    fn a_reader_that_listens_wider_than_loopback_holds_no_name_until_one_is_listed_and_every_origin_always() {
+        // Told nothing: under whatever name, as a Service's or a container's is; and so under a name a page has pointed here, by GET, which is the road
+        // that listing a name closes.
+        let (at, _questions) = served_at(allowing(endpoint(Limits::default()), &[]), 1, "0.0.0.0:0");
+        for host in ["host: reader.observability.svc.cluster.local:7280", "host: reader", "host: evil.example:7280", "host: localhost"] {
+            let reply = asked_by(at, "GET /api/v1/tables HTTP/1.1", &[host]);
+            assert!(reply.starts_with("HTTP/1.1 200"), "{host}: {reply}");
+        }
+        // A page's POST under that name bears the page's origin, and is refused wherever the reader listens; so is what a page of another site sends.
+        for lines in [["host: evil.example:7280", "origin: http://evil.example:7280"], ["host: reader", "origin: https://evil.example"]] {
+            let reply = asked_by(at, "POST /api/v1/sql HTTP/1.1", &[lines[0], lines[1], "content-length: 0"]);
+            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains(&format!("({})", lines[1].trim_start_matches("origin: "))), "{lines:?}: {reply}");
+        }
+        // Told of a name: that name, the machine's own and addresses, and no other.
+        let (at, _questions) = served_at(allowing(endpoint(Limits::default()), &[".svc.cluster.local"]), 1, "0.0.0.0:0");
+        for (host, answered) in [("host: reader.observability.svc.cluster.local:7280", true), ("host: 10.0.0.5:7280", true), ("host: localhost", true), ("host: evil.example:7280", false), ("host: reader", false)] {
+            let reply = asked_by(at, "GET /api/v1/tables HTTP/1.1", &[host]);
+            assert_eq!(reply.starts_with("HTTP/1.1 200"), answered, "{host}: {reply}");
+            assert_eq!(reply.starts_with("HTTP/1.1 403"), !answered, "{host}: {reply}");
+        }
     }
 }

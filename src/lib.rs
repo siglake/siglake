@@ -6,6 +6,7 @@
 //! finished files into Iceberg snapshots off the hot path.
 
 pub mod aggregates;
+pub mod allowed;
 pub mod avro;
 pub mod batch;
 pub mod bench;
