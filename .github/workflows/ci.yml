@@ -5,6 +5,10 @@ name: ci
 # The catalog's tests are given a Postgres; nothing here needs an object
 # store. The client alone is built on a Mac as well, where its tests are
 # not run: see the job.
+#
+# Nothing here may run without end. Each job has a time it is ended at, and
+# each package's tests are run by scripts/in_time.py, which ends them when a
+# test hangs and names the test.
 on:
   push:
     branches: [main]
@@ -24,6 +28,9 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
+    # About half an hour as a rule, nearly all of it the compiler's; the slowest run that passed in the two
+    # months before this was written took 65 minutes.
+    timeout-minutes: 120
     env:
       # A database made for this run and gone with it.
       SIGLAKE_TEST_CATALOG: postgres://siglake:siglake-ci@127.0.0.1:5432/siglake
@@ -52,22 +59,30 @@ jobs:
             query/target
             client/target
           key: ${{ matrix.runner }}-${{ hashFiles('Cargo.lock', 'query/Cargo.lock', 'client/Cargo.lock', 'rust-toolchain.toml') }}
+      - name: A test that hangs is ended and named
+        # What the three steps below run their tests with, tried on commands that hang.
+        run: scripts/in_time_check.py
+      # In each of the three: the programs, then the tests' programs (--no-run), then the tests themselves in
+      # their own time: five minutes a test and a quarter of an hour for them all (scripts/in_time.py).
       - name: siglake, built and tested
         run: |
           cargo build --release --locked --config "$REFUSE_WARNINGS"
-          cargo test --release --locked --config "$REFUSE_WARNINGS"
+          cargo test --release --locked --config "$REFUSE_WARNINGS" --no-run
+          scripts/in_time.py cargo test --release --locked --config "$REFUSE_WARNINGS"
       - name: siglake-query, built and tested
         working-directory: query
         run: |
           cargo build --release --locked --config "$REFUSE_WARNINGS"
-          cargo test --release --locked --config "$REFUSE_WARNINGS"
+          cargo test --release --locked --config "$REFUSE_WARNINGS" --no-run
+          ../scripts/in_time.py cargo test --release --locked --config "$REFUSE_WARNINGS"
       - name: The client alone, built and tested
         # Its tests start the program, make a named pipe (mkfifo), send signals (kill) and ask readers made of
         # bytes on this machine's loopback: a hosted runner has all of that.
         working-directory: client
         run: |
           cargo build --release --locked --config "$REFUSE_WARNINGS"
-          cargo test --release --locked --config "$REFUSE_WARNINGS"
+          cargo test --release --locked --config "$REFUSE_WARNINGS" --no-run
+          ../scripts/in_time.py cargo test --release --locked --config "$REFUSE_WARNINGS"
       - name: Every role is a command of siglake, and so is what asks a reader
         # `siglake query` becomes the reader's program, which it looks for beside itself.
         run: |
@@ -94,6 +109,8 @@ jobs:
     # as scripts/client_programs.sh builds a release's, and the one this machine runs asked its version and a
     # server's command. The crate's tests are not run here: some of them read /proc, which is Linux's.
     runs-on: macos-15
+    # A minute and a half as a rule.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: The compiler rust-toolchain.toml names

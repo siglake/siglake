@@ -35,6 +35,14 @@ The tests need no network and no cloud credentials. Those that try the
 catalog against a real Postgres are skipped unless `SIGLAKE_TEST_CATALOG` holds a
 `postgres://` URL of a database they may write to.
 
+A package's tests take well under a minute on a machine of four
+processors, and the slowest of them a quarter of a minute. CI runs them as
+`scripts/in_time.py cargo test --release --locked`, which ends the run when
+a test is still running after five minutes, or the tests together after
+fifteen, and names the tests that were running: a test that can wait for
+ever is found there, and not by a run that never ends. Use it the same way
+where a test of yours may hang.
+
 Siglake is built, tested and measured on Linux, on arm64 and on x86-64. A
 report of how it builds and behaves elsewhere is a welcome contribution in
 itself.
