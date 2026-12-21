@@ -13,7 +13,12 @@ use serde::{Deserialize, Serialize};
 macro_rules! counters {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
         #[derive(Default)]
-        pub struct Metrics { $($(#[$doc])* pub $name: AtomicU64,)* }
+        pub struct Metrics {
+            $($(#[$doc])* pub $name: AtomicU64,)*
+            /// The versions apart at upkeep's last look of each table, by
+            /// the table's address: `upkeep_versions_apart` is their sum.
+            pub versions_apart: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+        }
 
         /// A point-in-time copy of every counter, plus process CPU and memory.
         #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -47,6 +52,7 @@ macro_rules! counters {
                 snapshot.rewrites_late = rewrites.late;
                 snapshot.rewrites_given_up = rewrites.given_up;
                 snapshot.rewrites_left = rewrites.left;
+                [snapshot.looks_lost_after_put, snapshot.looks_lost_after_walk, snapshot.versions_taken_back, snapshot.versions_listed] = crate::iceberg::looks_counted();
                 // And these by the allocator.
                 snapshot.heap_committed_bytes = crate::heap::committed_bytes();
                 snapshot.heap_live_bytes = crate::heap::live_bytes();
@@ -104,6 +110,15 @@ counters! {
     rewrites_late,
     rewrites_given_up,
     rewrites_left,
+    /// On tables kept by their own directories ([`crate::iceberg::looks_counted`]):
+    /// looks after a put, and after a walk along the versions' names,
+    /// that did not find the version they began at as it was; versions of
+    /// this process's own taken away again, put at a name upkeep had
+    /// freed; listings made to find a table's newest version.
+    looks_lost_after_put,
+    looks_lost_after_walk,
+    versions_taken_back,
+    versions_listed,
     /// What the allocator says it holds of the system's memory (on Linux
     /// with what it has given back still counted), and the bytes
     /// allocated and not freed when those are counted (gauges, see
@@ -361,6 +376,10 @@ counters! {
     upkeep_orphans,
     upkeep_failed_deletes,
     upkeep_ns,
+    /// Versions that are not of their table's line, at upkeep's last look
+    /// of each table without a catalog this process keeps (gauge, see
+    /// [`crate::upkeep::retire`]): left where they are until someone acts.
+    upkeep_versions_apart,
     /// Retention: snapshots that took commits past it out of the table,
     /// and the files, rows and bytes that left with them.
     retention_commits,

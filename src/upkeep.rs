@@ -199,6 +199,15 @@ pub struct Report {
     /// left where they are.
     pub unknown: u64,
     pub failed_deletes: u64,
+    /// Versions of a table kept by its own directory that are not of the
+    /// table's line, under a gap in the versions' names or not the version
+    /// the next was made from: left as they are, see [`retire`].
+    #[serde(skip_serializing_if = "iceberg::is_zero")]
+    pub versions_apart: u64,
+    /// That files no version names were to be looked for and were not,
+    /// versions lying apart: see [`run`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub orphans_not_looked_for: bool,
 }
 
 /// How long deletes the store refused wait before they are asked again,
@@ -268,10 +277,26 @@ fn named(newest: &VersionRefs, cutoff_ms: i64, assume_expired: bool) -> HashSet<
 /// Retire every version that another took the place of longer ago than
 /// `keep`, oldest first, up to the first whose snapshot the table still
 /// names.
+///
+/// In a table kept by its own directory the versions retired are those of
+/// its line: the run of names that ends in the newest. A version under a
+/// gap in the names is not of it. It was put at a name this had freed, by a
+/// writer that stopped before it could take it away again, or by one from
+/// before writers looked ([`iceberg::versions_apart`]). It is left as it is,
+/// with what it alone names, and the retiring begins above it: begun at it,
+/// the retiring would end at the gap every time, and no version of the
+/// table would be retired again. So is one that has no gap above it and is
+/// not the version the next was made from.
 pub async fn retire(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
     let versions = iceberg::versions(store).await?;
     let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
     (report.oldest_version, report.newest_version) = (oldest, newest);
+    let apart = if store.pointer.is_none() { iceberg::versions_apart(&versions) } else { 0 };
+    report.versions_apart = apart as u64;
+    if apart > 0 {
+        eprintln!("upkeep: {apart} of the versions of {} lie under a gap in their names and are not of the table's line: they are left as they are", store.url);
+    }
+    let oldest = versions[apart];
     if oldest == newest {
         return Ok(());
     }
@@ -281,6 +306,20 @@ pub async fn retire(store: &Store, shape: Shape, keep: Duration, dry_run: bool, 
     let Some(mut this) = iceberg::version_refs(store, shape, oldest, true).await? else { return Ok(()) };
     for version in oldest..newest {
         let Some(next) = iceberg::version_refs(store, shape, version + 1, true).await? else { break };
+        // The next version says when the one it was made from was written
+        // ([`VersionRefs::made_from_ms`]). One at this name that says another
+        // time is not that one: it was put at a freed name right under the
+        // line, or under another such. It is left as one under a gap is,
+        // with what it alone names: its writer may be about to commit
+        // those files once more. Two writers' clocks say less: where the
+        // next names no time, one written after it is not its forerunner.
+        let forerunner = next.made_from_ms.map_or(this.written_ms <= next.written_ms, |ms| ms == this.written_ms);
+        if store.pointer.is_none() && !forerunner {
+            eprintln!("upkeep: version {version} of {} is not the one that version {} was made from, and is not of the table's line: it is left as it is", store.url, next.version);
+            report.versions_apart += 1;
+            this = next;
+            continue;
+        }
         // `this` was superseded when `next` was written.
         if next.written_ms >= cutoff_ms {
             break;
@@ -443,10 +482,16 @@ pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, 
 }
 
 /// One look over the store: retire old versions, then look for files no
-/// version names when the configuration says to.
+/// version names when the configuration says to and no version lies apart.
 pub async fn run(store: &Store, shape: Shape, cfg: &UpkeepConfig, dry_run: bool, report: &mut Report) -> Result<()> {
     retire(store, shape, cfg.keep, dry_run, report).await?;
-    if let Some(older) = cfg.orphans_after {
+    // The look keeps what the oldest version and the newest name. A version
+    // apart names files of its own, which its writer may be about to commit
+    // once more, and only the lowest such is the oldest: none is looked for.
+    if report.versions_apart > 0 && cfg.orphans_after.is_some() {
+        report.orphans_not_looked_for = true;
+        eprintln!("upkeep: files no version names are not looked for in {} while versions lie apart in it", store.url);
+    } else if let Some(older) = cfg.orphans_after {
         sweep(store, shape, older, dry_run, report).await?;
     }
     Ok(())
@@ -465,6 +510,13 @@ pub async fn run_counted(store: &Store, shape: Shape, cfg: &UpkeepConfig, metric
         }
     };
     metrics.upkeep_versions.fetch_add(report.versions_retired, Relaxed);
+    // As of this look of a table kept by its own directory, where it came
+    // to list the table's versions.
+    if store.pointer.is_none() && report.newest_version > 0 {
+        let mut apart = metrics.versions_apart.lock().expect("nothing panics that holds it");
+        apart.insert(store.url.clone(), report.versions_apart);
+        metrics.upkeep_versions_apart.store(apart.values().sum(), Relaxed);
+    }
     metrics.upkeep_objects.fetch_add(report.data_files + report.index_files + report.metadata_files + report.orphans, Relaxed);
     metrics.upkeep_bytes.fetch_add(report.bytes + report.orphan_bytes, Relaxed);
     metrics.upkeep_orphans.fetch_add(report.orphans, Relaxed);
@@ -1088,5 +1140,313 @@ mod tests {
         run_upkeep(AskedToKeepUp::parse_from(["upkeep", "--table", &location]).args).unwrap();
         assert!(there());
         assert_eq!(crate::sink::rewrites_counted().left, left);
+    }
+
+    /// What a writer leaves that stopped between its put at a name upkeep
+    /// had freed and its look: a version under the table's line. The table
+    /// is opened and read at its newest version as before. The version
+    /// stays, counted, with what it names, and the line is retired above
+    /// it; files no version names are not looked for while it lies there,
+    /// which is no failure of the look. A version put right under the
+    /// line, with no gap, is known by its time, which is after that of the
+    /// version above it, and is left in the same way.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_version_under_the_tables_line_is_left_and_the_line_retired_above_it() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+        let at = |version: u64| dir.join(format!("metadata/v{version}.metadata.json"));
+        let written = |version: u64, ms: i64| {
+            let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(at(version)).unwrap()).unwrap();
+            doc["last-updated-ms"] = (unix_ms() as i64 + ms).into();
+            std::fs::write(at(version), doc.to_string()).unwrap();
+        };
+        let opened = || async { Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap() };
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c", "d", "e"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        // Versions 2 to 4 add a file each; 5 takes the old snapshots out of
+        // the metadata, and the versions before it leave the store.
+        table.append(&[file(&store, "a", 10)], None).await.unwrap();
+        let second = std::fs::read(at(2)).unwrap();
+        table.append(&[file(&store, "b", 20)], None).await.unwrap();
+        table.append(&[file(&store, "c", 30)], None).await.unwrap();
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default()).await.unwrap();
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [5]);
+
+        // A writer that had version 2 puts its 3, and stops.
+        std::fs::write(at(3), &second).unwrap();
+        written(3, 0);
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [3, 5]);
+        // An open and a reader's start find the newest version, by the hint and by the listing.
+        let hint = dir.join("metadata/version-hint.text");
+        for hinted in [true, false] {
+            assert_eq!(hint.exists(), hinted);
+            let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+            assert_eq!((opened().await.version(), read.version, read.rows), (5, 5, 60));
+            let _ = std::fs::remove_file(&hint);
+        }
+
+        // The table goes on, and its old versions are retired above that one.
+        let mut behind = opened().await;
+        table.append(&[file(&store, "d", 40)], None).await.unwrap();
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        let mut report = Report::default();
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+        assert_eq!((report.oldest_version, report.newest_version, report.versions_apart, report.versions_retired), (3, 7, 1, 2));
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [3, 7]);
+        assert_eq!(serde_json::to_value(&report).unwrap()["versions_apart"], 1);
+        assert!(serde_json::to_value(Report::default()).unwrap().get("versions_apart").is_none());
+        // Among the figures of the program that keeps the table: the
+        // versions apart at its last look. A pass that was to look for
+        // files no version names does not while one lies there, and has
+        // not failed by that.
+        let (metrics, looks) = (Metrics::default(), |orphans_after| UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after, retention: None });
+        run_counted(&store, Shape::Otel, &looks(None), &metrics).await;
+        run_counted(&store, Shape::Otel, &looks(Some(Duration::ZERO)), &metrics).await;
+        let figures = metrics.snapshot();
+        assert_eq!((figures.upkeep_versions_apart, figures.upkeep_runs, figures.upkeep_failures), (1, 2, 0));
+
+        // A writer that had version 5 puts its 6, right under the line,
+        // and is held up there, between its put and its look, for longer
+        // than versions are kept. As the store is meanwhile, and upkeep
+        // reading it: the version names the file its writer is about to
+        // commit again. Version 7 says when the version it was made from
+        // was written, and this one says another time: a later one, or an
+        // earlier one, as a writer's would whose clock is an hour behind.
+        // It is not 7's forerunner: it is left with what it names, however
+        // old it grows, and counted. (What the writer does is shown in
+        // iceberg's tests; here its version is moved between the two
+        // names.)
+        let outcome = behind.append(&[file(&store, "e", 50)], None).await.unwrap();
+        assert_eq!((outcome.version, outcome.conflicts), (8, 1));
+        std::fs::rename(at(8), at(6)).unwrap();
+        for ms in [3_600_000, -1, -3_600_000] {
+            written(6, ms);
+            let mut report = Report::default();
+            retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+            assert_eq!((report.versions_apart, report.versions_retired, iceberg::versions(&store).await.unwrap()), (2, 0, vec![3, 6, 7]));
+        }
+        // The writer looks at last, takes its 6 away and makes the commit
+        // again on the newest version: nothing it names there is gone.
+        std::fs::rename(at(6), at(8)).unwrap();
+        let committed = iceberg::version_refs(&store, Shape::Otel, 8, true).await.unwrap().unwrap();
+        assert!(!committed.partial && names(&dir, "data").contains(&"e.parquet".to_string()));
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.version, read.rows), (8, 150));
+
+        // Where the version above says nothing of the one it was made
+        // from, as another program's may, the two times decide: a version
+        // written after it is not its forerunner and is left, and one
+        // written before it goes as an old version does, with what it
+        // alone names.
+        std::fs::rename(at(8), at(6)).unwrap();
+        let mut newest: serde_json::Value = serde_json::from_slice(&std::fs::read(at(7)).unwrap()).unwrap();
+        newest["metadata-log"] = serde_json::Value::Array(Vec::new());
+        std::fs::write(at(7), newest.to_string()).unwrap();
+        for (ms, apart, retired, left) in [(3_600_000, 2, 0, vec![3, 6, 7]), (-3_600_000, 1, 1, vec![3, 7])] {
+            written(6, ms);
+            let mut report = Report::default();
+            retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+            assert_eq!((report.versions_apart, report.versions_retired, report.data_files, iceberg::versions(&store).await.unwrap()), (apart, retired, retired, left));
+        }
+        assert_eq!(names(&dir, "data"), ["a.parquet", "b.parquet", "c.parquet", "d.parquet"]);
+
+        // By hand: the first one's metadata file deleted, nothing lies
+        // apart, and the look for files no version names is made again.
+        std::fs::remove_file(at(3)).unwrap();
+        run_counted(&store, Shape::Otel, &looks(Some(Duration::ZERO)), &metrics).await;
+        let figures = metrics.snapshot();
+        assert_eq!((figures.upkeep_versions_apart, figures.upkeep_runs, figures.upkeep_failures), (0, 3, 0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What a server of 1.0.1 left that woke, after a silence longer than
+    /// versions are kept, with more than one commit to make: a run of
+    /// versions at freed names, each on the one before, up to the table's
+    /// line, where it joined the table again. There is no gap in the
+    /// names. The last of the run is not the version that the one above it
+    /// was made from: it is left, and it names every file of those
+    /// commits. The ones before it are each the forerunner of the next,
+    /// and are retired into it as old versions are.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_of_versions_up_to_the_tables_line_keeps_the_files_of_its_commits() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+        let at = |version: u64| dir.join(format!("metadata/v{version}.metadata.json"));
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        table.append(&[file(&store, "a", 10)], None).await.unwrap();
+        // A second writer has version 2 and is silent, while the table
+        // goes on to 5 and the versions before that leave the store.
+        let mut silent = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let second = std::fs::read(at(2)).unwrap();
+        table.append(&[file(&store, "b", 20)], None).await.unwrap();
+        table.append(&[file(&store, "c", 30)], None).await.unwrap();
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default()).await.unwrap();
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [5]);
+
+        // It commits twice as a writer of 1.0.1 did, at 3 and at 4. Such a
+        // writer did not look at the version before: for this one, which
+        // does, that version is put back for as long as it commits.
+        std::fs::write(at(2), &second).unwrap();
+        for (name, rows) in [("d", 40), ("e", 50)] {
+            silent.append(&[file(&store, name, rows)], None).await.unwrap();
+        }
+        std::fs::remove_file(at(2)).unwrap();
+        assert_eq!((silent.version(), iceberg::versions(&store).await.unwrap()), (4, vec![3, 4, 5]));
+
+        // The table goes on, and its old versions are retired: 3 into 4,
+        // as any version into the next, and 5 and 6. Version 4 stays, at
+        // this look and at the next, with the files of both commits.
+        table.append(&[file(&store, "f", 60)], None).await.unwrap();
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        for retired in [3, 0] {
+            let mut report = Report::default();
+            retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+            assert_eq!((report.versions_apart, report.versions_retired, iceberg::versions(&store).await.unwrap()), (1, retired, vec![4, 7]));
+        }
+        assert_eq!(names(&dir, "data"), ["a.parquet", "b.parquet", "c.parquet", "d.parquet", "e.parquet", "f.parquet"]);
+        let left = iceberg::version_refs(&store, Shape::Otel, 4, true).await.unwrap().unwrap();
+        assert!(!left.partial && ["data/d.parquet", "data/e.parquet"].iter().all(|file| left.objects.keys().any(|path| path.ends_with(file))), "{:?}", left.objects.keys());
+        // The table is read at its newest version, where their rows are not.
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.version, read.rows), (7, 120));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A table kept in a catalog is retired as it was. The catalog says
+    /// which version is the table's, no name is given twice there, and no
+    /// version lies apart: whatever a version says of the time of the one
+    /// it was made from, as another program's may, the old versions go
+    /// with their files, and the look for files no version names is made.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_table_kept_in_a_catalog_is_retired_whatever_its_versions_say_of_their_times() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let catalog = crate::catalog::Catalog::for_tests();
+        let name = crate::catalog::TableName { namespace: "tests".to_string(), table: format!("t_{}", uuid::Uuid::now_v7().simple()) };
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), name.clone());
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+            table.append(&[file(&store, name, 10)], None).await.unwrap();
+        }
+        // An unnamed file from before the table, for the look to find.
+        put(&store, "data/nobodys.parquet").await;
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        // Version 3 is made to say another time than version 4 names for
+        // the one it was made from.
+        let third = names(&dir, "metadata").into_iter().find(|name| name.starts_with("00003-") && name.ends_with(".metadata.json")).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("metadata").join(&third)).unwrap()).unwrap();
+        doc["last-updated-ms"] = (doc["last-updated-ms"].as_i64().unwrap() - 3_600_000).into();
+        std::fs::write(dir.join("metadata").join(&third), doc.to_string()).unwrap();
+
+        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None });
+        run(&store, Shape::Otel, &pass, false, &mut report).await.unwrap();
+        assert_eq!((report.versions_retired, report.versions_apart, report.orphans_not_looked_for, iceberg::versions(&store).await.unwrap()), (4, 0, false, vec![5]));
+        assert!(report.orphans >= 1 && names(&dir, "data") == ["a.parquet", "b.parquet", "c.parquet"], "{report:?}");
+        assert_eq!(names(&dir, "metadata").into_iter().filter(|name| name.ends_with(".metadata.json")).count(), 1);
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.version, read.rows), (5, 30));
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two versions apart at names side by side, right under the table's
+    /// line. One writer that had fallen behind put the first at a freed
+    /// name; another, which had the version that name first held, put the
+    /// second after it. By their times the first would pass for the
+    /// forerunner of the second, and be retired into it with the file it
+    /// alone names. The second says when the version it was made from was
+    /// written, and the first says another time: both are left, with the
+    /// files of both. And no pass looks for files no version names while
+    /// they lie there: that look keeps what the lowest name and the newest
+    /// name, and would take the second one's file for nobody's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_versions_apart_side_by_side_are_both_left_with_their_files() {
+        let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap();
+        let pause = || tokio::time::sleep(Duration::from_millis(20));
+        let at = |version: u64| dir.join(format!("metadata/v{version}.metadata.json"));
+        let opened = || async { Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap() };
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            put(&store, &format!("data/{name}.parquet")).await;
+            put(&store, &format!("index/{name}.puffin")).await;
+        }
+        // One writer has version 2 and another version 3. Both are silent
+        // while the table goes on to 5 and the versions before that leave
+        // the store.
+        table.append(&[file(&store, "a", 10)], None).await.unwrap();
+        let (mut one, second) = (opened().await, std::fs::read(at(2)).unwrap());
+        table.append(&[file(&store, "b", 20)], None).await.unwrap();
+        let (mut other, third) = (opened().await, std::fs::read(at(3)).unwrap());
+        table.append(&[file(&store, "c", 30)], None).await.unwrap();
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        retire(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default()).await.unwrap();
+        assert_eq!(iceberg::versions(&store).await.unwrap(), [5]);
+
+        // Each commits as a writer of 1.0.1 did, the one at 3 and then the
+        // other at 4. Such a writer did not look at the version before:
+        // for these, which do, that version is put back while they commit.
+        std::fs::write(at(2), &second).unwrap();
+        one.append(&[file(&store, "d", 40)], None).await.unwrap();
+        std::fs::remove_file(at(2)).unwrap();
+        let ones = std::fs::read(at(3)).unwrap();
+        pause().await;
+        std::fs::write(at(3), &third).unwrap();
+        other.append(&[file(&store, "e", 50)], None).await.unwrap();
+        std::fs::write(at(3), &ones).unwrap();
+        assert_eq!((one.version(), other.version(), iceberg::versions(&store).await.unwrap()), (3, 4, vec![3, 4, 5]));
+
+        // The table goes on, and its old versions are retired: 5 and 6.
+        // Versions 3 and 4 stay, at this look and at the next, each with
+        // the file of its commit.
+        table.append(&[file(&store, "f", 60)], None).await.unwrap();
+        pause().await;
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause().await;
+        for retired in [2, 0] {
+            let mut report = Report::default();
+            retire(&store, Shape::Otel, Duration::ZERO, false, &mut report).await.unwrap();
+            assert_eq!((report.versions_apart, report.versions_retired, iceberg::versions(&store).await.unwrap()), (2, retired, vec![3, 4, 7]));
+        }
+        // A whole pass that is told to look for files no version names:
+        // it does not, and says so.
+        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None });
+        run(&store, Shape::Otel, &pass, false, &mut report).await.unwrap();
+        assert_eq!((report.versions_apart, report.orphans_not_looked_for, report.orphans), (2, true, 0));
+        assert_eq!(serde_json::to_value(&report).unwrap()["orphans_not_looked_for"], true);
+        assert!(serde_json::to_value(Report::default()).unwrap().get("orphans_not_looked_for").is_none());
+        assert_eq!(names(&dir, "data"), ["a.parquet", "b.parquet", "c.parquet", "d.parquet", "e.parquet", "f.parquet"]);
+        for (version, file) in [(3, "data/d.parquet"), (4, "data/e.parquet")] {
+            let left = iceberg::version_refs(&store, Shape::Otel, version, true).await.unwrap().unwrap();
+            assert!(!left.partial && left.objects.keys().any(|path| path.ends_with(file)), "{version}: {:?}", left.objects.keys());
+        }
+        let read = iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap();
+        assert_eq!((read.version, read.rows), (7, 120));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

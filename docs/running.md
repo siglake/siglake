@@ -280,6 +280,67 @@ so, beyond its own machine and told of no name, holds no request to the
 name it asks under
 ([what a web page is refused](#what-a-web-page-is-refused)).
 
+Where more than one program commits to such a table, every one of them
+is to be of 1.0.2 or later: a compactor beside the server, a second
+server, and the commands `siglake merge`, `pack`, `retention` and
+`upkeep`. Such a table gives each of its versions to one writer by the
+version's name, and upkeep frees the names of the versions it retires
+(`--upkeep-keep-secs`, 32 minutes). A writer of 1.0.0 or 1.0.1 that had
+neither committed to the table nor read it for longer than that, while
+another went on, committed next at a freed name, where nobody reads: the
+rows were acknowledged and are not in the table. A server started in a
+quiet hour beside a compactor and sent nothing for 45 minutes did so.
+From 1.0.2 a writer that has neither committed nor looked for a minute
+finds the table's newest version before it commits, three requests and a
+listing where its own version has gone, and so puts nothing at a freed
+name where versions are kept for a minute and as much more as the
+writers' clocks and upkeep's differ, unless it is held up between that
+look and its put for longer than versions are kept less the minute, or
+the version it holds is itself not of the table's line. And a writer
+looks at the version it began from after each commit, one request more
+that reads that version's metadata. Where upkeep has taken that version
+away, the writer lists the table's versions. Its own stands where it is
+the newest. Where it lies at a freed name, the next name free or holding
+a version made from another, the writer takes it away again and commits
+on the table's newest. And where the next was made from it, or it has
+been retired in its turn, the writer goes on to the newest version and
+looks for its commit there. A server's commit of rows is told by its
+log's entry, which every later version bears until the log's next commit
+writes its own, or a commit of another log takes it out as thirty days
+old (["The name of a log"](#the-name-of-a-log)). Where the newest
+version does not bear it, the commit lay at a freed name, as far as the
+table says. The server does not make it again of the same files, which
+an upkeep may have deleted: it ends, the whole server with every table
+it serves and as at a kill (under `--wal-sync none` what was answered
+and not yet written to the log is lost), with `commit failed: version …
+was put for this commit and is not the table's newest …` in its log.
+Start it again, and it reads its log and commits those rows, once, but
+for an older writer beside. A merge, and the rows of a server started
+with `--no-wal`, are taken for made (the changelog says under 1.0.2 what
+that leaves open): a server without a log is not for a table whose
+versions are kept for less than its commits can be held up. The rule
+holds once every program that commits to the table keeps it. Coming from
+1.0.0 or 1.0.1, move first the program that runs the table's upkeep,
+which is the compactor where there is one, and the writers soon after;
+or, where versions are kept for less than a minute or a writer may be
+cut off from the store for as long as versions are kept, stop them all
+and start them together: the changelog says under 1.0.2 what a writer of
+this release and upkeep of an older one can do between them, and what an
+older writer goes on doing. Two servers must not write under one log's
+name, as two that run over copies of one log directory do: each takes
+the other's entry out of the table. A table kept in a catalog never had
+the fault: the catalog says which version is the table's (["What to
+watch"](#what-to-watch) has the counts).
+
+Every program that commits to such a table must be allowed, in the
+store, to list the table's `metadata/` and to delete there, beside
+reading and writing: a writer that finds itself behind what upkeep has
+retired lists the versions and takes its own away. Where the store
+refuses either, that commit is not made. It is tried again every half
+second and the log says so; the rows stay in the server's log, and the
+server takes more for the table only while it has room, until it is
+allowed. Nothing is lost by it.
+
 ## Sending
 
 One port (4318 by default, `--listen`) takes OTLP over HTTP and over gRPC:
@@ -1804,6 +1865,58 @@ does not take a reader out for one asker's question.
   looks at the table, which come a commit interval apart, and after a
   merge has ended it looks once more. Whoever stops a server to read the
   table it leaves waits for that, not for the last commit.
+- **The versions of a table without a catalog**:
+  `siglake_looks_lost_after_put` counts the commits after which the
+  version they began from was not in the store as it had been, and
+  `siglake_looks_lost_after_walk` the looks for other writers' commits
+  that found the same. `siglake_versions_taken_back` counts the versions
+  a writer took away again, having put them at a name upkeep had freed,
+  and `siglake_versions_listed` the listings of a table's versions made
+  to find its newest. All four stay at nothing while versions are kept
+  for longer than any writer of the table goes without a commit or a
+  look. A writer left silent for longer looks before its next commit,
+  and counts one look after a walk and one listing, with one line in its
+  log (`version … which this handle had, is not in the store as it was:
+  the newest version is found by a listing`); one silent for less than a
+  minute, where versions are kept for less, counts a look after a put, a
+  version taken back and a second listing as well. Counts that rise
+  steadily say a writer is behind the table's upkeep at every commit:
+  one that is stopped and started by turns, or versions kept for too
+  short a time. Where versions are kept for seconds or for no time,
+  looks after a put, looks after a walk and listings rise in ordinary
+  work, each such commit looked for in the table's newest version;
+  `siglake_versions_taken_back` is the one that says a put was made at a
+  freed name (it rises by one as well where a writer found its version
+  gone and none above it, taken by another hand, though nothing was left
+  to take). A server that ends with `commit failed: version … was put
+  for this commit and is not the table's newest …` in its log found a
+  commit of its rows put at a freed name and, as far as the table says,
+  not in the table: start it again, and it commits those rows from its
+  log, but for an older writer beside. Where one ends so more than once,
+  look at how long versions are kept against how long its commits are
+  held up, at the table's time against its writers' clocks, and for an
+  upkeep of 1.0.0 or 1.0.1 beside; and at what may take its log's entry
+  out of the table, a server of 1.0.0 or 1.0.1 beside, a server whose
+  clock runs thirty days ahead, or a second server under its log's name.
+  A version that is not of the table's line, left by a writer that
+  stopped between its put and its look, by one whose commit was believed
+  made, or by one of 1.0.0 or 1.0.1, shows as a gap in the names of
+  `metadata/v*.metadata.json`, or lies right under the table's oldest
+  version and is not the version that one says it was made from.
+  `siglake_upkeep_versions_apart`, among the figures of the program that
+  keeps the table, says how many there were at upkeep's last look
+  (`versions_apart` in what `siglake upkeep` prints): a program that has
+  stopped keeping a table says what it last saw there until it is
+  started again. Upkeep says them in its log at each look, and leaves
+  them, and the files only they name, where they are. From the look at
+  which it counts one, and while one lies in the table, upkeep does not
+  look for files no version names, and says so at each look; a run of
+  them that an older writer is still making right under the table's line
+  is counted once it is older than versions are kept. That is no
+  failure, and `siglake_upkeep_failures` does not rise by it: the gauge
+  is what says that what failed uploads and merges leave behind is not
+  being cleared. "A version apart" under 1.0.2 in the changelog says
+  what the rows in its files are and what there is to do.
 - **What a reader refused for its origin or for the name it asked
   under**: `siglake_query_requests_refused` by why, `origin` or `name`,
   on a reader without tokens, and `name` alone on one with tokens that
@@ -4200,14 +4313,16 @@ the other's entry names is let go of unread.
 
 An entry stays in the table for thirty days after its log's last
 commit. Each commit of a log takes out the entries of all other logs
-that are more than thirty days older than the commit's own time, as
-those of logs that went with their servers. An entry bears the time of
-the server that made it, and a commit's own time is its server's clock,
-or the time of the table's last update and a millisecond more,
-whichever is later. So a clock that runs ahead shortens the thirty
-days, and in a table whose last update stands more than thirty days
-ahead of the servers' clocks every commit takes out every other log's
-entry. A log whose entry is gone can no longer be told which of its
+that are more than thirty days old by its server's clock, as those of
+logs that went with their servers. An entry bears the time of the
+server that made it, so a clock that runs ahead shortens the thirty
+days. (1.0.0 and 1.0.1 went by the commit's own time, which is its
+server's clock, or the time of the table's last update and a
+millisecond more, whichever is later: in a table whose last update
+stood more than thirty days ahead of its servers' clocks,
+every commit of a log took out every other log's entry, and a server
+of either that commits to the table beside still goes so.)
+A log whose entry is gone can no longer be told which of its
 segments were committed: its `log-name` reads, the table has no entry
 under that name, and the next opening of the log reads every file in
 it. Rows that were acknowledged before may then be in the table twice,
