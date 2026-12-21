@@ -123,7 +123,7 @@
   million rows grouped, two of them at once and those planned for 4
   partitions and 32 streams, 8,951 of 9,000 short questions were
   answered, at a median of 0.8 s, where the turns alone answered 6,714
-  at 4.5 s. What it does not
+  at 4.5 s in a run of the same hours. What it does not
   do, a question that becomes long as it runs first of all, is in
   [running.md](docs/running.md#holding-long-questions-apart).
 - **A workspace can be held to so many questions at once.** A reader
@@ -401,15 +401,15 @@
   is set to have it, and a question that asks alone is read as it was.
   On a reader of 16 processors and 62 GiB with ten short
   questions a second: beside one search of long text 702 of 800 were
-  answered, at a median of 6.4 s, and all 800 are, at 0.45 s; beside two,
-  347 at 13.1 s and 800 at 0.47 s; on a reader held to 8 GiB, 52 and 800;
+  answered, at a median of 6.4 s, and all 800 are, at 0.42 s; beside two,
+  347 at 13.1 s and 800 at 0.45 s; on a reader held to 8 GiB, 52 and 800;
   beside a question answered through an index, nine in ten were answered
-  within 12.4 s and are within 0.78 s. The search takes as long as it did
-  (95.5 s alone against 95.9; beside the short questions 102 s against
+  within 12.4 s and are within 0.72 s. The search takes as long as it did
+  (96.0 s alone against 95.9; beside the short questions 101 s against
   108). A reader asked for more than it can do holds more, because more
   of its questions get further: under a mix made to break it it answered
-  6,714 of 9,000 short questions against 2,274 (5,664 within ten seconds
-  against 120), and held 53.6 GiB at the most against 46.3. What is
+  6,539 of 9,000 short questions against 2,274 (5,612 within ten seconds
+  against 120), and held 53.5 GiB at the most against 46.3. What is
   promised of a turn, in row groups of
   other questions and in time, what is not, and what to watch are in
   [running.md](docs/running.md#long-questions-beside-short-ones).

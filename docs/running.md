@@ -1130,14 +1130,14 @@ each by one asker unless said:
 
 | beside the short questions | through 1.0.1 | with the turns |
 |---|---|---|
-| nothing | 800 answered, at a median of 0.19 s | 800, at 0.24 s |
-| a search of long text (117 GB read of the store, 97 s alone) | 702, at 6.4 s | 800, at 0.45 s |
-| two such searches | 347, at 13.1 s | 800, at 0.47 s |
+| nothing | 800 answered, at a median of 0.19 s | 800, at 0.18 s |
+| a search of long text (117 GB read of the store, 97 s alone) | 702, at 6.4 s | 800, at 0.42 s |
+| two such searches | 347, at 13.1 s | 800, at 0.45 s |
 | four such searches | 165, at 27.2 s | 800, at 0.48 s |
-| one such search on a reader held to 8 GiB | 52, at 61 s | 800, at 0.25 s |
-| a question answered through an index while its plan is made | 800, nine in ten within 12.4 s | 800, nine in ten within 0.78 s |
-| one metric's points of ten billion (40 GB read, 32 s alone) | 800, at 0.44 s | 800, at 0.41 s |
-| a mix made to break the reader, for fifteen minutes (9,000 short questions) | 2,274 answered, at 21.8 s | 6,714, at 4.5 s |
+| one such search on a reader held to 8 GiB | 52, at 61 s | 800, at 0.19 s |
+| a question answered through an index while its plan is made | 800, nine in ten within 12.4 s | 800, nine in ten within 0.72 s |
+| one metric's points of ten billion (40 GB read, 32 s alone) | 800, at 0.44 s | 800, at 0.31 s |
+| a mix made to break the reader, for fifteen minutes (9,000 short questions) | 2,274 answered, at 21.8 s | 6,539, at 3.9 s |
 
 The mix is the same stream beside six askers of long questions and more
 that arrive two and eight together: searches whose askers leave before
@@ -1146,30 +1146,38 @@ billion rows that is refused for memory again and again, and the metric
 and the index question in turn. It asks more than the reader can do.
 Its short questions are those of the fifteen minutes it asks, and not of
 the minutes after in which the long questions under way end. Within ten
-seconds 120 of the 9,000 were answered through 1.0.1, and 5,664 with the
-turns; within thirty seconds 1,907, and 6,683.
+seconds 120 of the 9,000 were answered through 1.0.1, and 5,612 with the
+turns; within thirty seconds 1,907, and 6,468.
 
-Each row is one run, the two columns on one day and the same machines,
+Each row is one run, both columns on the same machines within a day,
 the right-hand one of this reader with nothing set. Runs of the mix
-differ: three of the turns on earlier builds answered 5,865, 6,001 and
-6,168. One of the eight kinds, a service's latest spans, is slower in
-this reader than through 1.0.1 whatever is beside it: 0.42 s against
-0.14 s with nothing beside it. It is not of the turns, which on 1.0.1's
-reader answered that kind at 0.15 s: it came with a change of 1.0.2 to
-how a table's latest rows are read, and it is in every figure of the
-right-hand column. The seven other kinds, with nothing beside them,
-were answered at a median of 0.21 s against 0.24 s.
+differ: four of the turns on earlier builds answered 5,865, 6,001,
+6,168 and 6,714.
+
+Three of the eight kinds are asked of the table the searches read, the
+spans', and beside the searches they are slowed more than the five
+asked of the other tables. A service's latest spans were answered at a
+median of 0.14 s with nothing beside them, as through 1.0.1, and at
+0.60, 0.68 and 0.84 s beside one, two and four searches; model calls by
+model over an hour at 0.16 s, and at 0.68, 0.71 and 1.08 s; the spans of
+one run at 0.08 s, and at 0.25, 0.27 and 0.41 s. That is three to seven
+times what they took alone, where the five other kinds took 1.1 to 1.4
+times. What a service's latest spans wait for was looked at: its reads
+wait at that table's pace, where a read of each question goes in turn
+whatever its size, and a search's reads are some 59 MiB each where its
+own are three dozen of some 2 MiB in all.
 
 What the turns cost, on the same machines:
 
-- A long question takes as long as it did. The search alone took 95.5 s
+- A long question takes as long as it did. The search alone took 96.0 s
   against 95.9 and 96.2 s in two runs. Beside the short questions it took
-  102 s against 108 s, and two at once 196 s each against 201 and 204 s.
+  101 s against 108 s, and two at once 198 s each against 201 and 204 s.
 - A reader that is asked for more than it can do holds more, because more
   of its questions get further. Under the mix the most the reader held
-  was 53.6 GiB against 46.3 GiB, of 62 (52.4 to 54.4 GiB in the three
+  was 53.5 GiB against 46.3 GiB, of 62 (52.4 to 54.4 GiB in the four
   earlier runs). With the short questions alone it holds what it did
-  (4.4 GiB), and beside one search no more (20.0 GiB against 23.0).
+  (4.3 GiB against 4.4), and beside one search no more (20.0 GiB against
+  23.0).
 - Where one question asks alone nothing is added but a count: its row
   groups take their room without the line, as they did.
 
@@ -1177,8 +1185,8 @@ What the turns cost, on the same machines:
 
 - They make no room. A reader whose room is full of what long questions
   read answers the short ones sooner and no more questions in all: under
-  the mix above it still tells nearly a quarter of the short ones to
-  come back (503, `busy`).
+  the mix above it still tells a quarter of the short ones to come
+  back (503, `busy`).
 - They do not order the processors. Beside questions that group or sort
   billions of rows a short question is slower by what the processors are
   short of, as before.
@@ -1202,11 +1210,11 @@ What the turns cost, on the same machines:
   file's footer that two questions need is read once, by the question
   that asked first and in that question's turn: the other waits for that
   read, behind whatever the first has waiting at the pace. In fifteen
-  minutes of the mix above the reader read some 590 footers among more
+  minutes of the mix above the reader read some 600 footers among more
   than a million reads of the store.
 - The reads that wait at a pace are given their times by one task. On a
   reader whose threads are all busy that task runs late, and the pace
-  stands unused until it runs: 545 seconds, summed over the three
+  stands unused until it runs: 440 seconds, summed over the three
   tables, in the mix above. `pace_late_us` at `/stats` counts that time.
   Having a read that comes give the waiting reads their times was
   measured against it with the turns on 1.0.1's reader, twice each in
@@ -1280,13 +1288,13 @@ the same machines, with `--long-mib 1024 --long-rows 20000000
 --long-questions 2 --long-partitions 4 --long-scan-partitions 32`: 8,951
 of the 9,000 short questions were answered, at a median of 0.8 s and
 8,876 of them within ten seconds, where the same reader without these
-answered 6,714 at 4.5 s. Thirteen of the short questions were told to
-come back as long: model calls by model over an hour, a plan that may
-read just over the gigabyte at some hours. The long questions were asked
-848 times: 672 were told to come back and 21 were answered, where 11 of
-462 were without; the metric and the index question, asked in turn, were
-answered 14 times of 29, where 3 of 12. The reader held 43.4 GiB at the
-most against 53.6.
+answered 6,714 at 4.5 s in a run of the same hours. Thirteen of the
+short questions were told to come back as long: model calls by model
+over an hour, a plan that may read just over the gigabyte at some hours.
+The long questions were asked 848 times: 672 were told to come back and
+21 were answered, where 11 of 462 were without; the metric and the index
+question, asked in turn, were answered 14 times of 29, where 3 of 12.
+The reader held 43.4 GiB at the most against 53.6.
 
 What this does not do:
 
