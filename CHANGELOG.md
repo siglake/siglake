@@ -62,10 +62,12 @@
   whole of it.
 - **A reader can hold its long questions apart.** Off unless set. With
   `--long-mib` or `--long-rows` a question is long by what its plan may
-  read, and with `--long-questions` the reader answers so many of those
-  at once: one more waits two seconds for a place, holding no other
-  question's, and is then answered 503, kind `long`, with a `Retry-After`
-  of 3 to 8 seconds. `--long-partitions` and `--long-scan-partitions`
+  read, or as it runs once it has read more than `--long-mib` or run
+  longer than `--long-after-s`, and with `--long-questions` the reader
+  answers so many of those long by their plans at once: one more waits
+  two seconds for a place, holding no other question's, and is then
+  answered 503, kind `long`, with a `Retry-After` of 3 to 8 seconds.
+  `--long-partitions` and `--long-scan-partitions`
   plan them for fewer partitions and streams. Under the mix made to
   break the reader, with a question long past 1 GiB planned or 20
   million rows grouped, two of them at once and those planned for 4

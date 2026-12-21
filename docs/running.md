@@ -529,7 +529,7 @@ and has sent; `siglake_refused_limit` is all of them.
 
 ### What a workspace may ask at once
 
-A reader given the same file (`siglake-query serve --limits <file>`, or
+A reader given the same file (`siglake query --limits <file>`, or
 `SIGLAKE_LIMITS`) takes one thing of it, `questions_at_once`: the most
 questions reading a workspace's tables that the reader answers at once.
 

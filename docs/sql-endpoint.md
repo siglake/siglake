@@ -963,7 +963,10 @@ well, and is not counted here.
 ## Not there yet
 
 - A workspace a request's unqualified table names are read in.
-- Limits a token or a workspace: every question takes from the same reader.
+- Limits for a token, and for a workspace any but how many questions it
+  may ask at once
+  ([what a workspace may ask at once](running.md#what-a-workspace-may-ask-at-once)):
+  what one question may read or take is the reader's, the same for all.
 - A most for one question's memory, apart from all of them together.
 - A number for a metric's series. A series is a metric's name with every
   attribute of its resource and of its point, and a question that counts
