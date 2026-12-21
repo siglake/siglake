@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""end_to_end.py [--keep] [<part> ...]: the programs as they are run, on this machine alone.
+
+A server and a reader are started from the programs you built, on a table that is a directory under a
+temporary one, at ports the system gives. Log records are sent as OTLP/HTTP, and the table is asked
+through the reader. Every answer is set beside one worked out here, from the records as
+they were sent, by nothing of siglake's. Nothing is asked of a network or a cloud.
+
+    cargo build --release --locked && (cd query && cargo build --release --locked)
+    cp query/target/release/siglake-query target/release/
+    scripts/end_to_end.py
+
+The program is SIGLAKE_BIN, or target/release/siglake of this tree, with the reader's program
+(siglake-query) beside it. With no part named every part is run, each in a directory and with programs of
+its own:
+
+    taken     records sent to a server on its defaults are asked within seconds through a reader that was
+              started before any was sent: the server gives a segment to its workers when it is a second
+              old, and the reader looks for the table's new versions
+    killed    a server killed (SIGKILL) with acknowledged records that are in its log and in no file reads
+              the log back when it starts again: every record once. The same requests sent again are
+              answered as taken and are in the table once still
+    amid      a server stopped after it committed records and before it let their part of its log go:
+              the server that starts on that log does not write them again, and knows their requests
+    told      a server told to end (SIGTERM) writes out what its log holds before it ends: every record is
+              in the table with no server running, and a server started again adds nothing and knows the
+              requests the first took
+    held      a second server started on the same log ends at once and says who holds it; the first goes on
+
+Prints a line for each thing it holds to, "ok" or "WRONG" with what it saw, and ends with status 1 if
+anything was wrong. --keep leaves the directories (the programs' own output is in them) and says where.
+"""
+import hashlib, json, os, pathlib, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent.parent
+SIGLAKE = os.environ.get("SIGLAKE_BIN", str(HERE / "target/release/siglake"))
+# How long anything is waited for before it is called wrong: it takes a second or two.
+WAIT = 30.0
+# A server that writes and commits within half a second of each, and a reader that looks for a table's new
+# version five times a second: the defaults are for load, and are seconds each. A segment is handed to the
+# workers when it is a second old, which is the server's own default.
+SOON = ["--max-batch-age-secs", "0.5", "--commit-interval-secs", "0.5"]
+# A server whose segment is not handed on for its age or its size: what it takes stays in its log.
+NEVER = [*SOON, "--max-segment-age-secs", "3600"]
+# What a request that is taken is answered, and what one is that was taken before (docs/otlp-endpoint.md).
+TAKEN = (200, "{}")
+BEFORE = "this request was taken before and is not taken again"
+
+wrong, running, kept = [], [], []
+
+
+def expect(what, ok, got=None):
+    if not ok:
+        wrong.append(what)
+    print(("ok     " if ok else "WRONG  ") + what + ("" if ok else f": {json.dumps(got, default=str)[:1500]}"), flush=True)
+    return ok
+
+
+# ------------------------------------------------------------------ the records, and what they answer
+
+SERVICES = ["cart", "checkout", "search", "ledger", "mail", "gateway"]
+SEVERITIES = [(5, "DEBUG"), (9, "INFO"), (13, "WARN"), (17, "ERROR")]
+SUBJECTS = ["connection", "payment", "session", "index", "queue", "ledger"]
+EVENTS = ["refused", "accepted", "expired", "rebuilt", "drained", "balanced"]
+# Text of other scripts than ASCII, which a table is to give back byte for byte.
+OTHER = ["größe überschritten", "東京 支払い 完了", "заказ отменён", "naïve café"]
+
+
+def records(first, count, base_ns):
+    """`count` log records from number `first`: each a dict of what was sent and what is asked."""
+    out = []
+    for n in range(first, first + count):
+        subject, event = SUBJECTS[n % len(SUBJECTS)], EVENTS[(n // len(SUBJECTS)) % len(EVENTS)]
+        body = f"{subject} {event} for order {n:05d}"
+        if n % 97 == 0:
+            body += " " + OTHER[(n // 97) % len(OTHER)]
+        number, text = SEVERITIES[(n * 7 + n // 5) % len(SEVERITIES)]
+        out.append({
+            "id": f"r{n:05d}", "n": n, "service": SERVICES[(n * 5 + n // 11) % len(SERVICES)], "body": body, "severity": number, "severity_text": text,
+            "kind": f"k{n % 5}", "at": base_ns + n * 1_000_000, "trace": hashlib.md5(f"trace {n // 7}".encode()).hexdigest(),
+            "span": hashlib.md5(f"span {n}".encode()).hexdigest()[:16],
+        })
+    return out
+
+
+def request(some):
+    """One OTLP/HTTP request, as JSON, of `some` records: a resource for each service among them."""
+    by_service = {}
+    for r in some:
+        by_service.setdefault(r["service"], []).append({
+            "timeUnixNano": str(r["at"]), "severityNumber": r["severity"], "severityText": r["severity_text"], "body": {"stringValue": r["body"]},
+            "traceId": r["trace"], "spanId": r["span"],
+            "attributes": [{"key": "id", "value": {"stringValue": r["id"]}}, {"key": "kind", "value": {"stringValue": r["kind"]}}, {"key": "n", "value": {"intValue": str(r["n"])}}],
+        })
+    resources = [{"resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]}, "scopeLogs": [{"logRecords": rows}]} for service, rows in by_service.items()]
+    return json.dumps({"resourceLogs": resources}).encode()
+
+
+def requests(some, each=50):
+    return [request(some[at:at + each]) for at in range(0, len(some), each)]
+
+
+def words(r):
+    return r["body"].split()
+
+
+def questions(some):
+    """Questions of the table, each with the answer the records `some` give: the answer's rows as lists of
+    their values, in the order the question gives them."""
+    count = lambda holds: [[sum(1 for r in some if holds(r))]]
+    traces = sorted({r["trace"] for r in some})
+    asked = [traces[0], traces[len(traces) // 2], traces[-1]] if traces else []
+    times = sorted(r["at"] for r in some)
+    since, until = (times[len(times) // 4], times[3 * len(times) // 4]) if times else (0, 0)
+    by_service = {}
+    for r in some:
+        by_service[r["service"]] = by_service.get(r["service"], 0) + 1
+    out = [
+        ("select count(*) from logs", count(lambda r: True)),
+        ("select count(distinct log_attributes['id']) from logs", count(lambda r: True)),
+        ("select service_name, count(*) from logs group by service_name order by service_name", [[service, n] for service, n in sorted(by_service.items())]),
+        ("select count(*) from logs where severity_number >= 17", count(lambda r: r["severity"] >= 17)),
+        ("select count(*) from logs where severity_text = 'WARN' and service_name = 'ledger'", count(lambda r: r["severity_text"] == "WARN" and r["service"] == "ledger")),
+        ("select count(*) from logs where word_terms(body, 'refused connection')", count(lambda r: "refused" in words(r) and "connection" in words(r))),
+        ("select count(*) from logs where word_phrase(body, 'session expired')", count(lambda r: words(r)[:2] == ["session", "expired"])),
+        ("select count(*) from logs where word_any(body, 'drained rebuilt')", count(lambda r: "drained" in words(r) or "rebuilt" in words(r))),
+        ("select count(*) from logs where log_attributes['kind'] = 'k3'", count(lambda r: r["kind"] == "k3")),
+        ("select sum(log_attributes_int['n']) from logs", [[sum(r["n"] for r in some) if some else None]]),
+        (f"select count(*) from logs where timestamp_ns >= {since} and timestamp_ns < {until}", count(lambda r: since <= r["at"] < until)),
+        ("select min(timestamp_ns), max(timestamp_ns) from logs", [[times[0], times[-1]] if times else [None, None]]),
+        (f"select count(*) from logs where trace_id = X'{'ee' * 16}'", [[0]]),
+    ]
+    for trace in asked:
+        out.append((f"select log_attributes['id'], span_id from logs where trace_id = X'{trace}' order by 1", [[r["id"], r["span"]] for r in sorted(some, key=lambda r: r["id"]) if r["trace"] == trace]))
+    # A record by its own number, whole: what was sent is what is there, the text of other scripts too.
+    for r in [r for r in some if r["n"] % 97 == 0][:4] + some[-1:]:
+        out.append((f"select body, service_name, severity_number, severity_text, timestamp_ns, trace_id, log_attributes['kind'] from logs where log_attributes['id'] = '{r['id']}'",
+                    [[r["body"], r["service"], r["severity"], r["severity_text"], r["at"], r["trace"], r["kind"]]]))
+    return out
+
+
+# ------------------------------------------------------------------ the programs
+
+def http(method, at, path, body=None, headers=None, timeout=30):
+    asked = urllib.request.Request(f"http://{at}{path}", data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(asked, timeout=timeout) as reply:
+            return reply.status, reply.read().decode(errors="replace")
+    except urllib.error.HTTPError as err:
+        return err.code, err.read().decode(errors="replace")
+    except (urllib.error.URLError, OSError) as err:
+        return 0, str(err)
+
+
+def a_port():
+    """A port nothing listens at: the server says the address it was given, not the one it has."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+class Program:
+    """One of the programs, started: what it says goes to a file of its own in the part's directory."""
+
+    at = None
+
+    def __init__(self, where, name, arguments):
+        self.said = where / f"{name}.said"
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("SIGLAKE_")}
+        self.process = subprocess.Popen([SIGLAKE, *arguments], stdin=subprocess.DEVNULL, stdout=open(self.said, "w"), stderr=subprocess.STDOUT, env=environment)
+        running.append(self)
+
+    def says(self):
+        return self.said.read_text(errors="replace")
+
+    def answers(self):
+        """Wait until it answers at its address, which it does once it has started: not, if it ended."""
+        return bool(until(lambda: http("GET", self.at, "/healthz", timeout=2)[0] == 200 or self.process.poll() is not None)) and self.process.poll() is None
+
+    def stats(self):
+        """Its counts, as it gives them at /stats; none when it gives none."""
+        status, text = http("GET", self.at, "/stats", timeout=5)
+        try:
+            return json.loads(text) if status == 200 else {}
+        except ValueError:
+            return {}
+
+    def end(self, how=signal.SIGTERM, within=WAIT):
+        """Send it the signal and wait: its exit status, or None if it did not end in time (it is killed then)."""
+        if self.process.poll() is None:
+            self.process.send_signal(how)
+        try:
+            return self.process.wait(timeout=within)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+            return None
+        finally:
+            if self in running:
+                running.remove(self)
+
+
+def until(holds, within=WAIT, every=0.1):
+    """Ask `holds` until it answers something true, which is given; what it last answered, when the time is over."""
+    ends = time.monotonic() + within
+    while True:
+        got = holds()
+        if got or time.monotonic() >= ends:
+            return got
+        time.sleep(every)
+
+
+class Server(Program):
+    """A server of one table, a directory of the part's."""
+
+    def __init__(self, where, name, pace=SOON):
+        self.at = f"127.0.0.1:{a_port()}"
+        super().__init__(where, name, ["ingest", "--listen", self.at, "--sink", f"file://{where / 'logs'}", "--wal-dir", str(where / "wal"), "--ingest-threads", "2", "--workers", "2", *pace])
+
+    def send(self, bodies):
+        """Send each request: the answers that were not that of a request taken (200 and {}), which is none
+        when all were."""
+        answers = [http("POST", self.at, "/v1/logs", body, {"content-type": "application/json"}) for body in bodies]
+        return [answer for answer in answers if answer != TAKEN]
+
+
+class Reader(Program):
+    """A reader of the part's one table, as `logs`."""
+
+    def __init__(self, where, name):
+        super().__init__(where, name, ["query", "--table", f"logs=file://{where / 'logs'}", "--listen", "127.0.0.1:0", "--follow-ms", "200"])
+
+    def answers(self):
+        """Wait until it says where it listens and that it is ready."""
+        def listening():
+            for line in self.says().splitlines():
+                if line.startswith("siglake-query listening on "):
+                    return line.rsplit(" ", 1)[1]
+            return None
+        self.at = until(lambda: listening() or self.process.poll() is not None)
+        if not isinstance(self.at, str):
+            return False
+        return bool(until(lambda: http("GET", self.at, "/readyz", timeout=2)[0] == 200))
+
+    def ask(self, query):
+        """The rows of the answer as lists of their values, or what was said in place of an answer."""
+        status, text = http("POST", self.at, "/api/v1/sql", json.dumps({"query": query}).encode(), {"content-type": "application/json"})
+        try:
+            reply = json.loads(text)
+        except ValueError:
+            return {"status": status, "text": text[:300]}
+        if status != 200 or reply.get("truncated") is not False:
+            return {"status": status, "reply": {key: value for key, value in reply.items() if key != "stats"}}
+        return [[row.get(column) for column in reply["columns"]] for row in reply["rows"]]
+
+    def rows(self):
+        """How many rows the table holds, or what was said in place of that."""
+        got = self.ask("select count(*) from logs")
+        return got[0][0] if isinstance(got, list) and len(got) == 1 else got
+
+    def holds(self, rows):
+        """Wait until the table holds `rows` rows: whether it came to, and it is said if it did not."""
+        seen = []
+        def looks():
+            seen[:] = [self.rows()]
+            return seen[0] == rows
+        if until(looks):
+            return True
+        print(f"       the table holds {seen[0]} rows, not {rows}", flush=True)
+        return False
+
+    def answers_as(self, some):
+        """Every question whose answer is not what the records `some` give, with both."""
+        return [{"asked": query, "answered": got, "the records say": said} for query, said in questions(some) for got in [self.ask(query)] if got != said]
+
+
+def directory(part):
+    where = pathlib.Path(tempfile.mkdtemp(prefix=f"siglake-end-to-end-{part}-"))
+    kept.append(where)
+    return where
+
+
+def base():
+    """A time ten minutes ago, to the second: the records' times are from there, a millisecond apart. Not
+    in a day's last minute: a part's records are all of one day, and none of them comes late to its day."""
+    at = int(time.time()) - 600
+    return (at - 120 if at % 86_400 >= 86_340 else at) * 1_000_000_000
+
+
+# ------------------------------------------------------------------ the parts
+
+def known(sent, bodies):
+    """Whether each of `bodies` was answered 200 and as a request taken before."""
+    return len(sent) == len(bodies) and all(status == 200 and BEFORE in text for status, text in sent)
+
+
+def taken(where):
+    some = records(0, 2_000, base())
+    reader, server = Reader(where, "reader"), Server(where, "server")
+    if not expect("taken: a server and a reader started beside it answer", server.answers() and reader.answers(), [server.says()[-600:], reader.says()[-600:]]):
+        return
+    expect("taken: a table with nothing in it yet holds no rows", reader.rows() == 0, reader.rows())
+    first, later = some[:1_200], some[1_200:]
+    sent = server.send(requests(first))
+    expect("taken: every request is answered 200 and {}", sent == [], sent[:2])
+    expect("taken: the records can be asked with nothing more sent, by a reader started before them", reader.holds(len(first)), server.stats().get("rows_committed"))
+    expect("taken: every answer is the one the records give", reader.answers_as(first) == [], reader.answers_as(first)[:3])
+    # More, to a table that has files and a reader that has read them.
+    sent = server.send(requests(later))
+    expect("taken: more requests are taken", sent == [], sent[:2])
+    expect("taken: and are asked through the same reader", reader.holds(len(some)))
+    expect("taken: every answer is the one all the records give", reader.answers_as(some) == [], reader.answers_as(some)[:3])
+    expect("taken: the server and the reader end in order when told to", (server.end(), reader.end()) == (0, 0), [server.says()[-400:], reader.says()[-400:]])
+
+
+def killed(where):
+    some = records(0, 1_000, base())
+    bodies = requests(some)
+    server = Server(where, "server", NEVER)
+    if not expect("killed: a server that hands nothing on for its age answers", server.answers(), server.says()[-600:]):
+        return
+    sent = server.send(bodies)
+    expect("killed: every request is acknowledged", sent == [], sent[:2])
+    time.sleep(1.5)
+    stats = server.stats()
+    expect("killed: the records are in the log and in no file", stats.get("rows_committed") == 0 and stats.get("files_committed") == 0, {key: stats.get(key) for key in ("rows_committed", "files_committed")})
+    server.end(signal.SIGKILL)
+    again, reader = Server(where, "server-again"), Reader(where, "reader")
+    if not expect("killed: a server started again on the same log, and a reader, answer", again.answers() and reader.answers(), [again.says()[-600:], reader.says()[-600:]]):
+        return
+    expect("killed: every acknowledged record is in the table", reader.holds(len(some)), again.says()[-600:])
+    expect("killed: once each, and whole: every answer is the one the records give", reader.answers_as(some) == [], reader.answers_as(some)[:3])
+    # A sender that had no answer sends again: the server knows what it took before it was killed.
+    sent = again.send(bodies)
+    expect("killed: the same requests sent again are each answered 200, as taken before", known(sent, bodies), sent[:2])
+    more = records(1_000, 200, base())
+    sent = again.send(requests(more))
+    expect("killed: records not sent before are taken as new", sent == [] and reader.holds(1_200), sent[:2])
+    expect("killed: and the first are in the table once still", reader.answers_as(some + more) == [], reader.answers_as(some + more)[:3])
+    again.end(), reader.end()
+
+
+def amid(where):
+    some = records(0, 1_000, base())
+    bodies = requests(some)
+    server = Server(where, "server", NEVER)
+    if not expect("amid: a server that hands nothing on for its age answers", server.answers(), server.says()[-600:]):
+        return
+    sent = server.send(bodies)
+    time.sleep(1.0)
+    expect("amid: every request is acknowledged, and the records are in the log and in no file", sent == [] and server.stats().get("rows_committed") == 0, [sent[:2], server.stats().get("rows_committed")])
+    # The log as it is before the commit. A server stopped just after the commit, by a kill or by its
+    # machine, leaves the table with the records and the log as it is here.
+    shutil.copytree(where / "wal", where / "wal-before")
+    expect("amid: told to end, the server commits what its log holds", server.end() == 0, server.says()[-600:])
+    shutil.rmtree(where / "wal")
+    (where / "wal-before").rename(where / "wal")
+    again, reader = Server(where, "server-again"), Reader(where, "reader")
+    if not expect("amid: a server started on the log as it was before the commit, and a reader, answer", again.answers() and reader.answers(), [again.says()[-600:], reader.says()[-600:]]):
+        return
+    expect("amid: it says that the log's segments were committed, and does not read them back", "were committed before the server stopped: not replayed" in again.says(), again.says()[-800:])
+    more = records(1_000, 200, base())
+    sent = again.send(requests(more))
+    # The new records are in the table after anything the start would have written again.
+    expect("amid: records not sent before are taken as new", sent == [] and reader.holds(1_200), sent[:2])
+    expect("amid: and the first are in the table once: every answer is the one the records give", reader.answers_as(some + more) == [], reader.answers_as(some + more)[:3])
+    sent = again.send(bodies)
+    expect("amid: the first requests sent again are each answered 200, as taken before", known(sent, bodies), sent[:2])
+    time.sleep(3.0)
+    expect("amid: and are in the table once still", reader.answers_as(some + more) == [], reader.answers_as(some + more)[:3])
+    again.end(), reader.end()
+
+
+def told(where):
+    some = records(0, 1_000, base())
+    bodies = requests(some)
+    server = Server(where, "server", NEVER)
+    if not expect("told: a server that hands nothing on for its age answers", server.answers(), server.says()[-600:]):
+        return
+    sent = server.send(bodies)
+    expect("told: every request is acknowledged", sent == [], sent[:2])
+    time.sleep(1.0)
+    expect("told: the records are in the log and in no file", server.stats().get("rows_committed") == 0, server.stats().get("rows_committed"))
+    expect("told: told to end, the server ends in order", server.end(signal.SIGTERM) == 0, server.says()[-800:])
+    reader = Reader(where, "reader")
+    if not expect("told: a reader answers, with no server running", reader.answers(), reader.says()[-600:]):
+        return
+    expect("told: every record was written out before the server ended", reader.rows() == len(some), reader.rows())
+    expect("told: every answer is the one the records give", reader.answers_as(some) == [], reader.answers_as(some)[:3])
+    again = Server(where, "server-again")
+    expect("told: a server started again answers", again.answers(), again.says()[-600:])
+    sent = again.send(bodies)
+    expect("told: the same requests sent to it are each answered 200, as taken before", known(sent, bodies), sent[:2])
+    time.sleep(3.0)
+    expect("told: nothing is added: every answer is the one the records give still", reader.answers_as(some) == [], reader.answers_as(some)[:3])
+    again.end(), reader.end()
+
+
+def held(where):
+    server = Server(where, "server")
+    if not expect("held: a server answers", server.answers(), server.says()[-600:]):
+        return
+    second = Server(where, "second")
+    status = until(lambda: second.process.poll(), within=10)
+    expect("held: a second server on the same log ends at once, and not in order", status not in (None, 0), [status, second.says()[-600:]])
+    expect("held: and says that the log is held, in which directory and by which process", str(where / "wal") in second.says() and str(server.process.pid) in second.says(), second.says()[-600:])
+    some = records(0, 100, base())
+    reader = Reader(where, "reader")
+    sent = server.send(requests(some))
+    expect("held: the first server goes on taking, and its records are asked", sent == [] and reader.answers() and reader.holds(100) and reader.answers_as(some) == [], [sent[:2], server.says()[-400:], reader.says()[-400:]])
+    second.end(), server.end(), reader.end()
+
+
+PARTS = {"taken": taken, "killed": killed, "amid": amid, "told": told, "held": held}
+
+
+def main():
+    arguments = sys.argv[1:]
+    keep = "--keep" in arguments
+    asked = [a for a in arguments if a != "--keep"] or list(PARTS)
+    for part in asked:
+        if part not in PARTS:
+            sys.exit(f"end_to_end: no part {part}: the parts are {', '.join(PARTS)}")
+    for program in (SIGLAKE, str(pathlib.Path(SIGLAKE).parent / "siglake-query")):
+        if not os.access(program, os.X_OK):
+            sys.exit(f"end_to_end: {program} is not there: build both programs and put the reader's beside the other (see the top of this file), or name the program in SIGLAKE_BIN")
+    began = time.monotonic()
+    try:
+        for part in asked:
+            since = time.monotonic()
+            try:
+                PARTS[part](directory(part))
+            except Exception as err:  # a part that could not go on is wrong, and the others are still tried
+                expect(f"{part}: went through", False, repr(err))
+            finally:
+                for program in list(running):
+                    program.end(signal.SIGKILL, within=10)
+            print(f"       {part}: {time.monotonic() - since:.1f} s", flush=True)
+    finally:
+        for where in kept:
+            if keep or wrong:
+                print(f"       kept: {where}", flush=True)
+            else:
+                shutil.rmtree(where, ignore_errors=True)
+    print(f"{len(wrong)} wrong, {time.monotonic() - began:.1f} s" if wrong else f"all as it should be, {time.monotonic() - began:.1f} s", flush=True)
+    return 1 if wrong else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
