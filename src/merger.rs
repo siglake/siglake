@@ -31,7 +31,7 @@ use tokio::sync::Semaphore;
 
 use crate::batch::Shape;
 use crate::iceberg::{DataFile, LiveFile, ManifestRef, Table};
-use crate::merge::{late_rows_a_day, left_writers, merge_files, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, Policy, Task, Waiting};
+use crate::merge::{late_rows_a_day, left_writers, merge_files, newest_ns, of_writer, plan_but, settled, Commit, MergeSource, Merged, PastPositions, Policy, Task, Waiting};
 use crate::metrics::Metrics;
 use crate::sink::{Store, StoredFile};
 
@@ -109,8 +109,10 @@ pub(crate) struct Merger {
     /// What this merger last said of how it stands, in the figures that the
     /// mergers of a server's tables make up together: bytes held, writers
     /// left, old rows waiting, merges and old merges under way, their rows,
-    /// and the merges that wait after a failure.
-    said: [crate::metrics::Part; 7],
+    /// the merges that wait after a failure, and whether this table's
+    /// merges are held to fewer bytes for one word's positions, with the
+    /// bytes ([`Merger::hold`]).
+    said: [crate::metrics::Part; 9],
     /// The bytes of committed files and of their indexes, by the files'
     /// locations, and the order they came in.
     kept: HashMap<String, (Bytes, Option<Bytes>)>,
@@ -148,6 +150,10 @@ pub(crate) struct Merger {
     /// failed in all, which is what tells one of them from another here.
     after: HashMap<String, Failed>,
     failed: u64,
+    /// The stored bytes the sources of one merged file of this table may
+    /// come to since a merge of it was refused for one word's positions
+    /// ([`Merger::hold`]); zero where none was.
+    bound_for_positions: u64,
     /// What the log was told of each failure, for the tests.
     #[cfg(test)]
     pub(crate) told: Vec<String>,
@@ -363,7 +369,7 @@ impl Merger {
         // Until it has looked twice the server takes every processor for
         // busy: a merge of old files more begins once it has seen otherwise.
         let cores = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
+        Merger { cfg, store, shape, column_stats, metrics, writer, keeps: false, stops: false, changed: false, scope: Scope::Own, rows_under_way: 0, said: Default::default(), kept: HashMap::new(), order: VecDeque::new(), held: 0, busy: HashSet::new(), under_way: 0, old_under_way: 0, old_slot, cores, busy_cores: cores, looked: (Instant::now(), cpu_used()), old_need: 0, old_budget: crate::metrics::memory_bytes() / 4, old_need_all: Arc::new(AtomicU64::new(0)), need_said: Default::default(), slots, done_tx, done_rx, after: HashMap::new(), failed: 0, bound_for_positions: 0, #[cfg(test)] told: Vec::new(), leaving: tokio::sync::watch::channel(false).0, stopping: tokio::sync::watch::channel(false).0 }
     }
 
     /// Take the places for merged files being built, and for merges of old
@@ -539,6 +545,55 @@ impl Merger {
                 self.after.insert(path.clone(), failed.clone());
             }
         }
+    }
+
+    /// Whether `err` is a merge's refusal for what one word's positions
+    /// would come to in its file ([`PastPositions`]) that is answered here,
+    /// and is then no failure: the merges of this table are held to fewer
+    /// stored bytes from here on, as `--merge-max-file-gib` holds them, by
+    /// what the refusal reckoned ([`PastPositions::bound`]). The plan that
+    /// follows takes the merge's commits again within that, and everything
+    /// else is the policy's as it stands: a merge stops short of the
+    /// bound, and a file of half of it or more is as large as a file gets.
+    /// The refused merge had more bytes than the bound, so it is not
+    /// planned again; and each such refusal lowers the bound, so they end.
+    ///
+    /// The bound is this process's. Started again, the merger plans by
+    /// what it was told, and the first merge that takes files left as they
+    /// are for this bound alone is refused before its work, which reads
+    /// their footers and directories and no row, and the bound is found
+    /// again.
+    ///
+    /// A refusal that lowers nothing is a failure like any other, with its
+    /// wait: one that does not say what its merge's sources came to, and
+    /// one whose merge was planned before the bound was lowered past it,
+    /// whose commits the next plan takes within the bound.
+    fn hold(&mut self, tried: &Tried, err: &anyhow::Error) -> bool {
+        let Some(past) = err.downcast_ref::<PastPositions>() else { return false };
+        let was = self.cfg.policy.max_file_bytes;
+        let Some(bound) = past.bound().filter(|&bound| was == 0 || bound < was) else { return false };
+        self.metrics.merges_refused_for_positions.fetch_add(1, Relaxed);
+        self.cfg.policy.max_file_bytes = bound;
+        self.bound_for_positions = bound;
+        self.said[7].set(&self.metrics.merge_tables_bound_for_positions, 1);
+        self.said[8].set(&self.metrics.merge_bound_for_positions_bytes, bound);
+        let Tried { what, manifests, files, rows, first } = tried;
+        let before = if was == 0 { "no bound".to_owned() } else { format!("{was}") };
+        let said = format!(
+            "{what} is not made ({files} files of {} commits, {rows} rows, the first {first}): {past}. The merged files of this table have sources of {bound} stored bytes at the most from here on ({before} until now), as `--merge-max-file-gib {}` would hold them, and these commits are planned again within that. A file of half as much or more is left as it is. Started again, this finds the bound again at the first such merge, which is refused before a row is read",
+            manifests.len(),
+            bound as f64 / (1u64 << 30) as f64
+        );
+        eprintln!("{said}");
+        #[cfg(test)]
+        self.told.push(said);
+        true
+    }
+
+    /// The stored bytes the merges of this table are held to for one
+    /// word's positions ([`Merger::hold`]), where they are.
+    pub(crate) fn bound_for_positions(&self) -> Option<u64> {
+        (self.bound_for_positions > 0).then_some(self.bound_for_positions)
     }
 
     /// Whether a merge of this merger's that fails is its own to make
@@ -911,6 +966,10 @@ impl Merger {
                 }
                 // Given up for the table being closed: nothing failed.
                 Err(err) if err.is::<Left>() || err.is::<Stopped>() => {}
+                // Refused for what one word's positions would come to:
+                // the table's merges are held to fewer bytes, and the plan
+                // that follows takes these commits within them.
+                Err(err) if self.hold(&Tried::of(&task), &err) => {}
                 Err(err) => {
                     // Its commits are free again, and a plan takes them
                     // once its wait is over.
@@ -1062,6 +1121,8 @@ impl Drop for Merger {
             &metrics.old_merges_in_flight,
             &metrics.merge_rows_under_way,
             &metrics.merges_waiting_after_failure,
+            &metrics.merge_tables_bound_for_positions,
+            &metrics.merge_bound_for_positions_bytes,
         ];
         for (said, gauge) in self.said.iter().zip(gauges) {
             said.set(gauge, 0);
@@ -1380,5 +1441,57 @@ mod tests {
         // commit too, though the table missed the other's first.
         let both = said_of(&tried, unput, &failed(1, 1), wait_after(1), &anyhow::Error::new(crate::iceberg::Taken(vec!["m9".to_owned(), "m2".to_owned()])));
         assert!(both.contains("so it is not made again as it was") && both.ends_with("manifest m9 and 1 more are no longer part of the table: another writer has replaced their files"), "{both}");
+    }
+
+    /// What a refusal for one word's positions does to a table's bound on
+    /// the bytes of a merge: it lowers it, and nothing else. One that
+    /// reckons no less than the bound in force changes nothing, is a
+    /// failure like any other and is not counted among the refusals; so
+    /// with one that does not say what its merge came to. A bound does not
+    /// come to nothing. What the server says of its tables follows each
+    /// merger's, and is given back when the merger is gone.
+    #[tokio::test]
+    async fn a_refusal_for_positions_only_ever_lowers_a_tables_bound() {
+        use crate::merge::POSITIONS_MOST;
+        let cfg = |max_file_bytes: u64| MergeConfig { policy: Policy { max_file_bytes, ..Policy::default() }, jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+        let (store, _) = crate::sink::tests::Sent::over(u64::MAX);
+        let metrics = Arc::new(Metrics::default());
+        let said = |metrics: &Metrics| (metrics.merges_refused_for_positions.load(Relaxed), metrics.merge_tables_bound_for_positions.load(Relaxed), metrics.merge_bound_for_positions_bytes.load(Relaxed));
+        let tried = Tried { what: "a merge of old files", manifests: vec!["m1".to_owned(), "m2".to_owned()], files: 4, rows: 16_000, first: "data/a.parquet".to_owned() };
+        let refused = |positions: u64, bytes: u64| anyhow::Error::new(PastPositions { word: "n".to_owned(), positions, sources: 4, bytes });
+        let mut merger = Merger::new(cfg(1000), store.clone(), Shape::Otel, false, metrics.clone(), None);
+        assert_eq!((merger.bound_for_positions(), said(&metrics)), (None, (0, 0, 0)));
+        // Twice what an index holds of the word, in a merge of 800 bytes:
+        // half of them fit, and less an eighth that is 350.
+        assert!(merger.hold(&tried, &refused(2 * POSITIONS_MOST, 800)));
+        assert_eq!((merger.cfg.policy.max_file_bytes, merger.bound_for_positions(), said(&metrics)), (350, Some(350), (1, 1, 350)));
+        let told = "a merge of old files is not made (4 files of 2 commits, 16000 rows, the first data/a.parquet): the positions of one term take more than four gigabytes: \"n\" would have 8589934590 bytes of them in the index of one file, which holds 4294967295 of one word (a merge of 4 files of 800 bytes stored). The merged files of this table have sources of 350 stored bytes at the most from here on (1000 until now), as `--merge-max-file-gib ";
+        assert!(matches!(merger.told.as_slice(), [said] if said.starts_with(told)), "{:?}", merger.told);
+        // One that reckons more, as a merge planned before the bound was
+        // lowered does (799 bytes fit, 700 less an eighth); the same again,
+        // which is no lower; and one that does not say its bytes.
+        assert!(!merger.hold(&tried, &refused(POSITIONS_MOST + 1, 800)));
+        assert!(!merger.hold(&tried, &refused(2 * POSITIONS_MOST, 800)));
+        assert!(!merger.hold(&tried, &refused(2 * POSITIONS_MOST, 0)));
+        assert_eq!((merger.cfg.policy.max_file_bytes, merger.bound_for_positions(), said(&metrics), merger.told.len()), (350, Some(350), (1, 1, 350), 1));
+        // Seen through what a caller says around it. A failure that is not
+        // this refusal is none of this, whatever its words.
+        assert!(merger.hold(&tried, &refused(4 * POSITIONS_MOST, 800).context("a merge of old files")));
+        assert!(!merger.hold(&tried, &anyhow::anyhow!("the positions of one term take more than four gigabytes")));
+        assert_eq!((merger.cfg.policy.max_file_bytes, said(&metrics), merger.told.len()), (175, (2, 1, 175), 2));
+        // Down to a byte and no further: a bound is never none.
+        assert!(merger.hold(&tried, &refused(u64::MAX, 2)));
+        assert!(!merger.hold(&tried, &refused(u64::MAX, 2)));
+        assert_eq!((merger.cfg.policy.max_file_bytes, merger.bound_for_positions(), said(&metrics), merger.told.len()), (1, Some(1), (3, 1, 1), 3));
+        // A table with no bound takes the first one reckoned, and the
+        // server's figures are the tables' together.
+        let mut other = Merger::new(cfg(0), store.clone(), Shape::Otel, false, metrics.clone(), None);
+        assert!(other.hold(&tried, &refused(2 * POSITIONS_MOST, 800)));
+        assert!(matches!(other.told.as_slice(), [said] if said.contains("350 stored bytes at the most from here on (no bound until now)")), "{:?}", other.told);
+        assert_eq!((other.cfg.policy.max_file_bytes, said(&metrics)), (350, (4, 2, 351)));
+        drop(merger);
+        assert_eq!(said(&metrics), (4, 1, 350));
+        drop(other);
+        assert_eq!(said(&metrics), (4, 0, 0));
     }
 }

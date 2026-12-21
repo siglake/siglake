@@ -1058,7 +1058,7 @@ For `siglake ingest`:
 | `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
 | `--compactor` | off | Say it when a compactor is beside the server. |
 | `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
-| `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows; so is a commit whose files come to more than it together, and so are small old files between two files of half as much or more, as they are between two files of half the rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound; anything more is a bound, and nothing is merged under one of a few bytes. |
+| `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows; so is a commit whose files come to more than it together, and so are small old files between two files of half as much or more, as they are between two files of half the rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound; anything more is a bound, and nothing is merged under one of a few bytes. A table one of whose merges was refused for what one word's positions would come to is held to fewer than this from then on, whatever is set here: see below this table. |
 | `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
 | `--merge-keep-mb` | 4096 where the process may use 32 GiB or more; less below that | The most MiB of committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store; the files a merge under way has taken are counted among them until it ends. Files that wait for their commit are kept up to as much again, counted apart, so the two are twice this at the most. Past either a file is not kept (of the committed, the oldest go), and its merge reads it from the store. A server that merges nothing keeps none. Below 32 GiB the default is a sixteenth of what the process may use, or a quarter of what it has beyond 16 GiB where that is more (512 at 8 GiB, 1,024 at 16, 2,048 at 24, for a container's limit; a machine without one goes by the memory its kernel says, which is a little under what it is sold as): what that is for and what it costs is under "An ingest server in a small container". |
 | `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
@@ -1073,17 +1073,51 @@ For `siglake ingest`:
 One bound on a merged file is no setting. The index of one file holds 4 GiB
 of one word's positions at the most, counted before compression: one number
 for each time the word stands in a row, of one byte among the row's first 64
-words, two among its first 8,192 and three after them. A merge whose file
-would hold more of one word fails ("the positions of one term take more than
-four gigabytes"); its files stay as they are and are asked as they were, and
-it is tried again as any merge that fails is
-([when the store fails](#when-the-store-fails)). Rows of logs and spans are
-far from it: in a file of 59 million rows it is 72 bytes a row for one word,
-which would have to stand some 36 times in every row. Rows that each hold a
-long text are not. Whole conversations sent as one record each, a hundred
-thousand bytes of JSON at the median, came to it at about 860,000 rows, 4.7
-GB stored: the word was the `n` of the line breaks that JSON escapes, with
-five thousand bytes of positions a row.
+words, two among its first 8,192, three among its first 1,048,576 and four or
+five after those. Rows of logs and spans are far from it: in a file of 59
+million rows it is 72 bytes a row for one word, which would have to stand
+some 36 times in every row. Rows that each hold a long text are not. Whole
+conversations sent as one record each, a hundred thousand bytes of JSON at
+the median, came to it at about 860,000 rows, 4.7 GB stored: the word was the
+`n` of the line breaks that JSON escapes, with five thousand bytes of
+positions a row.
+
+A merge whose file would hold more of one word is refused before its work
+("the positions of one term take more than four gigabytes", with the word and
+what its positions would come to). The index of each of its files lists the
+words whose positions it stores on their own, with their length, and holds
+fewer than 512 bytes of any other word in a row group: what those say
+together is known before a row is read or anything is sent. The refusal is no
+failure, and nothing waits for it. The server, or the compactor, holds that
+table's merges to fewer stored bytes from then on, as `--merge-max-file-gib`
+holds them: to the refused merge's bytes, by the part of the word's positions
+that an index holds, less an eighth. The plan that follows puts the same
+files together in parts, and a file of half the bound or more is left as it
+is, as under any bound: such a table is merged into files of a few GB where
+its settings say 128 GiB or 40 million rows. The program says so in its log
+each time it lowers the bound, with the word and the bound.
+`siglake_merges_refused_for_positions` counts the refusals,
+`siglake_merge_tables_bound_for_positions` is how many of the tables here are
+held so, and `siglake_merge_bound_for_positions_bytes` to how many bytes,
+theirs added up; a compactor's report says a table's as
+`max_file_bytes_for_positions`.
+
+The bound is not kept. A server or a compactor started again plans by its
+settings; the first merge that takes files left as they are for this bound
+alone is refused as before, which reads the files' footers and their indexes'
+directories and no row, and the bound is found again. To set it by hand, give
+`--merge-max-file-gib` what the log said, or less: nothing else tells what a
+table needs, since it goes with how much of one word a stored byte of its
+rows carries. `siglake merge` holds nothing between its runs, and one that is
+refused ends with the `--max-file-gib` to give it.
+
+It has a price. The bound is the table's, not the word's or the day's: after
+a burst of long texts that table's later merges, of whatever rows, are held
+to the same fewer bytes until the program is started again. And it holds the
+positions only as far as stored bytes and positions go together: a merge of
+rows that carry more of the word for each stored byte than the refused
+merge's did is refused in its turn, and lowers the bound again. A refused
+merge is not planned again as it was.
 
 For `siglake compact`: `--namespace` or `--all-namespaces` (or `--table`),
 `--take old` beside servers started with `--compactor` (the default) or `all`
@@ -1649,6 +1683,11 @@ does not take a reader out for one asker's question.
   the places a process's tables share. A number that stays above nothing
   says there are too few compactors. `siglake_folds`, `siglake_fold_rows` and
   `siglake_fold_files` count late rows folded into their days.
+  `siglake_merges_refused_for_positions` counts no failure: a merge refused
+  before its work for what one word's positions would come to in its file,
+  after which its table's merges are held to fewer bytes
+  (`siglake_merge_tables_bound_for_positions` tables, to
+  `siglake_merge_bound_for_positions_bytes`; see "Settings that matter").
   `siglake_merges_in_flight` and `siglake_old_merges_in_flight` are the
   merges under way, and `siglake_merges_waiting_after_failure` those that
   failed and wait to be made again: above nothing for long, a merge is

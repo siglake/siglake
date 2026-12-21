@@ -326,6 +326,7 @@ fn done(metrics: &Metrics) -> serde_json::Map<String, serde_json::Value> {
         ("merge_commits", count(&metrics.merge_commits)),
         ("merge_failures", count(&metrics.merge_failures)),
         ("merges_bound_by_bytes", count(&metrics.merges_bound_by_bytes)),
+        ("merges_refused_for_positions", count(&metrics.merges_refused_for_positions)),
         ("commit_conflicts", count(&metrics.commit_conflicts)),
         ("upkeep_runs", count(&metrics.upkeep_runs)),
         ("upkeep_objects", count(&metrics.upkeep_objects)),
@@ -848,6 +849,7 @@ async fn compact_table(
     // What the table is owed as this goes, read while there is a merger to
     // say it: its figures leave the process's counts with it.
     let (waiting_after, owed): (u64, Vec<serde_json::Value>) = (merger.waiting_after(), merger.owed().iter().map(Owed::said).collect());
+    let bound_for_positions = merger.bound_for_positions();
     if ended_owing {
         let mut ways: Vec<&str> = owed.iter().filter_map(|owed| owed["way"].as_str()).collect();
         ways.sort_unstable();
@@ -880,6 +882,7 @@ async fn compact_table(
         "version": table.version(),
         "rows": table.total_rows(),
         "merges_waiting_after_failure": waiting_after,
+        "max_file_bytes_for_positions": bound_for_positions,
         "merges_owed": owed,
         "ended_owing": ended_owing,
     }))
@@ -1070,6 +1073,30 @@ mod tests {
         // The command itself: its status is not zero.
         let stopped = run_compact(args).unwrap_err();
         assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compactor one of whose merges is refused for what one word's
+    /// positions would come to owes nothing for it: it holds the table's
+    /// merges to fewer bytes, makes the merge in parts and stops when idle.
+    /// Its report counts the refusal and says what the table was held to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_holds_a_table_to_fewer_bytes_for_one_words_positions() {
+        // Six files of four thousand rows whose indexes say nine gigabytes
+        // of one word between them.
+        const CLAIMED: u32 = 1_500_000_000;
+        let (dir, store, _, sizes) = crate::merge::tests::table_claiming(6, CLAIMED).await;
+        let location = format!("file://{}", dir.display());
+        let refused = crate::merge::PastPositions { word: "n".to_string(), positions: 6 * u64::from(CLAIMED) + 6 * u64::from(crate::index::SEG3_LARGE_BYTES), sources: 6, bytes: sizes.iter().sum() };
+        let flags = ["x", "--table", &location, "--name", "c1", "--target-rows", "4000", "--merge-factor", "2", "--min-level-rows", "100", "--old-target-rows", "24000", "--old-after-secs=-1", "--look-secs", "0.02", "--until-idle-secs", "0.3", "--upkeep=false"];
+        let report = tokio::time::timeout(Duration::from_secs(300), compact(store.clone(), &Cli::parse_from(flags).args, Arc::new(Metrics::default()))).await.expect("the compactor did not stop").unwrap();
+        assert_eq!((report["merges_refused_for_positions"].as_u64(), report["max_file_bytes_for_positions"].as_u64()), (Some(1), refused.bound()), "{report}");
+        assert_eq!((report["old_merges"].as_u64(), report["merges_bound_by_bytes"].as_u64(), report["rows"].as_u64()), (Some(2), Some(2), Some(24_000)), "{report}");
+        assert_eq!((report["merge_failures"].as_u64(), report["merges_waiting_after_failure"].as_u64(), report["merges_owed"].as_array().map(Vec::len), report["ended_owing"].as_bool()), (Some(0), Some(0), Some(0), Some(false)), "{report}");
+        // One that met no such merge says no bound.
+        let args = Cli::parse_from(["x", "--table", &location, "--name", "c2", "--old-target-rows", "24000", "--look-secs", "0.02", "--until-idle-secs", "0.3", "--upkeep=false"]).args;
+        let report = tokio::time::timeout(Duration::from_secs(300), compact(store.clone(), &args, Arc::new(Metrics::default()))).await.expect("the compactor did not stop").unwrap();
+        assert_eq!((report["merges_refused_for_positions"].as_u64(), report["max_file_bytes_for_positions"].is_null(), report["old_merges"].as_u64()), (Some(0), true, Some(0)), "{report}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

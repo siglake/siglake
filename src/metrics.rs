@@ -271,6 +271,17 @@ counters! {
     /// short of the rows it would have taken, or made a file that for its
     /// bytes no merge takes again though its rows are few enough.
     merges_bound_by_bytes,
+    /// Merges refused because the index of the file would have held more
+    /// of one word's positions than an index holds of one word, 4 GiB
+    /// before compression: before a row of theirs was read, by what their
+    /// sources' directories say. It is not a failure. The table's merges
+    /// are held to fewer stored bytes for it,
+    merges_refused_for_positions,
+    /// in so many tables here (gauge), to so many bytes, theirs summed
+    /// (gauge): what --merge-max-file-gib would be set to for one of
+    /// them, found again after a start at one such refusal.
+    merge_tables_bound_for_positions,
+    merge_bound_for_positions_bytes,
     /// Times a worker that had nothing to do let go of what it keeps
     /// between batches.
     workers_rested,

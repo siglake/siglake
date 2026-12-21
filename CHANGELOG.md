@@ -1371,37 +1371,84 @@
   meet: with the thread giving, 48 such askings handed back 1.6 GiB or
   more each with the rule, and 46 did without it
   ([what a reader holds](docs/running.md#what-a-reader-holds)).
-- **A merge goes through where the terms of the file it makes take more
-  than 4 GiB of dictionary.** The index of a merged file is one row group,
-  and the writer kept the place of each dictionary block within its row
-  group in 32 bits. A merge whose index came to more than 4 GiB of
-  dictionary blocks, counted as stored with the rows their terms share,
-  failed ("the dictionary of one row group takes more than four
-  gigabytes") and was tried again from its beginning for as long as its
-  sources stood. No row was lost and every question was answered: the
-  files it would have put together stayed as they were, and were asked
+- **A merge goes through where the terms of the file it makes take more than
+  4 GiB of dictionary.** The index of a merged file is one row group, and
+  the writer kept the place of each dictionary block within its row group in
+  32 bits. A merge whose index came to more than 4 GiB of dictionary blocks,
+  counted as stored with the rows their terms share, failed ("the dictionary
+  of one row group takes more than four gigabytes") and was tried again from
+  its beginning: by a server for as long as its sources stood, and by a
+  compactor told to stop when it is idle (`--until-idle-secs`) until it had
+  failed five times running in the same way, when the compactor stopped and
+  said what it left owed. No row was lost and every question was answered:
+  the files it would have put together stayed as they were, and were asked
   one by one. It takes rows with many words that no other row has. Of
   made-up rows with 16 such words each (173 bytes of dictionary a row) the
   merge of 45 million rows of old files failed, and with 64 each the first
   merge behind ingest did, at 7.5 million rows, so that such a table was
   never merged at all. Logs and spans as we have them take about 3 bytes a
   row and were far from it. The place is now kept in 64 bits. A directory
-  has always written it as a number of any length and every reader has
-  always taken it into 64 bits, so nothing of the format changes: a file
-  merged past 4 GiB of dictionary is read by 1.0.0 and 1.0.1 as by this
-  release, and an index that could be written before is written byte for
-  byte as it was. In 1.0.0 and 1.0.1.
+  writes it as a number of any length and every reader since 1.0.0 takes it
+  into 64 bits, so nothing of the format changes: a file merged past 4 GiB
+  of dictionary is read by 1.0.0 and 1.0.1 as by this release, and an index
+  that could be written before is written byte for byte as it was. A
+  compactor of 1.0.0 or 1.0.1 reads such a file rightly as a source and then
+  refuses the file it would make of it, as before: where compactors of those
+  releases still run beside this one, they still fail on such a table. In
+  1.0.0 and 1.0.1.
 
-  One bound of the kind remains, and it is the format's: the positions of
-  one word in one index come to 4 GiB at the most before compression, a
-  number of one to three bytes for each time the word stands in a row, and
-  a reader of any release takes their length in 32 bits. A merge whose
-  file would hold more of one word fails ("the positions of one term take
-  more than four gigabytes") and is tried again in the same way, with its
-  files left as they were. In a file of 59 million rows that is 72 bytes
-  a row for one word, which logs and spans as we have them are far from;
-  the commonest word of rows that each hold a long text comes to it at far
-  fewer rows ([settings that matter](docs/running.md#settings-that-matter)).
+  One bound of the kind remains, and it is the format's: what one index
+  holds of one word's positions. The next entry is about it.
+- **A table of long texts is merged again: a merge whose index would hold
+  more than 4 GiB of one word's positions is refused before its work, and
+  its table's merges are held to fewer bytes for it.** The positions of one
+  word in one index come to 4 GiB at the most before compression, a number
+  for each time the word stands in a row (of one to three bytes in rows of
+  fewer than a million words), and a reader of any release takes their
+  length in 32 bits: that bound is the format's, and it stays. A merge whose
+  file would have held more of one word failed where its index came to the
+  word ("the positions of one term take more than four gigabytes"), its rows
+  read and written once more for nothing, and was tried again from its
+  beginning as any merge that fails is: by a server for as long as its
+  sources stood, and five times by a compactor told to stop when it is idle;
+  and whatever was planned of those files afterwards met the same word. So a
+  table of rows that each hold a long text stopped being merged where its
+  files came to that much of one word. Whole conversations sent as one
+  record each, a hundred thousand bytes of JSON at the median, came to it at
+  about 860,000 rows, 4.7 GB stored: the word was the `n` of the line breaks
+  that JSON escapes, five thousand bytes of positions a row. Sent at 200
+  MiB/s to a server on its defaults, the first merge to fail came 17 minutes
+  in, of ten files and 1.6 million rows, and it failed each time it was
+  tried again. No row was lost and every question was answered: the files
+  stayed as they were and were asked one by one, which costs a reader its
+  requests for each of them. Logs and spans as we have them are far from it:
+  in a file of 59 million rows the bound is 72 bytes a row for one word.
+
+  What a merged index would hold of each word is now known before the
+  merge's work. A row group's directory lists every term whose positions
+  it stores on their own, with their length before compression; positions
+  are stored on their own from 512 bytes; and a merged term's positions
+  are its sources', one after another. So what the sources' directories
+  list of a word, and 512 bytes for each of their row groups, is never
+  less than the merged index would hold of it. A merge past the bound by
+  that is refused before a row is read or anything is sent, and one of
+  files still in memory before their rows are put together. The refusal
+  is no failure and nothing waits for it: the server or the compactor
+  holds that table's merges to fewer stored bytes from then on, as
+  `--merge-max-file-gib` holds them (to the refused merge's bytes, by the
+  part of the word's positions that an index holds, less an eighth), and
+  the plan that follows puts the same files together in parts. It says so
+  in its log; `siglake_merges_refused_for_positions` counts the refusals,
+  and `siglake_merge_tables_bound_for_positions` and
+  `siglake_merge_bound_for_positions_bytes` say how many tables are held
+  so and to how many bytes (`max_file_bytes_for_positions` in a
+  compactor's report). The bound is not kept across a start: it is found
+  again at one refusal, which reads no row. `siglake merge` holds nothing
+  between its runs, and one that is refused ends with the `--max-file-gib`
+  to give it. Its price, and setting it by hand, are under
+  [settings that matter](docs/running.md#settings-that-matter). Nothing of
+  the format changes and no file is written differently. In 1.0.0 and
+  1.0.1.
 
 ### Not in it yet
 
