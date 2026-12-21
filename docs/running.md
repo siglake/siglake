@@ -3735,6 +3735,31 @@ name write over each other's entry in the table, neither is then kept
 from reading its segments a second time, and a file of this log that
 the other's entry names is let go of unread.
 
+An entry stays in the table for thirty days after its log's last
+commit. After that the next commit of another server's log to the table
+takes it out, as the entry of a log that went with its server. So a
+server whose log was kept while it was away for more than thirty days,
+and whose table other servers wrote meanwhile, can no longer be told
+which of its segments were committed: its `log-name` reads, the table
+has no entry under that name, and a start reads every file in the log.
+Before such a server starts again, see what its log holds. A server
+whose last stop was in order (told to stop, it ended without an error)
+wrote what its log held to the table and let go of the files: where
+the log holds no segment (no file `.wal`), nothing is read twice.
+Segment files that are left are read again, and rows that were
+acknowledged before the stop may be in the table twice, which are those
+of segments that were committed and whose files were not deleted yet.
+Remove a file before the start only where its rows are known to be in
+the table. After a stop in order that is so of the server's own log,
+and of the log of each table that was open at the stop. It is not so
+of a table of which the server had said that it did not close cleanly,
+or that it could not be opened: the log of such a table holds what no
+commit has. No row is lost by leaving the files. Where the newest
+metadata of the table still has the entry under this log's name, none
+of this is wanted, and the server starts as after any stop. It is so in
+1.0.0 and 1.0.1 as well. This is known by reading the code: it was not
+tried.
+
 The log of a table says one thing more, in the file `kind` beside
 `log-name`: which kind of telemetry its requests are, `logs`, `traces`
 or `metrics`. It is wanted of a table that nobody has made yet, whose

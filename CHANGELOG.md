@@ -1350,6 +1350,18 @@
   the commonest word of rows that each hold a long text comes to it at far
   fewer rows ([settings that matter](docs/running.md#settings-that-matter)).
 
+### Not in it yet
+
+- **What a log has committed, once it was away for more than thirty
+  days.** A table keeps a log's entry for thirty days after the log's
+  last commit, and the next commit of another server's log takes it out
+  after that. A server that starts again on a log that was kept longer,
+  on a table that others wrote meanwhile, reads every segment in the
+  log, and the rows of those that were committed and not deleted yet
+  are in the table twice. No row is lost. It is so in 1.0.0 and 1.0.1,
+  and it is known by reading the code, not by a run. "The name of a
+  log" in docs/running.md says what to do before such a server starts.
+
 ## 1.0.1, 20 December 2026
 
 What 1.0.0's notes planned for 1.0.1, and what was found and mended on the
