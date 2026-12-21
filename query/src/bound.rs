@@ -48,7 +48,11 @@
 //! as a scan's read fails it, and ends the other tasks that read times
 //! for it when the planning next runs: one given the scans' room as the
 //! failure came may have read its row group by then, and none of the
-//! round's begins after. And a question planned twice has
+//! round's begins after. A task that is ended, here or with its
+//! question, holds the rows it has until a thread next comes to it, and
+//! what it holds is counted to the question until then ([`Counted`]): a
+//! reply that waits for all its question held to be back waits for it.
+//! And a question planned twice has
 //! its times read twice: the first to read a table that had moved on
 //! from the list it was first read at is answered again at the newer
 //! version ([`crate::provider::LogsTable::settle`]).
@@ -62,7 +66,10 @@
 //! looked into first where the store is near, however many bytes the
 //! times would save it. A reader may be told to read them for such a
 //! scan from so many bytes. The mark is a count of row groups, whatever
-//! the streams the reader has
+//! the streams the reader has, and of the one scan whose times are read:
+//! a question that bounds the time inside files has a scan beside it of
+//! the row groups its range ends within, the streams are settled for the
+//! two together, and it may be held to the few with no times read
 //! ([`crate::provider::LogsTable::read_first`] has what was measured, and
 //! what was not).
 //!
@@ -84,6 +91,7 @@ use datafusion::datasource::physical_plan::parquet::RowGroupAccess;
 use datafusion::datasource::physical_plan::{FileGroup, ParquetSource};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -278,6 +286,71 @@ impl Furthest {
     pub(crate) fn retain(&mut self, keep: impl FnMut(&(u64, i64)) -> bool) {
         self.rows.retain(keep);
         self.rows.shrink_to_fit();
+    }
+}
+
+/// The rows held of one row group's times ([`Furthest`]) with the count of
+/// the room they have, which is counted to the question they are read for
+/// ([`crate::held`]). The two are one thing from before the first row is
+/// read: what reads a row group's times has its own part of what planning
+/// asked for the round, hands it on with the rows when the row group is
+/// read, and whoever lets the rows go gives their count back then and not
+/// before.
+///
+/// Planning that ends early, at a read that failed, or because its
+/// question's time is over or its asker gone, ends what reads the times
+/// for it, and each of those holds its rows until a thread next comes to
+/// it. Until then they are counted: the question is one that still holds
+/// something, and what waits for all it held to be back waits for them.
+#[derive(Debug)]
+pub(crate) struct Counted {
+    // In this order: the rows are let go, and then their count is given back.
+    kept: Furthest,
+    count: MemoryReservation,
+}
+
+impl Counted {
+    /// For a row group of `rows` rows whose times are about to be read, for
+    /// a sort that keeps `most` of them, the latest or the earliest: the
+    /// room for them is taken here, once ([`Furthest::with_room_for`]), and
+    /// `count` is what was counted for it.
+    pub(crate) fn reading(most: u64, latest: bool, rows: u64, count: MemoryReservation) -> Counted {
+        Counted { kept: Furthest::of(most, latest).with_room_for(rows), count }
+    }
+
+    /// The time of the row at `place`, as [`Furthest::read`] takes it.
+    pub(crate) fn read(&mut self, place: u64, time: i64) {
+        self.kept.read(place, time);
+    }
+
+    /// The row group is read ([`Furthest::done`]). Its count stays what it
+    /// was, the round's, until planning has cut the round's rows to those
+    /// it holds on to ([`Counted::retain`]).
+    pub(crate) fn done(self) -> Counted {
+        Counted { kept: self.kept.done(), count: self.count }
+    }
+
+    /// The rows held, as [`Furthest::rows`] gives them.
+    pub(crate) fn rows(&self) -> &[(u64, i64)] {
+        self.kept.rows()
+    }
+
+    /// What was let go, as [`Furthest::let_go`] says it.
+    pub(crate) fn let_go(&self) -> Option<i64> {
+        self.kept.let_go()
+    }
+
+    /// Only the rows `keep` says are held on, and counted: the room of the
+    /// others is given back, and then the count of it.
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&(u64, i64)) -> bool) {
+        self.kept.retain(keep);
+        self.count.shrink(self.count.size().saturating_sub(self.kept.held()));
+    }
+
+    /// Bytes of the room the rows have, and bytes counted for them.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> (usize, usize) {
+        (self.kept.held(), self.count.size())
     }
 }
 
@@ -1569,6 +1642,155 @@ mod tests {
         let line = format!("TimesReadExec: read when planned: the times of rows=250 in row_groups=5, rounds=2; the scan reads the rows at or after {} us", said(495));
         assert_eq!(lines(&text), [line.as_str()], "{text}");
         assert_eq!((counted(), engine.questions_memory_peak()), ((0, 0), 4 * 50 * 16 + 4 * 5 * 8));
+    }
+
+    /// The count of what a reading of the times holds is given back when
+    /// its rows are, and not when the planning ends that it reads for. The
+    /// table and the question of the test above, on a runtime of one
+    /// thread that looks at this test after every step of a task
+    /// ([`a_reading_of_the_times_that_fails_fails_the_question_and_ends_the_others`]
+    /// has why), so that what is here sees each step.
+    ///
+    /// The first round is read, and the room is taken again behind it, so
+    /// the one row group of the second round waits. Counted then: the five
+    /// rows held of the first round, each row group's with its own, and
+    /// the room of the row group about to be read; nothing of the times
+    /// that were gathered to find the bound. The planning is then ended,
+    /// as it is when its question's time is over. The rows it held go with
+    /// it, and their count. What reads the times for it was told to end
+    /// and no thread has come to it since: it waits for the room still,
+    /// and holds the room it took for its rows, which the question is
+    /// counted as holding. When a thread has come to it nothing is
+    /// counted, and nothing waits.
+    #[test]
+    fn what_reads_the_times_is_counted_until_it_is_let_go_of() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().event_interval(1).build().unwrap();
+        runtime.block_on(planning_that_ends_early());
+    }
+
+    async fn planning_that_ends_early() {
+        let (_dir, at) = logs("ends-early", 50, spread).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { scans_memory_bytes: 64 << 20, ..always() }, None).unwrap();
+        let sql = "select timestamp_ns from logs order by timestamp_ns desc limit 5";
+        engine.load_named(sql).await.unwrap();
+        let room = engine.scan_room.clone().expect("the scans' room");
+        let mine = engine.mine();
+        let frame = Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine);
+        let counted = || (mine.own().held(), engine.questions_memory());
+        let all = room.all().await;
+        let planned = tokio::spawn(crate::plan_of(frame, true));
+        let mut turns = 0;
+        while room.free_and_waiting().1 < 4 {
+            assert!(!planned.is_finished(), "a plan made with no room to read the times in");
+            tokio::task::yield_now().await;
+            turns += 1;
+            assert!(turns < 10_000_000, "four row groups' times were to wait for room, and {} do", room.free_and_waiting().1);
+        }
+        assert_eq!(counted(), (4 * 50 * 16, 4 * 50 * 16));
+        // The room goes to the four in line, and after them to this test, which came behind them.
+        drop(all);
+        let all = room.all().await;
+        let mut turns = 0;
+        while room.free_and_waiting().1 < 1 {
+            assert!(!planned.is_finished(), "a plan made with no room to read the second round's times in");
+            tokio::task::yield_now().await;
+            turns += 1;
+            assert!(turns < 10_000_000, "the row group of the second round was to wait for room");
+        }
+        assert_eq!(counted(), (5 * 16 + 50 * 16, 5 * 16 + 50 * 16));
+        planned.abort();
+        assert!(planned.await.unwrap_err().is_cancelled());
+        assert_eq!((room.free_and_waiting().1, counted()), (1, (50 * 16, 50 * 16)));
+        let mut turns = 0;
+        while room.free_and_waiting().1 > 0 {
+            tokio::task::yield_now().await;
+            turns += 1;
+            assert!(turns < 10_000_000, "what read the times was not ended");
+        }
+        assert_eq!(counted(), (0, 0));
+        drop(all);
+    }
+
+    /// The rule that puts the line over a scan passes by a scan it has put
+    /// one over. Run again over a plan it has been run over, it changes
+    /// nothing, and the plan says once what was read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_line_is_said_once_of_a_plan_the_rule_is_run_over_again() {
+        let (_dir, at) = logs("said-once", 50, spread).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &always(), None).unwrap();
+        let sql = "select timestamp_ns from logs order by timestamp_ns desc limit 5";
+        engine.load_named(sql).await.unwrap();
+        let mine = engine.mine();
+        let plan = crate::plan_of(Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine), true).await.unwrap();
+        let said = |plan: &Arc<dyn ExecutionPlan>| datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        let once = said(&plan);
+        assert_eq!(lines(&once).len(), 1, "{once}");
+        let again = SaidOfTheTimes.optimize(plan, &ConfigOptions::default()).unwrap();
+        assert_eq!(said(&again), once);
+    }
+
+    /// Under a sort by the table's time a row at the bound that a later
+    /// round reads is not held: as many rows as the sort keeps were in
+    /// hand at the bound or past it when the round was chosen, and of
+    /// ties the one in hand does as well as one read after. One service's
+    /// rows, a third of each row group. Of the four row groups that end
+    /// latest, three hold a row of the service each, at the seconds 1,004,
+    /// 1,002 and 1,001, and the fourth, which ends latest of all by a row
+    /// of another service, holds two inside one microsecond at the second
+    /// 1,000: that microsecond is the bound. The row group that ends next
+    /// holds a row of the service half a second past the bound, and one
+    /// more inside the bound's microsecond. Read in the second round, its
+    /// row past the bound is the fourth the sort has, and the fifth is
+    /// still a tie: the first that was in hand, in the row group read
+    /// first, and not the one the second round passed by. (Held, that one
+    /// would have been given in its place, its row group being the scan's
+    /// for the row past the bound, and the scan given a row group fewer.)
+    ///
+    /// Each row group cut to rows found has the times of those rows beside
+    /// it in the plan, in the place of its footer's
+    /// ([`crate::provider::Times`]): the row group that ends latest of all
+    /// by its footer is, by the row found in it, the one the sort wants
+    /// last.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tie_read_in_a_later_round_is_passed_by_for_the_one_in_hand() {
+        let late = second(1_000);
+        let (_dir, at) = logs_of("tie-in-hand", 300, 50, |i| match i {
+            298 => second(1_004),
+            247 => second(1_002),
+            199 => second(1_001),
+            145 => late + 200,
+            148 => late + 100,
+            149 => second(1_010),
+            97 => late + 500_000_000,
+            94 => late + 300,
+            _ => second(200 + i as i64),
+        })
+        .await;
+        let sql = "select timestamp, timestamp_ns from logs where service_name = 'svc-1' order by timestamp desc limit 5";
+        let kept = [second(1_004), second(1_002), second(1_001), late + 500_000_000, late + 200];
+        let (rows, took) = asked_with(&at, "logs", sql, &always()).await;
+        assert_eq!((times(&rows), counts(&took)), (kept.to_vec(), [Some(5), Some(83), Some(5), Some(5)]), "{took}");
+        let (unread_rows, _) = asked_with(&at, "logs", sql, &Options { read_times: false, ..Options::default() }).await;
+        assert_eq!((times(&unread_rows)[..4].to_vec(), times(&unread_rows)[4] / 1_000), (kept[..4].to_vec(), late / 1_000));
+
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &always(), None).unwrap();
+        engine.load_named(sql).await.unwrap();
+        let mine = engine.mine();
+        let plan = crate::plan_of(Engine::of_question(engine.asked(sql, None).await.unwrap(), &mine), true).await.unwrap();
+        let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+        let line = format!("TimesReadExec: read when planned: the times of rows=83 in row_groups=5, rounds=2; the scan reads the rows at or after {} us", late / 1_000);
+        assert_eq!(lines(&text), [line.as_str()], "{text}");
+        let mut beside: Vec<(i64, i64)> = Vec::new();
+        plan.apply(|node| {
+            if let Some((config, _)) = node.downcast_ref::<DataSourceExec>().and_then(|scan| scan.downcast_to_file_source::<ParquetSource>()) {
+                let times = |file: &datafusion::datasource::listing::PartitionedFile| file.extension::<crate::provider::Times>().map(|times| (times.first, times.last));
+                beside.extend(config.file_groups.iter().flat_map(FileGroup::iter).map(|file| times(file).expect("a row group's times beside it")));
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        beside.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(beside, kept.map(|at| (at / 1_000, at / 1_000)), "{text}");
     }
 
     /// A long question whose plan is made again for the long questions'

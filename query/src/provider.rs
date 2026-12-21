@@ -75,7 +75,7 @@ use siglake::batch::{col, Shape};
 use siglake::index::{attribute_key, bool_text, double_text, int_text, minute_of, minute_value, severity_values, value_minute, Compare, FIELD_VALUE_MAX, MINUTE_FIELD, SEVERITY_FIELD};
 use siglake::sink::Store;
 
-use crate::bound::{Furthest, Said, TimesRead, TimesUnread};
+use crate::bound::{Counted, Said, TimesRead, TimesUnread};
 use crate::index::{Bitmap, Indexes, Matched, Node};
 use crate::pack::{Overlays, PackAt, Packs, Tallied};
 use crate::parquet_io::{Factory, Footers, RoomShare};
@@ -749,7 +749,7 @@ impl LogsTable {
     /// The times of the rows `units` read, in the time column's own unit:
     /// of each unit those on the side `newest` keeps of `floor`, or all of
     /// them where there is none, and no more of them than the sort keeps,
-    /// the furthest that way ([`Furthest`]), each beside its place among
+    /// the furthest that way ([`Counted`]), each beside its place among
     /// the rows the unit reads. They are read as a scan reads them
     /// ([`LogsTable::parquet`]), that column alone, by as many tasks as a
     /// scan has streams ([`LogsTable::streams`]).
@@ -765,51 +765,45 @@ impl LogsTable {
     /// task begun here would be nobody's. They are run with `task`, the
     /// question's ([`crate::held::task_of`]), and are no part of what the
     /// plan is planned to read: that is said of the scans the plan keeps.
-    async fn times_of(&self, task: &Arc<datafusion::execution::TaskContext>, units: &[Unit], newest: Newest, floor: Option<i64>) -> Result<Vec<Furthest>> {
+    ///
+    /// What the row groups may hold while they are read ([`held_reading`])
+    /// is asked of the question's count here, through `counted`, before
+    /// any is read. Each row group's part of it is its own from then on,
+    /// and goes where its rows go ([`Counted`]): the task that reads the
+    /// row group holds both until it hands them back, and gives the count
+    /// back when it lets the rows go, as one does that is ended with a
+    /// row group unread, whenever a thread next comes to it.
+    async fn times_of(&self, task: &Arc<datafusion::execution::TaskContext>, units: &[Unit], newest: Newest, floor: Option<i64>, counted: &datafusion::execution::memory_pool::MemoryReservation) -> Result<Vec<Counted>> {
         let time = self.column_index(col::TIMESTAMP);
         let streams = self.streams().clamp(1, units.len().max(1));
         let spawned = |e: tokio::task::JoinError| DataFusionError::External(Box::new(e));
+        counted.try_grow(units.iter().map(|unit| held_reading(unit.rows, newest.rows)).fold(0, usize::saturating_add))?;
         let mut reading = tokio::task::JoinSet::new();
         for stream in 0..streams {
-            // Unit `i` is read by task `i % streams`, each task's in their order.
-            let mut scans: Vec<(u64, Arc<dyn ExecutionPlan>)> = Vec::new();
+            // Unit `i` is read by task `i % streams`, each task's in their order: its scan, and its part of the count.
+            let mut scans: Vec<(u64, Arc<dyn ExecutionPlan>, datafusion::execution::memory_pool::MemoryReservation)> = Vec::new();
             for unit in units.iter().skip(stream).step_by(streams) {
-                scans.push((unit.rows, self.parquet_of(vec![unit.clone()], Some(vec![time]), None, None, None, None, false)?));
+                let scan = self.parquet_of(vec![unit.clone()], Some(vec![time]), None, None, None, None, false)?;
+                scans.push((unit.rows, scan, counted.split(held_reading(unit.rows, newest.rows))));
             }
             let context = task.clone();
             reading.spawn(async move {
-                let mut found: Vec<Furthest> = Vec::with_capacity(scans.len());
-                for (rows, scan) in scans {
-                    let mut batches = scan.execute(0, context.clone())?;
-                    let mut kept = Furthest::of(newest.rows, newest.latest).with_room_for(rows);
-                    let mut place = 0u64;
-                    while let Some(batch) = batches.next().await {
-                        let batch = batch?;
-                        let read = arrow::compute::cast(batch.column(0), &DataType::Int64)?;
-                        let times = read.as_primitive_opt::<Int64Type>().filter(|_| read.null_count() == 0).ok_or_else(|| DataFusionError::Internal(format!("a column of {} where times were read, or rows of no time", batch.column(0).data_type())))?;
-                        for &time in times.values() {
-                            if floor.is_none_or(|floor| newest.reaches((time, time), floor)) {
-                                kept.read(place, time);
-                            }
-                            place += 1;
-                        }
-                    }
-                    if place != rows {
-                        return Err(DataFusionError::Internal(format!("the times of {place} rows were read of a row group {rows} rows were chosen of")));
-                    }
-                    found.push(kept.done());
+                let mut found: Vec<Counted> = Vec::with_capacity(scans.len());
+                for (rows, scan, count) in scans {
+                    let kept = Counted::reading(newest.rows, newest.latest, rows, count);
+                    found.push(read_times(scan.execute(0, context.clone())?, rows, newest, floor, kept).await?);
                 }
                 Ok::<_, DataFusionError>((stream, found))
             });
         }
-        let mut found: Vec<Furthest> = units.iter().map(|_| Furthest::of(newest.rows, newest.latest)).collect();
+        let mut found: Vec<Option<Counted>> = units.iter().map(|_| None).collect();
         while let Some(read) = reading.join_next().await {
             let (stream, times) = read.map_err(spawned)??;
             for (at, times) in times.into_iter().enumerate() {
-                found[stream + at * streams] = times;
+                found[stream + at * streams] = Some(times);
             }
         }
-        Ok(found)
+        found.into_iter().map(|read| read.ok_or_else(|| DataFusionError::Internal("a row group's times were not read with those of its round".to_string()))).collect()
     }
 
     /// Which of `units` are read first for their times ([`first_read`]),
@@ -836,6 +830,13 @@ impl LogsTable {
     /// own, and no times are read for it either unless the reader is
     /// told. Nothing was measured of such a scan.
     ///
+    /// Nor of a question that bounds the time inside a file. `units` are
+    /// then the row groups its range holds whole, and the count is of
+    /// those alone, while the streams are settled for them together with
+    /// the row groups the range ends within, a scan of their own: it may
+    /// be held to the few streams and have no times read
+    /// ([`READ_FROM_ROW_GROUPS`]).
+    ///
     /// Measured with a reader that keeps nothing of the data, on sixteen
     /// processors beside the store, each question asked again. Of ten
     /// billion rows in three tables, the hundred latest rows that hold a
@@ -855,8 +856,7 @@ impl LogsTable {
     /// a scan of few row groups is left as it is planned unless the
     /// reader is told otherwise.
     async fn read_first(&self, units: &[Unit], newest: Newest, columns: Option<&HashSet<String>>) -> Result<Option<(Vec<usize>, usize)>> {
-        let may_be_missing = self.schema.field(self.column_index(col::TIMESTAMP)).is_nullable();
-        let Some(first) = first_read(units, newest, READ_FIRST, READ_FIRST_MOST).filter(|_| !may_be_missing) else {
+        let Some(first) = first_read_of(self.schema.field(self.column_index(col::TIMESTAMP)), units, newest) else {
             return Ok(None);
         };
         if units.len() <= READ_FROM_ROW_GROUPS {
@@ -888,8 +888,9 @@ impl LogsTable {
     /// rows has among theirs is a bound: what is unread and stops short of
     /// it is left out, pages and row groups as [`pages_within_reach`]
     /// leaves them out, and what goes past it is read in its turn, no more
-    /// row groups at once than a scan has streams, each lot moving the
-    /// bound. What reaches the bound and goes no further is not read: it
+    /// row groups at once than a scan has streams. After each lot the
+    /// bound is found again among the rows then held, where it was or
+    /// further on. What reaches the bound and goes no further is not read: it
     /// holds no row past the bound's time, and as many rows as are kept
     /// are in hand at that time or past it. So the rounds are the first
     /// and as many as it takes to read the row groups that go past the
@@ -918,7 +919,7 @@ impl LogsTable {
     ///   and goes no further is given to it unread, its pages that reach
     ///   the bound. And a row group read that holds more rows at the bound
     ///   or past it than the sort keeps, so that some of its rows at the
-    ///   bound were not held ([`Furthest::let_go`]), is given as it was
+    ///   bound were not held ([`Counted::let_go`]), is given as it was
     ///   read, the rows past the bound with those at it: three past it
     ///   and three at it, under a sort that keeps five, are such a row
     ///   group. The scan reads those under the sort's own word, and no
@@ -937,7 +938,7 @@ impl LogsTable {
     /// What planning holds of the times: of each row group read, no more
     /// rows than the sort keeps, 16 bytes a row, and while it is being
     /// read twice as many, or 64 where that is more, and no more than the
-    /// row group has ([`Furthest`], which takes that room once and holds
+    /// row group has ([`Counted`], which takes that room once and holds
     /// nothing beside it). The first round is of four row groups where one
     /// of them holds the rows kept, and otherwise of row groups that hold
     /// little more than those rows between them: 128 bytes at the most
@@ -950,22 +951,33 @@ impl LogsTable {
     /// until it is found. Between rounds what is held is the rows at or
     /// past the bound: no more than the sort keeps under a sort by the
     /// table's time, and under `timestamp_ns` those and the rows at the
-    /// bound of each row group read. A hundred rows kept are 13 KiB in the
-    /// first round and 410 KiB in a round of 128 row groups, and 3 KiB and
-    /// 100 KiB more while their times are gathered.
+    /// bound of each row group read. A hundred rows kept are 12.5 KiB in
+    /// the first round and 400 KiB in a round of 128 row groups (12,800
+    /// and 409,600 bytes), and 3.1 KiB and 100 KiB more while their times
+    /// are gathered.
     ///
     /// It is counted to the question the plan is made for, as what a step
     /// of its plan holds is ([`crate::held::task_of`]): for a round, what
     /// its row groups may hold while they are read ([`held_reading`]),
-    /// asked for before any is; the gathered times, before they are
-    /// gathered; between rounds, the room the rows held have
-    /// ([`Furthest::held`]). A question that is refused the room is
-    /// refused as one whose scan was, and what was counted is given back
-    /// when the rows to read are found. Not counted: what is kept beside
-    /// each row group's rows, which is how many the sort keeps and what
-    /// was let go, under a hundred bytes a row group read; and the rows as
-    /// the scans of the times hand them on, a batch at a time, which are
-    /// the scans' and wait for the scans' room as any scan's do.
+    /// asked for before any is, each row group's part of it its own from
+    /// then on and with its rows wherever they are ([`Counted`]); the
+    /// gathered times, before they are gathered and until the bound is
+    /// found among them; between rounds, the room the rows held have. A
+    /// question that is refused the room is refused as one whose scan
+    /// was. What was counted is given back as the rows are let go, and
+    /// not before: when the rows to read are found, and, where the
+    /// planning ends before that, at a read that failed or with its
+    /// question, as each task that read for it is let go of, which is
+    /// when a thread next comes to it. Until then the question holds
+    /// what those hold, and what waits for all it held to be back
+    /// ([`crate::held`]) waits for them.
+    ///
+    /// Not counted: beside the rows of each row group read, how many the
+    /// sort keeps, what was let go and the count itself, which is under a
+    /// hundred bytes for each row group read and is of no row, every row
+    /// held being counted; and the rows as the scans of the times hand
+    /// them on, a batch at a time, which are the scans' and wait for the
+    /// scans' room as any scan's do.
     async fn found_by_reading(&self, state: &dyn Session, units: Vec<Unit>, newest: Newest, columns: Option<&HashSet<String>>) -> Result<(Vec<Unit>, Option<TimesRead>)> {
         let Some((order, first)) = self.read_first(&units, newest, columns).await? else {
             return Ok((units, None));
@@ -978,8 +990,9 @@ impl LogsTable {
         let mut unread = wave.split_off(first);
         // No more row groups at once than a scan has streams, nor than planning may hold the times of.
         let most = a_round_of(self.streams(), newest.rows);
-        let mut read: Vec<(Unit, Furthest)> = Vec::new();
-        // What is held of the times is the question's, and what the reading of them holds.
+        let mut read: Vec<(Unit, Counted)> = Vec::new();
+        // What is held of the times is the question's, and what the reading of them holds: each row
+        // group's rows with a count of their own ([`Counted`]), and here the times gathered of a round.
         let task = crate::held::task_of(state);
         let counted = datafusion::execution::memory_pool::MemoryConsumer::new("the times read to plan a scan").register(task.memory_pool());
         // Unread row groups that reach a bound and go no further, for a sort that tells their rows apart.
@@ -989,8 +1002,7 @@ impl LogsTable {
         while !wave.is_empty() {
             // Of a row group read after the first, the rows past the bound, and those at it where they are not ties.
             let floor = bound.and_then(|at| if apart { Some(at) } else { newest.past(at) });
-            counted.try_grow(wave.iter().map(|unit| held_reading(unit.rows, newest.rows)).fold(0, usize::saturating_add))?;
-            let found = self.times_of(&task, &wave, newest, floor).await?;
+            let found = self.times_of(&task, &wave, newest, floor, &counted).await?;
             rounds += 1;
             row_groups += wave.len() as u64;
             rows += wave.iter().map(|unit| unit.rows).sum::<u64>();
@@ -1002,29 +1014,21 @@ impl LogsTable {
             let mut times: Vec<i64> = Vec::with_capacity(held);
             times.extend(read.iter().flat_map(|(_, kept)| kept.rows().iter().map(|&(_, time)| time)));
             let at = crate::bound::reached(&mut times, newest.rows, newest.latest).ok_or_else(|| DataFusionError::Internal(format!("{held} rows were read for their times where {} are kept", newest.rows)))?;
+            // The gathered times are gone, and then their count.
             drop(times);
+            counted.resize(0);
             bound = Some(at);
+            // The rows held on, and no more, each row group's counted with it ([`Counted::retain`]).
             for (_, kept) in &mut read {
                 kept.retain(|&(_, time)| newest.reaches((time, time), at));
             }
             if !apart {
                 ties_wanted(&mut read, newest, at);
             }
-            // The rows held on, and no more: the round's row groups are read, and the gathered times gone.
-            counted.try_resize(read.iter().map(|(_, kept)| kept.held()).fold(0, usize::saturating_add))?;
-            // What is unread and goes past the bound, in the order of their ends: the next round is of those.
-            let Some(past) = newest.past(at) else {
-                level.append(&mut unread);
-                break;
-            };
-            let (further, no_further): (Vec<_>, Vec<_>) = self.paged(std::mem::take(&mut unread)).await?.into_iter().partition(|(unit, pages)| goes_as_far(unit, pages.as_ref(), newest, past));
-            if apart {
-                level.extend(no_further.into_iter().map(|(unit, _)| unit));
-            }
-            // Of those, the pages whose rows are read: under a sort that tells rows at the bound apart
-            // the ones that reach it, and where they are ties the ones that go past it, since a row at
-            // the bound is not kept of a row group read after the first ([`LogsTable::times_of`]).
-            let mut reaching = pages_within_reach(further, newest, if apart { at } else { past });
+            // What is unread and goes past the bound, in the order of their ends: the next round is of
+            // those, and what reaches the bound and goes no further is the scan's, unread.
+            let (mut reaching, no_further) = past_the_bound(self.paged(std::mem::take(&mut unread)).await?, newest, at, apart);
+            level.extend(no_further);
             unread = reaching.split_off(reaching.len().min(most));
             wave = reaching;
         }
@@ -2051,13 +2055,39 @@ fn goes_as_far(unit: &Unit, pages: Option<&Pages>, newest: Newest, bound: i64) -
     }
 }
 
+/// The times `batches` give of the `rows` rows read of one row group, its
+/// time column alone, taken in by `kept` in the order they come: those on
+/// the side `newest` keeps of `floor`, or all of them where there is none,
+/// each at its place among the rows read. Every row is to have a time, and
+/// the rows are to be as many as were chosen of the row group: batches
+/// that say otherwise give no bound to find rows by, and fail what they
+/// are read for.
+async fn read_times(mut batches: SendableRecordBatchStream, rows: u64, newest: Newest, floor: Option<i64>, mut kept: Counted) -> Result<Counted> {
+    let mut place = 0u64;
+    while let Some(batch) = batches.next().await {
+        let batch = batch?;
+        let read = arrow::compute::cast(batch.column(0), &DataType::Int64)?;
+        let times = read.as_primitive_opt::<Int64Type>().filter(|_| read.null_count() == 0).ok_or_else(|| DataFusionError::Internal(format!("a column of {} where times were read, or rows of no time", batch.column(0).data_type())))?;
+        for &time in times.values() {
+            if floor.is_none_or(|floor| newest.reaches((time, time), floor)) {
+                kept.read(place, time);
+            }
+            place += 1;
+        }
+    }
+    if place != rows {
+        return Err(DataFusionError::Internal(format!("the times of {place} rows were read of a row group {rows} rows were chosen of")));
+    }
+    Ok(kept.done())
+}
+
 /// Of the rows at `bound` that `read` holds, only as many as the sort
 /// still wants beyond the rows past it: under a sort by the table's time
 /// they are ties. Those of row groups that hold a row past the bound are
 /// kept first, then those of the others, in the order of `read` and in
 /// each row group the order of its rows. Every row held is at `bound` or
 /// past it.
-fn ties_wanted(read: &mut [(Unit, Furthest)], newest: Newest, bound: i64) {
+fn ties_wanted(read: &mut [(Unit, Counted)], newest: Newest, bound: i64) {
     let past: u64 = read.iter().map(|(_, kept)| kept.rows().iter().filter(|&&(_, time)| time != bound).count() as u64).sum();
     let mut wanted = newest.rows.saturating_sub(past);
     for with_a_row_past in [true, false] {
@@ -2088,7 +2118,7 @@ const HELD_A_ROW: usize = 16;
 
 /// Bytes planning may hold of a row group of `rows` chosen rows while
 /// their times are read, for a sort that keeps `kept` rows: twice the rows
-/// kept and no fewer than 64 ([`Furthest`]), and no more than the row
+/// kept and no fewer than 64 ([`Counted`]), and no more than the row
 /// group has.
 fn held_reading(rows: u64, kept: u64) -> usize {
     usize::try_from(rows.min(kept.saturating_mul(2).max(64))).unwrap_or(usize::MAX).saturating_mul(HELD_A_ROW)
@@ -2137,6 +2167,45 @@ fn pages_within_reach(units: Vec<(Unit, Option<Pages>)>, newest: Newest, bound: 
         out.push(unit);
     }
     out
+}
+
+/// Of the row groups still unread when a round gave `bound`: those read
+/// for their times in their turn, and those the scan is given unread.
+///
+/// Read in their turn are the ones that go past the bound, in the order
+/// they are given, each cut to the pages whose rows are read: under a sort
+/// that tells rows at the bound `apart` the pages that reach it, and where
+/// they are ties the pages that go past it, since a row at the bound is
+/// not kept of a row group read after the first ([`read_times`]). The
+/// others go no further than the bound. Where the sort tells rows at the
+/// bound apart they are handed back, and what reaches the last bound of
+/// them is the scan's, unread ([`LogsTable::found_by_reading`]); where
+/// rows at the bound are ties none is wanted of them. At the end of what
+/// a time can be, the latest there is under a sort that keeps the latest
+/// and the earliest under one that keeps the earliest, no time is past
+/// the bound and nothing goes past it.
+fn past_the_bound(unread: Vec<(Unit, Option<Pages>)>, newest: Newest, bound: i64, apart: bool) -> (Vec<Unit>, Vec<Unit>) {
+    let (further, no_further): (Vec<_>, Vec<_>) = match newest.past(bound) {
+        Some(past) => unread.into_iter().partition(|(unit, pages)| goes_as_far(unit, pages.as_ref(), newest, past)),
+        None => (Vec::new(), unread),
+    };
+    let reach = if apart { Some(bound) } else { newest.past(bound) };
+    let read = reach.map_or_else(Vec::new, |reach| pages_within_reach(further, newest, reach));
+    (read, if apart { no_further.into_iter().map(|(unit, _)| unit).collect() } else { Vec::new() })
+}
+
+/// Of row groups that are another scan's of the question, those a time
+/// range ends within and those a file's keys name, what can still hold a
+/// row the sort keeps when `bound` was read of the rows found: as many
+/// rows as are kept are in hand at the bound or past it. Where the sort
+/// tells rows at the bound `apart`, what reaches it; where they are ties,
+/// only what goes past it, which at the end of what a time can be is
+/// nothing.
+fn beside_the_bound(units: Vec<(Unit, Option<Pages>)>, newest: Newest, bound: i64, apart: bool) -> Vec<Unit> {
+    match if apart { Some(bound) } else { newest.past(bound) } {
+        Some(reach) => pages_within_reach(units, newest, reach),
+        None => Vec::new(),
+    }
 }
 
 /// What to read of each row group of a file whose row groups hold `sizes`
@@ -2940,11 +3009,23 @@ const READ_FIRST: usize = 4;
 const READ_FIRST_MOST: usize = 16;
 
 /// A scan left more row groups than this has the times read first: see
-/// [`LogsTable::read_first`]. It is the count up to which a scan under
-/// such a sort keeps the streams it was planned with ([`crate::soon`]),
-/// which are one for each of its row groups, all asked for at once, where
-/// the reader has as many streams; the scans of more are those held to a
-/// few streams there, which read one row group after another.
+/// [`LogsTable::read_first`]. It is the count up to which the scans under
+/// such a sort keep the streams they were planned with ([`crate::soon`]),
+/// which are one for each row group, all asked for at once, where the
+/// reader has as many streams; scans of more are held to a few streams
+/// there, which read one row group after another.
+///
+/// The two are not counted alike. This mark counts the row groups of
+/// the one scan whose rows are read for their times: those a question's
+/// time range holds whole, which are all there are where it bounds no
+/// time inside a file. The streams are settled for the sort's scans
+/// together, that one with the scan of the row groups the range ends
+/// within. So a question whose range ends inside files may be held to the
+/// few streams, with more than this many row groups between its scans,
+/// and have no times read, with no more than this many held whole:
+/// thirty of each is such a question. It is planned as it was before
+/// times were read at all. The reason above is not its reason, and what
+/// the times would save it was not measured.
 const READ_FROM_ROW_GROUPS: usize = 48;
 
 /// Which of `units` are read first for their times, for a query that keeps
@@ -2972,6 +3053,20 @@ fn first_read(units: &[Unit], newest: Newest, first: usize, most: usize) -> Opti
         read += 1;
     }
     (read <= most).then_some((order, read))
+}
+
+/// [`first_read`] for a table whose time column is `time`, as a scan reads
+/// times first: [`READ_FIRST`] row groups, and no more than
+/// [`READ_FIRST_MOST`]. None where the column may be without a value in a
+/// row: a row without a time is at no time, the sort puts it first or
+/// last by a rule of its own, and rows found by a bound read of the other
+/// rows' times would leave it out. No table has such a column today, a
+/// time being asked of every row of each kind of table there is.
+fn first_read_of(time: &arrow::datatypes::Field, units: &[Unit], newest: Newest) -> Option<(Vec<usize>, usize)> {
+    if time.is_nullable() {
+        return None;
+    }
+    first_read(units, newest, READ_FIRST, READ_FIRST_MOST)
 }
 
 /// The rows a query keeps of those its filters choose: the `rows` with the
@@ -3499,13 +3594,9 @@ impl LogsTable {
                         let before = checked.len() + keyed_units.len();
                         // As many rows as are kept are in hand at the bound or past it. Where rows at
                         // the bound are ties, only what goes past it can still hold a row kept.
-                        match if self.tells_apart(newest) { Some(read.bound) } else { newest.past(read.bound) } {
-                            Some(reach) => {
-                                checked = pages_within_reach(self.paged(checked).await?, newest, reach);
-                                keyed_units = pages_within_reach(self.paged(keyed_units).await?, newest, reach);
-                            }
-                            None => (checked, keyed_units) = (Vec::new(), Vec::new()),
-                        }
+                        let apart = self.tells_apart(newest);
+                        checked = beside_the_bound(self.paged(checked).await?, newest, read.bound, apart);
+                        keyed_units = beside_the_bound(self.paged(keyed_units).await?, newest, read.bound, apart);
                         self.work.row_groups_out_of_reach.fetch_add((before - checked.len() - keyed_units.len()) as u64, Relaxed);
                         times_said = Some(Said::Read(read));
                     }
@@ -3972,13 +4063,13 @@ mod tests {
     fn of_ties_at_the_bound_as_many_are_kept_as_the_sort_still_wants() {
         let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
         let read = |row_group: usize, rows: &[(u64, i64)], most: u64, latest: bool| {
-            let mut held = Furthest::of(most, latest);
+            let mut held = Counted::reading(most, latest, rows.len() as u64, count_of(&nobodys()));
             for &(place, time) in rows {
                 held.read(place, time);
             }
             (Unit { file: file.clone(), row_groups: 4, row_group, access: RowGroupAccess::Scan, rows: rows.len() as u64, times: None, footer: None }, held.done())
         };
-        let held = |read: &[(Unit, Furthest)]| read.iter().map(|(_, kept)| kept.rows().to_vec()).collect::<Vec<_>>();
+        let held = |read: &[(Unit, Counted)]| read.iter().map(|(_, kept)| kept.rows().to_vec()).collect::<Vec<_>>();
         // Five rows kept, the latest, and the bound at 7. Two rows are past it, so three of the six at it are wanted:
         // the two of the row groups that hold a row past it first, then one of the first other row group read.
         let latest = Newest { rows: 5, latest: true, finer: false };
@@ -3997,6 +4088,135 @@ mod tests {
         let mut level = vec![read(0, &[(0, 7), (1, 7)], 3, true), read(1, &[(0, 7), (1, 7)], 3, true), read(2, &[(0, 7), (1, 7)], 3, true)];
         ties_wanted(&mut level, Newest { rows: 3, latest: true, finer: false }, 7);
         assert_eq!(held(&level), [vec![(0, 7), (1, 7)], vec![(0, 7)], vec![]]);
+    }
+
+    /// A count of what nobody's question holds, which refuses nothing.
+    fn nobodys() -> Arc<dyn datafusion::execution::memory_pool::MemoryPool> {
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+    }
+
+    /// A part of that count for a test's rows, with nothing counted yet.
+    fn count_of(pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> datafusion::execution::memory_pool::MemoryReservation {
+        datafusion::execution::memory_pool::MemoryConsumer::new("the times of a test").register(pool)
+    }
+
+    /// What reads a row group's times takes the room that was counted for
+    /// it ([`held_reading`]) before it reads a row, and holds that and no
+    /// more to the last row: twice the rows the sort keeps, 64 where that
+    /// is more, the row group's own where they are fewer. The count is its
+    /// own part of what was asked for the round, and stays so when the row
+    /// group is read. When the rows are cut to those held on, the count is
+    /// of the room they have, and when they are let go nothing is counted.
+    #[test]
+    fn what_reads_a_row_groups_times_holds_the_room_that_was_counted_for_it() {
+        let pool = nobodys();
+        let round = count_of(&pool);
+        for (rows, kept) in [(50u64, 5u64), (64, 5), (65, 5), (1_000, 5), (10, 100), (150, 100), (200, 100), (5_000, 100), (1, 1)] {
+            let bytes = held_reading(rows, kept);
+            round.try_grow(bytes).unwrap();
+            let mut reading = Counted::reading(kept, true, rows, round.split(bytes));
+            assert_eq!((reading.held(), round.size(), pool.reserved()), ((bytes, bytes), 0, bytes), "{rows} rows of which {kept} are kept, before one is read");
+            for place in 0..rows {
+                reading.read(place, (place % 7) as i64);
+                assert_eq!(reading.held(), (bytes, bytes), "{rows} rows of which {kept} are kept, at row {place}");
+            }
+            let mut read = reading.done();
+            assert!(read.held().0 <= bytes && read.held().1 == bytes && pool.reserved() == bytes, "{rows} rows of which {kept} are kept: {:?} when read", read.held());
+            read.retain(|&(place, _)| place % 2 == 0);
+            assert_eq!((read.held().1, pool.reserved()), (read.held().0, read.held().0), "{rows} rows of which {kept} are kept, cut to the rows held on");
+            assert_eq!(read.held().0, read.rows().len() * 16);
+            drop(read);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// The times of one row group are taken from the batches of its time
+    /// column in the order they come, each at its place among the rows
+    /// read, and with a floor only those at it or past it. They are the
+    /// row group's or they are nothing: batches that hold a row more or a
+    /// row fewer than were chosen of it, or a row without a time, fail the
+    /// reading, and no bound is found by them.
+    #[tokio::test]
+    async fn the_times_of_a_row_group_are_read_whole_or_the_reading_fails() {
+        let pool = nobodys();
+        let batches = |may_be_missing: bool, times: Vec<Vec<Option<i64>>>| -> SendableRecordBatchStream {
+            let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(col::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), may_be_missing)]));
+            let batches: Vec<Result<RecordBatch>> = times.into_iter().map(|times| Ok(RecordBatch::try_new(schema.clone(), vec![Arc::new(arrow::array::TimestampMicrosecondArray::from(times).with_timezone("UTC"))]).unwrap())).collect();
+            Box::pin(RecordBatchStreamAdapter::new(schema, futures::stream::iter(batches)))
+        };
+        let five = || vec![vec![Some(5), Some(9), Some(7)], vec![Some(9), Some(1)]];
+        let latest = |rows| Newest { rows, latest: true, finer: false };
+        let reading = |most: u64, rows: u64| Counted::reading(most, true, rows, count_of(&pool));
+        // The two latest of five rows in two batches, each at its place among the five.
+        let read = read_times(batches(false, five()), 5, latest(2), None, reading(2, 5)).await.unwrap();
+        assert_eq!(read.rows(), [(1, 9), (3, 9)]);
+        // With a floor, the rows at it or past it, at the places they have among all five.
+        let read = read_times(batches(false, five()), 5, latest(5), Some(7), reading(5, 5)).await.unwrap();
+        assert_eq!(read.rows(), [(1, 9), (2, 7), (3, 9)]);
+        // A row fewer than were chosen of the row group, and a row more.
+        for chosen in [6, 4] {
+            let said = read_times(batches(false, five()), chosen, latest(2), None, reading(2, chosen)).await.unwrap_err().to_string();
+            assert!(said.contains(&format!("the times of 5 rows were read of a row group {chosen} rows were chosen of")), "{said}");
+        }
+        // A row without a time.
+        let said = read_times(batches(true, vec![vec![Some(5), None, Some(7)]]), 3, latest(2), None, reading(2, 3)).await.unwrap_err().to_string();
+        assert!(said.contains("rows of no time"), "{said}");
+        // A column that may be without one and is not: its times are read.
+        let read = read_times(batches(true, vec![vec![Some(5), Some(9), Some(7)]]), 3, latest(2), None, reading(2, 3)).await.unwrap();
+        assert_eq!(read.rows(), [(1, 9), (2, 7)]);
+    }
+
+    /// At the end of what a time can be no time is past a bound, and no
+    /// row group goes past it: none is read for its times in its turn.
+    /// Where the sort tells rows at the bound apart the unread row groups
+    /// are all handed back for the scan, which is given those that reach
+    /// the bound; where rows at the bound are ties none of them is wanted,
+    /// nor any row group of the question's other scans. One step from the
+    /// end a row group still goes past the bound.
+    #[test]
+    fn at_the_end_of_time_nothing_goes_past_a_bound() {
+        let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
+        let three = |times: [(i64, i64); 3]| -> Vec<(Unit, Option<Pages>)> {
+            times.iter().enumerate().map(|(row_group, &times)| (Unit { file: file.clone(), row_groups: 3, row_group, access: RowGroupAccess::Scan, rows: 40, times: Some(times), footer: None }, None)).collect()
+        };
+        let which = |units: Vec<Unit>| units.iter().map(|unit| unit.row_group).collect::<Vec<_>>();
+        let both = |(read, unread): (Vec<Unit>, Vec<Unit>)| (which(read), which(unread));
+        let (latest, earliest) = (Newest { rows: 5, latest: true, finer: false }, Newest { rows: 5, latest: false, finer: false });
+        let (last, first) = (i64::MAX, i64::MIN);
+        // A bound with times past it: what goes past it is read, and what goes no further is handed
+        // back where rows at the bound are told apart.
+        assert_eq!(both(past_the_bound(three([(0, 60), (0, 50), (0, 40)]), latest, 50, true)), (vec![0], vec![1, 2]));
+        assert_eq!(both(past_the_bound(three([(0, 60), (0, 50), (0, 40)]), latest, 50, false)), (vec![0], vec![]));
+        assert_eq!(both(past_the_bound(three([(40, 90), (50, 90), (60, 90)]), earliest, 50, true)), (vec![0], vec![1, 2]));
+        // The latest time there is, and the earliest.
+        assert_eq!(both(past_the_bound(three([(0, last), (0, last), (0, 40)]), latest, last, true)), (vec![], vec![0, 1, 2]));
+        assert_eq!(both(past_the_bound(three([(0, last), (0, last), (0, 40)]), latest, last, false)), (vec![], vec![]));
+        assert_eq!(both(past_the_bound(three([(first, 9), (first, 9), (5, 9)]), earliest, first, true)), (vec![], vec![0, 1, 2]));
+        assert_eq!(both(past_the_bound(three([(first, 9), (first, 9), (5, 9)]), earliest, first, false)), (vec![], vec![]));
+        // One before the latest: the row group that reaches the latest goes past it.
+        assert_eq!(both(past_the_bound(three([(0, last), (0, last - 1), (0, 40)]), latest, last - 1, false)), (vec![0], vec![]));
+        assert_eq!(both(past_the_bound(three([(0, last), (0, last - 1), (0, 40)]), latest, last - 1, true)), (vec![0], vec![1, 2]));
+        // The row groups of the question's other scans: what reaches the bound where its rows are told
+        // apart, what goes past it where they are ties, and at the end nothing does.
+        assert_eq!(which(beside_the_bound(three([(0, 60), (0, 50), (0, 40)]), latest, 50, true)), [0, 1]);
+        assert_eq!(which(beside_the_bound(three([(0, 60), (0, 50), (0, 40)]), latest, 50, false)), [0]);
+        assert_eq!(which(beside_the_bound(three([(0, last), (0, last), (0, 40)]), latest, last, true)), [0, 1]);
+        assert!(beside_the_bound(three([(0, last), (0, last), (0, 40)]), latest, last, false).is_empty());
+        assert_eq!(which(beside_the_bound(three([(first, 9), (first, 9), (5, 9)]), earliest, first, true)), [0, 1]);
+        assert!(beside_the_bound(three([(first, 9), (first, 9), (5, 9)]), earliest, first, false).is_empty());
+    }
+
+    /// No times are read first of a table whose time column may be without
+    /// a value in a row, whatever its row groups are: of one whose rows all
+    /// have a time, the row groups that end latest.
+    #[test]
+    fn no_times_are_read_first_where_a_row_may_be_without_a_time() {
+        let file = Arc::new(File { key: Path::from("f"), size: 0, rows: 0, min_ts_ns: 0, max_ts_ns: 0, index: None });
+        let units: Vec<Unit> = (0..6).map(|row_group| Unit { file: file.clone(), row_groups: 6, row_group, access: RowGroupAccess::Scan, rows: 40, times: Some((0, 10 * row_group as i64)), footer: None }).collect();
+        let time = |may_be_missing: bool| arrow::datatypes::Field::new(col::TIMESTAMP, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), may_be_missing);
+        let latest = Newest { rows: 5, latest: true, finer: false };
+        assert_eq!(first_read_of(&time(false), &units, latest), Some((vec![5, 4, 3, 2, 1, 0], 4)));
+        assert_eq!(first_read_of(&time(true), &units, latest), None);
     }
 
     #[test]

@@ -431,8 +431,12 @@
   were held, which is one with more rows at the bound or past it than the
   sort keeps; and it tells them apart itself, under the sort's own word.
   Where those unread and whole row groups are more than 32, the scan has
-  the 32 streams of any scan under such a sort and not one for each, so
-  that the sort can pass by the ones it has no more use for.
+  no stream for each row group on that account and is given its streams as
+  any scan under such a sort is: 32 between the sort's scans where those
+  are of more than 48 row groups, so that the sort can pass by the ones it
+  has no more use for, and the streams it was planned with where they are
+  of no more (4 row groups read and 40 unread at the bound are 44 streams,
+  begun together) or where it checks the rows it reads.
 
   On a machine of sixteen processors, each asked again of a reader that
   keeps nothing of the data and each with the same rows, of three tables of
@@ -455,9 +459,10 @@
   Reading the times is a round of requests before the scan's own, and as
   many more as it takes to read the row groups that go past the time the
   first give, as many of them a round as the scan has streams
-  (`--scan-partitions`) at the most, each round moving the bound: one round,
-  and at the most one more for each such lot of the row groups the footers
-  left. The row groups of a round are chosen by the bound as it stood
+  (`--scan-partitions`) at the most. After each round the bound is found
+  again among the rows held, where it was or further on: one round, and at
+  the most one more for each such lot of the row groups the footers left.
+  The row groups of a round are chosen by the bound as it stood
   before it, and are all read though the first of them may give a time the
   others stop short of. A row group that reaches the bound and goes no
   further is not read for its times; nor, under a sort by the table's time,
@@ -470,7 +475,14 @@
   for each row group, up to `--scan-partitions`, and with as many asks for
   all its row groups at once: the times save it bytes and no round. The
   mark is the count of row groups whatever the streams are, and a reader
-  told fewer streams than such a scan has row groups was not measured. Of a
+  told fewer streams than such a scan has row groups was not measured. Nor
+  is the mark counted as the streams are where a question's time range ends
+  inside files. Such a question has two scans, of the row groups its range
+  holds whole and of those it ends within: the mark counts the first, whose
+  times are the ones read, and the 32 streams are for the two together. With
+  thirty row groups of each it is held to 32 streams and has no times read:
+  it is planned as it was before, the reason above is not its reason, and
+  what the times would save it was not measured. Of a
   billion rows the footers leave the common word's latest rows
   24 row groups of 134 MiB: with the times read first the hundred latest took
   205 ms where they took 235, and read 19 MiB, but the thousand latest took
@@ -505,12 +517,17 @@
   them; and after it the rows held, 16 bytes a row. A round after the first
   is of no more row groups than may hold 32 MiB so, and of one at the
   least, so a sort that keeps more than half a million rows has its row
-  groups' times read one a round. Under a hundred bytes kept beside each
-  row group's rows are not counted.
+  groups' times read one a round. Every row held is counted; what is kept
+  beside the rows of each row group read, under a hundred bytes for each,
+  is not.
   A read of the times that fails fails the question, as a read of its rows
   does, and the other reads of times made for it are ended as soon as the
-  plan's making runs again. The first question of a table whose writer has committed since its
-  file list was written is planned again at the newer version, as before,
+  plan's making runs again. What a read of the times holds stays counted to
+  its question until its rows are let go, also where the plan's making has
+  ended before it, at a read that failed or with the question: a reply that
+  waits for what its question held to be back waits for it. The first
+  question of a table whose writer has committed since its file list was
+  written is planned again at the newer version, as before,
   and its times are read again for that plan. So are those of a long
   question whose plan is made again for the long questions' streams
   (`--long-partitions`, `--long-scan-partitions`): the second reading is of

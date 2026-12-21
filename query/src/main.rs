@@ -181,7 +181,11 @@ struct Common {
     /// --scan-partitions, and with as many asks for all its row groups at
     /// once, so that the times are a round of requests before it, which
     /// pays where bytes cost more than a round does. 0: for every such
-    /// query.
+    /// query. The 48 are counted of the row groups a query's time range
+    /// holds whole, whose times are the ones read. A query whose range
+    /// ends inside files has a second scan, of the row groups it ends
+    /// within, and the few streams are for the two together: it may be
+    /// held to them and have no times read unless it is told so here.
     #[arg(long, value_name = "MIB")]
     read_times_from_mib: Option<u64>,
     /// Read each table for the first time from its version hint, two
