@@ -833,6 +833,39 @@
   bears an `Origin`, as a page's POST does; any other request there is
   answered 404, as one for no address of the server's. A server that
   was not started to be looked into has no such address, as before.
+- **A reader sends each part of a reply when it is written.** A reader
+  did not set `TCP_NODELAY` on the connections it accepts, as a server
+  and the client do on theirs. So a small part of a reply written while
+  the part before it was not yet acknowledged waited in the kernel for
+  that acknowledgement, and an asker's kernel that has nothing to send
+  puts its own off for tens of milliseconds. Two kinds of asker waited
+  for it. One that keeps a connection and asks again on it at once, or
+  within some tens of milliseconds, as a proxy before a reader does and
+  `curl` given two addresses: the end of every reply sent in parts
+  (lines of JSON, CSV, an Arrow stream) came some 50 ms after its first
+  part, and where rows came apart in time a row was held until the one
+  after it. And one that asks over HTTP/2, as `curl` does: the first
+  reply on each connection came some 50 ms late whatever its form, a
+  whole JSON answer and an MCP call among them. Now the reader sets the
+  option, and neither waits. What was measured, and where: on one
+  machine over loopback, a reader without the option and one with it
+  asked the same things turn about. On a kept connection asked again at
+  once, one row in parts ended 50 ms after it was asked for without the
+  option and 0.12 ms with it, and 200,000 rows as lines 48 ms and 3.3
+  ms; `curl`'s second transfer of that one row on a connection 46 ms and
+  0.14 ms; over HTTP/2 the first reply of a connection 47 to 55 ms and
+  0.23 to 0.30 ms. Nothing waited either way on a connection of its own
+  for each request, which is how the `siglake` client asks; on a kept
+  connection asked again 100 ms later; or for a reply sent whole over
+  HTTP/1.1, as a JSON answer, an MCP call and `/readyz` are. The largest
+  answers tried (2,000,000 rows, and 100,000 rows of a table, 100 to 150
+  MB each as lines, as CSV and as an Arrow stream) took as long and as
+  much of the reader's processors with the option as without, within
+  what their turns differ by, and went out in as many segments at the
+  segment size of a network. Nothing was measured across a network: an
+  asker far from its reader has that path's own times, and one whose
+  system puts acknowledgements off for longer, or not at all, waited
+  longer, or not at all.
 - **An upload in parts that will not be ended is given up in the store.** A
   store keeps the parts of an upload that is neither ended nor given up, in
   no listing and charged for, until a rule of the bucket clears them. Three
