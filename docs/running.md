@@ -1055,7 +1055,7 @@ For `siglake ingest`:
 | `--wal-stop-at-damage` | off | A start that finds a file of its log damaged ends there and says where, with nothing of that file replayed and the file left as it was found, and a table whose log is found so later is not opened. What a loss of power leaves at a file's end is no damage and does not stop it where the file system can be asked which bytes of a file it wrote (ext4, XFS); where it cannot, a start may read as damage what nobody was acknowledged for, and stops at that too. So it does at a request cut short that holds a whole request, which whoever sends requests can bring about with a kill in the middle of its write. Off, the start goes on: it keeps the file as it found it under `damaged` in `--wal-dir`, replays every request it can read, and says and counts what it left out ("A log that is damaged"). |
 | `--index` | the default list | What is built beside each file. The default is what questions are answered from, with the resource's and scope's attribute values for logs and spans (5.8% of the load rate and 7.3 bytes a row at ten billion rows) and every attribute's for metrics. `none` writes Parquet alone, faster, with every question a scan. A table keeps the indexes it was made with. Its words are of letters and digits of any script whatever list is given (`any-script` in the list the table keeps, `siglake.index.list`); a table made by `0.1.0-test.6` or earlier keeps words of ASCII letters and digits, a server of several tables writes it as it was made, and a server given it by `--sink` does not start. |
 | `--order` | `service-severity-body` | The order of rows in a file. The default puts rows whose text begins alike together: an index a third smaller and questions that read less, for about 8% of the ingest rate. |
-| `--max-file-terms` | 4,194,304 | The most different terms the text of one file's rows may hold. A file is ended where its rows hold as many, and the rows of the batch after them are written as files of their own, in the same commit. Rows whose words are mostly their own (ids, addresses, hashes, encoded bytes) otherwise fill a worker's table of terms by the row, and a load of them killed a server within seconds. A file of ordinary logs holds a tenth of this or less and is not cut. `0` is no bound. See "Rows whose words are mostly their own". |
+| `--max-file-terms` | 4,194,304 | The most different terms the text of one row group of a file may hold, in the index a server builds by default; a file is one row group unless `--row-group-rows` is under the rows of a batch. A file is ended where its rows hold as many, and the rows of the batch after them are written as files of their own, in the same commit. Rows whose words are mostly their own (ids, addresses, hashes, encoded bytes) otherwise fill a worker's table of terms by the row: a load of rows with 32 or 64 such words each killed a server within seconds, and one of 16 killed a server of nine workers in 32 GiB 26 s in, which with the bound held 18.86 GiB. A term longer than sixteen bytes counts as four: counted as one, rows of 64 words of 32 hexadecimal digits held 28.61 GiB of such a server's 32, and counted as four 15.53 GiB, in 2.5 times the files, whose first merge took 2.9 times as long (3,331 s against 1,147 s for ten million rows), since a merge's time for a term grows with the files it merges. The default has a cost for rows with eight or more words of their own each (two, where the words are longer than sixteen bytes), which fill it in a batch: nothing with 4 such words a row, 1.9 times the files with 8, and 3 times with 16, whose merges ended 49 to 121 s later. The bound keeps a server alive and its senders waiting; it does not make merges keep up: after 25 minutes of rows of 64 such words at 392,501 a second, 3 of 55 merges had ended and the table was of 11,995 files, and an hour later 14 had. A file of Hippodrome's logs or of the hard corpus's holds a tenth of it or less and is not cut. `0` is no bound; any other value under 1,048,576 is refused, since a bound near what ordinary files hold ends their files early and shrinks every worker's batches. It does not bound `--index inverted` or `all`, the filter of terms of a file of several row groups, the values of attributes and of fields, the files made of late rows, or what a merge holds. See "Rows whose words are mostly their own". |
 | `--merge` | on | Files of commits are put together behind ingest (7% of the committed rate of a billion-row load): a table of the small files ingest commits is slow to ask. |
 | `--compactor` | off | Say it when a compactor is beside the server. |
 | `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
@@ -2026,33 +2026,88 @@ workers and 115 of 3,605 with twelve.
 
 A worker builds the index of a file's words in a table of the different
 terms the text of the file's rows holds. Ordinary logs repeat their
-words: a file of Hippodrome's held 167,000 different terms on average and
-one of the hard corpus's 102,000, whatever its rows. Rows whose words are
-mostly their own (ids, addresses, hashes, encoded bytes: dozens of words
-in every row that no other row has) fill the table by the row. A batch of
-524,288 rows with 64 such words each is 33 million terms, and a worker
-held 11.8 KiB for each row it had in hand, ten times the row's OTLP.
+words: a file of Hippodrome's held 167,000 different terms on average
+and one of the hard corpus's 102,000, and no file of either more than
+393,216, whatever its rows. Rows whose words are mostly their own (ids,
+addresses, hashes, encoded bytes: words in every row that no other row
+has) fill the table by the row. A batch of 524,288 rows with 64 such
+words each is 33 million terms, and a worker held 11.8 KiB for each row
+it had in hand, ten times the row's OTLP.
 
-A file is now ended where the text of its rows holds `--max-file-terms`
-different terms (4,194,304), and the rows of the batch after them go on
-as files of their own, in the same commit. A worker whose file was cut
-takes fewer rows a batch from then on, and more again when its files
-hold few terms. The server says so the first time, and counts the files
-at `/metrics` (`siglake_files_cut_by_terms`):
+A file is now ended where that table holds `--max-file-terms` different
+terms (4,194,304), and the rows of the batch after them go on as files
+of their own, in the same commit. A term longer than sixteen bytes
+counts as four: it has no place in the table, and holds several times
+what a shorter one does in a map beside it. The table is found full
+before a row is read and never within one: a file has one row at the
+least, and its table holds up to the bound and its last row's terms. A
+worker whose file was ended so takes batches of half the rows that file
+was left from then on, though no fewer than a sixty-fourth of
+`--batch-rows` (8,192 rows of the default), and of twice as many again
+after each batch whose file holds under a quarter of the bound. A worker
+with nothing to do for 30 s ends, and the one begun in its place starts
+at `--batch-rows`: its first batch of such rows is cut again. The server
+says it once for a table, and counts the files at `/metrics`
+(`siglake_files_cut_by_terms`):
 
 ```
-worker 2: a file was ended at 65512 rows, where the text of its rows held 4194304 different terms (--max-file-terms), and the rows after them were written as files of their own. Rows whose words are mostly their own do this. The worker's batches are of 32756 rows from now on, and of more again when its files hold few terms. Said once; counted at /metrics as siglake_files_cut_by_terms.
+table s3://my-bucket/tables/logs: a file was ended at 65512 rows, where its index's table of terms held 4194318 different terms of their text as --max-file-terms counts them (4194304; a term longer than sixteen bytes is counted as 4), and the batch's rows after them were written as files of their own, in the same commit. Rows whose words are mostly their own do this. Worker 1's batches are of 32756 rows from now on, and of more again when its files hold few terms. Said once for the table; counted at /metrics as siglake_files_cut_by_terms.
 ```
 
-What was measured: 20 million log records of 1,197.8 bytes of OTLP, each
-with 64 words of sixteen hexadecimal digits that no other record has (and
-the same with 32), sent without pause over sixteen connections to a
-server on its defaults but for the workers and threads of a shape, the
-sender on the server's machine (16 processors, 61.6 GiB). One load each;
-"most resident" is the kernel's high-water mark while the records were
-taken, and a kill's seconds are counted from the load's first request:
+`--max-file-terms 0` is no bound. Any other value under 1,048,576 is
+refused when the server starts. Lowering the bound toward what ordinary
+files hold ends their files early too, and every worker's batches shrink
+with them; 1,048,576 is more than twice what any file of the two corpora
+above held.
 
-| words of its own a record | server | before | this release | records/s | MiB/s | most resident | files, of them cut |
+**What the bound does not hold.** It is the bound of one table: the
+terms of the text column (a log's body) of one row group, in the index a
+server builds by default. A file is one row group unless
+`--row-group-rows` is under the rows of a batch. A server has other
+tables that grow with the terms of what it is sent, and the flag bounds
+none of them:
+
+- `--index inverted` and `--index all` build an index of words from a
+  table of the whole batch's terms. The flag cuts nothing there and says
+  nothing.
+- A file of several row groups has a filter of its terms, built from a
+  table of the whole file's.
+- The values of attributes (the resource's and the scope's in a table of
+  logs or of spans, every attribute's in a table of metric data points)
+  and of the service, severity and scope columns have tables of their
+  own.
+- Late rows that are folded into their days ("Rows that come late") are
+  written as files of up to 262,144 rows or 512 MiB with no bound on
+  their terms, by a server that merges and by a compactor.
+- A merge builds its file's index of every term of its sources' rows,
+  and nothing here bounds what it holds; what the merges measured below
+  held is said there.
+
+None of the first four was loaded with rows of words of their own: a
+server may be killed by such rows there as it was here before.
+
+**Which program each load below is of.** The loads below were run on
+this change as it was first made, which counted every term as one
+whatever its length and had no floor under the bound or under a worker's
+batches, except those said to be on the program as it is now. But for
+the one load of longer words that the weighing was made for, their words
+are of sixteen hexadecimal digits, no longer than sixteen bytes, which
+count as one now as then, and no worker's batches in them came near the
+floor (about 32,750 rows at the fewest, the floor 8,192): the program as
+it is now cuts such rows where that one did. One of them, run again on
+the program as it is now, came out as it had: it is said under "Longer
+words".
+
+**Rows of 32 and 64 words of their own: killed before, held now.** 20
+million log records of 1,197.8 bytes of OTLP, each with 64 words of
+sixteen hexadecimal digits that no other record has (and the same with
+32), sent without pause over sixteen connections to a server on its
+defaults but for the workers and threads of a shape, the sender on the
+server's machine (16 processors, 61.6 GiB). One load each; "most
+resident" is the kernel's high-water mark while the records were taken,
+and a kill's seconds are counted from the load's first request:
+
+| words of its own a record | server | before | with the bound | records/s | MiB/s | most resident | files, of them cut |
 |---|---|---|---|---|---|---|---|
 | 64 | 16 workers, the machine's memory | killed 9 s in (1.0.1), 11 s in | held, four loads | 548,123 to 591,829 | 626.1 to 676.0 | 31.8 to 33.4 GiB | 413 to 424, 98 to 111 |
 | 32 | 16 workers, the machine's memory | killed 12 s in | held | 1,168,700 | 728.7 | 26.5 GiB | 240, 63 |
@@ -2061,59 +2116,167 @@ taken, and a kill's seconds are counted from the load's first request:
 
 "Before" is this release's program before the change, and for the first
 line 1.0.1's own as well: the kernel killed each. A server killed so was
-killed again when it started on its log, before it listened. This
-release's program started on such a log on its defaults: 332 segments
-of it (7,804,000 records) were replayed in 12 s and committed 27 s after
-the start, with 27.8 GiB resident at the most, and every record of them
-was in the table.
+killed again when it started on its log, before it listened. With the
+bound a server started on such a log on its defaults: 332 segments of it
+(7,804,000 records) were replayed in 12 s and committed 27 s after the
+start, with 27.8 GiB resident at the most, and every record of them was
+in the table. The bound does not make a server small: sixteen workers
+held 31.8 to 33.4 GiB of the machine's 61.6 under these rows, about 2
+GiB a worker.
 
-What the bound costs is files: these loads wrote one for every 48,000
-records where a batch is 524,288. The merges behind ingest put them
-together as they do any files, and slowly, since a merged file's index
-is built of every term of its rows on one processor. With nine workers
-in 32 GiB the first merge, of 11.2 million of these records, took 974 s
-and the second, of 8.8 million, 664 s; on the machine's memory 1,163 s
-for 11.4 million and 593 s for 8.6 million; with fourteen workers in 48
-GiB 1,158 s for 11.7 million and 592 s for 8.3 million. No merge failed
-and no server was killed. While only a merge ran a server held 6.6 GiB
-at the most (samples a second apart); the most it held in the whole run
-was what it held while it took the records. The tables came to two files
-with every record once, and a word of a record found its row from the
-merged file's index (128 MB of it read) and by reading every row. A stop
-waits for a merge under way, as it does for any merge: a server told to
-stop a minute after its load, its first merge (of 11.0 million records)
-under way, stopped 1,013 s later with that merge committed and the other
-files as they were; with none under way it took a second.
+**Rows of 4, 8 and 16 words of their own: what the default costs them.**
+4,194,304 terms over a batch of 524,288 rows is eight new terms a row.
+Rows with about eight or more words of their own each (a UUID is five
+terms; a trace id of 32 hexadecimal digits is one that counts as four)
+have a file ended in their worker's first batch, and the worker then
+takes batches of half the rows that fill the bound and stays there,
+since its files hold a quarter of the bound or more. Such rows are
+written as more files, and with sixteen words they are also rows that
+killed a server before. Made-up log records as above with 4, 8 and 16
+words of their own (160, 100 and 50 million of them: 177.8, 245.8 and
+381.8 bytes of OTLP a record), this release's program before the change
+and with it, turn about, two loads each on the machine's memory with
+sixteen workers, and one each with nine workers in 32 GiB; the server
+was left up until no merge had been under way for 60 s, and "merges
+ended" is the server's own sample at which the last of them had ended,
+counted from the load's first request:
+
+| words of its own a record | program | records/s | MiB/s | most resident | files written, of them cut | records a file | merges ended | files left |
+|---|---|---|---|---|---|---|---|---|
+| 4 | before | 6,041,159 and 5,917,814 | 1,024.3 and 1,003.4 | 26.1 and 25.2 GiB | 279 and 280, none | 573,477 and 571,429 | 99 and 89 s | 17 and 18 |
+| 4 | with the bound | 5,982,447 and 5,907,752 | 1,014.4 and 1,001.7 | 26.8 and 25.3 GiB | 279 and 280, none | 573,477 and 571,429 | 90 and 86 s | 18 and 18 |
+| 8 | before | 3,628,305 and 3,760,161 | 850.5 and 881.4 | 34.9 and 34.6 GiB | 181 and 184, none | 552,486 and 543,478 | 136 and 120 s | 11 and 12 |
+| 8 | with the bound | 3,664,695 and 3,726,096 | 859.0 and 873.4 | 26.3 and 26.3 GiB | 341 and 347, 16 and 16 | 293,255 and 288,184 | 141 and 134 s | 12 and 12 |
+| 16 | before | 1,980,237 and 2,008,621 | 721.0 and 731.3 | 46.7 and 48.9 GiB | 98 and 100, none | 510,204 and 500,000 | 119 and 133 s | 6 and 6 |
+| 16 | with the bound | 2,114,480 and 2,099,592 | 769.9 and 764.5 | 26.2 and 24.1 GiB | 300 and 296, 24 and 24 | 166,667 and 168,919 | 182 and 240 s | 6 and 5 |
+| 16, nine workers in 32 GiB | before | killed 26 s in | | | | | | |
+| 16, nine workers in 32 GiB | with the bound | 1,523,694 | 554.8 | 18.86 GiB, 59% | 301, 14 | 166,113 | 313 s | 5 |
+
+With four words nothing is cut and the two programs are one within the
+loads' own spread. With eight the files are 1.9 times as many, the rate
+the same and the merges' end within 21 s of it, and the server holds
+26.3 GiB where it held 34.6 to 34.9. With sixteen the files are 3 times
+as many and the rate 5 to 7% higher; the server holds 24.1 to 26.2 GiB
+where it held 46.7 to 48.9 of the machine's 61.6, and with nine workers
+in 32 GiB it holds 18.86 GiB where the program before the change was
+killed 26 s into the load. The cost there is the merges, which had three
+times the files to put together and ended 49 to 121 s later (182 and 240
+s against 119 and 133 s), with the same five or six files left. No merge
+failed, and each server stopped in a second. A worker's batches stay at
+half the rows that fill the bound for as long as such rows come: 166,000
+records a file with sixteen words, 290,000 with eight.
+
+**Longer words.** The words above are of sixteen hexadecimal digits, the
+longest a place of the table holds. A longer one (a trace id is 32) is
+kept in a map beside the table with an allocation of its own, and a
+worker holds several times as much for it. Counted as one term each, as
+this change first counted them, 4,194,304 of them cost a worker about
+1.2 GiB more than as many short ones: 20 million records as above with
+64 words of 32 hexadecimal digits each (2,221.8 bytes of OTLP a record),
+sent to nine workers in 32 GiB, were taken at 185,894 a second (393.9
+MiB/s) with 28.61 GiB resident at the most, 89% of the 32, where the
+words of sixteen digits held 17.7 and 17.9 GiB; 586 files, 77 of them
+cut. That is 3.4 GiB short of a kill, under 64 such words a row. So a
+term longer than sixteen bytes counts as four toward the bound, and the
+same load on the program as it is now was taken at 209,277 a second
+(443.4 MiB/s) with 15.53 GiB at the most (49%): 1,465 files, 192 of them
+cut, 2.5 times the files, of 13,700 records each where they were of
+34,000, the workers' batches at the floor of 8,192 rows. Its merges pay
+for the files. The first, of 10.3 million records in 749 files, took
+3,331 s and did not fail, where by the count alone one of 10.2 million
+records in 254 files took 1,147 s and one of 8.7 million in 305 files
+1,169 s: 2.9 times as long for as many records. The second, of the other
+9.7 million, was not begun: the server was told to stop 2,700 s after
+the load and stopped when the first had ended, 546 s later. The words of
+sixteen digits are counted as they were: the 20 million records of 64
+such words, on the program as it is now, were taken at 406,747 a second
+(464.6 MiB/s) with 17.7 GiB at the most (17.9 and 17.7 before), in 397
+files, 40 of them cut (411 and 400, 45 and 41 before). Its two merges,
+of 11.1 and 8.9 million records, took 957 s and 669 s (974 s and 664 s
+before), and none failed.
+
+**What the bound costs: files, and merges that fall far behind.** The
+loads of 64 words wrote a file for every 48,000 records where a batch is
+524,288. The merges behind ingest put them together as they do any
+files, and slowly, since a merged file's index is built of every term of
+its rows on one processor, and each term is asked of every file the
+merge has: the time a term takes grows with the files merged. In the
+merges measured here the index took 0.33 microseconds for each of the
+records' own words where 32 files were merged and 0.49 where 73 were
+(rows of 16 words), 1.17 with 182 files and 1.34 with 215 (64 words of
+sixteen digits), 1.75 with 254 and 2.08 with 305 (64 words of 32 digits,
+each counted as one), and 5.04 with 749 (the same, each counted as
+four). So files that are cut small are merged more slowly, and not only
+in greater number. After a load of 20 million records of 64 words of
+sixteen digits with nine workers in 32 GiB the first merge, of 11.2
+million records, took 974 s and the second, of 8.8 million, 664 s; on
+the machine's memory 1,163 s for 11.4 million and 593 s for 8.6 million;
+with fourteen workers in 48 GiB 1,158 s for 11.7 million and 592 s for
+8.3 million. No merge failed and no server was killed. While only a
+merge ran a server held 6.6 GiB at the most (samples a second apart);
+the most it held in the whole run was what it held while it took the
+records. The tables came to two files with every record once, and a word
+of a record found its row from the merged file's index (128 MB of it
+read) and by reading every row. Three merges at once (`--merge-jobs`)
+are no slower than one: after 99 s of such a load (38.8 million records)
+that server's three merges, of 10.0 to 11.0 million records each, ended
+833 to 981 s after they began, and while only they ran it held 9.6 to
+9.9 GiB from first to last. That is 32,000 records a second put together
+where 393,000 a second come in. A stop waits for a merge under way, as
+it does for any merge: a server told to stop a minute after its load,
+its first merge (of 11.0 million records) under way, stopped 1,013 s
+later with that merge committed and the other files as they were; with
+none under way it took a second.
+
+So a load of such rows that goes on outruns its merges. The bound is
+what keeps the server alive, and its senders waiting, while they fall
+behind; it does not make the merges keep up. The records of 64 words of
+sixteen digits sent over and over for 25 minutes to the server of nine
+workers in 32 GiB (one load, on this change as it was first made):
+588,990,000 records at 392,501 a second (448.4 MiB/s; 386,363 to 393,799
+a second by windows of five minutes), and the server was not killed. The
+kernel's mark stood at 21.35 GiB two minutes in, at 21.47 at eleven, and
+at 21.75 GiB (68% of the 32) from 1,317 s to the end: a step or a slow
+rise, which one load does not tell apart. Requests waited 4.0 s at the
+longest, and one was refused as full 5 s in. The records went into
+12,672 files of 46,500 each (42 of them cut; the rest were the whole
+batches of workers held at half the rows that fill the bound). Of 55
+merges planned 3 had ended when the load did and 52 were under way or
+waiting their turn, and the table was of 11,995 files. In the hour after
+it, with nothing coming in, 11 more ended and none failed: 14 of the 55,
+with 41 under way or waiting, 9,552 files of the table, and the mark
+where it was. Told to stop then, the server stopped 897 s later: the
+three merges it had under way ended (17 in all), those waiting their
+turn were left, and the table was of 8,804 files. A reader asked that
+table twice. The count of all its rows (588,990,000) took 0.09 s, with
+no file read; the count of the rows with one word of a record, found by
+the index of words in the 30 rows that have it, took 9.18 s, with 776.8
+MB read. That is all that was asked of it: what a reader makes of a
+table of thousands of such files was not measured beyond those two, nor
+what a server holds under such a load for longer than 25 minutes.
 
 Such rows are heavy in the store, and their index heavier than their
-rows: these 20 million records, 22.3 GiB of OTLP, were 10.8 GiB of
-Parquet and 14.2 GiB of index, every word being a term of its own, and
-their two merged files were as much (24.9 GiB).
+rows: 20 million of the records of 64 words, 22.3 GiB of OTLP, were 10.8
+GiB of Parquet and 14.2 GiB of index, every word being a term of its
+own, and their two merged files were as much (24.9 GiB).
 
-These are loads of 20 million records, over in less than a minute:
-their merges ran after the records were taken. A load that goes on
-outruns the merges, and the bound keeps the server alive while they
-fall behind. The same records sent over and over for 480 s to the
-server of nine workers in 32 GiB (392,870 a second, 448.8 MiB/s: 188.7
-million records in 4,052 files) had a merge planned every half minute
-and none ended, since three are built at once (`--merge-jobs`) and each
-takes a quarter of an hour. The server held 21.6 GiB at the most (68%)
-and was not killed. Three at once are no slower than one: after 99 s of
-such a load (38.8 million records) that server's three merges, of 10.0
-to 11.0 million records each, ended 833 to 981 s after they began, and
-while only they ran it held 9.6 to 9.9 GiB from first to last. That is
-32,000 records a second put together where 393,000 a second came in. A
-table under such a load stays in small files, eight more a second here,
-until the load lets the merges catch up. What a server holds when such
-a load goes on for longer than a merge takes was not measured.
-
-Ordinary logs are not cut. Hippodrome's billion log records and the
-hard corpus's cut no file, two loads of each with the bound and two
-without, turn about: 7,236,729 and 7,326,585 records a second with it
-(2,965.6 and 3,002.4 MiB/s) against 7,176,135 and 7,253,571 (2,940.8
-and 2,972.5) for Hippodrome's, and 4,060,105 and 4,037,520 (3,185.8 and
-3,168.1 MiB/s) against 3,875,753 and 4,009,872 (3,041.2 and 3,146.4)
-for the hard corpus's.
+**Logs that repeat their words are not cut.** Hippodrome's billion log
+records and the hard corpus's cut no file, two loads of each with the
+bound and two without, turn about: 7,236,729 and 7,326,585 records a
+second with it (2,965.6 and 3,002.4 MiB/s) against 7,176,135 and
+7,253,571 (2,940.8 and 2,972.5) for Hippodrome's, and 4,060,105 and
+4,037,520 (3,185.8 and 3,168.1 MiB/s) against 3,875,753 and 4,009,872
+(3,041.2 and 3,146.4) for the hard corpus's. A tenth of each (100
+million records) on the program as it is now cut no file either, one
+load each beside one of this release's program before the change:
+6,519,981 records a second (2,661.2 MiB/s) with 17.5 GiB resident at the
+most against 6,456,119 (2,635.1) with 17.5 GiB for Hippodrome's, and
+4,084,501 (3,194.3 MiB/s) with 19.8 GiB against 3,989,574 (3,120.1) with
+18.9 GiB for the hard corpus's. That is so for these two, whose files
+hold a tenth of the bound at the most, and for the made-up rows of four
+words above; it is not so for logs in general. Logs with an id or two in
+every line reach eight terms of their own a row, and are written as the
+table above shows.
 
 ### What a compactor holds
 

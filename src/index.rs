@@ -446,8 +446,10 @@ pub struct IndexStats {
     pub attribute_rows: u64,
     pub attribute_keyed_rows: u64,
     pub attributes_ns: u64,
-    /// The most different terms the text of one row group held: what its
-    /// table of terms was filled with ([`build_within`]).
+    /// The most different terms the text of one row group held, as the
+    /// bound of a table's terms counts them, a term longer than sixteen
+    /// bytes as [`LONG_TERM_COUNTS`]: what its table of terms was filled
+    /// with ([`build_within`]).
     pub table_terms: u64,
 }
 
@@ -1633,9 +1635,24 @@ pub fn build(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: 
 /// words are mostly their own (ids, addresses, encoded bytes) fill it by the
 /// row, where the words of ordinary text are met again and again; a batch
 /// of such rows, cut by its rows as every batch is, would have a table of
-/// gigabytes in each worker at once. Zero is no bound. A row that alone
-/// holds more is a file of its own, built whole. The words of rows that
-/// are cut off are read twice: once to find where, once for their file.
+/// gigabytes in each worker at once. Zero is no bound. A term longer than
+/// sixteen bytes has no place in that table and holds several times one
+/// in a map beside it, so it is counted as [`LONG_TERM_COUNTS`] terms. The
+/// table is found
+/// full before a row is read and never within one: a file's last row is
+/// read whole, so its table holds up to the bound and that row's terms,
+/// and a row that alone holds more than the bound ends the file it is in,
+/// or is a file of its own where it is a file's first. The words of rows
+/// that are cut off are read twice: once to find where, once for their
+/// file.
+///
+/// Only that table is bounded: the terms of the shape's text column, by
+/// the row group, in the index of words by row group (`seg2`, `seg3`).
+/// The index asked for as `inverted` reads a table of the whole batch
+/// with no bound, as does the filter of terms of a file of several row
+/// groups, and the values of attributes and of fields have tables of
+/// their own that nothing bounds. [`build`] has no bound at all, and is
+/// what the fold of late rows builds its files with ([`crate::fold`]).
 pub fn build_within(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: usize, most_terms: usize, scratch: &mut Scratch) -> Result<(FileIndexes, usize)> {
     let (indexes, rows) = build_rows(batch, shape, set, row_group_rows, most_terms, scratch)?;
     if rows == batch.num_rows() {
@@ -1823,7 +1840,7 @@ fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows:
                 // ends before them, and nothing built so far is that file's.
                 return Ok((FileIndexes::default(), read));
             }
-            out.stats.table_terms = out.stats.table_terms.max(s.terms as u64);
+            out.stats.table_terms = out.stats.table_terms.max(s.weighed(s.terms as u32));
             out.stats.inverted_terms_ns += pass.elapsed().as_nanos() as u64;
             let pass = Instant::now();
             order_terms(s);
@@ -3001,6 +3018,32 @@ fn varint_len(value: u32) -> u32 {
 
 pub const PACKED_TERM_MAX: usize = 16;
 
+/// What a term longer than sixteen bytes counts as toward the bound of a
+/// table's terms ([`build_within`]): four terms.
+///
+/// By what it is: such a term has no place in the table of short terms.
+/// It is an entry of a map, 25 bytes a bucket with seven buckets in eight
+/// taken at the most and half of that after the map has doubled, its own
+/// bytes in an allocation of their own, its counts in a vector that
+/// doubles (16 bytes) and its place in the list the long terms are put in
+/// order from (16): 115 to 150 bytes and its length over sixteen, where a
+/// short term is a place of 32 bytes in a table half full at the bound.
+/// The table of short terms stays beside the map at the size the last
+/// file's count of terms gave it, whichever kind they were.
+///
+/// By what was measured: under rows of 64 words of 32 hexadecimal digits
+/// each, a server of nine workers held 28.6 GiB at the most where it held
+/// 17.7 to 17.9 GiB under rows of 64 words of sixteen, with the count of
+/// terms alone bounded and the same in both. That is 1.2 GiB a worker
+/// more, 307 bytes for each of the 4.19 million terms of a table, the
+/// rows' own longer bytes among them.
+///
+/// At four, a table of long terms ends at a quarter as many and holds
+/// about what a table of short terms does. A long term's own bytes are
+/// not weighed: the terms of a batch hold no more bytes together than
+/// its text does, which a batch's bytes bound.
+pub const LONG_TERM_COUNTS: usize = 4;
+
 /// What is known about a term while rows are read.
 #[derive(Clone, Copy, Default)]
 struct TermStat {
@@ -3132,8 +3175,8 @@ impl InvertedScratch {
     /// Empty, with a table for as many terms as were read the last time,
     /// though not for more than `most`, which the rows about to be read
     /// are held to ([`most_of`]).
-    fn reset(&mut self, most: u32) {
-        let want = (self.previous_terms.min(most as usize) * 2).next_power_of_two().max(1 << 12);
+    fn reset(&mut self, most: u64) {
+        let want = (self.previous_terms.min(most.min(1 << 31) as usize) * 2).next_power_of_two().max(1 << 12);
         if self.slots.len() == want {
             self.slots.fill(Slot::default());
         } else {
@@ -3150,6 +3193,15 @@ impl InvertedScratch {
         self.word_cursors.clear();
         self.extra.clear();
         self.terms = 0;
+    }
+
+    /// The `terms` different terms the table holds, as its bound counts
+    /// them: each that is longer than sixteen bytes as
+    /// [`LONG_TERM_COUNTS`]. Those are the terms of the map, by whichever
+    /// road they came to it: ASCII or not, a row's terms or its words.
+    #[inline(always)]
+    fn weighed(&self, terms: u32) -> u64 {
+        terms as u64 + self.long_stats.len() as u64 * (LONG_TERM_COUNTS as u64 - 1)
     }
 
     /// Record the word at `at` of `row_terms`, which `position` words of its
@@ -3330,17 +3382,19 @@ fn read_terms(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool, note_r
 }
 
 /// `most` different terms as the number a table's count of them is held
-/// against. Zero is no bound: the count never reaches the number given.
-fn most_of(most: usize) -> u32 {
+/// against ([`InvertedScratch::weighed`]). Zero is no bound: the count
+/// never reaches the number given.
+fn most_of(most: usize) -> u64 {
     match most {
-        0 => u32::MAX,
-        most => most.min(u32::MAX as usize) as u32,
+        0 => u64::MAX,
+        most => most as u64,
     }
 }
 
-/// [`read_terms`] into a table of no more than `most` different terms: a
-/// table that holds as many when a row begins takes no row further, and the
-/// row where the reading stopped is given, the end of `rows` if nowhere. At
+/// [`read_terms`] into a table of no more than `most` different terms, a
+/// term longer than sixteen bytes counted as [`LONG_TERM_COUNTS`]: a table
+/// that holds as many when a row begins takes no row further, and the row
+/// where the reading stopped is given, the end of `rows` if nowhere. At
 /// least one row is read, whatever it holds.
 fn read_terms_within(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool, note_rest: bool, keep_rows: bool, most: usize, s: &mut InvertedScratch) -> usize {
     let most = most_of(most);
@@ -3358,7 +3412,7 @@ fn read_terms_within(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool,
     let mut finder = RowTerms::default().any_script(s.any_script && !capped);
     let (first, mut read) = (rows.start, rows.end);
     for row in rows {
-        if next_id >= most && row > first {
+        if s.weighed(next_id) >= most && row > first {
             read = row;
             break;
         }
@@ -3456,7 +3510,7 @@ fn read_words_within(text: Text<'_>, rows: std::ops::Range<usize>, most: usize, 
     let mut finder = RowTerms::words().any_script(s.any_script);
     let (first, mut read) = (rows.start, rows.end);
     for row in rows {
-        if next_id >= most && row > first {
+        if s.weighed(next_id) >= most && row > first {
             read = row;
             break;
         }
@@ -5485,6 +5539,12 @@ mod tests {
 
     /// Rows of ordinary text, each with `own(row)` words no other row has.
     fn rows_with_words_of_their_own(rows: usize, own: impl Fn(usize) -> usize) -> RecordBatch {
+        rows_with_words(rows, own, |row, word| format!("r{row:05}w{word:03}"))
+    }
+
+    /// Rows of ordinary text, each with `own(row)` words after it, which
+    /// `word` gives by the row and the word's place.
+    fn rows_with_words(rows: usize, own: impl Fn(usize) -> usize, word: impl Fn(usize, usize) -> String) -> RecordBatch {
         let mut b = crate::batch::LogBatchBuilder::new();
         for i in 0..rows {
             b.log_typed.end_row();
@@ -5496,7 +5556,7 @@ mod tests {
             b.sev_text.push(b"INFO");
             b.sev_num.push(9);
             b.service.push(b"svc");
-            let words: Vec<String> = (0..own(i)).map(|word| format!("r{i:05}w{word:03}")).collect();
+            let words: Vec<String> = (0..own(i)).map(|at| word(i, at)).collect();
             b.body.push(format!("request from host-{:02} took {}ms {}", i % 7, i % 10, words.join(" ")).as_bytes());
             b.res_schema_url.push(b"");
             b.res_attrs.end_row();
@@ -5551,7 +5611,9 @@ mod tests {
             let cut = files(&mut scratch);
             assert!((4..=5).contains(&cut.len()) && cut.iter().sum::<usize>() == 1000 && cut[0] == rows, "{names}: {cut:?}");
             assert_eq!(files(&mut Scratch::default()), cut, "{names}");
-            // A row that alone holds more than may be is a file of its own.
+            // A first row that alone holds more than may be is a file of
+            // its own; one further on is its file's last (see the pipeline's
+            // test of a worker whose file was cut).
             assert_eq!(build_within(&batch, 8, &mut scratch).1, 1, "{names}");
             // Row groups have a table each. Here the first group's rows hold
             // few terms and the second's many: the file ends in the second,
@@ -5561,6 +5623,49 @@ mod tests {
             let (head, rows) = grouped(&batch, 500);
             assert!((175..=185).contains(&rows), "{names}: {rows}");
             assert!(same(&head, &grouped(&batch.slice(0, rows), 0).0), "{names}");
+        }
+    }
+
+    /// A term longer than sixteen bytes is counted as [`LONG_TERM_COUNTS`]
+    /// toward the bound of a table's terms, by whichever road it is read:
+    /// rows of such words are a file at a quarter of the rows that rows of
+    /// as many short words are.
+    #[test]
+    fn a_term_longer_than_sixteen_bytes_counts_as_several_toward_the_bound() {
+        let same = |a: &FileIndexes, b: &FileIndexes| a.sidecar == b.sidecar && a.footer == b.footer && a.summary == b.summary;
+        // Twelve letters that are not ASCII, 24 bytes, from the digits of
+        // the row and of the word's place.
+        let greek = |row: usize, word: usize| format!("{row:07}{word:05}").bytes().map(|digit| char::from_u32(0x3b1 + (digit - b'0') as u32).unwrap()).collect::<String>();
+        // The index of words with their places and the index of terms
+        // without them are read by two readers, and words that are not
+        // ASCII by a road of their own in each.
+        for names in [crate::engine::DEFAULT_INDEX, "time-buckets,group-counts,seg3,fields,minutes,keys,any-script"] {
+            let set: IndexSet = names.parse().unwrap();
+            let within = |batch: &RecordBatch, most: usize| build_within(batch, Shape::Otel, &set, 1 << 20, most, &mut Scratch::default()).unwrap();
+            // Sixteen words of its own a row and a bound of 4,000 terms:
+            // the rows of the first file, and what its table held as the
+            // bound counts it.
+            let cut = |word: &dyn Fn(usize, usize) -> String| {
+                let batch = rows_with_words(1000, |_| 16, word);
+                let (head, rows) = within(&batch, 4000);
+                assert!(same(&head, &within(&batch.slice(0, rows), 0).0), "{names}");
+                assert_eq!(within(&batch, 0).1, 1000, "{names}");
+                (rows, head.stats.table_terms)
+            };
+            // Of sixteen bytes: a term each. 250 rows fill the table.
+            let (short, held) = cut(&|row, word| format!("r{row:07}w{word:07}"));
+            assert!((240..=250).contains(&short) && (4000..4016).contains(&held), "{names}: {short} {held}");
+            // Of seventeen bytes, of 32, and of 24 that are not ASCII: each
+            // counts as four, and a quarter of the rows fill it.
+            let long: [&dyn Fn(usize, usize) -> String; 3] = [&|row, word| format!("r{row:07}w{word:08}"), &|row, word| format!("r{row:015}w{word:015}"), &greek];
+            for (at, word) in long.into_iter().enumerate() {
+                let (rows, held) = cut(word);
+                assert!((60..=63).contains(&rows) && short.abs_diff(rows * LONG_TERM_COUNTS) < LONG_TERM_COUNTS, "{names}: {at}: {rows} against {short}");
+                assert!((4000..4008 + 16 * LONG_TERM_COUNTS as u64).contains(&held), "{names}: {at}: {held}");
+            }
+            // Eight of each kind a row: forty a row.
+            let (mixed, _) = cut(&|row, word| if word % 2 == 0 { format!("r{row:07}w{word:07}") } else { format!("r{row:015}w{word:015}") });
+            assert!((97..=100).contains(&mixed), "{names}: {mixed}");
         }
     }
 

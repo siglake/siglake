@@ -52,16 +52,28 @@ pub struct EngineArgs {
     /// Flush a worker's batch at this many MiB of decoded OTLP.
     #[arg(long, default_value_t = 512)]
     pub batch_mb: usize,
-    /// The most different terms the text of one file's rows may hold: a
-    /// file is ended where its rows hold as many, and the batch's rows
-    /// after them begin another. A worker builds a file's index of terms
-    /// in a table of them, which rows whose words are mostly their own
-    /// (ids, addresses, encoded bytes) fill by the row, and this holds
-    /// that to about half a GiB a worker. A worker whose file was cut
-    /// takes fewer rows a batch from then on, and more again when its
-    /// files hold few terms. A file of ordinary logs holds a tenth of the
-    /// default and is not cut. Zero is no bound.
-    #[arg(long, default_value_t = crate::pipeline::MAX_FILE_TERMS)]
+    /// The most different terms the text of one row group of a file may
+    /// hold (a file is one row group unless --row-group-rows is under
+    /// --batch-rows): a file is ended where its rows hold as many, and
+    /// the batch's rows after them begin another, in the same commit. A
+    /// worker builds a file's index of terms in a table of them, which
+    /// rows whose words are mostly their own (ids, addresses, encoded
+    /// bytes) fill by the row, and this holds that table to about half a
+    /// GiB a worker. A term longer than sixteen bytes holds several times
+    /// what a shorter one does and counts as four. A worker whose file
+    /// was cut takes fewer rows a batch from then on, and more again when
+    /// its files hold few terms. Rows with eight or more words of their
+    /// own each (two, where the words are longer than sixteen bytes) are
+    /// cut at the default batch and written as two to three times the
+    /// files; the logs of the two corpora this was measured on hold a
+    /// tenth of the default a file at the most and are not. Zero is no
+    /// bound; any other value under 1048576 is refused, since a bound
+    /// near what ordinary files hold ends every file early. It bounds the
+    /// text column's terms in the default index only: not --index
+    /// inverted or all, not the values of attributes and fields, not a
+    /// file of several row groups' filter of terms, and not the files a
+    /// compactor or a merge makes of late rows.
+    #[arg(long, default_value_t = crate::pipeline::MAX_FILE_TERMS, value_parser = crate::pipeline::file_terms_asked)]
     pub max_file_terms: usize,
     /// Flush a worker's batch when its oldest row is this many seconds old.
     #[arg(long, default_value_t = 5.0)]
@@ -669,6 +681,7 @@ impl Engine {
                 stage: args.stage,
                 index,
                 max_file_terms: args.max_file_terms,
+                table: store.as_ref().map_or(String::new(), |store| store.url.clone()),
                 queue_depth: (args.workers * 4).max(16),
                 late_files: args.late_files,
                 repeated_maps: args.repeated_maps,
@@ -773,6 +786,26 @@ mod tests {
         }
         let told_nothing = <Program as clap::Parser>::try_parse_from(["siglake"]).unwrap().engine;
         assert_eq!(told_nothing.merge_keep_mb, merge_keep_for(crate::metrics::memory_bytes()));
+    }
+
+    /// `--max-file-terms` as a server is started with it: no bound at 0,
+    /// and no bound so low that ordinary files would be ended by it.
+    #[test]
+    fn the_most_terms_of_a_file_is_no_bound_or_no_fewer_than_ordinary_files_hold() {
+        #[derive(clap::Parser)]
+        struct Program {
+            #[command(flatten)]
+            engine: EngineArgs,
+        }
+        let asked = |terms: &str| <Program as clap::Parser>::try_parse_from(["siglake", "--max-file-terms", terms]).map(|program| program.engine.max_file_terms);
+        assert_eq!(<Program as clap::Parser>::try_parse_from(["siglake"]).unwrap().engine.max_file_terms, 4_194_304);
+        assert_eq!(asked("0").unwrap(), 0);
+        assert_eq!((asked("1048576").unwrap(), asked("8388608").unwrap()), (crate::pipeline::LEAST_FILE_TERMS, 1 << 23));
+        for under in ["1", "3", "4096", "1048575"] {
+            let refused = asked(under).err().unwrap_or_else(|| panic!("{under} was taken")).to_string();
+            assert!(refused.contains("no fewer than 1048576 different terms, or 0 for no bound"), "{under}: {refused}");
+        }
+        assert!(asked("many").is_err() && asked("-1").is_err() && asked("").is_err());
     }
 
     /// A table that a server closes waits for its own uploads that nothing

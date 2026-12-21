@@ -594,6 +594,32 @@ mod tests {
         assert!(pending.is_empty() && whole_batches(&mut pending, |file: &(usize, usize, usize)| (file.0, file.1)).is_empty());
     }
 
+    /// A batch whose worker ended a file early is written as more files
+    /// than it began with, and counts each before it hands over the file
+    /// that was ended ([`crate::pipeline::BatchTokens::another`]): the
+    /// first of them, arrived alone, is not the whole batch.
+    #[test]
+    fn a_batch_that_grew_waits_for_the_files_it_grew_by() {
+        use crate::pipeline::BatchTokens;
+        let asked = |file: &Arc<BatchTokens>| (Arc::as_ptr(file) as usize, file.files());
+        let (grew, other) = (BatchTokens::new(Vec::new(), 1, None), BatchTokens::new(Vec::new(), 1, None));
+        // One file as the batch began; another counted, and only then is
+        // the first handed over.
+        grew.another();
+        let mut pending = vec![grew.clone(), other.clone()];
+        let taken = whole_batches(&mut pending, asked);
+        assert!(taken.len() == 1 && Arc::ptr_eq(&taken[0], &other), "the batch of one file goes, and no file of the one that grew");
+        assert!(pending.len() == 1 && Arc::ptr_eq(&pending[0], &grew));
+        // It grows again before its second file arrives: both wait.
+        grew.another();
+        pending.push(grew.clone());
+        assert!(whole_batches(&mut pending, asked).is_empty() && pending.len() == 2);
+        // The third and last: all of it goes at once.
+        pending.push(grew.clone());
+        assert_eq!(whole_batches(&mut pending, asked).len(), 3);
+        assert!(pending.is_empty() && grew.files() == 3);
+    }
+
     #[test]
     fn a_writer_spaces_its_commits_out_while_they_lose_and_no_further() {
         let interval = Duration::from_secs(5);

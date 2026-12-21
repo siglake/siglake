@@ -1634,6 +1634,10 @@ pub struct Uploader {
     index_attach: IndexAttach,
     keep: bool,
     waiting: Arc<Waiting>,
+    /// For tests: the files each job's batch was written as, as its
+    /// [`BatchTokens`] counted them when the job was handed over.
+    #[cfg(test)]
+    pub(crate) handed: std::sync::Mutex<Vec<usize>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1677,6 +1681,8 @@ impl Uploader {
             index_attach: opts.index_attach,
             keep: opts.keep,
             waiting,
+            #[cfg(test)]
+            handed: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1694,6 +1700,8 @@ impl Uploader {
     /// Queue a file for upload. Called from worker threads; blocks while the
     /// upload queue is full.
     pub fn submit(&self, job: FileJob) {
+        #[cfg(test)]
+        self.handed.lock().expect("the files handed over").push(job.tokens.files());
         let wait = Instant::now();
         let permit = self.rt.block_on(self.slots.clone().acquire_owned()).expect("upload semaphore closed");
         self.metrics.upload_wait_ns.fetch_add(wait.elapsed().as_nanos() as u64, Relaxed);
