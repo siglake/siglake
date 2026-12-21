@@ -1,8 +1,9 @@
 //! What a question answered by several readers together stands on, each
-//! reader for a part of the tables' rows. No reader asks another yet: a
-//! reader answers a part that is sent to it, where it was told that it has
-//! peers ([`Peers`], [`Sent`]), and no question of its own is planned or
-//! answered through anything here.
+//! reader for a part of the tables' rows. A reader answers a part that is
+//! sent to it, where it was told that it has peers ([`Peers`], [`Sent`]),
+//! and asks its peers for the parts of its own questions where it was told
+//! who they are ([`crate::asking`]). A reader that was told neither plans
+//! and answers no question through anything here.
 //!
 //! **A part of a table** ([`Share`], [`Part`]). A question planned for part
 //! `k` of `n` is told that the tables hold that part's rows alone, and so
@@ -47,7 +48,9 @@
 //! the rows), and gains nothing where a few rows of the table answer (the
 //! latest rows, a count of rows to stop at). Those are told from the
 //! question as it is asked, before any plan is made, and are left to the
-//! reader that was asked. One row of a whole table (how many rows, between
+//! reader that was asked. Where the question tells nothing, its table's
+//! rows being set against rows given in it, the cut of the asked reader's
+//! own part tells the same ([`Cut::alone`]). One row of a whole table (how many rows, between
 //! which times) is planned whole first: where that plan reads nothing it
 //! is the answer, which no part's plan is.
 //!
@@ -77,9 +80,7 @@
 //! place to cut. Only readers of one deployment ask one another, which
 //! they show by a secret they were all started with ([`Peers`]).
 //!
-//! What this leaves, which is not built: the asking itself. No reader sends
-//! a part of a question to another. And
-//! what is not known: rows chosen by a filter with nothing to stop at are
+//! What is not known: rows chosen by a filter with nothing to stop at are
 //! left to one reader although their scan, divided, might gain where few
 //! rows are found; and the rows of a part are trusted to come in the
 //! sort's order where the cut is a sort.
@@ -170,7 +171,20 @@ const WHOLE_BELOW: u64 = 1 << 30;
 /// stretch one part's.
 const STRETCH: u64 = 64 << 20;
 /// The most parts a question is of.
-const MOST_PARTS: usize = 4096;
+pub(crate) const MOST_PARTS: usize = 4096;
+
+/// How much longer a part may take than its question has left. The reader
+/// that was asked the question is the one that says its time is over, and
+/// it lets go of every part then; a part's own time is for a reader that
+/// asked and is gone without a word. So a part is told the time its
+/// question has left and this much more ([`crate::asking::Asks::ask`]),
+/// and the reader that answers it gives a part this much more than a
+/// question of its own: more than a reader takes to say that a question's
+/// time is over ([`crate::server::LATE`]), and to be heard a network's hop
+/// away. Without it the two times are over within a millisecond of each
+/// other, and by which came first the question's reader was told `time` by
+/// its peer or let go of it.
+pub const PART_OVER: Duration = Duration::from_secs(1);
 
 /// A table as readers name it to one another: not where it is, which is
 /// not every asker's to know. The same on every reader of every build.
@@ -322,15 +336,8 @@ pub(crate) struct Share {
     seen: Arc<Mutex<Seen>>,
 }
 
-/// What a reader that asks for a part, or is asked for one, does with it.
-/// A reader that is asked plans its part with these ([`Sent::planned`]);
-/// none asks yet. So what only a reader that asks would call says by itself
-/// that it expects to be unused outside the tests, and when its own first
-/// caller comes the expectation is not met: a warning of a plain build,
-/// and the failure of one that refuses warnings, as the repository's checks
-/// do. What such an item calls in turn says no such thing, and is in the
-/// program unused until then: the compiler takes an item that is expected
-/// to be unused as a use of what it calls.
+/// What a reader that asks for a part, or is asked for one, does with it:
+/// each plans its part with these ([`made`]).
 impl Share {
     /// Part `part` of `of`, counted from 0, of a question asked at the
     /// instant `asked`, with the versions the tables are to be read at, by
@@ -378,7 +385,7 @@ impl Share {
     /// readers, each with the list of its files as this reader holds it:
     /// what a reader that has planned a part can tell the readers of the
     /// other parts.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
+    #[cfg(test)]
     pub(crate) fn versions(&self) -> BTreeMap<String, At> {
         self.seen.lock().expect(SEEN).tables.iter().map(|(table, read)| (table.clone(), read.ranked.at(read.version))).collect()
     }
@@ -629,15 +636,16 @@ pub(crate) struct Cut {
     above: Above,
     /// The order each part comes in, and the rows kept of it, at a sort.
     sorted: Option<(LexOrdering, Option<usize>)>,
+    /// The count of rows the question stops at, where the cut is of rows
+    /// and the question has one.
+    stops_at: Option<usize>,
 }
 
 /// What a reader that asks for the parts of a question, or is asked for
-/// one, does with the cut of its plan. What only a reader that asks would
-/// call expects by itself to be unused outside the tests until one asks,
-/// as the part's own do ([`Share`]).
+/// one, does with the cut of its plan.
 impl Cut {
     /// Which of the places the plan is cut at.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
+    #[cfg(test)]
     pub(crate) fn kind(&self) -> Kind {
         self.kind
     }
@@ -650,9 +658,41 @@ impl Cut {
     }
 
     /// What a reader runs of its part, as it stands in the part's plan.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn below(&self) -> &Arc<dyn ExecutionPlan> {
         &self.below
+    }
+
+    /// The order every part comes in, where the cut is a sort: what a part
+    /// that comes from another reader is said to be in, in the plan of the
+    /// answer ([`crate::asking::PartExec`]).
+    pub(crate) fn order(&self) -> Option<&LexOrdering> {
+        self.sorted.as_ref().map(|(by, _)| by)
+    }
+
+    /// What the cut says of the question's cost in parts: whether it is
+    /// one that is left to the reader it was asked of, and why. The rules
+    /// are [`alone`]'s, which tells the same from the question as it was
+    /// asked wherever it tells anything, before a plan is made or a reader
+    /// asked. Of a question whose table's rows are set against rows given
+    /// in it, that tells nothing: there a reader that asks looks here,
+    /// once the plan of its own part is made. A reader that is asked for a
+    /// part does not look: it answers the part it was asked for.
+    pub(crate) fn alone(&self) -> Option<Alone> {
+        match (self.kind, &self.sorted) {
+            // Rows as they are found: all of them, or the first few.
+            (Kind::Rows, _) => Some(if self.stops_at.is_some() { Alone::AFewRows } else { Alone::EveryRow }),
+            // A sort that keeps a few: by the table's time they are a few
+            // rows of the files that can hold them, and by anything else
+            // each part's own few of all it reads, which is the work
+            // divided.
+            (Kind::Sorted, Some((by, Some(_)))) => {
+                let first = by.first().expr.downcast_ref::<datafusion::physical_expr::expressions::Column>();
+                first.is_some_and(|first| crate::newest::is_a_time(first.name())).then_some(Alone::AFewRows)
+            }
+            // And one that keeps every row.
+            (Kind::Sorted, _) => Some(Alone::EveryRow),
+            (Kind::States | Kind::Counts, _) => None,
+        }
     }
 
     /// What a reader hands on of its part: [`Cut::below`], as one stream in
@@ -711,15 +751,12 @@ pub(crate) struct Gathering {
     taken: Vec<Option<Arc<dyn ExecutionPlan>>>,
 }
 
-/// What a reader that asks for the parts of a question does with them. Each
-/// expects by itself to be unused outside the tests until a reader asks,
-/// as the part's own do ([`Share`]).
+/// What a reader that asks for the parts of a question does with them.
 impl Gathering {
     /// Begun with the asked reader's own part: `share`, which its plan was
     /// made of, and `cut`, where that plan is cut. Its part is taken as it
     /// stands in its plan, and is run with the answer's plan: once, as a
     /// plan that deals rows among streams is.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn of(share: &Arc<Share>, cut: Cut) -> Gathering {
         let mut taken = vec![None; share.of];
         taken[share.part] = Some(cut.below.clone());
@@ -727,13 +764,11 @@ impl Gathering {
     }
 
     /// Which of the places the question's plan is cut at.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn kind(&self) -> Kind {
         self.cut.kind
     }
 
     /// The words of the cut every part's is held to.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn reads(&self) -> &str {
         &self.cut.reads
     }
@@ -745,7 +780,6 @@ impl Gathering {
     /// ([`Cut::given`] of it, on the reader that ran it). Refused as the
     /// type says, and then nothing of the part is kept: the same part may
     /// be taken again, from whoever plans it on these terms.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn take(&mut self, part: usize, terms: &str, reads: &str, rows: Arc<dyn ExecutionPlan>) -> Result<()> {
         let of = self.taken.len();
         match self.taken.get(part) {
@@ -770,7 +804,6 @@ impl Gathering {
     /// every part gives at it. An error until every part has been taken,
     /// and not a refusal of a part: whoever asked the parts has not waited
     /// for them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn over(self) -> Result<Arc<dyn ExecutionPlan>> {
         let of = self.taken.len();
         let missing: Vec<String> = self.taken.iter().enumerate().filter(|(_, taken)| taken.is_none()).map(|(part, _)| part.to_string()).collect();
@@ -843,6 +876,16 @@ impl Peers {
         anyhow::ensure!(!secret.is_empty(), "the secret is empty");
         anyhow::ensure!(hyper::header::HeaderValue::from_bytes(secret).is_ok(), "the secret is not what a request's header can bear: it is one line, of no byte below a space");
         Ok(Peers { secret: secret.to_vec() })
+    }
+
+    /// The secret as a request for a part bears it, in its [`PEER`]
+    /// header: what a reader that asks sends with each part it asks for
+    /// ([`crate::asking`]). Marked so that nothing that writes a request
+    /// out for a log writes it.
+    pub(crate) fn borne(&self) -> hyper::header::HeaderValue {
+        let mut borne = hyper::header::HeaderValue::from_bytes(&self.secret).expect("a secret that a header can bear, as it was held to be when it was read");
+        borne.set_sensitive(true);
+        borne
     }
 
     /// Whether a request that bears `borne` in its [`PEER`] header may ask
@@ -968,16 +1011,48 @@ impl Sent {
     /// would give is one reader's to work out, and a part of it is nothing
     /// the reader that asked could put with the others.
     pub(crate) async fn planned(&self, state: SessionState, question: &LogicalPlan) -> Result<Planned> {
-        let share = Share::new(self.part, self.of, self.asked, self.versions.clone())?;
-        let mut state = share.told_to(state)?;
-        // By the one way a question's plan is made here, so that a part's
-        // is held to what planning may take as any question's is.
-        let plan = crate::plan_in(&mut state, question, true).await?;
-        let cut = cut_of(question, &plan)?.ok_or_else(|| refused("this reader finds no place to cut the question's plan at, so no part of it is asked for: it is one reader's to answer"))?;
+        let Made { share, cut, state } = made(self.part, self.of, self.asked, self.versions.clone(), state, question)
+            .await?
+            .ok_or_else(|| refused("this reader finds no place to cut the question's plan at, so no part of it is asked for: it is one reader's to answer"))?;
         let gives = cut.given(state.config().target_partitions())?;
         let said = HashMap::from([(TERMS.to_string(), share.terms()), (CUT.to_string(), cut.reads().to_string())]);
         Ok(Planned { gives, said, task: TaskContext::from(&state) })
     }
+
+    /// What a request says to ask for part `part` of `of` of a question
+    /// asked at `asked_ns`, with its tables at `versions`: the `"share"`
+    /// of its body, which [`Sent::of`] reads.
+    pub(crate) fn said(part: usize, of: usize, asked_ns: i64, versions: &BTreeMap<String, At>) -> serde_json::Value {
+        let versions: serde_json::Map<String, serde_json::Value> =
+            versions.iter().map(|(table, at)| (table.clone(), serde_json::json!({"version": at.version, "files": at.files, "list": format!("{:016x}", at.list)}))).collect();
+        serde_json::json!({"part": part, "of": of, "asked_ns": asked_ns, "versions": versions, "build": build()})
+    }
+}
+
+/// A part of a question as its plan was made ([`made`]).
+pub(crate) struct Made {
+    /// The share the plan was made of, which says its terms.
+    pub(crate) share: Arc<Share>,
+    /// Where the plan is cut.
+    pub(crate) cut: Cut,
+    /// The session the plan was made in, which the part was told to.
+    pub(crate) state: SessionState,
+}
+
+/// The plan of part `part` of `of` of `question`, asked at the instant
+/// `asked` with its tables at `versions`, made in `state` and cut: what a
+/// reader that is asked for a part makes of it ([`Sent::planned`]), and
+/// what a reader that asks makes of its own part and of each part it runs
+/// in a peer's place ([`crate::asking`]). `state` is the session the
+/// question was read in, and is told the part here: each planning takes a
+/// share of its own. `None` where the plan has no place to cut.
+pub(crate) async fn made(part: usize, of: usize, asked: SystemTime, versions: BTreeMap<String, At>, state: SessionState, question: &LogicalPlan) -> Result<Option<Made>> {
+    let share = Share::new(part, of, asked, versions)?;
+    let mut state = share.told_to(state)?;
+    // By the one way a question's plan is made here, so that a part's is
+    // held to what planning may take as any question's is.
+    let plan = crate::plan_in(&mut state, question, true).await?;
+    Ok(cut_of(question, &plan)?.map(|cut| Made { share, cut, state }))
 }
 
 /// A part that was sent, planned ([`Sent::planned`]).
@@ -1113,7 +1188,7 @@ fn here(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result<
             AggregateMode::Partial => {
                 let planned = node.output_partitioning().clone();
                 let above: Above = Box::new(move |together| streamed_as(&planned, together));
-                Some(Cut { kind: Kind::States, reads: reads(Kind::States, &node.schema(), &said), below: node.clone(), above, sorted: None })
+                Some(Cut { kind: Kind::States, reads: reads(Kind::States, &node.schema(), &said), below: node.clone(), above, sorted: None, stops_at: None })
             }
             // One step where the part's rows came in one stream: its first
             // step is every reader's, and its last is run once.
@@ -1125,7 +1200,7 @@ fn here(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result<
                     let unfiltered = vec![None; of.len()];
                     Ok(Arc::new(AggregateExec::try_new(AggregateMode::Final, by, of, unfiltered, Arc::new(CoalescePartitionsExec::new(together)), rows)?))
                 });
-                Some(Cut { kind: Kind::States, reads: reads(Kind::States, &first.schema(), &said), below: first, above, sorted: None })
+                Some(Cut { kind: Kind::States, reads: reads(Kind::States, &first.schema(), &said), below: first, above, sorted: None, stops_at: None })
             }
             _ => None,
         });
@@ -1144,7 +1219,7 @@ fn here(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result<
         }
         let merging = by.clone();
         let above: Above = Box::new(move |together| Ok(Arc::new(SortPreservingMergeExec::new(merging, together).with_fetch(fetch))));
-        return Ok(Some(Cut { kind: Kind::Sorted, reads: reads(Kind::Sorted, &node.schema(), &format!("by [{by}] fetch {fetch:?}")), below: node.clone(), above, sorted: Some((by, fetch)) }));
+        return Ok(Some(Cut { kind: Kind::Sorted, reads: reads(Kind::Sorted, &node.schema(), &format!("by [{by}] fetch {fetch:?}")), below: node.clone(), above, sorted: Some((by, fetch)), stops_at: None }));
     }
     if let Some(counts) = node.downcast_ref::<crate::counts::CountsExec>() {
         // Added up by their values, so every value's column must be there.
@@ -1154,7 +1229,7 @@ fn here(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result<
             return Ok(None);
         }
         let above: Above = Box::new(|together| Ok(Arc::new(SummedExec::new(together))));
-        return Ok(Some(Cut { kind: Kind::Counts, reads: reads(Kind::Counts, &schema, &counts.by().join(", ")), below: node.clone(), above, sorted: None }));
+        return Ok(Some(Cut { kind: Kind::Counts, reads: reads(Kind::Counts, &schema, &counts.by().join(", ")), below: node.clone(), above, sorted: None, stops_at: None }));
     }
     Ok(None)
 }
@@ -1173,9 +1248,9 @@ fn under(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result
         None if node.is::<ProjectionExec>() || node.is::<CooperativeExec>() => merged,
         None => None,
     };
-    let Some(Cut { kind, below, reads, above, sorted }) = under(child, merged)? else { return Ok(None) };
+    let Some(Cut { kind, below, reads, above, sorted, stops_at }) = under(child, merged)? else { return Ok(None) };
     let node = node.clone();
-    Ok(Some(Cut { kind, below, reads, sorted, above: Box::new(move |together| replace_children_if_necessary(node, vec![above(together)?])) }))
+    Ok(Some(Cut { kind, below, reads, sorted, stops_at, above: Box::new(move |together| replace_children_if_necessary(node, vec![above(together)?])) }))
 }
 
 /// Whether what a part gives at a cut comes in an order that the parts
@@ -1225,7 +1300,7 @@ pub(crate) fn cut_of(question: &LogicalPlan, plan: &Arc<dyn ExecutionPlan>) -> R
                 None => together,
             })
         });
-        Some(Cut { kind: Kind::Rows, reads: reads(Kind::Rows, &plan.schema(), &format!("fetch {fetch:?}")), below: plan.clone(), above, sorted: None })
+        Some(Cut { kind: Kind::Rows, reads: reads(Kind::Rows, &plan.schema(), &format!("fetch {fetch:?}")), below: plan.clone(), above, sorted: None, stops_at: fetch })
     } else {
         under(plan, None)?
     };
@@ -1289,7 +1364,6 @@ impl fmt::Display for Alone {
 /// Where the table's rows are set against rows given in the question, or
 /// the table is read by a question within the question, nothing is told
 /// from here and the plan's cut decides.
-#[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
 pub(crate) fn alone(question: &LogicalPlan) -> Result<Option<Alone>> {
     let mut tables = 0usize;
     question.apply_with_subqueries(|node| {
@@ -1385,12 +1459,11 @@ fn said_by_the_list(expr: &Expr) -> bool {
 /// groups, or with a word to find, may be answered from the indexes while
 /// its plan is made, so that planning it whole first would be all its
 /// work, done once more (counts by two columns took 5.7 s more, measured).
-#[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
 pub(crate) async fn answered_whole(state: &SessionState, question: &LogicalPlan) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     if !one_row_of_a_whole_table(question) {
         return Ok(None);
     }
-    let whole = state.create_physical_plan(question).await?;
+    let whole = crate::plan_in(&mut state.clone(), question, true).await?;
     Ok(reads_nothing(&whole).then_some(whole))
 }
 
@@ -1751,9 +1824,7 @@ pub(crate) mod tests {
             Ok(since) => since.as_nanos() as i64,
             Err(before) => -(before.duration().as_nanos() as i64),
         };
-        let versions: serde_json::Map<String, serde_json::Value> =
-            versions.iter().map(|(table, at)| (table.clone(), serde_json::json!({"version": at.version, "files": at.files, "list": format!("{:016x}", at.list)}))).collect();
-        serde_json::json!({"part": part, "of": of, "asked_ns": asked_ns, "versions": versions, "build": build()})
+        Sent::said(part, of, asked_ns, versions)
     }
 
     #[test]
@@ -4703,11 +4774,40 @@ pub(crate) mod tests {
                         if left_alone_by(cut.kind(), cut.reads()) != told {
                             wrong.push(format!("{sql}\n  told {told:?}, and its plan is cut at [{}]", cut.reads()));
                         }
+                        // And what the cut says of itself, which a reader that asks goes by where the
+                        // question told nothing ([`Cut::alone`]), is what its words say.
+                        if cut.alone() != left_alone_by(cut.kind(), cut.reads()) {
+                            wrong.push(format!("{sql}\n  its cut says {:?} of itself, and is [{}]", cut.alone(), cut.reads()));
+                        }
                     }
                     // A question with no place to cut is one reader's whatever is told of it.
                     None => *cut_at.entry(("none".to_string(), told.map(|told| told.to_string()))).or_insert(0usize) += 1,
                 }
             }
+        }
+        // The table's rows set against rows given in the question: the question tells nothing, and
+        // where a part's plan has a cut, the cut tells what the question would of rows of the table
+        // alone. Sorted by the table's time and a few kept: a few rows of the table. Sorted and all
+        // kept: every row crosses. A few kept by anything else: neither, and the work is divided.
+        // With nothing done to the pairs but handing them on, the plan has no place to cut.
+        //
+        // The sort that keeps all is by a column of the given rows first: one by the table's columns
+        // alone is made under the join, of the table's rows before they are set against anything, and
+        // such a plan has no place to cut either.
+        let against = "select l.body from logs as l join (values ('svc-0', 'zero'), ('svc-2', 'two')) as v(service, label) on l.service_name = v.service";
+        for (sql, of_the_cut) in [
+            (format!("{against} order by l.timestamp_ns desc limit 10"), Some((Kind::Sorted, few))),
+            (format!("{against} order by v.label, l.body"), Some((Kind::Sorted, every))),
+            (format!("{against} order by l.body limit 10"), Some((Kind::Sorted, None))),
+            (against.to_string(), None),
+            (format!("{against} limit 10"), None),
+        ] {
+            let frame = asked(&engine, &sql).await;
+            assert_eq!(alone(frame.logical_plan()).unwrap(), None, "{sql}");
+            let (question, plan) = planned_of(&frame, Some(&parts(3, GRAINS[0])[1])).await.unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let cut = cut_of(&question, &plan).unwrap();
+            let said = cut.as_ref().map(|cut| (cut.kind(), cut.alone()));
+            assert_eq!(said, of_the_cut, "{sql}: cut at {:?} of the plan\n{}", cut.as_ref().map(|cut| cut.reads().to_string()), datafusion::physical_plan::displayable(plan.as_ref()).indent(false));
         }
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(wrong.is_empty(), "{} of {} questions:\n\n{}", wrong.len(), questions.len(), wrong.join("\n\n"));

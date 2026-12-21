@@ -1,6 +1,7 @@
 //! A part of a question, asked of a reader as another reader of its
 //! deployment would ask it, and held to what [`crate::shared`] says of a
-//! reader that answers one. No reader asks yet: here the tests do.
+//! reader that answers one. Here the tests ask; a reader that asks is in
+//! the tests beside these ([`super::asks`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use hyper::{Request, StatusCode};
 use serde_json::{json, Value};
 use siglake::tokens::Tokens;
 
-use super::tests::{endpoint, metric, settled};
+use super::tests::{endpoint, every_thread_taken, metric, served, settled};
 use super::{handle, Endpoint, Limits};
 use crate::forms::tests::frames_of;
 use crate::shared::tests::{asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, when, work, Order, GATHERED, ROWS};
@@ -25,19 +26,19 @@ use crate::shared::{cut_of, At, Gathering, Kind, Peers, Sent, Share, CUT, PEER, 
 use crate::{Engine, Within};
 
 /// The secret the readers of the tests' deployment were all started with.
-const SECRET: &str = "what the readers of the tests were all started with";
+pub(super) const SECRET: &str = "what the readers of the tests were all started with";
 
 /// What a part's reply says it is.
 const A_PART: &str = "application/vnd.siglake.part";
 
 /// `endpoint`, told that it has peers.
-fn told(endpoint: Arc<Endpoint>) -> Arc<Endpoint> {
+pub(super) fn told(endpoint: Arc<Endpoint>) -> Arc<Endpoint> {
     endpoint.answers_parts(Arc::new(Peers::of(SECRET.as_bytes()).unwrap()));
     endpoint
 }
 
 /// A reader that answers from `engine` and was told that it has peers.
-fn peer(engine: Engine) -> Arc<Endpoint> {
+pub(super) fn peer(engine: Engine) -> Arc<Endpoint> {
     told(Endpoint::new(Arc::new(engine), None, true, Limits::default()))
 }
 
@@ -507,14 +508,145 @@ async fn how_a_part_ended_is_the_last_of_its_reply_whatever_ended_it() {
     assert!(late.rows() > 0 && late.rows() <= whole.rows(), "{} rows of {}", late.rows(), whole.rows());
     assert_eq!(said_wrong(&late), (Some("time".to_string()), None), "{}", late.ended());
 
-    // And before any row: as any question out of time is told, with a status.
+    // And before any row. The reply has begun by then, with the part's columns, its terms and its cut:
+    // a reader that asks waits for as much of every part before it makes a plan of the answer, and
+    // does not wait for a part's first rows, which of an aggregate are the end of its work. So this
+    // too is said in the last frame, and not by a status as it is of a question that is no part.
     *peer.reading_waits.lock().unwrap() = Some(("letters", 0));
-    let (status, kind, _) = unanswered(&peer, as_a_peer(), &timed(300)).await;
+    let (status, is, reply) = replied(&peer, as_a_peer(), &timed(300)).await;
     *peer.reading_waits.lock().unwrap() = None;
-    assert_eq!((status, kind.as_str()), (StatusCode::GATEWAY_TIMEOUT, "time"));
+    assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART));
+    let none = came(&reply);
+    assert_eq!((none.rows(), said_wrong(&none)), (0, (Some("time".to_string()), None)), "{}", none.ended());
+    assert_eq!((&none.terms, &none.cut), (&whole.terms, &whole.cut));
     settled(&peer).await;
     assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_out_of_time")), (5, 4, 2));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// How many questions `reader` has counted as ended and as failed, once
+/// it has counted `ended` as ended: a question is counted when the task
+/// that answers it lets go of it, which for one that was let go of is at
+/// the end of that task's turn.
+async fn ended_and_failed(reader: &Arc<Endpoint>, ended: u64) -> (u64, u64) {
+    let began = Instant::now();
+    while metric(reader, "siglake_query_questions") < ended && began.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    settled(reader).await;
+    (metric(reader, "siglake_query_questions"), metric(reader, "siglake_query_questions_failed"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_let_go_of_by_the_reader_that_asked_for_it_is_no_question_that_failed() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-let-go-{}", std::process::id()));
+    let plain = peer(reader(&dir).await);
+    let sql = GATHERED[1].1;
+    let share = said(0, 2, when(), &BTreeMap::new());
+    let asking = |reader: &Arc<Endpoint>, request: Builder, body: String| handle(reader.clone(), request.body(Full::new(Bytes::from(body))).unwrap());
+
+    // Let go of when its columns had come and its rows had not: the reader that asked has what it needs
+    // of its question, or found the question to be its own, or lost its asker. Ended, and not failed.
+    *plain.reading_waits.lock().unwrap() = Some(("letters", 0));
+    let response = asking(&plain, as_a_peer(), body(sql, &share)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reply = response.into_body();
+    assert!(reply.frame().await.is_some_and(|columns| columns.is_ok()));
+    assert_eq!(metric(&plain, "siglake_query_questions_under_way"), 1);
+    drop(reply);
+    assert_eq!(ended_and_failed(&plain, 1).await, (1, 0));
+
+    // A question that is no part, let go of as its rows come, has an asker that went without its answer:
+    // it failed, as it did before there were parts.
+    *plain.reading_waits.lock().unwrap() = Some(("letters", 1));
+    let response = asking(&plain, Request::post("/api/v1/sql").header("accept", "application/x-ndjson"), json!({"query": sql}).to_string()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut reply = response.into_body();
+    assert!(reply.frame().await.is_some_and(|rows| rows.is_ok()));
+    drop(reply);
+    *plain.reading_waits.lock().unwrap() = None;
+    assert_eq!(ended_and_failed(&plain, 2).await, (2, 1));
+
+    // Let go of before its reply began: the part of a long question, which waits for a place among the
+    // long ones while another holds the only one. A reader that asks lets go so of every part of a
+    // question that the plan of its own part shows to be its own.
+    let rows = part(&plain, sql, &share).await.ended()["stats"]["planned"]["rows"].as_u64().unwrap();
+    let lanes = crate::lanes::Settings { long_rows: rows, at_once: 1, wait: Duration::from_secs(60), partitions: 1, ..crate::lanes::Settings::default() };
+    let apart = peer(opened(&dir, crate::Options { lanes, ..of_streams(4) }).await);
+    let held = apart.engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(apart.engine.lanes().places_taken(), 1);
+    let waiting = tokio::spawn(asking(&apart, as_a_peer(), body(sql, &share)));
+    let began = Instant::now();
+    while apart.engine.lanes().counted.waited.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        assert!(began.elapsed() < Duration::from_secs(20), "the part did not come to wait for a place");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    waiting.abort();
+    assert!(waiting.await.is_err_and(|ended| ended.is_cancelled()));
+    assert_eq!((ended_and_failed(&apart, 1).await, metric(&apart, "siglake_query_questions_refused")), ((1, 0), 0));
+    drop(held);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A part whose time was over is a question that failed, and stays one
+/// though its reply is let go of before its reading has come to end. The
+/// threads questions are answered on are all taken when the time is over,
+/// so the reading cannot end until the reader that asked has taken the
+/// reply to its last frame and closed.
+#[test]
+fn a_part_out_of_time_is_a_question_that_failed_however_late_its_reading_ends() {
+    use std::io::{Read, Write};
+    let test = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let dir = std::env::temp_dir().join(format!("siglake-parts-late-{}", std::process::id()));
+    let peer = peer(test.block_on(reader(&dir)));
+    let (at, questions) = served(peer.clone(), 2);
+    // Its columns come, and its rows do not.
+    *peer.reading_waits.lock().unwrap() = Some(("letters", 0));
+    let asks = json!({"query": GATHERED[1].1, "share": said(0, 2, when(), &BTreeMap::new()), "timeout_ms": 500}).to_string();
+    let mut asker = std::net::TcpStream::connect(at).unwrap();
+    asker.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(asker, "POST /api/v1/sql HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\ncontent-type: application/json\r\n{PEER}: {SECRET}\r\ncontent-length: {}\r\n\r\n{asks}", asks.len()).unwrap();
+    let (mut reply, mut some) = (Vec::new(), [0u8; 4096]);
+    while !reply.windows(4).any(|end| end == b"\r\n\r\n") {
+        let read = asker.read(&mut some).unwrap();
+        assert!(read > 0, "the reply ended before it began: {}", String::from_utf8_lossy(&reply));
+        reply.extend_from_slice(&some[..read]);
+    }
+    assert!(reply.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&reply));
+    // The reply has begun. From here no thread is free to end the reading.
+    let taken = every_thread_taken(&questions, 2);
+    asker.read_to_end(&mut reply).unwrap();
+    let said = String::from_utf8_lossy(&reply);
+    assert!(said.contains(r#""kind":"time""#), "{said}");
+    drop(asker);
+    assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_out_of_time")), (0, 1));
+    drop(taken);
+    assert_eq!(test.block_on(ended_and_failed(&peer, 1)), (1, 1));
+    *peer.reading_waits.lock().unwrap() = None;
+    questions.shutdown_timeout(Duration::from_secs(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_part_may_take_a_little_longer_than_a_question_of_the_readers_own() {
+    let (two, more) = (Duration::from_secs(2), crate::shared::PART_OVER);
+    let share = said(1, 4, when(), &BTreeMap::new());
+    let time_of = |limits: Limits, body: Value| super::asked(body.to_string().as_bytes(), &limits, false, true).map(|asked| asked.within.time);
+    let gives_two = Limits { time: Some(two), ..Limits::default() };
+    // Told more than this reader gives, and told nothing: what it gives a question of its own, and
+    // the little more, by which the reader of its question is the one to say that the time is over.
+    assert_eq!(time_of(gives_two, json!({"query": "select 1", "share": share, "timeout_ms": 60_000})), Ok(Some(two + more)));
+    assert_eq!(time_of(gives_two, json!({"query": "select 1", "share": share})), Ok(Some(two + more)));
+    // Told less than that: what it is told, which is what its question has left and the little more.
+    assert_eq!(time_of(gives_two, json!({"query": "select 1", "share": share, "timeout_ms": 2_900})), Ok(Some(Duration::from_millis(2_900))));
+    assert_eq!(time_of(gives_two, json!({"query": "select 1", "share": share, "timeout_ms": 500})), Ok(Some(Duration::from_millis(500))));
+    // A question of the reader's own has no more than it had.
+    assert_eq!(time_of(gives_two, json!({"query": "select 1", "timeout_ms": 60_000})), Ok(Some(two)));
+    assert_eq!(time_of(gives_two, json!({"query": "select 1"})), Ok(Some(two)));
+    // And a reader that gives a question as long as it takes gives a part what it is told, or as long.
+    let gives_any = Limits { time: None, ..Limits::default() };
+    assert_eq!(time_of(gives_any, json!({"query": "select 1", "share": share, "timeout_ms": 60_000})), Ok(Some(Duration::from_secs(60))));
+    assert_eq!(time_of(gives_any, json!({"query": "select 1", "share": share})), Ok(None));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1349,7 +1349,7 @@ mod tests {
                     // The question's count of what it holds, kept until its rows are read.
                     let mine = engine.mine();
                     let frame = engine.ctx.sql(sql).await.unwrap();
-                    let (plan, context) = engine.planned_for(frame, &question, &mine).await.unwrap_or_else(|err| panic!("{err}"));
+                    let (plan, context, _) = engine.planned_for(frame, &question, &mine, None).await.unwrap_or_else(|err| panic!("{err}"));
                     let (widest, schema) = (widest(&plan), plan.schema());
                     let batches = datafusion::physical_plan::collect(plan, context).await.unwrap();
                     (widest, question.is_long(), arrow::compute::concat_batches(&schema, &batches).unwrap())

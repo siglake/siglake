@@ -560,6 +560,22 @@ enum Command {
         /// reader answers no part and knows of none.
         #[arg(long)]
         peer_secret: Option<std::path::PathBuf>,
+        /// The other readers of this deployment, by their addresses
+        /// (http://host:port), with commas between them or the flag given
+        /// again: this reader asks them for parts of its questions, each
+        /// for a part of a table's rows, and puts what they give with its
+        /// own part. It names the others and not itself, they are started
+        /// with the same secret (--peer-secret), and they read the same
+        /// tables. Without it every question is this reader's own.
+        #[arg(long, value_delimiter = ',')]
+        peers: Vec<String>,
+        /// Mebibytes a question is forecast to read, by the files of its
+        /// table that its times do not leave out, from which it is asked
+        /// of the peers in parts: one that reads less is answered by this
+        /// reader alone, and costs no asking. 0: every question that can
+        /// be asked in parts is.
+        #[arg(long, default_value_t = 1024)]
+        parts_from_mib: u64,
     },
     /// Run one query and print its reply.
     Sql {
@@ -711,7 +727,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret, peers: asks_of, parts_from_mib } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -724,6 +740,7 @@ fn main() -> Result<()> {
             let allowed = siglake::allowed::named(allow)?;
             let peers_of_the_environment = std::env::var_os(siglake_query::shared::PEER_SECRET_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from);
             let peers = siglake_query::shared::Peers::named(peer_secret.as_deref(), peers_of_the_environment.as_deref())?;
+            let asks = asks_named(peers.as_deref(), &asks_of, parts_from_mib)?;
             let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
                 let (bytes, took) = siglake_query::program::read();
@@ -771,6 +788,10 @@ fn main() -> Result<()> {
                 if let Some(peers) = peers {
                     eprintln!("the reader has peers: a part of a question is answered to a request that bears their secret");
                     endpoint.answers_parts(peers);
+                }
+                if let Some(asks) = asks {
+                    eprintln!("the reader asks its peers for parts of a question forecast to read {parts_from_mib} MiB or more: {}", asks_of.join(", "));
+                    engine.asks_parts(asks);
                 }
                 endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_max_rows, mcp_max_bytes, limits.time));
                 endpoint.allows(allowed);
@@ -863,9 +884,50 @@ fn main() -> Result<()> {
     }
 }
 
+/// The readers `serve` asks for the parts of its questions, from what it
+/// was told: their addresses (`--peers`), the deployment's secret, and the
+/// mebibytes a question is forecast to read from which it is asked in
+/// parts. None where no address was given. The readers it asks answer a
+/// part to a request that bears the secret, and to no other: without it
+/// the addresses are no setting, and a reader that asked would be refused
+/// each time.
+fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], from_mib: u64) -> Result<Option<std::sync::Arc<siglake_query::asking::Asks>>> {
+    match (secret, named.is_empty()) {
+        (_, true) => Ok(None),
+        (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?))),
+        (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in SIGLAKE_PEER_SECRET"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_asks_the_readers_it_is_told_of_and_none_without_the_secret() {
+        let told = |flags: &[&str]| match Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?.command {
+            Command::Serve { peers, parts_from_mib, .. } => Ok::<_, String>((peers, parts_from_mib)),
+            _ => Err("not the command that serves".to_string()),
+        };
+        // Told nothing: it asks nobody, and would ask from a gibibyte.
+        assert_eq!(told(&[]), Ok((Vec::new(), 1024)));
+        let (named, from_mib) = told(&["--peers", "http://10.0.0.2:7280,http://10.0.0.3:7280", "--peers", "http://10.0.0.4:7280", "--parts-from-mib", "0"]).unwrap();
+        assert_eq!((named.len(), from_mib), (3, 0));
+        let secret = siglake_query::shared::Peers::of(b"what the readers were all started with").unwrap();
+        // With the secret they are the readers it asks; without an address it asks none.
+        assert!(asks_named(Some(&secret), &named, from_mib).unwrap().is_some());
+        assert!(asks_named(Some(&secret), &[], from_mib).unwrap().is_none() && asks_named(None, &[], from_mib).unwrap().is_none());
+        // Addresses without the secret are refused, in words that say what is missing; and what is no address, in words that say which.
+        let refused = asks_named(None, &named, from_mib).unwrap_err().to_string();
+        assert!(refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET"), "{refused}");
+        let refused = asks_named(Some(&secret), &["10.0.0.2:7280".to_string()], from_mib).unwrap_err().to_string();
+        assert!(refused.contains("a peer's address") && refused.contains("10.0.0.2:7280"), "{refused}");
+        // And more readers than a question has parts for, with this one's own.
+        let many: Vec<String> = (0..4096).map(|nth| format!("http://10.0.{}.{}:7280", nth / 256, nth % 256)).collect();
+        assert!(asks_named(Some(&secret), &many[..4095], from_mib).unwrap().is_some());
+        let refused = asks_named(Some(&secret), &many, from_mib).unwrap_err().to_string();
+        assert!(refused.contains("4096 peers are named") && refused.contains("4096 parts at the most"), "{refused}");
+    }
 
     /// What `serve` was told of the Model Context Protocol: whether not to
     /// answer it, and the most rows and bytes of a call.

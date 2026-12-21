@@ -131,6 +131,8 @@ mod at_work;
 mod listening;
 pub mod mcp;
 #[cfg(test)]
+mod asks;
+#[cfg(test)]
 mod parts;
 
 pub use at_work::Threads;
@@ -260,7 +262,7 @@ impl Served {
             self.refused.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Question { served: self.clone(), began: Instant::now(), failed: true, refused: false, places: None, standing: Arc::default() })
+        Some(Question { served: self.clone(), began: Instant::now(), failed: true, refused: false, let_go: None, places: None, standing: Arc::default() })
     }
 
     /// Count why a question had no answer, where that is counted apart.
@@ -268,19 +270,24 @@ impl Served {
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
             Unanswered::Memory(_) | Unanswered::Size(_) => self.out_of_memory.fetch_add(1, Relaxed),
-            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor | Unanswered::Busy(_) | Unanswered::Part(_) => 0,
+            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor | Unanswered::Busy(_) | Unanswered::Part(_) | Unanswered::Peer(_) => 0,
         };
     }
 }
 
 /// A question under way: counted as ended when it is let go, however that
 /// comes about, and as failed unless it was said to have been answered.
-/// One that was refused is counted as that and as nothing else.
+/// One that was refused is counted as that and as nothing else. And a part
+/// of another reader's question that that reader let go of is counted as
+/// ended and not as failed ([`LetGo`]).
 struct Question {
     served: Arc<Served>,
     began: Instant,
     failed: bool,
     refused: bool,
+    /// Of a part of another reader's question: whether the reader that
+    /// asked for it has let go of it ([`LetGo`]).
+    let_go: Option<Arc<AtomicBool>>,
     /// Its place among its workspaces' questions, where they are held to
     /// so many at once: kept as long as the question is.
     places: Option<Places>,
@@ -364,7 +371,10 @@ impl Drop for Question {
             return;
         }
         served.ended.fetch_add(1, Relaxed);
-        if self.failed {
+        // A part that the reader which asked for it let go of is no
+        // question this reader failed ([`LetGo`]).
+        let let_go = self.let_go.as_ref().is_some_and(|let_go| let_go.load(Relaxed));
+        if self.failed && !let_go {
             served.failed.fetch_add(1, Relaxed);
         }
         served.nanos.fetch_add(took.as_nanos() as u64, Relaxed);
@@ -673,6 +683,10 @@ fn told(why: &Unanswered) -> (StatusCode, &'static str) {
         Unanswered::NotFor => (StatusCode::FORBIDDEN, "token"),
         Unanswered::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "long"),
         Unanswered::Part(_) => (StatusCode::CONFLICT, "part"),
+        // Its kind is what is told, in the last of a reply that had begun:
+        // a question whose answer has not begun is asked again of this
+        // reader alone, and its asker is told nothing of the part.
+        Unanswered::Peer(_) => (StatusCode::SERVICE_UNAVAILABLE, "peer"),
     }
 }
 
@@ -841,7 +855,14 @@ fn asked(body: &[u8], limits: &Limits, streamed: bool, parts: bool) -> Result<As
         (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
         (one, other) => one.or(other),
     };
-    let time = match (limits.time, time) {
+    // A part may take a little longer than a question of this reader's own:
+    // its question's reader says when the question's time is over, and lets
+    // go of the part then ([`crate::shared::PART_OVER`]).
+    let ours = match part {
+        Some(_) => limits.time.map(|ours| ours.saturating_add(crate::shared::PART_OVER)),
+        None => limits.time,
+    };
+    let time = match (ours, time) {
         (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
         (one, other) => one.or(other),
     };
@@ -849,7 +870,7 @@ fn asked(body: &[u8], limits: &Limits, streamed: bool, parts: bool) -> Result<As
         return Err(r#"a part of a question takes no "max_rows": what it gives is put with the other parts', and no count of rows is where to cut it"#.into());
     }
     let (most_rows, bytes) = if streamed || part.is_some() { (None, None) } else { (limits.rows, limits.answer_bytes) };
-    Ok(Asked { query, within: Within { time, rows: least(most_rows, rows), bytes, workspaces: None }, part })
+    Ok(Asked { query, within: Within { time, rows: least(most_rows, rows), bytes, workspaces: None, bears: None }, part })
 }
 
 /// The most that is taken of a refused body to throw it away, and how long
@@ -894,6 +915,40 @@ where
         read.extend_from_slice(data);
     }
     Ok(Some(Bytes::from(read)))
+}
+
+/// What tells the question of a part that the reader which asked for the
+/// part has let go of it: the request for it, when it is let go of before
+/// the reply has begun, and from then on the reply, when it is let go of
+/// before its end ([`Parts`]).
+///
+/// A reader that asks its peers lets go of a part as a matter of course:
+/// where the plan of its own part shows the question to be its own, which
+/// it finds while the others are planning theirs; where its answer is
+/// whole before a part's reply is, as under a merge that keeps a few
+/// rows; and where the question failed, or its asker went. None of these
+/// is a question the reader of the part failed, and what became of the
+/// question is counted by the reader it was asked of. So the part is
+/// counted as ended, and not as failed ([`Question`]). A question that is
+/// no part has no such reader behind it: its asker went without an answer,
+/// and it is counted as failed, as before.
+struct LetGo(Option<Arc<AtomicBool>>);
+
+impl LetGo {
+    /// The reply has begun, or is one that says why there is none: the
+    /// request tells nothing from here on. What told is given to the
+    /// reply, where there is one.
+    fn begun(mut self) -> Option<Arc<AtomicBool>> {
+        self.0.take()
+    }
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        if let Some(let_go) = &self.0 {
+            let_go.store(true, Relaxed);
+        }
+    }
 }
 
 /// Work begun for a request on the threads questions are answered on. It
@@ -1124,6 +1179,9 @@ struct Parts {
     /// How the reply ends if no more parts come and the last was not said
     /// to be the last.
     end: End,
+    /// Of a part of another reader's question: what the question is told
+    /// by when this reply is let go of before its end ([`LetGo`]).
+    let_go: Option<Arc<AtomicBool>>,
 }
 
 /// How a reply sent in parts ends when the parts stop coming without one
@@ -1201,6 +1259,14 @@ impl futures::Stream for Parts {
 
 impl Drop for Parts {
     fn drop(&mut self) {
+        // A part's question is told that its reply was let go of before
+        // its end, and told before the reading is ended, which is with
+        // this. A reply taken to its end tells nothing: its last part said
+        // how the question ended, and a question whose time was over is
+        // counted as that however late its reading comes to end.
+        if let (false, Some(let_go)) = (self.ended, &self.let_go) {
+            let_go.store(true, Relaxed);
+        }
         if let Some(watch) = &self.watch {
             watch.abort();
         }
@@ -1319,10 +1385,17 @@ const SAID_AFTER: &str = "siglake-row-count, siglake-truncated, siglake-stats";
 /// is the last line, and an answer is whole only if its last line counts
 /// its rows. The other forms have no place for it: the reply ends short,
 /// and an answer is whole only if its reply ended as HTTP ends a body.
+///
+/// A part of another reader's question ([`Form::Part`]) begins sooner: when
+/// its plan is made, with its columns and what is said beside them. Its
+/// last frame says how it ended, whatever ended it.
 async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, form: Form, after: bool, closing: Option<(Closing, bool)>) -> Response<Body> {
     #[cfg(test)]
     endpoint.ran_on.lock().expect("a test's threads").push(format!("a question on {}", std::thread::current().name().unwrap_or_default()));
     let (engine, served) = (endpoint.engine.clone(), endpoint.served.clone());
+    // A part's question is told when the reader that asked lets go of it.
+    let let_go = (form == Form::Part).then(|| Arc::new(AtomicBool::new(false)));
+    question.let_go = let_go.clone();
     let (head, begun) = tokio::sync::oneshot::channel::<Result<(), Unanswered>>();
     // The parts wait in the reader for the asker to take them: no more
     // than two of them, and the reading waits with them.
@@ -1350,8 +1423,18 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
     let writing_fails_at = *endpoint.writing_fails_at.lock().expect("a test's failure");
     let text = asked.query.clone();
     let work = endpoint.begin_asked(text, Some(question.stands_aside()), async move {
+        // A part of another reader's question says its columns as soon as
+        // its plan is made, with the terms it was planned on and the words
+        // of its cut, and its rows when they come. The reader that asked
+        // waits for as much of every part before it makes a plan of the
+        // answer ([`crate::asking`]), and an aggregate's first rows are the
+        // end of its part's work: were the columns sent with them, that
+        // reader would begin its own part when every other was done. What
+        // goes wrong from there on is said in the reply's last frame, which
+        // a part's form has, and no longer by a status.
+        let early = form == Form::Part;
         #[cfg(test)]
-        if waits_after == Some(0) {
+        if waits_after == Some(0) && !early {
             std::future::pending::<()>().await;
         }
         let tells: crate::Told = {
@@ -1371,9 +1454,12 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             Ok(rows) => rows,
             Err(why) => return drop(head.send(Err(why))),
         };
-        let mut next = match rows.next().await {
-            Some(Err(why)) => return drop(head.send(Err(why))),
-            next => next,
+        let mut next = match early {
+            true => None,
+            false => match rows.next().await {
+                Some(Err(why)) => return drop(head.send(Err(why))),
+                next => next,
+            },
         };
         let begun = Written::begin(form, &rows.columns, &rows.schema);
         #[cfg(test)]
@@ -1391,6 +1477,15 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         // with the reply that is let go of then.
         if head.send(Ok(())).is_err() || (!first.is_empty() && parts.send((Ok(Frame::data(first)), false)).await.is_err()) {
             return;
+        }
+        if early {
+            // For a test: a part whose plan is made and whose first rows
+            // do not come.
+            #[cfg(test)]
+            if waits_after == Some(0) {
+                std::future::pending::<()>().await;
+            }
+            next = rows.next().await;
         }
         let read = loop {
             let part = match next {
@@ -1475,6 +1570,10 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             }
         }
     });
+    // A request for a part that is let go of while its reply has not begun
+    // tells the part's question so. Made after the work and so let go of
+    // before it: the question is told first, and its work ended then.
+    let asker = LetGo(let_go);
     // Before the first rows the time may be over as well: the reading says
     // so, or it is said here and the reading ended with what is let go of.
     // Said once here too: a reading that ended its question in the moment
@@ -1490,6 +1589,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
         },
         None => begun.await,
     };
+    let let_go = asker.begun();
     match begun {
         Ok(Ok(())) => {
             let response = Response::builder().status(StatusCode::OK).header("content-type", form.content_type()).extension(InParts(due.map(|(at, _)| at)));
@@ -1499,7 +1599,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             let end = End { form, whole, timed: timed.clone(), limit: due.map(|(_, limit)| limit), said_so: said_so.clone(), served: served.clone() };
             let on = closing.as_ref().filter(|(_, carries_others)| *carries_others).map(|(closing, _)| closing.clone());
             let watch = due.map(|due| tokio::spawn(watched(Watch { due, said_so, served, form, parts: for_the_watch, kept: kept.clone(), reading: work.ending(), closing, taken: endpoint.limits.taken, timed, known })));
-            response.body(StreamBody::new(Parts { kept, on, _work: work, watch, ended: false, end }).boxed_unsync()).expect("a response")
+            response.body(StreamBody::new(Parts { kept, on, _work: work, watch, ended: false, end, let_go }).boxed_unsync()).expect("a response")
         }
         Ok(Err(why)) => {
             known.count(&served, &why);
@@ -1844,6 +1944,9 @@ where
             // Nor with one that may ask of no workspace, as one that may only send: whatever the
             // question names, and if it names no table at all.
             let bearer = request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes().to_vec());
+            // As it came, for the parts of the question that are asked of other readers
+            // ([`crate::asking`]): each holds its part to it as this reader holds the question.
+            let bears = request.headers().get(hyper::header::AUTHORIZATION).map(crate::Bears::of);
             let peer = request.headers().get(crate::shared::PEER).map(|value| value.as_bytes().to_vec());
             // What the token may ask of is held to twice: the workspaces the question's words
             // name before it is planned, below, and the tables its plan reads once it is made
@@ -1904,6 +2007,7 @@ where
                 (None, _) => (form, after),
             };
             asked.within.workspaces = may_ask_of;
+            asked.within.bears = bears;
             // The workspaces its words name: what a token is checked against, and what is
             // held to so many questions at once.
             let workspaces = match (tokens.is_some() || held_to.is_some()).then(|| engine.workspaces_asked(&asked.query)).transpose() {
@@ -2204,7 +2308,7 @@ mod tests {
     }
 
     /// The status and the lines of a reply to a question asked a line at a time.
-    async fn lines(endpoint: &Arc<Endpoint>, body: &str) -> (StatusCode, Vec<Value>) {
+    pub(super) async fn lines(endpoint: &Arc<Endpoint>, body: &str) -> (StatusCode, Vec<Value>) {
         let (status, reply) = sent(endpoint, Request::post("/api/v1/sql").header("accept", "application/x-ndjson"), body).await;
         // Each line ends; a reply that is no answer is not in lines.
         assert_eq!(reply.ends_with('\n'), status == StatusCode::OK, "{reply}");
@@ -3249,6 +3353,15 @@ mod tests {
         }
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
         assert_eq!(text.lines().count(), 8 + WITHIN_SECS.len() + 3);
+        // A part of another reader's question that had no answer: failed, unless that reader let go of it.
+        for (let_go, counted) in [(false, "siglake_query_questions 3\nsiglake_query_questions_failed 2\n"), (true, "siglake_query_questions 4\nsiglake_query_questions_failed 2\n")] {
+            let mut part = served.begin(None).unwrap();
+            part.let_go = Some(Arc::new(AtomicBool::new(let_go)));
+            drop(part);
+            let mut text = String::new();
+            questions(&served, &mut text);
+            assert!(text.starts_with(&format!("siglake_query_questions_under_way 0\n{counted}")), "let go of {let_go}: {text}");
+        }
     }
 
     /// An endpoint served, with `threads` threads for its questions: where
@@ -4560,7 +4673,7 @@ mod tests {
         assert!(told(&closing).await);
         // Taken up after all, the reply ends short; and let go of, it is counted no longer.
         let end = End { form: Form::Csv, whole: Arc::default(), timed: Arc::default(), limit: Some(limit), said_so, served: Arc::new(Served::default()) };
-        let mut reply = Parts { kept: held, on: Some(closing.clone()), _work: Work::on(None, async {}), watch: None, ended: false, end };
+        let mut reply = Parts { kept: held, on: Some(closing.clone()), _work: Work::on(None, async {}), watch: None, ended: false, end, let_go: None };
         assert!(matches!(futures::StreamExt::next(&mut reply).await, Some(Err(Cut))));
         assert!(futures::StreamExt::next(&mut reply).await.is_none());
         drop(reply);

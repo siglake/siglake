@@ -1037,10 +1037,41 @@ impl LogsTable {
     /// of the list as this reader holds it ([`crate::shared::At`]). The
     /// readers of the other parts are told all of it, and one that holds
     /// another list of the version refuses its part.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) async fn asked_at(&self) -> Result<(String, crate::shared::At)> {
         let held = self.loaded().await?;
         Ok((crate::shared::named(&self.store.url), held.ranked().at(held.version)))
+    }
+
+    /// The bytes of the files a question whose scan of this table is left
+    /// with `filters` may read, at the version held: the files whose times
+    /// the question's comparisons of time overlap, as a scan leaves out
+    /// the others. Told from the version's list alone, with nothing asked
+    /// of the store and no index looked at: a reader that asks its peers
+    /// for the parts of a question forecasts the question by it before it
+    /// asks, and one below its floor is its own ([`crate::asking`]). It is
+    /// the most the scans could read, every column of every such file: a
+    /// question that an index answers reads far less, and is forecast as
+    /// large as one that reads the rows.
+    pub(crate) async fn bytes_within(&self, filters: &[Expr]) -> Result<u64> {
+        let loaded = self.loaded().await?;
+        let mut time = TimeRange::ALL;
+        for filter in filters {
+            match classify(filter, &self.schema, loaded.indexed) {
+                Class::Time(range) => time = time.and(range),
+                // As a scan does: a comparison of `timestamp_ns` that none
+                // of `timestamp` says exactly still says which microseconds
+                // its rows are in.
+                Class::Column => {
+                    if let Some((wider, _)) = of_nanoseconds(filter, &self.schema) {
+                        if let Class::Time(range) = classify(&wider, &self.schema, loaded.indexed) {
+                            time = time.and(range);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(loaded.files.iter().filter(|file| time.overlaps(file)).map(|file| file.size).sum())
     }
 
     /// Version `version` of the table as the parts of a question are asked
@@ -7375,7 +7406,7 @@ mod tests {
                 let question = engine.lanes.question();
                 let mine = engine.mine();
                 let frame = Engine::of_question(engine.asked(COUNTED, None).await.unwrap(), &mine);
-                let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine)));
+                let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine, None)));
                 let mut turns = 0;
                 while room.free_and_waiting().1 < 4 {
                     assert!(futures::poll!(planned.as_mut()).is_pending(), "a plan made with no room to read its rows in");

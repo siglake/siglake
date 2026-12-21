@@ -1840,7 +1840,7 @@ mod tests {
                 .scope(question.share().clone(), async {
                     let mine = engine.mine();
                     let frame = engine.ctx.sql(sql).await.unwrap();
-                    let (plan, _) = engine.planned_for(frame, &question, &mine).await.unwrap_or_else(|err| panic!("{err}"));
+                    let (plan, ..) = engine.planned_for(frame, &question, &mine, None).await.unwrap_or_else(|err| panic!("{err}"));
                     let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
                     (question.long_by(), text, question.bytes_read(), question.planned()[4])
                 })
@@ -2038,7 +2038,7 @@ mod tests {
             let question = engine.lanes.question();
             let mine = engine.mine();
             let frame = Engine::of_question(engine.asked("select timestamp_ns from logs order by timestamp_ns desc limit 5", None).await.unwrap(), &mine);
-            let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine)));
+            let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine, None)));
             let mut turns = 0;
             while room.free_and_waiting().1 < 4 {
                 assert!(futures::poll!(planned.as_mut()).is_pending(), "a plan made with no room to read the times in");
