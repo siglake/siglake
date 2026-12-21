@@ -253,6 +253,15 @@ def grpc(server, kind, message, *headers, compressed=False, name=True):
     return int(said["grpc-status"]) if "grpc-status" in said else f"http {status}, no grpc-status"
 
 
+def plain_at_grpc(server, message, *headers, http2=True):
+    """A whole request at a gRPC address whose content type says plain text:
+    its status, the reply's content type, the gRPC status, and what the reply
+    says is wanted of a token."""
+    frame = bytes([0]) + struct.pack(">I", len(message)) + message
+    status, said, _ = send(server, GRPC["logs"], frame, ("content-type: text/plain",) + headers, http2=http2)
+    return status, said.get("content-type"), said.get("grpc-status"), said.get("www-authenticate")
+
+
 def item(what, want, got):
     ok = want == got
     ITEMS.append({"what": what, "want": want, "got": got, "ok": ok})
@@ -329,6 +338,8 @@ def contract(state_path, label, server, one):
 
     print("3. not taken, over HTTP")
     item("a body that is neither protobuf nor JSON: 415", 415, send(server, "/v1/logs", b"hello", ("content-type: text/plain", workspace, bearer))[0])
+    # curl leaves a header out where it is given with nothing after its colon.
+    item("protobuf with no content type: 415", 415, send(server, "/v1/logs", logs(1), ("content-type:", workspace, bearer))[0])
     status, said, body = send(server, "/v1/logs", b'{"resourceLogs": [{"scopeLogs": [{"logRecords": [{"timeUnixNano": "soon"}]}]}]}', (as_json, workspace, bearer))
     item("JSON that is no export request: 400, with a Status as JSON that names the field", (400, "application/json", 3, True),
          (status, said.get("content-type"), status_code(body), b"time_unix_nano" in body))
@@ -356,6 +367,11 @@ def contract(state_path, label, server, one):
     item("no token: UNAUTHENTICATED", 16, grpc(server, "logs", logs(1), workspace))
     item("a token for another workspace: PERMISSION_DENIED", 7, grpc(server, "logs", logs(1), workspace, other))
     item("a compressed message in an encoding that is not gzip or zstd: UNIMPLEMENTED", 12, grpc(server, "logs", logs(1), workspace, bearer, "grpc-encoding: br", compressed=True))
+    # What a web page can have a browser send unasked says it is plain text.
+    item("a request that says it is plain text, with its token: 415 in plain words and no gRPC status, over HTTP/2 and HTTP/1.1",
+         [(415, "text/plain", None, None)] * 2, [plain_at_grpc(server, logs(1), workspace, bearer, http2=http2) for http2 in (True, False)])
+    item("the same with no token: 415 still, and nothing asked of a token",
+         [(415, "text/plain", None, None)] * 2, [plain_at_grpc(server, logs(1), workspace, http2=http2) for http2 in (True, False)])
 
     print("5. the other paths, with no token")
     item("GET /healthz: 200", 200, send(server, "/healthz", b"", (), method="GET")[0])
@@ -391,6 +407,7 @@ def contract(state_path, label, server, one):
     larger = logs(4000, pad=300)
     item("a body over the most once decompressed: 413", (True, 413), (len(larger) > 2 << 20, http(one, "logs", gzip.compress(larger), "content-encoding: gzip")[0]))
     item("a gRPC message over the most: RESOURCE_EXHAUSTED", 8, grpc(one, "logs", large))
+    item("the same message as plain text: 415 in plain words, whatever its length", (415, "text/plain", None, None), plain_at_grpc(one, large))
     # Rows are held to a number as bytes are: one more than a request may hold, in a body a fifth of what one may be.
     many = logs(3001)
     item("a request of more rows than one may hold, well under the most in bytes: 413", (True, 413), (len(many) < 1 << 18, http(one, "logs", many)[0]))
