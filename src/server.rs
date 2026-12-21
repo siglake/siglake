@@ -68,7 +68,7 @@ use crate::sink::SinkSpec;
 use crate::metrics::{spawn_reporter, unix_ms, Metrics};
 use crate::pipeline::{Segment, SegmentSender};
 use crate::tokens::{Denied, Right, Tokens};
-use crate::wal::{WalSync, WalThread, WalWriter};
+use crate::wal::{NotListed, WalSync, WalThread, WalWriter};
 use crate::wire::{encoding_named, inflate, Encoding, InflateError};
 
 
@@ -735,22 +735,19 @@ fn not_its_own(err: &anyhow::Error) -> bool {
     err.downcast_ref::<NotListed>().is_some() || crate::catalog::away(err) || err.chain().any(|cause| matches!(cause.downcast_ref::<object_store::Error>(), Some(object_store::Error::Generic { .. })))
 }
 
-/// A directory of the log that could not be listed, or something in one
-/// that could not be looked at: which, and the error. That is not a
-/// directory that holds nothing: rows may be left in the log there, and
-/// the look that finds it so fails. It is no table's own reason
-/// ([`not_its_own`]) but the volume's, as far as anybody can tell, and
-/// the next look lists again.
-#[derive(Debug)]
-struct NotListed(String);
-
-impl std::fmt::Display for NotListed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+/// What a look says after the table it names, where the directories of
+/// other tables' logs could not be listed: how many of them there are.
+/// Such a table has no line of its own, its reason being none of its
+/// own ([`Tables::unsaid`]), and a look names one table: without the
+/// number nobody would know of the others until the first was seen to.
+/// Nothing where there is none.
+fn others_not_listed(others: usize) -> String {
+    match others {
+        0 => String::new(),
+        1 => "; and the directory of 1 other table's log could not be listed".to_string(),
+        _ => format!("; and the directories of {others} other tables' logs could not be listed"),
     }
 }
-
-impl std::error::Error for NotListed {}
 
 /// Whether a file of a log (`.wal`) lies under `dir`, the directory of
 /// one table's log. Every directory under it is listed, and one that
@@ -848,7 +845,8 @@ impl std::error::Error for Held {}
 /// another by. A [`Held`] is given back as it is: what was kept of a
 /// failure, which is within the size, and before it the words that say
 /// which table, which are over the size by their own length and the
-/// table's name.
+/// table's name, as are the words after it that say how many other
+/// tables' directories could not be listed ([`others_not_listed`]).
 fn reason(err: &anyhow::Error) -> String {
     match err.downcast_ref::<Held>() {
         // Only where the held words are the error's own. Under words put
@@ -1248,11 +1246,16 @@ impl Tables {
         // opening may be left unopened by the request yet.
         unlisted.sort_by(|a, b| a.0.cmp(&b.0));
         // A start that could not look for a table's log does not begin as
-        // if the table had none: it ends there, and says which.
+        // if the table had none: it ends there, and says which, and of how
+        // many others the same is so.
         if starting && !unlisted.is_empty() {
-            let (key, not_listed) = unlisted.remove(0);
-            return Err(anyhow::Error::new(not_listed).context(format!("opening the table {key}")));
+            let (key, NotListed(said)) = unlisted.remove(0);
+            return Err(anyhow::Error::new(NotListed(format!("{said}{}", others_not_listed(unlisted.len())))).context(format!("opening the table {key}")));
         }
+        // A look names one table, and a table not listed has no line of
+        // its own: so the look says how many of them there are besides
+        // the one it names.
+        let not_listed: Vec<String> = unlisted.iter().map(|(name, _)| name.clone()).collect();
         let here: std::collections::HashSet<String> =
             left.iter().map(|(name, _)| name.to_string()).chain(waiting.iter().map(|(name, _)| name.clone())).chain(opening.iter().cloned()).chain(unlisted.iter().map(|(name, _)| name.clone())).collect();
         unopened.retain(|key, _| here.contains(key));
@@ -1302,7 +1305,7 @@ impl Tables {
                     }
                     if first.is_ok() {
                         first = Err(match why {
-                            Some(why) => anyhow::Error::new(Held(format!("opening the table {key}: {why}"))),
+                            Some(why) => anyhow::Error::new(Held(format!("opening the table {key}: {why}{}", others_not_listed(not_listed.iter().filter(|name| **name != key).count())))),
                             None => err.context(format!("opening the table {key}")),
                         });
                     }
@@ -4710,6 +4713,8 @@ mod tests {
                 }
                 let (ready, say) = tables.ready_at(&mut unready, now.get());
                 assert!(!ready && say.is_some_and(|say| say.contains("opening the table acme.b") && say.contains(&what)));
+            } else {
+                eprintln!("skipped: whoever runs this may list every directory, so a table's directory at mode {mode:o} is none that cannot be listed");
             }
         }
         std::fs::set_permissions(&its, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4749,7 +4754,10 @@ mod tests {
                 }
                 Err(err) => Err(format!("{err:#}")),
             }),
-            Ok(_) => None,
+            Ok(_) => {
+                eprintln!("skipped: whoever runs this may list every directory, so a start is not shown a table's directory that cannot be listed");
+                None
+            }
         };
         std::fs::set_permissions(&its, std::fs::Permissions::from_mode(0o755)).unwrap();
         CATALOG_AWAY_FOR.lock().unwrap().retain(|table| table != away);
@@ -4758,6 +4766,259 @@ mod tests {
             assert!(err.contains("opening the table acme.b") && err.contains(&format!("the directory {} of the log could not be listed", its.display())), "{err}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether whoever runs the tests may list a directory that nobody
+    /// is let into, as root may: no directory can be made one that
+    /// cannot be listed then, and what is asked of one is skipped, and
+    /// says so.
+    fn lists_what_nobody_may(dir: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        let closed = dir.join("closed-to-all");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = std::fs::read_dir(&closed).is_ok();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir(&closed).unwrap();
+        listed
+    }
+
+    #[test]
+    fn beside_tables_whose_directories_cannot_be_listed_the_others_are_opened_and_the_look_says_how_many() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("log-not-listed-beside");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        passes_over(&tables);
+        if lists_what_nobody_may(&dir) {
+            eprintln!("skipped: whoever runs this may list every directory, so no table's directory is one that cannot be listed");
+            drop(shards);
+            tables.shutdown().unwrap();
+            engine.shutdown().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // Four tables with three rows each in their logs, and the
+        // directories of three of them cannot be listed.
+        let all = wal.join("tables");
+        let its = |table: &str| all.join(format!("acme.{table}"));
+        let mode = |at: &std::path::Path, mode: u32| std::fs::set_permissions(at, std::fs::Permissions::from_mode(mode)).unwrap();
+        for table in ["beside_a", "beside_b", "beside_c", "beside_open"] {
+            let file = its(table).join("shard-00").join("0000000000001-00000000.wal");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        }
+        for table in ["beside_a", "beside_b", "beside_c"] {
+            mode(&its(table), 0o000);
+        }
+        let now = std::cell::Cell::new(Instant::now());
+        let look = || tables.reopen_by(false, &|| now.get()).map_err(|err| format!("{err:#}"));
+        let open = || {
+            let mut open: Vec<String> = tables.open.blocking_lock().keys().cloned().collect();
+            open.sort();
+            (open, metrics.records_in.load(Relaxed))
+        };
+        let before = |table: &str| tables.unopened.lock().unwrap().get(table).map(|before| (before.failures, before.own));
+        // The look names the first by its name and says how many more
+        // there are, which have no line of their own. And it opens the
+        // table beside them: it does not end at one it could not list.
+        let err = look().expect_err("three tables whose directories cannot be listed");
+        assert!(err.contains("opening the table acme.beside_a") && err.contains(&format!("the directory {} of the log could not be listed", its("beside_a").display())), "{err}");
+        assert!(err.ends_with("; and the directories of 2 other tables' logs could not be listed"), "{err}");
+        assert_eq!(open(), (vec!["acme.beside_open".to_string()], 3));
+        let mut unready = Unready::default();
+        let (ready, say) = tables.ready_at(&mut unready, now.get());
+        assert!(!ready && say.is_some_and(|say| say.starts_with("not ready") && say.contains("the directories of 2 other tables' logs could not be listed")));
+        // Before the wait of any of them is over the next look lists
+        // again: it finds the second listed, and of the first a directory
+        // further in that cannot be, which it names. The second is left
+        // alone for the rest of its wait, as a table is that was not
+        // opened.
+        mode(&its("beside_b"), 0o755);
+        mode(&its("beside_a"), 0o755);
+        mode(&its("beside_a").join("shard-00"), 0o000);
+        let further_in = format!("the directory {} of the log could not be listed", its("beside_a").join("shard-00").display());
+        let err = look().expect_err("two tables whose directories cannot be listed");
+        assert!(err.contains("opening the table acme.beside_a") && err.contains(&further_in), "{err}");
+        assert!(err.ends_with("; and the directory of 1 other table's log could not be listed"), "{err}");
+        assert_eq!(open(), (vec!["acme.beside_open".to_string()], 3));
+        // Its wait over, the second is opened beside the two.
+        now.set(now.get() + AFTER_UNOPENED_MOST);
+        let err = look().expect_err("two tables whose directories cannot be listed");
+        assert!(err.contains(&further_in) && err.ends_with("; and the directory of 1 other table's log could not be listed"), "{err}");
+        assert_eq!(open(), (vec!["acme.beside_b".to_string(), "acme.beside_open".to_string()], 6));
+        assert_eq!((before("acme.beside_a"), before("acme.beside_c")), (Some((0, false)), Some((0, false))));
+        // And all of them, once they can be listed.
+        mode(&its("beside_a").join("shard-00"), 0o755);
+        mode(&its("beside_c"), 0o755);
+        now.set(now.get() + AFTER_UNOPENED_MOST);
+        look().unwrap();
+        assert_eq!((open().0.len(), open().1, tables.unopened.lock().unwrap().len()), (4, 12, 0));
+        drop(shards);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        // A start ends at the first, and says how many more as well.
+        for table in ["beside_a", "beside_b"] {
+            std::fs::create_dir_all(its(table)).unwrap();
+            mode(&its(table), 0o000);
+        }
+        let ended = match begin(&asked.serve, &metrics) {
+            Ok(began) => {
+                std::mem::forget(began);
+                Ok(())
+            }
+            Err(err) => Err(format!("{err:#}")),
+        };
+        for table in ["beside_a", "beside_b"] {
+            mode(&its(table), 0o755);
+        }
+        let err = ended.expect_err("a start that cannot list the logs of two tables");
+        assert!(err.contains("opening the table acme.beside_a") && err.contains(&format!("the directory {} of the log could not be listed", its("beside_a").display())), "{err}");
+        assert!(err.ends_with("; and the directory of 1 other table's log could not be listed"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_among_the_tables_logs_is_no_table_and_ends_no_start() {
+        use clap::Parser;
+        let dir = scratch("file-among-logs");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        // The log of one table, and beside it under `tables` a file with
+        // a table's name and one with none: neither is a directory, so
+        // neither can be listed, and neither is a table whose log could
+        // not be looked for.
+        let all = wal.join("tables");
+        let file = all.join("acme.beside_a_file").join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, crate::wal::frame_of(&logs(3), Encoding::Identity, None)).unwrap();
+        std::fs::write(all.join("acme.a_file"), b"no directory").unwrap();
+        std::fs::write(all.join("notes"), b"no table's name").unwrap();
+        let (engine, tables, shards) = begin(&asked.serve, &metrics).unwrap();
+        let tables = tables.unwrap();
+        passes_over(&tables);
+        assert_eq!((tables.open.blocking_lock().len(), metrics.records_in.load(Relaxed)), (1, 3));
+        // Nor is it one to a look later than the start.
+        tables.reopen_by(false, &Instant::now).unwrap();
+        assert!(tables.unopened.lock().unwrap().is_empty());
+        drop(shards);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert!(all.join("acme.a_file").is_file() && all.join("notes").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn under_a_name_that_cannot_be_read_no_row_is_put_in_twice() {
+        use clap::Parser;
+        let dir = scratch("log-name-not-read");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let flags = [
+            "serve", "--ingest-threads", "1", "--workers", "2", "--remember-requests", "0", "--max-batch-age-secs", "0.1", "--commit-interval-secs", "0.1", "--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir",
+            wal.to_str().unwrap(),
+        ];
+        let asked = Asked::parse_from(flags);
+        let metrics = Arc::new(Metrics::default());
+        let its = wal.join("tables").join("acme.named");
+        let (file, name) = (its.join("shard-00").join("0000000000001-00000000.wal"), its.join("log-name"));
+        let frame = crate::wal::frame_of(&logs(3), Encoding::Identity, None);
+        let no_text: [u8; 3] = [0xff, 0xfe, 0xfd];
+        let unread = |name: &std::path::Path| format!("the name of the log could not be read from {}", name.display());
+        // What is of the table by now: its rows, whether the file is in
+        // its log, and how many rows the servers have read from logs.
+        let found = || (rows_at(&dir.join("root/acme/named")), file.exists(), metrics.records_in.load(Relaxed));
+        // A server that starts on the log, reads what is left in it and
+        // stops in order; or the failure of a start that ended.
+        let run = || -> Result<(), String> {
+            let (engine, tables, shards) = begin(&asked.serve, &metrics).map_err(|err| format!("{err:#}"))?;
+            let tables = tables.unwrap();
+            passes_over(&tables);
+            drop(shards);
+            tables.shutdown().unwrap();
+            engine.shutdown().unwrap();
+            Ok(())
+        };
+        // Three rows acknowledged for the table, in its log and nowhere
+        // else. A server reads them into the table under the name it
+        // makes the log, and lets the file go.
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &frame).unwrap();
+        run().unwrap();
+        assert_eq!(found(), (Some(3), false, 3));
+        let named = std::fs::read(&name).unwrap();
+        assert_eq!(named.len(), 32);
+        // What a server leaves that is stopped between that commit and
+        // letting the file go: the file, with its rows in the table. A
+        // start finds the segment named by the commit, under the log's
+        // name, and does not read it again.
+        std::fs::write(&file, &frame).unwrap();
+        run().unwrap();
+        assert_eq!(found(), (Some(3), false, 3));
+        // The same again, and the name cannot be read: bytes that are no
+        // text, in a file that whoever runs this may write. A start that
+        // made a new name there would find no segment committed under
+        // it, and read the file into the table a second time.
+        std::fs::write(&file, &frame).unwrap();
+        std::fs::write(&name, no_text).unwrap();
+        match run() {
+            Err(err) => assert!(err.contains("opening the table acme.named") && err.contains(&unread(&name)), "{err}"),
+            Ok(()) => panic!("a start made the log a new name and read again a file whose rows a commit under the old name had put in the table: {:?} rows in the table, where 3 were given", rows_at(&dir.join("root/acme/named"))),
+        }
+        // Nothing was written over the name, the file is where it was,
+        // and the table has its rows once.
+        assert_eq!((std::fs::read(&name).unwrap(), found()), (no_text.to_vec(), (Some(3), true, 3)));
+        // The name put back as it was: the start lets the file go.
+        std::fs::write(&name, &named).unwrap();
+        run().unwrap();
+        assert_eq!(found(), (Some(3), false, 3));
+        // Later than the start it is the same, for a look and for a
+        // request that names the table: another table, whose log has
+        // three rows that no commit holds and a name that cannot be read.
+        let (engine, tables, mut shards) = begin(&asked.serve, &metrics).unwrap();
+        let (tables, shard) = (tables.unwrap(), shards.remove(0));
+        passes_over(&tables);
+        let later = wal.join("tables").join("acme.named_later");
+        std::fs::create_dir_all(later.join("shard-00")).unwrap();
+        std::fs::write(later.join("log-name"), no_text).unwrap();
+        std::fs::write(later.join("shard-00").join("0000000000001-00000000.wal"), &frame).unwrap();
+        let now = std::cell::Cell::new(Instant::now());
+        let look = || tables.reopen_by(false, &|| now.get());
+        let err = format!("{:#}", look().err().expect("a table whose log's name cannot be read"));
+        assert!(err.contains("opening the table acme.named_later") && err.contains(&unread(&later.join("log-name"))), "{err}");
+        // That is a reason of the table's own: it has a line of its own,
+        // and its wait grows.
+        assert_eq!(tables.unopened.lock().unwrap().get("acme.named_later").map(|before| (before.failures, before.own)), Some((1, true)));
+        assert_eq!(give(&shard, &[(Some("acme.named_later"), 2)]), vec![Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        assert_eq!((std::fs::read(later.join("log-name")).unwrap(), metrics.records_in.load(Relaxed)), (no_text.to_vec(), 3));
+        // Taken away by whoever looks after the server, the name is not
+        // there, and one is made: the table is opened with its rows.
+        std::fs::remove_file(later.join("log-name")).unwrap();
+        now.set(now.get() + AFTER_UNOPENED_MOST);
+        look().unwrap();
+        assert_eq!(metrics.records_in.load(Relaxed), 6);
+        drop(shard);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        assert_eq!((rows_at(&dir.join("root/acme/named")), rows_at(&dir.join("root/acme/named_later"))), (Some(3), Some(3)));
+        // The server's own log has a name as well, and a start that
+        // cannot read it ends.
+        std::fs::write(wal.join("log-name"), no_text).unwrap();
+        let err = run().expect_err("a start whose own log's name cannot be read");
+        assert!(err.contains(&unread(&wal.join("log-name"))), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

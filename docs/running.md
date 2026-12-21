@@ -2772,7 +2772,7 @@ one record of each, one kernel, and a disk that keeps what it says it has
 flushed.
 
 Every start counted here was made by one program: the reading of a log
-as it is described here, before nine later changes. Those are that a
+as it is described here, before eleven later changes. Those are that a
 found request which is refused takes of its file's room, and that what
 is said of one file is held to a size (both below); that a table being
 closed is not taken for open by the look at the tables; that this look
@@ -2780,11 +2780,14 @@ is made at every pass until the server is ready; that the first pass
 makes it too, though the start has just looked; that a server which is
 not ready says each reason that is not the one it last said, where it
 said its first only; that it says why of each table it could not open,
-and holds what it says and keeps of one reason to a size; and that a
+and holds what it says and keeps of one reason to a size; that a
 look which cannot list a directory of the log fails and says so, where
-it took such a directory for one that holds nothing. The points were
-not started on again after them, and by reading none of the nine changes
-a start at any of them, where every directory could be listed. No start
+it took such a directory for one that holds nothing; that the reading
+of what a log has left does the same; and that a start ends where the
+name of a log is there and cannot be read, where it made a new one. The
+points were not started on again after them, and by reading none of the
+eleven changes a start at any of them, where every directory could be
+listed and every log's name read. No start
 at the 3,597 points said damage, and a
 request is a found one only behind damage that is said: so none was
 found, nothing was said of a file but its torn end, and a request that
@@ -2994,7 +2997,8 @@ left alone for a wait by the look that found it so, and tried again by
 the look that comes after the wait: one second, and twice as long after
 each look that fails for a reason of the table's own, up to half a
 minute. Where the opening failed because the catalog was away or the
-store did not answer, as far as the failure says so, the wait does not
+store did not answer, as far as the failure says so, or because a
+directory of the table's log could not be listed, the wait does not
 grow, however often it fails so: it is one second for a table that has
 not failed for a reason of its own, and for one that has, what those
 failures had brought it to. That is what the look is for. The wait
@@ -3035,9 +3039,12 @@ not at every look. Eight tables are said at a look at the most, and the
 others at the looks that follow. So the server's log says why of every
 such table, which is where a request that names a table with a damaged
 log is told to look. A table not opened because the catalog was away or
-the store did not answer has no line of its own: that is taken for one
-reason for all of them, and the look's, and where the failure of a
-second such table reads otherwise than the first's, it is in no line. A
+the store did not answer, or because a directory of its log could not
+be listed, has no line of its own: that is taken for one reason for all
+of them, and the look's, and where the failure of a second such table
+reads otherwise than the first's, it is in no line. Of the tables whose
+directories could not be listed, the line that begins `not ready` says
+after its reason how many there are besides the one it names. A
 table whose log is taken away while the server runs is forgotten by the
 next look: it keeps no server from being ready, and nothing more is
 said of it. One whose log a server told `--wal-stop-at-damage` found
@@ -3053,10 +3060,31 @@ why, the server is not ready, nothing is forgotten, and the next look
 lists again. Where it cannot list a table's own directory, or look at
 what is in it, that table has failed as one whose opening did: for no
 reason of its own, so its wait does not grow, and the other tables are
-opened. A start that finds either ends there and says which: one that
+opened. Such a table is listed again at every look, whatever is left of
+its wait, and is named in the line that begins `not ready` where it is
+the first by its name. A start that finds either ends there and says
+which, and how many more tables' directories it could not list: one that
 began as if there were no log would say it is ready with rows left in
 it. What a start that ends says is its failure whole, said once, and
-neither cut nor put on one line.
+neither cut nor put on one line. The reading of what a log has left goes
+by the same rule, at a start and when a table is opened: a directory of
+the log that it cannot list, or the directory of an ingest thread that
+it cannot look at, fails the start or the opening and is named, where
+it was taken for one that is not there.
+
+Not there is what the system says of more than a directory that was
+taken away. It says it of a link that leads nowhere: a directory of the
+log that is such a link holds nothing. And under a path whose volume is
+not mounted there is the empty directory the volume is mounted on, or
+nothing. So a server started before the volume of its log is mounted
+begins with an empty log and says it is ready, while the rows of the
+run before wait on the volume; and what it takes meanwhile is written
+under the path on the disk below, where the volume hides it once it is
+mounted. Nothing in the directory tells the server of it. Have what
+starts the server wait for the mount: a systemd unit that names the
+path of `--wal-dir` in `RequiresMountsFor=` is started after the mount
+and not without it, and on Kubernetes a pod's volumes are mounted
+before its containers start.
 
 One reason is said and kept in 4 KiB at the most, under the words that
 say which table: a store's refusal carries whatever the store answered
@@ -3080,6 +3108,72 @@ after damage that says it holds 2^62 bytes) and what a loss of power
 leaves (blocks set aside at a file's end and never written, which needs
 a file system that does that and says so, and a file nine bytes longer,
 of nothing), each of which a server told to stop is to start on.
+
+### The name of a log
+
+Each log has a name: 32 characters in the file `log-name` in the log's
+directory, which is `--wal-dir` for the server's own table and
+`tables/<namespace>.<table>` under it for a table that requests name.
+The name is made when the directory is first used, and kept for as long
+as the log is. A commit that puts rows from the log into the table says
+in the table, under that name, which segments of the log they came
+from: the table has a property `siglake.wal.<name>`, whose value is the
+commit's time in milliseconds and then the segments by ingest thread,
+start and number. `1766300000000|0/1766299990000:12-14` names the files
+`1766299990000-00000012.wal` to `1766299990000-00000014.wal` in
+`shard-00`. A server that stopped after a commit and before it deleted
+the files of that commit's segments finds them named there when it
+starts, and does not read their rows into the table a second time. What
+a server remembers of the requests it took is remembered under the name
+as well ("Requests sent again").
+
+So a name is not replaced. A start that finds `log-name` there and
+cannot read it (an error of the volume, no permission, bytes that are
+no text) ends and says which file. Later than the start, the table
+whose log it is is not opened, and a request that names it is told to
+send again. A `log-name` that holds nothing while the log has segments
+is the same: the name they were written under is lost. Under a new name
+the server would find no segment committed, read again those that are
+committed and still in the log, and have their rows in the table twice;
+and a request sent again would not be known, and would be taken a
+second time. 1.0.0 and 1.0.1 made a new name wherever the file did not
+read. A name is made only where the file is not there, or holds nothing
+in a log without segments, which is what 1.0.0 or 1.0.1 left of a first
+start that was cut short as the name was written. From 1.0.2 the name
+is written beside the file and renamed into its place: the file is not
+there, or holds a name whole.
+
+A server stopped by this is started again so:
+
+1. See whether the file reads after all: its permissions, the state of
+   the volume. Once it reads, start the server: nothing is read twice,
+   and nothing is forgotten.
+2. If what was in the file is lost, look for the name in the table. The
+   newest `metadata/v<N>.metadata.json` of the table (for a table in a
+   catalog, the file that `siglake catalog where` names) has under
+   `properties` one `siglake.wal.<name>` for each log that committed to
+   the table in the last thirty days. This log's is the one whose value
+   names a segment whose file is in this log's directory: the start in
+   a file's name is a time in milliseconds, which two logs share only
+   by chance. Write its 32 characters into `log-name`, and nothing
+   else, and start the server: the files named there are let go of
+   unread, and the requests it remembered are known.
+3. If none of them names a file that is in the log, no commit says of
+   any file there that its rows are in the table. Remove `log-name` and
+   start the server: it makes a new name and reads every file once.
+   What it remembered of requests is not known under the new name: one
+   from before the stop that is sent again is taken a second time.
+4. If the table's metadata cannot be had, remove `log-name` and start
+   the server all the same. Nothing is lost. The segments that the last
+   commits before the stop put into the table, and whose files were not
+   deleted yet, are read again, and their rows are in the table twice:
+   which those are cannot be told from the log alone. A server that was
+   stopped in order leaves no segment in its log (no file `.wal`), and
+   has none to read twice.
+
+Do not put the name of another log into the file: two logs under one
+name write over each other's entry in the table, and neither is then
+kept from reading its segments a second time.
 
 ## Moving from 1.0.0
 

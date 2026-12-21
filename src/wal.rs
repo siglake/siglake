@@ -626,18 +626,45 @@ pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
 /// The name a write-ahead log goes by in the table its rows are committed
 /// to ([`record`]): kept in the log's directory, and made when the
 /// directory is first used.
+///
+/// A name is not replaced. What a commit says of the log's segments it
+/// says under the name, and the requests a server remembers are
+/// remembered under it ([`crate::seen::seed`]): under a new one a start
+/// would find no segment committed, read again those that are and whose
+/// files are still in the log, and put their rows in the table a second
+/// time; and a request sent again would not be known. So a name is made
+/// only where there is none: the file is not there, which a link that
+/// leads nowhere is not either, or it holds nothing and the log has no
+/// segment, which is what a first making left that was cut short when a
+/// name was still written into the file itself. A file that is there and
+/// cannot be read, for whatever reason, is an error that names it. So is
+/// one that holds nothing while the log has segments: the name they were
+/// written under is lost then, by a making over a name that did not
+/// read, cut short, or by another hand.
+///
+/// The name is written beside the file and put in its place by a rename,
+/// once its bytes are synced: the file is not there, or holds a name
+/// whole. And the name is in the directory before a commit bears it: no
+/// commit bears a name that a loss of power takes back.
 pub fn log_name(wal_dir: &Path) -> Result<String> {
     let path = wal_dir.join("log-name");
-    if let Ok(name) = std::fs::read_to_string(&path) {
-        if !name.trim().is_empty() {
-            return Ok(name.trim().to_string());
+    match std::fs::read_to_string(&path) {
+        Ok(name) if !name.trim().is_empty() => return Ok(name.trim().to_string()),
+        Ok(_) => {
+            if !segment_files(wal_dir)?.is_empty() {
+                bail!("{} holds no name while segments are in the log: the name they were written under is lost, and no new one is made in its place, under which those of them that are committed would be read into the table a second time (the guide says how the name is found again)", path.display());
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => bail!("the name of the log could not be read from {}, and no new one is made in its place, under which the segments that are committed and still in the log would be read into the table a second time (the guide says how the name is found again): {err}", path.display()),
     }
     std::fs::create_dir_all(wal_dir).with_context(|| format!("create {}", wal_dir.display()))?;
     let name = uuid::Uuid::now_v7().simple().to_string();
-    let mut file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
-    file.write_all(name.as_bytes())?;
-    file.sync_all()?;
+    let new = wal_dir.join("log-name.new");
+    let mut file = File::create(&new).with_context(|| format!("create {}", new.display()))?;
+    file.write_all(name.as_bytes()).with_context(|| format!("write {}", new.display()))?;
+    file.sync_all().with_context(|| format!("sync {}", new.display()))?;
+    std::fs::rename(&new, &path).with_context(|| format!("rename {} to {}", new.display(), path.display()))?;
     // The name is in the directory before a commit bears it.
     File::open(wal_dir).and_then(|dir| dir.sync_all()).with_context(|| format!("sync {}", wal_dir.display()))?;
     Ok(name)
@@ -1275,6 +1302,74 @@ fn bytes_of(path: &Path) -> std::io::Result<(File, Bytes, std::result::Result<us
     Ok((file, Bytes::from(found), written))
 }
 
+/// A directory of a log that could not be listed, or something in one
+/// that could not be looked at: which, and the error. That is not a
+/// directory that holds nothing: rows may be left in the log there, and
+/// what finds it so fails, the reading of what a log has left
+/// ([`segment_files`]) as the server's look at the logs of its tables.
+/// It is no table's own reason but the volume's, as far as anybody can
+/// tell, and a look that comes later lists again.
+#[derive(Debug)]
+pub(crate) struct NotListed(pub(crate) String);
+
+impl std::fmt::Display for NotListed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotListed {}
+
+/// The files of the segments under `wal_dir`, the directory of one log:
+/// those named `.wal` in the directories of its shards, in no order.
+/// Only what is not there holds nothing: the log's directory where there
+/// is none, and a shard's that was taken away since it was listed, which
+/// is also what the system says of a link that leads nowhere. A
+/// directory that cannot be listed, or a shard's that cannot be looked
+/// at, is an error that names it ([`NotListed`]): rows may be under it,
+/// and taken for nothing they would stay in the log, unread, behind a
+/// server that says it has read its log.
+fn segment_files(wal_dir: &Path) -> Result<Vec<PathBuf>, NotListed> {
+    use std::io::ErrorKind::NotFound;
+    let not_listed = |dir: &Path, err: std::io::Error| NotListed(format!("the directory {} of the log could not be listed: {err}", dir.display()));
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let shard_dirs = match std::fs::read_dir(wal_dir) {
+        Ok(shard_dirs) => shard_dirs,
+        Err(err) if err.kind() == NotFound => return Ok(paths),
+        Err(err) => return Err(not_listed(wal_dir, err)),
+    };
+    for shard_dir in shard_dirs {
+        let shard_dir = shard_dir.map_err(|err| not_listed(wal_dir, err))?.path();
+        // The damaged files a start kept ([`DAMAGED_DIR`]) are no shard's
+        // segments, whatever they are named: they are never replayed, and
+        // never deleted.
+        if shard_dir.file_name().is_some_and(|name| name == DAMAGED_DIR) {
+            continue;
+        }
+        match std::fs::metadata(&shard_dir) {
+            Ok(of) if of.is_dir() => {}
+            // No directory, or not there.
+            Ok(_) => continue,
+            Err(err) if err.kind() == NotFound => continue,
+            Err(err) => return Err(NotListed(format!("{} in the log could not be looked at: {err}", shard_dir.display()))),
+        }
+        let entries = match std::fs::read_dir(&shard_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == NotFound => continue,
+            Err(err) => return Err(not_listed(&shard_dir, err)),
+        };
+        for entry in entries {
+            let path = entry.map_err(|err| not_listed(&shard_dir, err))?.path();
+            // A segment is a file: a directory of that name is none (the
+            // log of a table named `wal`, beside the logs of the others).
+            if path.extension().is_some_and(|e| e == "wal") && !path.is_dir() {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// The segment files left under `wal_dir` by an earlier run, oldest first
 /// in each shard. A segment among `committed` is in the table already
 /// ([`record`]): its file is deleted and is not among them, once the keys
@@ -1287,27 +1382,10 @@ fn bytes_of(path: &Path) -> std::io::Result<(File, Bytes, std::result::Result<us
 /// taken. Returns the files to replay, each synced, and how many were let
 /// go so.
 pub fn left(wal_dir: &Path, shape: crate::batch::Shape, committed: &HashSet<SegmentName>, most: &Most) -> Result<(Vec<PathBuf>, usize)> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if !wal_dir.exists() {
-        return Ok((Vec::new(), 0));
-    }
-    for shard_dir in std::fs::read_dir(wal_dir)? {
-        let shard_dir = shard_dir?.path();
-        // The damaged files a start kept ([`DAMAGED_DIR`]) are no shard's
-        // segments, whatever they are named: they are never replayed, and
-        // never deleted.
-        if !shard_dir.is_dir() || shard_dir.file_name().is_some_and(|name| name == DAMAGED_DIR) {
-            continue;
-        }
-        for entry in std::fs::read_dir(&shard_dir)? {
-            let path = entry?.path();
-            // A segment is a file: a directory of that name is none (the
-            // log of a table named `wal`, beside the logs of the others).
-            if path.extension().is_some_and(|e| e == "wal") && !path.is_dir() {
-                paths.push(path);
-            }
-        }
-    }
+    // Only what is not there holds nothing: a directory of the log that
+    // cannot be listed fails the start, or the opening of the table, and
+    // is named ([`segment_files`]).
+    let mut paths = segment_files(wal_dir)?;
     paths.sort();
     let mut gone: Vec<PathBuf> = Vec::new();
     paths.retain(|path| {
@@ -3820,6 +3898,128 @@ mod tests {
         let name = log_name(&dir).unwrap();
         assert_eq!(name.len(), 32);
         assert_eq!(log_name(&dir).unwrap(), name);
+        // It is in its file whole, and nothing of its making is left
+        // beside it.
+        assert_eq!(std::fs::read_to_string(dir.join("log-name")).unwrap(), name);
+        assert!(!dir.join("log-name.new").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_cannot_be_read_is_not_made_anew() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("siglake-wal-name-{}", uuid::Uuid::now_v7().simple()));
+        let file = dir.join("log-name");
+        let name = log_name(&dir).unwrap();
+        let unread = |file: &Path| format!("the name of the log could not be read from {}", file.display());
+        // Bytes that are no text, as a block that went bad reads: the
+        // file is there, and whoever runs this may write it.
+        std::fs::write(&file, [0xff, 0xfe, 0xfd]).unwrap();
+        let err = format!("{:#}", log_name(&dir).unwrap_err());
+        assert!(err.contains(&unread(&file)), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), [0xff, 0xfe, 0xfd]);
+        // A directory where the file is to be.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let err = format!("{:#}", log_name(&dir).unwrap_err());
+        assert!(err.contains(&unread(&file)), "{err}");
+        std::fs::remove_dir(&file).unwrap();
+        // A link that leads nowhere is not there: a name is made, in a
+        // file of the log's own and not where the link led.
+        std::os::unix::fs::symlink(dir.join("nowhere"), &file).unwrap();
+        let made = log_name(&dir).unwrap();
+        assert!(made.len() == 32 && made != name);
+        assert!(!file.is_symlink() && !dir.join("nowhere").exists());
+        assert_eq!(log_name(&dir).unwrap(), made);
+        // A file that holds nothing, in a log without a segment: what a
+        // first making left that was cut short. A name is made.
+        std::fs::write(&file, b" \n").unwrap();
+        let again = log_name(&dir).unwrap();
+        assert!(again.len() == 32 && again != made);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), again);
+        // The same in a log that has a segment: the name it was written
+        // under is lost, which is said, and nothing is written.
+        let segment = dir.join("shard-00").join("0000000000001-00000000.wal");
+        std::fs::create_dir_all(segment.parent().unwrap()).unwrap();
+        std::fs::write(&segment, b"a frame, or the start of one").unwrap();
+        std::fs::write(&file, b"").unwrap();
+        let err = format!("{:#}", log_name(&dir).unwrap_err());
+        assert!(err.contains(&format!("{} holds no name while segments are in the log", file.display())), "{err}");
+        assert!(std::fs::read(&file).unwrap().is_empty());
+        // Taken away, it is not there, segments or none: a name is made.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(log_name(&dir).unwrap().len(), 32);
+        // The name is put in its place by a rename and not written into
+        // the file: so a file that holds nothing and may not be written
+        // has a name all the same. Whoever may write every file, as root
+        // may, cannot be shown it.
+        std::fs::remove_file(&segment).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&file).is_err() {
+            let renamed = log_name(&dir).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), renamed);
+        } else {
+            eprintln!("skipped: whoever runs this may write every file, so a name written into its file is not told from one put there by a rename");
+        }
+        assert!(!dir.join("log-name.new").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_log_has_left_is_not_read_past_a_directory_that_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("siglake-wal-not-listed-{}", uuid::Uuid::now_v7().simple()));
+        let shard = dir.join("shard-00");
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join("0000000000002-00000001.wal"), b"a frame, or the start of one").unwrap();
+        let left_in = |dir: &Path| left(dir, crate::batch::Shape::Otel, &HashSet::new(), &Most::written_down());
+        // The failure is one of a directory not listed, which is no
+        // table's own ([`NotListed`]).
+        let not_listed = |err: anyhow::Error| {
+            assert!(err.downcast_ref::<NotListed>().is_some(), "{err:#}");
+            format!("{err:#}")
+        };
+        // What is not there holds nothing: no directory of the log, and
+        // among the shards a link that leads nowhere.
+        assert_eq!(left_in(&dir.join("not-there")).unwrap(), (Vec::new(), 0));
+        let nowhere = dir.join("shard-01");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &nowhere).unwrap();
+        assert_eq!(left_in(&dir).unwrap().0.len(), 1);
+        std::fs::remove_file(&nowhere).unwrap();
+        // A file where the log's directory is to be cannot be listed, and
+        // is no log that holds nothing.
+        let no_directory = dir.join("no-directory");
+        std::fs::write(&no_directory, b"no directory").unwrap();
+        let err = not_listed(left_in(&no_directory).unwrap_err());
+        assert!(err.contains(&format!("the directory {} of the log could not be listed", no_directory.display())), "{err}");
+        std::fs::remove_file(&no_directory).unwrap();
+        // Among the shards a link that leads back to itself cannot be
+        // looked at, whoever runs this: it is not passed over.
+        let looped = dir.join("shard-02");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let err = not_listed(left_in(&dir).unwrap_err());
+        assert!(err.contains(&format!("{} in the log could not be looked at", looped.display())), "{err}");
+        std::fs::remove_file(&looped).unwrap();
+        // And a directory nobody is let into: the log's, which cannot be
+        // listed, and then one that can be listed and not gone through,
+        // so that its shard cannot be looked at. Whoever may list
+        // everything, as root may, cannot be shown these.
+        for (mode, what) in [(0o000, format!("the directory {} of the log could not be listed", dir.display())), (0o400, format!("{} in the log could not be looked at", shard.display()))] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let found = std::fs::metadata(&shard).is_err().then(|| left_in(&dir));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            match found {
+                Some(found) => {
+                    let err = not_listed(found.unwrap_err());
+                    assert!(err.contains(&what), "{err}");
+                }
+                None => eprintln!("skipped: whoever runs this may list every directory, so the log's directory at mode {mode:o} is none that cannot be listed"),
+            }
+        }
+        assert_eq!(left_in(&dir).unwrap().0.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
