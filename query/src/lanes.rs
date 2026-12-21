@@ -376,15 +376,18 @@ impl Lanes {
 
     /// [`Lanes::class`] where `question`'s plan is of one part in `parts`
     /// of a question's work: a part of another reader's question
-    /// ([`crate::shared`]). A part is of the lane the whole question is
-    /// of, and classed by its own figures it would be short on every
-    /// reader that has one. What a reader knows of the whole question is
-    /// what its part forecasts: the rows and the bytes its scans were left
-    /// with, `parts` times over, the tables' rows being dealt among the
-    /// parts by files and by stretches of them. Where they are dealt
-    /// unevenly, as the few files of a small question are, the forecast is
-    /// off by as much, and the readers of one question may class it
-    /// differently: each holds its own part as its own figures say.
+    /// ([`crate::shared`]). Classed by its own figures, the part of a
+    /// long question would be short on every reader that has one, so the
+    /// part is classed by what it forecasts of the whole question: the
+    /// rows and the bytes its scans were left with, `parts` times over,
+    /// the tables' rows being dealt among the parts by files and by
+    /// stretches of them. That is all of the whole question that is told
+    /// here. The shape is the part's own plan's, and what was read while
+    /// the plan was made is the part's own, counted once. And where the
+    /// rows are dealt unevenly, as the few files of a small question are,
+    /// the forecast is off by as much. So the readers of one question may
+    /// class it differently, and differently from a reader that answered
+    /// it alone: each holds its own part as its own figures say.
     pub(crate) fn class_among(&self, question: &Question, shape: Shape, parts: usize) -> Option<Why> {
         let settings = &self.settings;
         *question.shape.lock().expect("shape") = shape;

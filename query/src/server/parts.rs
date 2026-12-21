@@ -249,15 +249,47 @@ async fn a_part_is_answered_to_a_request_that_bears_the_deployments_secret_and_t
     for request in [Request::post("/api/v1/sql"), as_a_peer()] {
         assert_eq!(replied(&reader, request, r#"{"query": "select 1 as one"}"#).await.0, StatusCode::OK);
     }
+    // The secret is borne once. A request that bears the header twice bears no secret, whichever of
+    // the two is the deployment's, and where both are.
+    let twice = |first: &str, second: &str| Request::post("/api/v1/sql").header(PEER, first).header(PEER, second);
+    for request in [twice(SECRET, SECRET), twice(SECRET, "another"), twice("another", SECRET), twice("", SECRET)] {
+        let (status, kind, why) = unanswered(&reader, request, &asks).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::FORBIDDEN, "part"), "{why}");
+        assert!(why.contains("bears that header once") && !why.contains(&SECRET[..12]), "{why}");
+    }
+    // The secret is looked at before anything that the body says of a part. Without it, a body whose
+    // "share" is not what a part's request says is refused as one whose "share" is, in the same
+    // words, at either path: nothing is said of how a part is asked for, nor of whether this one
+    // was asked for well. So is a body that says more beside it that is not known.
+    let without = unanswered(&reader, Request::post("/api/v1/sql"), &asks).await;
+    let not_read = [json!(4), json!(null), json!({"part": 9, "of": 2})];
+    for share in &not_read {
+        for path in ["/api/v1/sql", "/api/v1/explain"] {
+            for request in [Request::post(path), Request::post(path).header(PEER, &SECRET[1..])] {
+                assert_eq!(unanswered(&reader, request, &body("select 1", share)).await, without, "{path}: {share}");
+            }
+        }
+        // With it, the same body is told what a part's request says.
+        let (status, kind, why) = unanswered(&reader, as_a_peer(), &body("select 1", share)).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::BAD_REQUEST, "request"), "{share}: {why}");
+    }
+    let and_more = json!({"share": 4, "shard": 2}).to_string();
+    assert_eq!(unanswered(&reader, Request::post("/api/v1/sql"), &and_more).await, without);
+    assert_eq!(unanswered(&reader, as_a_peer(), &and_more).await.0, StatusCode::BAD_REQUEST);
     // A reader is told once that it has peers: told again, it still answers to the first secret, and
     // to no other.
-    reader.answers_parts(Arc::new(Peers::of(b"another secret").unwrap()));
+    const ANOTHER: &str = "what the readers of another deployment were started with";
+    reader.answers_parts(Arc::new(Peers::of(ANOTHER.as_bytes()).unwrap()));
     assert_eq!(unanswered(&reader, as_a_peer(), &asks).await.0, StatusCode::CONFLICT);
-    assert_eq!(unanswered(&reader, bearing("another secret"), &asks).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(unanswered(&reader, bearing(ANOTHER), &asks).await.0, StatusCode::FORBIDDEN);
     // Nothing that was refused for its secret was begun as a question: two were answered, and the
-    // three parts that had no place to cut were refused, which is no question that failed.
+    // three parts that had no place to cut were refused, which is no question that failed. Those
+    // refused for the secret are counted by themselves: the eight that bore none or one near it,
+    // the four that bore two, the fourteen whose body was not looked at, and the one that bore
+    // another deployment's.
     settled(&reader).await;
     assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 3));
+    assert_eq!(metric(&reader, "siglake_query_parts_refused_without_secret"), 8 + 4 + 14 + 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -348,14 +380,21 @@ async fn a_reader_answers_the_part_it_is_sent_and_the_parts_put_together_are_the
         assert_eq!(answer, whole, "{sql}: in two parts");
         assert!(parts[0].rows() > 0 && (kind != Kind::Rows || parts[0].rows() < ROWS), "{sql}: {} rows", parts[0].rows());
     }
-    // A part's reply is in a part's form whatever its request says it accepts.
+    // A part's reply is in a part's form whatever its request says it accepts, and over HTTP/1.0 as
+    // well, where an answer as CSV or as an Arrow stream is not sent: a part says its end in its
+    // last frame, so one that was cut short is told from a whole one where the connection ends both.
     let share = said(1, 2, when(), &told);
-    for accept in ["application/x-ndjson", "application/vnd.apache.arrow.stream", "text/csv"] {
-        let (status, is, reply) = replied(&peer, as_a_peer().header("accept", accept), &body(GATHERED[1].1, &share)).await;
-        assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART), "{accept}");
-        assert!(came(&reply).rows() > 0, "{accept}");
-        answered += 1;
+    for version in [hyper::Version::HTTP_11, hyper::Version::HTTP_10] {
+        for accept in ["application/x-ndjson", "application/vnd.apache.arrow.stream", "text/csv"] {
+            let (status, is, reply) = replied(&peer, as_a_peer().version(version).header("accept", accept), &body(GATHERED[1].1, &share)).await;
+            assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART), "{version:?} {accept}");
+            assert!(came(&reply).rows() > 0 && came(&reply).ended.is_some(), "{version:?} {accept}");
+            answered += 1;
+        }
     }
+    // The same question of the reader's own is still not sent so over HTTP/1.0.
+    let (status, kind, _) = unanswered(&peer, Request::post("/api/v1/sql").version(hyper::Version::HTTP_10).header("accept", "text/csv"), &json!({"query": GATHERED[1].1}).to_string()).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::BAD_REQUEST, "request"));
     // Each was a question of the reader's, answered.
     settled(&peer).await;
     assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_refused")), (answered, 0, 0));
@@ -690,7 +729,7 @@ fn a_part_out_of_time_is_a_question_that_failed_however_late_its_reading_ends() 
 fn a_part_may_take_a_little_longer_than_a_question_of_the_readers_own() {
     let (two, more) = (Duration::from_secs(2), crate::shared::PART_OVER);
     let share = said(1, 4, when(), &BTreeMap::new());
-    let time_of = |limits: Limits, body: Value| super::asked(body.to_string().as_bytes(), &limits, false, true).map(|asked| asked.within.time);
+    let time_of = |limits: Limits, body: Value| super::asked(body.to_string().as_bytes(), &limits, false, Some(true)).map(|asked| asked.within.time);
     let gives_two = Limits { time: Some(two), ..Limits::default() };
     // Told more than this reader gives, and told nothing: what it gives a question of its own, and
     // the little more, by which the reader of its question is the one to say that the time is over.

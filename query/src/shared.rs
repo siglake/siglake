@@ -840,8 +840,15 @@ pub(crate) const CUT: &str = "siglake.part.cut";
 pub const PEER: &str = "siglake-peer";
 
 /// The environment variable that names the file of that secret when
-/// `--peer-secret` does not.
-pub const PEER_SECRET_ENV: &str = "SIGLAKE_PEER_SECRET";
+/// `--peer-secret` does not. It names a file and says so; and what it
+/// holds is never said back, in an error or anywhere: where someone took
+/// the variable for the secret's own, that would be the secret in a log.
+pub const PEER_SECRET_ENV: &str = "SIGLAKE_PEER_SECRET_FILE";
+
+/// The fewest bytes a deployment's secret is of. Whoever has it may ask
+/// the readers for parts of questions, so it is to be as hard to guess as
+/// a key: 32 bytes from a generator of random ones are, and a word is not.
+pub const SECRET_LEAST: usize = 32;
 
 /// What a reader knows of the readers it answers parts to: that they are
 /// of its own deployment, which a request for a part shows by the secret
@@ -849,6 +856,12 @@ pub const PEER_SECRET_ENV: &str = "SIGLAKE_PEER_SECRET";
 /// Kubernetes Secret is mounted). A reader given none was not told that it
 /// has peers, and answers no part: `"share"` in a question's body is then
 /// a key it does not know, as it was before there were parts.
+///
+/// The secret is one line of [`SECRET_LEAST`] bytes or more, none of them
+/// below a space; a reader does not start with another. A request bears it
+/// in one [`PEER`] header: one that bears two bears none, whichever of the
+/// two is the secret. It is held to the reader's own in a time that says
+/// nothing of where the two first differ.
 ///
 /// The secret is not the asker's token. A part bears that as well, and it
 /// is held to the question as any asker's is: a part reads nothing its
@@ -873,19 +886,37 @@ impl Peers {
     /// one the environment names ([`PEER_SECRET_ENV`]), when none is
     /// given. `None`: no file is named, and the reader was not told that
     /// it has peers. The file is read once, here.
+    ///
+    /// Where the file is not read, or holds no secret that is taken, a
+    /// file the reader was given is said by its name, and the one the
+    /// environment names by the variable alone ([`PEER_SECRET_ENV`]).
     pub fn named(given: Option<&std::path::Path>, of_the_environment: Option<&std::path::Path>) -> anyhow::Result<Option<Arc<Peers>>> {
         use anyhow::Context as _;
-        let Some(path) = given.or(of_the_environment) else { return Ok(None) };
-        let secret = std::fs::read(path).with_context(|| format!("read the peers' secret at {}", path.display()))?;
-        Ok(Some(Arc::new(Peers::of(&secret).with_context(|| format!("the peers' secret at {}", path.display()))?)))
+        let (path, at) = match (given, of_the_environment) {
+            (Some(path), _) => (path, path.display().to_string()),
+            (None, Some(path)) => (path, format!("the file that {PEER_SECRET_ENV} names")),
+            (None, None) => return Ok(None),
+        };
+        let secret = std::fs::read(path).with_context(|| format!("read the peers' secret at {at}"))?;
+        Ok(Some(Arc::new(Peers::of(&secret).with_context(|| format!("the peers' secret at {at}"))?)))
     }
 
     /// Of `secret`, as its file has it: without the space around it, which
-    /// a file ends with as often as not.
+    /// a file ends with as often as not. Nothing that is said of a secret
+    /// that is not taken says any of it.
     pub fn of(secret: &[u8]) -> anyhow::Result<Peers> {
         let secret = secret.trim_ascii();
         anyhow::ensure!(!secret.is_empty(), "the secret is empty");
-        anyhow::ensure!(hyper::header::HeaderValue::from_bytes(secret).is_ok(), "the secret is not what a request's header can bear: it is one line, of no byte below a space");
+        anyhow::ensure!(
+            secret.len() >= SECRET_LEAST,
+            "the secret is of fewer than {SECRET_LEAST} bytes, and is not taken: whoever has it may ask the readers for parts of questions, so it is to be as hard to guess as a key (`openssl rand -hex 32` makes one)"
+        );
+        // A tab is what a header may bear and a secret may not: it is space, which is not told
+        // from the space around a header's value.
+        anyhow::ensure!(
+            secret.iter().all(|byte| *byte >= b' ') && hyper::header::HeaderValue::from_bytes(secret).is_ok(),
+            "the secret is not what a request's header can bear: it is one line, of no byte below a space and without the byte 127"
+        );
         Ok(Peers { secret: secret.to_vec() })
     }
 
@@ -903,16 +934,18 @@ impl Peers {
     /// a part: it bears the secret.
     pub(crate) fn admits(&self, borne: Option<&[u8]>) -> bool {
         let Some(borne) = borne.map(<[u8]>::trim_ascii) else { return false };
-        // Every byte is held to its own, however early two differ: how
-        // long the answer takes says how long the secret is, and no more.
-        let differ = borne.iter().zip(&self.secret).fold(0u8, |differ, (theirs, ours)| differ | (theirs ^ ours));
-        borne.len() == self.secret.len() && std::hint::black_box(differ) == 0
+        // One of another length is not the secret, and is told so at once: how long the answer
+        // takes says how long the secret is. Two of one length are held to each other byte by
+        // byte to the last, however early they differ, by the library's own compare for secrets.
+        aws_lc_rs::constant_time::verify_slices_are_equal(borne, &self.secret).is_ok()
     }
 }
 
-/// The release and the commit of this reader, where its build was told
-/// the commit: what a reader that asks for a part says it is, and what a
-/// reader that is asked holds that to.
+/// The release of this reader, and its commit where its build was told
+/// the commit; the release alone where it was not. What a reader that
+/// asks for a part says it is, and what a reader that is asked holds that
+/// to: so two builds of one release that were both told no commit pass
+/// for one.
 fn build() -> &'static str {
     siglake::version::version()
 }
@@ -934,10 +967,14 @@ fn build() -> &'static str {
 ///   answered from when the question was asked is refused
 ///   ([`crate::provider`]): a part reads no rows that had left the table
 ///   before its question was asked.
-/// - `build`: the build that asks ([`build`]). Functions, the plan's rules
-///   and DataFusion itself are a build's, so a part is answered to a
-///   reader of the same build and to no other, and refused before anything
-///   is read or planned for it.
+/// - `build`: the build that asks ([`build`]): its release, and the commit
+///   it was built from where its build was told that. Functions, the
+///   plan's rules and DataFusion itself are a build's, so a part is
+///   answered to a reader that says what this one says of itself, and
+///   refused to any other before anything is read or planned for it. A
+///   build that was told no commit says its release alone, and two such
+///   of one release are not told apart: the readers of a deployment are of
+///   builds that were told theirs, as the image's and the release's are.
 ///
 /// Every key is said, and a key that is not known is refused, as in the
 /// body itself: a request is one build's, and says all of it.
@@ -1873,7 +1910,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Record `row`'s time, as [`records`] makes it.
     /// What a reader that asks says of the part it asks for, `"share"` in
     /// its request's body: part `part` of `of` of a question asked at
     /// `asked`, its tables to be read at `versions`, by a reader of this
@@ -1996,9 +2032,12 @@ pub(crate) mod tests {
         let admits = |borne: &[u8]| peers.admits(Some(borne));
         assert!(admits(b"among the readers of one deployment"));
         assert!(admits(b" among the readers of one deployment \t"));
-        let near: [&[u8]; 7] = [
+        // Nothing near it is the secret. One of another length is none, whatever it begins or ends
+        // with: nothing, the secret's first bytes, and the secret with more after it.
+        let near: [&[u8]; 8] = [
             b"",
             b"a",
+            b"among the readers of one deployment\0",
             b"among the readers of one deploymen",
             b"among the readers of one deployment!",
             b"Among the readers of one deployment",
@@ -2011,34 +2050,61 @@ pub(crate) mod tests {
         assert!(!peers.admits(None));
         // It is never printed.
         assert_eq!(format!("{peers:?}"), "Peers(a secret)");
-        // No secret, and one a header cannot bear, are no setting: the reader does not start with them.
-        let none: [&[u8]; 3] = [b"", b" \n\t", b"two\nlines"];
-        for none in none {
-            assert!(Peers::of(none).is_err(), "{}", String::from_utf8_lossy(none));
+        // No secret, and one a header cannot bear, are no setting: the reader does not start with
+        // them. A tab is a byte below a space wherever it stands in the secret.
+        let of_a_length = |with: &str| format!("a secret that is long enough {with} to be one");
+        assert!(Peers::of(of_a_length("and is one line").as_bytes()).is_ok());
+        for none in [String::new(), " \n\t".to_string(), of_a_length("in two\nlines"), of_a_length("with a\ttab"), of_a_length("with the byte \x7f"), of_a_length("with the byte \0")] {
+            assert!(Peers::of(none.as_bytes()).is_err(), "{none:?}");
+        }
+        // Nor is one of fewer bytes than a secret is of: the shortest that is taken, with and without
+        // space around it, and those a byte shorter. What is said of them says nothing of them.
+        let least = "k".repeat(SECRET_LEAST);
+        assert!(Peers::of(least.as_bytes()).is_ok() && Peers::of(format!("  {least}\n").as_bytes()).is_ok());
+        for few in [least[1..].to_string(), format!(" {} \n", &least[1..]), "a word".to_string()] {
+            let refused = Peers::of(few.as_bytes()).unwrap_err().to_string();
+            assert!(refused.contains("fewer than 32 bytes") && !refused.contains(few.trim()), "{refused}");
         }
         // Named by its file, which has to be there: the one the reader is started with, and without
         // it the one the environment names. With neither, the reader was not told that it has peers.
         let (path, other) = (std::env::temp_dir().join(format!("siglake-shared-secret-{}", std::process::id())), std::env::temp_dir().join(format!("siglake-shared-secret-of-the-environment-{}", std::process::id())));
-        std::fs::write(&path, "kept in a file\n").unwrap();
-        std::fs::write(&other, "named by the environment\n").unwrap();
+        let (kept, named): (&[u8], &[u8]) = (b"kept in a file, as a deployment keeps its secret", b"named by the environment, where the reader was given none");
+        std::fs::write(&path, [kept, b"\n"].concat()).unwrap();
+        std::fs::write(&other, [named, b"\n"].concat()).unwrap();
         let admitted = |given: Option<&std::path::Path>, of_the_environment: Option<&std::path::Path>, borne: &[u8]| Peers::named(given, of_the_environment).unwrap().is_some_and(|peers| peers.admits(Some(borne)));
-        assert!(admitted(Some(&path), None, b"kept in a file") && !admitted(Some(&path), None, b"kept in a file and more"));
-        assert!(admitted(Some(&path), Some(&other), b"kept in a file") && !admitted(Some(&path), Some(&other), b"named by the environment"));
-        assert!(admitted(None, Some(&other), b"named by the environment") && !admitted(None, Some(&other), b"kept in a file"));
+        assert!(admitted(Some(&path), None, kept) && !admitted(Some(&path), None, &[kept, b" and more"].concat()));
+        assert!(admitted(Some(&path), Some(&other), kept) && !admitted(Some(&path), Some(&other), named));
+        assert!(admitted(None, Some(&other), named) && !admitted(None, Some(&other), kept));
         assert!(Peers::named(None, None).unwrap().is_none());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&other).unwrap();
-        for (given, of_the_environment) in [(Some(path.as_path()), None), (None, Some(path.as_path())), (Some(path.as_path()), Some(other.as_path()))] {
-            let missing = Peers::named(given, of_the_environment).unwrap_err();
-            assert!(format!("{missing:#}").contains("read the peers' secret at"), "{missing:#}");
+        // A file that is not there. One the reader was given is said by its name.
+        for of_the_environment in [None, Some(other.as_path())] {
+            let missing = format!("{:#}", Peers::named(Some(&path), of_the_environment).unwrap_err());
+            assert!(missing.contains(&format!("read the peers' secret at {}", path.display())), "{missing}");
         }
-        // A file that holds no secret is no setting either, and the reader says which file.
-        std::fs::write(&path, " \n").unwrap();
-        let empty = Peers::named(Some(&path), None).unwrap_err();
-        assert!(format!("{empty:#}").contains("the peers' secret at") && format!("{empty:#}").contains("the secret is empty"), "{empty:#}");
+        // One the environment names is said by the variable alone, which names a file: what the
+        // variable holds is not said, in the words or in what is written of the error for a log.
+        // Where someone took the variable for the secret's own, that would be the secret.
+        let taken_for_it = std::path::Path::new("the secret itself, put where the name of its file goes");
+        let missing = Peers::named(None, Some(taken_for_it)).unwrap_err();
+        for said in [format!("{missing:#}"), format!("{missing:?}")] {
+            assert!(said.contains("read the peers' secret at the file that SIGLAKE_PEER_SECRET_FILE names") && !said.contains("the secret itself"), "{said}");
+        }
+        // A file that holds no secret, or one of too few bytes, is no setting either: said in the
+        // same way, with why.
+        for (held, why) in [(" \n", "the secret is empty"), ("a word\n", "fewer than 32 bytes")] {
+            std::fs::write(&path, held).unwrap();
+            let given = format!("{:#}", Peers::named(Some(&path), None).unwrap_err());
+            assert!(given.contains(&format!("the peers' secret at {}", path.display())) && given.contains(why), "{given}");
+            let of_the_environment = format!("{:#}", Peers::named(None, Some(&path)).unwrap_err());
+            assert!(of_the_environment.contains("the peers' secret at the file that SIGLAKE_PEER_SECRET_FILE names") && of_the_environment.contains(why), "{of_the_environment}");
+            assert!(!of_the_environment.contains(&path.display().to_string()) && !of_the_environment.contains("a word"), "{of_the_environment}");
+        }
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Record `row`'s time, as [`records`] makes it.
     pub(crate) fn time(row: usize) -> i64 {
         1_700_000_000_000_000_000 + row as i64 * 1_000_000_000
     }

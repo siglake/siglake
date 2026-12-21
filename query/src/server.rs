@@ -93,15 +93,24 @@
 //! A reader that was told it has peers ([`crate::shared::Peers`]) answers a
 //! part of a question to another reader of its deployment: a question
 //! whose body says `"share"` ([`crate::shared::Sent`]) and whose request
-//! bears the deployment's secret (403 of the kind `part` without it). The
-//! part is a question here as any is: its asker's token is held to it, it
-//! has a place among the questions answered at once, and memory and time
-//! are its own. Its reply is in a form of its own ([`Form::Part`]), and a
-//! part this reader does not answer as it was asked is refused with a
-//! status of its own, 409 of the kind `part`, which is no failure of the
-//! reader's. None of it is what the two POST paths promise an asker: a
-//! reader that was not told it has peers knows no `"share"`, and what one
-//! says to another is theirs to change between releases.
+//! bears the deployment's secret, once. Without the secret it is refused
+//! (403 of the kind `part`) before anything the body says of the part is
+//! looked at, and counted at `/metrics`
+//! (`siglake_query_parts_refused_without_secret`).
+//!
+//! The part is a question here as any is: its asker's token is held to
+//! it, it has a place among the questions answered at once and among its
+//! workspace's, and what it holds is counted and refused as a question's
+//! is. It may run as long as a question of this reader's may and a little
+//! more ([`crate::shared::PART_OVER`]), or as long as its request says
+//! where that is less: the reader that asked is the one to say that the
+//! question's time is over. Its reply is in a form of its own
+//! ([`Form::Part`]) whatever the request accepts, and a part this reader
+//! does not answer as it was asked is refused with a status of its own,
+//! 409 of the kind `part`, which is no failure of the reader's. None of
+//! it is what the two POST paths promise an asker: a reader that was not
+//! told it has peers knows no `"share"`, and what one says to another is
+//! theirs to change between releases.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -183,6 +192,9 @@ pub struct Served {
     placed: Mutex<std::collections::BTreeMap<String, u64>>,
     /// Questions told to come back for their workspace's limit.
     workspaces_refused: AtomicU64,
+    /// Requests for a part of a question that did not bear the secret of
+    /// this reader's deployment: none of them was begun as a question.
+    parts_without_secret: AtomicU64,
 }
 
 /// Whether a question stands aside from those under way, as one does
@@ -623,6 +635,7 @@ fn questions(served: &Served, text: &mut String) {
     let _ = writeln!(text, "siglake_query_questions_out_of_memory {}", served.out_of_memory.load(Relaxed));
     let _ = writeln!(text, "siglake_query_questions_refused {}", served.refused.load(Relaxed));
     let _ = writeln!(text, "siglake_query_workspace_questions_refused {}", served.workspaces_refused.load(Relaxed));
+    let _ = writeln!(text, "siglake_query_parts_refused_without_secret {}", served.parts_without_secret.load(Relaxed));
     let _ = writeln!(text, "# TYPE siglake_query_question_seconds histogram");
     for (bound, count) in WITHIN_SECS.iter().zip(within) {
         let _ = writeln!(text, "siglake_query_question_seconds_bucket{{le=\"{bound}\"}} {count}");
@@ -827,27 +840,61 @@ struct Asked {
     part: Option<crate::shared::Sent>,
 }
 
+/// Why a request's body is no question to answer.
+#[derive(Debug, PartialEq, Eq)]
+enum NotAsked {
+    /// It is not read: why, in words for whoever sent it.
+    Said(String),
+    /// It asks for a part of a question, and its request does not bear the
+    /// secret of this reader's deployment. Nothing it says of the part was
+    /// looked at.
+    NoSecret,
+}
+
+impl From<String> for NotAsked {
+    fn from(why: String) -> NotAsked {
+        NotAsked::Said(why)
+    }
+}
+
+impl From<&str> for NotAsked {
+    fn from(why: &str) -> NotAsked {
+        NotAsked::Said(why.to_string())
+    }
+}
+
 /// Read a request's body: `{"query": "..."}`, with `max_rows` and
 /// `timeout_ms` when the question is to take less than it might. A key that
 /// is not known is refused, not passed over: a limit misspelt is no limit.
 ///
-/// With `parts`, which a reader that was told it has peers says, the body
-/// may ask for a part of the question (`"share"`); without, that is a key
-/// that is not known, as it was before there were parts. A part is not cut
-/// at a count of rows: what it gives is put with the other parts', and
-/// some of it is nothing.
-fn asked(body: &[u8], limits: &Limits, streamed: bool, parts: bool) -> Result<Asked, String> {
+/// `peer` is `None` for a reader that was not told it has peers: `"share"`
+/// is then a key that is not known, as it was before there were parts. A
+/// reader that has peers says whether the request bears their secret, and
+/// with it the body may ask for a part of the question (`"share"`). A body
+/// that has the key in a request without the secret is refused for that
+/// ([`NotAsked::NoSecret`]) before anything else it says is looked at:
+/// what is wrong with a part's request, and how one is said, is told to
+/// the readers of the deployment and to nobody else. A part is not cut at
+/// a count of rows: what it gives is put with the other parts', and some
+/// of it is nothing.
+///
+/// A key said twice is read as the last of them, in the body and in
+/// `"share"`, as the reading of JSON has it.
+fn asked(body: &[u8], limits: &Limits, streamed: bool, peer: Option<bool>) -> Result<Asked, NotAsked> {
     const SAID: &str = r#"the body must be {"query": "..."}, with "max_rows" and "timeout_ms" if wanted"#;
     let Ok(serde_json::Value::Object(body)) = serde_json::from_slice::<serde_json::Value>(body) else { return Err(SAID.into()) };
+    if peer == Some(false) && body.contains_key("share") {
+        return Err(NotAsked::NoSecret);
+    }
     let (mut query, mut rows, mut time, mut part) = (None, None, None, None);
     for (key, value) in body {
         match (key.as_str(), value) {
-            ("share", value) if parts => part = Some(crate::shared::Sent::of(&value)?),
+            ("share", value) if peer == Some(true) => part = Some(crate::shared::Sent::of(&value)?),
             ("query", serde_json::Value::String(sql)) => query = Some(sql),
             ("query", _) => return Err(SAID.into()),
             ("max_rows", value) => rows = Some(value.as_u64().ok_or(r#""max_rows" must be a whole number, 0 or more"#)? as usize),
             ("timeout_ms", value) => time = Some(Duration::from_millis(value.as_u64().filter(|ms| *ms > 0).ok_or(r#""timeout_ms" must be a whole number above 0"#)?)),
-            (other, _) => return Err(format!("the body has {other:?}, which is not known: {SAID}")),
+            (other, _) => return Err(format!("the body has {other:?}, which is not known: {SAID}").into()),
         }
     }
     let Some(query) = query else { return Err(SAID.into()) };
@@ -1954,7 +2001,15 @@ where
             // As it came, for the parts of the question that are asked of other readers
             // ([`crate::asking`]): each holds its part to it as this reader holds the question.
             let bears = request.headers().get(hyper::header::AUTHORIZATION).map(crate::Bears::of);
-            let peer = request.headers().get(crate::shared::PEER).map(|value| value.as_bytes().to_vec());
+            // The secret a request for a part bears: in one header. A request that bears two
+            // bears none, whichever of the two is the secret.
+            let peer = {
+                let mut borne = request.headers().get_all(crate::shared::PEER).iter();
+                match (borne.next(), borne.next()) {
+                    (Some(one), None) => Some(one.as_bytes().to_vec()),
+                    _ => None,
+                }
+            };
             // What the token may ask of is held to twice: the workspaces the question's words
             // name before it is planned, below, and the tables its plan reads once it is made
             // ([`Within::workspaces`]). One for every workspace is held to nothing.
@@ -1988,31 +2043,33 @@ where
                 Err(err) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", err)),
             };
             let explain = path.ends_with("explain");
+            // A part of another reader's question: only where this reader was told it has
+            // peers is one read from the body at all, and only from a request that bears the
+            // deployment's secret, which is looked at before anything the body says of a part.
+            // It is answered in the form a part has, whatever the request accepts. Its asker's
+            // token is held to it below, as to any question.
+            let mut asked = match asked(&body, limits, form != Form::Whole && !explain, peers.map(|peers| peers.admits(peer.as_deref()))) {
+                Ok(asked) => asked,
+                Err(NotAsked::Said(why)) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", why)),
+                Err(NotAsked::NoSecret) => {
+                    served.parts_without_secret.fetch_add(1, Relaxed);
+                    let why = format!("a part of a question is answered to a reader of this reader's deployment, which the request does not show: it bears the deployment's secret as its {:?} header, and bears that header once", crate::shared::PEER);
+                    return Ok(unanswered(StatusCode::FORBIDDEN, "part", why));
+                }
+            };
+            let (form, after) = match &asked.part {
+                Some(_) if explain => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", "a part of a question is asked for at /api/v1/sql: no plan is said of one")),
+                Some(_) => (Form::Part, false),
+                None => (form, after),
+            };
             // A reply sent in parts to a request of HTTP/1.0 has no end but
             // the connection's, so one that is cut short ends as a whole one
-            // does. Lines of JSON say their end in their last line, and a
-            // Parquet file has its footer; CSV and an Arrow stream have
-            // neither, and are not sent so.
+            // does. Lines of JSON say their end in their last line, a
+            // Parquet file has its footer, and a part its last frame; CSV
+            // and an Arrow stream have neither, and are not sent so.
             if !explain && version < hyper::Version::HTTP_11 && matches!(form, Form::Csv | Form::Arrow) {
                 return Ok(unanswered(StatusCode::BAD_REQUEST, "request", NEEDS_HTTP_11));
             }
-            let mut asked = match asked(&body, limits, form != Form::Whole && !explain, peers.is_some()) {
-                Ok(asked) => asked,
-                Err(why) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", why)),
-            };
-            // A part of another reader's question: only where this reader was told it has
-            // peers is one read from the body at all, and it is answered to a request that
-            // bears the deployment's secret and to no other, in the form a part has, whatever
-            // the request accepts. Its asker's token is held to it below, as to any question.
-            let (form, after) = match (&asked.part, peers) {
-                (Some(_), _) if explain => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", "a part of a question is asked for at /api/v1/sql: no plan is said of one")),
-                (Some(_), Some(peers)) if peers.admits(peer.as_deref()) => (Form::Part, false),
-                (Some(_), _) => {
-                    let why = format!("a part of a question is answered to a reader of this reader's deployment, which the request does not show: it bears the deployment's secret as its {:?} header", crate::shared::PEER);
-                    return Ok(unanswered(StatusCode::FORBIDDEN, "part", why));
-                }
-                (None, _) => (form, after),
-            };
             asked.within.workspaces = may_ask_of;
             asked.within.bears = bears;
             // The workspaces its words name: what a token is checked against, and what is
@@ -3359,7 +3416,8 @@ mod tests {
             assert!(text.lines().any(|l| l == line), "{line} in {text}");
         }
         assert!(text.contains("siglake_query_questions_out_of_time 0\nsiglake_query_questions_out_of_memory 0\nsiglake_query_questions_refused 1\n"), "{text}");
-        assert_eq!(text.lines().count(), 8 + WITHIN_SECS.len() + 3);
+        assert!(text.lines().any(|line| line == "siglake_query_parts_refused_without_secret 0"), "{text}");
+        assert_eq!(text.lines().count(), 9 + WITHIN_SECS.len() + 3);
         // A part of another reader's question that had no answer: failed, unless that reader let go of it.
         for (let_go, counted) in [(false, "siglake_query_questions 3\nsiglake_query_questions_failed 2\n"), (true, "siglake_query_questions 4\nsiglake_query_questions_failed 2\n")] {
             let mut part = served.begin(None).unwrap();

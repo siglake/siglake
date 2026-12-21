@@ -555,9 +555,10 @@ enum Command {
         /// started with: with it the reader is told that it has peers, and
         /// answers a part of a question to a request that bears the secret
         /// (the header `siglake-peer`), as another reader's would. The file
-        /// is read once, when the reader starts. Default: the file the
-        /// environment's SIGLAKE_PEER_SECRET names, and without either the
-        /// reader answers no part and knows of none.
+        /// is read once, when the reader starts, and holds one line of 32
+        /// bytes or more (`openssl rand -hex 32` makes one). Default: the
+        /// file the environment's SIGLAKE_PEER_SECRET_FILE names, and
+        /// without either the reader answers no part and knows of none.
         #[arg(long)]
         peer_secret: Option<std::path::PathBuf>,
         /// The other readers of this deployment, by their addresses
@@ -895,7 +896,7 @@ fn asks_named(secret: Option<&siglake_query::shared::Peers>, named: &[String], f
     match (secret, named.is_empty()) {
         (_, true) => Ok(None),
         (Some(secret), false) => Ok(Some(std::sync::Arc::new(siglake_query::asking::Asks::named(named, secret, from_mib.saturating_mul(1 << 20))?))),
-        (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in SIGLAKE_PEER_SECRET"),
+        (None, false) => anyhow::bail!("--peers names readers that answer a part of a question only to a request that bears the deployment's secret: give --peer-secret as well, or name its file in {}", siglake_query::shared::PEER_SECRET_ENV),
     }
 }
 
@@ -919,7 +920,7 @@ mod tests {
         assert!(asks_named(Some(&secret), &[], from_mib).unwrap().is_none() && asks_named(None, &[], from_mib).unwrap().is_none());
         // Addresses without the secret are refused, in words that say what is missing; and what is no address, in words that say which.
         let refused = asks_named(None, &named, from_mib).unwrap_err().to_string();
-        assert!(refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET"), "{refused}");
+        assert!(refused.contains("--peer-secret") && refused.contains("SIGLAKE_PEER_SECRET_FILE"), "{refused}");
         let refused = asks_named(Some(&secret), &["10.0.0.2:7280".to_string()], from_mib).unwrap_err().to_string();
         assert!(refused.contains("a peer's address") && refused.contains("10.0.0.2:7280"), "{refused}");
         // And more readers than a question has parts for, with this one's own.
