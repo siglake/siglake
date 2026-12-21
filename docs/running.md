@@ -1120,7 +1120,7 @@ For `siglake query`:
 | `--long-wait-ms` | 2000 | How long a long question waits for a place before it is told to come back. While it waits it holds none of the places of `--max-questions` and none of its workspace's. |
 | `--long-partitions` | 0: as any question (`--threads`) | Partitions a long question is planned for. Its plan is made a second time for them. |
 | `--long-scan-partitions` | 0: as any question's (`--scan-partitions`) | Streams a long question's scan reads its row groups in. |
-| `--long-threads`, `--long-nice` | 0: the reader's threads | Threads of their own that long questions' rows are read on, and their niceness. Not measured under load, and no wall between long questions and the others: see [holding long questions apart](#holding-long-questions-apart). |
+| `--long-threads`, `--long-nice` | 0: the reader's threads | Threads of their own that long questions' rows are read on, and their niceness. With 16 of them a service's latest spans beside two and four searches of their table took 257 and 256 ms against 494 and 631 ([what was measured](#what-was-measured)). Not measured under a mix, and no wall between long questions and the others: see [holding long questions apart](#holding-long-questions-apart). |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
@@ -1193,18 +1193,49 @@ those at other work it rings when one is free, and `scans_late_us` at
 ### A table's pace
 
 Reads are sent as they come while the pace is not behind. Those that have
-to wait are given their times a read of each question in turn, so a
-question that asks for gigabytes at once, as one answered through an
-index does while its plan is made, is not in front of another question's
-read of a megabyte for seconds. A read that comes while others wait is
-behind the reads that have their times already, which are no further
-ahead than five milliseconds and the read that crosses that, and behind
-one read of each other question that waits, of whatever size. It waits
-for those bytes at the rate, and for the task that gives the waiting
-reads their times to be run. Where that task is run on time the bytes
-asked of the store in a second are the same. On a reader whose threads
-are all busy it is run late, and the reader asks less of the store than
-its rate allows: what that came to is under "What the turns do not do".
+to wait are given their times by what their questions have had of the
+pace: the next is the first read of the question that has had least, in
+bytes, and of questions that have had the same the one whose read is the
+smaller. So a question that asks for gigabytes at once, as one answered
+through an index does while its plan is made, is not in front of another
+question's read of a megabyte for seconds. And a question of a few dozen
+small reads does not wait, before each of its own, for a read of every
+other question that waits, which with a read of each question in turn it
+would: a search's reads are tens of megabytes each.
+
+A question that comes to wait for the first time is counted as the one
+that has had least of those that wait, and not as one that has had
+nothing, which every other would wait for until it had had all that they
+have. What a question has had is kept while none of its reads waits, and
+it comes back with that: a question gains nothing by leaving the line
+and coming back. It is kept of no more than 64 such questions. With one
+more, those that have had least of them are forgotten, and come back
+with no less than they had. A question's own reads go in the order they
+came, and the first is sent in its question's turn whatever its size: a
+question that sends one large read after many small ones waits no longer
+for it than for a small one, and waits after it, for its next, until
+each other question that waits has had as much.
+
+Questions that come to wait one after another, each having had little,
+do not keep a question that has had more waiting for as long as they
+come. What is given past a question's first read to questions that came
+to wait after it was the first is counted, and when that is what the
+pace sends in a second the read is the next, whatever its question has
+had. `pace_passed` at `/stats` counts the reads sent so.
+
+A read that comes while others wait is behind the reads that have their
+times already, which are no further ahead than five milliseconds and the
+read that crosses that. Once it is its question's first, no more than
+this is sent before it: to each question that waited already, what
+brings that question to what the read's own has had, and a read more; to
+the questions that came to wait later, what the pace sends in a second,
+and the read that crosses that; and a read of each question whose first
+read has been passed for longer. It waits for those bytes at the rate,
+and for the task that gives the waiting reads their times to be run.
+Where that task is run on time the bytes asked of the store in a second
+are the same. On a reader whose threads are all busy it is run late, and
+the reader asks less of the store than its rate allows: what that came
+to is under "What the turns do not do".
 
 ### A question that is gone
 
@@ -1277,14 +1308,14 @@ each by one asker unless said:
 
 | beside the short questions | through 1.0.1 | with the turns |
 |---|---|---|
-| nothing | 800 answered, at a median of 0.19 s | 800, at 0.18 s |
-| a search of long text (117 GB read of the store, 97 s alone) | 702, at 6.4 s | 800, at 0.42 s |
-| two such searches | 347, at 13.1 s | 800, at 0.45 s |
-| four such searches | 165, at 27.2 s | 800, at 0.48 s |
-| one such search on a reader held to 8 GiB | 52, at 61 s | 800, at 0.19 s |
-| a question answered through an index while its plan is made | 800, nine in ten within 12.4 s | 800, nine in ten within 0.72 s |
-| one metric's points of ten billion (40 GB read, 32 s alone) | 800, at 0.44 s | 800, at 0.31 s |
-| a mix made to break the reader, for fifteen minutes (9,000 short questions) | 2,274 answered, at 21.8 s | 6,539, at 3.9 s |
+| nothing | 800 answered, at a median of 0.19 s | 800, at 0.19 and 0.21 s |
+| a search of long text (117 GB read of the store, 97 s alone) | 702, at 6.4 s | 800, at 0.34 and 0.36 s |
+| two such searches | 347, at 13.1 s | 800, at 0.35 and 0.38 s |
+| four such searches | 165, at 27.2 s | 800, at 0.39 s in both runs |
+| one such search on a reader held to 8 GiB | 52, at 61 s | 798 and 800, at 0.21 s in both runs |
+| a question answered through an index while its plan is made | 800, nine in ten within 12.4 s | 800, nine in ten within 0.67 and 0.72 s |
+| one metric's points of ten billion (40 GB read, 32 s alone) | 800, at 0.44 s | 800, at 0.32 and 0.34 s |
+| a mix made to break the reader, for fifteen minutes (9,000 short questions) | 2,274 answered, at 21.8 s | 6,700 and 6,718, at 4.0 and 3.7 s |
 
 The mix is the same stream beside six askers of long questions and more
 that arrive two and eight together: searches whose askers leave before
@@ -1293,38 +1324,66 @@ billion rows that is refused for memory again and again, and the metric
 and the index question in turn. It asks more than the reader can do.
 Its short questions are those of the fifteen minutes it asks, and not of
 the minutes after in which the long questions under way end. Within ten
-seconds 120 of the 9,000 were answered through 1.0.1, and 5,612 with the
-turns; within thirty seconds 1,907, and 6,468.
+seconds 120 of the 9,000 were answered through 1.0.1, and 5,738 and 5,886
+with the turns; within thirty seconds 1,907, and 6,659 and 6,629.
 
-Each row is one run, both columns on the same machines within a day,
-the right-hand one of this reader with nothing set. Runs of the mix
-differ: four of the turns on earlier builds answered 5,865, 6,001,
-6,168 and 6,714.
+The left-hand column is one run of each row. The right-hand one is two
+runs of this reader with nothing set, on the same machines a day later,
+and says both. On the reader held to 8 GiB the two short questions not
+answered in one run were given up for memory (507). Runs of the mix
+differ: seven of the turns before the reads that wait at a pace went by
+bytes answered between 5,865 and 6,714; the two of the same hours as
+these answered 6,608 and 6,142.
 
 Three of the eight kinds are asked of the table the searches read, the
-spans', and beside the searches they are slowed more than the five
-asked of the other tables. A service's latest spans were answered at a
-median of 0.14 s with nothing beside them, as through 1.0.1, and at
-0.60, 0.68 and 0.84 s beside one, two and four searches; model calls by
-model over an hour at 0.16 s, and at 0.68, 0.71 and 1.08 s; the spans of
-one run at 0.08 s, and at 0.25, 0.27 and 0.41 s. That is three to seven
-times what they took alone, where the five other kinds took 1.1 to 1.4
-times. What a service's latest spans wait for was looked at: its reads
-wait at that table's pace, where a read of each question goes in turn
-whatever its size, and a search's reads are some 59 MiB each where its
-own are three dozen of some 2 MiB in all.
+spans', and beside the searches they are slowed more than the five asked
+of the other tables. A service's latest spans were answered at a median
+of 0.15 and 0.16 s with nothing beside them (0.14 s through 1.0.1), and
+at 0.28 and 0.29 s beside one search, 0.30 and 0.31 s beside two and
+0.34 and 0.36 s beside four; model calls by model over an hour at 0.18
+and 0.19 s, and at 0.32 and 0.33, 0.34 and 0.37, and 0.49 and 0.46 s;
+the spans of one run at 0.08 s, and at 0.21 and 0.19, 0.20 and 0.22, and
+0.22 s. That is 1.7 to 2.8 times what they took alone, where the five
+other kinds took 1.0 to 1.5 times. They share their table's pace with
+the searches, whose reads are some 59 MiB each where a service's latest
+spans are three dozen reads of some 2 MiB in all: with a read of each
+question in turn there, whatever its size, the same three kinds took 3.0
+to 6.8 times what they took alone in two runs of the same hours, and a
+service's latest spans 0.60 to 1.00 s.
+
+What is left of the slowing was looked at with the asker on the reader's
+machine and a reader that keeps nothing of the data it reads
+(`--keep-no-data`): every ask then reads its row groups of the store
+again, and each of its reads comes to the pace. A service's latest
+spans, asked one at a time, took 120 to 126 ms alone at the median of
+sixty asks, and 494 and 631 ms beside two and four askers of the search.
+With the long questions' rows read on threads of their own
+(`--long-threads 16`, a question long past 1 GiB planned or 20 million
+rows grouped) they took 257 and 256 ms. So most of what is left with
+nothing set is the wait for the reader's threads, which the searches'
+rows keep busy;
+[holding long questions apart](#holding-long-questions-apart) says what
+those threads are and are not. The reader asked 1,095 to 1,152 MiB a
+second of the store meanwhile with nothing set and 1,198 to 1,223 with
+the threads, nearly all of it the searches'.
 
 What the turns cost, on the same machines:
 
-- A long question takes as long as it did. The search alone took 96.0 s
-  against 95.9 and 96.2 s in two runs. Beside the short questions it took
-  101 s against 108 s, and two at once 198 s each against 201 and 204 s.
-- A reader that is asked for more than it can do holds more, because more
-  of its questions get further. Under the mix the most the reader held
-  was 53.5 GiB against 46.3 GiB, of 62 (52.4 to 54.4 GiB in the four
-  earlier runs). With the short questions alone it holds what it did
-  (4.3 GiB against 4.4), and beside one search no more (20.0 GiB against
-  23.0).
+- A long question takes as long as it did. The search alone took 96.9
+  and 96.6 s against 95.9 and 96.2 s through 1.0.1. Beside the short
+  questions it took 104 s in both runs against 108 s, and two at once
+  200 s each against 201 and 204 s. By what it read of the store that is
+  1,150 MiB a second alone, 1,070 beside the short questions and 557
+  each for two at once. Sending the reads that wait by what their
+  questions have had took nothing from it that these runs tell: with a
+  read of each question in turn it took 103 and 104 s beside the short
+  questions in two runs of the same hours.
+- A reader that is asked for more than it can do holds more, because
+  more of its questions get further. Under the mix the most the reader
+  held was 54.4 and 56.5 GiB against 46.3 GiB, of 62 (52.0 to 54.4 GiB
+  in seven earlier runs). With the short questions alone it holds what
+  it did (4.4 and 4.3 GiB against 4.4), and beside one search no more
+  (21.6 and 19.6 GiB against 23.0).
 - Where one question asks alone nothing is added but a count: its row
   groups take their room without the line, as they did.
 
@@ -1361,8 +1420,9 @@ What the turns cost, on the same machines:
   than a million reads of the store.
 - The reads that wait at a pace are given their times by one task. On a
   reader whose threads are all busy that task runs late, and the pace
-  stands unused until it runs: 440 seconds, summed over the three
-  tables, in the mix above. `pace_late_us` at `/stats` counts that time.
+  stands unused until it runs: 363 and 401 seconds, summed over the three
+  tables, in the two runs of the mix above. `pace_late_us` at `/stats`
+  counts that time.
   Having a read that comes give the waiting reads their times was
   measured against it with the turns on 1.0.1's reader, twice each in
   turn. The pace then stood unused 101 and 134 seconds against 419 and
@@ -1372,9 +1432,9 @@ What the turns cost, on the same machines:
   every time counted from one second up. The two runs of either way
   differ by nearly as much as the ways do, so that is no gain to count
   on; it is why the task alone gives the times. As that is read, a pace
-  held back by busy threads keeps reads waiting in its own line, where a
-  read of each question goes in turn, and not at the store, where none
-  does.
+  held back by busy threads keeps reads waiting in its own line, where
+  the question that has had least is sent its next read first, and not
+  at the store, where none is.
 - Past the memory mark (`--memory-high-mib`) row groups go on one at a
   time in the order they came, whoever asked.
 - A question that is gone gives up its turns and not what it has
@@ -1395,7 +1455,12 @@ much of the room no row group has been given; `_waited_row_groups` and
 `pace_late_us` how long a pace stood unused with reads waiting at it
 because the reader's threads were too busy to give them their times: a
 reader where that grows is short of processors, and reads less of the store
-than its rate allows. `scans_late_us`, on a reader whose scans' room is
+than its rate allows. `pace_passed` counts the reads that were sent because
+a second's bytes had been given past them to questions that came to wait
+later, and not because their questions had had least
+([a table's pace](#a-tables-pace)): it grows where short questions of a
+table keep coming beside a question that reads much of it.
+`scans_late_us`, on a reader whose scans' room is
 bounded, is how long after it fell due the timer of the room's line rang,
 summed over the times it rang: the turns that time alone brings wait that
 long for a thread, and it grows on the same reader. The runtime's timers
@@ -1504,7 +1569,12 @@ What this does not do:
   question's does for what the question holds and for the steps of its
   plan, waits there for a long thread to let them go: with every long
   thread at other work, for as long as that takes and no longer than a
-  reply waits. None of what is said above was measured with them.
+  reply waits. One thing was measured with them
+  ([what was measured](#what-was-measured)): a service's latest spans
+  beside two and four searches of their table took 257 and 256 ms at the
+  median with `--long-threads 16`, against 494 and 631 ms on the
+  reader's threads alone and 120 to 126 ms with nothing beside them.
+  Nothing else that is said above was measured with them.
 
 At `/metrics`, `siglake_query_long_questions`, labelled by what made each long, counts the questions that were;
 `siglake_query_long_questions_under_way` are those under way now and

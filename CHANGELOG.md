@@ -451,8 +451,13 @@
   that wait for room now go by question: the one whose question holds the
   least of the room first, a question passed over for half a second
   before that, and a question's own in the order they came. The reads
-  that wait for a table's rate are sent a read of each question in turn,
-  by one task: on a reader whose threads are all busy it runs late, and
+  that wait for a table's rate are sent by what their questions have had
+  of it, in bytes: the first read of the question that has had least is
+  the next, so a question of a few small reads does not wait for a read
+  of tens of megabytes of every other question before each of its own.
+  A question that has had much is not kept waiting by those that come
+  after it for longer than a second's bytes of the rate. One task sends
+  them: on a reader whose threads are all busy it runs late, and
   the reader then asks less of the store than its rate allows. A
   question that is gone has no turn from the moment the reader lets go of
   it, whether or not a thread has come to end what read for it: its row
@@ -467,15 +472,20 @@
   is set to have it, and a question that asks alone is read as it was.
   On a reader of 16 processors and 62 GiB with ten short
   questions a second: beside one search of long text 702 of 800 were
-  answered, at a median of 6.4 s, and all 800 are, at 0.42 s; beside two,
-  347 at 13.1 s and 800 at 0.45 s; on a reader held to 8 GiB, 52 and 800;
-  beside a question answered through an index, nine in ten were answered
-  within 12.4 s and are within 0.72 s. The search takes as long as it did
-  (96.0 s alone against 95.9; beside the short questions 101 s against
-  108). A reader asked for more than it can do holds more, because more
-  of its questions get further: under a mix made to break it it answered
-  6,539 of 9,000 short questions against 2,274 (5,612 within ten seconds
-  against 120), and held 53.5 GiB at the most against 46.3. What is
+  answered, at a median of 6.4 s, and in two runs all 800 are, at 0.34
+  and 0.36 s; beside two, 347 at 13.1 s and 800 at 0.35 and 0.38 s; on a
+  reader held to 8 GiB, 52, and 798 and 800; beside a question answered
+  through an index, nine in ten were answered within 12.4 s and are
+  within 0.67 and 0.72 s. Short questions of the table a search reads
+  are slowed more than the others: a service's latest spans took 0.15
+  and 0.16 s with nothing beside them and 0.30 and 0.31 s beside two
+  searches. The search takes as long as it did (96.9 and 96.6 s alone
+  against 95.9 and 96.2; beside the short questions 104 s against 108).
+  A reader asked for more than it can do holds more, because more of its
+  questions get further: under a mix made to break it it answered 6,700
+  and 6,718 of 9,000 short questions against 2,274 (5,738 and 5,886
+  within ten seconds against 120), and held 54.4 and 56.5 GiB at the
+  most against 46.3. What is
   promised of a turn, in row groups of
   other questions and in time, what is not, and what to watch are in
   [running.md](docs/running.md#long-questions-beside-short-ones).
@@ -492,14 +502,15 @@
   moved on says the plan it was answered by. What each figure is, where it is more than will be
   read and where it has been read already are in
   [sql-endpoint.md](docs/sql-endpoint.md#asking).
-- **Two more lines at `/metrics` and two at `/stats`.**
+- **Two more lines at `/metrics` and three at `/stats`.**
   `siglake_query_scans_waiting_row_groups` and
   `siglake_query_scans_memory_free_bytes` are the row groups that wait for
   the scans' room now and what of the room none has been given.
   `pace_late_us` is how long a table's rate stood unused with reads
   waiting for it because the reader's threads were too busy to send them,
   and `scans_late_us` how late the timer of the scans' room rang for the
-  same reason.
+  same reason. `pace_passed` counts the reads sent because a second's
+  bytes of the rate had gone past them to questions that came later.
   `pace_wait_us` now counts the wait that was and not the wait that was
   meant, so it has the timer's rounding to the millisecond in it: its
   figures are not to be set beside 1.0.1's.
