@@ -23,7 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 const PAUSE: Duration = Duration::from_millis(100);
 
 /// How often at the most the log is told that connections cannot be
-/// taken, however many cannot.
+/// taken, however many tries fail.
 const SAID_EVERY: Duration = Duration::from_secs(10);
 
 /// The reader's listener.
@@ -33,7 +33,8 @@ pub(super) struct Listening {
     /// since.
     failed: bool,
     /// When the log was last told that a connection could not be taken,
-    /// and how many more could not since.
+    /// and how many tries have failed since: tries, and not connections,
+    /// since one connection that waits is tried for again and again.
     said: Option<Instant>,
     unsaid: u64,
 }
@@ -58,11 +59,15 @@ impl Listening {
     /// connection that was asked again at once, and so did the first reply
     /// on a connection of HTTP/2.
     ///
-    /// A connection that could not be taken is not the reader's end, nor
-    /// the end of what it is answering: the log is told
-    /// ([`Listening::not_taken`]) and the next is waited for. The usual
-    /// cause is a process with no descriptor left, which has some again
-    /// when a connection it serves is closed.
+    /// A connection that could not be taken is not the reader's end: the
+    /// log is told ([`Listening::not_taken`]) and the next try is made.
+    /// The usual cause is a process with no descriptor left, which has
+    /// some again when a connection it serves is closed. That want is
+    /// the whole process's and not this function's alone: an answer under
+    /// way that needs no new descriptor goes on, a question that must
+    /// open a file or a connection to the store fails for the same want,
+    /// and the connections not taken wait in the system's queue, neither
+    /// refused nor answered, for as long as it lasts.
     ///
     /// Dropped while it waits, as it is when the reader is told to end,
     /// this loses nothing: a connection is handed over the moment it is
@@ -96,6 +101,10 @@ impl Listening {
     /// again ([`PAUSE`]), which is not at all after what went wrong with
     /// one connection and says nothing of the next.
     ///
+    /// The tries that failed while nothing was said are counted, and the
+    /// count is told with the next line that is said, however much later
+    /// that is: nothing is said when connections are taken again.
+    ///
     /// It waits where the system says that something is wanting which
     /// the next try wants as well. And it waits where the try before
     /// this one failed too: the reader does not know every error that
@@ -105,7 +114,8 @@ impl Listening {
     /// straight after the other, cost the third 100 ms for that.
     fn not_taken(&mut self, err: &std::io::Error, now: Instant) -> (Option<String>, Option<Duration>) {
         let again = std::mem::replace(&mut self.failed, true);
-        let pause = (again || siglake::descriptors::no_room(err)).then_some(PAUSE);
+        let no_room = siglake::descriptors::no_room(err);
+        let pause = (again || no_room).then_some(PAUSE);
         if self.said.is_some_and(|at| now.saturating_duration_since(at) < SAID_EVERY) {
             self.unsaid += 1;
             return (None, pause);
@@ -113,11 +123,15 @@ impl Listening {
         self.said = Some(now);
         let unsaid = std::mem::take(&mut self.unsaid);
         let goes_on = match pause {
-            Some(pause) => format!("tries again every {} ms while that lasts", pause.as_millis()),
+            Some(pause) if no_room => format!(
+                "tries again every {} ms while that lasts: the connection waits in the system's queue until then, with those that come after it, and a question under way that needs the same fails for want of it",
+                pause.as_millis()
+            ),
+            Some(pause) => format!("tries again in {} ms, as it does where one try fails straight after another", pause.as_millis()),
             None => "waits for the next".to_string(),
         };
         let said = format!(
-            "a connection could not be taken ({err}): the reader goes on answering what it has, and {goes_on}; this is said once in {} s at the most, and {unsaid} more could not be taken since it was last said",
+            "a connection could not be taken ({err}): the reader goes on, and {goes_on}; this is said once in {} s at the most, and the tries that failed since it was last said: {unsaid}",
             SAID_EVERY.as_secs()
         );
         (Some(said), pause)
@@ -186,8 +200,10 @@ mod tests {
 
     /// The log is told of the first connection that could not be taken,
     /// with why and what the reader does; then of none for a while,
-    /// however many cannot; and then of the next with how many went
-    /// unsaid.
+    /// however many tries fail; and then of the next with how many went
+    /// unsaid, which are counted anew from each line that is said. Each
+    /// count is looked for at the line's end, where it stands alone: a
+    /// count that was never begun anew would say 101 where 1 is due.
     #[tokio::test]
     async fn that_connections_cannot_be_taken_is_said_once_a_while_and_not_once_for_each() {
         let mut listening = listening().await;
@@ -195,7 +211,7 @@ mod tests {
         let began = Instant::now();
         let (first, pause) = listening.not_taken(&none_left, began);
         let first = first.expect("the first is said");
-        assert!(first.contains(&none_left.to_string()) && first.contains("goes on") && first.contains("0 more"), "{first}");
+        assert!(first.contains(&none_left.to_string()) && first.contains("the reader goes on") && first.contains("waits in the system's queue") && first.ends_with("since it was last said: 0"), "{first}");
         assert_eq!(pause, Some(PAUSE));
         // A try each pause for the rest of the while: none of them said,
         // each of them waited after.
@@ -208,13 +224,19 @@ mod tests {
         assert_eq!(listening.not_taken(&gone, began + PAUSE * tries), (None, Some(PAUSE)));
         let (again, _) = listening.not_taken(&none_left, began + SAID_EVERY);
         let again = again.expect("said again when the while is over");
-        assert!(again.contains(&format!("{} more", tries + 1)), "{again}");
+        assert!(again.ends_with(&format!("since it was last said: {}", tries + 1)), "{again}");
         // And the count begins anew.
         assert_eq!(listening.not_taken(&none_left, began + SAID_EVERY + PAUSE).0, None);
         // A connection was taken meanwhile, and one then went wrong alone.
         listening.failed = false;
         let (third, _) = listening.not_taken(&gone, began + SAID_EVERY * 2);
         let third = third.expect("said a third time");
-        assert!(third.contains("1 more") && third.contains("waits for the next") && third.contains(&gone.to_string()), "{third}");
+        assert!(third.ends_with("since it was last said: 1") && third.contains("waits for the next") && third.contains(&gone.to_string()), "{third}");
+        // And one that fails straight after it, of whatever kind, is
+        // said, when its while has come, with the wait that follows it.
+        let (fourth, pause) = listening.not_taken(&gone, began + SAID_EVERY * 3);
+        let fourth = fourth.expect("said a fourth time");
+        assert!(fourth.contains(&format!("tries again in {} ms", PAUSE.as_millis())) && !fourth.contains("queue") && fourth.ends_with("since it was last said: 0"), "{fourth}");
+        assert_eq!(pause, Some(PAUSE));
     }
 }

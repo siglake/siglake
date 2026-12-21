@@ -356,27 +356,37 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   `TCP_NODELAY` on every connection it takes, so that the end of a reply
   sent in parts does not wait for the asker's kernel to acknowledge the
   part before it: before 1.0.2 a kept connection asked again at once,
-  and the first reply on a connection of HTTP/2, waited some 50 ms for
-  that. It costs segments where a reply is many small writes, which the
-  kernel no longer puts together. Measured on one machine at the segment
-  size of a network (1,448 bytes), against a reader without the option:
-  a reply of 200 parts of one row each goes in 82 to 201 segments where
-  it went in 8 to 86, and no later; 200 parts of 100 rows each in
-  nothing to 10% more; 20,000 rows found in a table, and answers of 100
-  to 150 MB, in as many over HTTP/1.1 and 2 to 5% more over HTTP/2,
-  which sends a reply as frames of 16 KiB, each a write of its own, and
-  as soon to within 3%. At loopback's own segment size (65,483 bytes) a
-  large reply over HTTP/2 shows three to four times the segments and the
-  200 parts of one row up to 33 times, and that is loopback's. Not
-  measured: an asker on another machine, TLS, a reader with other
-  questions at work.
-- **A connection that cannot be taken** is not the reader's end. A
-  reader with no file descriptor left, which is the usual cause, says so
-  in its log, once in ten seconds at the most, goes on answering what it
-  has, and tries again every 100 ms: a new connection waits in the
-  kernel's queue meanwhile, unanswered, and is taken when one of the
-  open ones has closed. Before 1.0.2 the reader ended there, with what
-  it was answering.
+  and the first reply on a connection of HTTP/2, waited for that, some
+  50 ms on Linux, where it was measured. It costs segments where a reply
+  is many small writes, which the kernel no longer puts together.
+  Measured on Linux (a kernel of the 6.18 line) on one machine of
+  sixteen Arm processors, the asker and the reader both on it over
+  loopback and the asker's sockets held to the segment size of a network
+  (1,448 bytes), against a reader without the option: a reply of 200
+  parts of one row each goes in 82 to 201 segments where it went in 8 to
+  86, and no later; 200 parts of 100 rows each in nothing to 10% more;
+  20,000 rows found in a table, and answers of 100 to 150 MB, in as many
+  over HTTP/1.1 and 2 to 5% more over HTTP/2, which sends a reply as
+  frames of 16 KiB, each a write of its own, and as soon to within 3%,
+  or sooner. At loopback's own segment size (65,483 bytes) a large reply
+  over HTTP/2 shows three to four times the segments and the 200 parts
+  of one row up to 33 times, and that is loopback's. Not measured: an
+  asker on another machine, TLS, a reader with other questions at work.
+- **A connection that cannot be taken** is not the reader's end. The
+  usual cause is a process with no file descriptor left (`EMFILE`), and
+  that want is the whole process's: an answer under way that needs no
+  new descriptor goes on; a question that must open a file or a
+  connection to the store fails for the same want; and new connections,
+  a health check's and a scrape's among them, wait in the system's
+  queue, neither refused nor answered, for as long as the connections
+  that hold the descriptors stay open. A check of liveness made over a
+  new connection sees it so, by its own time running out. The reader
+  tells its log, once in ten seconds at the most, and tries again every
+  100 ms; how many tries failed meanwhile is told with the next such
+  line, however much later, and nothing is said when connections are
+  taken again. Before 1.0.2 the program ended there, and one that was
+  started again had its descriptors back, having cut the answers that
+  were under way.
 - **An asker who closes the connection** ends the question, in whichever
   form its answer is and whether or not a row of it has been sent.
 - **A question that is ended**, by its time or by its asker, gives its

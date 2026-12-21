@@ -960,28 +960,31 @@
   (lines of JSON, CSV, an Arrow stream) came some 50 ms after its first
   part, and a row that came while the part before it was not yet
   acknowledged waited for that, as long as the asker put it off and no
-  longer. Of eight rows 16 ms apart the second came 58 to 83 ms after the
-  request, with the two after it, in place of 33 to 40 ms; rows further
-  apart than an asker puts its acknowledgement off are not held, by what
-  the kernel does, and none such were tried. And one that asks over
-  HTTP/2, as `curl --http2-prior-knowledge` does (`curl` speaks HTTP/1.1 to
-  a reader unless it is told so): the first reply on each connection came
-  some 50 ms late whatever its form, a whole JSON answer and an MCP call
-  among them. Now the reader sets the option, and neither waits.
+  longer. And one that asks over HTTP/2, as `curl --http2-prior-knowledge`
+  does (`curl` speaks HTTP/1.1 to a reader unless it is told so): the first
+  reply on each connection came some 50 ms late whatever its form, a whole
+  JSON answer and an MCP call among them. Now the reader sets the option,
+  and neither waits.
 
-  What was measured, and where: on one machine over loopback, a reader
-  without the option and one with it asked the same things turn about. On a
-  kept connection asked again at once, one row in parts ended 50 ms after it
-  was asked for without the option and 0.12 ms with it, and 200,000 rows as
-  lines 48 ms and 3.3 ms; `curl`'s second transfer of that one row on a
+  What was measured, and where: on Linux (a kernel of the 6.18 line), on one
+  machine of sixteen Arm processors with the asker and the reader both on
+  it, over loopback, a reader without the option and one with it asked the
+  same things turn about. Every figure of this entry is of that machine. On
+  a kept connection asked again at once, one row in parts ended 50 ms after
+  it was asked for without the option and 0.12 ms with it, and 200,000 rows
+  as lines 48 ms and 3.3 ms; `curl`'s second transfer of that one row on a
   connection 46 ms and 0.14 ms; over HTTP/2 the first reply of a connection
-  47 to 55 ms and 0.23 to 0.30 ms. Nothing waited either way on a connection
-  of its own for each request over HTTP/1.1, which is how the `siglake`
-  client asks; on a kept connection asked again 100 ms later; or for a reply
-  sent whole over HTTP/1.1, as a JSON answer, `/readyz` and an MCP answer of
-  10 KiB are. An MCP answer of 592 KiB, which the reader hands over in
-  pieces of 64 KiB, did not wait over HTTP/1.1 either: 1.3 to 1.4 ms with
-  the option and without.
+  47 to 55 ms and 0.23 to 0.30 ms. Of eight rows that came 16 ms apart on a
+  kept connection, the second came 58 to 83 ms after the request without the
+  option, with the two after it, and 33 to 40 ms after it with the option;
+  rows further apart than an asker puts its acknowledgement off are not
+  held, by what the kernel does, and none such were tried. Nothing waited
+  either way on a connection of its own for each request over HTTP/1.1,
+  which is how the `siglake` client asks; on a kept connection asked again
+  100 ms later; or for a reply sent whole over HTTP/1.1, as a JSON answer,
+  `/readyz` and an MCP answer of 10 KiB are. An MCP answer of 592 KiB, which
+  the reader hands over in pieces of 64 KiB, did not wait over HTTP/1.1
+  either: 1.3 to 1.4 ms with the option and without.
 
   What the option costs is segments, where a reply is many small writes: the
   kernel no longer puts them together. At the segment size of a network
@@ -992,13 +995,15 @@
   had ended after 23.3 ms on a connection of its own over HTTP/1.1 and after
   70 ms on a kept one and over HTTP/2; 200 parts of 100 rows each went in
   nothing to 10% more segments (190 to 387 without, 201 to 392 with); 20,000
-  rows found in a table (4 to 6 MB) in as many over HTTP/1.1 and 2 to 4%
-  more over HTTP/2; and the largest answers tried (2,000,000 rows, and
-  100,000 rows of a table, 100 to 150 MB each as lines, as CSV and as an
-  Arrow stream) in as many over HTTP/1.1, to one segment in 70,000 and more,
-  and 2 to 5% more over HTTP/2, which sends a reply as frames of 16 KiB,
-  each a write of its own. Those largest took as long with the option as
-  without, within what their turns differ by, or less, but for one: the
+  rows found in a table (4 to 6 MB) went in as many over HTTP/1.1 and 2 to
+  4% more over HTTP/2, and ended 4 to 11 ms after they were asked for, as
+  soon as without the option to within 3%, or 42 and 49 ms sooner where the
+  reader without it had waited; and the largest answers tried (2,000,000
+  rows, and 100,000 rows of a table, 100 to 150 MB each as lines, as CSV and
+  as an Arrow stream) in as many over HTTP/1.1, to one segment in 70,000 and
+  more, and 2 to 5% more over HTTP/2, which sends a reply as frames of 16
+  KiB, each a write of its own. Those largest took as long with the option
+  as without, within what their turns differ by, or less, but for one: the
   2,000,000 rows as lines took 2 to 3% longer in every turn (93 ms against
   91), over HTTP/1.1, where they went in the same segments, as over HTTP/2.
   The two readers are two builds, and what of that is the option's was not
@@ -1018,24 +1023,34 @@
   answers under way were cut, without the wait a reader told to end gives
   them. A process with no file descriptor left (`EMFILE`) is the likely
   cause, which a reader with many connections open under a low `ulimit -n`
-  comes to, and which is over when one of them closes. Now the reader says
-  what went wrong and goes on, answering what it has and taking what comes.
-  Where the error is one that the next try meets again at once (no
-  descriptor left to the process or to the system, no buffer, no memory:
-  `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`; the connection goes on waiting to
-  be taken) it waits 100 ms before each next try, so that it does not do
-  that alone on one of its threads. After any other error it takes the next
-  at once, unless the try before failed as well: whatever goes wrong twice
-  running is waited after, so that no error the reader does not know for a
-  lasting one can have it try without end and without a wait. Its log is
-  told once in ten seconds at the most, with how many more could not be
-  taken since it was last told, and not once for each. The test of it starts
-  the program with room for 64 descriptors and opens 128 connections to it:
-  the reader says once that it cannot take a connection, is there a second
-  later, and answers a new connection when those are closed. Every
-  connection of a reader is now taken by one function, which sets
-  `TCP_NODELAY` on it as well, and the listener is out of reach of the rest
-  of the reader.
+  comes to, and which is over when one of them closes. Now the reader tells
+  its log what went wrong and tries again. What that is worth goes by the
+  want, which is the whole process's and not the listener's: an answer under
+  way that needs no new descriptor goes on; a question that must open a file
+  or a connection to the store fails for the same want; and new connections,
+  a health check's and a scrape's among them, wait in the system's queue,
+  neither refused nor answered, for as long as the connections that hold the
+  descriptors stay open. A check of liveness made over a new connection sees
+  it so, by its own time running out. Before, the program ended, and one
+  that was started again had its descriptors back, having cut the answers
+  that were under way. Where the error is one that the next try meets again
+  at once (no descriptor left to the process or to the system, no buffer, no
+  memory: `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`; the connection goes on
+  waiting to be taken) it waits 100 ms before each next try, so that it does
+  not do that alone on one of its threads. After any other error it takes
+  the next at once, unless the try before failed as well: whatever goes
+  wrong twice running is waited after, so that no error the reader does not
+  know for a lasting one can have it try without end and without a wait. Its
+  log is told once in ten seconds at the most, and not once for each try,
+  with how many tries failed since it was last told: that count comes with
+  the next such line, however much later, and nothing is said when
+  connections are taken again. The test of it starts the program with room
+  for 64 descriptors and opens 128 connections to it: the reader says once
+  that it cannot take a connection, is there a second later having had next
+  to nothing of a processor (it waits between its tries), and answers a new
+  connection when those are closed. Every connection of a reader is now
+  taken by one function, which sets `TCP_NODELAY` on it as well, and the
+  listener is out of reach of the rest of the reader.
 - **An upload in parts that will not be ended is given up in the store.** A
   store keeps the parts of an upload that is neither ended nor given up, in
   no listing and charged for, until a rule of the bucket clears them. Three

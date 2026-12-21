@@ -294,10 +294,32 @@ fn told_nothing_on_loopback_the_program_holds_a_request_to_its_name_and_has_no_s
     assert!(!said.iter().any(|line| line.contains("no token is asked for") || line.contains("listed (--allow)")), "{said:#?}");
 }
 
+/// The seconds of a processor that the process `pid` has had since it
+/// began, for itself and the system for it, every thread of it: Linux
+/// says them in `/proc/<pid>/stat`, in hundredths of a second. `None`
+/// where there is no such file.
+fn processor_seconds(pid: u32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // What follows the program's name, which stands in brackets and may
+    // hold anything: the process's state first, and the two times twelfth
+    // and thirteenth.
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let hundredths = |field: usize| fields.get(field)?.parse::<f64>().ok();
+    Some((hundredths(11)? + hundredths(12)?) / 100.0)
+}
+
 /// A reader with no descriptor left cannot take the next connection.
-/// It says so, once and not for each connection, goes on, and takes
+/// It says so, once and not for each try, goes on, and takes
 /// connections again when it has descriptors: 1.0.1 ended there, and
 /// what it was answering with it.
+///
+/// And it waits between its tries. The connection it could not take
+/// goes on waiting, so the listener stays ready and a reader that tried
+/// again at once would have one of its threads do nothing else: the
+/// processor time the whole process has had is read before and after a
+/// second of this, and is to be far under the second that such a thread
+/// takes. (On Linux, where the reader's tests are run; elsewhere the
+/// time cannot be read so, and that part is left out.)
 #[test]
 fn with_no_descriptor_left_the_program_says_that_it_cannot_take_a_connection_and_takes_them_again_when_it_can() {
     const ROOM: u32 = 64;
@@ -314,13 +336,21 @@ fn with_no_descriptor_left_the_program_says_that_it_cannot_take_a_connection_and
         assert!(ended.is_none() && began.elapsed() < Duration::from_secs(30), "the reader did not say that it could not take a connection ({ended:?}): {:#?}", reader.said.lock().unwrap());
         std::thread::sleep(Duration::from_millis(10));
     }
-    // A second on, which is some ten tries more: it is there, and has said it once.
+    // A second on, which is some ten tries more: it is there, has said
+    // it once, and has had next to nothing of a processor meanwhile.
+    let pid = reader.child.as_ref().unwrap().id();
+    let (before, began) = (processor_seconds(pid), Instant::now());
     std::thread::sleep(Duration::from_secs(1));
+    let (after, passed) = (processor_seconds(pid), began.elapsed().as_secs_f64());
     let ended = reader.child.as_mut().unwrap().try_wait().unwrap();
     assert!(ended.is_none(), "the reader ended ({ended:?}): {:#?}", reader.said.lock().unwrap());
     assert_eq!(could_not(&reader), 1, "{:#?}", reader.said.lock().unwrap());
     let said = reader.said.lock().unwrap().iter().find(|line| line.contains("a connection could not be taken")).cloned().unwrap();
-    assert!(said.contains("os error") && said.contains("goes on") && said.contains("tries again"), "{said}");
+    assert!(said.contains("os error") && said.contains("the reader goes on") && said.contains("tries again every") && said.contains("waits in the system's queue"), "{said}");
+    if cfg!(target_os = "linux") {
+        let had = after.expect("the reader's processor time after") - before.expect("the reader's processor time before");
+        assert!(had < passed / 4.0, "the reader had {had:.2} s of a processor in {passed:.2} s in which it could take no connection: it does not wait between its tries");
+    }
     // The connections let go of, it has descriptors again: one made now
     // is taken and what is asked on it answered.
     drop(held);
