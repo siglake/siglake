@@ -26,6 +26,11 @@ its own:
               in the table with no server running, and a server started again adds nothing and knows the
               requests the first took
     held      a second server started on the same log ends at once and says who holds it; the first goes on
+    merged    a compactor beside a server that merges nothing puts the table's small files together and
+              takes the files of old versions out of the directory, while records go on being taken: the
+              answers stay those the records give. A second compactor keeps nothing while the first is
+              there, and takes the table over when the first is killed. When the versions before the
+              last have had their time and are gone, a reader started then reads all the table names
     workspace with a catalog, a Postgres database that SIGLAKE_TEST_CATALOG names (the part is left out,
               and said to be, without it): a workspace's table is written by a server of several tables
               beside a compactor of the workspace, read by a reader that finds it in the catalog, and
@@ -238,13 +243,15 @@ class Server(Program):
 
 
 class Compactor(Program):
-    """A compactor of a workspace's tables, beside their server. It looks twice a second, and its name on a
-    table runs out four seconds after it is gone: the defaults are minutes."""
+    """A compactor of one table that does all its merging, or of a workspace's tables beside their server.
+    It looks twice a second, puts four commits together, keeps a version three seconds after another took
+    its place, and its name on a table runs out four seconds after it is gone: the defaults are minutes."""
 
-    def __init__(self, where, name, workspace):
+    def __init__(self, where, name, workspace=None):
         self.at = f"127.0.0.1:{a_port()}"
-        super().__init__(where, name, ["compact", "--namespace", workspace, "--find-secs", "1", "--name", name, "--listen", self.at, "--merge-factor", "4", "--look-secs", "0.5", "--lease-secs", "4",
-                                       "--upkeep-keep-secs", "3", "--upkeep-interval-secs", "1", "--jobs", "1", "--old-jobs", "1", "--threads", "2"], catalog=True)
+        table = ["--namespace", workspace, "--find-secs", "1"] if workspace else ["--table", f"file://{where / 'logs'}", "--take", "all", "--quiet-secs", "1"]
+        super().__init__(where, name, ["compact", *table, "--name", name, "--listen", self.at, "--merge-factor", "4", "--look-secs", "0.5", "--lease-secs", "4", "--upkeep-keep-secs", "3",
+                                       "--upkeep-interval-secs", "1", "--jobs", "1", "--old-jobs", "1", "--threads", "2"], catalog=bool(workspace))
 
 
 class Reader(Program):
@@ -437,6 +444,63 @@ def held(where):
     second.end(), server.end(), reader.end()
 
 
+def data_files(where, table="logs"):
+    """How many data files the table's directory holds."""
+    return sum(1 for _ in (where / table / "data").glob("*.parquet"))
+
+
+def versions(where, table="logs"):
+    """The numbers of the versions the table's directory holds, oldest first."""
+    return sorted(int(path.name[1:].split(".")[0]) for path in (where / table / "metadata").glob("v*.metadata.json"))
+
+
+def merged(where):
+    some = records(0, 1_400, base())
+    rounds = [some[at:at + 100] for at in range(0, len(some), 100)]
+    server, reader = Server(where, "server", [*SOON, "--max-segment-age-secs", "0.2", "--merge=false"]), Reader(where, "reader")
+    if not expect("merged: a server that merges nothing, and a reader, answer", server.answers() and reader.answers(), [server.says()[-600:], reader.says()[-600:]]):
+        return
+    sent = 0
+
+    def send(some_rounds):
+        """Each round sent and waited for, so that each is a commit of its own."""
+        nonlocal sent
+        well = True
+        for one in some_rounds:
+            sent += len(one)
+            well = server.send(requests(one)) == [] and reader.holds(sent) and well
+        return well
+
+    expect("merged: six rounds of records are taken, each a commit of its own", send(rounds[:6]) and data_files(where) >= 6, data_files(where))
+    expect("merged: every answer is the one the records give", reader.answers_as(some[:sent]) == [], reader.answers_as(some[:sent])[:3])
+    small = data_files(where)
+    first = Compactor(where, "first")
+    expect("merged: a compactor started on the table keeps it", first.answers() and bool(until(lambda: first.stats().get("compactor_tables_kept") == 1)), first.says()[-600:])
+    second = Compactor(where, "second")
+    expect("merged: four more rounds are taken while it works", second.answers() and send(rounds[6:10]), second.says()[-600:])
+    expect("merged: it puts small files together", bool(until(lambda: first.stats().get("merge_commits", 0) >= 1)), first.says()[-600:])
+    stats = second.stats()
+    expect("merged: a second compactor of the table keeps nothing and merges nothing while the first is there", (stats.get("compactor_tables_kept"), stats.get("merge_commits")) == (0, 0),
+           {key: stats.get(key) for key in ("compactor_tables_kept", "merge_commits")})
+    expect("merged: every answer is the one the records give, with files merged under the reader", reader.answers_as(some[:sent]) == [], reader.answers_as(some[:sent])[:3])
+    first.end(signal.SIGKILL)
+    expect("merged: the first killed, four more rounds are taken", send(rounds[10:]))
+    expect("merged: the second keeps the table once the first's name on it has run out", bool(until(lambda: second.stats().get("compactor_tables_kept") == 1)), second.says()[-600:])
+    expect("merged: and merges: the table comes to a few files, and those of old versions are taken out of its directory",
+           bool(until(lambda: second.stats().get("merge_commits", 0) >= 1 and data_files(where) <= 4)), [small, data_files(where), second.says()[-600:]])
+    expect("merged: every record is in the table once still: every answer is the one the records give", reader.rows() == len(some) and reader.answers_as(some) == [], [reader.rows(), reader.answers_as(some)[:3]])
+    # The versions before the one the merges left have their time (three seconds here) and are taken out,
+    # with the files only they named. Nothing that version names goes with them.
+    settled = versions(where)[-1]
+    if expect("merged: upkeep takes out every version before the one the merges left", bool(until(lambda: versions(where)[0] >= settled)), [settled, versions(where)]):
+        late = Reader(where, "reader-late")
+        expect("merged: and nothing the table still names: a reader started now gives every answer the records give", late.answers() and late.answers_as(some) == [],
+               late.answers_as(some)[:3] if late.answers() else late.says()[-600:])
+        late.end()
+    expect("merged: told to end, the compactor gives the table up and ends in order", second.end() == 0 and "gives the table up" in second.says(), second.says()[-600:])
+    server.end(), reader.end()
+
+
 def workspace(where):
     if not CATALOG:
         print("       workspace: left out: SIGLAKE_TEST_CATALOG names no catalog", flush=True)
@@ -490,7 +554,7 @@ def workspace(where):
             siglake("catalog", "forget", f"{name}.{table}")
 
 
-PARTS = {"taken": taken, "killed": killed, "amid": amid, "told": told, "held": held, "workspace": workspace}
+PARTS = {"taken": taken, "killed": killed, "amid": amid, "told": told, "held": held, "merged": merged, "workspace": workspace}
 
 
 def main():
