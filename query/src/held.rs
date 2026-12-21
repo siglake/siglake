@@ -1222,6 +1222,12 @@ impl Leave {
     pub(crate) fn gone(&self) {
         // Said before the question is looked for: one that begins in this
         // moment has either put itself here by then, or finds this said.
+        // The race this order closes is with a question that says what it
+        // reads, or that it is the work's, while the work is let go of
+        // ([`Leave::reads`], [`Leave::question`]), which puts itself here
+        // and then looks for this. Looked for first and said after, a
+        // question that came between the two would not be found here and
+        // would not find this said: it would read on with every turn.
         self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
         // What it reads first: the room its row groups waited for is
         // another question's to take before anything of this one fails.
@@ -1261,6 +1267,14 @@ pub(crate) async fn leaving<T>(leave: Arc<Leave>, work: impl std::future::Future
 /// ([`Leave`]), and lets go of what the question reads the moment it lets
 /// go of the work. If it has already, that is done here, and the
 /// question's plan is of a reading that is gone from its start.
+///
+/// Said only in work that lasts as long as the question's rows are read.
+/// Work is let go of when what it gave has been taken as well as when it
+/// is given up, and either way lets go of what was said here: said in
+/// work whose result carries rows that are still to be read, as a reply
+/// in parts is carried out of the work that asks the reader for a tool's
+/// call, the reading of those rows would be let go of as that work ended,
+/// with the rows still wanted.
 pub(crate) fn reads_for(share: &Arc<crate::parquet_io::RoomShare>, room: Option<&Arc<crate::parquet_io::ScanRoom>>) {
     if LEAVE.try_with(|leave| leave.reads(share, room)).unwrap_or(false) {
         share.let_go(room);

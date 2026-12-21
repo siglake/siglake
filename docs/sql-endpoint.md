@@ -83,7 +83,10 @@ Where what the line counts has been read already:
   cuts through, are read then. Their files, row groups, rows and bytes are
   in the line, and they have been read by the time the plan is given: the
   plan of such a question is the one that is not made without reading
-  rows.
+  rows. What is read for it waits for the scans' room and at its table's
+  rate as a question's reads do, and is let go of with the request for
+  the plan as a question's is
+  ([running.md](running.md#a-question-that-is-gone)).
 
 On a reader that holds its long questions apart
 ([running.md](running.md#holding-long-questions-apart)) one more line

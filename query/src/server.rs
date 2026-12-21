@@ -879,7 +879,10 @@ impl<T> Drop for Work<T> {
 /// What ends work begun for a request: its task at the end of its turn on
 /// a thread, and a question it is for at once, so that the question is
 /// given no more memory and what it holds is counted as on its way back
-/// from then ([`crate::held::Own::let_go`]).
+/// from then ([`crate::held::Own::let_go`]). What the question reads is
+/// let go of in the same moment: the reading of its plan has no turn at
+/// the scans' room or at a table's pace from then, whichever thread has
+/// or has not come to end what reads for it ([`crate::held::Leave`]).
 struct Ending {
     task: tokio::task::AbortHandle,
     question: Arc<crate::held::Leave>,
@@ -1783,7 +1786,9 @@ where
                 }
             }
             if explain {
-                // A plan is made of the tables' versions and lists of files, and reads no row.
+                // A plan is made of the tables' versions and lists of files. Rows are read for it only where it
+                // counts rows the indexes do not, as its question would read them while its plan is made: this
+                // work is told what those are read by, and lets go of them when it is let go of.
                 let within = asked.within.time.unwrap_or(Duration::MAX);
                 let plan = async move { engine.explained(&asked.query, asked.within.workspaces.as_deref()).await };
                 return Ok(match tokio::time::timeout(within, endpoint.begin(plan)).await {
@@ -3154,6 +3159,11 @@ mod tests {
     /// Every one of `threads` threads taken by work that does not give it
     /// up until what is returned is let go of.
     pub(super) fn every_thread_taken(questions: &tokio::runtime::Runtime, threads: usize) -> Taken {
+        every_thread_of(questions.handle(), threads)
+    }
+
+    /// The same of the runtime `questions` is the handle of.
+    fn every_thread_of(questions: &tokio::runtime::Handle, threads: usize) -> Taken {
         let taken = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let begun = Arc::new(AtomicU64::new(0));
         for _ in 0..threads {
@@ -3419,16 +3429,33 @@ mod tests {
 
     /// A question asked of the server that reads a table, let go of by
     /// the threads that take requests while every thread its work could
-    /// be ended on is at other work: as `how` says, its asker gone or
-    /// its time over, with its reply whole (`accept` is JSON) or in
-    /// parts. In that moment its row groups that waited for room are out
-    /// of the line and its scans' reads that waited at the table's pace
-    /// have no turn there, with every task of it where it was.
-    fn a_question_that_reads_is_let_go_of_with_no_thread_to_end_it(named: &str, accept: &str, timed: bool) {
+    /// be ended on is at other work: its asker gone or, where it is
+    /// `timed`, its time over, with its reply whole (`accept` is JSON) or
+    /// in parts. In that moment its row groups that waited for room are
+    /// out of the line and its scans' reads that waited at the table's
+    /// pace have no turn there, with every task of it where it was.
+    ///
+    /// With `long_threads`, the reader has that many threads of the long
+    /// questions' own, the question is a long one, and those threads are
+    /// taken as well: its rows are read there. With `call`, it is asked
+    /// as that writes the request for it, a tool's call, whose answer is
+    /// read inside the reader where questions are answered.
+    ///
+    /// A reply in parts whose question's time is over is ended by the
+    /// watch on that time, and by nothing else here: the rows that come
+    /// at once are more than a connection takes unasked, the asker takes
+    /// none of them until the question has been seen to be let go of, and
+    /// a reply that is not taken to its end is not let go of before
+    /// [`Limits::taken`], thirty seconds later. Then the asker takes what
+    /// was made, and its last line says that the time was over: the reply
+    /// was there to be taken all the while.
+    pub(super) fn a_question_that_reads_is_let_go_of_with_no_thread_to_end_it(named: &str, accept: &str, timed: bool, long_threads: usize, call: Option<&dyn Fn(&str) -> String>) {
         use crate::short::tests::{made, put_as, records};
         use siglake::parquet_out::ParquetOptions;
         use std::io::{Read, Write};
         const LIMIT: Duration = Duration::from_millis(5000);
+        // In parts, of the reader's own address, and timed: the watch's.
+        let watched = timed && accept != "application/json" && call.is_none();
         let dir = std::env::temp_dir().join(format!("siglake-server-let-go-{named}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // Four files of one row group each, with a long text in every
@@ -3446,20 +3473,33 @@ mod tests {
         // a second with nothing at once: what the plan's making reads of
         // the four files is a second of it, and each row group more than
         // a second more.
-        let options = crate::Options { scans_memory_bytes: 1, target_partitions: 4, store_bytes_a_second: 512 << 10, store_burst_bytes: 0, ..crate::Options::default() };
+        // A question that reads anything is a long one where the long
+        // questions have threads of their own.
+        let lanes = match long_threads {
+            0 => crate::lanes::Settings::default(),
+            threads => crate::lanes::Settings { long_bytes: 1, threads, ..crate::lanes::Settings::default() },
+        };
+        let options = crate::Options { scans_memory_bytes: 1, target_partitions: 4, store_bytes_a_second: 512 << 10, store_burst_bytes: 0, lanes, ..crate::Options::default() };
         let engine = Arc::new(Engine::with_catalog(&[("logs".to_string(), logs)], &options, None).unwrap());
         let endpoint = Endpoint::new(engine.clone(), None, true, Limits { rows: None, ..Limits::default() });
         let room = engine.scan_room.clone().expect("the scans' room");
         let (at, questions) = served(endpoint.clone(), 2);
         // Rows at once, with which a reply in parts begins, and two scans
-        // of every row's long text.
-        let query = "select value as n from generate_series(1, 1000) union all select count(*) as n from logs where length(log_attributes['prompt']) > 100000 union all select count(*) as n from logs where length(log_attributes['prompt']) > 100001";
+        // of every row's long text. For the watch, rows at once that an
+        // asker who takes none leaves in the reader: tens of megabytes as
+        // they are written, where a connection takes a few unasked.
+        let at_once = if watched { 5_000_000 } else { 1_000 };
+        let query = format!("select value as n from generate_series(1, {at_once}) union all select count(*) as n from logs where length(log_attributes['prompt']) > 100000 union all select count(*) as n from logs where length(log_attributes['prompt']) > 100001");
         let limit = if timed { format!(r#", "timeout_ms": {}"#, LIMIT.as_millis()) } else { String::new() };
         let mut asker = std::net::TcpStream::connect(at).unwrap();
         asker.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let asked = Instant::now();
-        asker.write_all(post(accept, &format!(r#"{{"query": "{query}"{limit}}}"#)).as_bytes()).unwrap();
-        if accept != "application/json" {
+        let request = match call {
+            Some(call) => call(&query),
+            None => post(accept, &format!(r#"{{"query": "{query}"{limit}}}"#)),
+        };
+        asker.write_all(request.as_bytes()).unwrap();
+        if accept != "application/json" && call.is_none() {
             let mut first = [0u8; 12];
             asker.read_exact(&mut first).unwrap();
             assert_eq!(&first, b"HTTP/1.1 200");
@@ -3467,16 +3507,20 @@ mod tests {
         // The row groups of it that wait for room, and the reads of its
         // scans that wait at the pace and have a turn there.
         let waits = || (room.free_and_waiting().1, engine.reads.scans_reads_with_a_turn());
-        let both = || matches!(waits(), (row_groups, reads) if row_groups > 0 && reads > 0);
+        // And where it is a call's, its answer is being read where
+        // questions are answered: two pieces of work there, the reading
+        // of the rows and of the answer.
+        let both = || matches!(waits(), (row_groups, reads) if row_groups > 0 && reads > 0) && (call.is_none() || endpoint.work_run.load(Relaxed) == 2);
         // It has some of each, and from then on its tasks have no thread:
         // none of them can end, or be ended. The task that gives the
         // reads at the pace their times is on those threads as well.
+        let every_thread = || (every_thread_taken(&questions, 2), engine.lanes().threads().map(|long| every_thread_of(long, long_threads)));
         let taken = loop {
             while !both() {
                 assert!(asked.elapsed() < LIMIT - Duration::from_millis(500), "{named}: {:?} row groups and reads of the question wait, {:?} after it was asked and with {:?} requests and bytes asked of the store", waits(), asked.elapsed(), engine.reads.snapshot());
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let taken = every_thread_taken(&questions, 2);
+            let taken = every_thread();
             if both() {
                 break taken;
             }
@@ -3485,29 +3529,49 @@ mod tests {
         let waited = waits();
         assert!(asked.elapsed() < LIMIT - Duration::from_millis(200), "{named}: its threads were taken {:?} after it was asked", asked.elapsed());
         assert!(under_way(at, 1), "{named}");
-        match timed {
+        // What the asker is sent, to its end: that the time was over.
+        let told_its_time = |mut asker: std::net::TcpStream| {
+            let mut reply = Vec::new();
+            let _ = asker.read_to_end(&mut reply);
+            let reply = String::from_utf8_lossy(&reply);
+            let last: String = reply.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
+            assert!(reply.contains(r#""kind":"time""#) && asked.elapsed() >= LIMIT, "{named}: {last} after {:?}", asked.elapsed());
+        };
+        let held = match (timed, watched) {
+            // Its time over, and its reply in parts: the watch says so
+            // and lets go of it. Its asker takes nothing meanwhile.
+            (true, true) => Some(asker),
             // Its time over: the threads that take requests say so, as
             // its asker reads, and let go of it.
-            true => {
-                let mut reply = Vec::new();
-                let _ = asker.read_to_end(&mut reply);
-                let reply = String::from_utf8_lossy(&reply);
-                assert!(reply.contains(r#""kind":"time""#) && asked.elapsed() >= LIMIT, "{named}: {} after {:?}", &reply[reply.len().saturating_sub(300)..], asked.elapsed());
+            (true, false) => {
+                told_its_time(asker);
+                None
             }
             // Its asker gone.
-            false => drop(asker),
-        }
-        // Let go of at once: no row group of it waits, and no read of
-        // its scans has a turn at the pace.
+            (false, _) => {
+                drop(asker);
+                None
+            }
+        };
+        // Let go of at once, and by the watch when the question's time
+        // is over: no row group of it waits, and no read of its scans
+        // has a turn at the pace.
         let gone = Instant::now();
+        let by = if watched { asked + LIMIT + Duration::from_secs(5) } else { gone + Duration::from_secs(5) };
         while waits() != (0, 0) {
-            assert!(gone.elapsed() < Duration::from_secs(5), "{named}: {:?} row groups and reads of the question wait {:?} after it was let go of, of {waited:?}", waits(), gone.elapsed());
+            assert!(Instant::now() < by, "{named}: {:?} row groups and reads of the question wait {:?} after it was let go of, of {waited:?}", waits(), gone.elapsed());
             std::thread::sleep(Duration::from_millis(1));
         }
         // No thread came to it meanwhile: it is under way still, and the
         // row group that was being read has its room.
         assert!(under_way(at, 1), "{named}");
         assert_eq!(room.free_and_waiting(), (0, 0), "{named}");
+        // The watch's: not before the question's time, and with the
+        // reply not taken, which its asker takes now.
+        if let Some(asker) = held {
+            assert!(asked.elapsed() >= LIMIT, "{named}: let go of {:?} after it was asked", asked.elapsed());
+            told_its_time(asker);
+        }
         // With threads again its tasks are ended, and nothing of it is
         // left.
         drop(taken);
@@ -3523,17 +3587,25 @@ mod tests {
 
     #[test]
     fn what_a_question_reads_is_let_go_of_when_its_asker_goes_while_questions_have_every_thread() {
-        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("asker", "application/json", false);
+        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("asker", "application/json", false, 0, None);
     }
 
     #[test]
     fn what_a_question_reads_is_let_go_of_when_the_watch_ends_its_reply_in_parts_while_questions_have_every_thread() {
-        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("watch", "application/x-ndjson", true);
+        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("watch", "application/x-ndjson", true, 0, None);
     }
 
     #[test]
     fn what_a_question_reads_is_let_go_of_when_the_time_of_its_whole_reply_is_over_while_questions_have_every_thread() {
-        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("whole", "application/json", true);
+        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("whole", "application/json", true, 0, None);
+    }
+
+    /// The same of a long question on a reader whose long questions have
+    /// a thread of their own, which is taken with the rest: what reads
+    /// its rows there is not ended, and has no turn.
+    #[test]
+    fn what_a_long_question_reads_is_let_go_of_when_its_asker_goes_while_the_long_questions_thread_is_taken_too() {
+        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("long", "application/json", false, 1, None);
     }
 
     #[test]

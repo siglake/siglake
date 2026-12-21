@@ -395,12 +395,15 @@
   by one task: on a reader whose threads are all busy it runs late, and
   the reader then asks less of the store than its rate allows. A
   question that is gone has no turn from the moment the reader lets go of
-  it, which for one whose asker went or whose time is over is at once,
-  whether or not a thread has come to end what read for it: its row
+  it, whether or not a thread has come to end what read for it: its row
   groups that wait are taken out of the line, and its scans' reads that
   wait for a table's rate are passed there, and those that come after
-  are turned away. A read that had its time already is sent, and a reader
-  with no rate turns none away. Nothing
+  are turned away. That moment is when the connection says that its
+  asker went, for a tool's call at `/mcp` as for a question; a tenth of a
+  second past its time at the latest, where its own work has not said
+  that the time is over; and for one that fails while its plan is made,
+  when the making ends. A read that had its time already is sent, and a
+  reader with no rate turns none away. Nothing
   is set to have it, and a question that asks alone is read as it was.
   On a reader of 16 processors and 62 GiB with ten short
   questions a second: beside one search of long text 702 of 800 were

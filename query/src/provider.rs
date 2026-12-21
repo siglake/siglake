@@ -5127,7 +5127,7 @@ mod tests {
         use siglake::sink::{SinkSpec, Store};
 
         use super::super::*;
-        use crate::short::tests::{made, put_as, records, records_at};
+        use crate::short::tests::{made, made_as, put_as, records, records_at};
         use crate::{Engine, Options, Within};
 
         /// A question that reads a long attribute of every record, more
@@ -5135,6 +5135,18 @@ mod tests {
         /// reads the one record an index names. Each has one row.
         const LONG: &str = "select count(*) from logs where length(log_attributes['prompt']) > 100000";
         const SHORT: &str = "select body from logs where word_terms(body, '000042')";
+        /// A count by a column's values from a time inside the table's one
+        /// file, which a table whose indexes are known to hold that
+        /// column's values answers while its plan is made ([`counts`]):
+        /// the indexes count no file a time cuts through, so its rows are
+        /// read then ([`LogsTable::count_by`]).
+        const COUNTED: &str = "select service_name, count(*) as n from logs where timestamp_ns >= 1700000000500000000 group by 1";
+
+        /// A table of logs whose indexes are known to hold the values of
+        /// its columns.
+        fn counts() -> TableOptions {
+            TableOptions { shape: Shape::Otel, fields: true, ..TableOptions::default() }
+        }
 
         fn scratch(what: &str) -> std::path::PathBuf {
             let dir = std::env::temp_dir().join(format!("siglake-askers-{what}-{}", std::process::id()));
@@ -5145,7 +5157,12 @@ mod tests {
         /// A reader of `logs`, 6,000 log records in one file of sixty row
         /// groups, that has read its list of files.
         async fn reader(dir: &std::path::Path, options: Options) -> Arc<Engine> {
-            let (logs, store, mut table) = made(dir, "logs").await;
+            reader_of(dir, options, TableOptions { shape: Shape::Otel, ..TableOptions::default() }).await
+        }
+
+        /// The same, of a table that is as `how` says.
+        async fn reader_of(dir: &std::path::Path, options: Options, how: TableOptions) -> Arc<Engine> {
+            let (logs, store, mut table) = made_as(dir, "logs", how).await;
             put_as(&store, &mut table, "logs0", &records(0, 6_000, "prompt"), Shape::Otel, true, &ParquetOptions { row_group_rows: 100, ..ParquetOptions::default() }).await;
             let engine = Engine::with_catalog(&[("logs".to_string(), logs)], &Options { target_partitions: 4, ..options }, None).unwrap();
             engine.run("select count(*) from logs").await.unwrap();
@@ -5358,6 +5375,92 @@ mod tests {
                 assert!(long > Duration::from_secs(5) && short * 2 < long, "the latest rows in {short:?}, the long question in {long:?}, as they come: {as_they_come}");
                 let _ = std::fs::remove_dir_all(&dir);
             }
+        }
+
+        /// The making of a plan reads rows, with all the scans' room held
+        /// by another question so that their row groups wait. The file is
+        /// taken away and the room given back: the row group given room
+        /// fails, the making ends with that when it next runs, and lets
+        /// go of the plan's reading as it ends ([`Engine::made_for`]). In
+        /// that moment, with nothing run since and no task ended, no row
+        /// group of the others waits for room. The runtime has one
+        /// thread, which is here, and looks at the making after every
+        /// step of a task.
+        #[test]
+        fn a_plans_making_that_fails_lets_go_of_what_is_read_for_it_as_it_ends() {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().event_interval(1).build().unwrap();
+            runtime.block_on(async {
+                let dir = scratch("making-fails");
+                let engine = reader_of(&dir, Options { scans_memory_bytes: 1, ..Options::default() }, counts()).await;
+                let room = engine.scan_room.clone().expect("the scans' room");
+                let free = room.free_and_waiting().0;
+                let other: Arc<crate::parquet_io::RoomShare> = Arc::default();
+                let all = room.take_of(room.most(), &other, &other.reading()).await.unwrap();
+                let question = engine.lanes.question();
+                let mine = engine.mine();
+                let frame = Engine::of_question(engine.asked(COUNTED, None).await.unwrap(), &mine);
+                let mut planned = Box::pin(crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), engine.planned_for(frame, &question, &mine)));
+                let mut turns = 0;
+                while room.free_and_waiting().1 < 4 {
+                    assert!(futures::poll!(planned.as_mut()).is_pending(), "a plan made with no room to read its rows in");
+                    tokio::task::yield_now().await;
+                    turns += 1;
+                    assert!(turns < 10_000_000, "four row groups and more were to wait for room while the plan was made, and {} do", room.free_and_waiting().1);
+                }
+                let reading = question.share().reading();
+                assert!(!reading.is_gone());
+                std::fs::remove_file(dir.join("logs").join("data").join("logs0.parquet")).unwrap();
+                drop(all);
+                // The making is run until it has ended, which the failure does.
+                let failed = loop {
+                    if let std::task::Poll::Ready(made) = futures::poll!(planned.as_mut()) {
+                        break made.map(|_| ()).expect_err("a plan made of rows that could not be read");
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let (gone, waiting) = (reading.is_gone(), room.free_and_waiting().1);
+                assert!(failed.to_string().contains("logs0.parquet"), "{failed}");
+                assert!(gone && waiting == 0, "the plan's reading gone: {gone}; {waiting} row groups of what was read for the plan wait for room, as its making ended with: {failed}");
+                // What read for it is ended when the thread comes to it, and gives back what it held.
+                drop(planned);
+                let began = std::time::Instant::now();
+                while room.held() > 0 || room.free_and_waiting() != (free, 0) {
+                    assert!(began.elapsed() < Duration::from_secs(30), "{} bytes of the room held, {:?} free and waiting", room.held(), room.free_and_waiting());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        }
+
+        /// A plan that is asked for is made as its question's would be,
+        /// and what is read to make it is let go of as a question's is:
+        /// by whoever began the work, the moment it lets go of the work
+        /// ([`crate::held::Leave`]), with nothing of the making run or
+        /// ended since. The row groups that waited are out of the line,
+        /// and none is given the room when it comes back.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn what_is_read_to_make_a_plan_that_was_asked_for_is_let_go_of_with_the_work() {
+            let dir = scratch("explained");
+            let engine = reader_of(&dir, Options { scans_memory_bytes: 1, ..Options::default() }, counts()).await;
+            let room = engine.scan_room.clone().expect("the scans' room");
+            let free = room.free_and_waiting().0;
+            let other: Arc<crate::parquet_io::RoomShare> = Arc::default();
+            let all = room.take_of(room.most(), &other, &other.reading()).await.unwrap();
+            let leave = Arc::<crate::held::Leave>::default();
+            let mut asked = Box::pin(crate::held::leaving(leave.clone(), engine.explained(COUNTED, None)));
+            let began = std::time::Instant::now();
+            while room.free_and_waiting().1 < 4 {
+                assert!(futures::poll!(asked.as_mut()).is_pending(), "a plan made with no room to read its rows in");
+                assert!(began.elapsed() < Duration::from_secs(30), "four row groups and more were to wait for room while the plan was made, and {} do", room.free_and_waiting().1);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            // The work is let go of, as the threads that take requests let go of it when an asker goes.
+            leave.gone();
+            assert_eq!(room.free_and_waiting().1, 0);
+            drop(all);
+            assert_eq!((room.held(), room.free_and_waiting()), (0, (free, 0)));
+            drop(asked);
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[tokio::test(start_paused = true)]

@@ -1101,11 +1101,30 @@ its rate allows: what that came to is under "What the turns do not do".
 ### A question that is gone
 
 A question that failed, ran out of time or whose asker went has no turn
-from the moment the reader lets go of it. The threads that take requests
-let go of a question whose asker went, and of one whose time is over
-where its own work has not said so: they are not the threads its work is
-on, and wait for none of those. Any other question is let go of with its
-rows, by its own work. From that moment:
+from the moment the reader lets go of it. Which moment that is:
+
+- **Its asker went.** The threads that take requests let go of it when
+  the connection says so. They are not the threads its work is on, and
+  wait for none of those.
+- **Its time is over.** Its own work says so and lets go of it. Where
+  that work has not said so a tenth of a second after the time, the
+  threads that take requests do.
+- **A tool's call at `/mcp`** is the same question, and its answer is
+  read inside the reader on the threads questions are answered on. When
+  its asker goes the threads that take requests take that reading back
+  and let go of it and of its question themselves. Where one of the
+  other threads is at that reading in the very moment, that thread lets
+  go of it as its turn ends.
+- **It failed while its plan was made.** A plan's making reads rows where
+  the question counts rows the indexes do not count, a count by a
+  column's values over a time that cuts through a file. If that reading
+  fails, what else was reading for the plan is let go of when the making
+  ends, which is before the reply waits for what the question held. A
+  plan asked for at `/api/v1/explain` is made the same way and let go of
+  the same ways.
+- **Any other question** is let go of with its rows, by its own work.
+
+From that moment:
 
 - Its row groups that wait for room are out of the line.
 - Its scans' reads that wait at a table's pace are given no time there:
@@ -1272,7 +1291,11 @@ than its rate allows. `scans_late_us`, on a reader whose scans' room is
 bounded, is how long after it fell due the timer of the room's line rang,
 summed over the times it rang: the turns that time alone brings wait that
 long for a thread, and it grows on the same reader. The runtime's timers
-are a millisecond coarse, which is in it.
+are a millisecond coarse, which is in it. It says nothing of a timer
+until that timer has rung: a reader whose threads are all taken shows
+the lateness only once one is free again, all of it at once. And a
+timer that was put off for a sooner one is not counted, however late it
+would have been: the sooner one is.
 `pace_wait_us` is the wait that was, with the timer's rounding to the
 millisecond in it; 1.0.1 counted the wait that was meant, so the two are
 not to be set beside each other.

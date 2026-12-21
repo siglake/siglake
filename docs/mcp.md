@@ -358,7 +358,10 @@ asked for. Nor `Mcp-Session-Id`, nor any `Mcp-Param-` header.
 
 **A call is ended by closing its connection**, or over HTTP/2 by
 resetting its stream: the question ends, and its place is free, within
-the time a question whose asker has gone is ended in. That holds while
+the time a question whose asker has gone is ended in. What still reads
+for it has no turn at the scans' room or at a table's rate from the
+moment the connection says so, wherever its answer was being read
+([running.md](running.md#a-question-that-is-gone)). That holds while
 the call waits to ask a busy reader again as well. `notifications/cancelled`
 is taken and does nothing, since nothing is kept by which one request
 could name another. The earlier revisions say that a connection that

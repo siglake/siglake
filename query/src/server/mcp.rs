@@ -1252,8 +1252,10 @@ type Answering = Pin<Box<dyn Future<Output = Response<Body>> + Send>>;
 /// ([`Endpoint::left_until`]), and they are then read or put together
 /// here, whole where the threads questions are answered on had not come
 /// to them. So no call waits for those threads for what asks nothing of
-/// them. The answering is let go of with the request, on whichever
-/// threads it is, as a question's work is.
+/// them. The answering is let go of with the request, as a question's
+/// work is, and here: one that is out on the threads questions are
+/// answered on is taken from them for that ([`Out`]), and does not wait
+/// for one of them to come to it.
 async fn carried(endpoint: &Endpoint, mut answering: Answering, course: Arc<Course>) -> Response<Body> {
     let mut due = course.due.subscribe();
     loop {
@@ -1282,6 +1284,8 @@ async fn carried(endpoint: &Endpoint, mut answering: Answering, course: Arc<Cour
             }
             ended.map(Some)
         }));
+        // Where this is let go of with the answering still there: see [`Out`].
+        let _out = Out { shared: shared.clone(), carrying: work.ending() };
         let ended_there = |ended: Result<Option<Response<Body>>, tokio::task::JoinError>| match ended {
             Ok(Some(response)) => response,
             Ok(None) => task_ended("its answering was taken from it"),
@@ -1336,6 +1340,52 @@ async fn carried(endpoint: &Endpoint, mut answering: Answering, course: Arc<Cour
             }
         };
         course.away.store(false, Relaxed);
+    }
+}
+
+/// An answering that is out on the threads questions are answered on, as
+/// the threads a request is taken on hold it meanwhile ([`carried`]). It
+/// is let go of here where the carrying is let go of with the answering
+/// still out, as it is when the request's asker has gone.
+///
+/// The task it was carried to is told to end, and ends at the end of its
+/// turn on a thread there, or when one of them next takes it: with every
+/// one of those threads at other work that is not soon, and until then
+/// the answering would hold what it held. That is the reply it reads,
+/// and with the reply the work of the question it answers
+/// ([`super::Parts`]): the question would be let go of only when a thread
+/// came, and what reads for it would have its turns at the scans' room
+/// and at a table's pace as if its asker waited
+/// ([`crate::parquet_io::Reading`]). So the answering is taken out of
+/// what the two sides share and let go of on this thread, as the work of
+/// a question asked at the reader's own address is.
+///
+/// The task is told to end first. Where a thread there has the
+/// answering in hand in this moment it is left to it: that thread finds
+/// the task told to end as its turn ends, and lets go of the answering
+/// then. Told after, the turn could end between the look here and the
+/// telling, and the answering wait for the next thread to come.
+///
+/// Nothing in an answering has to be let go of on those threads: it is
+/// let go of here already wherever the asker goes while it is at the
+/// door, and when its question's time is over it is taken back and
+/// carried on here.
+struct Out {
+    shared: Arc<Mutex<Option<Answering>>>,
+    carrying: super::Ending,
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.carrying.end();
+        let answering = match self.shared.try_lock() {
+            Ok(mut held) => held.take(),
+            // It panicked there: what is left of it is let go of as well.
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner().take(),
+            // In hand there.
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        drop(answering);
     }
 }
 
@@ -1439,7 +1489,7 @@ mod tests {
     use hyper::body::Body as _;
     use siglake::tokens::Tokens;
 
-    use super::super::tests::{endpoint, endpoint_of, every_thread_taken, get, over_the_wire, post, sent, served, under_way};
+    use super::super::tests::{a_question_that_reads_is_let_go_of_with_no_thread_to_end_it, endpoint, endpoint_of, every_thread_taken, get, over_the_wire, post, sent, served, under_way};
     use super::super::Limits as Readers;
     use super::*;
     use crate::Engine;
@@ -2943,6 +2993,19 @@ mod tests {
         drop(taken);
         until("the question is let go of", Duration::from_secs(10), || under_way(at, 0) && says(at, "siglake_query_mcp_answers_on_their_way 0"));
         questions.shutdown_timeout(Duration::from_secs(2));
+    }
+
+    /// A call's question that reads a table, with its answer being read
+    /// on the threads questions are answered on, and every one of those
+    /// taken: its asker goes. The threads that take requests let go of
+    /// the answering there and then, and of its question with it: the
+    /// question's row groups are out of the room's line and its scans'
+    /// reads have no turn at the table's pace before any thread is free
+    /// to end the task the answering was carried to ([`Out`]).
+    #[test]
+    fn what_a_calls_question_reads_is_let_go_of_when_its_asker_goes_while_questions_have_every_thread() {
+        let written = |query: &str| posted(&[], &call("query_sql", json!({"sql": query, "max_rows": 10000, "max_bytes": 1 << 20, "timeout_seconds": 300})).1).replace("connection: close\r\n", "");
+        a_question_that_reads_is_let_go_of_with_no_thread_to_end_it("call", "application/json", false, 0, Some(&written));
     }
 
     #[test]

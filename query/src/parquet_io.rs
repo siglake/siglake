@@ -730,7 +730,12 @@ impl RoomShare {
         *self.reading.lock().expect("reading") = reading.clone();
         // Looked at once the reading is in its place: whoever lets go of
         // the work in this moment finds this reading there, or has said
-        // so by now.
+        // so by now. The race this order closes is with the work let go
+        // of while a plan is made again ([`RoomShare::let_go`]), which
+        // says so and then looks for the reading. Looked at first and
+        // put in its place after, a letting go that came between the two
+        // would mark the reading before this one and say so too late for
+        // this look: the new plan's scans would have every turn.
         if self.left.load(SeqCst) {
             reading.let_go(None);
         }
@@ -742,7 +747,10 @@ impl RoomShare {
     /// a plan made for the question after this is of a reading that is
     /// gone.
     pub(crate) fn let_go(&self, room: Option<&Arc<ScanRoom>>) {
-        // Said before the reading is looked for, as above.
+        // Said before the reading is looked for: the other half of the
+        // order in [`RoomShare::plans_again`], and the same race. Looked
+        // for first and said after, a plan made again between the two
+        // would put its reading there unmarked and not find this said.
         self.left.store(true, SeqCst);
         self.reading().let_go(room);
     }

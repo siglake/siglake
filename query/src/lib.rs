@@ -1743,7 +1743,7 @@ impl Engine {
         // What the plan's steps hold is counted to the question.
         let task = Arc::new(frame.task_ctx().with_runtime(mine.env()));
         question.planned_again();
-        let plan = lanes::QUESTION.scope(question.clone(), plan_of(frame, true)).await.map_err(Unanswered::of)?;
+        let plan = self.made_for(question, lanes::QUESTION.scope(question.clone(), plan_of(frame, true))).await.map_err(Unanswered::of)?;
         // A question that became long while its plan was made, by what the
         // indexes read for it, keeps the plan it has.
         let Some(why) = self.lanes.class(question, lanes::Shape::of(&plan)) else { return Ok((plan, task)) };
@@ -1763,8 +1763,54 @@ impl Engine {
         // a plan between two makings of it, as they keep nothing of what
         // the indexes were asked. Both readings are the question's, at the
         // scans' room and at the store's pace, and are counted to it whole.
-        let plan = lanes::QUESTION.scope(question.clone(), plan_in(&mut state, &logical, true)).await.map_err(Unanswered::of)?;
+        let plan = self.made_for(question, lanes::QUESTION.scope(question.clone(), plan_in(&mut state, &logical, true))).await.map_err(Unanswered::of)?;
         Ok((plan, Arc::new(datafusion::execution::TaskContext::from(&state).with_runtime(mine.env()))))
+    }
+
+    /// The plan `making` makes for `question`, with the reading the plan
+    /// is of let go of where the making ends with no plan: where it
+    /// fails, and where it is itself let go of, as a question's is whose
+    /// time is over while its plan is made.
+    ///
+    /// A plan's making reads rows where a count is of rows the indexes
+    /// do not count ([`provider::LogsTable::count_by`]): by tasks of its
+    /// own, whose scans are the question's and of the plan's reading, so
+    /// their row groups wait for the scans' room and their reads at a
+    /// table's pace. The making ends those tasks when it ends, and to end
+    /// a task is to tell it to end when a thread next takes it. Until one
+    /// does, a row group of its would stand in the room's line, and a
+    /// read of its at the pace, as those of a question that still asks;
+    /// and the reply to a question that failed waits for exactly those
+    /// tasks ([`held::Mine::back`]), as a question begun again for a
+    /// table that moved on does ([`held::Mine::back_before_again`]). With
+    /// the reading let go of they have no turn from the moment the making
+    /// ends ([`parquet_io::Reading`]), and what each holds is given back
+    /// when its task is ended, as before. So where one of them fails: the
+    /// failure ends the making when the making next runs, the making's
+    /// end lets go of the reading, and the others have no turn from then
+    /// on. Until the making has run they read on as they did.
+    ///
+    /// A plan made after that is of a reading of its own
+    /// ([`parquet_io::RoomShare::plans_again`]), as the plan of a question
+    /// begun again is. What a plan's making asks of the files' footers
+    /// and indexes is of no reading, and is read to its end as it was.
+    async fn made_for<T, E>(&self, question: &lanes::Question, making: impl std::future::Future<Output = Result<T, E>>) -> Result<T, E> {
+        struct Making {
+            reading: Arc<parquet_io::Reading>,
+            room: Option<Arc<parquet_io::ScanRoom>>,
+            made: bool,
+        }
+        impl Drop for Making {
+            fn drop(&mut self) {
+                if !self.made {
+                    self.reading.let_go(self.room.as_ref());
+                }
+            }
+        }
+        let mut of = Making { reading: question.share().reading(), room: self.scan_room.clone(), made: false };
+        let plan = making.await?;
+        of.made = true;
+        Ok(plan)
     }
 
     /// The rows of `plan`, which is `question`'s: read on the long
@@ -1856,7 +1902,14 @@ impl Engine {
         // were made ([`parquet_io::RoomShare::plans`]): nothing of a question
         // planned at the same instant is in it, whoever asked that one.
         let question = self.lanes.plan_only();
-        let plan = parquet_io::PLANNED_FOR.scope(question.share().clone(), lanes::QUESTION.scope(question.clone(), plan_of(frame, false))).await.map_err(Unanswered::of)?;
+        // Rows are read to make it where it counts rows the indexes do
+        // not ([`Engine::made_for`]), and their row groups wait for the
+        // scans' room as a question's do: whoever began this work lets go
+        // of them with it, as of a question's ([`held::reads_for`]). What
+        // the work gives is the plan's words, and no row is read once it
+        // has them.
+        held::reads_for(question.share(), self.scan_room.as_ref());
+        let plan = parquet_io::PLANNED_FOR.scope(question.share().clone(), self.made_for(&question, lanes::QUESTION.scope(question.clone(), plan_of(frame, false)))).await.map_err(Unanswered::of)?;
         let [files, row_groups, rows, bytes, most] = question.planned();
         let mut text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         text.push_str(&format!("planned: {files} files, {row_groups} row groups, {rows} rows, {bytes} to {most} bytes\n"));
@@ -1921,7 +1974,11 @@ impl Engine {
         };
         // A question refused or failed, for whatever reason but its time:
         // the reading for it is let go of, and what it held is given back
-        // as its tasks end, which is not at once. Its asker is told once
+        // as its tasks end, which is not at once. Let go of with its rows
+        // ([`Engine::rows_of`]), or where the making of its plan ended
+        // ([`Engine::made_for`]): before this wait either way, so that
+        // none of those tasks is given room or a time at a pace while it
+        // is waited for. Its asker is told once
         // that is done, and no later than the question's own time: so that
         // what is asked the moment the reply arrives is not refused for
         // what this question held. One out of time is told so when its
