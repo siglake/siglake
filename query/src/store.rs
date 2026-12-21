@@ -50,9 +50,10 @@ pub struct Reads {
     /// The most askers that had reads waiting at one pace at once
     /// ([`Asking`]), those that say nothing being one.
     pub pace_questions_most: AtomicU64,
-    /// Reads sent before their question's turn, because as much as a pace
-    /// lets by had been given past them to questions that came to wait
-    /// later ([`PASSED`]).
+    /// Reads sent because as much as a pace lets by had been given past
+    /// their questions' first reads to questions that came to wait later
+    /// ([`PASSED`]): every read chosen so ([`Paced::turn`]), whether or
+    /// not its question had by then had least as well.
     pub pace_passed: AtomicU64,
     /// The runtime the questions are answered on, where the reader has
     /// said ([`crate::Engine::answers_on`]): what works for every
@@ -722,9 +723,13 @@ struct Paced {
     waiting: Vec<Asks>,
     /// Whether a task is giving them their times ([`Giving::turns`]).
     turning: bool,
-    /// The line's own count, in bytes: what the question last sent a read
-    /// had had before it, where that was more. A question that comes has
-    /// had no less ([`Paced::had`]).
+    /// The line's own count, in bytes: the most that a question had had
+    /// before a read of it was sent, however that read was chosen
+    /// ([`Paced::counts`]); and where one more was kept than may be, the
+    /// least of what was kept, which is what a question had had with a
+    /// read ([`Paced::leaves`]). It only rises. A question that comes for
+    /// the first time has had this, and one that comes back no less
+    /// ([`Paced::had`]).
     own: u64,
     /// The questions that are not waiting and had more than the line's
     /// own when they left, with what each had ([`Paced::leaves`]).
@@ -744,8 +749,13 @@ struct Asks {
     had: u64,
     /// [`Paced::came`] when it came to wait,
     came: u64,
-    /// and when the first of `reads` came to be the first: when the
-    /// question came, and at each read of it sent since.
+    /// and when the count of what is given past the first of `reads`
+    /// began: when the question came, and at each read of it sent since.
+    /// That is when the read came to be the first, but for one that is
+    /// the first because no one waits for those before it any longer,
+    /// which has theirs ([`Paced::turn`]). It tells which questions
+    /// came to wait later than that and no more: two counts begun with
+    /// no question come between them have the same.
     first_since: u64,
     /// What has been given since then to questions that came later.
     passed: u64,
@@ -779,12 +789,31 @@ impl Paced {
 
     /// What the question `whose` has had as a read of it comes, to wait or
     /// to be sent as it comes: what it had when it left the line, where
-    /// that is kept, and otherwise the line's own. So a question that
-    /// comes for the first time is counted as the one that has had least
-    /// of those that wait, and not as one that has had nothing, which
-    /// every other would wait for until it had had all that they have;
-    /// and one that left and comes back has had what it had
-    /// ([`Paced::leaves`]).
+    /// that is kept ([`Paced::leaves`]), and otherwise the line's own.
+    ///
+    /// So a question that comes for the first time is not counted as one
+    /// that has had nothing, which every other would wait for until it
+    /// had had all that they have. It is counted as having had the most
+    /// that a question had had before a read of it was sent
+    /// ([`Paced::counts`]). While each read sent is the first of the
+    /// question that has had least, or is sent as it comes, that is no
+    /// more than any question that waits has had: none of them is sent a
+    /// read before the one that comes for having had less, and where
+    /// each of them has had more it is the next.
+    ///
+    /// Two things put it behind questions that wait. A read sent for
+    /// having been passed ([`Paced::turn`]) is counted as any is, and
+    /// the line's own comes to what that read's question had had before
+    /// it, which may be more than others that wait have had. The one
+    /// that comes is counted as having had that, and is sent no read
+    /// until each of those has had as much: for each of them no more
+    /// than the read of the passed question that was sent before that
+    /// one. At a megabyte a second that is two seconds, where that read
+    /// was of three megabytes and the question that waits had been sent
+    /// the megabyte that may be given past a read. And where the line's
+    /// own was raised to the least of what was kept, for one kept more
+    /// than may be ([`Paced::leaves`]), a question that waits with less
+    /// than that is sent what brings it there before one that comes.
     fn had(&mut self, whose: usize) -> u64 {
         match self.left.iter().position(|(of, _)| *of == whose) {
             Some(kept) => self.left.swap_remove(kept).1,
@@ -793,10 +822,13 @@ impl Paced {
     }
 
     /// A read of `bytes` is given its time, of a question that had had
-    /// `had`. The line's own count comes to `had` where it was less, and
-    /// what is kept of a question that left is dropped where it is no
-    /// more than that: the question would come back with the line's own
-    /// in any case. What the question has had with this read.
+    /// `had`, however it was chosen: as the first of the question that
+    /// had had least, as it came, or for having been passed
+    /// ([`Paced::turn`]). The line's own count comes to `had` where it
+    /// was less, and what is kept of a question that left is dropped
+    /// where it is no more than that: the question would come back with
+    /// the line's own in any case. What the question has had with this
+    /// read.
     fn counts(&mut self, had: u64, bytes: u64) -> u64 {
         if had > self.own {
             self.own = had;
@@ -812,8 +844,10 @@ impl Paced {
     /// each time as the one that has had least, in front of those that
     /// waited while it was sent what it has had: so a question gains
     /// nothing by leaving the line and coming back. What it had is more
-    /// than the line's own by no more than its last read, and is dropped
-    /// when the line's own comes to it ([`Paced::counts`]).
+    /// than the line's own by no more than its last read, however that
+    /// was chosen: one sent for having been passed brings the line's own
+    /// to what its question had had as any does ([`Paced::counts`]). It
+    /// is dropped when the line's own comes to it.
     ///
     /// What is kept is so bounded: of the questions that wait, which are
     /// no more than are under way, and of no more than [`KEPT`] that do
@@ -821,6 +855,9 @@ impl Paced {
     /// kept, which drops it. No question gains by that either: one that
     /// is dropped comes back with no less than it had, and one that
     /// comes for the first time with more than it would have come with.
+    /// A question that waits with less than that is then sent what
+    /// brings it there before one that comes for the first time
+    /// ([`Paced::had`]), and nothing else is changed for those that wait.
     fn leaves(&mut self, whose: usize, had: u64) {
         if had <= self.own {
             return;
@@ -875,25 +912,59 @@ impl Paced {
     /// as they came. So what is given past a question's first read to
     /// questions that came to wait after it was the first is counted, and
     /// when that is what the pace sends in [`PASSED`], the read is the
-    /// next, the one so passed longest first, whatever its question has
-    /// had ([`Reads::pace_passed`]). The questions that waited already
-    /// when it came to be the first are not in that count: each of them
-    /// is sent its reads before it only while it has had no more. And
-    /// the count begins again with the question's next read.
+    /// next, whatever its question has had ([`Reads::pace_passed`]). The
+    /// questions that waited already when it came to be the first are
+    /// not in that count: each of them is sent its reads before it only
+    /// while it has had no more. And the count begins again when a read
+    /// of the question is sent.
+    ///
+    /// It does not begin again where the question's first read is
+    /// passed as one no one waits for: what was given past that one
+    /// stays with the question, and the read behind it may be sent for
+    /// having been passed when less than the pace sends in [`PASSED`]
+    /// has been given past itself. Begun again there, the count would
+    /// not come to that for a question whose first reads are let go of
+    /// one after another, and a read of it that is waited for would
+    /// wait up to as much longer for every one dropped: a read sent
+    /// early is the safe side of the two.
+    ///
+    /// Of reads so passed at once the next is the one whose count began
+    /// when the fewest questions had come to wait
+    /// ([`Asks::first_since`]): the one passed longest, as far as that
+    /// tells. Two whose counts began with no question come to wait
+    /// between them it does not tell apart, and of those the one whose
+    /// question came to wait first is the next. That may be a question
+    /// that was sent a read after the other's had come to be the first.
+    ///
+    /// A read sent for having been passed is counted as any is
+    /// ([`Paced::counts`]): to its question, and the line's own comes to
+    /// what the question had had before it. It may be the read of the
+    /// question that has had least. Where its question has had more
+    /// than others that wait, a question that comes for the first time
+    /// after it is counted as having had that much, and waits for each
+    /// of those to have had it, with none of that counted as given past
+    /// its own read ([`Paced::had`] says how much that is). Were the
+    /// line's own left where it was, a question whose reads are sent so
+    /// one after another would get ahead of it by all of them, and the
+    /// next question to come would be sent as much before that one's
+    /// next read.
     ///
     /// So a read that has come to be its question's first is sent when
     /// no more than this has been given before it: to each question that
     /// waited then, what brings it to what the read's question has had,
     /// and a read more; to those that came to wait later, what the pace
     /// sends in [`PASSED`], and the read that came to that; and a read
-    /// of each question whose first has been passed for longer. A
-    /// question is ahead of one that waits by no more than its own last
-    /// read, where that was sent in its turn, and the questions that
-    /// wait at once are no more than are under way.
+    /// of each question whose first has been passed for as long or
+    /// longer. A question is ahead of one that waits by no more than its
+    /// own last read, where that was the first of the question that had
+    /// had least, and the questions that wait at once are no more than
+    /// are under way.
     ///
     /// A read whose asker has stopped waiting is passed, and so is one of
     /// a reading that was let go of, whether or not what waits for it has
-    /// been ended. Neither is counted to its question.
+    /// been ended. Neither is counted to its question. A question whose
+    /// reads that waited were all passed so has left the line, and what
+    /// it had is kept as of any that leaves ([`Paced::leaves`]).
     fn turn(&mut self, reads: &Reads) -> Option<(u64, tokio::sync::oneshot::Sender<tokio::time::Instant>)> {
         let mut nth = 0;
         while nth < self.waiting.len() {
@@ -1768,6 +1839,139 @@ mod tests {
         drop(small);
     }
 
+    /// A megabyte a second. One question is sent two seconds of the pace
+    /// in one read and two reads of it wait, of ten kilobytes each; then
+    /// another comes to wait with four hundred reads of ten kilobytes,
+    /// and no one waits for the first of the two any longer.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_given_past_a_read_that_no_one_waits_for_stays_with_its_question() {
+        let ms = Duration::from_millis;
+        let reads = Arc::new(Reads::default());
+        let pace = Pace::new(1 << 20, 0, reads.clone());
+        let began = tokio::time::Instant::now();
+        assert_eq!(pace.turn(2 << 20, 1).await, Duration::ZERO);
+        let (let_go, behind) = (sent_at(&pace, began, 10 << 10, 1), sent_at(&pace, began, 10 << 10, 1));
+        tokio::time::sleep(ms(10)).await;
+        let small: Vec<_> = (0..400).map(|_| sent_at(&pace, began, 10 << 10, 2)).collect();
+        // The other came to wait after the first of the two was its
+        // question's first, and is sent 93 of its reads past it: nine
+        // tenths of what may be. Then no one waits for that one.
+        tokio::time::sleep(ms(2890)).await;
+        let_go.abort();
+        // What was given past it stays with its question: the read
+        // behind it is sent for having been passed when the other has
+        // been sent ten reads more, 103 in all, at 3,006 ms, with a
+        // tenth of what may be given past itself. Counted from when it
+        // came to be the first, nothing would be given past it, the
+        // other having waited already: it would be sent when the other
+        // had had the two megabytes that its own question has, 205
+        // reads, at 4,002 ms.
+        let sent = behind.await.unwrap();
+        assert!(sent >= ms(3003) && sent <= ms(3009), "{sent:?}");
+        assert_eq!(reads.pace_passed.load(Relaxed), 1);
+        drop(small);
+    }
+
+    /// A megabyte a second, three seconds of which one question is sent
+    /// as it comes. Another comes to wait with a read of two seconds and
+    /// one of ten kilobytes; then the one that was sent the three
+    /// seconds, with ten kilobytes; then a third with ten. When the
+    /// read of two seconds has been sent, a fourth comes with one read
+    /// of more than the pace sends in a second.
+    #[tokio::test(start_paused = true)]
+    async fn of_reads_passed_at_once_the_one_that_was_passed_longer_is_sent_first() {
+        let ms = Duration::from_millis;
+        let reads = Arc::new(Reads::default());
+        let pace = Pace::new(1 << 20, 0, reads.clone());
+        let began = tokio::time::Instant::now();
+        assert_eq!(pace.turn(3 << 20, 2).await, Duration::ZERO);
+        let (large, one) = (sent_at(&pace, began, 2 << 20, 1), sent_at(&pace, began, 10 << 10, 1));
+        let other = sent_at(&pace, began, 10 << 10, 2);
+        let third = sent_at(&pace, began, 10 << 10, 3);
+        tokio::time::sleep(ms(3500)).await;
+        // The third's read and then the large one have been sent, of
+        // two questions that had had nothing the smaller read first. So
+        // the one came to be its question's first when three questions
+        // had come to wait, and the other has been its question's first
+        // since two had.
+        assert!(third.is_finished() && large.is_finished() && !one.is_finished() && !other.is_finished());
+        let fourth = sent_at(&pace, began, 1100 << 10, 4);
+        // The fourth has had nothing: its read is sent behind the large
+        // one, at 5,010 ms. It is given past both small reads and is
+        // more than may be, so both are passed at once. The other was
+        // passed longer and is the next, at 6,084 ms, though its
+        // question is the later of the two in the line and has had the
+        // more; and then the one, at 6,094.
+        let (fourth, other, one) = (fourth.await.unwrap(), other.await.unwrap(), one.await.unwrap());
+        assert!(fourth >= ms(5007) && fourth <= ms(5013), "{fourth:?}");
+        assert!(other >= ms(6081) && other <= ms(6087) && one >= ms(6091) && one <= ms(6097), "{other:?} {one:?}");
+        assert_eq!(reads.pace_passed.load(Relaxed), 2);
+    }
+
+    /// A megabyte a second, one second of which one question is sent as
+    /// it comes. Another comes to wait with a read of two seconds and
+    /// one of ten kilobytes, and then the one that was sent the second,
+    /// with ten kilobytes. When the read of two seconds has been sent, a
+    /// third comes with one read of more than the pace sends in a
+    /// second.
+    #[tokio::test(start_paused = true)]
+    async fn of_reads_passed_at_once_with_no_question_come_between_them_the_one_whose_question_came_to_wait_first_is_sent_first() {
+        let ms = Duration::from_millis;
+        let reads = Arc::new(Reads::default());
+        let pace = Pace::new(1 << 20, 0, reads.clone());
+        let began = tokio::time::Instant::now();
+        assert_eq!(pace.turn(1 << 20, 2).await, Duration::ZERO);
+        let (large, one) = (sent_at(&pace, began, 2 << 20, 1), sent_at(&pace, began, 10 << 10, 1));
+        let other = sent_at(&pace, began, 10 << 10, 2);
+        tokio::time::sleep(ms(1500)).await;
+        // The large read has been sent, of the question that had had
+        // nothing. The one came to be its question's first then, when
+        // two questions had come to wait, and the other has been its
+        // question's first since the second of them came.
+        assert!(large.is_finished() && !one.is_finished() && !other.is_finished());
+        let third = sent_at(&pace, began, 1100 << 10, 3);
+        // The third has had nothing: its read is sent behind the large
+        // one, at 3,000 ms, and both small reads are passed by it at
+        // once. No question came to wait between the two, and the line
+        // does not tell that the other has been its question's first
+        // for a second longer: the one is the next, at 4,075 ms, its
+        // question having come to wait first, though that has had two
+        // megabytes and the other's one; and then the other, at 4,084.
+        let (third, one, other) = (third.await.unwrap(), one.await.unwrap(), other.await.unwrap());
+        assert!(third >= ms(2997) && third <= ms(3003), "{third:?}");
+        assert!(one >= ms(4072) && one <= ms(4078) && other >= ms(4081) && other <= ms(4087), "{one:?} {other:?}");
+        assert_eq!(reads.pace_passed.load(Relaxed), 2);
+    }
+
+    /// A megabyte a second. One question is sent a tenth of a second of
+    /// the pace; another's twenty reads of ten kilobytes wait behind
+    /// that read, and one more of the first, which no one waits for when
+    /// its turn comes. The first comes back with another.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_whose_reads_that_waited_were_all_let_go_of_comes_back_with_what_it_had() {
+        let ms = Duration::from_millis;
+        let pace = Pace::new(1 << 20, 0, Arc::default());
+        let began = tokio::time::Instant::now();
+        assert_eq!(pace.turn(100 << 10, 1).await, Duration::ZERO);
+        let small: Vec<_> = (0..20).map(|_| sent_at(&pace, began, 10 << 10, 2)).collect();
+        let let_go = sent_at(&pace, began, 100 << 10, 1);
+        tokio::time::sleep(ms(20)).await;
+        let_go.abort();
+        tokio::time::sleep(ms(80)).await;
+        // The first question has left the line with the read no one
+        // waited for, and what it had is kept as of one sent its last.
+        let kept = pace.line.lock().unwrap().left.clone();
+        // It has had 100 KiB and the other 10: its read is sent when the
+        // other has had as much and one read more, the smaller of two
+        // that have had the same, at 205 ms. Had what it had gone with
+        // the read, it would come back as one that has had least, and
+        // be sent behind one of the other's, at 107 ms.
+        let back = sent_at(&pace, began, 100 << 10, 1).await.unwrap();
+        assert!(back >= ms(202) && back <= ms(208), "{back:?}");
+        assert_eq!(kept, [(1, 100 << 10)]);
+        drop(small);
+    }
+
     /// A megabyte a second. One question has been sent a tenth of a
     /// second of the pace and asks for six more at once; another asks for
     /// five reads of a kilobyte, one of four tenths of a second, and a
@@ -1899,12 +2103,14 @@ mod tests {
         let first = asked(1 << 10, 1);
         tokio::time::sleep(ms(60)).await;
         // The line's time is past and no task has come. Another
-        // question's read comes, and waits behind the one that waits.
+        // question's read comes and waits too: its question has had
+        // nothing, where the other's has had the 49 ms.
         let second = asked(1 << 10, 2);
         tokio::time::sleep(ms(30)).await;
         // The task comes, 41 ms late, which the burst makes up for: the
-        // two are given the times they would have had, 49 and 50 ms,
-        // which for the second is before it came.
+        // two are given the times that would have been theirs, the
+        // second's 49 ms, as the read of the one that has had least, and
+        // the first's 50, each of which is before the second came.
         assert_eq!(pace.line.lock().unwrap().gives(tokio::time::Instant::now(), &pace), None);
         // Each waited from when it came until then: 90 ms and 30. The
         // second is not one that was sent as it came.
@@ -2087,6 +2293,32 @@ mod tests {
         // The pace was told whose each was: three askers' reads waited at
         // it at once, where reads that say nothing are one asker's.
         assert_eq!(reads.pace_questions_most.load(Relaxed), 3);
+    }
+
+    /// A table's pace keeps what a question had by the question's number
+    /// ([`crate::lanes::Question::number`]), which is what a read tells
+    /// it, and not by where the question is: another is often begun
+    /// there when it has ended, and would come to wait with what it had.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_tells_the_pace_its_questions_number() {
+        let (inner, key) = (InMemory::new(), Path::from("a"));
+        inner.put(&key, PutPayload::from(vec![7u8; 300 << 10])).await.unwrap();
+        let reads = Arc::new(Reads::default());
+        let counted: Arc<dyn ObjectStore> = Arc::new(Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 20), 0));
+        let question = crate::lanes::Lanes::none().question();
+        let asking = Asking::new(counted.clone(), question.clone());
+        // A read of the question is sent as it comes: what the question
+        // has had is kept under its number.
+        assert_eq!(asking.get_range(&key, 0..200 << 10).await.unwrap().len(), 200 << 10);
+        let pace = reads.paces.lock().unwrap().iter().find_map(std::sync::Weak::upgrade).expect("the pace");
+        assert_eq!(pace.line.lock().unwrap().left, [(question.number(), 200 << 10)]);
+        // And one that names no question, when the pace has come to
+        // it, under 0, which is no question's number.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(counted.get_range(&key, 0..300 << 10).await.unwrap().len(), 300 << 10);
+        let mut left = pace.line.lock().unwrap().left.clone();
+        left.sort();
+        assert_eq!(left, [(0, 300 << 10), (question.number(), 200 << 10)]);
     }
 
     #[tokio::test]

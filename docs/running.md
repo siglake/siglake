@@ -1220,7 +1220,7 @@ For `siglake query`:
 | `--long-wait-ms` | 2000 | How long a long question waits for a place before it is told to come back. While it waits it holds none of the places of `--max-questions` and none of its workspace's. |
 | `--long-partitions` | 0: as any question (`--threads`) | Partitions a long question is planned for. Its plan is made a second time for them. |
 | `--long-scan-partitions` | 0: as any question's (`--scan-partitions`) | Streams a long question's scan reads its row groups in. |
-| `--long-threads`, `--long-nice` | 0: the reader's threads | Threads of their own that long questions' rows are read on, and their niceness. With 16 of them a service's latest spans beside two and four searches of their table took 257 and 256 ms against 494 and 631 ([what was measured](#what-was-measured)). Not measured under a mix, and no wall between long questions and the others: see [holding long questions apart](#holding-long-questions-apart). |
+| `--long-threads`, `--long-nice` | 0: the reader's threads | Threads of their own that long questions' rows are read on, and their niceness. With 16 of them, on a reader that keeps nothing of the data it reads (`--keep-no-data`) and with the one asker on the reader's machine, a service's latest spans beside two and four searches of their table took 257 and 256 ms at the median against 494 and 631 ([what was measured](#what-was-measured)). Not measured under a mix, and no wall between long questions and the others: see [holding long questions apart](#holding-long-questions-apart). |
 | `--questions-memory-mib` | half of the reader's memory beside what it keeps | What all questions under way may hold together (507 past it): unless told, half of what the machine's memory, or the limit of the container the reader runs in, leaves beside what the reader keeps between questions (the three caches: 2,968 MiB of 8 GiB). The sets of rows a file's index puts together for a question are counted in it. 0 is no most, and a question that needs more than the machine has then ends the reader: with none on a reader of 61 GiB, two questions that count distinct texts over ten billion rows held 23 to 28 GiB after four seconds. |
 | `--scans-memory-mib` | a quarter of the reader's memory beside what it keeps | What the scans of all questions may hold of the row groups they are reading (1,484 MiB of 8 GiB). A row group for which there is no room waits, and those that wait take turns by question ([long questions beside short ones](#long-questions-beside-short-ones)). 0 is no most: 48 askers of questions that read every row then end a reader of 8 GiB. |
 | `--memory-high-mib` | four fifths of the reader's memory | The memory the reader holds past which no row group is started while another is being read. 0: no such mark. |
@@ -1303,25 +1303,55 @@ small reads does not wait, before each of its own, for a read of every
 other question that waits, which with a read of each question in turn it
 would: a search's reads are tens of megabytes each.
 
-A question that comes to wait for the first time is counted as the one
-that has had least of those that wait, and not as one that has had
-nothing, which every other would wait for until it had had all that they
-have. What a question has had is kept while none of its reads waits, and
-it comes back with that: a question gains nothing by leaving the line
-and coming back. It is kept of no more than 64 such questions. With one
-more, those that have had least of them are forgotten, and come back
-with no less than they had. A question's own reads go in the order they
-came, and the first is sent in its question's turn whatever its size: a
-question that sends one large read after many small ones waits no longer
-for it than for a small one, and waits after it, for its next, until
-each other question that waits has had as much.
+A question that comes to wait for the first time is not counted as one
+that has had nothing, which every other would wait for until it had had
+all that they have. It is counted as having had the most that a question
+had had before a read of it was sent. While each read sent is the first
+of the question that has had least, that is no more than any question
+that waits has had, so none of them is sent a read before it for having
+had less, and where each of them has had more it is the next. What a
+question has had is kept while none of its reads waits, for as long as
+it is more than that count, and the question comes back with it: a
+question gains nothing by leaving the line and coming back. It is kept
+of no more than 64 such questions. With one more, those that have had
+least of them are forgotten and come back with no less than they had,
+and a question that comes for the first time is from then on counted as
+having had what they had: one that waits with less is sent what brings
+it there first. A question's own reads go in the order they came, and
+the first is sent in its question's turn whatever its size: a question
+that sends one large read after many small ones waits no longer for it
+than for a small one, and waits after it, for its next, until each other
+question that waits has had as much.
 
 Questions that come to wait one after another, each having had little,
 do not keep a question that has had more waiting for as long as they
 come. What is given past a question's first read to questions that came
 to wait after it was the first is counted, and when that is what the
 pace sends in a second the read is the next, whatever its question has
-had. `pace_passed` at `/stats` counts the reads sent so.
+had. Of two so passed at once the next is the one passed for longer,
+which the line tells by the questions that had come to wait when each
+began to be counted: where none came between the two, it is the one
+whose question came to wait first. `pace_passed` at `/stats` counts the
+reads sent so, whether or not their questions had by then had least as
+well.
+
+The count begins again when a read of the question is sent. It does not
+where the question's first read is one that no one waits for any longer,
+and is dropped: what was given past that read stays with the question,
+and the read behind it may be sent for having been passed when less than
+a second's bytes have been given past itself.
+
+A read sent for having been passed is counted as any other is, and a
+question that comes for the first time after it is counted as having had
+what that read's question had had before it. Where that is more than a
+question that waits has had, the one that comes is sent no read until
+that one has had as much, which is no more than the read of the passed
+question that was sent before, for each such question. By that rule, at
+a megabyte a second: a question is sent three megabytes in one read, a
+second comes and is sent the megabyte that may be given past the first's
+next read, and that read is sent. A third that comes then is counted as
+having had three megabytes, and waits two seconds for the second to have
+had as much.
 
 A read that comes while others wait is behind the reads that have their
 times already, which are no further ahead than five milliseconds and the
@@ -1330,12 +1360,12 @@ this is sent before it: to each question that waited already, what
 brings that question to what the read's own has had, and a read more; to
 the questions that came to wait later, what the pace sends in a second,
 and the read that crosses that; and a read of each question whose first
-read has been passed for longer. It waits for those bytes at the rate,
-and for the task that gives the waiting reads their times to be run.
-Where that task is run on time the bytes asked of the store in a second
-are the same. On a reader whose threads are all busy it is run late, and
-the reader asks less of the store than its rate allows: what that came
-to is under "What the turns do not do".
+read has been passed for as long or longer. It waits for those bytes at
+the rate, and for the task that gives the waiting reads their times to
+be run. Where that task is run on time the bytes asked of the store in a
+second are the same. On a reader whose threads are all busy it is run
+late, and the reader asks less of the store than its rate allows: what
+that came to is under "What the turns do not do".
 
 ### A question that is gone
 
@@ -1555,9 +1585,9 @@ much of the room no row group has been given; `_waited_row_groups` and
 `pace_late_us` how long a pace stood unused with reads waiting at it
 because the reader's threads were too busy to give them their times: a
 reader where that grows is short of processors, and reads less of the store
-than its rate allows. `pace_passed` counts the reads that were sent because
-a second's bytes had been given past them to questions that came to wait
-later, and not because their questions had had least
+than its rate allows. `pace_passed` counts the reads that were sent when
+a second's bytes had been given past their questions' first reads to
+questions that came to wait later, whatever their questions had had
 ([a table's pace](#a-tables-pace)): it grows where short questions of a
 table keep coming beside a question that reads much of it.
 `scans_late_us`, on a reader whose scans' room is
@@ -1673,7 +1703,9 @@ What this does not do:
   ([what was measured](#what-was-measured)): a service's latest spans
   beside two and four searches of their table took 257 and 256 ms at the
   median with `--long-threads 16`, against 494 and 631 ms on the
-  reader's threads alone and 120 to 126 ms with nothing beside them.
+  reader's threads alone and 120 to 126 ms with nothing beside them,
+  asked one at a time from the reader's machine of a reader that keeps
+  nothing of the data it reads (`--keep-no-data`).
   Nothing else that is said above was measured with them.
 
 At `/metrics`, `siglake_query_long_questions`, labelled by what made each long, counts the questions that were;

@@ -471,8 +471,18 @@
   of it, in bytes: the first read of the question that has had least is
   the next, so a question of a few small reads does not wait for a read
   of tens of megabytes of every other question before each of its own.
-  A question that has had much is not kept waiting by those that come
-  after it for longer than a second's bytes of the rate. One task sends
+  A question that has had much is not kept waiting for as long as others
+  come after it: once a read is the first of its own, the questions that
+  come to wait later are sent no more before it than a second's bytes of
+  the rate and the read that crosses that; then it is the next, behind a
+  read of each question passed for as long or longer. A read sent so is
+  counted as any other, so a question that comes for the first time
+  after it is counted as having had what that read's question had had
+  before it, and waits until each question that waits with less has had
+  as much: for each no more than the read of the passed question that
+  was sent before. And what was given past a read that no one waits for
+  any longer stays with its question: the read behind it may be sent
+  with less than a second's bytes given past itself. One task sends
   them: on a reader whose threads are all busy it runs late, and
   the reader then asks less of the store than its rate allows. A
   question that is gone has no turn from the moment the reader lets go of
@@ -525,8 +535,9 @@
   `pace_late_us` is how long a table's rate stood unused with reads
   waiting for it because the reader's threads were too busy to send them,
   and `scans_late_us` how late the timer of the scans' room rang for the
-  same reason. `pace_passed` counts the reads sent because a second's
-  bytes of the rate had gone past them to questions that came later.
+  same reason. `pace_passed` counts the reads sent when a second's bytes
+  of the rate had gone past their questions' first reads to questions
+  that came later, whatever their questions had had.
   `pace_wait_us` now counts the wait that was and not the wait that was
   meant, so it has the timer's rounding to the millisecond in it: its
   figures are not to be set beside 1.0.1's.
