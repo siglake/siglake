@@ -1077,7 +1077,10 @@ What the rules come to:
   passes, for half a second more at the most.
 
 A turn that time alone brings is taken when it falls due, whether or not
-anything else asks for room or gives some back then.
+anything else asks for room or gives some back then. It is brought by a
+timer on the threads the questions are answered on: with every one of
+those at other work it rings when one is free, and `scans_late_us` at
+`/stats` counts how late.
 
 ### A table's pace
 
@@ -1098,14 +1101,31 @@ its rate allows: what that came to is under "What the turns do not do".
 ### A question that is gone
 
 A question that failed, ran out of time or whose asker went has no turn
-from the moment the reader lets go of its rows. Its row groups that wait
-for room are taken out of the line, and its scans' reads that wait at a
-pace are passed when their turn comes and are not sent. Neither waits for
-the reader's threads to end what read for the question, which on threads
-that are all at other work comes late, on the long questions' own
-(`--long-threads`) above all. What the question holds of the room
-already, and the reads it has out at the store, come back when those
-threads have ended them, as before.
+from the moment the reader lets go of it. The threads that take requests
+let go of a question whose asker went, and of one whose time is over
+where its own work has not said so: they are not the threads its work is
+on, and wait for none of those. Any other question is let go of with its
+rows, by its own work. From that moment:
+
+- Its row groups that wait for room are out of the line.
+- Its scans' reads that wait at a table's pace are given no time there:
+  each is passed when its turn comes. A read of its scans that comes to
+  the pace after that is turned away. Neither is sent, and neither is
+  counted among the reader's requests.
+- A read of its scans that had its time at the pace before that moment
+  is sent, if what waits for it is still run when the time comes. It
+  takes a place among the reads that are out at the store at once
+  (`--gets-at-once`), as any read does.
+- A reader with no pace (`--store-mib-per-s 0`) turns no read away: what
+  still runs of the question asks the store as before, until it is
+  ended. Its row groups are out of the line all the same, and none of
+  them is given room.
+
+None of this waits for the reader's threads to end what read for the
+question, which on threads that are all at other work comes late, on the
+long questions' own (`--long-threads`) above all. What the question holds
+of the room already, and the reads it has out at the store, come back
+when those threads have ended them, as before.
 
 The lookups a plan's making begins in the files' indexes and footers are
 not ended with their question. Each is a task of its own: it reads on,
@@ -1230,6 +1250,15 @@ What the turns cost, on the same machines:
   does.
 - Past the memory mark (`--memory-high-mib`) row groups go on one at a
   time in the order they came, whoever asked.
+- A question that is gone gives up its turns and not what it has
+  ([a question that is gone](#a-question-that-is-gone)). Until a thread
+  has ended its work, the row group it was reading keeps its room and
+  its reads that are out at the store keep their places among those
+  (`--gets-at-once`). A long question keeps its place among the long ones
+  (`--long-questions`). A footer it was reading is waited for by every
+  other question that needs that footer. And past the memory mark, where
+  row groups go on one at a time, the one whose turn it is may be its
+  own, with the others behind it.
 
 At `/metrics`, `siglake_query_scans_waiting_row_groups` is how many row
 groups wait for room now and `siglake_query_scans_memory_free_bytes` how
@@ -1239,7 +1268,11 @@ much of the room no row group has been given; `_waited_row_groups` and
 `pace_late_us` how long a pace stood unused with reads waiting at it
 because the reader's threads were too busy to give them their times: a
 reader where that grows is short of processors, and reads less of the store
-than its rate allows.
+than its rate allows. `scans_late_us`, on a reader whose scans' room is
+bounded, is how long after it fell due the timer of the room's line rang,
+summed over the times it rang: the turns that time alone brings wait that
+long for a thread, and it grows on the same reader. The runtime's timers
+are a millisecond coarse, which is in it.
 `pace_wait_us` is the wait that was, with the timer's rounding to the
 millisecond in it; 1.0.1 counted the wait that was meant, so the two are
 not to be set beside each other.
@@ -1330,10 +1363,12 @@ What this does not do:
   question's plan is made on the reader's threads, a connection to the
   store that a long question opened is driven by those threads for
   whoever uses it next, and what a long question holds of the scans' room
-  and of memory comes back when one of those threads lets go of it. What
-  it only waits for does not: its row groups in the room's line and its
-  scans' reads at a pace have no turn from the moment it is gone
-  ([a question that is gone](#a-question-that-is-gone)). So
+  and of memory comes back when one of those threads lets go of it. Two
+  things it waits for do not wait for them: its row groups in the room's
+  line and its scans' reads in a pace's line have no turn from the moment
+  it is gone ([a question that is gone](#a-question-that-is-gone)). What
+  else it waits for or holds does, as is said under
+  [what the turns do not do](#what-the-turns-do-not-do). So
   the reply to a long question that failed, which waits as any failed
   question's does for what the question holds and for the steps of its
   plan, waits there for a long thread to let them go: with every long

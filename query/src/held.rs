@@ -1200,9 +1200,18 @@ pub(crate) fn room_of(table: &Arc<dyn MemoryPool>) -> Arc<dyn MemoryPool> {
 /// began the work: so that the question is let go of the moment the work
 /// is, as when its asker goes away, and not when the task it is on next
 /// comes to a thread to be ended.
+///
+/// And what the question reads of its tables with it: the reading of its
+/// plan is let go of in that moment too ([`crate::parquet_io::Reading`]),
+/// so that its row groups have no turn at the scans' room and its scans'
+/// reads none at a table's pace while the task waits for a thread.
 #[derive(Debug, Default)]
 pub(crate) struct Leave {
     question: std::sync::Mutex<std::sync::Weak<Own>>,
+    /// What the question reads its tables by ([`reads_for`]): its share of
+    /// the scans' room, which knows the reading of its plan, and the room
+    /// where there is one.
+    reads: std::sync::Mutex<(std::sync::Weak<crate::parquet_io::RoomShare>, Option<std::sync::Weak<crate::parquet_io::ScanRoom>>)>,
     /// The work has been let go of.
     gone: std::sync::atomic::AtomicBool,
 }
@@ -1214,10 +1223,24 @@ impl Leave {
         // Said before the question is looked for: one that begins in this
         // moment has either put itself here by then, or finds this said.
         self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        // What it reads first: the room its row groups waited for is
+        // another question's to take before anything of this one fails.
+        let (share, room) = self.reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(share) = share.upgrade() {
+            share.let_go(room.and_then(|room| room.upgrade()).as_ref());
+        }
         let own = self.question.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade();
         if let Some(own) = own {
             own.let_go();
         }
+    }
+
+    /// The work reads its tables by `share` from here on, and its row
+    /// groups wait for `room`: whether the work has been let go of
+    /// already.
+    fn reads(&self, share: &Arc<crate::parquet_io::RoomShare>, room: Option<&Arc<crate::parquet_io::ScanRoom>>) -> bool {
+        *self.reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (Arc::downgrade(share), room.map(Arc::downgrade));
+        self.gone.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The work is for the question `own` is of from here on: whether the
@@ -1231,6 +1254,17 @@ impl Leave {
 /// `work`, whose question `leave` is told of when it has one ([`Mine::of`]).
 pub(crate) async fn leaving<T>(leave: Arc<Leave>, work: impl std::future::Future<Output = T>) -> T {
     LEAVE.scope(leave, work).await
+}
+
+/// The question this task's work is for reads its tables by `share`, and
+/// its row groups wait for `room`: whoever began the work is told so
+/// ([`Leave`]), and lets go of what the question reads the moment it lets
+/// go of the work. If it has already, that is done here, and the
+/// question's plan is of a reading that is gone from its start.
+pub(crate) fn reads_for(share: &Arc<crate::parquet_io::RoomShare>, room: Option<&Arc<crate::parquet_io::ScanRoom>>) {
+    if LEAVE.try_with(|leave| leave.reads(share, room)).unwrap_or(false) {
+        share.let_go(room);
+    }
 }
 
 /// Whether whoever began the work this task is part of has let go of it:
@@ -1952,6 +1986,52 @@ mod tests {
         assert_eq!((mine.own().held(), all.reserved()), (500, 600));
         drop((step, other, unowned));
         assert_eq!((mine.own().held(), all.reserved()), (0, 0));
+    }
+
+    /// Work begun for a request says what its question reads its tables
+    /// by, and whoever began the work lets go of that with the work, at
+    /// once and whatever of the question is run or not.
+    #[tokio::test]
+    async fn work_let_go_of_lets_go_of_what_its_question_reads_at_once() {
+        use crate::parquet_io::{RoomShare, ScanRoom};
+        let room = ScanRoom::of(64 << 10);
+        let (share, other): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let leave = Arc::<Leave>::default();
+        // The work says what its question reads by, as the reader does
+        // where a question begins. Another question holds all the room,
+        // and a row group of this one waits for some.
+        leaving(leave.clone(), async { reads_for(&share, Some(&room)) }).await;
+        let reading = share.reading();
+        assert!(!reading.is_gone());
+        let held = room.take_of(room.most(), &other, &other.reading()).await.unwrap();
+        let passed = tokio::spawn({
+            let (room, share, reading) = (room.clone(), share.clone(), reading.clone());
+            async move { room.take_of(4 << 10, &share, &reading).await.is_none() }
+        });
+        while room.free_and_waiting().1 == 0 {
+            tokio::task::yield_now().await;
+        }
+        // The work is let go of: the reading of the question's plan is
+        // gone and its row group out of the line, with nothing of the
+        // question run since.
+        leave.gone();
+        assert!(reading.is_gone());
+        assert_eq!(room.free_and_waiting().1, 0);
+        assert!(passed.await.unwrap());
+        // A plan made for the question after that is of a reading that
+        // is gone,
+        share.plans_again();
+        assert!(share.reading().is_gone());
+        // and so is the plan of a question the work begins after it.
+        let late: Arc<RoomShare> = Arc::default();
+        leaving(leave.clone(), async { reads_for(&late, Some(&room)) }).await;
+        assert!(late.reading().is_gone());
+        // A question that is no request's work is none of this.
+        let asked_by_none: Arc<RoomShare> = Arc::default();
+        reads_for(&asked_by_none, Some(&room));
+        assert!(!asked_by_none.reading().is_gone());
+        drop(held);
+        assert_eq!(room.free_and_waiting(), (room.most(), 0));
     }
 
     #[tokio::test]

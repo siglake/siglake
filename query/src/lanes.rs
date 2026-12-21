@@ -1130,6 +1130,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A plan whose rows cannot be begun: the reading it was made for is
+    /// let go of there, as one whose rows are let go of is.
+    #[tokio::test]
+    async fn the_reading_of_a_plan_whose_rows_cannot_be_begun_is_let_go_of() {
+        use crate::{Engine, Options};
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+        use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+        use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties};
+        /// A plan of one step, which fails as it is begun.
+        #[derive(Debug)]
+        struct Fails(Arc<PlanProperties>);
+        impl DisplayAs for Fails {
+            fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                write!(f, "Fails")
+            }
+        }
+        impl ExecutionPlan for Fails {
+            fn name(&self) -> &str {
+                "Fails"
+            }
+
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.0
+            }
+
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+
+            fn apply_expressions(&self, _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>) -> datafusion::error::Result<TreeNodeRecursion> {
+                Ok(TreeNodeRecursion::Continue)
+            }
+
+            fn with_new_children(self: Arc<Self>, _children: Vec<Arc<dyn ExecutionPlan>>) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+
+            fn execute(&self, _partition: usize, _context: Arc<TaskContext>) -> datafusion::error::Result<SendableRecordBatchStream> {
+                Err(datafusion::error::DataFusionError::Execution("a step that cannot be begun".to_string()))
+            }
+        }
+        let engine = Engine::with_catalog(&[], &Options { scans_memory_bytes: 64 << 10, ..Options::default() }, None).unwrap();
+        let room = engine.scan_room.clone().expect("the scans' room");
+        let (share, other): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let question = engine.lanes.question_of(share.clone());
+        let reading = share.reading();
+        // Another question holds all the room, and a row group of the
+        // plan's reading waits for some, as one of a step begun before
+        // the one that fails would.
+        let held = room.take_of(room.most(), &other, &other.reading()).await.unwrap();
+        let passed = tokio::spawn({
+            let (room, share, reading) = (room.clone(), share.clone(), reading.clone());
+            async move { room.take_of(4 << 10, &share, &reading).await.is_none() }
+        });
+        while room.free_and_waiting().1 == 0 {
+            tokio::task::yield_now().await;
+        }
+        let schema = Arc::new(arrow::datatypes::Schema::empty());
+        let plan = Arc::new(Fails(Arc::new(PlanProperties::new(EquivalenceProperties::new(schema), Partitioning::UnknownPartitioning(1), EmissionType::Incremental, Boundedness::Bounded))));
+        match engine.rows_of(plan, engine.ctx.task_ctx(), &question) {
+            Err(why) => assert!(why.to_string().contains("cannot be begun"), "{why}"),
+            Ok(_) => panic!("rows of a plan that cannot be begun"),
+        }
+        // The reading is gone and its row group out of the line.
+        assert!(reading.is_gone());
+        assert_eq!(room.free_and_waiting().1, 0);
+        assert!(passed.await.unwrap());
+        drop(held);
+        assert_eq!(room.free_and_waiting(), (room.most(), 0));
+    }
+
     #[tokio::test]
     async fn a_long_question_that_waits_for_a_place_stands_aside_and_those_told_to_come_back_are_told_apart() {
         let lanes = lanes(Settings { long_bytes: 1000, at_once: 1, wait: Duration::from_millis(40), ..Settings::default() });

@@ -55,6 +55,9 @@ pub struct Reads {
     /// question's reads runs there, on whichever runtime a read came
     /// from ([`Pace`]).
     pub home: std::sync::OnceLock<tokio::runtime::Handle>,
+    /// For a test of what waits at the paces: each pace that counts here.
+    #[cfg(test)]
+    paces: Mutex<Vec<std::sync::Weak<Pace>>>,
     /// Ranges answered from memory, see [`Slices`], and their bytes. None
     /// of them is in `gets` or `bytes`.
     pub kept_reads: AtomicU64,
@@ -97,6 +100,21 @@ impl Reads {
 
     pub fn take_longest_gap(&self) -> u64 {
         self.longest_gap_ns.swap(0, Relaxed)
+    }
+
+    /// The scans' reads that wait in the lines of the paces and have a
+    /// turn there: those of a reading that was let go of, and those whose
+    /// asker has stopped waiting, are in the line until their turn comes
+    /// and are passed then ([`Pace`]), and are not among these.
+    #[cfg(test)]
+    pub(crate) fn scans_reads_with_a_turn(&self) -> usize {
+        let paces = self.paces.lock().expect("paces");
+        let with_a_turn = |pace: Arc<Pace>| {
+            let line = pace.line.lock().expect("pace");
+            let reads = line.waiting.iter().flat_map(|(_, reads)| reads.iter());
+            reads.filter(|read| read.reading.is_some() && !read.gone()).count()
+        };
+        paces.iter().filter_map(std::sync::Weak::upgrade).map(with_a_turn).sum()
     }
 
     pub fn take_listed(&self) -> Vec<Listed> {
@@ -743,13 +761,16 @@ impl Paced {
 
 impl Pace {
     fn new(bytes_a_second: u64, burst: u64, reads: Arc<Reads>) -> Arc<Pace> {
-        Arc::new(Pace {
+        let pace = Arc::new(Pace {
             bytes_a_second: bytes_a_second as f64,
             burst: Duration::from_secs_f64(burst as f64 / bytes_a_second as f64),
             line: Mutex::new(Paced { at: tokio::time::Instant::now(), waiting: Default::default(), turning: false }),
             home_gone: Default::default(),
             reads,
-        })
+        });
+        #[cfg(test)]
+        pace.reads.paces.lock().expect("paces").push(Arc::downgrade(&pace));
+        pace
     }
 
     /// Start the task that gives the reads that wait their times: at home
@@ -1027,7 +1048,6 @@ impl ObjectStore for Counted {
     // Ranges are read through the default `get_ranges`, which merges
     // neighbours and then comes here once per request it makes.
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        self.reads.gets.fetch_add(1, Relaxed);
         let ranged = options.range.is_some() && !options.head;
         // Whose read it is, where a question's scan or its plan's making says so ([`Asking`]),
         // and of which reading, where it is a scan's ([`Scanning`]).
@@ -1051,6 +1071,10 @@ impl ObjectStore for Counted {
             };
             self.reads.pace_ns.fetch_add(paced.as_nanos() as u64, Relaxed);
         }
+        // Counted once it has had its turn at the pace: a read that is
+        // turned away there, or let go of while it waits there, is not
+        // sent, and is no request.
+        self.reads.gets.fetch_add(1, Relaxed);
         let _turn = match &self.gate {
             Some(gate) if ranged => gate.acquire().await.ok(),
             _ => None,
@@ -1367,14 +1391,18 @@ mod tests {
     async fn a_read_of_a_reading_let_go_of_takes_no_turn_though_nothing_has_ended_what_waits_for_it() {
         let ms = Duration::from_millis;
         let reading: Arc<crate::parquet_io::Reading> = Arc::default();
-        let pace = Pace::new(1 << 20, 0, Arc::default());
+        let reads: Arc<Reads> = Arc::default();
+        let pace = Pace::new(1 << 20, 0, reads.clone());
         // A fifth of a second of the line, and behind it a scan's read:
         // polled once and no more.
         assert_eq!(pace.turn(200 << 10, 1).await, Duration::ZERO);
         let mut unpolled = Box::pin(pace.turn_of(800 << 10, 1, Some(&reading)));
         assert!(tokio::time::timeout(ms(20), unpolled.as_mut()).await.is_err());
-        // Its reading is let go of.
+        assert_eq!(reads.scans_reads_with_a_turn(), 1);
+        // Its reading is let go of: the read is in the line still, and
+        // has no turn there.
         reading.let_go(None);
+        assert_eq!((reads.scans_reads_with_a_turn(), pace.line.lock().unwrap().waiting.len()), (0, 1));
         // The next waits for what was sent, which has 175 ms of its 195
         // left, and not for the read no one waits for, which is 781 ms
         // more.
@@ -1452,6 +1480,9 @@ mod tests {
         assert!(unpolled.await.is_err());
         assert!(scanning.get_range(&key, 0..3).await.is_err());
         assert_eq!(reads.bytes.load(Relaxed), (200 << 10) + 3);
+        // Nor is either counted as a request: the two that were sent
+        // are.
+        assert_eq!(reads.gets.load(Relaxed), 2);
     }
 
     /// A runtime of one thread, as the reader's or a question's own.

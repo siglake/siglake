@@ -395,9 +395,12 @@
   by one task: on a reader whose threads are all busy it runs late, and
   the reader then asks less of the store than its rate allows. A
   question that is gone has no turn from the moment the reader lets go of
-  its rows: its row groups that wait are taken out of the line and its
-  scans' reads that wait are not sent, whether or not a thread has come
-  to end what read for it. Nothing
+  it, which for one whose asker went or whose time is over is at once,
+  whether or not a thread has come to end what read for it: its row
+  groups that wait are taken out of the line, and its scans' reads that
+  wait for a table's rate are passed there, and those that come after
+  are turned away. A read that had its time already is sent, and a reader
+  with no rate turns none away. Nothing
   is set to have it, and a question that asks alone is read as it was.
   On a reader of 16 processors and 62 GiB with ten short
   questions a second: beside one search of long text 702 of 800 were
@@ -426,12 +429,14 @@
   moved on says the plan it was answered by. What each figure is, where it is more than will be
   read and where it has been read already are in
   [sql-endpoint.md](docs/sql-endpoint.md#asking).
-- **Two more lines at `/metrics` and one at `/stats`.**
+- **Two more lines at `/metrics` and two at `/stats`.**
   `siglake_query_scans_waiting_row_groups` and
   `siglake_query_scans_memory_free_bytes` are the row groups that wait for
   the scans' room now and what of the room none has been given.
   `pace_late_us` is how long a table's rate stood unused with reads
-  waiting for it because the reader's threads were too busy to send them.
+  waiting for it because the reader's threads were too busy to send them,
+  and `scans_late_us` how late the timer of the scans' room rang for the
+  same reason.
   `pace_wait_us` now counts the wait that was and not the wait that was
   meant, so it has the timer's rounding to the millisecond in it: its
   figures are not to be set beside 1.0.1's.

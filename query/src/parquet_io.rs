@@ -562,6 +562,9 @@ pub struct ScanRoom {
     /// that has ended.
     home: std::sync::OnceLock<tokio::runtime::Handle>,
     home_gone: AtomicBool,
+    /// How long after it fell due the line's timer rang, summed
+    /// ([`ScanRoom::late_us`]).
+    late_ns: AtomicU64,
 }
 
 /// Room taken for a row group, given back when it is let go.
@@ -605,6 +608,10 @@ pub struct RoomShare {
     /// The reading the scans of its plan are of: each plan's own
     /// ([`RoomShare::plans_again`]).
     reading: Mutex<Arc<Reading>>,
+    /// The work the question is asked by was let go of
+    /// ([`RoomShare::let_go`]): a plan made for it after that is of a
+    /// reading that is gone from its start.
+    left: AtomicBool,
 }
 
 /// One reading of a question's plan: the scans the plan was made with,
@@ -622,6 +629,14 @@ pub struct RoomShare {
 /// then on its row groups have no turn in the room's line ([`ScanRoom`])
 /// and its scans' reads none at the pace ([`crate::store::Scanning`]),
 /// whichever thread has or has not come to end them.
+///
+/// Rows are let go of by the task that holds them, when a thread runs
+/// it. A question asked of the server is let go of by whoever began its
+/// work, on another thread: its asker went, or its time was over. The
+/// task that holds its rows is told to end then and may wait for a
+/// thread as long as any, so whoever lets go of the work marks the
+/// reading too, in that moment ([`RoomShare::let_go`],
+/// [`crate::held::Leave`]).
 ///
 /// The mark is of one reading and not of the question: a question whose
 /// table moved under it is planned and read again, with the same share
@@ -705,10 +720,31 @@ impl RoomShare {
     /// The question's plan is made again, as when its table has moved:
     /// what the plan before was planned to read is not counted with it,
     /// and its scans are of a reading of their own, which the letting go
-    /// of the one before does not mark.
+    /// of the one before does not mark. Where the work the question is
+    /// asked by was let go of ([`RoomShare::let_go`]), that reading is
+    /// gone from its start: no one waits for the rows of a plan made
+    /// then.
     pub fn plans_again(&self) {
         self.planned.lock().expect("planned").clear();
-        *self.reading.lock().expect("reading") = Arc::default();
+        let reading: Arc<Reading> = Arc::default();
+        *self.reading.lock().expect("reading") = reading.clone();
+        // Looked at once the reading is in its place: whoever lets go of
+        // the work in this moment finds this reading there, or has said
+        // so by now.
+        if self.left.load(SeqCst) {
+            reading.let_go(None);
+        }
+    }
+
+    /// The work the question is asked by is let go of, by whoever began
+    /// it ([`crate::held::Leave`]): the reading of its plan is let go of
+    /// now ([`Reading::let_go`]), with the line of `room` looked at, and
+    /// a plan made for the question after this is of a reading that is
+    /// gone.
+    pub(crate) fn let_go(&self, room: Option<&Arc<ScanRoom>>) {
+        // Said before the reading is looked for, as above.
+        self.left.store(true, SeqCst);
+        self.reading().let_go(room);
     }
 
     /// The reading the scans of the plan being made, or just made, are of.
@@ -908,6 +944,7 @@ struct Timer {
 impl Timer {
     async fn rings(mut self, at: tokio::time::Instant) {
         tokio::time::sleep_until(at).await;
+        let late = at.elapsed();
         self.rang = true;
         let Some(room) = self.room.upgrade() else { return };
         let due = {
@@ -919,6 +956,7 @@ impl Timer {
             line.timer = None;
             line.turns(&room)
         };
+        room.late_ns.fetch_add(late.as_nanos() as u64, Relaxed);
         room.set(due);
     }
 }
@@ -1021,6 +1059,7 @@ impl ScanRoom {
             began: tokio::time::Instant::now(),
             home: Default::default(),
             home_gone: Default::default(),
+            late_ns: AtomicU64::new(0),
         })
     }
 
@@ -1034,6 +1073,16 @@ impl ScanRoom {
     /// The mark, see [`ScanRoom::watching`].
     pub fn high(&self) -> u64 {
         self.high
+    }
+
+    /// How long after it fell due the line's timer rang, in microseconds,
+    /// summed over the times it rang. It rings on a thread of the runtime
+    /// the reader said ([`ScanRoom::answers_on`]), and while those are all
+    /// at other work the turn it brings waits for one of them: that wait
+    /// is here. The runtime's own timers are a millisecond coarse, which
+    /// is in it as well.
+    pub fn late_us(&self) -> u64 {
+        self.late_ns.load(Relaxed) / 1000
     }
 
     /// Count a row group among those being read, after waiting while the
@@ -1254,17 +1303,36 @@ impl ScanRoom {
     /// and a later look sets no timer that is not sooner. Set nowhere
     /// where there is no home and this is asked on no runtime, as when
     /// what a question held is let go of by a thread that is no
-    /// runtime's; and a home that has ended lets go of the timer it is
-    /// given. The turn it would have brought is then taken when room is
-    /// next asked for or given back.
+    /// runtime's: the turn it would have brought is then taken when room
+    /// is next asked for or given back.
+    ///
+    /// A home that has ended lets go of the timer as it is given it,
+    /// which is found here, and the timer is set where this is asked
+    /// instead, as every one after it is. A home that ends while it has
+    /// the timer lets go of it later, on a thread of its own, and that
+    /// timer is lost as one set nowhere is: the reader's home ends when
+    /// the reader does.
     fn set(self: &Arc<Self>, due: Option<Due>) {
         let Some(Due { at, nth }) = due else { return };
-        let home = self.home.get().filter(|_| !self.home_gone.load(Relaxed));
-        let timer = Timer { room: Arc::downgrade(self), nth, rang: false, at_home: home.is_some() };
-        match home.cloned().or_else(|| tokio::runtime::Handle::try_current().ok()) {
-            // The room's time is a microsecond ahead of what has gone by.
-            Some(runtime) => drop(runtime.spawn(timer.rings(self.began + std::time::Duration::from_micros(at)))),
-            None => drop(timer),
+        // The room's time is a microsecond ahead of what has gone by.
+        let rings = |at_home: bool| Timer { room: Arc::downgrade(self), nth, rang: false, at_home }.rings(self.began + std::time::Duration::from_micros(at));
+        if let Some(home) = self.home.get().filter(|_| !self.home_gone.load(Relaxed)) {
+            drop(home.spawn(rings(true)));
+            if !self.home_gone.load(Relaxed) {
+                return;
+            }
+            // Let go of unrung, which left the line with no timer
+            // ([`Timer`]): unless another has been set since, or this one
+            // is at home still and it was another that was let go of.
+            let mut line = self.line.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if line.timers != nth || line.timer.is_some() {
+                return;
+            }
+            line.timer = Some(at);
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn(rings(false))),
+            Err(_) => drop(rings(false)),
         }
     }
 }
@@ -2184,27 +2252,167 @@ mod tests {
         assert!(!room.home_gone.load(Relaxed));
 
         // Where the runtime the reader said has ended, it lets go of the
-        // timer it is given, and the next is set where the line is looked
-        // at: a question holds fourteen pieces that it does not let go,
-        // and half a second after a row group came that needs four they
-        // are taken to be stuck.
+        // timer as it is given it, and the timer is set where the line
+        // was looked at, as those after it are: a question holds fourteen
+        // pieces that it does not let go, and half a second after a row
+        // group came that needs four they are taken to be stuck. One row
+        // group waits and no other comes: the look that found home ended
+        // is the only look there is.
         let ended = one_thread();
         let room = ScanRoom::of(64 << 10);
         room.answers_on(ended.handle().clone());
         drop(ended);
-        let (s, q, p): (Arc<RoomShare>, Arc<RoomShare>, Arc<RoomShare>) = Default::default();
-        let waiting = |bytes: u64, share: &Arc<RoomShare>| {
-            let (room, share) = (room.clone(), share.clone());
-            home.spawn(async move { room.take(bytes, &share).await })
-        };
+        let (s, q): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
         let held = home.block_on(room.take(56 << 10, &s));
-        let (first, second) = (waiting(16 << 10, &q), waiting(16 << 10, &p));
-        until("both row groups wait", || room.waits.load(Relaxed) == 2);
+        let only = home.spawn({
+            let (room, q) = (room.clone(), q.clone());
+            async move { room.take(16 << 10, &q).await }
+        });
+        until("the row group waits", || room.waits.load(Relaxed) == 1);
         assert!(room.home_gone.load(Relaxed));
         until("the room held is taken to be stuck", || room.stuck() == 56 << 10);
+        assert_eq!(room.free_and_waiting().1, 1);
         drop(held);
-        drop(home.block_on(async { (in_turn(first).await, in_turn(second).await) }));
+        drop(home.block_on(in_turn(only)));
         assert_eq!((room.held(), free(&room), room.stuck()), (0, 16, 0));
+    }
+
+    /// The line's timer rings where the questions are answered, and
+    /// with every thread there at other work when it falls due it rings
+    /// late: how late is counted.
+    #[test]
+    fn how_late_the_lines_timer_rang_is_counted() {
+        let (home, other) = (one_thread(), one_thread());
+        let room = ScanRoom::of(64 << 10);
+        room.answers_on(home.handle().clone());
+        let (s, q): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        // A question holds fourteen of the sixteen pieces, and a row
+        // group of another that needs four waits: the timer for what
+        // half a second with nothing given back brings is at home.
+        let held = other.block_on(room.take(56 << 10, &s));
+        let waits = other.spawn({
+            let (room, q) = (room.clone(), q.clone());
+            async move { room.take(16 << 10, &q).await }
+        });
+        until("the row group waits", || room.waits.load(Relaxed) == 1);
+        // Home's one thread is kept at other work from here until three
+        // tenths of a second after the timer fell due, and no later look
+        // comes: the timer has not rung, and nothing is counted.
+        let free_it = kept_at_other_work(&home);
+        let kept = std::time::Instant::now();
+        std::thread::sleep(PASSED_OVER + std::time::Duration::from_millis(300));
+        assert_eq!((room.stuck(), room.late_us()), (0, 0));
+        drop(free_it);
+        until("the room held is taken to be stuck", || room.stuck() == 56 << 10);
+        // It rang three tenths of a second late or more, and no later
+        // than it has been since the thread was taken.
+        let late = std::time::Duration::from_micros(room.late_us());
+        assert!(late >= std::time::Duration::from_millis(290) && late <= kept.elapsed(), "{late:?}");
+        drop(held);
+        drop(other.block_on(in_turn(waits)));
+        assert_eq!((room.held(), free(&room), room.stuck()), (0, 16, 0));
+    }
+
+    /// The look at the line as a reading is let go of sets the timer for
+    /// the turn that time alone brings to what is left in the line. Here
+    /// none was set before, the row groups having come on threads that
+    /// are no runtime's, and no other look comes.
+    #[test]
+    fn the_look_at_the_line_as_a_reading_is_let_go_of_sets_the_timer_for_what_is_left_waiting() {
+        let room = ScanRoom::of(64 << 10);
+        let (s, gone, other): (Arc<RoomShare>, Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let reading = gone.reading();
+        // A question holds fourteen of the sixteen pieces. A row group of
+        // the reading that needs four waits, and then one of another
+        // question that needs four: each came on a thread of its own that
+        // is no runtime's, where no timer is set.
+        let held = futures::executor::block_on(room.take(56 << 10, &s));
+        let comes = |share: &Arc<RoomShare>, reading: Arc<Reading>| {
+            let (room, share) = (room.clone(), share.clone());
+            std::thread::spawn(move || futures::executor::block_on(async move { room.take_of(16 << 10, &share, &reading).await }))
+        };
+        let passed = comes(&gone, reading.clone());
+        until("the reading's row group waits", || room.waits.load(Relaxed) == 1);
+        let waits = comes(&other, other.reading());
+        until("the other question's row group waits", || room.waits.load(Relaxed) == 2);
+        assert!(room.line.lock().unwrap().timer.is_none());
+        // The reading is let go of on a runtime's thread: its row group
+        // is passed, and what waited for it hears so.
+        let looked = one_thread();
+        looked.block_on(async { reading.let_go(Some(&room)) });
+        assert!(passed.join().unwrap().is_none());
+        assert_eq!(room.free_and_waiting().1, 1);
+        // Half a second after the other's came, with nothing given back,
+        // the room held is taken to be stuck: by the timer that look set,
+        // for nothing else looks at the line.
+        until("the room held is taken to be stuck", || room.stuck() == 56 << 10);
+        drop(held);
+        drop(waits.join().unwrap().expect("room for the row group that waited"));
+        assert_eq!((room.held(), free(&room), room.stuck(), room.free_and_waiting().1), (0, 16, 0, 0));
+    }
+
+    /// A row group that waits in the line when its reading is let go of
+    /// is passed there. What waited for it is not ended here: it runs
+    /// again, and is told that the row group has no room.
+    #[tokio::test]
+    async fn a_row_group_passed_while_it_waited_is_given_no_room_and_what_waited_for_it_is_told_so() {
+        let room = ScanRoom::of(64 << 10);
+        let (gone, other): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let reading = gone.reading();
+        // Another question holds twelve of the sixteen pieces, and a row
+        // group of the reading that needs twelve stands in the line.
+        let held = room.take(48 << 10, &other).await;
+        let passed = tokio::spawn({
+            let (room, gone, reading) = (room.clone(), gone.clone(), reading.clone());
+            async move { room.take_of(48 << 10, &gone, &reading).await.is_none() }
+        });
+        waits(&room, 1).await;
+        assert_eq!(room.free_and_waiting().1, 1);
+        reading.let_go(Some(&room));
+        assert_eq!(room.free_and_waiting().1, 0);
+        assert!(passed.await.expect("what waited for a row group that was passed ends of itself"));
+        // It was given nothing, and nothing of it is left.
+        assert_eq!((gone.held.load(Relaxed), other.held.load(Relaxed), free(&room)), (0, 12, 4));
+        drop(held);
+        assert_eq!((room.held(), free(&room), room.free_and_waiting().1), (0, 16, 0));
+    }
+
+    /// The work a question is asked by is let go of by whoever began it:
+    /// the reading of its plan is gone, and so is the reading of a plan
+    /// made for it after that.
+    #[tokio::test]
+    async fn a_plan_made_for_a_question_whose_work_was_let_go_of_is_of_a_reading_that_is_gone() {
+        let room = ScanRoom::of(64 << 10);
+        let (left, other): (Arc<RoomShare>, Arc<RoomShare>) = Default::default();
+        let first = left.reading();
+        // Another question holds twelve of the sixteen pieces, and a row
+        // group of the question that needs twelve waits.
+        let held = room.take(48 << 10, &other).await;
+        let passed = tokio::spawn({
+            let (room, left, first) = (room.clone(), left.clone(), first.clone());
+            async move { room.take_of(48 << 10, &left, &first).await.is_none() }
+        });
+        waits(&room, 1).await;
+        // The work is let go of: the reading is gone and its row group
+        // out of the line, before anything of the question is run.
+        left.let_go(Some(&room));
+        assert!(first.is_gone());
+        assert_eq!(room.free_and_waiting().1, 0);
+        assert!(passed.await.unwrap());
+        // Its plan is made again, as when its table has moved: that
+        // plan's reading is another, and gone as it is made. A row group
+        // of it is given no room.
+        left.plans_again();
+        let again = left.reading();
+        assert!(!Arc::ptr_eq(&first, &again) && again.is_gone());
+        assert!(room.take_of(4 << 10, &left, &again).await.is_none());
+        left.plans_again();
+        assert!(left.reading().is_gone());
+        // Another question's plan made again is of a reading that reads.
+        other.plans_again();
+        assert!(!other.reading().is_gone());
+        drop(held);
+        assert_eq!((room.held(), free(&room), room.free_and_waiting().1), (0, 16, 0));
     }
 
     /// A question read on threads of its own is let go of with those
@@ -2302,6 +2510,37 @@ mod tests {
         share.plans_again();
         let again = scan(Some(room.clone()));
         assert_eq!(reader(&again).get_bytes(4..40).await.unwrap(), fetched);
+    }
+
+    /// A footer first asked for by a scan of a reading that was let go
+    /// of is not read, and is not kept as one that could not be: the
+    /// next that asks for it reads it.
+    #[tokio::test]
+    async fn a_footer_refused_to_a_reading_let_go_of_is_read_by_the_next_that_asks() {
+        let (_, bytes) = file();
+        let (inner, path) = (InMemory::new(), Path::from("data/a.parquet"));
+        inner.put(&path, PutPayload::from(bytes.clone())).await.unwrap();
+        // A store with a pace, where a read of a reading let go of is
+        // turned away.
+        let reads = Arc::new(crate::store::Reads::default());
+        let store: Arc<dyn ObjectStore> = Arc::new(crate::store::Counted::new(Arc::new(inner), reads.clone()).with_pace(Some(1 << 30), 0));
+        let footers = Footers::new(1 << 10);
+        let (gone, next): (Arc<Reading>, Arc<Reading>) = Default::default();
+        let (of_gone, of_next) = (crate::store::Scanning::new(store.clone(), gone.clone()), crate::store::Scanning::new(store.clone(), next));
+        // The reading is let go of, and a scan of it asks for the file's
+        // footer: nothing is asked of the store, and no footer is held.
+        gone.let_go(None);
+        assert!(footers.get(&of_gone, &path, bytes.len() as u64).await.is_err());
+        assert_eq!((footers.held(), footers.read.load(Relaxed), reads.gets.load(Relaxed)), (0, 0, 0));
+        // A scan of another reading asks for it, and has it read.
+        let footer = footers.get(&of_next, &path, bytes.len() as u64).await.unwrap();
+        assert_eq!((footers.held(), footers.read.load(Relaxed), footer.num_row_groups() > 0), (1, 1, true));
+        // It is held from then on, and no one's asking reads it again:
+        // the scan of the reading let go of has it as any has.
+        let asked = reads.gets.load(Relaxed);
+        assert!(asked > 0);
+        assert!(Arc::ptr_eq(&footers.get(&of_gone, &path, bytes.len() as u64).await.unwrap(), &footer));
+        assert_eq!((footers.read.load(Relaxed), reads.gets.load(Relaxed)), (1, asked));
     }
 
     #[test]

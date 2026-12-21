@@ -1391,6 +1391,9 @@ impl Engine {
         totals["body_wait_us"] = json!(self.reads.body_ns.load(Relaxed) / 1000);
         totals["pace_wait_us"] = json!(self.reads.pace_ns.load(Relaxed) / 1000);
         totals["pace_late_us"] = json!(self.reads.pace_late_ns.load(Relaxed) / 1000);
+        if let Some(room) = &self.scan_room {
+            totals["scans_late_us"] = json!(room.late_us());
+        }
         for ((limit, count), body) in store::SLOW_MS.iter().zip(&self.reads.slow).zip(&self.reads.slow_body) {
             totals[format!("gets_over_{limit}ms")] = json!(count.load(Relaxed));
             totals[format!("bodies_over_{limit}ms")] = json!(body.load(Relaxed));
@@ -1774,7 +1777,17 @@ impl Engine {
         let reading = question.share().reading();
         let rows = match self.lanes.threads().filter(|_| question.is_long()) {
             Some(threads) => lanes::Lanes::stream_on(threads, plan, context),
-            None => datafusion::physical_plan::execute_stream(plan, context)?,
+            None => match datafusion::physical_plan::execute_stream(plan, context) {
+                Ok(rows) => rows,
+                // A plan that could not be begun may have begun steps
+                // before the one that failed, and those are told to end
+                // as rows let go of are: its reading is let go of here,
+                // as it is with them.
+                Err(why) => {
+                    reading.let_go(self.scan_room.as_ref());
+                    return Err(why);
+                }
+            },
         };
         Ok(lanes::Lanes::let_go_with(rows, reading, self.scan_room.clone()))
     }
@@ -2015,6 +2028,9 @@ impl Engine {
         begun.loaded = started.elapsed();
         // What this question holds of the scans' room, whichever of its scans holds it.
         let share = begun.share.clone();
+        // Whoever began this work lets go of what the question reads
+        // the moment it lets go of the work ([`held::reads_for`]).
+        held::reads_for(&share, self.scan_room.as_ref());
         let question = self.lanes.question_of(share.clone());
         let (columns, batches, truncated) = loop {
             // A plan made again is counted alone: what the one before it
@@ -2089,6 +2105,8 @@ impl Engine {
             begun.loaded = started.elapsed();
             // What this question holds of the scans' room, whichever of its scans holds it.
             let share = begun.share.clone();
+            // As in [`Engine::answer`].
+            held::reads_for(&share, self.scan_room.as_ref());
             let question = self.lanes.question_of(share.clone());
             let (columns, plan, context) = loop {
                 // As in [`Engine::answer`].
