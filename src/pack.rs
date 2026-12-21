@@ -1008,16 +1008,18 @@ async fn fetch_source_from(store: &Store, file: &IndexFile, tail: u64) -> Result
     // writer expects them to hold and not from what they come to
     // (`keys::bucket_bits_for`): four bytes a key and three and a half a
     // row listed, in buckets of 16 KB, and of those the next power of two.
-    // A key takes two bytes at the least and a row listed one, so that
-    // the buckets can come to a part in 3.5 of what was expected, and
-    // there can be seven of them for each 16 KB they hold. That is 21
-    // bytes of table for each 16 KB of buckets at the worst, a part in
-    // 780, where what is read first is a part in 128 of the whole file
-    // and a megabyte at the least: a table of more than a megabyte lies
-    // behind buckets of 780 MB or more, in a file whose first read is 6 MB
-    // or more. A writer that came to make that table six times as long for
-    // its buckets would have to read for the trailer here, as a reader
-    // does.
+    // A key takes two bytes at the least and a row listed one, so that the
+    // buckets can come to a part in 3.5 of what was expected, and there
+    // can be seven of them for each 16 KB they hold. That is 21 bytes of
+    // table for each 16 KB of buckets at the most, and more than a writer
+    // can make: seven buckets that hold 16 KB between them do not all have
+    // a length of three bytes, and their lengths come to 15 bytes or so
+    // where they are longest. At 21 it is a part in 780, where what is
+    // read first is a part in 128 of the whole file and a megabyte at the
+    // least: a table of more than a megabyte lies behind buckets of 780 MB
+    // or more, in a file whose first read is 6 MB or more. A writer that
+    // came to make that table six times as long for its buckets would have
+    // to read for the trailer here, as a reader does.
     let trailer_start = index_end - TRAILER_LEN as u64;
     let trailer = trailer_start.checked_sub(tail_start).and_then(|at| tail.get(at as usize..at as usize + TRAILER_LEN)).with_context(|| format!("the end of the index of {relative} is not in what was read"))?;
     let directory_start = offset + trailer_of(relative, trailer, length)?.dir_offset;
@@ -1028,9 +1030,12 @@ async fn fetch_source_from(store: &Store, file: &IndexFile, tail: u64) -> Result
         // missing is read, and put before the rest. Nothing bounds this
         // read but the file's size: a trailer that is damaged can ask for
         // nearly all of the index before the directory's own checksum
-        // refuses it, which is as much as is read of a file that is read
-        // whole. What comes back is as long as was asked, or the bytes
-        // after it would not lie where they are taken to.
+        // refuses it. That can be far more than is read of a file that is
+        // read whole, which is 64 MiB at the most (`WHOLE_BYTES`): an index
+        // of more always comes this road, and while the two parts are put
+        // together below their bytes are held twice. What comes back is
+        // as long as was asked, or the bytes after it would not lie where
+        // they are taken to.
         let head = store.store.get_range(&key, directory_start..tail_start).await.with_context(|| format!("read the index directory of {relative}"))?;
         ensure!(head.len() as u64 == tail_start - directory_start, "{relative} gave {} bytes of the {} asked for of its index directory", head.len(), tail_start - directory_start);
         let mut joined = Vec::with_capacity(head.len() + n);

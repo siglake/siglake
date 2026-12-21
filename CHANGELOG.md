@@ -1044,8 +1044,9 @@
   alone, and a reader asks every other file itself. It is a way round only
   where at least `--min-files` files of more rows remain, 8 unless told
   otherwise: with fewer the command gathers no pack and takes away one
-  named before. Where the files at fault are the table's largest those
-  versions have no way round.
+  named before, and with none it fails ("no file of ... has ... rows or
+  more and an index") and a pack named before stays named. Where the files
+  at fault are the table's largest those versions have no way round.
 - **A question does not wait for what the question before it took.** A
   question may read more of the files' metadata than the reader keeps
   between questions (`--metadata-cache-mb`): a trace asked for by its id
