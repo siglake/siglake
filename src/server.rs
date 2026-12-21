@@ -2859,7 +2859,7 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>, sender: Arc<Sender>) 
                 // gives back ([`crate::heap::collect`]): its own count of
                 // what it has given back says what this call did.
                 let gave = crate::heap::given_back_bytes();
-                let (before, after) = crate::heap::collect();
+                let (before, after) = crate::heap::collect(crate::heap::Give::All);
                 let gave = crate::heap::given_back_bytes().saturating_sub(gave);
                 respond(StatusCode::OK, "text/plain", format!("the allocator held {before} bytes, and after this thread let go {after}; by its own count it gave back {gave} bytes to the system meanwhile\n"))
             }

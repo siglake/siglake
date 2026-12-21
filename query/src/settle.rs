@@ -25,6 +25,7 @@
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::giving::{Giving, Why};
 use crate::kept::Registry;
 use crate::parted::Parted;
 
@@ -45,6 +46,9 @@ pub(crate) struct Settling {
     keep_data: bool,
     /// The bytes of index directories and footers that do.
     pub(crate) metadata_cache_bytes: u64,
+    /// What has the allocator hand back to the system what a question
+    /// freed and what was let go of for it, on a thread of its own.
+    pub(crate) giving: Giving,
     /// Held by a settling while it takes out of the caches what goes, and
     /// by the beginning of a question in a reader that keeps nothing.
     one: Mutex<()>,
@@ -152,11 +156,12 @@ impl Drop for Freeing {
 }
 
 impl Settling {
-    pub(crate) fn of(registry: Arc<Registry>, keep_data: bool, metadata_cache_bytes: u64) -> Arc<Settling> {
+    pub(crate) fn of(registry: Arc<Registry>, keep_data: bool, metadata_cache_bytes: u64, giving: Giving) -> Arc<Settling> {
         Arc::new(Settling {
             registry,
             keep_data,
             metadata_cache_bytes,
+            giving,
             one: Mutex::new(()),
             under_way: AtomicUsize::new(0),
             asked: AtomicU8::new(IDLE),
@@ -370,6 +375,11 @@ impl Settling {
         self.within.pass();
         drop(one);
         drop(gone);
+        // What the question held is freed by now, and what was let go of
+        // for it: the allocator hands it back to the system a second from
+        // here, and is given the occasion by a thread that answers nobody,
+        // not by the next question's ([`crate::giving`]).
+        self.giving.ask(Why::Ended);
         #[cfg(test)]
         {
             self.at_once.0.fetch_sub(1, SeqCst);
@@ -571,9 +581,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn what_a_question_took_past_the_allowance_is_let_go_of_when_its_answer_is_made() {
         let engine = reader("ends-answered", a_byte()).await;
-        let before = done(&engine);
+        let (before, asked) = (done(&engine), engine.settling.giving.asked());
         engine.run(ALL).await.unwrap();
         assert_eq!((done(&engine) - before, held(&engine), read(&engine)), (1, 0, FILES));
+        // And the allocator is to be given its occasion for what was freed, by a thread of the reader's own.
+        assert_eq!(engine.settling.giving.asked() - asked, 1);
         assert_eq!(engine.settling.most_at_once(), 1);
     }
 

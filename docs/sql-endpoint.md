@@ -499,8 +499,9 @@ Parquet file, and curl and `http.client` both said the reply ended short.
   the time is not measured. An answer is not
   held for it, nor is a question begun again: after those a reader may
   be past the mark until its allocator next has the occasion to hand on
-  what was freed, which is seconds in a reader at work and may be its
-  next question in one left alone. It gives up what asks for memory
+  what was freed, which is a second or two: the questions at work give
+  it the occasion, and for three seconds after a question ends a thread
+  of the reader's own does. It gives up what asks for memory
   then, and that reply has the allocator asked
   ([what a reader holds](running.md#what-a-reader-holds)).
   An answer sent as its rows are read that fails after rows of it were

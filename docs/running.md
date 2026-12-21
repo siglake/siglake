@@ -2124,9 +2124,25 @@ and only when one of the reader's threads gives the occasion: when it
 gives back a page of memory that has emptied or leaves a page to the
 other threads, when it ends, now and then as it allocates, or when it
 is asked to. A
-reader at work does that all the time; one with nothing to do does it
-now and then, or not until its next question. Until it has,
-the reader holds that memory still, and a reader past the second mark
+reader at work does that all the time. One with nothing to do did it
+now and then, or not until its next question, and that question waited
+while its own thread handed the memory on: after a trace asked for by
+its id that had read 1.8 GiB of footers, a reader asked nothing else
+held 5.0 to 5.8 GiB still, and the count asked two seconds later took
+37 to 84 ms where it takes 2, `begin_ms` saying 35 to 82 of them. So
+for three seconds after a question ends a thread of the reader's own
+(`give-back`, which answers nobody) gives the allocator its occasion a
+hundred times a second, and asks it for no more than has come due: that
+reader holds 3.0 to 3.1 GiB two seconds after the trace, the count
+takes 2 ms, and the thread ran 0.02 to 0.16 s for it. A question asked
+in the seconds after a heavy one can still wait for the allocator's own
+handing on, with that thread as without it: its own thread frees memory
+and may come to what is due first. Of counts asked every 10 ms for four
+seconds after that trace about 0.3 per cent waited over 20 ms either
+way (22 of 7,101 with the thread, 28 of 7,102 without), the longest
+about a tenth of a second (111 ms with it, 77 ms without). Until the
+memory is handed on
+the reader holds it still, and a reader past the second mark
 gives up what asks for memory with nothing counted to any question. So
 where the reader is past that mark when a question is to be told that it
 was given up or failed, it has the allocator hand back the room it

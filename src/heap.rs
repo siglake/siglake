@@ -316,10 +316,27 @@ pub fn allocator() -> String {
     text
 }
 
+/// How much of what waits to go back to the system the allocator is asked
+/// to give back ([`collect`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Give {
+    /// What has waited its time, a second unless the allocator is told
+    /// otherwise, and a few of its arenas at a call: what it hands back by
+    /// itself when one of the program's threads next gives it the
+    /// occasion. Nothing where nothing has come due, and that costs next
+    /// to nothing to ask.
+    Due,
+    /// All of it, now: what was freed a moment ago as well, which is had
+    /// from the system anew if it is taken again.
+    All,
+}
+
 /// Have the allocator let go of what the calling thread holds free, and
-/// give back to the system what waits to be. Returns what it said it held
-/// before and after. For finding out whose the memory is that is neither
-/// live nor given back: the calling thread's, or every thread's.
+/// give back to the system what waits to be: all of it, or what has come
+/// due ([`Give`]). Returns what it said it held before and after. For
+/// finding out whose the memory is that is neither live nor given back:
+/// the calling thread's, or every thread's. It is the one way the
+/// allocator is asked to give back.
 ///
 /// Whichever thread calls. One that has allocated nothing yet is not
 /// known to the allocator, which then does nothing at all for it: so the
@@ -341,11 +358,11 @@ pub fn allocator() -> String {
 /// pages and goes on counting them as committed, as it does on Linux:
 /// they are equal there. What the process holds resident shows it, and
 /// the allocator's count of what it has given back ([`given_back_bytes`]).
-pub fn collect() -> (u64, u64) {
+pub fn collect(give: Give) -> (u64, u64) {
     let before = committed_bytes();
     unsafe {
         mi_thread_init();
-        mi_collect(true);
+        mi_collect(give == Give::All);
     }
     (before, committed_bytes())
 }
@@ -462,7 +479,7 @@ mod tests {
         for block in blocks {
             unsafe { from_system.dealloc(block as *mut u8, layout) };
         }
-        std::thread::spawn(collect).join().unwrap();
+        std::thread::spawn(|| collect(Give::All)).join().unwrap();
         let after = given_back();
         assert!(after >= before + (128 << 20), "asked by a thread it did not know, the allocator had given back {before} bytes before and {after} after");
     }

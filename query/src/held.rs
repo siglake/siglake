@@ -714,7 +714,7 @@ impl Full {
 }
 
 /// Have the allocator give back to the system the room it holds that was
-/// freed whole ([`siglake::heap::collect`], which is `mi_collect(true)`
+/// freed whole ([`siglake::heap::collect`] of all, which is `mi_collect(true)`
 /// for a thread the allocator knows, and makes the thread known first: a
 /// guard, a thread just started in the runtime's pool having been known
 /// to the allocator each time it was tried):
@@ -728,7 +728,7 @@ impl Full {
 /// comes while another thread does so passes them over: such an asking
 /// gives back next to nothing, and the line in the log shows it.
 fn give_back() {
-    siglake::heap::collect();
+    siglake::heap::collect(siglake::heap::Give::All);
 }
 
 /// The questions the reader has let go of that hold something still, or

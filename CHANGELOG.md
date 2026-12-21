@@ -1203,6 +1203,24 @@
   as well, which it did not: it lets go of all the reader is not to
   keep, under whatever else is under way, and waits for a letting go
   that is under way. In 1.0.0 and 1.0.1.
+- **Nor, after a pause, for the memory that question freed.** The
+  allocator hands memory on to the system about a second after it was
+  freed, on whichever thread next frees through it. In a reader left
+  alone that was the next question's thread: after the trace above, the
+  count asked two seconds later still took 37 to 84 ms, `begin_ms`
+  saying 35 to 82 of them, and until it was asked the reader held 5.0
+  to 5.8 GiB. For three seconds after a question ends a thread of the
+  reader's own (`give-back`) now gives the allocator that occasion a
+  hundred times a second, asking for no more than has come due: the
+  count takes 2 ms, and the reader holds 3.0 to 3.1 GiB two seconds
+  after the trace. A question asked in the seconds after a heavy one
+  can still wait for the allocator's own handing on, with that thread
+  as without it, because its own thread frees memory and may come to
+  what is due first: of counts asked every 10 ms for four seconds after
+  that trace about 0.3 per cent waited over 20 ms either way (22 of
+  7,101 with the thread, 28 of 7,102 without), the longest about a
+  tenth of a second (111 ms with it, 77 ms without)
+  ([what a reader holds](docs/running.md#what-a-reader-holds)).
 - **A merge goes through where the terms of the file it makes take more
   than 4 GiB of dictionary.** The index of a merged file is one row group,
   and the writer kept the place of each dictionary block within its row
