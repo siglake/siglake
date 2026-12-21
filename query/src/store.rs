@@ -1943,6 +1943,76 @@ mod tests {
         assert_eq!(reads.pace_passed.load(Relaxed), 2);
     }
 
+    /// A megabyte a second. One question waits with reads of four
+    /// megabytes, and for three hundred seconds a new question comes to
+    /// wait every two with thirty-six reads of thirty kilobytes, a
+    /// little more than may be given past a read: the first question is
+    /// sent its reads for having been passed, one after another. Then
+    /// no more come, and another question comes with reads of four
+    /// megabytes.
+    ///
+    /// The property held is that the one that comes is not sent, before
+    /// the first question's next reads, what the first was sent for
+    /// having been passed: the two are sent a read each in turn from
+    /// its first read. That is to hold whatever a read sent for having
+    /// been passed is counted as, and the lines that hold it are marked
+    /// as the property's. The lines marked as the rule's say the
+    /// figures of the rule there is, that such a read is counted to its
+    /// question as any is and the line's own comes to what the question
+    /// had had before it ([`Paced::counts`]): under another rule they
+    /// are others, and are to be changed with it.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_question_to_come_is_not_sent_all_that_another_was_sent_for_having_been_passed_before_it() {
+        let reads = Arc::new(Reads::default());
+        let pace = Pace::new(1 << 20, 0, reads.clone());
+        let began = tokio::time::Instant::now();
+        let first: Vec<_> = (0..120).map(|_| sent_at(&pace, began, 4 << 20, 1)).collect();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut short = Vec::new();
+        for whose in 0..150 {
+            short.extend((0..36).map(|_| sent_at(&pace, began, 30 << 10, 100 + whose)));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let sent = first.iter().filter(|read| read.is_finished()).count();
+        let passed = reads.pace_passed.load(Relaxed);
+        let had = pace.line.lock().unwrap().waiting.iter().find(|asks| asks.whose == 1).map(|asks| asks.had);
+        // The scenario's, under any rule: the first question's reads
+        // were sent for having been passed, all but a few of them.
+        assert!(sent >= 30 && passed >= 30, "{sent} of the first question's reads sent, {passed} for having been passed");
+        // THE RULE'S: thirty-seven of the first question's reads have
+        // been sent, all but the first of them for having been passed,
+        // and each was counted to it: it has had 148 megabytes.
+        assert_eq!((sent, passed, had), (37, 36, Some(148 << 20)));
+        let mut second = (0..60).map(|_| sent_at(&pace, began, 4 << 20, 2)).collect::<Vec<_>>().into_iter();
+        let mut first = first.into_iter().skip(sent);
+        let (mut of_first, mut of_second) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            of_first.push(first.next().unwrap().await.unwrap());
+            of_second.push(second.next().unwrap().await.unwrap());
+        }
+        // THE RULE'S, in words alone: the one that comes is counted as
+        // having had what the first had had before its last read, 144
+        // megabytes, and the two are sent a read each in turn from its
+        // first: its first three at 305.2, 314.2 and 322.2 s, the first
+        // question's next two at 309.2 and 318.2. Were the line's own
+        // left where it was at each read sent for having been passed,
+        // it would be 11.4 megabytes, the one that comes would be
+        // counted so, and when the first had been sent one read more
+        // for having been passed the second would be sent thirty-six in
+        // a row, 144 seconds of the pace, none of it counted as given
+        // past the first's next, which would be sent at 454.2 s.
+        //
+        // THE PROPERTY'S, under any rule: the first question's next
+        // read but one is sent before the third of the one that came;
+        let times = format!("the first question's next reads at {of_first:?}, the first of the one that came at {of_second:?}");
+        assert!(of_first[1] < of_second[2], "{times}");
+        // and from the first read of the one that came, the two are
+        // sent a read each in turn.
+        let turns: Vec<_> = of_first.iter().filter(|at| **at > of_second[0]).collect();
+        assert!(turns.len() >= 2 && of_second[0] < *turns[0] && *turns[0] < of_second[1] && of_second[1] < *turns[1] && *turns[1] < of_second[2], "{times}");
+        drop(short);
+    }
+
     /// A megabyte a second. One question is sent a tenth of a second of
     /// the pace; another's twenty reads of ten kilobytes wait behind
     /// that read, and one more of the first, which no one waits for when
