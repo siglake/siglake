@@ -432,12 +432,19 @@ pub enum Unanswered {
     /// read for it but what making its plan read, and it may be answered
     /// when it is asked again.
     Busy(anyhow::Error),
+    /// It asks for a part of another reader's question, and this reader
+    /// does not answer the part as it was asked ([`shared`]): the reader
+    /// that asks is of another build, the table is asked at a version the
+    /// store no longer has or at another list of its files, or the plan
+    /// has no place to cut. Nothing is wrong with the question, which one
+    /// reader may answer.
+    Part(anyhow::Error),
 }
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) | Unanswered::Busy(why) => write!(f, "{why:#}"),
+            Unanswered::Question(why) | Unanswered::Table(why) | Unanswered::Failed(why) | Unanswered::Store(why) | Unanswered::Memory(why) | Unanswered::Away(why) | Unanswered::Busy(why) | Unanswered::Part(why) => write!(f, "{why:#}"),
             Unanswered::Time(limit) => write!(f, "the question was given up after {} ms, as long as it might take", limit.as_millis()),
             Unanswered::Size(most) => write!(f, "the answer is of more than {most} bytes of rows, the most the reader holds of one that it sends whole: ask for fewer rows or columns. One sent as its rows are read (Accept: application/x-ndjson) may be of any length, and the reader holds about four batches of it, of up to 8192 rows each, until they are taken"),
             Unanswered::NotFor => f.write_str(NOT_FOR),
@@ -627,6 +634,11 @@ impl Unanswered {
         if causes().any(|cause| cause.is::<NotFor>()) {
             return Unanswered::NotFor;
         }
+        // A part of another reader's question that is not answered as it
+        // was asked, in the refusal's own words.
+        if let Some(refused) = causes().find_map(|cause| cause.downcast_ref::<shared::Refused>()) {
+            return Unanswered::Part(anyhow::Error::msg(refused.to_string()));
+        }
         // A task that ended without its result, as one that panicked does:
         // what it says of itself is the panic's own words, which are the
         // reader's to read and not the asker's.
@@ -720,6 +732,7 @@ impl Unanswered {
             Unanswered::Failed(_) => Unanswered::Failed(said()),
             Unanswered::Store(_) => Unanswered::Store(said()),
             Unanswered::Away(_) => Unanswered::Away(said()),
+            Unanswered::Part(_) => Unanswered::Part(said()),
             Unanswered::Time(limit) => Unanswered::Time(*limit),
             Unanswered::Size(most) => Unanswered::Size(*most),
             Unanswered::NotFor => Unanswered::NotFor,
@@ -734,7 +747,7 @@ impl Unanswered {
     /// What went wrong, for a caller that does not tell the kinds apart.
     fn said(self) -> anyhow::Error {
         match self {
-            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) | Unanswered::Busy(err) => err,
+            Unanswered::Question(err) | Unanswered::Table(err) | Unanswered::Failed(err) | Unanswered::Store(err) | Unanswered::Memory(err) | Unanswered::Away(err) | Unanswered::Busy(err) | Unanswered::Part(err) => err,
             why @ (Unanswered::Time(_) | Unanswered::Size(_) | Unanswered::NotFor) => anyhow::anyhow!("{why}"),
         }
     }
@@ -2006,6 +2019,46 @@ impl Engine {
         Ok(plan)
     }
 
+    /// The plan of the part `sent` of the question `frame` asks, made for
+    /// `question` as [`Engine::planned_for`] makes a whole question's, with
+    /// what the reply says of the part beside its columns. Two things are
+    /// not as there. The plan is made in the session the part is told to
+    /// ([`shared::Sent::planned`]), at the instant the question was asked,
+    /// and is held there to what planning may take as any question's is.
+    /// And the part is classed by the whole question, as its own plan
+    /// forecasts that ([`lanes::Lanes::class_among`]): the part of a long
+    /// question has its place among the long ones, which it may wait for
+    /// and may not get ([`Unanswered::Busy`]), and its plan is made again
+    /// for a long question's partitions, each time of a share of its own.
+    async fn part_planned_for(
+        &self,
+        frame: datafusion::dataframe::DataFrame,
+        sent: &shared::Sent,
+        question: &Arc<lanes::Question>,
+        mine: &held::Mine,
+    ) -> Result<(Arc<dyn datafusion::physical_plan::ExecutionPlan>, Arc<datafusion::execution::TaskContext>, std::collections::HashMap<String, String>), Unanswered> {
+        let settings = &self.lanes.settings;
+        let (state, asked) = frame.into_parts();
+        let again = (settings.on() && (settings.partitions > 0 || settings.scan_streams > 0)).then(|| state.clone());
+        let handed = |planned: shared::Planned| (planned.gives, Arc::new(planned.task.with_runtime(mine.env())), planned.said);
+        question.planned_again();
+        let planned = self.made_for(question, lanes::QUESTION.scope(question.clone(), sent.planned(state, &asked))).await.map_err(Unanswered::of)?;
+        let Some(why) = self.lanes.class_among(question, lanes::Shape::of(&planned.gives), sent.parts()) else { return Ok(handed(planned)) };
+        self.lanes.seat(question, why).await.map_err(|full| Unanswered::Busy(anyhow::Error::new(full)))?;
+        let Some(mut state) = again else { return Ok(handed(planned)) };
+        // As in [`Engine::planned_for`]: what the first plan is counted to
+        // hold goes back before the second is made.
+        drop(planned);
+        if settings.partitions > 0 {
+            state.config_mut().options_mut().execution.target_partitions = settings.partitions;
+        }
+        // As in [`Engine::planned_for`]: what is said of the part's plan is
+        // counted from here, and so said once.
+        question.planned_again_from(self.totals());
+        let planned = self.made_for(question, lanes::QUESTION.scope(question.clone(), sent.planned(state, &asked))).await.map_err(Unanswered::of)?;
+        Ok(handed(planned))
+    }
+
     /// The rows of `plan`, which is `question`'s: read on the long
     /// questions' threads where it is a long one and they have their own.
     /// When they are let go of, the reading the plan's scans are of is
@@ -2359,6 +2412,26 @@ impl Engine {
     /// [`Engine::rows_within`], with `told` told why there is no answer the
     /// moment it is known, here and as the rows are read ([`Told`]).
     pub(crate) async fn rows_known(&self, sql: &str, within: Within, told: Option<Told>) -> Result<Rows, Unanswered> {
+        self.rows_begun(sql, within, told, None).await
+    }
+
+    /// The part `sent` of the question `sql`, a batch at a time: what the
+    /// part gives where the question's plan is cut, for the reader that
+    /// asked for it to put with the other parts ([`shared`]). It is a
+    /// question here as any is: within what one may take and of the
+    /// workspaces its asker may read (`within`), with a count of its own of
+    /// what it holds, and with its place among the questions answered at
+    /// once, which whoever calls this gave it. [`Rows::schema`] says beside
+    /// the columns the terms the part was planned on and the words of its
+    /// cut. Refused, and not failed, where this reader does not answer the
+    /// part as it was asked ([`Unanswered::Part`]).
+    pub(crate) async fn part_known(&self, sql: &str, within: Within, sent: shared::Sent, told: Option<Told>) -> Result<Rows, Unanswered> {
+        self.rows_begun(sql, within, told, Some(sent)).await
+    }
+
+    /// [`Engine::rows_known`], or [`Engine::part_known`] where the question
+    /// is asked for a `part` of it.
+    async fn rows_begun(&self, sql: &str, within: Within, told: Option<Told>, part: Option<shared::Sent>) -> Result<Rows, Unanswered> {
         let until = within.time.map(|limit| (tokio::time::Instant::now() + limit, limit));
         let whole = within.of_every_workspace();
         let mut mine = self.mine();
@@ -2367,6 +2440,11 @@ impl Engine {
         let begin = watched.or_over(async {
             let mut begun = self.begin(&within);
             let started = begun.started;
+            // A part asked by a reader of another build is refused before
+            // any table is read for it.
+            if let Some(sent) = &part {
+                sent.of_this_build().map_err(Unanswered::of)?;
+            }
             self.load_named(sql).await.map_err(Unanswered::failed)?;
             begun.loaded = started.elapsed();
             // What this question holds of the scans' room, whichever of its scans holds it.
@@ -2374,7 +2452,7 @@ impl Engine {
             // As in [`Engine::answer`].
             held::reads_for(&share, self.scan_room.as_ref());
             let question = self.lanes.question_of(share.clone());
-            let (columns, plan, context) = loop {
+            let (columns, plan, context, said) = loop {
                 // As in [`Engine::answer`].
                 share.plans_again();
                 let frame = Engine::of_question(self.asked(sql, within.workspaces.as_deref()).await.map_err(|err| self.unasked(sql, err))?, &mine);
@@ -2382,7 +2460,15 @@ impl Engine {
                 begun.scanned = scanned.iter().map(|(name, _)| name.clone()).collect();
                 begun.framed = started.elapsed();
                 let columns: Vec<String> = frame.schema().fields().iter().map(|f| f.name().clone()).collect();
-                let (plan, context) = parquet_io::PLANNED_FOR.scope(share.clone(), self.planned_for(frame, &question, &mine)).await?;
+                // A part is planned of a share of its own each time its
+                // plan is made, and says what it was planned on.
+                let planned = async {
+                    match &part {
+                        Some(sent) => self.part_planned_for(frame, sent, &question, &mine).await.map(|(plan, context, said)| (plan, context, Some(said))),
+                        None => self.planned_for(frame, &question, &mine).await.map(|(plan, context)| (plan, context, None)),
+                    }
+                };
+                let (plan, context, said) = parquet_io::PLANNED_FOR.scope(share.clone(), planned).await?;
                 begun.planned = started.elapsed();
                 begun.to_read = scanned.iter().map(|(_, table)| share.planned(Some(table.planned_as()))).collect();
                 // The look for a later version of a table read for the
@@ -2394,7 +2480,7 @@ impl Engine {
                     moved |= table.settle().await.map_err(Unanswered::failed)?;
                 }
                 if !moved {
-                    break (columns, plan, context);
+                    break (columns, plan, context, said);
                 }
                 begun.again += 1;
                 // With a count of its own, once what the reading before
@@ -2409,14 +2495,19 @@ impl Engine {
             };
             let stream = self.rows_of(plan, context, &question).map_err(Unanswered::of)?;
             begun.question = Some(question);
-            Ok((columns, stream, begun))
+            // What a part says of itself is said beside its columns.
+            let schema = match said {
+                Some(said) => Arc::new(stream.schema().as_ref().clone().with_metadata(said)),
+                None => stream.schema(),
+            };
+            Ok((columns, schema, stream, begun))
         });
         let begun = match until {
             Some((at, limit)) => tokio::time::timeout_at(at, begin).await.unwrap_or(Err(Unanswered::Time(limit))),
             None => begin.await,
         };
         match begun {
-            Ok((columns, stream, begun)) => Ok(Rows { columns, schema: stream.schema(), stream: Some(stream), watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
+            Ok((columns, schema, stream, begun)) => Ok(Rows { columns, schema, stream: Some(stream), watched, left: within.rows, until, truncated: false, rows: 0, begun, mine, failed: None, told }),
             // As a question answered whole is told ([`Engine::run_within`]).
             Err(why) => {
                 let why = why.to_its_asker(whole);

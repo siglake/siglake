@@ -1,0 +1,866 @@
+//! A part of a question, asked of a reader as another reader of its
+//! deployment would ask it, and held to what [`crate::shared`] says of a
+//! reader that answers one. No reader asks yet: here the tests do.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
+use bytes::Bytes;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use http_body_util::{BodyExt, Full};
+use hyper::http::request::Builder;
+use hyper::{Request, StatusCode};
+use serde_json::{json, Value};
+use siglake::tokens::Tokens;
+
+use super::tests::{endpoint, metric, settled};
+use super::{handle, Endpoint, Limits};
+use crate::forms::tests::frames_of;
+use crate::shared::tests::{asked, asked_at, at, at_three_versions, gave, given, held_to, of_streams, opened, order_of, planned, planned_of, reader, said, sorted, time, uncut, when, work, Order, GATHERED, ROWS};
+use crate::shared::{cut_of, At, Gathering, Kind, Peers, Sent, Share, CUT, PEER, REFUSED, TERMS};
+use crate::{Engine, Within};
+
+/// The secret the readers of the tests' deployment were all started with.
+const SECRET: &str = "what the readers of the tests were all started with";
+
+/// What a part's reply says it is.
+const A_PART: &str = "application/vnd.siglake.part";
+
+/// `endpoint`, told that it has peers.
+fn told(endpoint: Arc<Endpoint>) -> Arc<Endpoint> {
+    endpoint.answers_parts(Arc::new(Peers::of(SECRET.as_bytes()).unwrap()));
+    endpoint
+}
+
+/// A reader that answers from `engine` and was told that it has peers.
+fn peer(engine: Engine) -> Arc<Endpoint> {
+    told(Endpoint::new(Arc::new(engine), None, true, Limits::default()))
+}
+
+/// A question as a reader of the tests' deployment sends one that asks
+/// for a part.
+fn as_a_peer() -> Builder {
+    Request::post("/api/v1/sql").header(PEER, SECRET)
+}
+
+/// The body that asks for the part of `sql` that `share` says.
+fn body(sql: &str, share: &Value) -> String {
+    json!({"query": sql, "share": share}).to_string()
+}
+
+/// `share`, with `key` said as `value`.
+fn with(share: &Value, key: &str, value: Value) -> Value {
+    let mut share = share.clone();
+    share.as_object_mut().unwrap().insert(key.to_string(), value);
+    share
+}
+
+/// What a reader replied: its status, what the reply says it is, and
+/// every byte of it. `Err` for a reply that was cut short, and for one of
+/// more than `most` bytes, which is not taken to its end.
+async fn taken(endpoint: &Arc<Endpoint>, request: Builder, body: &str, most: usize) -> Result<(StatusCode, String, Bytes), String> {
+    let response = handle(endpoint.clone(), request.body(Full::new(Bytes::from(body.to_string()))).unwrap()).await.unwrap();
+    let (status, is) = (response.status(), response.headers().get("content-type").unwrap().to_str().unwrap().to_string());
+    let (mut reply, mut body) = (Vec::new(), response.into_body());
+    while let Some(next) = body.frame().await {
+        let Ok(next) = next else { return Err(format!("the reply was cut short after {} bytes", reply.len())) };
+        reply.extend_from_slice(&next.into_data().unwrap_or_default());
+        if reply.len() > most {
+            return Err(format!("{MORE_THAN_HELD}: a reply of more than {most} bytes"));
+        }
+    }
+    Ok((status, is, Bytes::from(reply)))
+}
+
+/// What is said of a reply that is not taken to its end for its length.
+const MORE_THAN_HELD: &str = "more than is held here";
+
+/// The same, of a reply that is whole whatever its length.
+async fn replied(endpoint: &Arc<Endpoint>, request: Builder, body: &str) -> (StatusCode, String, Bytes) {
+    taken(endpoint, request, body, usize::MAX).await.unwrap_or_else(|why| panic!("{body}: {why}"))
+}
+
+/// A part as it came to the reader that asked for it.
+struct Came {
+    /// The terms it was planned on, and the words of its cut.
+    terms: String,
+    cut: String,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
+    /// How it ended, where its reply says.
+    ended: Option<Value>,
+}
+
+impl Came {
+    fn rows(&self) -> usize {
+        self.batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    /// What its last frame says, which it has.
+    fn ended(&self) -> &Value {
+        self.ended.as_ref().expect("a part's reply says how it ended")
+    }
+}
+
+/// A part's reply, read as the reader that asked for the part reads it:
+/// the frames, the Arrow stream they hold as far as it came, what is said
+/// beside its schema, and how the part ended where the reply says.
+fn came_of(reply: &[u8]) -> Result<Came, String> {
+    let (stream, ended) = frames_of(reply)?;
+    let reader = arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(stream), None).map_err(|err| err.to_string())?;
+    let schema = reader.schema();
+    let batches = reader.collect::<Result<Vec<RecordBatch>, _>>().map_err(|err| err.to_string())?;
+    let beside = |key: &str| schema.metadata().get(key).cloned().ok_or_else(|| format!("the reply does not say {key} beside its schema"));
+    let ended = ended.map(|ended| serde_json::from_str(&ended).map_err(|err| format!("{err}: {ended}"))).transpose()?;
+    Ok(Came { terms: beside(TERMS)?, cut: beside(CUT)?, schema, batches, ended })
+}
+
+/// The same, of a reply that is a part's.
+fn came(reply: &[u8]) -> Came {
+    came_of(reply).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// The part of `sql` that `share` says, which `endpoint` answers.
+async fn part(endpoint: &Arc<Endpoint>, sql: &str, share: &Value) -> Came {
+    let (status, is, reply) = replied(endpoint, as_a_peer(), &body(sql, share)).await;
+    assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART), "{sql}: {}", String::from_utf8_lossy(&reply));
+    came(&reply)
+}
+
+/// Wait until no place among the long questions is taken at `endpoint`,
+/// which is held to. A place is let go of when the task that answers its
+/// question lets go of the question: for a reply sent as it is read, a
+/// moment after its last bytes were taken ([`settled`]). A test that asks
+/// a long one next, of a reader that waits for a place no longer than a
+/// moment, waits here first.
+async fn places_free(endpoint: &Endpoint) {
+    let began = Instant::now();
+    while endpoint.engine.lanes().places_taken() > 0 && began.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(endpoint.engine.lanes().places_taken(), 0, "a place among the long questions is let go of when its question ends");
+}
+
+/// What a reader that gives no answer says: its status, the kind, and
+/// the words.
+async fn unanswered(endpoint: &Arc<Endpoint>, request: Builder, body: &str) -> (StatusCode, String, String) {
+    let (status, is, reply) = replied(endpoint, request, body).await;
+    assert_eq!(is, "application/json", "{body}: {status}");
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    (status, reply["kind"].as_str().unwrap().to_string(), reply["error"].as_str().unwrap().to_string())
+}
+
+/// The part of `sql` that `share` says, which `endpoint` refuses: the
+/// words of the refusal, of a status and a kind of its own.
+async fn refused(endpoint: &Arc<Endpoint>, sql: &str, share: &Value) -> String {
+    let (status, kind, why) = unanswered(endpoint, as_a_peer(), &body(sql, share)).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::CONFLICT, "part"), "{sql}: {why}");
+    assert!(why.starts_with(REFUSED), "{sql}: {why}");
+    why
+}
+
+/// The answer to `sql` in `of` parts, put together as a reader that asks
+/// would: its own part, `own`, is planned by `asking`, here; every other
+/// part is asked of `peer` and comes as its reply. Each part that came is
+/// held to the asking reader's own by its terms and its cut where the
+/// parts are put together ([`Gathering`]), and by its columns here. With
+/// the answer's rows, as lines in their order, the parts that came.
+async fn together(asking: &Engine, peer: &Arc<Endpoint>, sql: &str, of: usize, own: usize, asked: SystemTime, versions: &BTreeMap<String, At>) -> (Vec<String>, Vec<Came>) {
+    let share = Share::new(own, of, asked, versions.clone()).unwrap();
+    let (question, plan) = planned(asking, sql, Some(&share)).await;
+    let cut = cut_of(&question, &plan).unwrap().unwrap_or_else(|| panic!("{sql}: no place to cut"));
+    let columns = cut.below().schema();
+    let said_of = |schema: &SchemaRef| -> Vec<String> { schema.fields().iter().map(|field| format!("{} {}", field.name(), field.data_type())).collect() };
+    let mut gathering = Gathering::of(&share, cut);
+    let mut parts = Vec::new();
+    for part_of in (0..of).filter(|part| *part != own) {
+        let came = part(peer, sql, &said(part_of, of, asked, versions)).await;
+        // The columns are the cut's own, each of the type the asking reader's plan has it in.
+        assert_eq!(said_of(&came.schema), said_of(&columns), "{sql}: part {part_of}");
+        let batches: Vec<RecordBatch> = came.batches.iter().map(|batch| RecordBatch::try_new(columns.clone(), batch.columns().to_vec()).unwrap()).collect();
+        let rows: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(&[batches], columns.clone(), None).unwrap();
+        gathering.take(part_of, &came.terms, &came.cut, rows).unwrap_or_else(|err| panic!("{sql}: part {part_of}: {err}"));
+        parts.push(came);
+    }
+    (sorted(given(asking, gathering.over().unwrap()).await), parts)
+}
+
+/// The answer to `sql` by one reader.
+async fn alone(engine: &Engine, sql: &str) -> Vec<String> {
+    sorted(given(engine, planned(engine, sql, None).await.1).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_was_not_told_it_has_peers_knows_no_part() {
+    let reader = endpoint(Limits::default());
+    let share = said(0, 2, when(), &BTreeMap::new());
+    // What it says of `"share"` is what it says of any key it does not know: as before there were parts,
+    // whether or not the request bears a secret.
+    let (status, kind, unknown) = unanswered(&reader, Request::post("/api/v1/sql"), r#"{"query": "select 1", "shard": 2}"#).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::BAD_REQUEST, "request"));
+    for path in ["/api/v1/sql", "/api/v1/explain"] {
+        for request in [Request::post(path), Request::post(path).header(PEER, SECRET)] {
+            let (status, kind, why) = unanswered(&reader, request, &body("select 1", &share)).await;
+            assert_eq!((status, kind.as_str(), why.as_str()), (StatusCode::BAD_REQUEST, "request", unknown.replace("shard", "share").as_str()), "{path}");
+        }
+    }
+    // Told that it has peers, it reads the key: the same request is now one for a part.
+    let reader = told(reader);
+    let (status, kind, _) = unanswered(&reader, Request::post("/api/v1/sql"), &body("select 1", &share)).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::FORBIDDEN, "part"));
+    // And a key it does not know is still one.
+    let (status, _, why) = unanswered(&reader, as_a_peer(), r#"{"query": "select 1", "shard": 2}"#).await;
+    assert_eq!((status, why), (StatusCode::BAD_REQUEST, unknown));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_is_answered_to_a_request_that_bears_the_deployments_secret_and_to_no_other() {
+    let reader = told(endpoint(Limits::default()));
+    let asks = body("select 1", &said(0, 2, when(), &BTreeMap::new()));
+    let bearing = |secret: &str| Request::post("/api/v1/sql").header(PEER, secret);
+    let near = [format!("{SECRET}!"), SECRET[1..].to_string(), SECRET[..SECRET.len() - 1].to_string(), SECRET.to_uppercase(), "Bearer ".to_string() + SECRET, String::new()];
+    for request in near.iter().map(|secret| bearing(secret.as_str())).chain([Request::post("/api/v1/sql"), Request::post("/api/v1/sql").header("authorization", format!("Bearer {SECRET}"))]) {
+        let (status, kind, why) = unanswered(&reader, request, &asks).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::FORBIDDEN, "part"), "{why}");
+        // What it is told names the header, and not the secret.
+        assert!(why.contains(PEER) && !why.contains(SECRET) && !why.contains(&SECRET[..12]), "{why}");
+    }
+    // With the secret the part is taken up: this one is of a question that reads no table, which has
+    // no place to cut, and is refused as a part is.
+    for request in [as_a_peer(), bearing(&format!("  {SECRET} "))] {
+        let (status, kind, why) = unanswered(&reader, request, &asks).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::CONFLICT, "part"), "{why}");
+        assert!(why.starts_with(REFUSED) && why.contains("no place to cut"), "{why}");
+    }
+    // A question that is no part is answered with or without it.
+    for request in [Request::post("/api/v1/sql"), as_a_peer()] {
+        assert_eq!(replied(&reader, request, r#"{"query": "select 1 as one"}"#).await.0, StatusCode::OK);
+    }
+    // A reader is told once that it has peers: told again, it still answers to the first secret, and
+    // to no other.
+    reader.answers_parts(Arc::new(Peers::of(b"another secret").unwrap()));
+    assert_eq!(unanswered(&reader, as_a_peer(), &asks).await.0, StatusCode::CONFLICT);
+    assert_eq!(unanswered(&reader, bearing("another secret"), &asks).await.0, StatusCode::FORBIDDEN);
+    // Nothing that was refused for its secret was begun as a question: two were answered, and the
+    // three parts that had no place to cut were refused, which is no question that failed.
+    settled(&reader).await;
+    assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed"), metric(&reader, "siglake_query_questions_refused")), (2, 0, 3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_a_part_that_is_not_read_is_refused_as_any_body_is() {
+    let reader = told(endpoint(Limits::default()));
+    let share = said(1, 4, when(), &BTreeMap::new());
+    let without = |key: &str| {
+        let mut share = share.clone();
+        share.as_object_mut().unwrap().remove(key);
+        share
+    };
+    let wrong = [
+        json!(4),
+        without("part"),
+        without("build"),
+        with(&share, "parts", json!(4)),
+        with(&share, "part", json!(4)),
+        with(&share, "of", json!(0)),
+        with(&share, "asked_ns", json!("now")),
+        with(&share, "versions", json!({"t": 7})),
+        // Nothing is said of the lane the whole question is of: each reader tells that from its own part.
+        with(&share, "long_by", json!("rows")),
+    ];
+    for share in wrong {
+        let (status, kind, why) = unanswered(&reader, as_a_peer(), &body("select 1", &share)).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::BAD_REQUEST, "request"), "{share}: {why}");
+        assert!(why.contains(r#""share" is {"part": k, "of": n"#) || why.starts_with("there is no part "), "{share}: {why}");
+    }
+    // A part is not cut at a count of rows, and no plan is said of one.
+    let cut = json!({"query": "select 1", "share": share, "max_rows": 10}).to_string();
+    let (status, kind, why) = unanswered(&reader, as_a_peer(), &cut).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::BAD_REQUEST, "request"), "{why}");
+    assert!(why.contains(r#"no "max_rows""#), "{why}");
+    let (status, kind, why) = unanswered(&reader, Request::post("/api/v1/explain").header(PEER, SECRET), &body("select 1", &share)).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::BAD_REQUEST, "request"), "{why}");
+    assert!(why.contains("/api/v1/sql"), "{why}");
+    // Its time is its own to say, as any question's.
+    let timed = json!({"query": "select 1", "share": share, "timeout_ms": 5000}).to_string();
+    assert_eq!(unanswered(&reader, as_a_peer(), &timed).await.0, StatusCode::CONFLICT);
+    settled(&reader).await;
+    assert_eq!((metric(&reader, "siglake_query_questions"), metric(&reader, "siglake_query_questions_failed")), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_answers_the_part_it_is_sent_and_the_parts_put_together_are_the_answer() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-answered-{}", std::process::id()));
+    // Two readers of one table: one is asked the question, and asks the other for parts.
+    let asking = reader(&dir).await;
+    let peer = peer(opened(&dir, of_streams(4)).await);
+    let (table, held) = asked_at(&asking).await;
+    let told = BTreeMap::from([(table.clone(), held)]);
+    let mut answered = 0;
+    for (kind, sql, _) in GATHERED {
+        let whole = alone(&asking, sql).await;
+        assert!(!whole.is_empty(), "{sql}");
+        // Told the version the reader that asks holds, and told none, where the part is planned at the
+        // version its reader holds, which here is the same.
+        for versions in [&told, &BTreeMap::new()] {
+            // Whichever part is the asking reader's own.
+            for own in [0, 2] {
+                let (answer, parts) = together(&asking, &peer, sql, 3, own, when(), versions).await;
+                assert_eq!(answer, whole, "{sql}: asked of the reader of part {own}");
+                for came in &parts {
+                    // What it says beside its columns: the terms every part of the question was planned on,
+                    // which say the version and its list of files, and the cut, which says its kind.
+                    assert!(came.terms.starts_with("3 parts; ") && came.terms.contains(&format!("{table}@{held} by ")), "{sql}: {}", came.terms);
+                    assert!(came.cut.starts_with(&format!("{kind} ")), "{sql}: {}", came.cut);
+                    // And how it ended is the last of its reply: with every row it gave, counted.
+                    let ended = came.ended();
+                    assert_eq!((ended["row_count"].as_u64(), &ended["truncated"], ended.get("error")), (Some(came.rows() as u64), &json!(false), None), "{sql}: {ended}");
+                    assert!(ended["stats"]["elapsed_ms"].as_f64().is_some() && ended["stats"]["planned"]["files"].as_u64().is_some(), "{sql}: {ended}");
+                    // What it hands on is put together across its reader's streams first: each of the three
+                    // groups once, and of a sort that keeps twenty rows no more than twenty.
+                    let most = match kind {
+                        Kind::States => 3,
+                        Kind::Sorted => 20,
+                        Kind::Rows | Kind::Counts => ROWS,
+                    };
+                    assert!(came.rows() <= most, "{sql}: {} rows", came.rows());
+                    answered += 1;
+                }
+                assert!(parts.iter().all(|came| came.terms == parts[0].terms && came.cut == parts[0].cut), "{sql}");
+            }
+        }
+        // Of two parts, the other reader's has rows, and of the table's rows it has some and not all.
+        let (answer, parts) = together(&asking, &peer, sql, 2, 0, when(), &told).await;
+        answered += 1;
+        assert_eq!(answer, whole, "{sql}: in two parts");
+        assert!(parts[0].rows() > 0 && (kind != Kind::Rows || parts[0].rows() < ROWS), "{sql}: {} rows", parts[0].rows());
+    }
+    // A part's reply is in a part's form whatever its request says it accepts.
+    let share = said(1, 2, when(), &told);
+    for accept in ["application/x-ndjson", "application/vnd.apache.arrow.stream", "text/csv"] {
+        let (status, is, reply) = replied(&peer, as_a_peer().header("accept", accept), &body(GATHERED[1].1, &share)).await;
+        assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART), "{accept}");
+        assert!(came(&reply).rows() > 0, "{accept}");
+        answered += 1;
+    }
+    // Each was a question of the reader's, answered.
+    settled(&peer).await;
+    assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_refused")), (answered, 0, 0));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_is_not_cut_at_the_count_of_rows_an_answer_sent_whole_is_cut_at() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-rows-{}", std::process::id()));
+    // A reader that sends no more than five rows of an answer sent whole.
+    let peer = told(Endpoint::new(Arc::new(reader(&dir).await), None, true, Limits { rows: Some(5), ..Limits::default() }));
+    let sql = GATHERED[0].1;
+    let (status, _, reply) = replied(&peer, Request::post("/api/v1/sql"), &json!({"query": sql}).to_string()).await;
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!((status, reply["row_count"].as_u64(), &reply["truncated"]), (StatusCode::OK, Some(5), &json!(true)), "{reply}");
+    // A part is every row its plan gives where it is cut: what it leaves out, the answer is without.
+    let came = part(&peer, sql, &said(0, 1, when(), &BTreeMap::new())).await;
+    assert_eq!((came.rows(), &came.ended()["truncated"]), (ROWS, &json!(false)), "{}", came.ended());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_part_of_a_question_sent_has_the_now_it_was_asked_at() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-now-{}", std::process::id()));
+    let asking = reader(&dir).await;
+    let peer = peer(opened(&dir, of_streams(4)).await);
+    // Asked a quarter of an hour after record 1,000's time, whenever the reader that is sent a part
+    // plans it: its clock says a time years later.
+    let asked = UNIX_EPOCH + Duration::from_nanos(time(1_000) as u64) + Duration::from_secs(900);
+    let sql = "select body from logs where timestamp > now() - interval '15 minutes'";
+    let since = alone(&asking, &format!("select body from logs where timestamp > {}", at(1_000))).await;
+    assert_eq!(since.len(), ROWS - 1_001);
+    for own in [0, 1] {
+        let (answer, parts) = together(&asking, &peer, sql, 2, own, asked, &BTreeMap::new()).await;
+        assert_eq!(answer, since, "asked of the reader of part {own}");
+        assert!(parts[0].terms.contains(&format!("asked at {};", time(1_000) + 900_000_000_000)), "{}", parts[0].terms);
+    }
+    // The one instant that nanoseconds in 64 bits say and that is no date is refused, and is no fault of the reader's.
+    let far = with(&said(0, 2, when(), &BTreeMap::new()), "asked_ns", json!(i64::MIN));
+    assert!(refused(&peer, sql, &far).await.contains("292 years"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_asked_by_a_reader_of_another_build_is_refused_before_anything_is_read_for_it() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-build-{}", std::process::id()));
+    let peer = peer(reader(&dir).await);
+    let before = work(&peer.engine);
+    let another = with(&said(0, 2, when(), &BTreeMap::new()), "build", json!("0.0.0 (another)"));
+    let why = refused(&peer, GATHERED[1].1, &another).await;
+    assert!(why.contains("[0.0.0 (another)]") && why.contains(&format!("[{}]", siglake::version::version())), "{why}");
+    // Nothing of the table was asked for it. Nor was the question read at all: one that names a table
+    // there is none of, or that is no question, is refused for its build before it is told so.
+    assert_eq!(work(&peer.engine), before);
+    for sql in ["select count(*) from nowhere group by nothing", "not a question"] {
+        refused(&peer, sql, &another).await;
+    }
+    // Refused, which is counted as that and as nothing else: no question that failed.
+    settled(&peer).await;
+    assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_refused")), (0, 0, 3));
+    // Of this build, the same part is answered.
+    assert!(part(&peer, GATHERED[1].1, &said(0, 2, when(), &BTreeMap::new())).await.rows() > 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_is_answered_at_the_version_it_is_told_and_refused_where_that_cannot_be() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-told-{}", std::process::id()));
+    let ([early, _middle, late], _table, _store) = at_three_versions(&dir).await;
+    let (table, at_early) = asked_at(&early).await;
+    let at_late = asked_at(&late).await.1;
+    assert!(at_early.version < at_late.version);
+    // The reader that is asked for parts holds the latest version; the one that asks holds the first.
+    let peer = peer(late);
+    let told = BTreeMap::from([(table.clone(), at_early)]);
+    for (kind, sql, _) in GATHERED {
+        let (whole, newest) = (alone(&early, sql).await, alone(&peer.engine, sql).await);
+        // The two versions answer otherwise (the few rows a sort keeps may be the same ones).
+        assert!(kind == Kind::Sorted || whole != newest, "{sql}");
+        for own in [0, 1] {
+            let (answer, parts) = together(&early, &peer, sql, 2, own, when(), &told).await;
+            assert_eq!(answer, whole, "{sql}: asked of the reader of part {own}");
+            assert!(parts[0].terms.contains(&format!("{table}@{at_early} by ")), "{sql}: {}", parts[0].terms);
+        }
+    }
+    settled(&peer).await;
+    let answered = metric(&peer, "siglake_query_questions");
+    assert_eq!((answered, metric(&peer, "siglake_query_questions_refused")), (8, 0));
+
+    // What this reader does not answer as it was asked is refused with a status of its own, in words
+    // that say why, and is no question that failed.
+    let sql = GATHERED[1].1;
+    let told_at = |at: At| said(0, 2, when(), &BTreeMap::from([(table.clone(), at)]));
+    // A version the store has none of.
+    let gone = At { version: at_late.version + 5, ..at_late };
+    assert!(refused(&peer, sql, &told_at(gone)).await.contains(&format!("the store has no version {}", gone.version)));
+    // Another list of a version's files than this reader's: nothing is asked of the table's files for it.
+    let before = work(&peer.engine);
+    let other = At { list: at_late.list ^ 1, ..at_late };
+    assert!(refused(&peer, sql, &told_at(other)).await.contains("this reader's list of that version is another"));
+    assert_eq!(work(&peer.engine), before);
+    // A table that is not among those whose versions were told.
+    let unnamed = said(0, 2, when(), &BTreeMap::from([("0000000000000000".to_string(), at_late)]));
+    assert!(refused(&peer, sql, &unnamed).await.contains("not among the tables whose versions it was asked at"));
+    // A plan with no place to cut, whatever keeps it from having one.
+    let mut refusals = 3;
+    for (sql, why) in uncut() {
+        let refusal = refused(&peer, &sql, &said(1, 2, when(), &BTreeMap::new())).await;
+        assert!(refusal.contains("no place to cut"), "{sql} ({why}): {refusal}");
+        refusals += 1;
+    }
+    settled(&peer).await;
+    assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_refused")), (answered, 0, refusals));
+    // What is wrong with the question itself is told as it is of any question.
+    let (status, kind, _) = unanswered(&peer, as_a_peer(), &body("select nothing from logs", &said(0, 2, when(), &BTreeMap::new()))).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::BAD_REQUEST, "question"));
+    let (status, kind, _) = unanswered(&peer, as_a_peer(), &body("select count(*) from nowhere", &said(0, 2, when(), &BTreeMap::new()))).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::NOT_FOUND, "table"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn how_a_part_ended_is_the_last_of_its_reply_whatever_ended_it() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-ended-{}", std::process::id()));
+    let peer = peer(reader(&dir).await);
+    let sql = GATHERED[1].1;
+    let share = said(0, 2, when(), &BTreeMap::new());
+    // Answered: its rows, counted.
+    let whole = part(&peer, sql, &share).await;
+    assert_eq!(whole.ended()["row_count"].as_u64(), Some(whole.rows() as u64));
+    assert!(whole.rows() > 0);
+    let said_wrong = |came: &Came| (came.ended()["kind"].as_str().map(str::to_string), came.ended().get("row_count").cloned());
+
+    // Its first rows could not be written: the reply has begun, with its schema, and says what went wrong.
+    *peer.writing_fails_at.lock().unwrap() = Some(1);
+    let failed = part(&peer, sql, &share).await;
+    *peer.writing_fails_at.lock().unwrap() = None;
+    assert_eq!((failed.rows(), said_wrong(&failed)), (0, (Some("failed".to_string()), None)), "{}", failed.ended());
+    assert_eq!((&failed.terms, &failed.cut), (&whole.terms, &whole.cut));
+
+    // The reading ended without a word after its first rows, as one that panics does: so says the reply.
+    *peer.reading_ends_after.lock().unwrap() = Some(1);
+    let ended = part(&peer, sql, &share).await;
+    *peer.reading_ends_after.lock().unwrap() = None;
+    assert!(ended.rows() > 0 && ended.rows() <= whole.rows(), "{} rows of {}", ended.rows(), whole.rows());
+    assert_eq!(said_wrong(&ended), (Some("failed".to_string()), None), "{}", ended.ended());
+    assert!(ended.ended()["error"].as_str().unwrap().contains("ended before the answer did"), "{}", ended.ended());
+
+    // The part's time was over while its rows were being read: the threads that take requests say so.
+    // The time is long enough for the first rows on a machine that is busy with other things; the
+    // reading then waits it out.
+    *peer.reading_waits.lock().unwrap() = Some(("letters", 1));
+    let timed = |ms: u64| json!({"query": sql, "share": share, "timeout_ms": ms}).to_string();
+    let (status, is, reply) = replied(&peer, as_a_peer(), &timed(1500)).await;
+    *peer.reading_waits.lock().unwrap() = None;
+    assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART));
+    let late = came(&reply);
+    assert!(late.rows() > 0 && late.rows() <= whole.rows(), "{} rows of {}", late.rows(), whole.rows());
+    assert_eq!(said_wrong(&late), (Some("time".to_string()), None), "{}", late.ended());
+
+    // And before any row: as any question out of time is told, with a status.
+    *peer.reading_waits.lock().unwrap() = Some(("letters", 0));
+    let (status, kind, _) = unanswered(&peer, as_a_peer(), &timed(300)).await;
+    *peer.reading_waits.lock().unwrap() = None;
+    assert_eq!((status, kind.as_str()), (StatusCode::GATEWAY_TIMEOUT, "time"));
+    settled(&peer).await;
+    assert_eq!((metric(&peer, "siglake_query_questions"), metric(&peer, "siglake_query_questions_failed"), metric(&peer, "siglake_query_questions_out_of_time")), (5, 4, 2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_is_its_askers_question_and_bears_the_askers_token() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-token-{}", std::process::id()));
+    let engine = reader(&dir).await;
+    let path = std::env::temp_dir().join(format!("siglake-parts-tokens-{}.json", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"{"tokens": [
+            {"name": "dashboards", "token": "ask-acme", "ask": ["acme"]},
+            {"name": "collector", "token": "send-all", "send": ["*"]},
+            {"name": "operators", "token": "all of it", "send": ["*"], "ask": ["*"]}
+        ]}"#,
+    )
+    .unwrap();
+    let closed = told(Endpoint::new(Arc::new(engine), Some(Arc::new(Tokens::open(&path).unwrap())), true, Limits::default()));
+    let asks = body(GATHERED[1].1, &said(0, 2, when(), &BTreeMap::new()));
+    let with_token = |token: &str| as_a_peer().header("authorization", format!("Bearer {token}"));
+    // The secret is no token: a part without its asker's is refused as any question is.
+    let (status, kind, _) = unanswered(&closed, as_a_peer(), &asks).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::UNAUTHORIZED, "token"));
+    let (status, kind, _) = unanswered(&closed, with_token("nobodys"), &asks).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::UNAUTHORIZED, "token"));
+    // A token that is not for the workspace of the table, and one that is for asking nothing.
+    for token in ["ask-acme", "send-all"] {
+        let (status, kind, why) = unanswered(&closed, with_token(token), &asks).await;
+        assert_eq!((status, kind.as_str()), (StatusCode::FORBIDDEN, "token"), "{token}: {why}");
+    }
+    // And a token is no secret: with one that may ask of everything, and without the secret, no part.
+    let (status, kind, _) = unanswered(&closed, Request::post("/api/v1/sql").header("authorization", "Bearer all of it"), &asks).await;
+    assert_eq!((status, kind.as_str()), (StatusCode::FORBIDDEN, "part"));
+    // With both, the part.
+    let (status, is, reply) = replied(&closed, with_token("all of it"), &asks).await;
+    assert_eq!((status, is.as_str()), (StatusCode::OK, A_PART));
+    assert!(came(&reply).rows() > 0);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_has_a_place_among_the_questions_answered_at_once_or_is_told_to_come_back() {
+    let reader = told(endpoint(Limits { at_once: Some(1), ..Limits::default() }));
+    // More rows than any machine sums in the time it may take.
+    let long = r#"{"query": "select sum(value % 7) as n from generate_series(1, 1000000000000)", "timeout_ms": 1500}"#;
+    let first = tokio::spawn({
+        let reader = reader.clone();
+        async move { replied(&reader, Request::post("/api/v1/sql"), long).await.0 }
+    });
+    while metric(&reader, "siglake_query_questions_under_way") == 0 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let asks = body("select 1", &said(0, 2, when(), &BTreeMap::new()));
+    let response = handle(reader.clone(), as_a_peer().body(Full::new(Bytes::from(asks.clone()))).unwrap()).await.unwrap();
+    assert_eq!((response.status(), response.headers().get("retry-after").map(|after| after.as_bytes())), (StatusCode::SERVICE_UNAVAILABLE, Some(&b"1"[..])));
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(reply["kind"], "busy");
+    assert_eq!(metric(&reader, "siglake_query_questions_refused"), 1);
+    assert_eq!(first.await.unwrap(), StatusCode::GATEWAY_TIMEOUT);
+    // With the place free it is taken up.
+    settled(&reader).await;
+    assert_eq!(unanswered(&reader, as_a_peer(), &asks).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_is_of_the_lane_of_the_whole_question_as_its_own_plan_forecasts_it() {
+    let dir = std::env::temp_dir().join(format!("siglake-parts-lane-{}", std::process::id()));
+    // A reader that holds no question apart, of which a part's reply says what the part's own plan hands its
+    // grouping.
+    let plain = peer(reader(&dir).await);
+    let sql = GATHERED[1].1;
+    let own = |came: &Came| {
+        let stats = &came.ended()["stats"];
+        assert!(stats["planned"]["grouped"] == true && stats.get("long_by").is_none(), "{stats}");
+        stats["planned"]["rows"].as_u64().unwrap()
+    };
+    // A reader that holds a question apart as a long one when a grouping is handed more than so many rows, answers
+    // one such at a time, and plans them for one partition.
+    let held_apart = |long_rows: u64| {
+        let lanes = crate::lanes::Settings { long_rows, at_once: 1, wait: Duration::from_millis(50), partitions: 1, ..crate::lanes::Settings::default() };
+        opened(&dir, crate::Options { lanes, ..of_streams(4) })
+    };
+
+    // A part is classed by the whole question, and what a reader knows of that is what its part forecasts: its own
+    // rows, times the parts. A reader whose count is that many holds the part no longer apart than one row more
+    // would be, and a reader whose count is a row less holds it apart: in two parts and in four.
+    for of in [2, 4] {
+        let share = said(0, of, when(), &BTreeMap::new());
+        let rows = own(&part(&plain, sql, &share).await);
+        assert!(rows > 0, "part 0 of {of}");
+        for (long_rows, long_by) in [(of as u64 * rows, None), (of as u64 * rows - 1, Some("rows"))] {
+            let reader = peer(held_apart(long_rows).await);
+            let came = part(&reader, sql, &share).await;
+            assert_eq!(came.ended()["stats"]["long_by"].as_str(), long_by, "part 0 of {of}, long from {long_rows} rows: {}", came.ended());
+        }
+    }
+
+    // A reader whose count the whole question's rows are over, and the rows of its part of two are not: the whole
+    // question is a long one there, and so is the part, which is in every way the part a reader without lanes
+    // gives.
+    let share = said(0, 2, when(), &BTreeMap::new());
+    let short = part(&plain, sql, &share).await;
+    let rows = own(&short);
+    assert!((rows as usize) < ROWS);
+    let apart = peer(held_apart(rows).await);
+    let (status, _, reply) = replied(&apart, Request::post("/api/v1/sql"), &json!({"query": sql}).to_string()).await;
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert_eq!((status, reply["stats"]["long_by"].as_str()), (StatusCode::OK, Some("rows")), "{reply}");
+    places_free(&apart).await;
+    let long = part(&apart, sql, &share).await;
+    assert_eq!(long.ended()["stats"]["long_by"].as_str(), Some("rows"), "{}", long.ended());
+    assert_eq!((long.rows(), &long.terms, &long.cut), (short.rows(), &short.terms, &short.cut));
+
+    // A part that is long has its plan made again for a long question's partitions, as a whole question has.
+    let streams = |reader: &Arc<Endpoint>| {
+        let (engine, share) = (reader.engine.clone(), share.clone());
+        async move {
+            let sent = Sent::of(&share).unwrap();
+            let (question, mine) = (engine.lanes.question(), engine.mine());
+            // What the plan's scans are left with is counted to the question, as it is where a reader plans one.
+            let planned = engine.part_planned_for(asked(&engine, sql).await, &sent, &question, &mine);
+            let (plan, _, _) = crate::parquet_io::PLANNED_FOR.scope(question.share().clone(), planned).await.unwrap_or_else(|why| panic!("{why}"));
+            (plan.output_partitioning().partition_count(), question.is_long())
+        }
+    };
+    places_free(&apart).await;
+    assert_eq!((streams(&plain).await, streams(&apart).await), ((4, false), (1, true)));
+
+    // And where every place among the long ones is taken, it is told to come back; a part of a question that is
+    // not long is answered meanwhile, as a short question is.
+    places_free(&apart).await;
+    let held = apart.engine.rows_within(sql, Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(apart.engine.lanes().places_taken(), 1);
+    let response = handle(apart.clone(), as_a_peer().body(Full::new(Bytes::from(body(sql, &share)))).unwrap()).await.unwrap();
+    assert!(response.status() == StatusCode::SERVICE_UNAVAILABLE && response.headers().contains_key("retry-after"), "{}", response.status());
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(reply["kind"], "long", "{reply}");
+    assert!(part(&apart, GATHERED[0].1, &share).await.rows() > 0);
+    drop(held);
+    places_free(&apart).await;
+    assert_eq!(part(&apart, sql, &share).await.rows(), short.rows());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A part of `sql` asked of `endpoint` and taken whole: with it the bytes
+/// of its reply and the seconds from the asking to the reply's end. `Err`
+/// says what came in its place, or what of the reply is not a whole part.
+async fn asked_for(endpoint: &Arc<Endpoint>, sql: &str, share: &Value, most: usize) -> Result<(Came, usize, f64), String> {
+    let began = Instant::now();
+    let (status, is, reply) = taken(endpoint, as_a_peer(), &body(sql, share), most).await?;
+    if (status, is.as_str()) != (StatusCode::OK, A_PART) {
+        return Err(format!("{status}: {}", String::from_utf8_lossy(&reply[..reply.len().min(600)])));
+    }
+    let came = came_of(&reply)?;
+    let seconds = began.elapsed().as_secs_f64();
+    match &came.ended {
+        Some(ended) if ended.get("error").is_none() && ended["row_count"].as_u64() == Some(came.rows() as u64) => Ok((came, reply.len(), seconds)),
+        Some(ended) => Err(format!("{} rows came of a part that ended so: {ended}", came.rows())),
+        None => Err(format!("{} rows came of a part whose reply does not say how it ended", came.rows())),
+    }
+}
+
+/// Questions of a table that is there already, answered in parts as a
+/// reader that asks would have them answered: its own part is planned
+/// here, every other part is asked of another reader of the table through
+/// that reader's handler, as a peer's request, and comes as its reply;
+/// what the parts give together is held to what the whole plan gives.
+/// READ ONLY: nothing is written to the table, and nothing is registered
+/// anywhere. The parts are asked one after another, so the seconds of
+/// each are of a part alone on the machine.
+///
+/// `SIGLAKE_PARTS_TABLE` is the table, as `name=location`, under the name
+/// the questions call it by; `SIGLAKE_PARTS_QUESTIONS` a file of them, a
+/// JSON list of objects with an `id` and the `sql`; `SIGLAKE_PARTS_ONLY`
+/// the ids to ask, where not all; `SIGLAKE_PARTS_OF` the counts of parts
+/// each is asked in (2, 4 and 7 unless told). `SIGLAKE_PARTS_OUT` is a
+/// file a line of JSON is added to for each question: what came of it
+/// (`outcome`: `equal` or `differs` where the parts' answer was held to
+/// the whole plan's, `not all held` where it was for some counts and the
+/// parts of another were more than the test holds, `no cut` where the
+/// plan has no place to cut and the other reader refused its part for
+/// that, `the whole plan failed`, `failed`), the whole plan's rows and
+/// seconds, and under `sent_<n>`, for each count: whether the answers
+/// were the same (no value where the parts were not all held) and how
+/// that was told, and of each part asked its rows, the bytes of its
+/// reply and its seconds.
+///
+/// An answer of more rows than `SIGLAKE_PARTS_MOST_ROWS` (200,000) is
+/// held by the count of its rows and a sum of them; a whole plan that has
+/// not answered within `SIGLAKE_PARTS_MOST_SECONDS` (300) is not held to
+/// anything; `SIGLAKE_PARTS_MOST_BYTES` (no most, unless told) is the
+/// memory the questions of each reader may hold; and where the replies
+/// to the parts of one asking are of more bytes between them than
+/// `SIGLAKE_PARTS_MOST_REPLY` (2 GiB), the part that passes it is not
+/// taken to its end and that asking is held to nothing: the test holds
+/// every part's rows before it puts them together, which no reader that
+/// asks would.
+///
+/// With `SIGLAKE_PARTS_WHOLE_AT`, the location of a table at rest that is
+/// the table as it was at an earlier version: the whole plan is of that
+/// table, and the parts are of the table itself, each told the earlier
+/// version, by two readers that hold a later one.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "reads the table SIGLAKE_PARTS_TABLE names"]
+async fn the_parts_sent_of_questions_of_a_table_that_is_there_answer_as_the_whole_plan() {
+    let named = |name: &str| std::env::var(name).ok().filter(|said| !said.trim().is_empty());
+    let table = named("SIGLAKE_PARTS_TABLE").expect("SIGLAKE_PARTS_TABLE: the table, as name=location");
+    let (name, location) = table.split_once('=').expect("SIGLAKE_PARTS_TABLE: name=location");
+    let questions = std::fs::read_to_string(named("SIGLAKE_PARTS_QUESTIONS").expect("SIGLAKE_PARTS_QUESTIONS: a file of questions")).unwrap();
+    let questions: Vec<Value> = serde_json::from_str(&questions).expect("a JSON list of questions");
+    let only: Option<Vec<String>> = named("SIGLAKE_PARTS_ONLY").map(|only| only.split(',').map(|id| id.trim().to_string()).collect());
+    let counts: Vec<usize> = named("SIGLAKE_PARTS_OF").map_or(vec![2, 4, 7], |counts| counts.split(',').map(|of| of.trim().parse().expect("SIGLAKE_PARTS_OF: counts of parts")).collect());
+    let most: usize = named("SIGLAKE_PARTS_MOST_ROWS").map_or(200_000, |most| most.parse().expect("SIGLAKE_PARTS_MOST_ROWS: a count of rows"));
+    let within = Duration::from_secs(named("SIGLAKE_PARTS_MOST_SECONDS").map_or(300, |most| most.parse().expect("SIGLAKE_PARTS_MOST_SECONDS: seconds")));
+    let bytes: usize = named("SIGLAKE_PARTS_MOST_BYTES").map_or(0, |most| most.parse().expect("SIGLAKE_PARTS_MOST_BYTES: bytes"));
+    let most_of_a_reply: usize = named("SIGLAKE_PARTS_MOST_REPLY").map_or(2 << 30, |most| most.parse().expect("SIGLAKE_PARTS_MOST_REPLY: bytes"));
+    let mut out = named("SIGLAKE_PARTS_OUT").map(|out| std::fs::OpenOptions::new().create(true).append(true).open(out).unwrap());
+    let reader_of = |location: &str| Engine::with_catalog(&[(name.to_string(), location.to_string())], &crate::Options { questions_memory_bytes: bytes, ..crate::Options::default() }, None).unwrap();
+    // The reader that is asked the question, and the one it asks for parts: two readers of the one table.
+    let asking = reader_of(location);
+    let answering = told(Endpoint::new(Arc::new(reader_of(location)), None, true, Limits { time: Some(within * 4), ..Limits::default() }));
+    let earlier = named("SIGLAKE_PARTS_WHOLE_AT").map(|location| reader_of(&location));
+    let mut differing = Vec::new();
+    for question in &questions {
+        let (id, sql) = (question["id"].as_str().expect("a question's id"), question["sql"].as_str().expect("a question's sql"));
+        if only.as_ref().is_some_and(|only| !only.iter().any(|only| only == id)) {
+            continue;
+        }
+        let mut line = json!({"id": id, "sql": sql, "table": location});
+        let ended = async {
+            asking.load_named(sql).await.map_err(|err| format!("{err:#}"))?;
+            let frame = asking.asked(sql, None).await.map_err(|err| err.to_string())?;
+            // The whole plan: the asking reader's own, or the plan of the reader of the table as it was.
+            let (of_whole, whole_frame) = match &earlier {
+                Some(earlier) => {
+                    earlier.load_named(sql).await.map_err(|err| format!("{err:#}"))?;
+                    (earlier, earlier.asked(sql, None).await.map_err(|err| err.to_string())?)
+                }
+                None => (&asking, frame.clone()),
+            };
+            let (question, whole) = planned_of(&whole_frame, None).await.map_err(|err| err.to_string())?;
+            // Every part is asked at the instant the whole plan was, and at the versions the asking
+            // reader holds: or, of the table as it was, at the version that one is at.
+            let asked_at: SystemTime = whole_frame.clone().into_parts().0.execution_props().query_execution_start_time.map_or_else(SystemTime::now, SystemTime::from);
+            let versions = match &earlier {
+                Some(earlier) => {
+                    let (at, held) = (earlier.tables()[0].1.snapshot().expect("the table as it was, read").0, asking.tables()[0].1.snapshot().expect("the table, read").0);
+                    (line["at"], line["held"]) = (at.into(), held.into());
+                    let (table, at) = asking.tables()[0].1.asked_at_version(at).await.map_err(|err| err.to_string())?;
+                    BTreeMap::from([(table, at)])
+                }
+                None => {
+                    let first = Share::new(0, 1, asked_at, BTreeMap::new()).map_err(|err| err.to_string())?;
+                    planned_of(&frame, Some(&first)).await.map_err(|err| err.to_string())?;
+                    first.versions()
+                }
+            };
+            let (order, kept) = order_of(&question);
+            let keys = match &order {
+                Order::By(keys) => keys.clone(),
+                _ => Vec::new(),
+            };
+            let whole = match gave(whole, of_whole.ctx.task_ctx(), &keys, most, within).await {
+                Ok(whole) => whole,
+                Err(why) => {
+                    line["whole"] = json!({"failed": why});
+                    return Ok("the whole plan failed");
+                }
+            };
+            line["whole"] = json!({"rows": whole.rows, "seconds": whole.seconds});
+            let (mut same, mut all_held) = (true, true);
+            for of in counts.iter().copied() {
+                let share = Share::new(0, of, asked_at, versions.clone()).map_err(|err| err.to_string())?;
+                let (asked, plan) = planned_of(&frame, Some(&share)).await.map_err(|err| err.to_string())?;
+                let Some(cut) = cut_of(&asked, &plan).map_err(|err| err.to_string())? else {
+                    // No place to cut here: the other reader finds none either, and says so of a part.
+                    let (status, _, reply) = taken(&answering, as_a_peer(), &body(sql, &said(of - 1, of, asked_at, &versions)), most_of_a_reply).await?;
+                    let reply = String::from_utf8_lossy(&reply[..reply.len().min(600)]).to_string();
+                    line["cut"] = "none".into();
+                    return match status == StatusCode::CONFLICT && reply.contains(REFUSED) && reply.contains("no place to cut") {
+                        true => Ok("no cut"),
+                        false => Err(format!("no place to cut here, and the reader asked for part {} of {of} says {status}: {reply}", of - 1)),
+                    };
+                };
+                (line["cut"], line["reads"]) = (cut.kind().to_string().into(), cut.reads().into());
+                let columns = cut.below().schema();
+                let mut gathering = Gathering::of(&share, cut);
+                let (mut parts, mut how, mut replies) = (Vec::new(), None, 0usize);
+                for part in 1..of {
+                    let (came, reply, seconds) = match asked_for(&answering, sql, &said(part, of, asked_at, &versions), most_of_a_reply.saturating_sub(replies)).await {
+                        Ok(came) => came,
+                        Err(why) => {
+                            how = Some(format!("part {part}: {why}"));
+                            break;
+                        }
+                    };
+                    replies += reply;
+                    parts.push(json!({"part": part, "rows": came.rows(), "bytes": reply, "seconds": seconds, "long_by": came.ended()["stats"].get("long_by")}));
+                    let batches: Result<Vec<RecordBatch>, _> = came.batches.iter().map(|batch| RecordBatch::try_new(columns.clone(), batch.columns().to_vec())).collect();
+                    let put = batches.map_err(|err| err.to_string()).and_then(|batches| {
+                        let rows: Arc<dyn ExecutionPlan> = MemorySourceConfig::try_new_exec(&[batches], columns.clone(), None).map_err(|err| err.to_string())?;
+                        gathering.take(part, &came.terms, &came.cut, rows).map_err(|err| err.to_string())
+                    });
+                    if let Err(why) = put {
+                        how = Some(format!("part {part}: {why}"));
+                        break;
+                    }
+                }
+                let (held, how, rows, seconds) = match how {
+                    // More than the test holds is no word on the answer.
+                    Some(how) if how.contains(MORE_THAN_HELD) => (None, how, None, None),
+                    Some(how) => (Some(false), how, None, None),
+                    None => match gave(gathering.over().map_err(|err| err.to_string())?, asking.ctx.task_ctx(), &keys, most, within * 4).await {
+                        Ok(together) => {
+                            let (held, how) = held_to(&whole, &together, &order, kept);
+                            (Some(held), how, Some(together.rows), Some(together.seconds))
+                        }
+                        Err(why) => (Some(false), why, None, None),
+                    },
+                };
+                same &= held != Some(false);
+                all_held &= held.is_some();
+                line[format!("sent_{of}")] = json!({"same": held, "how": how, "rows": rows, "seconds": seconds, "asked": parts});
+            }
+            Ok::<_, String>(match (same, all_held) {
+                (false, _) => "differs",
+                (true, false) => "not all held",
+                (true, true) => "equal",
+            })
+        };
+        let outcome = match ended.await {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                line["failed"] = why.into();
+                "failed"
+            }
+        };
+        line["outcome"] = outcome.into();
+        if matches!(outcome, "differs" | "failed") {
+            differing.push(line.to_string());
+        }
+        println!("{line}");
+        if let Some(out) = &mut out {
+            use std::io::Write as _;
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+    assert!(differing.is_empty(), "{} of the questions were not answered in parts that were sent as whole:\n{}", differing.len(), differing.join("\n"));
+}

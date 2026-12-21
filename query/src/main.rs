@@ -551,6 +551,15 @@ enum Command {
         /// quarters of the threads it answers with. 0: never.
         #[arg(long)]
         unwell_at: Option<usize>,
+        /// The file of the secret the readers of this deployment are all
+        /// started with: with it the reader is told that it has peers, and
+        /// answers a part of a question to a request that bears the secret
+        /// (the header `siglake-peer`), as another reader's would. The file
+        /// is read once, when the reader starts. Default: the file the
+        /// environment's SIGLAKE_PEER_SECRET names, and without either the
+        /// reader answers no part and knows of none.
+        #[arg(long)]
+        peer_secret: Option<std::path::PathBuf>,
     },
     /// Run one query and print its reply.
     Sql {
@@ -702,7 +711,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_answer_bytes, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow, spare_threads, unwell_at, peer_secret } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -713,6 +722,8 @@ fn main() -> Result<()> {
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
             let allowed = siglake::allowed::named(allow)?;
+            let peers_of_the_environment = std::env::var_os(siglake_query::shared::PEER_SECRET_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from);
+            let peers = siglake_query::shared::Peers::named(peer_secret.as_deref(), peers_of_the_environment.as_deref())?;
             let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
                 let (bytes, took) = siglake_query::program::read();
@@ -757,6 +768,10 @@ fn main() -> Result<()> {
                     engine.follow(std::time::Duration::from_millis(follow_ms));
                 }
                 let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
+                if let Some(peers) = peers {
+                    eprintln!("the reader has peers: a part of a question is answered to a request that bears their secret");
+                    endpoint.answers_parts(peers);
+                }
                 endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_max_rows, mcp_max_bytes, limits.time));
                 endpoint.allows(allowed);
                 endpoint.threads(at_work);

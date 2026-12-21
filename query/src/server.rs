@@ -89,6 +89,19 @@
 //! Told to end (SIGTERM), the server takes no more connections, sends the
 //! answers that are under way, and ends: a reader holds nothing that is not
 //! in the store, so one can be taken away at any time.
+//!
+//! A reader that was told it has peers ([`crate::shared::Peers`]) answers a
+//! part of a question to another reader of its deployment: a question
+//! whose body says `"share"` ([`crate::shared::Sent`]) and whose request
+//! bears the deployment's secret (403 of the kind `part` without it). The
+//! part is a question here as any is: its asker's token is held to it, it
+//! has a place among the questions answered at once, and memory and time
+//! are its own. Its reply is in a form of its own ([`Form::Part`]), and a
+//! part this reader does not answer as it was asked is refused with a
+//! status of its own, 409 of the kind `part`, which is no failure of the
+//! reader's. None of it is what the two POST paths promise an asker: a
+//! reader that was not told it has peers knows no `"share"`, and what one
+//! says to another is theirs to change between releases.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -117,6 +130,8 @@ use crate::{Engine, Unanswered, Within};
 mod at_work;
 mod listening;
 pub mod mcp;
+#[cfg(test)]
+mod parts;
 
 pub use at_work::Threads;
 
@@ -253,7 +268,7 @@ impl Served {
         match why {
             Unanswered::Time(_) => self.out_of_time.fetch_add(1, Relaxed),
             Unanswered::Memory(_) | Unanswered::Size(_) => self.out_of_memory.fetch_add(1, Relaxed),
-            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor | Unanswered::Busy(_) => 0,
+            Unanswered::Question(_) | Unanswered::Table(_) | Unanswered::Failed(_) | Unanswered::Store(_) | Unanswered::Away(_) | Unanswered::NotFor | Unanswered::Busy(_) | Unanswered::Part(_) => 0,
         };
     }
 }
@@ -290,9 +305,11 @@ impl Question {
     /// token, or as a long question with no place, which is told to come
     /// back as one over the reader's own limit is and is no more a
     /// question that failed than that one, nor one whose wait is a time a
-    /// question took.
+    /// question took. Or as a part of another reader's question that this
+    /// reader does not answer as it was asked, which is that reader's to
+    /// answer some other way and nothing that failed here.
     fn came_to<T>(&mut self, came_to: &Result<T, Unanswered>) {
-        if matches!(came_to, Err(Unanswered::NotFor | Unanswered::Busy(_))) {
+        if matches!(came_to, Err(Unanswered::NotFor | Unanswered::Busy(_) | Unanswered::Part(_))) {
             self.refused();
         }
     }
@@ -655,6 +672,7 @@ fn told(why: &Unanswered) -> (StatusCode, &'static str) {
         Unanswered::Away(_) => (StatusCode::SERVICE_UNAVAILABLE, "catalog"),
         Unanswered::NotFor => (StatusCode::FORBIDDEN, "token"),
         Unanswered::Busy(_) => (StatusCode::SERVICE_UNAVAILABLE, "long"),
+        Unanswered::Part(_) => (StatusCode::CONFLICT, "part"),
     }
 }
 
@@ -790,17 +808,27 @@ impl Default for Limits {
 struct Asked {
     query: String,
     within: Within,
+    /// The part of the question it asks for, where it is another reader's
+    /// asking for one ([`crate::shared::Sent`]).
+    part: Option<crate::shared::Sent>,
 }
 
 /// Read a request's body: `{"query": "..."}`, with `max_rows` and
 /// `timeout_ms` when the question is to take less than it might. A key that
 /// is not known is refused, not passed over: a limit misspelt is no limit.
-fn asked(body: &[u8], limits: &Limits, streamed: bool) -> Result<Asked, String> {
+///
+/// With `parts`, which a reader that was told it has peers says, the body
+/// may ask for a part of the question (`"share"`); without, that is a key
+/// that is not known, as it was before there were parts. A part is not cut
+/// at a count of rows: what it gives is put with the other parts', and
+/// some of it is nothing.
+fn asked(body: &[u8], limits: &Limits, streamed: bool, parts: bool) -> Result<Asked, String> {
     const SAID: &str = r#"the body must be {"query": "..."}, with "max_rows" and "timeout_ms" if wanted"#;
     let Ok(serde_json::Value::Object(body)) = serde_json::from_slice::<serde_json::Value>(body) else { return Err(SAID.into()) };
-    let (mut query, mut rows, mut time) = (None, None, None);
+    let (mut query, mut rows, mut time, mut part) = (None, None, None, None);
     for (key, value) in body {
         match (key.as_str(), value) {
+            ("share", value) if parts => part = Some(crate::shared::Sent::of(&value)?),
             ("query", serde_json::Value::String(sql)) => query = Some(sql),
             ("query", _) => return Err(SAID.into()),
             ("max_rows", value) => rows = Some(value.as_u64().ok_or(r#""max_rows" must be a whole number, 0 or more"#)? as usize),
@@ -817,8 +845,11 @@ fn asked(body: &[u8], limits: &Limits, streamed: bool) -> Result<Asked, String> 
         (Some(ours), Some(theirs)) => Some(ours.min(theirs)),
         (one, other) => one.or(other),
     };
-    let (most_rows, bytes) = if streamed { (None, None) } else { (limits.rows, limits.answer_bytes) };
-    Ok(Asked { query, within: Within { time, rows: least(most_rows, rows), bytes, workspaces: None } })
+    if part.is_some() && rows.is_some() {
+        return Err(r#"a part of a question takes no "max_rows": what it gives is put with the other parts', and no count of rows is where to cut it"#.into());
+    }
+    let (most_rows, bytes) = if streamed || part.is_some() { (None, None) } else { (limits.rows, limits.answer_bytes) };
+    Ok(Asked { query, within: Within { time, rows: least(most_rows, rows), bytes, workspaces: None }, part })
 }
 
 /// The most that is taken of a refused body to throw it away, and how long
@@ -1131,7 +1162,7 @@ impl End {
         if !self.said_so.swap(true, Relaxed) {
             self.served.count(&why);
         }
-        Some(if self.form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) })
+        Some(if self.form.says_what_went_wrong() { Ok(Frame::data(self.form.last(&no_answer(told(&why).1, &why)))) } else { Err(Cut) })
     }
 }
 
@@ -1246,7 +1277,7 @@ async fn watched(watch: Watch) {
         timed.store(matches!(why, Unanswered::Time(_)), Relaxed);
         reading.end();
         if let Some(parts) = &parts {
-            let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
+            let said = if form.says_what_went_wrong() { Ok(Frame::data(form.last(&no_answer(told(&why).1, &why)))) } else { Err(Cut) };
             let _ = tokio::time::timeout(taken, parts.send((said, true))).await;
         }
     }
@@ -1327,7 +1358,14 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             let (known, served) = (knowing.clone(), counted.clone());
             Arc::new(move |why: &Unanswered| known.tell(&served, why))
         };
-        let rows = crate::lanes::ASIDE.scope(question.stands_aside(), engine.rows_known(&asked.query, asked.within, Some(tells))).await;
+        let rows = crate::lanes::ASIDE
+            .scope(question.stands_aside(), async {
+                match asked.part {
+                    Some(part) => engine.part_known(&asked.query, asked.within, part, Some(tells)).await,
+                    None => engine.rows_known(&asked.query, asked.within, Some(tells)).await,
+                }
+            })
+            .await;
         question.came_to(&rows);
         let mut rows = match rows {
             Ok(rows) => rows,
@@ -1431,7 +1469,7 @@ async fn streamed(endpoint: &Endpoint, mut question: Question, asked: Asked, for
             }
             Err(why) => {
                 knowing.count(&counted, &why);
-                let said = if form.says_what_went_wrong() { Ok(Frame::data(Bytes::from(no_answer(told(&why).1, &why) + "\n"))) } else { Err(Cut) };
+                let said = if form.says_what_went_wrong() { Ok(Frame::data(form.last(&no_answer(told(&why).1, &why)))) } else { Err(Cut) };
                 drop((question, rows));
                 let _ = parts.send((said, true)).await;
             }
@@ -1487,6 +1525,10 @@ pub struct Endpoint {
     /// What each workspace may ask at once, where a file says
     /// ([`siglake::limits`]).
     pub held_to: Option<Arc<siglake::limits::Limits>>,
+    /// The readers this one answers parts of their questions to, once it
+    /// is told that it has peers ([`Endpoint::answers_parts`]): until
+    /// then, and for a reader that never is, no part is answered.
+    peers: OnceLock<Arc<crate::shared::Peers>>,
     /// The threads questions are answered on, once the endpoint is served
     /// ([`serve`]): the ones it was started on.
     questions: OnceLock<tokio::runtime::Handle>,
@@ -1561,6 +1603,7 @@ impl Endpoint {
             mcp: mcp::Desk::default(),
             allowed: OnceLock::new(),
             held_to,
+            peers: OnceLock::new(),
             questions: OnceLock::new(),
             taking: OnceLock::new(),
             at_work: Arc::default(),
@@ -1606,6 +1649,12 @@ impl Endpoint {
 
     fn allowed(&self) -> &Allowed {
         self.allowed.get_or_init(|| Allowed::of("reader", Vec::new(), self.tokens.is_some()))
+    }
+
+    /// The reader is told that it has peers: from here on it answers a
+    /// part of a question to a request that `peers` admits. Told once.
+    pub fn answers_parts(&self, peers: Arc<crate::shared::Peers>) {
+        let _ = self.peers.set(peers);
     }
 
     /// Begin `work` on the threads questions are answered on, which are not
@@ -1738,7 +1787,8 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let Endpoint { engine, served, tokens, ready_unread, limits, held_to, .. } = endpoint.as_ref();
+    let Endpoint { engine, served, tokens, ready_unread, limits, held_to, peers, .. } = endpoint.as_ref();
+    let peers = peers.get();
     let (engine, served) = (engine.clone(), served.clone());
     let path = request.uri().path().to_string();
     // A connection of HTTP/1 carries one reply at a time, and is closed
@@ -1794,6 +1844,7 @@ where
             // Nor with one that may ask of no workspace, as one that may only send: whatever the
             // question names, and if it names no table at all.
             let bearer = request.headers().get(hyper::header::AUTHORIZATION).map(|value| value.as_bytes().to_vec());
+            let peer = request.headers().get(crate::shared::PEER).map(|value| value.as_bytes().to_vec());
             // What the token may ask of is held to twice: the workspaces the question's words
             // name before it is planned, below, and the tables its plan reads once it is made
             // ([`Within::workspaces`]). One for every workspace is held to nothing.
@@ -1835,9 +1886,22 @@ where
             if !explain && version < hyper::Version::HTTP_11 && matches!(form, Form::Csv | Form::Arrow) {
                 return Ok(unanswered(StatusCode::BAD_REQUEST, "request", NEEDS_HTTP_11));
             }
-            let mut asked = match asked(&body, limits, form != Form::Whole && !explain) {
+            let mut asked = match asked(&body, limits, form != Form::Whole && !explain, peers.is_some()) {
                 Ok(asked) => asked,
                 Err(why) => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", why)),
+            };
+            // A part of another reader's question: only where this reader was told it has
+            // peers is one read from the body at all, and it is answered to a request that
+            // bears the deployment's secret and to no other, in the form a part has, whatever
+            // the request accepts. Its asker's token is held to it below, as to any question.
+            let (form, after) = match (&asked.part, peers) {
+                (Some(_), _) if explain => return Ok(unanswered(StatusCode::BAD_REQUEST, "request", "a part of a question is asked for at /api/v1/sql: no plan is said of one")),
+                (Some(_), Some(peers)) if peers.admits(peer.as_deref()) => (Form::Part, false),
+                (Some(_), _) => {
+                    let why = format!("a part of a question is answered to a reader of this reader's deployment, which the request does not show: it bears the deployment's secret as its {:?} header", crate::shared::PEER);
+                    return Ok(unanswered(StatusCode::FORBIDDEN, "part", why));
+                }
+                (None, _) => (form, after),
             };
             asked.within.workspaces = may_ask_of;
             // The workspaces its words name: what a token is checked against, and what is
@@ -2147,7 +2211,7 @@ mod tests {
         (status, reply.lines().map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{err}: {line}"))).collect())
     }
 
-    fn metric(endpoint: &Endpoint, name: &str) -> u64 {
+    pub(super) fn metric(endpoint: &Endpoint, name: &str) -> u64 {
         let mut text = String::new();
         questions(&endpoint.served, &mut text);
         text.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap_or_else(|| panic!("{name} in {text}"))
@@ -2158,7 +2222,7 @@ mod tests {
     /// line at a time is a moment after its last line has been read: on a
     /// machine of few cores the counters are read before that unless they
     /// are waited for.
-    async fn settled(endpoint: &Endpoint) {
+    pub(super) async fn settled(endpoint: &Endpoint) {
         let began = Instant::now();
         while metric(endpoint, "siglake_query_questions_under_way") > 0 && began.elapsed() < Duration::from_secs(10) {
             tokio::time::sleep(Duration::from_millis(2)).await;

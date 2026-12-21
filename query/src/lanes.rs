@@ -371,6 +371,21 @@ impl Lanes {
     /// Whether `question`, whose plan of `shape` is made, is a long one by
     /// it, and why.
     pub fn class(&self, question: &Question, shape: Shape) -> Option<Why> {
+        self.class_among(question, shape, 1)
+    }
+
+    /// [`Lanes::class`] where `question`'s plan is of one part in `parts`
+    /// of a question's work: a part of another reader's question
+    /// ([`crate::shared`]). A part is of the lane the whole question is
+    /// of, and classed by its own figures it would be short on every
+    /// reader that has one. What a reader knows of the whole question is
+    /// what its part forecasts: the rows and the bytes its scans were left
+    /// with, `parts` times over, the tables' rows being dealt among the
+    /// parts by files and by stretches of them. Where they are dealt
+    /// unevenly, as the few files of a small question are, the forecast is
+    /// off by as much, and the readers of one question may class it
+    /// differently: each holds its own part as its own figures say.
+    pub(crate) fn class_among(&self, question: &Question, shape: Shape, parts: usize) -> Option<Why> {
         let settings = &self.settings;
         *question.shape.lock().expect("shape") = shape;
         // No scan is left in the plan: what the question reads was read
@@ -381,6 +396,7 @@ impl Lanes {
             return None;
         }
         let [_, _, rows, _, most] = question.planned();
+        let (rows, most) = (rows.saturating_mul(parts as u64), most.saturating_mul(parts as u64));
         if settings.long_bytes > 0 && !shape.few && most > settings.long_bytes {
             return Some(Why::Bytes);
         }

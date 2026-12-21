@@ -1,7 +1,8 @@
 //! What a question answered by several readers together stands on, each
-//! reader for a part of the tables' rows. No reader asks another yet, and
-//! no question is planned or answered through anything here: it is the
-//! ground, laid before the asking, and its tests need one reader only.
+//! reader for a part of the tables' rows. No reader asks another yet: a
+//! reader answers a part that is sent to it, where it was told that it has
+//! peers ([`Peers`], [`Sent`]), and no question of its own is planned or
+//! answered through anything here.
 //!
 //! **A part of a table** ([`Share`], [`Part`]). A question planned for part
 //! `k` of `n` is told that the tables hold that part's rows alone, and so
@@ -60,8 +61,24 @@
 //! with a term's rows in every file, each part that asked it would read
 //! all of that, and n parts read it n times.
 //!
+//! **A part that is sent** ([`Sent`]). A reader that was told it has peers
+//! takes, in the body of a question, which part of it to answer: the part
+//! and of how many, the instant the question was asked, the versions its
+//! tables are to be read at, each with the list of its files, and the
+//! build that asks. Of the lane the whole question is of it is told
+//! nothing: it tells that from the part it plans
+//! ([`crate::lanes::Lanes::class_among`]). It answers
+//! with what its part gives at the cut ([`Cut::given`]) and says beside
+//! the columns the terms it planned on and the words of its cut, for the
+//! reader that asked to hold to its own. A part it will not answer it
+//! refuses in words that begin alike ([`REFUSED`]), which a reader that
+//! asks tells from a failure: asked by another build, at a version the
+//! store no longer has or at another list of one, or of a plan with no
+//! place to cut. Only readers of one deployment ask one another, which
+//! they show by a secret they were all started with ([`Peers`]).
+//!
 //! What this leaves, which is not built: the asking itself. No reader sends
-//! a part of a question to another, and none answers one that is sent. And
+//! a part of a question to another. And
 //! what is not known: rows chosen by a filter with nothing to stop at are
 //! left to one reader although their scan, divided, might gain where few
 //! rows are found; and the rows of a part are trusted to come in the
@@ -94,7 +111,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::{ArrayRef, Int64Array, RecordBatch, UInt32Array};
 use arrow::datatypes::SchemaRef;
@@ -126,11 +143,14 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties};
 use object_store::path::Path;
 
+
 /// What a refusal of a part says first, wherever it is said.
 pub(crate) const REFUSED: &str = "a part of the question was refused";
 
+/// A part that is not answered as it was asked, and is nobody's failure:
+/// told from one by this type wherever it is among an error's causes.
 #[derive(Debug)]
-struct Refused(String);
+pub(crate) struct Refused(String);
 
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -303,19 +323,19 @@ pub(crate) struct Share {
 }
 
 /// What a reader that asks for a part, or is asked for one, does with it.
-/// No reader does yet. So each of these says by itself that it expects to
-/// be unused outside the tests, and when its own first caller comes the
-/// expectation is not met: a warning of a plain build, and the failure of
-/// one that refuses warnings, as the repository's checks do. What they call
-/// in turn says no such thing, and is in the program unused until then: the
-/// compiler takes an item that is expected to be unused as a use of what it
-/// calls.
+/// A reader that is asked plans its part with these ([`Sent::planned`]);
+/// none asks yet. So what only a reader that asks would call says by itself
+/// that it expects to be unused outside the tests, and when its own first
+/// caller comes the expectation is not met: a warning of a plain build,
+/// and the failure of one that refuses warnings, as the repository's checks
+/// do. What such an item calls in turn says no such thing, and is in the
+/// program unused until then: the compiler takes an item that is expected
+/// to be unused as a use of what it calls.
 impl Share {
     /// Part `part` of `of`, counted from 0, of a question asked at the
     /// instant `asked`, with the versions the tables are to be read at, by
     /// their names among readers, where that is said: each with the list
     /// of its files as the reader that asks holds it ([`At`]).
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn new(part: usize, of: usize, asked: SystemTime, told: BTreeMap<String, At>) -> Result<Arc<Share>> {
         Share::with_grain(part, of, asked, told, WHOLE_BELOW, STRETCH)
     }
@@ -339,7 +359,6 @@ impl Share {
     /// refused: what a plan made there dealt would be said with what the
     /// first dealt, and the time zone said would be the second's, so its
     /// terms would be of neither planning.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn told_to(self: &Arc<Self>, mut state: SessionState) -> Result<SessionState> {
         {
             let mut seen = self.seen.lock().expect(SEEN);
@@ -374,7 +393,6 @@ impl Share {
     /// they are the same for every part of one question. The reader that
     /// asks holds every part's to its own, as it does the words of the cut
     /// ([`Cut::reads`]), where the parts are put together ([`Gathering`]).
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn terms(&self) -> String {
         self.worded()
     }
@@ -614,8 +632,9 @@ pub(crate) struct Cut {
 }
 
 /// What a reader that asks for the parts of a question, or is asked for
-/// one, does with the cut of its plan. Each expects by itself to be unused
-/// outside the tests until a reader asks, as the part's own do ([`Share`]).
+/// one, does with the cut of its plan. What only a reader that asks would
+/// call expects by itself to be unused outside the tests until one asks,
+/// as the part's own do ([`Share`]).
 impl Cut {
     /// Which of the places the plan is cut at.
     #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
@@ -626,7 +645,6 @@ impl Cut {
     /// What the cut is, in words. Every reader makes its own plan of a
     /// question, and the plans of the parts must be one plan: two readers
     /// hold these words to one another before what they ran is put together.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn reads(&self) -> &str {
         &self.reads
     }
@@ -643,7 +661,6 @@ impl Cut {
     /// aggregate's first step (every stream of a first step says each group
     /// it met, so a group met in sixteen would be handed on sixteen times).
     /// `streams` is how many the groups are put together in.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
     pub(crate) fn given(&self, streams: usize) -> Result<Arc<dyn ExecutionPlan>> {
         let below = self.below.clone();
         let many = below.output_partitioning().partition_count() > 1;
@@ -765,6 +782,213 @@ impl Gathering {
         let together = if given.len() == 1 { given.remove(0) } else { UnionExec::try_new(given)? };
         self.cut.over(together)
     }
+}
+
+/// Beside the columns of a part's reply: the terms the part was planned
+/// on ([`Share::terms`]).
+pub(crate) const TERMS: &str = "siglake.part.terms";
+/// Beside the columns of a part's reply: the words of its cut
+/// ([`Cut::reads`]).
+pub(crate) const CUT: &str = "siglake.part.cut";
+
+/// The header a request for a part of a question bears the secret of its
+/// deployment in ([`Peers`]).
+pub const PEER: &str = "siglake-peer";
+
+/// The environment variable that names the file of that secret when
+/// `--peer-secret` does not.
+pub const PEER_SECRET_ENV: &str = "SIGLAKE_PEER_SECRET";
+
+/// What a reader knows of the readers it answers parts to: that they are
+/// of its own deployment, which a request for a part shows by the secret
+/// every reader of the deployment was started with (a file, as a
+/// Kubernetes Secret is mounted). A reader given none was not told that it
+/// has peers, and answers no part: `"share"` in a question's body is then
+/// a key it does not know, as it was before there were parts.
+///
+/// The secret is not the asker's token. A part bears that as well, and it
+/// is held to the question as any asker's is: a part reads nothing its
+/// asker may not ask of. The secret keeps a part from being asked by
+/// whoever may ask a question, so that what a part's request says and what
+/// its reply is stay between the readers of one deployment, and need not
+/// be kept as they are from one release to the next.
+///
+/// This is the one place that says who may ask a part.
+pub struct Peers {
+    secret: Vec<u8>,
+}
+
+impl fmt::Debug for Peers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Peers(a secret)")
+    }
+}
+
+impl Peers {
+    /// Of the secret in the file `given`, or in `of_the_environment`, the
+    /// one the environment names ([`PEER_SECRET_ENV`]), when none is
+    /// given. `None`: no file is named, and the reader was not told that
+    /// it has peers. The file is read once, here.
+    pub fn named(given: Option<&std::path::Path>, of_the_environment: Option<&std::path::Path>) -> anyhow::Result<Option<Arc<Peers>>> {
+        use anyhow::Context as _;
+        let Some(path) = given.or(of_the_environment) else { return Ok(None) };
+        let secret = std::fs::read(path).with_context(|| format!("read the peers' secret at {}", path.display()))?;
+        Ok(Some(Arc::new(Peers::of(&secret).with_context(|| format!("the peers' secret at {}", path.display()))?)))
+    }
+
+    /// Of `secret`, as its file has it: without the space around it, which
+    /// a file ends with as often as not.
+    pub fn of(secret: &[u8]) -> anyhow::Result<Peers> {
+        let secret = secret.trim_ascii();
+        anyhow::ensure!(!secret.is_empty(), "the secret is empty");
+        anyhow::ensure!(hyper::header::HeaderValue::from_bytes(secret).is_ok(), "the secret is not what a request's header can bear: it is one line, of no byte below a space");
+        Ok(Peers { secret: secret.to_vec() })
+    }
+
+    /// Whether a request that bears `borne` in its [`PEER`] header may ask
+    /// a part: it bears the secret.
+    pub(crate) fn admits(&self, borne: Option<&[u8]>) -> bool {
+        let Some(borne) = borne.map(<[u8]>::trim_ascii) else { return false };
+        // Every byte is held to its own, however early two differ: how
+        // long the answer takes says how long the secret is, and no more.
+        let differ = borne.iter().zip(&self.secret).fold(0u8, |differ, (theirs, ours)| differ | (theirs ^ ours));
+        borne.len() == self.secret.len() && std::hint::black_box(differ) == 0
+    }
+}
+
+/// The release and the commit of this reader, where its build was told
+/// the commit: what a reader that asks for a part says it is, and what a
+/// reader that is asked holds that to.
+fn build() -> &'static str {
+    siglake::version::version()
+}
+
+/// What a request says of the part it asks for: `"share"` in the body of
+/// a question, beside its words.
+///
+/// - `part` and `of`: which part, counted from 0, and of how many.
+/// - `asked_ns`: the instant the question was asked, in nanoseconds from
+///   the first of 1970, which is every part's `now()`. No instant too far
+///   from 1970 to be a date can be said so.
+/// - `versions`: the version each table is to be read at, by the table's
+///   name among readers ([`named`]), with how many files the version lists
+///   and the digest of the list as the reader that asks holds it ([`At`]).
+///   With none said, the part is planned at the version its reader holds,
+///   and says which in its terms.
+/// - `build`: the build that asks ([`build`]). Functions, the plan's rules
+///   and DataFusion itself are a build's, so a part is answered to a
+///   reader of the same build and to no other, and refused before anything
+///   is read or planned for it.
+///
+/// Every key is said, and a key that is not known is refused, as in the
+/// body itself: a request is one build's, and says all of it.
+///
+/// Nothing is said of the lane the whole question is of
+/// ([`crate::lanes`]). A reader that asks does so before it plans its own
+/// part, and a question's lane is told from a plan: so every reader
+/// classes the part it plans by the whole question as that part forecasts
+/// it, with `of` ([`Sent::parts`], [`crate::lanes::Lanes::class_among`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sent {
+    part: usize,
+    of: usize,
+    asked: SystemTime,
+    versions: BTreeMap<String, At>,
+    build: String,
+}
+
+/// What a request whose `"share"` is not read is told.
+const SENT: &str = r#""share" is {"part": k, "of": n, "asked_ns": t, "versions": {"<table>": {"version": v, "files": f, "list": "<16 hex digits>"}}, "build": "..."}"#;
+
+/// The versions a request says its tables are to be read at.
+fn told_of(said: &serde_json::Value) -> Option<BTreeMap<String, At>> {
+    let at = |at: &serde_json::Value| -> Option<At> {
+        let at = at.as_object().filter(|at| at.len() == 3)?;
+        let list = at.get("list")?.as_str().filter(|list| list.len() == 16 && list.bytes().all(|digit| digit.is_ascii_hexdigit()))?;
+        Some(At { version: at.get("version")?.as_u64()?, files: usize::try_from(at.get("files")?.as_u64()?).ok()?, list: u64::from_str_radix(list, 16).ok()? })
+    };
+    said.as_object()?.iter().map(|(table, said)| Some((table.clone(), at(said)?))).collect()
+}
+
+impl Sent {
+    /// What `said`, the `"share"` of a request's body, says: or why it is
+    /// not read, in words for whoever sent it.
+    pub(crate) fn of(said: &serde_json::Value) -> std::result::Result<Sent, String> {
+        let wrong = |what: &str| format!("{what}: {SENT}");
+        let Some(said) = said.as_object() else { return Err(wrong("it is not read")) };
+        let (mut part, mut of, mut asked, mut versions, mut build) = (None, None, None, None, None);
+        for (key, value) in said {
+            match key.as_str() {
+                "part" => part = Some(value.as_u64().ok_or_else(|| wrong(r#""part" must be a whole number, 0 or more"#))?),
+                "of" => of = Some(value.as_u64().ok_or_else(|| wrong(r#""of" must be a whole number above 0"#))?),
+                "asked_ns" => asked = Some(value.as_i64().ok_or_else(|| wrong(r#""asked_ns" must be an instant in whole nanoseconds from 1970, which says none more than 292 years from it"#))?),
+                "versions" => versions = Some(told_of(value).ok_or_else(|| wrong(r#""versions" must say of each table its version, how many files that lists and the digest of the list"#))?),
+                "build" => build = Some(value.as_str().filter(|build| !build.is_empty()).ok_or_else(|| wrong(r#""build" must say the build of the reader that asks"#))?.to_string()),
+                other => return Err(wrong(&format!("it has {other:?}, which is not known"))),
+            }
+        }
+        let (Some(part), Some(of), Some(asked), Some(versions), Some(build)) = (part, of, asked, versions, build) else { return Err(wrong("it does not say all it must")) };
+        if part >= of || of > MOST_PARTS as u64 {
+            return Err(format!("there is no part {part} of {of}: a question is of {MOST_PARTS} parts at the most, counted from 0"));
+        }
+        let from_1970 = Duration::from_nanos(asked.unsigned_abs());
+        let asked = if asked < 0 { UNIX_EPOCH.checked_sub(from_1970) } else { UNIX_EPOCH.checked_add(from_1970) };
+        let asked = asked.ok_or_else(|| wrong(r#""asked_ns" is an instant this reader's clock does not say"#))?;
+        Ok(Sent { part: part as usize, of: of as usize, asked, versions, build })
+    }
+
+    /// Refuses a part asked by a reader of another build than this one:
+    /// before anything is read or planned for it, so that a fleet in the
+    /// middle of an upgrade answers as readers without peers do.
+    pub(crate) fn of_this_build(&self) -> Result<()> {
+        match self.build == build() {
+            true => Ok(()),
+            false => Err(refused(format!("this reader is of the build [{}] and the question is asked by one of [{}]", build(), self.build))),
+        }
+    }
+
+    /// How many parts the question is asked in: the part's own plan is of
+    /// one in so many of the question's work.
+    pub(crate) fn parts(&self) -> usize {
+        self.of
+    }
+
+    /// The plan of this part of `question`, made in `state`, which is the
+    /// session the question was read in: what the reader runs of the part
+    /// and what its reply says of it.
+    ///
+    /// The plan is made in the session the part was told to
+    /// ([`Share::told_to`]) and in no other: one taken from the reader's
+    /// context again would be stamped with the reader's own clock, and its
+    /// `now()` would be another instant than the other parts'. Each
+    /// planning takes a share of its own, so a question whose plan is made
+    /// a second time calls this a second time.
+    ///
+    /// Refused where the plan has no place to cut: what the whole plan
+    /// would give is one reader's to work out, and a part of it is nothing
+    /// the reader that asked could put with the others.
+    pub(crate) async fn planned(&self, state: SessionState, question: &LogicalPlan) -> Result<Planned> {
+        let share = Share::new(self.part, self.of, self.asked, self.versions.clone())?;
+        let mut state = share.told_to(state)?;
+        // By the one way a question's plan is made here, so that a part's
+        // is held to what planning may take as any question's is.
+        let plan = crate::plan_in(&mut state, question, true).await?;
+        let cut = cut_of(question, &plan)?.ok_or_else(|| refused("this reader finds no place to cut the question's plan at, so no part of it is asked for: it is one reader's to answer"))?;
+        let gives = cut.given(state.config().target_partitions())?;
+        let said = HashMap::from([(TERMS.to_string(), share.terms()), (CUT.to_string(), cut.reads().to_string())]);
+        Ok(Planned { gives, said, task: TaskContext::from(&state) })
+    }
+}
+
+/// A part that was sent, planned ([`Sent::planned`]).
+pub(crate) struct Planned {
+    /// What the reader hands on of its part ([`Cut::given`]).
+    pub(crate) gives: Arc<dyn ExecutionPlan>,
+    /// What the reply says beside its columns: the terms the part was
+    /// planned on ([`TERMS`]) and the words of its cut ([`CUT`]).
+    pub(crate) said: HashMap<String, String>,
+    /// What the part is run with, of the session it was planned in.
+    pub(crate) task: TaskContext,
 }
 
 fn reads(kind: Kind, schema: &SchemaRef, more: &str) -> String {
@@ -966,7 +1190,6 @@ fn loses_an_order(sorted: bool, below: &Arc<dyn ExecutionPlan>) -> bool {
 
 /// Where `plan`, which was made of a part of the tables' rows for
 /// `question`, is cut, if anywhere.
-#[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
 pub(crate) fn cut_of(question: &LogicalPlan, plan: &Arc<dyn ExecutionPlan>) -> Result<Option<Cut>> {
     // A question that reads two tables, or one twice, is one reader's: a
     // row of one part would have to meet the rows of every part. The plan
@@ -1271,7 +1494,7 @@ fn summed(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<RecordBatch> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fmt::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
@@ -1301,7 +1524,7 @@ mod tests {
     use crate::{Engine, Options};
 
     /// The instant the tests' questions are asked at, where they do not say.
-    fn when() -> SystemTime {
+    pub(crate) fn when() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_800_000_000)
     }
 
@@ -1519,18 +1742,160 @@ mod tests {
     }
 
     /// Record `row`'s time, as [`records`] makes it.
-    fn time(row: usize) -> i64 {
+    /// What a reader that asks says of the part it asks for, `"share"` in
+    /// its request's body: part `part` of `of` of a question asked at
+    /// `asked`, its tables to be read at `versions`, by a reader of this
+    /// build.
+    pub(crate) fn said(part: usize, of: usize, asked: SystemTime, versions: &BTreeMap<String, At>) -> serde_json::Value {
+        let asked_ns = match asked.duration_since(UNIX_EPOCH) {
+            Ok(since) => since.as_nanos() as i64,
+            Err(before) => -(before.duration().as_nanos() as i64),
+        };
+        let versions: serde_json::Map<String, serde_json::Value> =
+            versions.iter().map(|(table, at)| (table.clone(), serde_json::json!({"version": at.version, "files": at.files, "list": format!("{:016x}", at.list)}))).collect();
+        serde_json::json!({"part": part, "of": of, "asked_ns": asked_ns, "versions": versions, "build": build()})
+    }
+
+    #[test]
+    fn what_a_request_says_of_its_part_is_read_or_refused() {
+        use serde_json::{json, Value};
+        let at = At { version: 7, files: 412, list: 0x0123_4567_89ab_cdef };
+        let told = BTreeMap::from([("89abcdef01234567".to_string(), at)]);
+        let whole = said(1, 4, when(), &told);
+        let sent = Sent::of(&whole).unwrap();
+        assert_eq!((sent.part, sent.parts(), sent.asked, sent.build.as_str()), (1, 4, when(), build()));
+        assert_eq!(sent.versions, told);
+        sent.of_this_build().unwrap();
+        // With one key changed, or taken away.
+        let with = |key: &str, value: Value| {
+            let mut said = whole.as_object().unwrap().clone();
+            said.insert(key.to_string(), value);
+            Sent::of(&Value::Object(said))
+        };
+        let without = |key: &str| {
+            let mut said = whole.as_object().unwrap().clone();
+            said.remove(key);
+            Sent::of(&Value::Object(said))
+        };
+        // The one part of one, no version told, an instant before 1970 and the digest in capitals: all read.
+        assert_eq!(with("part", json!(0)).map(|sent| sent.part), Ok(0));
+        assert_eq!(Sent::of(&json!({"part": 0, "of": 1, "asked_ns": 0, "versions": {}, "build": "b"})).map(|sent| (sent.of, sent.asked, sent.versions.len())), Ok((1, UNIX_EPOCH, 0)));
+        assert_eq!(with("asked_ns", json!(-1_500_000_000)).map(|sent| sent.asked), Ok(UNIX_EPOCH - Duration::from_millis(1_500)));
+        assert_eq!(with("versions", json!({"t": {"version": 7, "files": 412, "list": "0123456789ABCDEF"}})).map(|sent| sent.versions["t"]), Ok(at));
+        // Every instant nanoseconds in 64 bits say is one a reader's clock says: none is refused here
+        // for where it is, and the one too far to be a date is refused where the part is planned.
+        for asked_ns in [i64::MAX, i64::MIN] {
+            assert!(with("asked_ns", json!(asked_ns)).is_ok(), "{asked_ns}");
+        }
+        // What is not read is refused in words that say what is wrong and what is read.
+        let wrong: Vec<(&str, std::result::Result<Sent, String>, &str)> = vec![
+            ("a number", Sent::of(&json!(3)), "it is not read"),
+            ("a list", Sent::of(&json!([1, 4])), "it is not read"),
+            ("words", Sent::of(&json!("part 1 of 4")), "it is not read"),
+            ("no part", without("part"), "it does not say all it must"),
+            ("no count of parts", without("of"), "it does not say all it must"),
+            ("no instant", without("asked_ns"), "it does not say all it must"),
+            ("no versions", without("versions"), "it does not say all it must"),
+            ("no build", without("build"), "it does not say all it must"),
+            ("a key that is not known", with("parts", json!(4)), r#"it has "parts", which is not known"#),
+            ("a part below 0", with("part", json!(-1)), r#""part" must be"#),
+            ("a part and a half", with("part", json!(1.5)), r#""part" must be"#),
+            ("a part in words", with("part", json!("1")), r#""part" must be"#),
+            ("a part beyond the parts", with("part", json!(4)), "there is no part 4 of 4"),
+            ("no parts", with("of", json!(0)), "there is no part 1 of 0"),
+            ("more parts than a question is of", with("of", json!(MOST_PARTS + 1)), "4096 parts at the most"),
+            ("an instant and a half", with("asked_ns", json!(1.5)), r#""asked_ns" must be"#),
+            ("an instant in words", with("asked_ns", json!("now")), r#""asked_ns" must be"#),
+            ("an instant more than 292 years from 1970", with("asked_ns", json!(u64::MAX)), "292 years"),
+            ("versions in a list", with("versions", json!([7])), r#""versions" must say"#),
+            ("a version alone", with("versions", json!({"t": 7})), r#""versions" must say"#),
+            ("a version without its list", with("versions", json!({"t": {"version": 7, "files": 412}})), r#""versions" must say"#),
+            ("a version with more than is known", with("versions", json!({"t": {"version": 7, "files": 412, "list": "0123456789abcdef", "rows": 9}})), r#""versions" must say"#),
+            ("a version below 0", with("versions", json!({"t": {"version": -7, "files": 412, "list": "0123456789abcdef"}})), r#""versions" must say"#),
+            ("files and a half", with("versions", json!({"t": {"version": 7, "files": 1.5, "list": "0123456789abcdef"}})), r#""versions" must say"#),
+            ("a digest that is a number", with("versions", json!({"t": {"version": 7, "files": 412, "list": 81985529216486895u64}})), r#""versions" must say"#),
+            ("a digest of fifteen digits", with("versions", json!({"t": {"version": 7, "files": 412, "list": "0123456789abcde"}})), r#""versions" must say"#),
+            ("a digest of seventeen digits", with("versions", json!({"t": {"version": 7, "files": 412, "list": "0123456789abcdef0"}})), r#""versions" must say"#),
+            ("a digest of other letters", with("versions", json!({"t": {"version": 7, "files": 412, "list": "0123456789abcdeg"}})), r#""versions" must say"#),
+            ("a digest with a sign", with("versions", json!({"t": {"version": 7, "files": 412, "list": "+123456789abcdef"}})), r#""versions" must say"#),
+            ("a build of no words", with("build", json!("")), r#""build" must say"#),
+            ("a build that is a number", with("build", json!(102)), r#""build" must say"#),
+            // Nothing is said of a lane: each reader tells the whole question's from its own part.
+            ("the lane of the whole question", with("long_by", json!("rows")), "which is not known"),
+        ];
+        for (what, read, why) in wrong {
+            let refused = read.map(|_| ()).expect_err(what);
+            assert!(refused.contains(why), "{what}: {refused}");
+            // But for a part that is none of the parts, what `"share"` is read as is said with it.
+            assert!(refused.contains(SENT) || refused.starts_with("there is no part "), "{what}: {refused}");
+        }
+        // A part asked by another build is refused, in the words every refusal of a part begins with.
+        let another = with("build", json!("0.0.0 (another)")).unwrap().of_this_build().unwrap_err().to_string();
+        assert!(another.contains(REFUSED) && another.contains("[0.0.0 (another)]") && another.contains(&format!("[{}]", build())), "{another}");
+    }
+
+    #[test]
+    fn a_part_is_asked_with_the_deployments_secret_and_with_nothing_near_it() {
+        // As a file has it, with the end of its line.
+        let peers = Peers::of(b"  among the readers of one deployment\n").unwrap();
+        let admits = |borne: &[u8]| peers.admits(Some(borne));
+        assert!(admits(b"among the readers of one deployment"));
+        assert!(admits(b" among the readers of one deployment \t"));
+        let near: [&[u8]; 7] = [
+            b"",
+            b"a",
+            b"among the readers of one deploymen",
+            b"among the readers of one deployment!",
+            b"Among the readers of one deployment",
+            b"among the readers of one deploymenu",
+            b"among the readers of one  deployment",
+        ];
+        for other in near {
+            assert!(!admits(other), "{}", String::from_utf8_lossy(other));
+        }
+        assert!(!peers.admits(None));
+        // It is never printed.
+        assert_eq!(format!("{peers:?}"), "Peers(a secret)");
+        // No secret, and one a header cannot bear, are no setting: the reader does not start with them.
+        let none: [&[u8]; 3] = [b"", b" \n\t", b"two\nlines"];
+        for none in none {
+            assert!(Peers::of(none).is_err(), "{}", String::from_utf8_lossy(none));
+        }
+        // Named by its file, which has to be there: the one the reader is started with, and without
+        // it the one the environment names. With neither, the reader was not told that it has peers.
+        let (path, other) = (std::env::temp_dir().join(format!("siglake-shared-secret-{}", std::process::id())), std::env::temp_dir().join(format!("siglake-shared-secret-of-the-environment-{}", std::process::id())));
+        std::fs::write(&path, "kept in a file\n").unwrap();
+        std::fs::write(&other, "named by the environment\n").unwrap();
+        let admitted = |given: Option<&std::path::Path>, of_the_environment: Option<&std::path::Path>, borne: &[u8]| Peers::named(given, of_the_environment).unwrap().is_some_and(|peers| peers.admits(Some(borne)));
+        assert!(admitted(Some(&path), None, b"kept in a file") && !admitted(Some(&path), None, b"kept in a file and more"));
+        assert!(admitted(Some(&path), Some(&other), b"kept in a file") && !admitted(Some(&path), Some(&other), b"named by the environment"));
+        assert!(admitted(None, Some(&other), b"named by the environment") && !admitted(None, Some(&other), b"kept in a file"));
+        assert!(Peers::named(None, None).unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        for (given, of_the_environment) in [(Some(path.as_path()), None), (None, Some(path.as_path())), (Some(path.as_path()), Some(other.as_path()))] {
+            let missing = Peers::named(given, of_the_environment).unwrap_err();
+            assert!(format!("{missing:#}").contains("read the peers' secret at"), "{missing:#}");
+        }
+        // A file that holds no secret is no setting either, and the reader says which file.
+        std::fs::write(&path, " \n").unwrap();
+        let empty = Peers::named(Some(&path), None).unwrap_err();
+        assert!(format!("{empty:#}").contains("the peers' secret at") && format!("{empty:#}").contains("the secret is empty"), "{empty:#}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    pub(crate) fn time(row: usize) -> i64 {
         1_700_000_000_000_000_000 + row as i64 * 1_000_000_000
     }
 
     /// The rows of the table the tests of the parts read.
-    const ROWS: usize = 2_300;
+    pub(crate) const ROWS: usize = 2_300;
 
     /// A reader of `logs`, 2,300 log records in five files of 300 to 700
     /// rows in row groups of 97, made under `dir`, that has read the
     /// table's list of files. The table is one whose indexes hold the values
     /// of its columns and list its rows by the minute, as its files' do.
-    async fn reader(dir: &std::path::Path) -> Engine {
+    pub(crate) async fn reader(dir: &std::path::Path) -> Engine {
         reader_of(dir, 4).await
     }
 
@@ -1562,14 +1927,14 @@ mod tests {
     /// ([`Options::second_request_ms`]): the tests count the requests a
     /// reader makes, and on a busy machine a read of a local file is slow
     /// often enough to be asked for twice.
-    fn of_streams(streams: usize) -> Options {
+    pub(crate) fn of_streams(streams: usize) -> Options {
         let scan_partitions = if streams == 1 { 1 } else { Options::default().scan_partitions };
         Options { target_partitions: streams, scan_partitions, second_request_ms: 0, ..Options::default() }
     }
 
     /// A reader, set so, of the table made under `dir`, that has read the
     /// table's list of files.
-    async fn opened(dir: &std::path::Path, options: Options) -> Engine {
+    pub(crate) async fn opened(dir: &std::path::Path, options: Options) -> Engine {
         let logs = format!("file://{}", dir.join("logs").display());
         let engine = Engine::with_catalog(&[("logs".to_string(), logs)], &options, None).unwrap();
         engine.run("select count(*) from logs").await.unwrap();
@@ -1589,7 +1954,7 @@ mod tests {
     }
 
     /// The question `sql`, as a reader takes one.
-    async fn asked(engine: &Engine, sql: &str) -> DataFrame {
+    pub(crate) async fn asked(engine: &Engine, sql: &str) -> DataFrame {
         engine.load_named(sql).await.unwrap();
         engine.asked(sql, None).await.unwrap_or_else(|err| panic!("{sql}: {err}"))
     }
@@ -1597,7 +1962,7 @@ mod tests {
     /// The question asked as `frame` and its plan, made of `share` where
     /// one is given. The parts of a question are planned of one asking of
     /// it, so that they are of one question, asked at one time.
-    async fn planned_of(frame: &DataFrame, share: Option<&Arc<Share>>) -> Result<(LogicalPlan, Arc<dyn ExecutionPlan>)> {
+    pub(crate) async fn planned_of(frame: &DataFrame, share: Option<&Arc<Share>>) -> Result<(LogicalPlan, Arc<dyn ExecutionPlan>)> {
         let (state, question) = frame.clone().into_parts();
         let state = match share {
             Some(share) => share.told_to(state)?,
@@ -1608,12 +1973,12 @@ mod tests {
     }
 
     /// The question `sql` and its plan, made of `share` where one is given.
-    async fn planned(engine: &Engine, sql: &str, share: Option<&Arc<Share>>) -> (LogicalPlan, Arc<dyn ExecutionPlan>) {
+    pub(crate) async fn planned(engine: &Engine, sql: &str, share: Option<&Arc<Share>>) -> (LogicalPlan, Arc<dyn ExecutionPlan>) {
         planned_of(&asked(engine, sql).await, share).await.unwrap_or_else(|err| panic!("{sql}: {err}"))
     }
 
     /// The rows `plan` gives, each as a line of text, in the order given.
-    async fn given(engine: &Engine, plan: Arc<dyn ExecutionPlan>) -> Vec<String> {
+    pub(crate) async fn given(engine: &Engine, plan: Arc<dyn ExecutionPlan>) -> Vec<String> {
         let batches = datafusion::physical_plan::collect(plan, engine.ctx.task_ctx()).await.unwrap();
         lines(&batches)
     }
@@ -1643,13 +2008,13 @@ mod tests {
         lines
     }
 
-    fn sorted(mut lines: Vec<String>) -> Vec<String> {
+    pub(crate) fn sorted(mut lines: Vec<String>) -> Vec<String> {
         lines.sort();
         lines
     }
 
     /// What the reader's table has been asked and read since it was made.
-    fn work(engine: &Engine) -> (u64, u64) {
+    pub(crate) fn work(engine: &Engine) -> (u64, u64) {
         let table = &engine.tables()[0].1;
         (table.work.files_asked.load(Relaxed), table.work.files_to_read.load(Relaxed))
     }
@@ -1889,7 +2254,7 @@ mod tests {
     /// a and e, 1,500 rows; with b and d as well, 2,300 rows; and without c,
     /// which a commit took out of the table, 1,800 rows. With them the
     /// table's handle and its store.
-    async fn at_three_versions(dir: &std::path::Path) -> ([Engine; 3], Table, Store) {
+    pub(crate) async fn at_three_versions(dir: &std::path::Path) -> ([Engine; 3], Table, Store) {
         let _ = std::fs::remove_dir_all(dir);
         let logs = format!("file://{}", dir.join("logs").display());
         let store = Store::open(&logs.parse::<SinkSpec>().unwrap(), "us-west-2").unwrap().unwrap();
@@ -1916,7 +2281,7 @@ mod tests {
     }
 
     /// The rows each of the three versions holds.
-    const AT_THREE: [usize; 3] = [1_500, 2_300, 1_800];
+    pub(crate) const AT_THREE: [usize; 3] = [1_500, 2_300, 1_800];
 
     /// The version a reader answers its own questions from.
     fn held(engine: &Engine) -> u64 {
@@ -1925,7 +2290,7 @@ mod tests {
 
     /// The name of the tests' table among readers, and the version `engine`
     /// answers from as it would ask the parts of a question at it.
-    async fn asked_at(engine: &Engine) -> (String, At) {
+    pub(crate) async fn asked_at(engine: &Engine) -> (String, At) {
         engine.tables()[0].1.asked_at().await.unwrap()
     }
 
@@ -3197,7 +3562,7 @@ mod tests {
 
     /// A question cut at each of the four places, and another cut at the
     /// same place that is not the same question.
-    const GATHERED: [(Kind, &str, &str); 4] = [
+    pub(crate) const GATHERED: [(Kind, &str, &str); 4] = [
         (Kind::Rows, "select timestamp_ns, severity_text from logs", "select timestamp_ns, body from logs"),
         (
             Kind::States,
@@ -3354,7 +3719,7 @@ mod tests {
     }
 
     /// Record `row`'s time as the table's `timestamp` has it, for a question.
-    fn at(row: usize) -> String {
+    pub(crate) fn at(row: usize) -> String {
         format!("to_timestamp_micros({})", time(row) / 1_000)
     }
 
@@ -3504,7 +3869,7 @@ mod tests {
     }
 
     /// The questions whose plans have no place to cut, and why.
-    fn uncut() -> Vec<(String, &'static str)> {
+    pub(crate) fn uncut() -> Vec<(String, &'static str)> {
         let late = format!("timestamp_ns > {}", time(2_240));
         vec![
             ("select count(*) as n from (select body from logs limit 10)".to_string(), "a limit under an aggregate"),
@@ -4432,17 +4797,17 @@ mod tests {
     /// What a plan gave: how many rows, a sum of them that is the same in
     /// whatever order they come, and the rows themselves while they are
     /// few, each with the values it is ordered by.
-    struct Gave {
-        rows: u64,
+    pub(crate) struct Gave {
+        pub(crate) rows: u64,
         sum: u64,
         lines: Option<Vec<(String, String)>>,
-        seconds: f64,
+        pub(crate) seconds: f64,
     }
 
     /// `plan` run, every stream of it at once, for no longer than `within`;
     /// no more than `most` rows are held. `keys` are the columns the answer
     /// is ordered by.
-    async fn gave(plan: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>, keys: &[usize], most: usize, within: Duration) -> std::result::Result<Gave, String> {
+    pub(crate) async fn gave(plan: Arc<dyn ExecutionPlan>, context: Arc<TaskContext>, keys: &[usize], most: usize, within: Duration) -> std::result::Result<Gave, String> {
         let began = Instant::now();
         let mut streams = tokio::task::JoinSet::new();
         for stream in 0..plan.output_partitioning().partition_count() {
@@ -4497,7 +4862,7 @@ mod tests {
     }
 
     /// The order a question says for its answer.
-    enum Order {
+    pub(crate) enum Order {
         /// None: its rows come as they come.
         Unsaid,
         /// By these of its columns.
@@ -4508,7 +4873,7 @@ mod tests {
 
     /// The order `question` says for its answer, and whether it keeps a
     /// count of rows and no more.
-    fn order_of(question: &LogicalPlan) -> (Order, bool) {
+    pub(crate) fn order_of(question: &LogicalPlan) -> (Order, bool) {
         let (mut node, mut kept, mut columns_as_sorted) = (question, false, true);
         loop {
             match node {
@@ -4533,7 +4898,7 @@ mod tests {
 
     /// Whether what the parts gave together is what the whole plan gave,
     /// and how it was told.
-    fn held_to(whole: &Gave, parts: &Gave, order: &Order, kept: bool) -> (bool, String) {
+    pub(crate) fn held_to(whole: &Gave, parts: &Gave, order: &Order, kept: bool) -> (bool, String) {
         if whole.rows != parts.rows {
             return (false, format!("{} rows where the whole plan gives {}", parts.rows, whole.rows));
         }
