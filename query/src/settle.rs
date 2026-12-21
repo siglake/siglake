@@ -684,8 +684,8 @@ pub(crate) mod tests {
         drop(rows);
         // Asked for by the end and not done by it: it waits where this holds it, on a thread of its own.
         assert!(!engine.settling.idle() && done(&engine) == before && held(&engine) > 0);
-        // A task that read for the question and is in its turn on a thread may ask for a footer yet: what the settling leaves is
-        // counted when they have ended.
+        // A task that read for the question and is in its turn on a thread may land a footer yet, one it was reading: what the
+        // settling leaves is counted when they have ended.
         ended(there).await;
         engine.settling.before.open();
         settled(&engine).await;
@@ -931,14 +931,26 @@ pub(crate) mod tests {
 
     /// And so where a question ends outside any runtime: by the thread
     /// that let go of its rows, and done when it has.
+    ///
+    /// The rows are read to the end here, and the question's tasks have
+    /// ended, before the rows are let go of. On a runtime of several
+    /// threads a task that reads for a question let go of half read may be
+    /// in its turn on a thread, and land a footer it was reading when the
+    /// settling has counted what is held; and this settling cannot be held
+    /// until such a task has ended, as the one of rows let go of half read
+    /// on such a runtime is, because the thread that would let it go on
+    /// is the one it is done on.
     #[test]
     fn outside_a_runtime_a_settling_is_done_where_the_question_ends() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (engine, rows, before) = runtime.block_on(async {
             let engine = reader("no-runtime", a_byte()).await;
-            let before = done(&engine);
+            let (before, there) = (done(&engine), tasks());
             let mut rows = engine.rows_within("select body from logs", Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
-            assert!(rows.next().await.is_some_and(|rows| rows.is_ok()));
+            while let Some(read) = rows.next().await {
+                assert!(read.is_ok());
+            }
+            ended(there).await;
             (engine, rows, before)
         });
         assert!(held(&engine) > 0 && done(&engine) == before);

@@ -708,8 +708,9 @@ impl Indexes {
     /// the place of those they were made from under it, where those are
     /// still the ones held. One that a question changed meanwhile
     /// ([`Indexes::know`]) is left as it is, for the next time. What is
-    /// returned holds the directories that were replaced, and they are
-    /// freed where it is dropped: see [`Parted`].
+    /// returned holds every directory another was made from, replaced or
+    /// not, and those made again of one that is no longer the one held:
+    /// they are freed where it is dropped: see [`Parted`].
     pub fn hold_less(&self, runs: impl Fn(&Path) -> bool, lists: impl Fn(&Path) -> bool) -> Parted {
         let less: Vec<(Path, Arc<OpenIndex>, bool, bool)> = {
             let open = self.open.lock().expect("index cache");

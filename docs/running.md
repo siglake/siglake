@@ -1736,26 +1736,35 @@ To see what holds a server's or a reader's memory:
   of terms). Such a directory is made again, and the ones the new were
   made from are freed together when the letting go is done: until then
   both are held. After a trace asked for by its id that was 1,653
-  directories, 93 MiB made again in 36, and the reader's resident
+  directories, 93 MiB made again in 36 MiB, and the reader's resident
   memory rose no more than 1 MiB above what it was when the answer was
   made. The allowance is the reader's and not a question's: one
-  question's end lets go under another that is under way still, and
-  that one reads again, or makes again from its packed form, what it
-  asks for a second time, as a scan does of what its planning read.
-  Two things may land when their question has ended, and are then held
-  until the next question ends: a footer asked for ahead of the scan
-  that wants it, and the packed form of a footer, which is made beside
-  the question that read it. So of a footer the reader keeps as a scan
-  reads it, within its allowance: where its packed form lands when
-  what is held has been counted, the packed form is not in the count,
-  and the reader is past its allowance by such packed forms until the
-  next question ends. A reader told to keep nothing
+  question's end lets go under another that is under way still, or
+  under a plan that is being made, and that one reads again, or makes
+  again from its packed form, what it asks for a second time, as a
+  scan does of what its planning read.
+  Some things may land when their question has ended, and are then
+  held until the next question ends: a footer asked for ahead of the
+  scan that wants it; the packed form of a footer, which is made
+  beside the question that read it; and what the planning of a
+  question, or the making of a plan, had begun to read of index
+  directories and footers when it was let go of in the middle of it,
+  which is read to its end by tasks that nothing ends. Of the second,
+  so also of a footer the reader keeps as a scan reads it, within its
+  allowance: where its packed form lands when what is held has been
+  counted, the packed form is not in the count, and the reader is past
+  its allowance by such packed forms until the next question ends. A
+  reader told to keep nothing
   (`--keep-no-data`, `--metadata-cache-mb 0`) also lets go of all it
-  is not to keep as each question begins, those two with the rest,
-  under whatever else is under way, so that a question finds nothing
-  of what the one before it held. That is within the question's time,
-  and `begin_ms` of its `stats` says how long it took. A question's
-  end lets go of nothing there while another is under way.
+  is not to keep as each question begins, these with the rest, under
+  whatever else is under way, so that a question finds nothing of what
+  the one before it held. That is within the question's time, and
+  `begin_ms` of its `stats` says how long it took. The making of a
+  plan asked for begins as a question does there: it lets go as it
+  begins, and waits for a letting go that is under way. And only
+  there does being under way keep a letting go off: a question's end
+  lets go of nothing there while another question is under way or a
+  plan is being made.
 - **What the questions under way work with**, which has a most for all of
   them together (`--questions-memory-mib`: half of what the reader's
   memory leaves beside the above, 2,968 MiB of 8 GiB). It counts the

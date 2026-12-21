@@ -1070,7 +1070,10 @@
   (`--keep-no-data`, `--metadata-cache-mb 0`) lets go as each question
   begins as well, as it did, so that a question finds nothing of what
   the one before it held: that is within the question's time now, and
-  `begin_ms` says it. In 1.0.0 and 1.0.1.
+  `begin_ms` says it. The making of a plan asked for begins so there
+  as well, which it did not: it lets go of all the reader is not to
+  keep, under whatever else is under way, and waits for a letting go
+  that is under way. In 1.0.0 and 1.0.1.
 - **A merge goes through where the terms of the file it makes take more
   than 4 GiB of dictionary.** The index of a merged file is one row group,
   and the writer kept the place of each dictionary block within its row
