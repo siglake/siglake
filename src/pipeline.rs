@@ -76,8 +76,10 @@ fn let_go(tokens: &mut Vec<SegmentToken>) {
 /// committed; a file that never is leaves them for the next start to replay.
 pub struct BatchTokens {
     tokens: Mutex<Vec<SegmentToken>>,
-    /// The files the batch was written as.
-    files: usize,
+    /// The files the batch was written as: one more than was first said
+    /// for each of them that was cut in two as it was built
+    /// ([`BatchTokens::another`]).
+    files: AtomicUsize,
     uncommitted: AtomicUsize,
     /// The batch's place among those stored and not yet committed, given
     /// back with its last file's commit ([`crate::sink::Waiting`]).
@@ -86,13 +88,23 @@ pub struct BatchTokens {
 
 impl BatchTokens {
     pub fn new(tokens: Vec<SegmentToken>, files: usize, place: Option<crate::sink::Place>) -> Arc<Self> {
-        Arc::new(BatchTokens { tokens: Mutex::new(tokens), files, uncommitted: AtomicUsize::new(files), place: Mutex::new(place) })
+        Arc::new(BatchTokens { tokens: Mutex::new(tokens), files: AtomicUsize::new(files), uncommitted: AtomicUsize::new(files), place: Mutex::new(place) })
     }
 
     /// How many files the batch was written as: they go into the table in
     /// one commit.
     pub fn files(&self) -> usize {
-        self.files
+        self.files.load(SeqCst)
+    }
+
+    /// The batch is written as one file more than was said: one of its
+    /// files was cut in two as it was built. Its worker says so before it
+    /// hands over the file ahead of the cut, so the files handed over are
+    /// never all of the batch's while one is still to come, and the commit
+    /// that takes the batch whole waits for the last.
+    pub fn another(&self) {
+        self.uncommitted.fetch_add(1, AcqRel);
+        self.files.fetch_add(1, SeqCst);
     }
 
     /// The WAL files behind the batch's rows.
@@ -172,6 +184,11 @@ pub struct PipelineConfig {
     pub stage: Stage,
     /// Indexes and summaries to build for each file.
     pub index: IndexSet,
+    /// The most different terms the text of one file's rows may hold: a
+    /// file is ended where its index's table of terms has as many, and the
+    /// batch's other rows begin another ([`index::build_within`]). Zero is
+    /// no bound.
+    pub max_file_terms: usize,
     /// Segments queued ahead of the workers before producers block.
     pub queue_depth: usize,
     /// Write a batch's late rows to a file of their own
@@ -235,6 +252,11 @@ impl Busy {
     }
 }
 
+/// The different terms the text of one file's rows may hold unless told
+/// otherwise: ten times what a file of ordinary logs holds, and a table of
+/// terms of a quarter of a GiB in each worker.
+pub const MAX_FILE_TERMS: usize = 1 << 22;
+
 impl Default for PipelineConfig {
     fn default() -> Self {
         PipelineConfig {
@@ -248,6 +270,7 @@ impl Default for PipelineConfig {
             parquet: ParquetOptions::default(),
             stage: Stage::Full,
             index: IndexSet::default(),
+            max_file_terms: MAX_FILE_TERMS,
             queue_depth: 64,
             late_files: true,
             repeated_maps: true,
@@ -709,6 +732,9 @@ impl Worker {
         // first batch at a different fraction, which spreads the flushes
         // evenly from then on.
         let mut share = (self.id + 1) as f64 / self.cfg.workers.max(1) as f64;
+        // The rows this worker's batches are cut at: fewer than asked for
+        // while its files are cut by their terms ([`Worker::flush`]).
+        let mut batch_rows = self.cfg.batch_rows;
         // Whether this worker is counted among those that hold rows.
         let mut counted = false;
 
@@ -794,12 +820,12 @@ impl Worker {
                 Err(flume::RecvTimeoutError::Disconnected) => closed = true,
             }
 
-            let full = batch.rows() as f64 >= self.cfg.batch_rows as f64 * share
+            let full = batch.rows() as f64 >= batch_rows as f64 * share
                 || batch.raw_bytes() as f64 >= self.cfg.batch_bytes as f64 * share
                 || batch.max_buffer_bytes() >= MAX_COLUMN_BYTES;
             let aged = oldest.is_some_and(|t| t.elapsed() >= self.cfg.max_batch_age);
             if batch.rows() > 0 && (full || aged || closed) {
-                if let Err(err) = self.flush(&mut batch, &mut tokens, &mut size_hint, &mut scratch) {
+                if let Err(err) = self.flush(&mut batch, &mut tokens, &mut size_hint, &mut scratch, &mut batch_rows) {
                     // Nothing sensible can continue from a failed encode: the
                     // rows are acknowledged. Stop the process so the WAL
                     // replays them.
@@ -824,6 +850,7 @@ impl Worker {
         tokens: &mut Vec<SegmentToken>,
         size_hint: &mut usize,
         scratch: &mut index::Scratch,
+        batch_rows: &mut usize,
     ) -> Result<()> {
         let m = &self.metrics;
         let (batch, info) = builder.finish();
@@ -897,11 +924,37 @@ impl Worker {
         let logged: u64 = tokens.iter().map(|token| token.logged).sum();
         let shared = full.then(|| BatchTokens::new(std::mem::take(tokens), parts.len(), Some(self.uploader.place(logged))));
 
-        for (batch, info, day, late) in parts {
+        // Files ended where their index's table of terms was full, the
+        // fewest rows such a file was left, and the most terms a table held.
+        let (mut cut, mut least, mut held) = (0u64, usize::MAX, 0u64);
+        let mut parts = std::collections::VecDeque::from(parts);
+        while let Some((batch, info, day, late)) = parts.pop_front() {
             // Indexes refer to rows by position, so they are built on the
             // rows in their final order.
             let t = Instant::now();
-            let indexes = index::build(&batch, self.cfg.shape, &self.cfg.index, self.cfg.parquet.row_group_rows, scratch)?;
+            let (indexes, rows) = index::build_within(&batch, self.cfg.shape, &self.cfg.index, self.cfg.parquet.row_group_rows, self.cfg.max_file_terms, scratch)?;
+            held = held.max(indexes.stats.table_terms);
+            let (batch, info) = match rows < batch.num_rows() {
+                false => (batch, info),
+                // The index is of the first rows only: they are a file, and
+                // those after them are built next, as another part of the
+                // batch. One file more for the batch's commit to wait for.
+                true => {
+                    let ts = batch.column_by_name(crate::batch::col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values().clone();
+                    let part = |start: usize, rows: usize| {
+                        let (min_ts_ns, max_ts_ns) = ts[start..start + rows].iter().fold((i64::MAX, i64::MIN), |(min, max), &t| (min.min(t), max.max(t)));
+                        let raw_bytes = (info.raw_bytes as u128 * rows as u128 / info.rows.max(1) as u128) as usize;
+                        (batch.slice(start, rows), BatchInfo { rows, raw_bytes, min_ts_ns, max_ts_ns, ..info })
+                    };
+                    let (rest, rest_info) = part(rows, batch.num_rows() - rows);
+                    parts.push_front((rest, rest_info, day, late));
+                    if let Some(shared) = &shared {
+                        shared.another();
+                    }
+                    (cut, least) = (cut + 1, least.min(rows));
+                    part(0, rows)
+                }
+            };
             if self.cfg.index.any() {
                 let s = &indexes.stats;
                 m.index_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
@@ -949,6 +1002,23 @@ impl Worker {
                 day,
                 tokens: shared.clone(),
             });
+        }
+        if cut > 0 {
+            // Rows like these fill a file's table of terms before a batch
+            // is full: the worker's next batches are of half the rows the
+            // shortest file was left, since a batch ends with a request
+            // and is longer than asked by what the request holds.
+            *batch_rows = (least / 2).max(1);
+            if m.files_cut_by_terms.fetch_add(cut, Relaxed) == 0 {
+                eprintln!(
+                    "worker {}: a file was ended at {least} rows, where the text of its rows held {} different terms (--max-file-terms), and the rows after them were written as files of their own. Rows whose words are mostly their own do this. The worker's batches are of {} rows from now on, and of more again when its files hold few terms. Said once; counted at /metrics as siglake_files_cut_by_terms.",
+                    self.id, self.cfg.max_file_terms, *batch_rows
+                );
+            }
+        } else if *batch_rows < self.cfg.batch_rows && held < self.cfg.max_file_terms as u64 / 4 {
+            // Twice the rows hold at most twice the terms: half of what a
+            // file may, and the request a batch ends with.
+            *batch_rows = (*batch_rows * 2).min(self.cfg.batch_rows);
         }
         if !full {
             let_go(tokens);
@@ -1015,6 +1085,120 @@ mod tests {
         let turns = pipeline.turns.clone();
         pipeline.shutdown();
         assert!(turns.handles.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_batch_whose_rows_fill_a_table_of_terms_is_written_as_several_files_in_one_commit() {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let worker_of = |max_file_terms: usize| {
+            let metrics = Arc::new(Metrics::default());
+            let (done, files) = flume::unbounded();
+            let options = crate::sink::UploadOptions { keep: true, ..Default::default() };
+            let uploader = Arc::new(Uploader::new(rt.handle().clone(), None, &options, metrics.clone(), done, crate::sink::Waiting::new(1 << 10, 1 << 30)));
+            let cfg = PipelineConfig { workers: 1, index: crate::engine::DEFAULT_INDEX.parse().unwrap(), max_file_terms, ..PipelineConfig::default() };
+            let mut parquet = cfg.parquet.clone();
+            parquet.order = cfg.order;
+            let props = writer_properties(&parquet, cfg.shape).unwrap();
+            let (_tx, rx) = flume::bounded(1);
+            let worker = Worker { id: 0, node: "ab12".into(), cfg, props, rx, uploader, metrics: metrics.clone(), turns: Arc::new(Turns::new(1, Busy::new(1))) };
+            (worker, metrics, files)
+        };
+        // Rows of ordinary text with `own` words each that no other row has.
+        let body = |row: usize, own: usize| {
+            let words: Vec<String> = (0..own).map(|word| format!("r{row:05}w{word:03}")).collect();
+            format!("request from host-{:02} took {}ms {}", row % 7, row % 10, words.join(" "))
+        };
+        let fill = |worker: &Worker, rows: usize, own: usize| {
+            let mut batch = worker.fresh();
+            let Rows::Otel(_, b) = &mut batch else { panic!("a table of logs") };
+            for i in 0..rows {
+                b.log_typed.end_row();
+                b.push_timestamp(1_700_000_000_000_000_000 + i as i64 * 1_000_000);
+                b.observed_ns.push(0);
+                b.trace_id.push(&[]);
+                b.span_id.push(&[]);
+                b.flags.push(0);
+                b.sev_text.push(b"INFO");
+                b.sev_num.push(9);
+                b.service.push(b"svc");
+                b.body.push(body(i, own).as_bytes());
+                b.res_schema_url.push(b"");
+                b.res_attrs.end_row();
+                b.scope_schema_url.push(b"");
+                b.scope_name.push(b"");
+                b.scope_version.push(b"");
+                b.scope_attrs.end_row();
+                b.log_attrs.end_row();
+                b.event_name.push(b"");
+            }
+            batch
+        };
+        // One flush of `rows` such rows: the rows of each file it made, the
+        // files its commit waits for, and the text of every row in the
+        // order of the files.
+        let flush = |worker: &Worker, files: &flume::Receiver<crate::sink::StoredFile>, rows: usize, own: usize, batch_rows: &mut usize| {
+            let mut batch = fill(worker, rows, own);
+            worker.flush(&mut batch, &mut Vec::new(), &mut 0, &mut index::Scratch::default(), batch_rows).unwrap();
+            let (mut made, mut texts, mut waits_for, mut got) = (Vec::new(), Vec::new(), 0, 0);
+            while got < rows as u64 {
+                let file = files.recv_timeout(Duration::from_secs(30)).expect("a file");
+                got += file.rows;
+                made.push((file.relative_path.clone(), file.rows));
+                waits_for = file.tokens.files();
+                let (data, index) = file.kept.clone().expect("the file's bytes");
+                assert!(index.is_some(), "{}: no index", file.relative_path);
+                for read in ParquetRecordBatchReaderBuilder::try_new(data).unwrap().build().unwrap() {
+                    let read = read.unwrap();
+                    texts.push((file.relative_path.clone(), read.column_by_name(crate::batch::col::BODY).unwrap().as_string::<i32>().iter().map(|text| text.unwrap().to_string()).collect::<Vec<_>>()));
+                }
+            }
+            // Files are handed over in any order: by their names, which the
+            // worker numbers as it makes them.
+            made.sort();
+            texts.sort();
+            let made: Vec<u64> = made.into_iter().map(|(_, rows)| rows).collect();
+            (made, waits_for, texts.into_iter().flat_map(|(_, texts)| texts).collect::<Vec<_>>())
+        };
+
+        // 2,000 rows of 16 words of their own, and files of 4,096 terms.
+        let (worker, metrics, files) = worker_of(4096);
+        let mut batch_rows = worker.cfg.batch_rows;
+        let (made, waits_for, texts) = flush(&worker, &files, 2000, 16, &mut batch_rows);
+        assert!(made.len() == 8 && made[..7].iter().all(|rows| (250..=256).contains(rows)), "{made:?}");
+        // Every row once, in the order it had, and one commit for them all.
+        assert_eq!(texts, (0..2000).map(|row| body(row, 16)).collect::<Vec<_>>());
+        assert_eq!(waits_for, made.len());
+        assert_eq!(metrics.files_cut_by_terms.load(Relaxed), 7);
+        assert_eq!(metrics.rows_encoded.load(Relaxed), 2000);
+        // The worker's next batches are of half the rows the shortest of
+        // the files that were cut held.
+        let least = *made[..7].iter().min().unwrap() as usize;
+        assert_eq!(batch_rows, least / 2);
+        // The same rows again are the same files.
+        let mut again_rows = worker.cfg.batch_rows;
+        assert_eq!(flush(&worker, &files, 2000, 16, &mut again_rows).0, made);
+        // A batch of the rows learned is one file, and stays that size
+        // while its file holds a quarter of the terms a file may or more.
+        let (one, waits_for, _) = flush(&worker, &files, batch_rows, 16, &mut batch_rows);
+        assert_eq!((one, waits_for, batch_rows), (vec![least as u64 / 2], 1, least / 2));
+        assert_eq!(metrics.files_cut_by_terms.load(Relaxed), 14);
+        // Rows of few terms: twice the rows each batch, up to what was asked.
+        let mut sizes = Vec::new();
+        while batch_rows < worker.cfg.batch_rows && sizes.len() < 64 {
+            flush(&worker, &files, 100, 0, &mut batch_rows);
+            sizes.push(batch_rows);
+        }
+        assert!(sizes.windows(2).all(|two| two[1] == (two[0] * 2).min(worker.cfg.batch_rows)) && batch_rows == worker.cfg.batch_rows, "{sizes:?}");
+        assert_eq!(metrics.files_cut_by_terms.load(Relaxed), 14);
+
+        // Without the bound: one file, as before there was one.
+        let (worker, metrics, files) = worker_of(0);
+        let mut batch_rows = worker.cfg.batch_rows;
+        let (made, waits_for, texts) = flush(&worker, &files, 2000, 16, &mut batch_rows);
+        assert_eq!((made, waits_for, batch_rows), (vec![2000], 1, worker.cfg.batch_rows));
+        assert_eq!(texts, (0..2000).map(|row| body(row, 16)).collect::<Vec<_>>());
+        assert_eq!(metrics.files_cut_by_terms.load(Relaxed), 0);
     }
 
     #[test]

@@ -173,6 +173,11 @@ counters! {
     /// batches that held any apart.
     late_rows,
     late_ns,
+    /// Files a worker ended before its batch's rows did, because the text
+    /// of their rows held as many different terms as one file's index is
+    /// built from (--max-file-terms): the rows after them went on in
+    /// another file.
+    files_cut_by_terms,
     /// Worker time encoding Parquet.
     encode_ns,
     /// Worker time building indexes.

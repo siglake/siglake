@@ -52,6 +52,17 @@ pub struct EngineArgs {
     /// Flush a worker's batch at this many MiB of decoded OTLP.
     #[arg(long, default_value_t = 512)]
     pub batch_mb: usize,
+    /// The most different terms the text of one file's rows may hold: a
+    /// file is ended where its rows hold as many, and the batch's rows
+    /// after them begin another. A worker builds a file's index of terms
+    /// in a table of them, which rows whose words are mostly their own
+    /// (ids, addresses, encoded bytes) fill by the row, and this holds
+    /// that to about half a GiB a worker. A worker whose file was cut
+    /// takes fewer rows a batch from then on, and more again when its
+    /// files hold few terms. A file of ordinary logs holds a tenth of the
+    /// default and is not cut. Zero is no bound.
+    #[arg(long, default_value_t = crate::pipeline::MAX_FILE_TERMS)]
+    pub max_file_terms: usize,
     /// Flush a worker's batch when its oldest row is this many seconds old.
     #[arg(long, default_value_t = 5.0)]
     pub max_batch_age_secs: f64,
@@ -657,6 +668,7 @@ impl Engine {
                 parquet: args.parquet_options(&index),
                 stage: args.stage,
                 index,
+                max_file_terms: args.max_file_terms,
                 queue_depth: (args.workers * 4).max(16),
                 late_files: args.late_files,
                 repeated_maps: args.repeated_maps,

@@ -446,6 +446,9 @@ pub struct IndexStats {
     pub attribute_rows: u64,
     pub attribute_keyed_rows: u64,
     pub attributes_ns: u64,
+    /// The most different terms the text of one row group held: what its
+    /// table of terms was filled with ([`build_within`]).
+    pub table_terms: u64,
 }
 
 impl IndexStats {
@@ -480,6 +483,7 @@ impl IndexStats {
         self.attribute_rows += other.attribute_rows;
         self.attribute_keyed_rows += other.attribute_keyed_rows;
         self.attributes_ns += other.attributes_ns;
+        self.table_terms = self.table_terms.max(other.table_terms);
     }
 }
 
@@ -1613,9 +1617,42 @@ pub struct Scratch {
 /// Build the selected structures for `batch`, whose rows are already in the
 /// order they will have in the file.
 pub fn build(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: usize, scratch: &mut Scratch) -> Result<FileIndexes> {
+    Ok(build_rows(batch, shape, set, row_group_rows, 0, scratch)?.0)
+}
+
+/// [`build`] for a file whose index of terms is built from a table of no
+/// more than `most_terms` different terms: the structures of the batch's
+/// first rows, and how many rows those are. All of them, unless the text of
+/// a row group held as many terms as that with rows still unread: then the
+/// rows before the first of those, which are a file of their own, and what
+/// is left of the batch is for whoever asked to build again.
+///
+/// The table is what a build holds that grows with the terms and not with
+/// the rows: 32 bytes a place, with a place in two or more empty, and as
+/// much again to put the terms in order and to place their rows. Rows whose
+/// words are mostly their own (ids, addresses, encoded bytes) fill it by the
+/// row, where the words of ordinary text are met again and again; a batch
+/// of such rows, cut by its rows as every batch is, would have a table of
+/// gigabytes in each worker at once. Zero is no bound. A row that alone
+/// holds more is a file of its own, built whole. The words of rows that
+/// are cut off are read twice: once to find where, once for their file.
+pub fn build_within(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: usize, most_terms: usize, scratch: &mut Scratch) -> Result<(FileIndexes, usize)> {
+    let (indexes, rows) = build_rows(batch, shape, set, row_group_rows, most_terms, scratch)?;
+    if rows == batch.num_rows() {
+        return Ok((indexes, rows));
+    }
+    // The same rows read the same way stop nowhere sooner.
+    let (indexes, again) = build_rows(&batch.slice(0, rows), shape, set, row_group_rows, most_terms, scratch)?;
+    anyhow::ensure!(again == rows, "the {rows} rows a table of {most_terms} terms holds were cut again, at {again}");
+    Ok((indexes, rows))
+}
+
+/// What [`build_within`] does, once: the structures and the batch's rows,
+/// or nothing of use and the row at which the table of terms was full.
+fn build_rows(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: usize, most_terms: usize, scratch: &mut Scratch) -> Result<(FileIndexes, usize)> {
     let mut out = FileIndexes::default();
     if !set.any() || batch.num_rows() == 0 {
-        return Ok(out);
+        return Ok((out, batch.num_rows()));
     }
     let ts = batch.column_by_name(col::TIMESTAMP_NS).context("timestamp_ns column")?.as_primitive::<Int64Type>().values();
     let mut summary = FileSummary { rows: batch.num_rows() as u64, ..Default::default() };
@@ -1777,11 +1814,16 @@ pub fn build(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: 
         while start < body.len() {
             let end = (start + group_rows).min(body.len());
             let pass = Instant::now();
-            if set.positions {
-                read_words(text, start..end, s);
-            } else {
-                read_terms(text, start..end, false, false, true, s);
+            let read = match set.positions {
+                true => read_words_within(text, start..end, most_terms, s),
+                false => read_terms_within(text, start..end, false, false, true, most_terms, s),
+            };
+            if read < end {
+                // The table is full with rows of the group unread: the file
+                // ends before them, and nothing built so far is that file's.
+                return Ok((FileIndexes::default(), read));
             }
+            out.stats.table_terms = out.stats.table_terms.max(s.terms as u64);
             out.stats.inverted_terms_ns += pass.elapsed().as_nanos() as u64;
             let pass = Instant::now();
             order_terms(s);
@@ -1897,7 +1939,7 @@ pub fn build(batch: &RecordBatch, shape: Shape, set: &IndexSet, row_group_rows: 
         }
     }
     out.stats.footer_bytes = out.footer.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
-    Ok(out)
+    Ok((out, batch.num_rows()))
 }
 
 /// The keys of `column`, whose values are of one length, over the rows of
@@ -3087,8 +3129,11 @@ impl InvertedScratch {
         InvertedScratch { any_script: true, ..Default::default() }
     }
 
-    fn reset(&mut self) {
-        let want = (self.previous_terms * 2).next_power_of_two().max(1 << 12);
+    /// Empty, with a table for as many terms as were read the last time,
+    /// though not for more than `most`, which the rows about to be read
+    /// are held to ([`most_of`]).
+    fn reset(&mut self, most: u32) {
+        let want = (self.previous_terms.min(most as usize) * 2).next_power_of_two().max(1 << 12);
         if self.slots.len() == want {
             self.slots.fill(Slot::default());
         } else {
@@ -3281,7 +3326,25 @@ impl InvertedScratch {
 /// With `capped` only the first 64 terms of a row are recorded, which is what
 /// siglake 0.5's `KIDX` index holds; the rest are kept aside when `note_rest`.
 fn read_terms(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool, note_rest: bool, keep_rows: bool, s: &mut InvertedScratch) {
-    s.reset();
+    read_terms_within(text, rows, capped, note_rest, keep_rows, 0, s);
+}
+
+/// `most` different terms as the number a table's count of them is held
+/// against. Zero is no bound: the count never reaches the number given.
+fn most_of(most: usize) -> u32 {
+    match most {
+        0 => u32::MAX,
+        most => most.min(u32::MAX as usize) as u32,
+    }
+}
+
+/// [`read_terms`] into a table of no more than `most` different terms: a
+/// table that holds as many when a row begins takes no row further, and the
+/// row where the reading stopped is given, the end of `rows` if nowhere. At
+/// least one row is read, whatever it holds.
+fn read_terms_within(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool, note_rest: bool, keep_rows: bool, most: usize, s: &mut InvertedScratch) -> usize {
+    let most = most_of(most);
+    s.reset(most);
     let data = text.data;
     let mut next_id = 0u32;
     // A batch of terms is found first and recorded after. Finding one reads
@@ -3293,8 +3356,12 @@ fn read_terms(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool, note_r
     let mut long = [(0u32, 0u32); TERM_ROOM];
     // siglake 0.5's index of a row's first terms is of ASCII words as it was.
     let mut finder = RowTerms::default().any_script(s.any_script && !capped);
-    let first = rows.start;
+    let (first, mut read) = (rows.start, rows.end);
     for row in rows {
+        if next_id >= most && row > first {
+            read = row;
+            break;
+        }
         let (a, b) = text.bounds(row);
         let ordinal = (row - first) as u32;
         finder.begin(a);
@@ -3358,6 +3425,7 @@ fn read_terms(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool, note_r
     }
     s.terms = next_id as usize;
     s.previous_terms = next_id as usize;
+    read
 }
 
 /// Read `rows` of `text` into the term table with every word a term, however
@@ -3369,7 +3437,14 @@ fn read_terms(text: Text<'_>, rows: std::ops::Range<usize>, capped: bool, note_r
 /// word is the term's first in the row, so the bytes a term's positions take
 /// are counted here and each is written straight to where it belongs after.
 fn read_words(text: Text<'_>, rows: std::ops::Range<usize>, s: &mut InvertedScratch) {
-    s.reset();
+    read_words_within(text, rows, 0, s);
+}
+
+/// [`read_words`] into a table of no more than `most` different terms, as
+/// [`read_terms_within`] reads terms into one.
+fn read_words_within(text: Text<'_>, rows: std::ops::Range<usize>, most: usize, s: &mut InvertedScratch) -> usize {
+    let most = most_of(most);
+    s.reset(most);
     let data = text.data;
     let mut next_id = 0u32;
     let mut keys = [[0u64; 2]; TERM_ROOM];
@@ -3379,8 +3454,12 @@ fn read_words(text: Text<'_>, rows: std::ops::Range<usize>, s: &mut InvertedScra
     let mut nth = [0u32; TERM_ROOM];
     let mut long = [(0u32, 0u32, 0u32); TERM_ROOM];
     let mut finder = RowTerms::words().any_script(s.any_script);
-    let first = rows.start;
+    let (first, mut read) = (rows.start, rows.end);
     for row in rows {
+        if next_id >= most && row > first {
+            read = row;
+            break;
+        }
         let (a, b) = text.bounds(row);
         let ordinal = (row - first) as u32;
         let row_start = s.row_terms.len();
@@ -3433,6 +3512,7 @@ fn read_words(text: Text<'_>, rows: std::ops::Range<usize>, s: &mut InvertedScra
     }
     s.terms = next_id as usize;
     s.previous_terms = next_id as usize;
+    read
 }
 
 /// The long terms, by their place in `long_stats`.
@@ -5401,6 +5481,87 @@ mod tests {
 
     fn body(rows: &[&str]) -> StringArray {
         StringArray::from(rows.to_vec())
+    }
+
+    /// Rows of ordinary text, each with `own(row)` words no other row has.
+    fn rows_with_words_of_their_own(rows: usize, own: impl Fn(usize) -> usize) -> RecordBatch {
+        let mut b = crate::batch::LogBatchBuilder::new();
+        for i in 0..rows {
+            b.log_typed.end_row();
+            b.push_timestamp(1_700_000_000_000_000_000 + i as i64 * 1_000_000);
+            b.observed_ns.push(0);
+            b.trace_id.push(&[]);
+            b.span_id.push(&[]);
+            b.flags.push(0);
+            b.sev_text.push(b"INFO");
+            b.sev_num.push(9);
+            b.service.push(b"svc");
+            let words: Vec<String> = (0..own(i)).map(|word| format!("r{i:05}w{word:03}")).collect();
+            b.body.push(format!("request from host-{:02} took {}ms {}", i % 7, i % 10, words.join(" ")).as_bytes());
+            b.res_schema_url.push(b"");
+            b.res_attrs.end_row();
+            b.scope_schema_url.push(b"");
+            b.scope_name.push(b"");
+            b.scope_version.push(b"");
+            b.scope_attrs.end_row();
+            b.log_attrs.end_row();
+            b.event_name.push(b"");
+        }
+        b.finish().0
+    }
+
+    #[test]
+    fn a_file_ends_at_the_row_where_its_table_of_terms_is_full() {
+        let same = |a: &FileIndexes, b: &FileIndexes| a.sidecar == b.sidecar && a.footer == b.footer && a.summary == b.summary;
+        for names in [crate::engine::DEFAULT_INDEX, "time-buckets,group-counts,seg3,fields,minutes,keys"] {
+            let set: IndexSet = names.parse().unwrap();
+            let batch = rows_with_words_of_their_own(1000, |_| 16);
+            let mut scratch = Scratch::default();
+            let build_within = |batch: &RecordBatch, most: usize, scratch: &mut Scratch| build_within(batch, Shape::Otel, &set, 1 << 20, most, scratch).unwrap();
+            let alone = |batch: &RecordBatch| build(batch, Shape::Otel, &set, 1 << 20, &mut Scratch::default()).unwrap();
+            // Without a bound, and under one the rows do not reach: the index
+            // of every row, as it is built with no word of a bound.
+            let whole = alone(&batch);
+            assert!(whole.stats.table_terms > 16_000 && whole.stats.table_terms < 16_100, "{names}: {}", whole.stats.table_terms);
+            for most in [0, 1 << 22, whole.stats.table_terms as usize + 1] {
+                let (built, rows) = build_within(&batch, most, &mut scratch);
+                assert!(rows == 1000 && same(&built, &whole) && built.stats.table_terms == whole.stats.table_terms, "{names}: {most}");
+            }
+            // A bound of 4,000 terms: the file ends before the first row
+            // that begins with as many in the table, and its index is the
+            // index of its rows built alone.
+            let (head, rows) = build_within(&batch, 4000, &mut scratch);
+            assert!((240..=250).contains(&rows), "{names}: {rows}");
+            assert!(same(&head, &alone(&batch.slice(0, rows))), "{names}");
+            assert!((4000..4016).contains(&head.stats.table_terms), "{names}: {}", head.stats.table_terms);
+            assert!(alone(&batch.slice(0, rows - 1)).stats.table_terms < 4000, "{names}");
+            // What is left is built the same way until nothing is: every
+            // row in one file, each file but the last full, and the same
+            // rows cut at the same rows every time.
+            let files = |scratch: &mut Scratch| {
+                let (mut at, mut files) = (0, Vec::new());
+                while at < 1000 {
+                    let (built, rows) = build_within(&batch.slice(at, 1000 - at), 4000, scratch);
+                    assert!(rows >= 1 && (at + rows == 1000 || built.stats.table_terms >= 4000), "{names}: {at} {rows}");
+                    files.push(rows);
+                    at += rows;
+                }
+                files
+            };
+            let cut = files(&mut scratch);
+            assert!((4..=5).contains(&cut.len()) && cut.iter().sum::<usize>() == 1000 && cut[0] == rows, "{names}: {cut:?}");
+            assert_eq!(files(&mut Scratch::default()), cut, "{names}");
+            // A row that alone holds more than may be is a file of its own.
+            assert_eq!(build_within(&batch, 8, &mut scratch).1, 1, "{names}");
+            // Row groups have a table each. Here the first group's rows hold
+            // few terms and the second's many: the file ends in the second,
+            // with the first whole.
+            let batch = rows_with_words_of_their_own(400, |row| if row < 150 { 0 } else { 16 });
+            let grouped = |batch: &RecordBatch, most: usize| crate::index::build_within(batch, Shape::Otel, &set, 100, most, &mut Scratch::default()).unwrap();
+            let (head, rows) = grouped(&batch, 500);
+            assert!((175..=185).contains(&rows), "{names}: {rows}");
+            assert!(same(&head, &grouped(&batch.slice(0, rows), 0).0), "{names}");
+        }
     }
 
     fn uvarint(buf: &[u8], pos: &mut usize) -> u64 {
