@@ -4,6 +4,30 @@
 
 ### Moving from 1.0.1
 
+- **A reader without tokens refuses what a web page sends it, and on
+  loopback a name it was not told of.** Two things change for a reader
+  that ran on 1.0.1 without tokens, and nothing for one with tokens:
+  - What stands in front of such a reader on the same machine and hands
+    on the name it was itself asked under (a proxy that keeps the outer
+    `Host`, the reader on `127.0.0.1`), and a name of your own that
+    leads to `127.0.0.1`, is refused (403) until the name is listed
+    where the reader is started: `--allow logs.example.com`. A reader
+    that listens on loopback only, which is the default, answers under
+    `localhost`, a name under `.localhost` and an address in figures,
+    and under no other name it was not told of.
+  - A dashboard that asks the reader straight from a browser, and one
+    whose backend hands the browser's `Origin` on, is refused (403)
+    until its origin is listed: `--allow https://grafana.example.com`. A
+    request that bears an `Origin` the reader was not told of is refused
+    at every address.
+
+  The `siglake` client, a collector, an agent and `curl` bear no
+  `Origin` and are refused for none. A reader that listens wider than
+  loopback (in a cluster, in Compose) is answered under every name as
+  before, until names are listed. A refusal says which origin or name
+  was refused and names the flag, and
+  `siglake_query_requests_refused` counts them by `why` ("What a web
+  page is refused" in docs/running.md).
 - **A server holds its `--wal-dir`**, by a lock on the directory and on a
   file `held` that it makes there. A server of 1.0.1 or 1.0.0 on the same
   directory takes no hold and is not stopped by one: do not run the two
@@ -34,6 +58,27 @@
 
 ### New
 
+- **`--allow` on a reader lists the origins whose pages may ask it and
+  the names it may be asked under** (or `SIGLAKE_ALLOW`). A reader
+  without tokens answered whoever reached its address, a page open in a
+  browser on the same machine or network among them: the browser makes
+  the page's requests from where it runs, and a page can point a name of
+  its own at an address inside the network. Such a reader now holds
+  every request, before anything else of it is looked at, to its
+  `Origin` (one that is not listed is refused) and, where it listens on
+  loopback only or once a name is listed, to the name it asks under. A
+  page of a listed origin is answered with `Access-Control-Allow-Origin`
+  naming it, and what a browser asks ahead of its request is answered;
+  no reply names every origin or allows credentials. A reader with
+  tokens refuses nothing for either, since a page has no token, and
+  told of no origin it answers as before, byte for byte. **What is
+  still open:** a reader without tokens that listens wider than
+  loopback, with no name listed, can be read by GET by a page in a
+  browser inside that network, under a name the page points at it: what
+  the reader says of itself and the names of its tables, and no rows. It
+  says so when it starts; listing the names it is asked under closes it,
+  and so do tokens. `--mcp-origin` is kept and means `--allow` with an
+  origin.
 - **A reader answers the Model Context Protocol itself, over HTTP at
   `POST /mcp`.** A host that reaches a server by an address is given the
   reader's and a header with a token, and installs nothing. The tools,
@@ -49,10 +94,10 @@
   revisions that begin with `initialize` are answered, with nothing kept
   between requests and nothing streamed; a call is ended by closing its
   connection. A request that names an `Origin` the reader was not told of
-  is refused, whatever its method. As many answers may be held for their
+  is refused, whatever its method, with tokens and without. As many answers may be held for their
   askers as the reader answers questions at once, each its rows two to
   three times over, and one that is not taken is let go of. It is on
-  unless the reader is started with `--no-mcp`; `--mcp-origin`,
+  unless the reader is started with `--no-mcp`; `--allow`,
   `--mcp-max-rows` and `--mcp-max-bytes` say the rest, and `/metrics`
   counts the requests under names that are the reader's own. There is no
   OAuth. The reader's program is 0.6 MiB larger for it (0.4%). It has

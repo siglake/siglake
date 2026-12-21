@@ -608,6 +608,7 @@ change.
 | 400 | `request` | the body is not what is described above |
 | 400 | `question` | the SQL: it does not parse, names a column or a function that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero) |
 | 401 | `token` | the reader has tokens and the question bears none it knows |
+| 403 | `request` | the reader has no tokens and the request shows a web page it was not told of: it bears an `Origin` that is not listed, or it asks under a name that is neither the machine's own nor listed (`--allow`). The words say which origin or name; nothing of the request is read ([asked from a web page](#asked-from-a-web-page)) |
 | 403 | `token` | the token is not for every workspace the question names, or not for every workspace its plan reads a table of, or is for asking of none: a token that may only send is refused every question |
 | 404 | `table` | a table the question names is not there, whether it is asked of, described or explained. With tokens, a table of a workspace the token may not ask of is 403 whether it is there or not |
 | 404 | `request` | no such path |
@@ -883,6 +884,59 @@ column in its own type.
 than a JavaScript number holds exactly. A program that reads JSON numbers
 as doubles should ask for `cast(timestamp_ns as varchar)`, or use
 `timestamp`.
+
+## Asked from a web page
+
+A page in a browser asks as any client does, with two differences that
+are the browser's: it sends the page's `Origin`, and it lets the page
+read a reply only if the reply says that it may.
+
+**A reader without tokens** answers a request that bears an `Origin`
+only if that origin was listed where the reader was started
+(`--allow https://app.example.com`). Every other is refused with 403
+and the kind `request`, at every path and by every method, before the
+body is read, and the words say which origin it was. A request that
+bears none is not held to this: no client but a browser sends one. Such
+a reader also holds a request to the name it asks under (`Host`), on
+loopback always and elsewhere once a name is listed:
+[running.md](running.md#what-a-web-page-is-refused) has the whole of it,
+what changes for a reader that ran before, and what stays open.
+
+**A reader with tokens** refuses no origin. A page needs the token as
+any asker does, and sends it in `Authorization` by its own script.
+
+To a page of a listed origin, with tokens or without, every reply says:
+
+| | |
+|---|---|
+| `Access-Control-Allow-Origin` | the page's origin, as the browser sent it. Never `*` |
+| `Access-Control-Expose-Headers` | `Retry-After, WWW-Authenticate, Allow, Mcp-Session-Id`: what the page may read of a reply's headers, besides the ones a browser lets every page read (`Content-Type` among them). The reader gives no `Mcp-Session-Id` today |
+| `Vary` | `Origin`. Every reply of a reader told of any origin says it, whoever asked |
+
+What a browser asks ahead of a request it would not make unasked
+(`OPTIONS` with `Access-Control-Request-Method`: it does so before a
+POST of JSON, and before any request with `Authorization`) is answered
+204 with no body, and before a token is asked for, since the browser
+sends it without one:
+
+| | |
+|---|---|
+| `Access-Control-Allow-Origin` | the page's origin |
+| `Access-Control-Allow-Methods` | `GET, POST` |
+| `Access-Control-Allow-Headers` | the headers the browser asked to send (`Access-Control-Request-Headers`), where that is one line of header names of at most 1,024 bytes, and absent otherwise |
+| `Access-Control-Max-Age` | `600` |
+| `Vary` | `Origin, Access-Control-Request-Method, Access-Control-Request-Headers` |
+
+Only that asking of a listed origin is answered so. An `OPTIONS` that is
+no such asking goes where any request goes, and one of an origin that is
+not listed is refused by a reader without tokens and answered as any
+request by one with them, with none of these headers.
+
+No reply says `Access-Control-Allow-Credentials`: nothing a browser
+keeps for the reader's address is asked for or taken. What a reply in
+CSV, Arrow or Parquet says after its rows comes in trailers to an asker
+that sends `TE: trailers`, which a browser does not let a page send: a
+page that needs the count of rows asks for JSON.
 
 ## The other paths
 
