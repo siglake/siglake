@@ -2641,16 +2641,18 @@ one record of each, one kernel, and a disk that keeps what it says it has
 flushed.
 
 Every start counted here was made by one program: the reading of a log
-as it is described here, before seven later changes. Those are that a
+as it is described here, before eight later changes. Those are that a
 found request which is refused takes of its file's room, and that what
 is said of one file is held to a size (both below); that a table being
 closed is not taken for open by the look at the tables; that this look
 is made at every pass until the server is ready; that the first pass
-makes it too, though the start has just looked; and that a server which
-is not ready says why of each table it could not open, and holds what
-it says of one reason to a size. The points were not started on again
-after them, and by reading none of the seven changes a start at any of
-them. No start at the 3,597 points said damage, and a
+makes it too, though the start has just looked; that a server which is
+not ready says each reason that is not the one it last said, where it
+said its first only; and that it says why of each table it could not
+open, and holds what it says and keeps of one reason to a size. The
+points were not started on again after them, and by reading none of the
+eight changes a start at any of them. No start at the 3,597 points said
+damage, and a
 request is a found one only behind damage that is said: so none was
 found, nothing was said of a file but its torn end, and a request that
 was not found is read back to the same bytes as before. A start looks at
@@ -2900,11 +2902,22 @@ not at every look. Eight tables are said at a look at the most, and the
 others at the looks that follow. So the server's log says why of every
 such table, which is where a request that names a table with a damaged
 log is told to look. A table not opened because the catalog was away or
-the store did not answer has no line of its own: that is one reason for
-all of them, and the look's. One reason is said and kept in 4 KiB at
-the most, in either line: a store's refusal carries whatever the store
-answered with, and of a longer one the end is cut, with a word that it
-was.
+the store did not answer has no line of its own: that is taken for one
+reason for all of them, and the look's, and where the failure of a
+second such table reads otherwise than the first's, it is in no line. A
+table whose log is taken away while the server runs is forgotten by the
+next look: it keeps no server from being ready, and nothing more is
+said of it. One whose log a server told `--wal-stop-at-damage` found
+damaged is not opened for a request even so, until the server is started
+again.
+
+One reason is said and kept in 4 KiB at the most, under the words that
+say which table: a store's refusal carries whatever the store answered
+with, and of a longer one the end is cut, with a word that it was. Two
+failures that are alike in what is kept of them are one reason, whatever
+was cut of each. And a reason is said on one line: where what the store
+answered with has the end of a line, or another character that is none
+to print, the line has a space.
 
 `scripts/log_guard_check.sh` asks both of the program: a second server
 beside a first, a start after a kill, starts on a request cut short at

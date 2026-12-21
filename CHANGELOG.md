@@ -569,8 +569,8 @@
   word of why. Where several tables cannot be opened, each for a reason
   of its own, each is said in a line of its own, when it first fails and
   when its reason changes, where the line named the first only; and one
-  reason is said and kept in 4 KiB at the most, whatever a store
-  answered with.
+  reason is said and kept in 4 KiB at the most and on one line, whatever
+  a store answered with.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with
