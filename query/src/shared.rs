@@ -1557,10 +1557,14 @@ mod tests {
     }
 
     /// The settings of a reader whose plans are of `streams` streams. With
-    /// one, its scans read in one stream too.
+    /// one, its scans read in one stream too. No read of the store is sent
+    /// a second time for being slow, as a reader does unless told
+    /// ([`Options::second_request_ms`]): the tests count the requests a
+    /// reader makes, and on a busy machine a read of a local file is slow
+    /// often enough to be asked for twice.
     fn of_streams(streams: usize) -> Options {
         let scan_partitions = if streams == 1 { 1 } else { Options::default().scan_partitions };
-        Options { target_partitions: streams, scan_partitions, ..Options::default() }
+        Options { target_partitions: streams, scan_partitions, second_request_ms: 0, ..Options::default() }
     }
 
     /// A reader, set so, of the table made under `dir`, that has read the
