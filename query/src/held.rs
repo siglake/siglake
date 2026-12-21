@@ -728,12 +728,15 @@ impl Full {
 /// was given back is had from the system anew when it is next taken. The
 /// arenas are gone through by one thread at a time, and a call that
 /// comes while another thread does so passes them over: such an asking
-/// gives back next to nothing, and the line in the log shows it. A
-/// thread that answers a question and frees memory may be that other
-/// thread. The reader's own thread that gives the allocator its occasion
-/// ([`crate::giving`]) is not: the allocator is asked by one thread at a
-/// time, so this asking waits for that thread's turn to end, and then
-/// goes through the arenas itself.
+/// gives back next to nothing, and the line in the log shows it. Any
+/// thread of the reader's but one may be that other thread: one that
+/// frees or allocates, where something has come due, one that ends,
+/// whatever is due, and one whose allocation found no room; the threads
+/// that answer questions and those that answer nobody. The reader's own
+/// thread that gives the allocator its occasion ([`crate::giving`]) is
+/// the one that may not: the allocator is asked by one thread at a time,
+/// so this asking waits for that thread's turn to end, and then goes
+/// through the arenas itself.
 fn give_back() {
     siglake::heap::collect(siglake::heap::Give::All);
 }
@@ -1818,6 +1821,48 @@ mod tests {
         tokio::time::sleep(seconds(1)).await;
         assert_eq!(seldom.line("d").as_deref(), Some("d (2 more such went unsaid before this one)"));
         assert_eq!(gone.waited().not_back, 0);
+    }
+
+    /// The asking of a reader past its mark asks for ALL that waits, what
+    /// was freed this moment too, which is what a question that failed
+    /// has just let go of. 256 MiB taken from the allocator by hand (the
+    /// tests' own allocator is the system's), written and freed, and
+    /// [`give_back`] called at once: the allocator says it has given most
+    /// of them back. Asked for what has come due it would give none of
+    /// them back for a second.
+    ///
+    /// Asked again where it gave back too little, for half a second at
+    /// the most: the allocator lets one thread at a time go through its
+    /// arenas, a thread that ends goes through them whatever is due (the
+    /// threads of the tests beside this one end all the time), and an
+    /// asking that comes in that moment passes them over.
+    #[test]
+    fn the_asking_of_a_reader_past_its_mark_has_the_allocator_give_back_what_was_freed_this_moment() {
+        use std::alloc::{GlobalAlloc, Layout};
+        let from_system = mimalloc::MiMalloc;
+        let layout = Layout::from_size_align(1 << 20, 8).unwrap();
+        let blocks: Vec<usize> = (0..256)
+            .map(|_| unsafe {
+                let block = from_system.alloc(layout);
+                assert!(!block.is_null());
+                std::ptr::write_bytes(block, 1, 1 << 20);
+                block as usize
+            })
+            .collect();
+        let before = siglake::heap::given_back_bytes();
+        for block in blocks {
+            unsafe { from_system.dealloc(block as *mut u8, layout) };
+        }
+        let (freed, mut given) = (std::time::Instant::now(), 0);
+        while freed.elapsed() < std::time::Duration::from_millis(500) {
+            give_back();
+            given = siglake::heap::given_back_bytes().saturating_sub(before);
+            if given >= 128 << 20 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(given >= 128 << 20, "asked as a reader past its mark asks, the allocator gave back {given} bytes of 256 MiB freed that moment");
     }
 
     #[tokio::test(flavor = "multi_thread")]

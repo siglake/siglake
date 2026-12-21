@@ -2165,11 +2165,12 @@ for three seconds after a question ends a thread of the reader's own
 hundred times a second, and asks it for no more than has come due: that
 reader holds 3.0 to 3.1 GiB two seconds after the trace, the count
 takes 2 ms, and the thread ran 0.02 to 0.16 s for it. The three seconds
-are counted from the question's end, and an answer sent whole is freed
-later than that: its rows when they have been written out, its reply's
-bytes when they have been sent. Where the sending ends more than two
-seconds after the question's end, what the answer held comes due when
-the thread has gone to rest, and the next thread to give the occasion
+are counted from the letting go that follows a question's end, and
+begin anew at each later one. An answer sent whole is freed later than
+that: its rows when they have been written out, its reply's bytes when
+they have been sent. Where the sending ends more than two seconds after
+the last such letting go, what the answer held comes due when the
+thread has gone to rest, and the next thread to give the occasion
 hands it on, as before. A question asked
 in the seconds after a heavy one can still wait for the allocator's own
 handing on, with that thread as without it: its own thread frees memory
@@ -2214,19 +2215,27 @@ bounds. An asking may hand back next to nothing: the allocator lets one
 thread at a time go through the room it holds, and an asking that comes
 while another thread does so passes that room over. The line in the log
 shows it, with nearly the same figure before and after, and no other
-asking is made for a second. A thread that answers a question may be
-that other thread. The reader's own thread is not: the reader asks its
+asking is made for a second. Any thread of the reader's but one may be
+that other thread: the allocator goes through its room unasked on a
+thread that frees or allocates, where something has come due, on a
+thread that ends, whatever is due, and on one whose allocation found
+no room, and those are the threads that answer questions and the ones
+that answer nobody alike. That meeting is as it was. The reader's own
+thread is the one that may not: the reader asks its
 allocator on one thread at a time, so an asking that comes in that
 thread's turn waits for the turn's end and then goes through the room
-itself. With a question that takes nothing ended at most 2.4 s before
+itself. The longest turn seen lasted 0.23 s, in the second after a
+sort that left the reader with 34 GiB, which the thread handed on in
+four or five turns; after a trace that left it with 6 GiB, 28 ms.
+With a question that takes nothing ended at most 2.4 s before
 the failing reply, so that the thread was giving when the reply asked,
 48 replies of 80 had the allocator asked (all 40 at a mark of 2.9 GiB,
 8 of 40 at 9.8 GiB) and none of the askings handed back next to
 nothing: 1.6 to 3.0 GiB of 3.0 to 3.6 held in 19 to 79 ms at the first
-mark, 8.3 to 9.0 GiB of 9.9 to 10.6 in 0.16 to 0.34 s at the second. A
-reader without that rule did the same in 46 askings: the thread and an
-asking were not seen to meet, and the rule is there so that they
-cannot. These figures are of a reader with one
+mark, 8.3 to 9.0 GiB of 9.9 to 10.6 in 0.16 to 0.34 s at the second.
+These are as they were without that rule, in 46 askings: the rule
+changed nothing that was measured, and is there so that the thread and
+an asking cannot meet. These figures are of a reader with one
 asker: neither a reader
 that gives up many questions a second nor what an asking costs the
 questions at work at the time is measured. An asking costs also where there

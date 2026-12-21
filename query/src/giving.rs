@@ -26,11 +26,15 @@
 //! The allocator lets one thread at a time go through its arenas, and one
 //! that comes while another does passes them over. A reader past the mark
 //! of its whole memory asks for all that waits before it tells a question
-//! that it failed ([`crate::held::Full`]), and an asking that came in
-//! this thread's turn would hand back next to nothing. It does not come
-//! in it: [`siglake::heap::collect`] is asked by one thread at a time, so
-//! that asking waits for this thread's turn to end, and this thread for
-//! that asking, after which nothing is due.
+//! that it failed ([`crate::held::Full`]), and an asking that came while
+//! this thread's turn was inside the arenas, which it is only where
+//! something has come due, would hand back next to nothing. It does not
+//! come in a turn: [`siglake::heap::collect`] is asked by one thread at a
+//! time, so that asking waits for this thread's turn to end, and this
+//! thread for that asking, after which nothing is due. The two were not
+//! seen to meet without that, and any other thread of the reader's that
+//! the allocator goes through its arenas on can still be met as before
+//! ([`siglake::heap::collect`] says which those are).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
@@ -230,12 +234,13 @@ mod tests {
     /// What is not held here: how long an occasion takes, since the
     /// allocator is not asked (the test counts what it would have been
     /// asked for); that the occasions come as often as they are to, only
-    /// that they come no oftener; and the two floors are floors, which a
-    /// thread kept from its processor for the twentieth of a second would
-    /// pass whatever it does at rest. What the reader's own thread asks,
-    /// how often and for how long is the test's below, and what the
-    /// allocator does when it is asked for what is due is the allocator's
-    /// own (`siglake::heap`).
+    /// that they come no oftener (that the wait between them is the one
+    /// the thread was told is the next test's); and the two floors are
+    /// floors, which a thread kept from its processor for the twentieth
+    /// of a second would pass whatever it does at rest. What the reader's
+    /// own thread is told to ask, how often and for how long is the last
+    /// test's, and what the allocator does when it is asked for what is
+    /// due is the allocator's own (`siglake::heap`).
     #[test]
     fn the_allocator_is_given_its_occasion_for_a_time_after_a_reason_and_is_asked_for_what_is_due() {
         static DUE: AtomicU64 = AtomicU64::new(0);
@@ -286,12 +291,43 @@ mod tests {
         assert_eq!(shared.given.load(SeqCst), DUE.load(SeqCst));
     }
 
-    /// The reader's own thread asks the allocator itself, by the one way
-    /// it is asked ([`siglake::heap::collect`], which the asking of a
-    /// reader past its mark goes through as well, one thread at a time),
-    /// a hundred times a second for three seconds after a reason: what
-    /// the documents say of it (`docs/running.md`, what a reader holds).
-    /// And there is no thread until there is a reason.
+    /// Between its occasions the thread waits the time it was told, and
+    /// no time written out where it waits. Of two threads with a reason
+    /// in force, one told a millisecond and one told half a second, the
+    /// second has had fewer than half the occasions of the first when the
+    /// first has had twenty: with one time for both they would be about
+    /// even. That goes by no clock but the two threads' own, which a
+    /// machine with much else to do slows alike.
+    ///
+    /// What is not held: that the wait is not the time it was told many
+    /// times over. Only a floor on the occasions in a time would show
+    /// that, and a machine with much else to do misses such a floor.
+    #[test]
+    fn between_its_occasions_the_thread_waits_the_time_it_was_told() {
+        fn give(_: Give) -> (u64, u64) {
+            (0, 0)
+        }
+        let hour = Duration::from_secs(3600);
+        let (quick, slow) = (Giving::every(give, Duration::from_millis(1), hour), Giving::every(give, Duration::from_millis(500), hour));
+        slow.ask(Why::Ended);
+        quick.ask(Why::Ended);
+        until("the thread told a millisecond did not have twenty occasions", || quick.0.given.load(SeqCst) >= 20);
+        let (quick, slow) = (quick.0.given.load(SeqCst), slow.0.given.load(SeqCst));
+        assert!(slow * 2 < quick, "the thread told half a second had {slow} occasions while the one told a millisecond had {quick}");
+    }
+
+    /// The reader's own thread is told to ask the allocator itself, by
+    /// the one way it is asked ([`siglake::heap::collect`], which the
+    /// asking of a reader past its mark goes through as well, one thread
+    /// at a time), every hundredth of a second for three seconds after a
+    /// reason: what the documents say of it (`docs/running.md`, what a
+    /// reader holds). And there is no thread until there is a reason.
+    ///
+    /// What this holds is the function and the two times the thread is
+    /// given. That it waits the time it is given is the test's above, and
+    /// that its occasions come no oftener the first's: so the rate is a
+    /// hundred a second at the most, and no test holds that it is no
+    /// less.
     #[test]
     fn the_readers_own_thread_asks_the_allocator_itself_a_hundred_times_a_second_for_three_seconds() {
         let giving = Giving::new();

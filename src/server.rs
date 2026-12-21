@@ -2853,7 +2853,13 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>, sender: Arc<Sender>) 
             (&Method::GET, "/heap/allocator") => respond(StatusCode::OK, "application/json", crate::heap::allocator()),
             // Only of a server started to be looked into, by POST, and
             // not for a page ([`collects`]); any other request for this
-            // address is one for none of the server's.
+            // address is one for none of the server's. It is for looking
+            // into a server: the allocator is asked by one thread at a
+            // time, so a second such request that comes while the first
+            // is answered waits for the whole of that asking where it
+            // stands, on its shard's thread, which answers nothing else
+            // meanwhile. (Were it not held so, it would pass the
+            // allocator's arenas over and return at once.)
             _ if collects(&req, crate::heap::counting()) => {
                 // What it counts as held does not fall on Linux when it
                 // gives back ([`crate::heap::collect`]): its own count of
