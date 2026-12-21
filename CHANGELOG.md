@@ -1009,6 +1009,37 @@
   it did, so that a question finds nothing of what the one before it
   held: that is within the question's time now, and `begin_ms` says
   it. In 1.0.0 and 1.0.1.
+- **A merge goes through where the terms of the file it makes take more
+  than 4 GiB of dictionary.** The index of a merged file is one row group,
+  and the writer kept the place of each dictionary block within its row
+  group in 32 bits. A merge whose index came to more than 4 GiB of
+  dictionary blocks, counted as stored with the rows their terms share,
+  failed ("the dictionary of one row group takes more than four
+  gigabytes") and was tried again from its beginning for as long as its
+  sources stood. No row was lost and every question was answered: the
+  files it would have put together stayed as they were, and were asked
+  one by one. It takes rows with many words that no other row has. Of
+  made-up rows with 16 such words each (173 bytes of dictionary a row) the
+  merge of 45 million rows of old files failed, and with 64 each the first
+  merge behind ingest did, at 7.5 million rows, so that such a table was
+  never merged at all. Logs and spans as we have them take about 3 bytes a
+  row and were far from it. The place is now kept in 64 bits. A directory
+  has always written it as a number of any length and every reader has
+  always taken it into 64 bits, so nothing of the format changes: a file
+  merged past 4 GiB of dictionary is read by 1.0.0 and 1.0.1 as by this
+  release, and an index that could be written before is written byte for
+  byte as it was. In 1.0.0 and 1.0.1.
+
+  One bound of the kind remains, and it is the format's: the positions of
+  one word in one index come to 4 GiB at the most before compression, a
+  number of one to three bytes for each time the word stands in a row, and
+  a reader of any release takes their length in 32 bits. A merge whose
+  file would hold more of one word fails ("the positions of one term take
+  more than four gigabytes") and is tried again in the same way, with its
+  files left as they were. In a file of 59 million rows that is 72 bytes
+  a row for one word, which logs and spans as we have them are far from;
+  the commonest word of rows that each hold a long text comes to it at far
+  fewer rows ([settings that matter](docs/running.md#settings-that-matter)).
 
 ## 1.0.1, 20 December 2026
 

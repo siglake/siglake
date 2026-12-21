@@ -4009,6 +4009,14 @@ mod tests {
         for carried_bytes in [CARRIED_POSITIONS_BYTES, 0, u64::MAX] {
             let (blob, terms) = merge_indexes_carrying(&indexes, carried_bytes).unwrap();
             assert_eq!(Trailer::parse(&blob).unwrap().version, 4);
+            // The bytes of the merged index as a merger makes it: what they
+            // were while the writer kept a dictionary block's place in 32
+            // bits. A place of 64 writes the same index wherever the
+            // dictionary is under 4 GiB. They are the compressor's bytes as
+            // well, and are to be taken anew when its version changes.
+            if carried_bytes == CARRIED_POSITIONS_BYTES {
+                assert_eq!((blob.len(), crc32fast::hash(&blob)), (118_568, 2_026_866_522), "the bytes of a merged index");
+            }
             let file = index::puffin_file(SEG4_BLOB_TYPE, 10, &blob, None, &[]).unwrap();
             let found = positions_of(&file);
             assert_eq!(found.len() as u64, terms);

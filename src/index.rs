@@ -3627,7 +3627,13 @@ struct Seg2Block {
     dict: std::ops::Range<usize>,
     /// Bytes of its postings before compression.
     span: usize,
-    offset: u32,
+    /// Where it lies among the group's dictionary blocks as stored, each
+    /// followed by the postings its terms share, and how long it is there.
+    /// The place is 64 bits: the one group of a merged file of very many
+    /// terms holds more than 4 GiB of them. The directory writes it as a
+    /// number of any length, and a reader takes it into 64 bits
+    /// ([`crate::seg2::Span`]).
+    offset: u64,
     len: u32,
     crc: u32,
     postings_offset: u64,
@@ -3852,6 +3858,10 @@ enum Spool {
     Sent { to: Passing, from: u64 },
     /// Where they belong already: this many.
     There(u64),
+    /// For a test: begun `before` bytes in, of which none is held. What is
+    /// put after them is held, and is all that is poured.
+    #[cfg(test)]
+    Begun { before: u64, held: Vec<u8> },
 }
 
 /// A new file in `dir` that has no name any more, to write and read back:
@@ -3879,6 +3889,8 @@ impl Spool {
             Spool::Filed { len, .. } => *len,
             Spool::Sent { to, from } => to.len - from,
             Spool::There(len) => *len,
+            #[cfg(test)]
+            Spool::Begun { before, held } => before + held.len() as u64,
         }
     }
 
@@ -3892,6 +3904,8 @@ impl Spool {
             }
             Spool::Sent { to, .. } => to.write_all(bytes).context("send a section of an index")?,
             Spool::There(_) => bail!("a section of an index that is closed"),
+            #[cfg(test)]
+            Spool::Begun { held, .. } => held.extend_from_slice(bytes),
         }
         Ok(())
     }
@@ -3916,6 +3930,8 @@ impl Spool {
             }
             Spool::Sent { .. } => bail!("a section of an index still being sent"),
             Spool::There(_) => {}
+            #[cfg(test)]
+            Spool::Begun { held, .. } => to.write_all(&held).context("write a section of an index")?,
         }
         Ok(())
     }
@@ -4137,7 +4153,7 @@ impl Seg3Group {
         raw.extend_from_slice(&self.entries);
         let dict = zstd.compress(&raw)?;
         let shared = zstd.compress(&self.small)?;
-        let offset = u32::try_from(self.frames.len()).context("the dictionary of one row group takes more than four gigabytes")?;
+        let offset = self.frames.len();
         self.frames.put(&dict)?;
         let postings_offset = self.frames.len();
         self.frames.put(&shared)?;
@@ -4408,7 +4424,7 @@ impl Seg2Writer {
         for block in &mut blocks {
             let raw = &self.dict[block.dict.clone()];
             let stored = self.zstd.compress(raw)?;
-            block.offset = (self.out.len() as u64 - dict_offset) as u32;
+            block.offset = self.out.len() as u64 - dict_offset;
             block.len = stored.len() as u32;
             block.crc = crc32fast::hash(raw);
             self.out.extend_from_slice(&stored);
@@ -4540,11 +4556,11 @@ impl Seg2Writer {
                 if b % crate::seg2::RUN_BLOCKS == 0 {
                     put_bytes(&mut runs, &block.first_term);
                     put_uvarint(&mut runs, (dir.len() - entries) as u64);
-                    put_uvarint(&mut runs, u64::from(block.offset));
+                    put_uvarint(&mut runs, block.offset);
                     put_uvarint(&mut runs, group.blocks[b..].iter().take(crate::seg2::RUN_BLOCKS).fold(0, |all, block| all | block.chars));
                 }
                 put_bytes(&mut dir, &block.first_term);
-                put_uvarint(&mut dir, u64::from(block.offset));
+                put_uvarint(&mut dir, block.offset);
                 put_uvarint(&mut dir, u64::from(block.len));
                 put_uvarint(&mut dir, block.dict.len() as u64);
                 put_uvarint(&mut dir, block.postings_offset);
@@ -6144,5 +6160,142 @@ mod tests {
         let (offset, length) = (blob["offset"].as_u64().unwrap() as usize, blob["length"].as_u64().unwrap() as usize);
         assert_eq!(offset + length + 4, footer_start);
         assert_eq!(zstd::decode_all(&file[offset..offset + length]).unwrap(), payload);
+    }
+
+    /// The one row group of a merged file holds the dictionary blocks of
+    /// all its terms, and past 4 GiB of them a block's place no longer fits
+    /// 32 bits. Here a group's dictionary section is begun past 4 GiB with
+    /// nothing held of what lies before, so that every block is placed
+    /// where the blocks of such a file are: the directory says those places,
+    /// and what reads a directory (whole, as a reader keeps it, and by its
+    /// first level) finds each block there, with its terms and their rows.
+    #[test]
+    fn a_dictionary_block_past_four_gigabytes_lies_where_its_directory_says() {
+        use crate::seg2::{Directory, Held, Place, PositionsPlace, Terms, Trailer, RUN_BLOCKS, TRAILER_LEN};
+        const BEFORE: u64 = (1 << 32) + 77;
+        const ROWS: u32 = 6_000;
+        let mut writer = Seg2Writer::new_v4(256).unwrap();
+        let sections = [Spool::Held(Vec::new()), Spool::Begun { before: BEFORE, held: Vec::new() }, Spool::Held(Vec::new()), Spool::Held(Vec::new())];
+        let mut group = Seg3Group::spooled(ROWS, 256, true, sections);
+        // A word in every row and one in every tenth, whose rows and
+        // positions are stored on their own, before and after the
+        // dictionary; and a word of each row's own, which share their
+        // blocks' rows and positions.
+        let mut wanted: Vec<(Vec<u8>, Vec<u32>)> = vec![(b"all".to_vec(), (0..ROWS).collect()), (b"tenth".to_vec(), (0..ROWS).step_by(10).collect())];
+        let differences = |rows: &[u32]| {
+            let (mut out, mut last) = (Vec::new(), 0u32);
+            for &row in rows {
+                put_uvarint(&mut out, u64::from(row - last));
+                last = row;
+            }
+            out
+        };
+        // A row's one occurrence of a word, the first in it: a byte.
+        let stands = |rows: usize| vec![1u8; rows];
+        for (term, rows) in &wanted {
+            group.term(&mut writer.zstd, term, rows.len() as u32, &differences(rows), Some(Positions::Raw(&stands(rows.len())))).unwrap();
+        }
+        for row in 0..ROWS {
+            let term = format!("word{row:05}").into_bytes();
+            group.term(&mut writer.zstd, &term, 1, &differences(&[row]), Some(Positions::Raw(&stands(1)))).unwrap();
+            wanted.push((term, vec![row]));
+        }
+        group.close_block(&mut writer.zstd).unwrap();
+        let n_blocks = group.blocks.len();
+        assert!(n_blocks > 3 * RUN_BLOCKS && n_blocks % RUN_BLOCKS != 0, "{n_blocks} blocks");
+        // Every block's place is past what 32 bits hold, the first where
+        // the section was begun and each where the last one's rows end.
+        assert_eq!(group.blocks[0].offset, BEFORE);
+        for pair in group.blocks.windows(2) {
+            assert_eq!(pair[1].offset, pair[0].postings_offset + u64::from(pair[0].postings_len));
+            assert_eq!(pair[0].postings_offset, pair[0].offset + u64::from(pair[0].len));
+        }
+        assert!(group.large.len() > 0 && group.large_positions.len() > 0 && group.position_frames.len() > 0);
+
+        // The index as it would lie in its file, without the 4 GiB that are
+        // not held: they are missing at `hole`, where the dictionary begins.
+        let mut out = std::mem::take(&mut writer.out);
+        let (hole, dictionary) = (out.len() as u64 + group.large.len(), group.frames.len());
+        let end = writer.place(group, out.len() as u64, &mut out).unwrap();
+        assert_eq!(end, out.len() as u64 + BEFORE);
+        let held = |range: std::ops::Range<u64>| -> &[u8] {
+            assert!(range.end <= hole || range.start >= hole + BEFORE, "{range:?} is read where nothing is held");
+            let less = if range.start >= hole { BEFORE } else { 0 };
+            &out[(range.start - less) as usize..(range.end - less) as usize]
+        };
+        let tail = writer.tail(end);
+        let trailer = Trailer::parse(&tail).unwrap();
+        let dir = &tail[..tail.len() - TRAILER_LEN];
+        assert_eq!((trailer.dir_offset, trailer.dir_len), (end, dir.len() as u64));
+
+        // The directory whole: every block is read from where it says, and
+        // the terms are the terms that went in, each with its rows.
+        let directory = Directory::parse(dir, &trailer).unwrap();
+        let [of_group] = directory.groups.as_slice() else { panic!("{} groups", directory.groups.len()) };
+        assert_eq!(of_group.blocks.len(), n_blocks);
+        let mut read: Vec<(Vec<u8>, Vec<u32>)> = Vec::new();
+        for block in &of_group.blocks {
+            assert!(block.dict.offset >= hole + BEFORE && block.postings.offset > block.dict.offset && block.positions.offset > block.postings.offset);
+            let shared = block.postings.open(held(block.postings.range())).unwrap();
+            let shared_positions = block.positions.open(held(block.positions.range())).unwrap();
+            let mut terms = Terms::new(block.dict.open(held(block.dict.range())).unwrap(), directory.version, of_group, block).unwrap();
+            while let Some(entry) = terms.next().unwrap() {
+                let mut rows = Vec::new();
+                match &entry.place {
+                    Place::Shared(_) => entry.for_each_row(of_group, &shared, |row| rows.push(row)).unwrap(),
+                    // Stored on their own, before the dictionary.
+                    Place::Own { range, .. } => {
+                        assert!(range.end <= hole);
+                        entry.for_each_row(of_group, held(range.clone()), |row| rows.push(row)).unwrap();
+                    }
+                }
+                let positions = match entry.positions.as_ref().unwrap() {
+                    PositionsPlace::Shared(range) => shared_positions[range.clone()].to_vec(),
+                    // Stored on their own, after the dictionary.
+                    PositionsPlace::Own { range, raw_len, .. } => {
+                        assert!(range.start >= hole + BEFORE);
+                        crate::seg2::unzstd(held(range.clone()), *raw_len as usize).unwrap()
+                    }
+                };
+                assert_eq!(positions, stands(rows.len()), "{}", String::from_utf8_lossy(terms.term()));
+                read.push((terms.term().to_vec(), rows));
+            }
+        }
+        assert!(read == wanted, "{} terms read of {}", read.len(), wanted.len());
+        // The two it lists as stored on their own are where their blocks say.
+        let listed = of_group.own.as_ref().unwrap();
+        assert_eq!(listed.iter().map(|own| &*own.term).collect::<Vec<_>>(), [&b"all"[..], b"tenth"]);
+        for own in listed {
+            let Some(PositionsPlace::Own { range, raw_len, .. }) = &own.entry.positions else { panic!("positions that are not on their own") };
+            assert!(range.start >= hole + BEFORE);
+            assert_eq!(crate::seg2::unzstd(held(range.clone()), *raw_len as usize).unwrap(), stands(own.entry.rows as usize));
+        }
+
+        // As a reader keeps it: the same blocks at the same places.
+        let kept = Held::parse(dir, &trailer).unwrap();
+        for (b, block) in of_group.blocks.iter().enumerate() {
+            let of_kept = kept.groups[0].block(b);
+            assert_eq!((of_kept.dict, of_kept.postings, of_kept.positions), (block.dict, block.postings, block.positions), "block {b}");
+            assert_eq!(kept.groups[0].first_term(b), Some(&*block.first_term));
+        }
+        // By its first level: each run of blocks begins where its first
+        // block lies and ends where the next begins, the last where the
+        // dictionary ends; and the run's entries, read from the directory
+        // where the first level says they are, give its blocks.
+        let first = Held::parse_first(dir, &trailer).unwrap().expect("a first level");
+        let dictionary_ends = hole + dictionary;
+        let runs = n_blocks.div_ceil(RUN_BLOCKS);
+        assert_eq!(first.groups[0].n_blocks(), n_blocks);
+        for m in 0..runs {
+            let (entries, frames) = first.groups[0].run_places(m);
+            let next = of_group.blocks.get((m + 1) * RUN_BLOCKS).map_or(dictionary_ends, |block| block.dict.offset);
+            assert_eq!(frames, of_group.blocks[m * RUN_BLOCKS].dict.offset..next, "run {m}");
+            let entries = &dir[(entries.start - trailer.dir_offset) as usize..(entries.end - trailer.dir_offset) as usize];
+            let with = first.groups[0].with_runs([(m, entries)]).unwrap();
+            for b in with.run_blocks(m) {
+                let (of_run, block) = (with.block(b), &of_group.blocks[b]);
+                assert_eq!((of_run.dict, of_run.postings, of_run.positions), (block.dict, block.postings, block.positions), "block {b} of run {m}");
+            }
+        }
     }
 }

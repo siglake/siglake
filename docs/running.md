@@ -961,6 +961,21 @@ For `siglake ingest`:
 | `--remember-requests`, `--remember-requests-most` | 600, 2,097,152 | For how many seconds at the least a request is remembered, so that the same request sent again is not taken twice, and the most requests remembered of one such stretch. About 1% of the ingest rate, sixteen bytes a request in the log and 29 to 57 bytes of memory for each remembered: see "Requests sent again". 0 remembers nothing. |
 | `--upkeep-keep-secs` | 1920 | How long a version of the table that has been replaced is kept for the questions still reading it. |
 
+One bound on a merged file is no setting. The index of one file holds 4 GiB
+of one word's positions at the most, counted before compression: one number
+for each time the word stands in a row, of one byte among the row's first 64
+words, two among its first 8,192 and three after them. A merge whose file
+would hold more of one word fails ("the positions of one term take more than
+four gigabytes"); its files stay as they are and are asked as they were, and
+it is tried again as any merge that fails is
+([when the store fails](#when-the-store-fails)). Rows of logs and spans are
+far from it: in a file of 59 million rows it is 72 bytes a row for one word,
+which would have to stand some 36 times in every row. Rows that each hold a
+long text are not. Whole conversations sent as one record each, a hundred
+thousand bytes of JSON at the median, came to it at about 860,000 rows, 4.7
+GB stored: the word was the `n` of the line breaks that JSON escapes, with
+five thousand bytes of positions a row.
+
 For `siglake compact`: `--namespace` or `--all-namespaces` (or `--table`),
 `--take old` beside servers started with `--compactor` (the default) or `all`
 beside servers that merge nothing, `--jobs` and `--old-jobs` for merges at
