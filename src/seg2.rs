@@ -1742,6 +1742,8 @@ struct Adding<'a>(&'a mut [u64]);
 impl TakesRows for Adding<'_> {
     #[inline(always)]
     fn row(&mut self, row: u32) {
+        #[cfg(test)]
+        WORDS_WRITTEN.with(|written| written.set(written.get() + 1));
         self.0[(row / 64) as usize] |= 1 << (row % 64);
     }
 
@@ -1750,6 +1752,16 @@ impl TakesRows for Adding<'_> {
     /// before it wrote: where a term's rows lie close, most of what adding
     /// them cost was that wait. Eight rows of more words than one are added
     /// one after another, as every row was.
+    ///
+    /// That nothing is asked of each of eight rows is said of the walk, and
+    /// is not so here: each row of eight that are of more words than one
+    /// has the index of its word checked as it is added, as any index is
+    /// and as a row added by itself has; eight of one word have theirs
+    /// checked once. A row past the set would stop the program, and none
+    /// is: [`TermRows::add_to`] lets in no row group the set does not
+    /// reach, and the walk gives no row but the row group's. By the same
+    /// two the sums here hold: the eighth row is a row of the file, which a
+    /// `u32` counts.
     #[inline(always)]
     fn eight(&mut self, before: u32, apart: &[u8; 8]) {
         let first = before + u32::from(apart[0]);
@@ -1757,13 +1769,13 @@ impl TakesRows for Adding<'_> {
         if first / 64 != last / 64 {
             return each_of_eight(self, before, apart);
         }
-        #[cfg(test)]
-        EIGHTS_ADDED_TOGETHER.with(|added| added.set(added.get() + 1));
         let (mut row, mut bits) = (before, 0u64);
         for byte in apart {
             row += u32::from(*byte);
             bits |= 1 << (row % 64);
         }
+        #[cfg(test)]
+        WORDS_WRITTEN.with(|written| written.set(written.get() + 1));
         self.0[(first / 64) as usize] |= bits;
     }
 }
@@ -1881,9 +1893,10 @@ thread_local! {
     /// For the tests alone: how many counts on this thread read their set's
     /// words by index ([`TermRows::count_in`]).
     static COUNTS_BY_INDEX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// For the tests alone: how many times an adding on this thread put
-    /// eight rows into a set together ([`Adding`]).
-    static EIGHTS_ADDED_TOGETHER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// For the tests alone: how many times an adding on this thread wrote
+    /// a word of its set ([`Adding`]): once for a row added by itself, once
+    /// for eight rows put in together.
+    static WORDS_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a term's rows are walked eight at a time ([`for_each_row`]): where
@@ -1997,7 +2010,11 @@ fn rows_to(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut to: impl
                         #[cfg(test)]
                         EIGHTS_TAKEN.with(|taken| taken.set(taken.get() + 1));
                         to.eight(first_row + row, eight);
-                        // No more than the row group's rows, which a `u32` counts.
+                        // On from the eighth row by the sum held for the eight together: the
+                        // walk does not wait for what takes the eight to add them up one after
+                        // another. The rows given are the same either way, so no test holds
+                        // this: what it saves is held by measurement. The sum is less than the
+                        // row group's rows, which a `u32` counts.
                         (pos, left, row) = (pos + 8, left - 8, eighth as u32);
                         continue;
                     }
@@ -2935,34 +2952,37 @@ mod tests {
 
     /// One term's rows added both ways to a set that is `before`: the two
     /// sets after, which must be the same, as must how each way ended; and
-    /// eight rows put into the set together as many times as the postings
-    /// say they must be, once for each eight the walk takes (`eights_in`)
-    /// whose first row and last are of one word. Says the set, the error if
-    /// the adding ended in one, and those times. `given` is left holding the
-    /// rows the walk of a row at a turn gave, none if the set was refused.
+    /// a word of the set written as many times as the postings say it must
+    /// be: once for each row, but once only for the eight rows of each eight
+    /// the walk takes (`eights_in`) whose first row and last are of one
+    /// word. Says the set, the error if the adding ended in one, and how
+    /// many such eights there were. `given` is left holding the rows the
+    /// walk of a row at a turn gave, none if the set was refused.
     fn adds_alike(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, before: &[u64], given: &mut Vec<u32>) -> (Vec<u64>, Option<String>, u64) {
         let term = TermRows { rows, first_row, n_rows, bitmap: false, raw: Cow::Borrowed(postings) };
         let (mut old, mut new) = (before.to_vec(), before.to_vec());
         let was = add_to_at_every_row(postings, rows, first_row, n_rows, &mut old).err().map(|err| format!("{err:#}"));
-        let (is, together) = times(&EIGHTS_ADDED_TOGETHER, || term.add_to(&mut new).err().map(|err| format!("{err:#}")));
+        let (is, written) = times(&WORDS_WRITTEN, || term.add_to(&mut new).err().map(|err| format!("{err:#}")));
         assert!(old == new && was == is, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, to a set of {} words: at every row {was:?}, eight together {is:?}", before.len());
         given.clear();
         if u64::from(first_row) + u64::from(n_rows) <= before.len() as u64 * 64 {
             let _ = for_each_row_one_by_one(postings, rows, first_row, n_rows, |row| given.push(row));
         }
-        let must = eights_in(postings, rows, given.len()).iter().filter(|&&at| given[at] / 64 == given[at + 7] / 64).count() as u64;
-        assert_eq!(together, must, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, to a set of {} words: the times eight rows were put in together", before.len());
+        let together = eights_in(postings, rows, given.len()).iter().filter(|&&at| given[at] / 64 == given[at + 7] / 64).count() as u64;
+        assert_eq!(written, given.len() as u64 - 7 * together, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, to a set of {} words: the times a word of the set was written, with {together} eights of one word", before.len());
         (new, is, together)
     }
 
     #[test]
     fn eight_rows_of_one_word_are_added_together_and_the_set_is_the_same() {
         let mut given = Vec::new();
-        // What the set cannot tell: that eight rows of one word ARE put in together. Sixteen rows a
-        // byte apart from the file's first row are rows 1 to 16: two eights of the first word. From
-        // row 60, rows 61 to 68 are of two words and are added one after another, rows 69 to 76 of
-        // one. Rows eight apart: an eight of them is of one word only if it begins the word. Seven
-        // rows are no eight; nor are sixteen of a term the walk takes a row at a turn.
+        // What the set cannot tell: that eight rows of one word ARE put in together, their word
+        // written once and not eight times (`adds_alike` holds the writes to the eights it says).
+        // Sixteen rows a byte apart from the file's first row are rows 1 to 16: two eights of the
+        // first word. From row 60, rows 61 to 68 are of two words and are added one after another,
+        // rows 69 to 76 of one. Rows eight apart: an eight of them is of one word only if it begins
+        // the word. Seven rows are no eight; nor are sixteen of a term the walk takes a row at a
+        // turn.
         let empty = [0u64; 8];
         assert_eq!(adds_alike(&[1; 16], 16, 0, 17, &empty, &mut given).2, 2);
         assert_eq!(adds_alike(&[1; 16], 16, 60, 17, &empty, &mut given).2, 1);
@@ -2974,11 +2994,12 @@ mod tests {
         assert!(!mostly_a_byte_apart(&postings, 16));
         assert_eq!(adds_alike(&postings, 16, 0, 300, &empty, &mut given), (vec![0x7ffe, 0, 1 << 14, 0, 1 << 14, 0, 0, 0], None, 0));
         // A bit a row, in a row group that begins off a word's first row (rows 8, 10 and 23), is
-        // walked as bits and added a row at a time, as it was.
+        // walked as bits and added a row at a time, as it was: none of it by the adding of rows held
+        // as differences, whose writes are the ones counted.
         let bits = [0b0000_0101u8, 0b1000_0000];
         let mut set = [1u64 << 63];
-        let together = times(&EIGHTS_ADDED_TOGETHER, || TermRows { rows: 3, first_row: 8, n_rows: 16, bitmap: true, raw: Cow::Borrowed(&bits) }.add_to(&mut set).unwrap()).1;
-        assert_eq!((set, together), ([1 << 63 | 1 << 8 | 1 << 10 | 1 << 23], 0));
+        let written = times(&WORDS_WRITTEN, || TermRows { rows: 3, first_row: 8, n_rows: 16, bitmap: true, raw: Cow::Borrowed(&bits) }.add_to(&mut set).unwrap()).1;
+        assert_eq!((set, written), ([1 << 63 | 1 << 8 | 1 << 10 | 1 << 23], 0));
         // Rows next to one another, rows 8, 9, 63, 64 and 65 apart, which are of the next word or
         // not, and rows further apart than a word; none to twenty of them, so that an eight ends a
         // word, begins one and lies across two, and a walk ends inside an eight. The row group begins
@@ -3015,6 +3036,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn eight_rows_of_one_word_are_added_together_at_the_end_of_the_largest_set() {
+        // A set of 1 << 26 words has a bit for every row a `u32` counts. In a row group that ends at
+        // the last of them, the numbers of an eight's rows are sums that reach `u32::MAX` and may
+        // not pass it. Each set is asked for as zeroes and touched only where it is written and
+        // read: its last four words, where the rows are, and its first four, where a row whose
+        // number had wrapped would be.
+        let (mut old, mut new) = (vec![0u64; 1 << 26], vec![0u64; 1 << 26]);
+        let top = (1usize << 26) - 4;
+        let mut added = |postings: &[u8], rows: u32, first_row: u32, n_rows: u32| {
+            for set in [&mut old, &mut new] {
+                set[..4].fill(0);
+                set[top..].fill(0);
+            }
+            let was = add_to_at_every_row(postings, rows, first_row, n_rows, &mut old).err().map(|err| format!("{err:#}"));
+            let term = TermRows { rows, first_row, n_rows, bitmap: false, raw: Cow::Borrowed(postings) };
+            let (is, written) = times(&WORDS_WRITTEN, || term.add_to(&mut new).err().map(|err| format!("{err:#}")));
+            assert!(
+                was == is && old[top..] == new[top..] && old[..4] == [0; 4] && new[..4] == [0; 4],
+                "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}: at every row {was:?} and {:x?}, eight together {is:?} and {:x?}",
+                &old[top..],
+                &new[top..]
+            );
+            ([new[top], new[top + 1], new[top + 2], new[top + 3]], is, written)
+        };
+        // The row group is the file's last 200 rows: its first is row 56 of the fourth word from
+        // the set's end. Sixteen rows a byte apart: the first eight are of two words and are
+        // written one after another, the second eight are of one word and written once.
+        let last_200 = u32::MAX - 199;
+        assert_eq!(added(&[1; 16], 16, last_200, 200), ([0xfe00_0000_0000_0000, 0x1ff, 0, 0], None, 9));
+        // The row 183 rows in and sixteen after it: two eights of the last word, and the last row of
+        // the second is the last row a `u32` counts.
+        let mut postings = vec![0xb7u8, 0x01];
+        postings.extend([1u8; 16]);
+        assert_eq!(added(&postings, 17, last_200, 200), ([0, 0, 0, 0xffff_8000_0000_0000], None, 3));
+        // Rows ten apart, the last of them the last row of all: two eights, each of two words.
+        let mut postings = vec![49u8];
+        postings.extend([10u8; 15]);
+        let tens = [0, 1 << 41 | 1 << 51 | 1 << 61, 1 << 7 | 1 << 17 | 1 << 27 | 1 << 37 | 1 << 47 | 1 << 57, 1 << 3 | 1 << 13 | 1 << 23 | 1 << 33 | 1 << 43 | 1 << 53 | 1 << 63];
+        assert_eq!(added(&postings, 16, last_200, 200), (tens, None, 16));
+        // The sixteenth row is one past a row group that ends at the set's last row: the fifteen
+        // before it are in the set, eight of them written at once.
+        assert_eq!(added(&[1; 16], 16, u32::MAX - 15, 16), ([0, 0, 0, 0xfffe_0000_0000_0000], Some("index: a posting is outside its row group".to_string()), 8));
     }
 
     #[test]
