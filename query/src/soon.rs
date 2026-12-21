@@ -171,7 +171,8 @@ fn key_below(node: &Arc<dyn ExecutionPlan>, key: Option<usize>) -> Option<Option
 /// gives at the most, where it says, whether its rows are read for
 /// something asked of them that is not their time (a comparison the scan
 /// checks, or a filter over it), and whether its rows were found by
-/// reading their times when the question was planned ([`crate::bound`]).
+/// reading their times when the question was planned, with few row groups
+/// beside those for the sort to tell apart ([`found_with_few_beside`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ByTime {
     streams: usize,
@@ -191,7 +192,7 @@ fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bo
             if read_by_time(source, key, config) {
                 let rows = config.statistics().num_rows.get_value().copied();
                 let row_groups = config.file_groups.iter().map(FileGroup::len).sum();
-                found.push(ByTime { streams: config.file_groups.len(), row_groups, rows, checked: filtered || asks_of_rows(source), found: crate::bound::times_read(scan).is_some() });
+                found.push(ByTime { streams: config.file_groups.len(), row_groups, rows, checked: filtered || asks_of_rows(source), found: crate::bound::times_read(scan).is_some_and(|read| found_with_few_beside(&read)) });
             }
         }
         return;
@@ -202,6 +203,25 @@ fn scans_by_time(node: &Arc<dyn ExecutionPlan>, key: Option<usize>, filtered: bo
             scans_by_time(child, below, filtered, found);
         }
     }
+}
+
+/// Whether a scan of rows found by reading their times, of which `read`
+/// says what was read, keeps the streams it was planned with
+/// ([`streams_for_a_few`]). Each row group found so holds a row at the
+/// time the sort keeps from or past it, and has a stream: none is begun
+/// that holds no such row. Under a sort by the time to the nanosecond
+/// the scan is given row groups beside those, whose rows at that time
+/// the table's column does not tell apart: the ones that reach it and go
+/// no further, unread, and the ones read of whose rows at that time some
+/// were not held, whole ([`crate::bound::TimesRead`]). Those are read under
+/// the sort's own word, which passes by the ones it has no more use for
+/// when they are begun a few at a time, and by none of those begun
+/// together. So where they are more than the few streams, a thousand row
+/// groups of rows inside one microsecond it may be, the scan is held to
+/// the few as one left to the footers is, its row groups in the order of
+/// their times.
+fn found_with_few_beside(read: &crate::bound::TimesRead) -> bool {
+    read.unread_at_bound.saturating_add(read.whole_at_bound) <= FEW_STREAMS as u64
 }
 
 /// Whether a scan checks its rows: it is given something to ask of them
@@ -484,8 +504,8 @@ fn of_a_time(comparison: &Arc<dyn PhysicalExpr>) -> Option<(&str, Operator, i128
 fn streams_for_a_few(scans: &[ByTime], kept: usize) -> Vec<usize> {
     let planned: Vec<usize> = scans.iter().map(|scan| scan.streams.max(1)).collect();
     // The scans the few are for: those whose rows are not read to be checked, and were not found by
-    // reading their times, which leaves a scan no row group for nothing: each holds a row at or past
-    // the time the sort keeps from.
+    // reading their times with few row groups beside those ([`found_with_few_beside`]): each row
+    // group found so holds a row at or past the time the sort keeps from.
     let mut cut: Vec<usize> = (0..scans.len()).filter(|&scan| !scans[scan].checked && !scans[scan].found).collect();
     let row_groups: usize = cut.iter().map(|&scan| scans[scan].row_groups).sum();
     let rows: Option<usize> = scans.iter().map(|scan| scan.rows).sum();
@@ -743,6 +763,10 @@ mod tests {
         assert_eq!(streams_for_a_few(&[found(100, 100, 103), scan(128, 200, 1_000_000)], 100), [100, 32]);
         assert_eq!(streams_for_a_few(&[scan(128, 204, 1_000_000), found(60, 60, 100), scan(128, 135, 1_000_000)], 100), [19, 60, 13]);
         assert_eq!(streams_for_a_few(&[found(100, 100, 103), scan(40, 40, 1_000_000)], 100), [100, 40]);
+        // It is one such only with no more row groups beside those found than the few streams: given 32 unread
+        // or whole it keeps its plan, and given 33 it is held to the few as any scan.
+        let read = |unread_at_bound, whole_at_bound| crate::bound::TimesRead { row_groups: 4, rows: 8, rounds: 1, bound: 7, unit_ns: 1_000, latest: true, unread_at_bound, whole_at_bound };
+        assert_eq!([(0, 0), (32, 0), (0, 32), (20, 12), (33, 0), (0, 33), (20, 13), (996, 0)].map(|(unread, whole)| found_with_few_beside(&read(unread, whole))), [true, true, true, true, false, false, false, false]);
         // A scan that does not say its rows may give any number of them.
         assert_eq!(streams_for_a_few(&[ByTime { streams: 117, row_groups: 117, rows: None, checked: false, found: false }], usize::MAX), [32]);
         assert_eq!(streams_for_a_few(&[scan(100, 100, 10), ByTime { streams: 100, row_groups: 100, rows: None, checked: false, found: false }], 1_000), [16, 16]);

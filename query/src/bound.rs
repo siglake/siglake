@@ -17,16 +17,21 @@
 //! them is a bound that no footer gives: what stops short of it is left
 //! out as the footers' bound left out the rest, by the same functions, and
 //! what goes past it is read for its times in its turn, as many row groups
-//! a round as the scan has streams, until nothing unread goes past the
-//! bound. The scan is then given the rows past the bound and, of the rows
-//! at it, as many as the sort still wants, each row group with the times of
-//! those rows beside it, and every row group it is given holds a row the
-//! sort may keep. Rows at the bound are ties where the sort goes by the
-//! table's time column. Where it goes by `timestamp_ns` and that column
-//! counts in a coarser unit they are not, and the scan is given all of
-//! them, read or unread, to tell apart
-//! ([`crate::provider::LogsTable::found_by_reading`], which also says
-//! what bounds the rounds and what planning holds).
+//! a round as the scan has streams at the most, until nothing unread goes
+//! past the bound. The scan is then given the rows past the bound and, of
+//! the rows at it, as many as the sort still wants, each row group with
+//! the times of those rows beside it: every row group read that it is
+//! given holds a row at the bound or past it. Rows at the bound are ties
+//! where the sort goes by the table's time column. Where it goes by
+//! `timestamp_ns` and that column counts in a coarser unit they are not,
+//! and the scan is given all of them to tell apart: those that were read,
+//! the row groups that reach the bound and go no further unread, and a
+//! row group whole of whose rows at the bound not all were held. Of those
+//! last two kinds it reads rows short of the bound as well, under the
+//! sort's own word, and where they are many it has the few streams of any
+//! scan under such a sort and not a stream for each ([`crate::soon`]).
+//! [`crate::provider::LogsTable::found_by_reading`] also says what bounds
+//! the rounds and what planning holds.
 //! [`crate::provider::LogsTable::scan_rows`] does the reading; here are
 //! the reckoning, what a scan says of it, and the line the plan has for
 //! it.
@@ -34,22 +39,32 @@
 //! The reading is the question's own. It is a scan of the table as any
 //! other, of one column: it waits for the room the scans have and reads at
 //! the store's pace, what it reads is counted with the question's reads
-//! and kept as a scan's reads are, and it ends when the planning does,
-//! which is inside the time the question may take and is let go of with
-//! it. A read of the times that fails fails the planning, and so the
-//! question, as a scan's read fails it. And a question planned twice has
+//! and kept as a scan's reads are. The tasks that read the times end when
+//! the planning does, which is inside the time the question may take and
+//! is let go of with it. That is said of those tasks and of no others:
+//! what a plan's making has asked of an index or of a footer is read to
+//! its end by a task of its own, as it was before any time was read. A
+//! read of the times that fails fails the planning, and so the question,
+//! as a scan's read fails it, and ends the other tasks that read times
+//! for it when the planning next runs: one given the scans' room as the
+//! failure came may have read its row group by then, and none of the
+//! round's begins after. And a question planned twice has
 //! its times read twice: the first to read a table that had moved on
 //! from the list it was first read at is answered again at the newer
 //! version ([`crate::provider::LogsTable::settle`]).
 //!
 //! It is a round of requests before the scan's own, and is taken where it
-//! saves the scan rounds of its own: for a scan left more row groups than
-//! it asks for at once, which reads them one after another on a few
-//! streams. A scan of fewer row groups asks for them all in one round and
-//! is sooner read than looked into first where the store is near, however
-//! many bytes the times would save it; a reader may be told to read them
-//! for such a scan from so many bytes
-//! ([`crate::provider::LogsTable::read_first`] has what was measured).
+//! saves the scan rounds of its own: for a scan left more than 48 row
+//! groups, which under such a sort is held to a few streams and reads
+//! them one after another. A scan of no more keeps the streams it was
+//! planned with, a stream for each row group where the reader has as
+//! many, and then asks for them all in one round: it is sooner read than
+//! looked into first where the store is near, however many bytes the
+//! times would save it. A reader may be told to read them for such a
+//! scan from so many bytes. The mark is a count of row groups, whatever
+//! the streams the reader has
+//! ([`crate::provider::LogsTable::read_first`] has what was measured, and
+//! what was not).
 //!
 //! A plan that is asked for and not run reads no row, and is not counted
 //! among the questions for that: a row's time is of the row as the rest of
@@ -76,9 +91,13 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 
 /// What was read when a question was planned to find the rows a scan
-/// reads: beside each row group of that scan. Every row group so marked
-/// holds a row at or past `bound`, and the rows the scan reads of it are
-/// those and no others.
+/// reads: beside each row group of that scan. A row group so marked whose
+/// times were read is cut to its rows at or past `bound`, and holds one.
+/// Under a sort by the time to the nanosecond the scan is given row
+/// groups beside those, marked the same and counted here, of which it
+/// reads rows short of the bound too, under the sort's own word: the ones
+/// left unread, their pages that reach the bound, and the ones given as
+/// they were read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimesRead {
     /// Row groups whose times were read, and how many rows' times.
@@ -95,9 +114,10 @@ pub(crate) struct TimesRead {
     pub latest: bool,
     /// Under a sort by the time to the nanosecond: row groups that reach
     /// the bound and go no further, given to the scan with their times
-    /// unread, and row groups read that hold more rows at the bound than
-    /// the sort keeps, given to it as they were read. Under a sort by the
-    /// table's time both are 0.
+    /// unread, and row groups read that hold more rows at the bound or
+    /// past it than the sort keeps, some of those at it not held, given to
+    /// the scan as they were read. Under a sort by the table's time both
+    /// are 0.
     pub unread_at_bound: u64,
     pub whole_at_bound: u64,
 }
@@ -154,9 +174,15 @@ pub(crate) fn reached(times: &mut [i64], rows: u64, latest: bool) -> Option<i64>
 /// read. A row is its place among the rows read and its time.
 ///
 /// What is held while a row group is read is twice the rows the sort
-/// keeps at the most, 16 bytes a row, and that many once it is read: the
-/// rows are gathered to twice the count and then cut to it, which is a
-/// sort for every count of rows read and not one for each row.
+/// keeps at the most, or 64 rows where that is more, 16 bytes a row, and
+/// no more than the row group's own rows; once it is read, the rows kept
+/// at the most. The rows are gathered to twice the count and then cut to
+/// it, which is a sort for every count of rows read and not one for each
+/// row. The room is taken once, before the first row is read
+/// ([`Furthest::with_room_for`]), and given back down to the rows held when
+/// the row group is read and whenever rows are let go after
+/// ([`Furthest::retain`]): what is held is what [`Furthest::held`] says,
+/// with nothing beside it that a list grown row by row would hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Furthest {
     rows: Vec<(u64, i64)>,
@@ -169,6 +195,24 @@ impl Furthest {
     /// For a sort that keeps `most` rows, the latest or the earliest.
     pub(crate) fn of(most: u64, latest: bool) -> Furthest {
         Furthest { rows: Vec::new(), most: usize::try_from(most).unwrap_or(usize::MAX).max(1), latest, let_go: None }
+    }
+
+    /// How many rows are gathered before they are cut to those kept.
+    fn gathered(&self) -> usize {
+        self.most.saturating_mul(2).max(64)
+    }
+
+    /// With room for the rows that may be held while a row group of `rows`
+    /// rows is read, and for no more: as many as are gathered before a
+    /// cut, or the row group's own where they are fewer.
+    pub(crate) fn with_room_for(mut self, rows: u64) -> Furthest {
+        self.rows.reserve_exact(usize::try_from(rows).unwrap_or(usize::MAX).min(self.gathered()));
+        self
+    }
+
+    /// The bytes held: the room there is for rows, 16 bytes each.
+    pub(crate) fn held(&self) -> usize {
+        self.rows.capacity().saturating_mul(std::mem::size_of::<(u64, i64)>())
     }
 
     /// Whether time `a` is further the way the sort keeps than `b`.
@@ -188,7 +232,7 @@ impl Furthest {
             return;
         }
         self.rows.push((place, time));
-        if self.rows.len() >= self.most.saturating_mul(2).max(64) {
+        if self.rows.len() >= self.gathered() {
             self.cut();
         }
     }
@@ -201,12 +245,11 @@ impl Furthest {
         let latest = self.latest;
         // Furthest first, and of one time the row read first.
         self.rows.sort_unstable_by(|a, b| if latest { b.1.cmp(&a.1) } else { a.1.cmp(&b.1) }.then(a.0.cmp(&b.0)));
-        // What is let go is no further than the first row let go.
-        let gone = self.rows[self.most].1;
-        self.let_go = Some(match self.let_go {
-            Some(before) if self.further(before, gone) => before,
-            _ => gone,
-        });
+        // What is let go is no further than the first row let go. And that row is at what was let
+        // go before or past it, as every row held is: one no further than what was let go is not
+        // taken in ([`Furthest::read`]), and the rows held since a cut were at its first row let
+        // go or past it. So the first row let go now is the furthest of all that were.
+        self.let_go = Some(self.rows[self.most].1);
         self.rows.truncate(self.most);
     }
 
@@ -231,9 +274,10 @@ impl Furthest {
         self.let_go
     }
 
-    /// Only the rows `keep` says are held on.
+    /// Only the rows `keep` says are held on, and room for no more.
     pub(crate) fn retain(&mut self, keep: impl FnMut(&(u64, i64)) -> bool) {
         self.rows.retain(keep);
+        self.rows.shrink_to_fit();
     }
 }
 
@@ -314,7 +358,7 @@ impl DisplayAs for TimesReadExec {
                 let side = if latest { "after" } else { "before" };
                 write!(f, "TimesReadExec: read when planned: the times of rows={rows} in row_groups={row_groups}, rounds={rounds}; the scan reads the rows at or {side} {bound} {}", unit_said(unit_ns))?;
                 if unread_at_bound > 0 || whole_at_bound > 0 {
-                    write!(f, ", and of row groups that hold rows at that time and none past it, unread_at_bound={unread_at_bound}, and whole_at_bound={whole_at_bound} with more rows at it than are kept")?;
+                    write!(f, ", and for the sort to tell apart the rows at that time: unread_at_bound={unread_at_bound} row groups that reach it and go no further, whole_at_bound={whole_at_bound} that hold more rows at or {side} it than are kept")?;
                 }
                 Ok(())
             }
@@ -663,7 +707,9 @@ mod tests {
     /// groups with a stream each. A sort by `timestamp_ns` may tell rows
     /// of one microsecond apart: the scan is given the four row groups
     /// read and the 996 others unread, which its plan says, and reads
-    /// them under the sort's own word.
+    /// them under the sort's own word, by the 32 streams a scan of a
+    /// thousand row groups has under such a sort and not by a stream for
+    /// each up to the reader's 128.
     #[tokio::test(flavor = "multi_thread")]
     async fn rows_all_at_one_time_are_read_for_in_one_round() {
         let (_dir, at) = logs_of("level", 2_000, 2, |_| second(7)).await;
@@ -684,8 +730,11 @@ mod tests {
             assert_eq!(times(&rows), [7; 5].map(second), "{sql}");
             assert_eq!(counts(&took), [Some(4), Some(8), Some(1_000), Some(2_000)], "{sql}: {took}");
             let plan = planned(&at, &sql, &Options::default()).await;
-            let line = format!("{line}, and of row groups that hold rows at that time and none past it, unread_at_bound=996, and whole_at_bound=0 with more rows at it than are kept");
-            assert_eq!(lines(&plan), [line.as_str()], "{plan}");
+            let line = format!("{line}, and for the sort to tell apart the rows at that time: unread_at_bound=996 row groups that reach it and go no further, whole_at_bound=0 that hold more rows at or {side} it than are kept");
+            // The 996 are not begun 128 at a time, as the four found alone would be: the scan has the few
+            // streams, and the sort's own word passes by what is not begun when it has its five.
+            assert_eq!((lines(&plan), streams_of(&plan)), (vec![line.as_str()], vec![32]), "{plan}");
+            assert_eq!(streams_of(&planned(&at, &sql, &reads_none).await), [32], "{sql}");
         }
     }
 
@@ -725,7 +774,7 @@ mod tests {
             assert_eq!(counts(&took), [Some(4), Some(20), Some(10), Some(38)], "{sql}: {took}");
             let plan = planned(&at, &sql, &always()).await;
             let line = format!("TimesReadExec: read when planned: the times of rows=20 in row_groups=4, rounds=1; the scan reads the rows at or {side} {bound} us");
-            let unread = format!("{line}, and of row groups that hold rows at that time and none past it, unread_at_bound=6, and whole_at_bound=0 with more rows at it than are kept");
+            let unread = format!("{line}, and for the sort to tell apart the rows at that time: unread_at_bound=6 row groups that reach it and go no further, whole_at_bound=0 that hold more rows at or {side} it than are kept");
             assert_eq!(lines(&plan), [unread.as_str()], "{plan}");
             let (unread_rows, all) = asked_with(&at, "logs", &sql, &reads_none).await;
             assert_eq!((times(&unread_rows), counts(&all)), (kept.to_vec(), [None, None, Some(10), Some(50)]), "{sql}: {all}");
@@ -740,34 +789,52 @@ mod tests {
         }
     }
 
-    /// A row group that holds more rows at the bound than the sort keeps.
-    /// The last of ten row groups holds fifty rows inside one microsecond,
-    /// ten nanoseconds apart in the order they lie, and they are the
-    /// latest. Of a row group's rows no more are held than the sort keeps,
-    /// the first read of those at one time: the five held are not the five
-    /// latest to the nanosecond. So a sort by `timestamp_ns` is given the
-    /// row group as it was read, which its plan says, and a sort by the
-    /// table's time, to which the fifty are ties, the five that were held.
+    /// A row group that holds more rows at the bound or past it than the
+    /// sort keeps, some of those at the bound not held. The last of ten
+    /// row groups holds fifty rows inside one microsecond, ten nanoseconds
+    /// apart in the order they lie, and they are the latest. Of a row
+    /// group's rows no more are held than the sort keeps, the first read
+    /// of those at one time: the five held are not the five latest to the
+    /// nanosecond. So a sort by `timestamp_ns` is given the row group as
+    /// it was read, which its plan says, and a sort by the table's time,
+    /// to which the fifty are ties, the five that were held.
+    ///
+    /// And one with rows past the bound beside those at it: three rows
+    /// two seconds later than the rest and, a second before those, three
+    /// inside one microsecond, the later the row the earlier in it. The
+    /// five held are the three and the first two read of the microsecond,
+    /// which are its earliest: the third, let go, is one the sort keeps.
+    /// The row group is the scan's whole, the rows past the bound with it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_row_group_of_more_rows_at_the_bound_than_are_kept_is_the_scans_whole() {
         let late = second(1_000);
-        let (_dir, at) = logs("whole", 50, |i| if i >= 450 { late + 10 * (i as i64 - 450) } else { second(200 + i as i64) }).await;
-        let line = format!("TimesReadExec: read when planned: the times of rows=50 in row_groups=1, rounds=1; the scan reads the rows at or after {} us", late / 1_000);
-        let sql = "select timestamp, timestamp_ns from logs order by timestamp_ns desc limit 5";
-        for options in [always(), Options { read_times: false, ..Options::default() }] {
-            let (rows, _) = asked_with(&at, "logs", sql, &options).await;
-            assert_eq!(times(&rows), [490, 480, 470, 460, 450].map(|ns| late + ns));
-        }
-        let (_, took) = asked_with(&at, "logs", sql, &always()).await;
-        assert_eq!(counts(&took), [Some(1), Some(50), Some(1), Some(50)], "{took}");
-        let whole = format!("{line}, and of row groups that hold rows at that time and none past it, unread_at_bound=0, and whole_at_bound=1 with more rows at it than are kept");
-        assert_eq!(lines(&planned(&at, sql, &always()).await), [whole.as_str()]);
+        let level = |i: usize| if i >= 450 { late + 10 * (i as i64 - 450) } else { second(200 + i as i64) };
+        let with_rows_past = |i: usize| match i {
+            450..=452 => late + 100 * (i as i64 - 449),
+            497..=499 => second(1_002 + i as i64 - 497),
+            _ => second(200 + i as i64),
+        };
+        let kept_level = [490, 480, 470, 460, 450].map(|ns| late + ns);
+        let kept_past = [second(1_004), second(1_003), second(1_002), late + 300, late + 200];
+        for (name, at, kept) in [("whole", &level as &dyn Fn(usize) -> i64, kept_level), ("whole-past", &with_rows_past, kept_past)] {
+            let (_dir, at) = logs(name, 50, at).await;
+            let line = format!("TimesReadExec: read when planned: the times of rows=50 in row_groups=1, rounds=1; the scan reads the rows at or after {} us", late / 1_000);
+            let sql = "select timestamp, timestamp_ns from logs order by timestamp_ns desc limit 5";
+            for options in [always(), Options { read_times: false, ..Options::default() }] {
+                let (rows, _) = asked_with(&at, "logs", sql, &options).await;
+                assert_eq!(times(&rows), kept, "{name}");
+            }
+            let (_, took) = asked_with(&at, "logs", sql, &always()).await;
+            assert_eq!(counts(&took), [Some(1), Some(50), Some(1), Some(50)], "{name}: {took}");
+            let whole = format!("{line}, and for the sort to tell apart the rows at that time: unread_at_bound=0 row groups that reach it and go no further, whole_at_bound=1 that hold more rows at or after it than are kept");
+            assert_eq!(lines(&planned(&at, sql, &always()).await), [whole.as_str()], "{name}");
 
-        let sql = "select timestamp, timestamp_ns from logs order by timestamp desc limit 5";
-        let (rows, took) = asked_with(&at, "logs", sql, &always()).await;
-        assert_eq!(times(&rows).iter().map(|ns| ns / 1_000).collect::<Vec<_>>(), [late / 1_000; 5]);
-        assert_eq!(counts(&took), [Some(1), Some(50), Some(1), Some(5)], "{took}");
-        assert_eq!(lines(&planned(&at, sql, &always()).await), [line.as_str()]);
+            let sql = "select timestamp, timestamp_ns from logs order by timestamp desc limit 5";
+            let (rows, took) = asked_with(&at, "logs", sql, &always()).await;
+            assert_eq!(times(&rows).iter().map(|ns| ns / 1_000).collect::<Vec<_>>(), kept.map(|ns| ns / 1_000), "{name}");
+            assert_eq!(counts(&took), [Some(1), Some(50), Some(1), Some(5)], "{name}: {took}");
+            assert_eq!(lines(&planned(&at, sql, &always()).await), [line.as_str()], "{name}");
+        }
     }
 
     /// A hundred row groups of five rows, the last row of each at the same
@@ -825,9 +892,9 @@ mod tests {
         }
         // Row groups of ten rows that span one another, a third of each chosen, none of which the
         // footers leave out: row `i` is in row group `i / 10`, at the second `(i % 10) * 100 + i / 10`.
-        // A scan left 48 of them has a stream for each and asks for them all at once: its times are
-        // not read. One left 49 has them read, the four that end latest and then the 45 that go past
-        // what those give, and is given the five rows.
+        // A scan left 48 of them has a stream for each, of this reader's 128, and asks for them all at
+        // once: its times are not read. One left 49 has them read, the four that end latest and then
+        // the 45 that go past what those give, and is given the five rows.
         let never = Options { read_times_from_bytes: u64::MAX, ..Options::default() };
         for (rows, row_groups, chosen, read) in [(480usize, 48u64, 160u64, false), (490, 49, 163, true)] {
             let (_dir, at) = logs_of(&format!("small-{rows}"), rows, 10, |i| second(((i % 10) * 100 + i / 10) as i64)).await;
@@ -1078,6 +1145,216 @@ mod tests {
         }
     }
 
+    /// A row at the bound that a later round reads is kept under a sort by
+    /// `timestamp_ns`, where it is no tie. One service's rows, a third of
+    /// each row group, in six row groups. The four that end latest hold a
+    /// row of the service each at the seconds 1,004 to 1,001 and one of
+    /// them a fifth, 100 ns into the second 1,000: that microsecond is the
+    /// bound the first round gives. The row group that ends next goes past
+    /// it by a row of another service, and holds two of this one inside
+    /// that microsecond, 200 and 300 ns into it, and none later: read in
+    /// the second round, they move no bound, and the latest of them is the
+    /// fifth row the sort keeps. The scan is given all three rows of the
+    /// microsecond, to tell apart. To a sort by the table's time the three
+    /// are ties: the second round keeps none of its two, the one in hand
+    /// is the fifth, and that row group is not the scan's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_at_the_bound_read_in_a_later_round_is_kept_where_it_is_no_tie() {
+        let late = second(1_000);
+        let (_dir, at) = logs_of("at-the-bound", 300, 50, |i| match i {
+            298 => second(1_004),
+            247 => second(1_003),
+            199 => second(1_002),
+            148 => second(1_001),
+            295 => late + 100,
+            94 => late + 200,
+            97 => late + 300,
+            98 => late + 500_000_000,
+            _ => second(200 + i as i64),
+        })
+        .await;
+        let reads_none = Options { read_times: false, ..Options::default() };
+        let line = format!("TimesReadExec: read when planned: the times of rows=83 in row_groups=5, rounds=2; the scan reads the rows at or after {} us", late / 1_000);
+        let sql = "select timestamp, timestamp_ns from logs where service_name = 'svc-1' order by timestamp_ns desc limit 5";
+        let kept = [second(1_004), second(1_003), second(1_002), second(1_001), late + 300];
+        let (rows, took) = asked_with(&at, "logs", sql, &always()).await;
+        assert_eq!((times(&rows), counts(&took)), (kept.to_vec(), [Some(5), Some(83), Some(5), Some(7)]), "{took}");
+        assert_eq!(lines(&planned(&at, sql, &always()).await), [line.as_str()]);
+        let (unread_rows, _) = asked_with(&at, "logs", sql, &reads_none).await;
+        assert_eq!(times(&unread_rows), kept);
+
+        let sql = "select timestamp, timestamp_ns from logs where service_name = 'svc-1' order by timestamp desc limit 5";
+        let (rows, took) = asked_with(&at, "logs", sql, &always()).await;
+        assert_eq!((times(&rows)[..4].to_vec(), times(&rows)[4] / 1_000, counts(&took)), (kept[..4].to_vec(), late / 1_000, [Some(5), Some(83), Some(4), Some(5)]), "{took}");
+        assert_eq!(lines(&planned(&at, sql, &always()).await), [line.as_str()]);
+    }
+
+    /// Of a row group read in a later round, the pages whose times are
+    /// read are those that can hold a row kept: under a sort by the table's
+    /// time the ones that go past the bound, since a row at it is a tie
+    /// that is not wanted, and under a sort by `timestamp_ns` the ones that
+    /// reach it. Five row groups of 2,048 rows, each in two pages of
+    /// times, and one service's rows, a third of each. The four that end
+    /// latest hold a row of the service each at the seconds 1,000 to 997,
+    /// and one of them a fifth at the second 500, which is the bound the
+    /// first round gives. The row group left has a row at 996 in its
+    /// second page and one at 500, the latest of the page, in its first:
+    /// to a sort by the table's time the first page holds nothing, and the
+    /// 342 rows of the second are read where both pages' 683 were; a sort
+    /// by `timestamp_ns` has the 683 read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_that_reaches_the_bound_and_goes_no_further_is_not_read_for_ties() {
+        let dir = Scratch::new("pages-at-the-bound");
+        let (at, store, mut table) = made_with_fields(&dir.0, "logs").await;
+        let when = |i: usize| match i {
+            10_237 => second(1_000),
+            8_191 => second(999),
+            6_142 => second(998),
+            4_093 => second(997),
+            2_047 => second(996),
+            10_234 | 1_021 => second(500),
+            _ => second(100 + (i % 7) as i64),
+        };
+        put_as(&store, &mut table, "f0", &records_at(0, 10_240, "prompt", when), Shape::Otel, true, &ParquetOptions { row_group_rows: 2_048, page_rows: 1_024, ..ParquetOptions::default() }).await;
+        let reads_none = Options { read_times: false, ..Options::default() };
+        let kept = [1_000, 999, 998, 997, 996].map(second);
+        for (key, read) in [("timestamp", 2_730 + 342), ("timestamp_ns", 2_730 + 683)] {
+            let sql = format!("select timestamp, timestamp_ns from logs where service_name = 'svc-1' order by {key} desc limit 5");
+            let (rows, took) = asked_with(&at, "logs", &sql, &always()).await;
+            assert_eq!((times(&rows), counts(&took)), (kept.to_vec(), [Some(5), Some(read), Some(5), Some(5)]), "{sql}: {took}");
+            let line = format!("TimesReadExec: read when planned: the times of rows={read} in row_groups=5, rounds=2; the scan reads the rows at or after {} us", said(996));
+            assert_eq!(lines(&planned(&at, &sql, &always()).await), [line.as_str()], "{sql}");
+            let (unread_rows, all) = asked_with(&at, "logs", &sql, &reads_none).await;
+            assert_eq!((times(&unread_rows), counts(&all)[..2].to_vec()), (kept.to_vec(), vec![None, None]), "{sql}: {all}");
+        }
+    }
+
+    /// A reading of the times that fails fails the question, and what read
+    /// the other row groups' times for it is ended. Two files: the row
+    /// group that ends latest is the second file's, and the three read
+    /// beside it are the first's. The scans' room is for one row group at
+    /// a time, and is held while the four come to wait for it in the order
+    /// they are read; the second file is then taken from the store, and
+    /// the room given back. The first in line reads a file that is not
+    /// there. The question is told so, and the readings behind it are
+    /// ended when its plan's making next runs: here before another has
+    /// read, and when nothing holds the room any more, nothing reads on.
+    ///
+    /// The runtime is made for that. One of a single thread runs the
+    /// tasks that are ready, 61 steps of them, before it looks again at
+    /// what it was given to run, which here is the question: the reading
+    /// given the room as the first failed is ready then, and where its
+    /// bytes are there before the runtime has looked, it is done and the
+    /// next given the room, all three it may be, on a machine with no
+    /// processor to spare. A reader's runtime has threads that take the
+    /// question up beside them. This one looks after every step.
+    #[test]
+    fn a_reading_of_the_times_that_fails_fails_the_question_and_ends_the_others() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().event_interval(1).build().unwrap();
+        runtime.block_on(a_reading_that_fails());
+    }
+
+    async fn a_reading_that_fails() {
+        let dir = Scratch::new("fails");
+        let (at, store, mut table) = made_with_fields(&dir.0, "logs").await;
+        let how = ParquetOptions { row_group_rows: 50, map_page_rows: 5, ..ParquetOptions::default() };
+        put_as(&store, &mut table, "f0", &records_at(0, 500, "prompt", spread), Shape::Otel, true, &how).await;
+        put_as(&store, &mut table, "f1", &records_at(500, 50, "prompt", |i| second(((i % 50) * 10 + 20) as i64)), Shape::Otel, true, &how).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { scans_memory_bytes: 1, ..always() }, None).unwrap();
+        engine.run("select count(*) from logs").await.unwrap();
+        let room = engine.scan_room.clone().expect("the scans' room");
+        let reads = |engine: &Engine| engine.totals()["tables"]["logs"]["scan_reads"].as_u64().unwrap();
+        let (holders, before) = (Arc::strong_count(&room), reads(&engine));
+        let all = room.all().await;
+        let failed = {
+            let mut asked = Box::pin(engine.run("select timestamp_ns from logs order by timestamp_ns desc limit 5"));
+            let mut turns = 0;
+            while room.free_and_waiting().1 < 4 {
+                assert!(futures::poll!(asked.as_mut()).is_pending(), "answered with no room to read in");
+                tokio::task::yield_now().await;
+                turns += 1;
+                assert!(turns < 10_000_000, "four row groups' times were to wait for room, and {} do", room.free_and_waiting().1);
+            }
+            assert_eq!(reads(&engine), before);
+            std::fs::remove_file(dir.0.join("logs").join("data").join("f1.parquet")).unwrap();
+            drop(all);
+            asked.await.map(|answer| answer.stats).unwrap_err()
+        };
+        let said = format!("{failed:#}");
+        assert!(said.contains("f1.parquet"), "{said}");
+        // Nothing of the question is left that holds the room or waits for it.
+        let mut turns = 0;
+        while Arc::strong_count(&room) > holders {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            turns += 1;
+            assert!(turns < 20_000, "what read the times holds on to the room");
+        }
+        let after = reads(&engine);
+        assert_eq!((room.held(), room.free_and_waiting().1), (0, 0));
+        assert!(after - before <= 1, "{} row groups' times were read after one failed", after - before);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reads(&engine), after);
+    }
+
+    /// The first question of a table that had moved on from the version
+    /// it was first read at is answered again at the newer one
+    /// ([`crate::provider::LogsTable::settle`]), and its times are read
+    /// again to plan it there: a table keeps nothing of a plan between two
+    /// makings of it, and the rows kept may be other rows. Here they are:
+    /// a file of later rows is written after the reader has read the
+    /// table, and the look for a later version says there is one. The
+    /// answer is the newer version's, and both readings are the
+    /// question's: five row groups of the first file for the plan that
+    /// was not kept, and one of the second for the plan it was answered
+    /// by.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_times_are_read_again_for_a_table_that_has_moved_on() {
+        let dir = Scratch::new("moved-on");
+        let (at, store, mut table) = made_with_fields(&dir.0, "logs").await;
+        let how = ParquetOptions { row_group_rows: 50, map_page_rows: 5, ..ParquetOptions::default() };
+        put_as(&store, &mut table, "f0", &records_at(0, 500, "prompt", spread), Shape::Otel, true, &how).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), at.clone())], &always(), None).unwrap();
+        /// The five latest rows' times as `engine` answers, and what answering took.
+        async fn asked(engine: &Engine) -> (Vec<i64>, serde_json::Value) {
+            let answer = engine.run("select timestamp_ns from logs order by timestamp_ns desc limit 5").await.unwrap_or_else(|err| panic!("{err:#}"));
+            let rows: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
+            (times(&rows["rows"].to_string()), answer.stats)
+        }
+        let (rows, took) = asked(&engine).await;
+        assert_eq!((rows, counts(&took)[..2].to_vec(), took.get("answered_again")), ([499, 498, 497, 496, 495].map(second).to_vec(), vec![Some(5), Some(250)], None), "{took}");
+        // A hundred rows a thousand seconds later, in two row groups: the footers leave the second of them.
+        put_as(&store, &mut table, "f1", &records_at(500, 100, "prompt", |i| second(1_000 + i as i64)), Shape::Otel, true, &how).await;
+        let (rows, took) = asked(&engine).await;
+        assert_eq!((rows, counts(&took)[..2].to_vec(), took.get("answered_again")), ([499, 498, 497, 496, 495].map(second).to_vec(), vec![Some(5), Some(250)], None), "{took}");
+        engine.tables().remove(0).1.look_with(tokio::spawn(async { Ok(true) }));
+        let (rows, took) = asked(&engine).await;
+        assert_eq!(rows, [1_599, 1_598, 1_597, 1_596, 1_595].map(second), "{took}");
+        assert_eq!((counts(&took)[..2].to_vec(), &took["answered_again"]), (vec![Some(6), Some(300)], &serde_json::json!(1)), "{took}");
+    }
+
+    /// The rules of ours run after DataFusion's, and in this order. The
+    /// streams of the scans under a sort that keeps a few are settled
+    /// first ([`crate::soon`]): that rule knows a plan's nodes by their
+    /// kind and goes no deeper than one it does not know, so it must come
+    /// to a scan before a line stands over it, and tells a scan of rows
+    /// found by their times from what is beside its row groups. Then the
+    /// line is put over the scans ([`SaidOfTheTimes`]). Then what holds
+    /// rows is paced ([`crate::paced`]), which wraps joins, sorts and
+    /// aggregates and passes the line by. What reads a plan once it is
+    /// made knows the line: whether the question keeps a few
+    /// ([`crate::lanes`]) and where it is cut for its parts
+    /// ([`crate::shared`]).
+    #[tokio::test]
+    async fn the_line_is_put_over_a_scan_after_the_rule_that_settles_its_streams() {
+        let (_dir, at) = logs("order", 50, spread).await;
+        let engine = Engine::with_catalog(&[("logs".to_string(), at)], &always(), None).unwrap();
+        let state = engine.ctx.state();
+        let names: Vec<&str> = state.physical_optimizers().iter().map(|rule| rule.name()).collect();
+        let ours = [crate::soon::KeptSoon.name(), SaidOfTheTimes.name(), crate::paced::PacedJoins.name()];
+        assert!(names.ends_with(&ours), "{names:?}");
+        assert_eq!(ours.map(|name| names.iter().filter(|rule| **rule == name).count()), [1, 1, 1], "{names:?}");
+    }
+
     /// A question let go of while the times are read for it reads no more.
     /// The scans' room is held, so the reading waits; the question is let
     /// go of, as it is when its asker goes or its time is over, and what
@@ -1256,12 +1533,15 @@ mod tests {
     /// question the plan is made for, as what the steps of its plan hold
     /// is. Before a round is read, what its row groups may hold while they
     /// are: of the first four here fifty rows each, 16 bytes a row, which
-    /// is counted while their reads still wait for the room. After a round
-    /// the rows held are counted and no more, five rows here, so that the
-    /// second round, of one row group, is counted beside those and not
-    /// beside the first round's two hundred: the most that was counted at
-    /// once is the first round's. When the rows to read are found nothing
-    /// is counted.
+    /// is counted while their reads still wait for the room. When the
+    /// round is read each row group holds the five rows kept of it, and
+    /// the times of those twenty rows are gathered to find the bound among
+    /// them, 8 bytes each, counted beside what the round was counted to
+    /// hold. After a round the rows held are counted and no more, five
+    /// rows here, so that the second round, of one row group, is counted
+    /// beside those and not beside the first round's two hundred: the most
+    /// that was counted at once is the first round's with its gathered
+    /// times. When the rows to read are found nothing is counted.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_times_held_while_a_plan_is_made_are_counted_to_its_question() {
         let (_dir, at) = logs("counted", 50, spread).await;
@@ -1288,7 +1568,7 @@ mod tests {
         let text = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
         let line = format!("TimesReadExec: read when planned: the times of rows=250 in row_groups=5, rounds=2; the scan reads the rows at or after {} us", said(495));
         assert_eq!(lines(&text), [line.as_str()], "{text}");
-        assert_eq!((counted(), engine.questions_memory_peak()), ((0, 0), 4 * 50 * 16));
+        assert_eq!((counted(), engine.questions_memory_peak()), ((0, 0), 4 * 50 * 16 + 4 * 5 * 8));
     }
 
     /// A long question whose plan is made again for the long questions'
@@ -1386,11 +1666,24 @@ mod tests {
         let many: Vec<(u64, i64)> = (0..20_000).map(|place| (place, (place % 50) as i64)).collect();
         let two = read(2, true, &many);
         assert_eq!((two.rows(), two.let_go()), (&[(49, 49), (99, 49)][..], Some(49)));
-        let mut held = Furthest::of(2, true);
+        // The room is taken once, for the rows gathered before a cut, and is all that is held however
+        // many rows are read; the row group read holds the rows kept, and a row let go after gives its
+        // room back. What was let go at each cut is no further than what is let go at the next.
+        let mut held = Furthest::of(2, true).with_room_for(20_000);
+        assert_eq!(held.held(), 64 * 16);
+        let mut gone = None;
         for &(place, time) in &many {
             held.read(place, time);
-            assert!(held.rows().len() < 64, "{} rows held of a sort that keeps two", held.rows().len());
+            assert!(held.rows().len() < 64 && held.held() == 64 * 16, "{} rows held in {} bytes of a sort that keeps two", held.rows().len(), held.held());
+            assert!(held.let_go() >= gone, "{:?} was let go after {gone:?}", held.let_go());
+            gone = held.let_go();
         }
+        let mut two = held.done();
+        assert_eq!((two.rows(), two.held()), (&[(49, 49), (99, 49)][..], 2 * 16));
+        two.retain(|&(place, _)| place == 99);
+        assert_eq!((two.rows(), two.held()), (&[(99, 49)][..], 16));
+        // For a row group of fewer rows than are gathered, room for its own; and none before any is asked for.
+        assert_eq!([Furthest::of(2, true).with_room_for(10).held(), Furthest::of(100, true).with_room_for(1 << 40).held(), Furthest::of(100, true).held()], [10 * 16, 200 * 16, 0]);
         // The earliest two are rows 0 and 50, and what was let go reaches back to their time.
         let two = read(2, false, &many);
         assert_eq!((two.rows(), two.let_go()), (&[(0, 0), (50, 0)][..], Some(0)));

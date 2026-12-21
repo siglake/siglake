@@ -781,7 +781,7 @@ impl LogsTable {
                 let mut found: Vec<Furthest> = Vec::with_capacity(scans.len());
                 for (rows, scan) in scans {
                     let mut batches = scan.execute(0, context.clone())?;
-                    let mut kept = Furthest::of(newest.rows, newest.latest);
+                    let mut kept = Furthest::of(newest.rows, newest.latest).with_room_for(rows);
                     let mut place = 0u64;
                     while let Some(batch) = batches.next().await {
                         let batch = batch?;
@@ -819,14 +819,22 @@ impl LogsTable {
     ///
     /// Reading the times is a round of requests before the scan's own, and
     /// a second where more row groups reach what the first give. A scan of
-    /// more than [`READ_FROM_ROW_GROUPS`] row groups has rounds of its own,
-    /// one row group after another on each stream, and the times leave it
-    /// a few row groups: they are read for it. A scan of fewer asks for
-    /// all its row groups at once, and the times save it bytes and no
-    /// round: they are read for it only where a reader is told from how
-    /// many bytes ([`ScanOptions::read_times_from`]), which are those of
-    /// the pages that hold its rows as the scan is planned
-    /// ([`crate::parquet_io::fetched_reading`]).
+    /// more than [`READ_FROM_ROW_GROUPS`] row groups is held to a few
+    /// streams under such a sort ([`crate::soon`]) and has rounds of its
+    /// own, one row group after another on each stream, and the times
+    /// leave it a few row groups: they are read for it. A scan of no more
+    /// than that keeps the streams it was planned with, one for each row
+    /// group where the reader has as many (128 unless it is told), and
+    /// then asks for all its row groups at once: the times save it bytes
+    /// and no round, and they are read for it only where a reader is told
+    /// from how many bytes ([`ScanOptions::read_times_from`]), which are
+    /// those of the pages that hold its rows as the scan is planned
+    /// ([`crate::parquet_io::fetched_reading`]). The count is of row
+    /// groups, whatever the streams are: a scan of no more than that
+    /// whose reader has fewer streams than it has row groups, as one told
+    /// fewer has and a long question's may, reads them in rounds of its
+    /// own, and no times are read for it either unless the reader is
+    /// told. Nothing was measured of such a scan.
     ///
     /// Measured with a reader that keeps nothing of the data, on sixteen
     /// processors beside the store, each question asked again. Of ten
@@ -882,13 +890,16 @@ impl LogsTable {
     /// leaves them out, and what goes past it is read in its turn, no more
     /// row groups at once than a scan has streams, each lot moving the
     /// bound. What reaches the bound and goes no further is not read: it
-    /// holds rows at the bound's time and none past it, and as many rows
-    /// as are kept are in hand at that time or past it. So the rounds are
-    /// the first and as many as it takes to read the row groups that go
-    /// past the bound the first gave, a scan's streams of them a round,
-    /// each of which the scan would have had to read under the sort's own
-    /// word, which is past a time too. Rows that are all at one time are a
-    /// round, however many row groups they are in.
+    /// holds no row past the bound's time, and as many rows as are kept
+    /// are in hand at that time or past it. So the rounds are the first
+    /// and as many as it takes to read the row groups that go past the
+    /// bound, a scan's streams of them a round at the most. The row groups
+    /// of a round are chosen by the bound as it stood before the round:
+    /// the first of them may give a time the others stop short of, and
+    /// their times are read all the same, as a scan's streams begin row
+    /// groups together that the sort's own word would have passed by had
+    /// they been read one after another. Rows that are all at one time are
+    /// a round, however many row groups they are in.
     ///
     /// When nothing unread goes past the bound, each row group read is cut
     /// to its rows at or past it, with the times of those rows beside it
@@ -905,10 +916,13 @@ impl LogsTable {
     ///   column do not say which of them the sort keeps. Every one that
     ///   was read is given to the scan. A row group that reaches the bound
     ///   and goes no further is given to it unread, its pages that reach
-    ///   the bound, and a row group read that holds more rows at the bound
-    ///   than the sort keeps, of which not all were held
-    ///   ([`Furthest::let_go`]), is given as it was read. The scan reads
-    ///   those under the sort's own word, and no round is spent on them.
+    ///   the bound. And a row group read that holds more rows at the bound
+    ///   or past it than the sort keeps, so that some of its rows at the
+    ///   bound were not held ([`Furthest::let_go`]), is given as it was
+    ///   read, the rows past the bound with those at it: three past it
+    ///   and three at it, under a sort that keeps five, are such a row
+    ///   group. The scan reads those under the sort's own word, and no
+    ///   round is spent on them.
     ///
     /// The units come back as they were, and nothing is read, when they
     /// hold no more rows than are kept, when a row group's footer does not
@@ -921,24 +935,37 @@ impl LogsTable {
     /// bytes it would fetch of `columns` ([`LogsTable::read_first`]).
     ///
     /// What planning holds of the times: of each row group read, no more
-    /// rows than the sort keeps, 16 bytes a row, and twice that while it
-    /// is being read ([`Furthest`]). The first round is of four row groups
-    /// where one of them holds the rows kept, and otherwise of row groups
-    /// that hold little more than those rows between them: 128 bytes at
-    /// the most for each row the sort keeps. A later round is of no more
-    /// row groups than hold [`HELD_A_ROUND`] between them
-    /// ([`a_round_of`]). Between rounds what is held is the rows at or
+    /// rows than the sort keeps, 16 bytes a row, and while it is being
+    /// read twice as many, or 64 where that is more, and no more than the
+    /// row group has ([`Furthest`], which takes that room once and holds
+    /// nothing beside it). The first round is of four row groups where one
+    /// of them holds the rows kept, and otherwise of row groups that hold
+    /// little more than those rows between them: 128 bytes at the most
+    /// for each row the sort keeps, or 4 KiB where it keeps fewer than
+    /// 32. A later
+    /// round is of no more row groups than may hold [`HELD_A_ROUND`]
+    /// between them while they are read, and of one at the least
+    /// ([`a_round_of`]). When a round has been read, the times of the rows
+    /// then held are gathered to find the bound among them, 8 bytes a row
+    /// until it is found. Between rounds what is held is the rows at or
     /// past the bound: no more than the sort keeps under a sort by the
     /// table's time, and under `timestamp_ns` those and the rows at the
     /// bound of each row group read. A hundred rows kept are 13 KiB in the
-    /// first round and 410 KiB in a round of 128 row groups.
+    /// first round and 410 KiB in a round of 128 row groups, and 3 KiB and
+    /// 100 KiB more while their times are gathered.
     ///
     /// It is counted to the question the plan is made for, as what a step
     /// of its plan holds is ([`crate::held::task_of`]): for a round, what
     /// its row groups may hold while they are read ([`held_reading`]),
-    /// asked for before any is; between rounds, the rows held. A question
-    /// that is refused the room is refused as one whose scan was, and what
-    /// was counted is given back when the rows to read are found.
+    /// asked for before any is; the gathered times, before they are
+    /// gathered; between rounds, the room the rows held have
+    /// ([`Furthest::held`]). A question that is refused the room is
+    /// refused as one whose scan was, and what was counted is given back
+    /// when the rows to read are found. Not counted: what is kept beside
+    /// each row group's rows, which is how many the sort keeps and what
+    /// was let go, under a hundred bytes a row group read; and the rows as
+    /// the scans of the times hand them on, a batch at a time, which are
+    /// the scans' and wait for the scans' room as any scan's do.
     async fn found_by_reading(&self, state: &dyn Session, units: Vec<Unit>, newest: Newest, columns: Option<&HashSet<String>>) -> Result<(Vec<Unit>, Option<TimesRead>)> {
         let Some((order, first)) = self.read_first(&units, newest, columns).await? else {
             return Ok((units, None));
@@ -968,8 +995,12 @@ impl LogsTable {
             row_groups += wave.len() as u64;
             rows += wave.iter().map(|unit| unit.rows).sum::<u64>();
             read.extend(wave.into_iter().zip(found));
-            let mut times: Vec<i64> = read.iter().flat_map(|(_, kept)| kept.rows().iter().map(|&(_, time)| time)).collect();
-            let held = times.len();
+            // The times of the rows held, gathered to find the time the last of the rows kept has
+            // among them: 8 bytes a row, counted before they are gathered and for as long as they are.
+            let held: usize = read.iter().map(|(_, kept)| kept.rows().len()).sum();
+            counted.try_grow(held.saturating_mul(std::mem::size_of::<i64>()))?;
+            let mut times: Vec<i64> = Vec::with_capacity(held);
+            times.extend(read.iter().flat_map(|(_, kept)| kept.rows().iter().map(|&(_, time)| time)));
             let at = crate::bound::reached(&mut times, newest.rows, newest.latest).ok_or_else(|| DataFusionError::Internal(format!("{held} rows were read for their times where {} are kept", newest.rows)))?;
             drop(times);
             bound = Some(at);
@@ -979,7 +1010,8 @@ impl LogsTable {
             if !apart {
                 ties_wanted(&mut read, newest, at);
             }
-            counted.try_resize(read.iter().map(|(_, kept)| kept.rows().len()).sum::<usize>().saturating_mul(HELD_A_ROW))?;
+            // The rows held on, and no more: the round's row groups are read, and the gathered times gone.
+            counted.try_resize(read.iter().map(|(_, kept)| kept.held()).fold(0, usize::saturating_add))?;
             // What is unread and goes past the bound, in the order of their ends: the next round is of those.
             let Some(past) = newest.past(at) else {
                 level.append(&mut unread);
@@ -989,7 +1021,10 @@ impl LogsTable {
             if apart {
                 level.extend(no_further.into_iter().map(|(unit, _)| unit));
             }
-            let mut reaching = pages_within_reach(further, newest, at);
+            // Of those, the pages whose rows are read: under a sort that tells rows at the bound apart
+            // the ones that reach it, and where they are ties the ones that go past it, since a row at
+            // the bound is not kept of a row group read after the first ([`LogsTable::times_of`]).
+            let mut reaching = pages_within_reach(further, newest, if apart { at } else { past });
             unread = reaching.split_off(reaching.len().min(most));
             wave = reaching;
         }
@@ -2043,7 +2078,8 @@ fn ties_wanted(read: &mut [(Unit, Furthest)], newest: Newest, bound: i64) {
 }
 
 /// Bytes of times planning holds of the row groups of one round after the
-/// first, at the most: see [`a_round_of`].
+/// first while they are read, at the most where the round is of more than
+/// one row group: see [`a_round_of`].
 const HELD_A_ROUND: usize = 32 << 20;
 
 /// Bytes planning holds of one row whose time it read: its place among
@@ -2060,13 +2096,18 @@ fn held_reading(rows: u64, kept: u64) -> usize {
 
 /// How many row groups are read for their times in one round after the
 /// first, for a sort that keeps `rows` rows and a scan of `streams`
-/// streams: no more than the streams, and no more than hold
-/// [`HELD_A_ROUND`] between them, each holding the rows kept at the most
-/// and twice that while it is read, 16 bytes a row. Up to 8,192 rows kept
-/// that is the streams, 128 of them; a hundred thousand are ten row
-/// groups a round.
+/// streams: no more than the streams, and no more than may hold
+/// [`HELD_A_ROUND`] between them while they are read, each what
+/// [`held_reading`] says of a row group of any number of rows. Up to
+/// 8,192 rows kept that is the streams, 128 of them; a hundred thousand
+/// are ten row groups a round. And one at the least: a sort that keeps
+/// more than 524,288 rows has its row groups read one a round, and
+/// planning then holds of each what [`held_reading`] says of it. That is
+/// more than [`HELD_A_ROUND`] only where the sort keeps more than
+/// 1,048,576 rows and the row group has more than 2,097,152 chosen: 16
+/// bytes for each of those at the most.
 fn a_round_of(streams: usize, rows: u64) -> usize {
-    let each = usize::try_from(rows).unwrap_or(usize::MAX).max(1).saturating_mul(32);
+    let each = held_reading(u64::MAX, rows).max(1);
     streams.max(1).min((HELD_A_ROUND / each).max(1))
 }
 
@@ -2900,9 +2941,10 @@ const READ_FIRST_MOST: usize = 16;
 
 /// A scan left more row groups than this has the times read first: see
 /// [`LogsTable::read_first`]. It is the count up to which a scan under
-/// such a sort keeps a stream for each of its row groups and asks for
-/// them all at once ([`crate::soon`]); the scans of more are those held to
-/// a few streams there, which read one row group after another.
+/// such a sort keeps the streams it was planned with ([`crate::soon`]),
+/// which are one for each of its row groups, all asked for at once, where
+/// the reader has as many streams; the scans of more are those held to a
+/// few streams there, which read one row group after another.
 const READ_FROM_ROW_GROUPS: usize = 48;
 
 /// Which of `units` are read first for their times, for a query that keeps

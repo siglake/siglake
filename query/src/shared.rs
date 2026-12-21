@@ -1858,6 +1858,78 @@ mod tests {
         ]
     }
 
+    /// The latest rows of a part are found by reading the times of its own
+    /// files, and the parts together answer as the whole plan. A question
+    /// that keeps the latest few rows is dealt by files, whatever the
+    /// grain. Each part's plan is made with its share told to the session:
+    /// the times read for it are of one row group, the last of the latest
+    /// file that is the part's, and the bound its line says is the time of
+    /// the fifth latest of the part's own rows, which is the whole table's
+    /// for the one part whose file holds those. Run alone, a part's plan
+    /// gives the five latest of its own rows; put together, the parts give
+    /// the five the whole plan gives, whose times were read of the last
+    /// file alone.
+    #[tokio::test]
+    async fn a_parts_latest_rows_are_found_by_reading_the_times_of_its_own_files() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-times-{}", std::process::id()));
+        made(&dir).await;
+        // A reader that reads the times however little the scan would fetch without them.
+        let engine = opened(&dir, Options { read_times_from_bytes: 0, ..of_streams(4) }).await;
+        let sql = "select timestamp_ns, body from logs order by timestamp_ns desc limit 5";
+        let line = |plan: &Arc<dyn ExecutionPlan>| words(plan).lines().map(str::trim).filter(|line| line.starts_with("TimesReadExec")).map(str::to_string).collect::<Vec<_>>();
+        let said = |rows: u64, from: i64| format!("TimesReadExec: read when planned: the times of rows={rows} in row_groups=1, rounds=1; the scan reads the rows at or after {} us", from / 1_000);
+        let times_read = |engine: &Engine| {
+            let work = &engine.tables()[0].1.work;
+            (work.row_groups_read_for_times.load(Relaxed), work.rows_read_for_times.load(Relaxed))
+        };
+        // The whole: the five latest rows are in the last row group of the last file, which has twelve.
+        let before = times_read(&engine);
+        let (_, whole) = planned(&engine, sql, None).await;
+        let after = times_read(&engine);
+        assert_eq!((after.0 - before.0, after.1 - before.1), (1, 12));
+        assert_eq!(line(&whole), [said(12, time(ROWS - 5))]);
+        let whole = given(&engine, whole).await;
+        assert_eq!(whole.len(), 5);
+        // The files in the order of their rows: the row each ends at, and how many rows its last row group has.
+        let last_row_groups = [(499usize, 15u64), (799, 9), (1_499, 21), (1_899, 12), (2_299, 12)];
+        for of in [2usize, 3] {
+            let shares = parts(of, GRAINS[0]);
+            let mut bounds = Vec::new();
+            for share in &shares {
+                // The part's rows, as its own scan of the table gives them: every file is one part's whole.
+                let (_, own) = planned(&engine, "select timestamp_ns from logs", Some(share)).await;
+                let mut own: Vec<i64> = given(&engine, own).await.iter().map(|time| time.parse().unwrap()).collect();
+                own.sort_unstable_by(|a, b| b.cmp(a));
+                let before = times_read(&engine);
+                let (_, plan) = planned(&engine, sql, Some(share)).await;
+                let after = times_read(&engine);
+                let read = (after.0 - before.0, after.1 - before.1);
+                let Some(&latest) = own.first() else {
+                    assert!(line(&plan).is_empty() && read == (0, 0), "{of} parts: {}", words(&plan));
+                    continue;
+                };
+                let (_, rows) = last_row_groups.iter().find(|(end, _)| time(*end) == latest).unwrap_or_else(|| panic!("a part whose latest row is at {latest}"));
+                assert_eq!(read, (1, *rows), "{of} parts");
+                assert_eq!(line(&plan), [said(*rows, own[4])], "{of} parts");
+                let alone: Vec<i64> = given(&engine, plan).await.iter().map(|row| row.split(" | ").next().unwrap().parse().unwrap()).collect();
+                assert_eq!(alone, own[..5], "{of} parts");
+                bounds.push(own[4]);
+            }
+            // One part's bound is the whole's, and the others' are their own.
+            assert_eq!(bounds.iter().filter(|bound| **bound == time(ROWS - 5)).count(), 1, "{of} parts: {bounds:?}");
+            assert!(bounds.len() > 1, "{of} parts: {bounds:?}");
+        }
+        for grain in GRAINS {
+            for of in [2usize, 3, 7] {
+                for handed in [false, true] {
+                    let (_, _, together) = in_parts(&asked(&engine, sql).await, &parts(of, grain), handed).await.unwrap().expect("a place to cut");
+                    assert_eq!(given(&engine, together).await, whole, "{of} parts at {grain:?}, handed {handed}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_plan_with_no_place_to_cut_has_no_cut() {
         let mut wrong = Vec::new();

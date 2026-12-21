@@ -44,7 +44,11 @@ struct Common {
     /// the streams they would have under any other sort. So has a scan
     /// that checks the rows it reads, by anything asked of them that the
     /// indexes did not answer and that is not a bound of the time, before
-    /// a time or after it.
+    /// a time or after it. And so has a scan of rows found by reading
+    /// their times first, a stream for each row group that holds one,
+    /// unless it is given more than 32 row groups beside those to read
+    /// under the sort's own word, as a sort by timestamp_ns over many rows
+    /// of one microsecond is.
     #[arg(long, default_value_t = 128)]
     scan_partitions: usize,
     /// Index files asked at once.
@@ -171,11 +175,13 @@ struct Common {
     #[arg(long)]
     no_read_times: bool,
     /// The times are read first for a scan left more than 48 row groups,
-    /// which reads them one after another on its streams. Read them for a
-    /// scan of fewer as well, where it would otherwise fetch this many MiB:
-    /// that is a round of requests before a scan that asks for all its row
-    /// groups at once, and pays where bytes cost more than a round does.
-    /// 0: for every such query.
+    /// which reads them one after another on a few streams. Read them for
+    /// a scan of no more as well, where it would otherwise fetch this many
+    /// MiB: such a scan has a stream for each row group, up to
+    /// --scan-partitions, and with as many asks for all its row groups at
+    /// once, so that the times are a round of requests before it, which
+    /// pays where bytes cost more than a round does. 0: for every such
+    /// query.
     #[arg(long, value_name = "MIB")]
     read_times_from_mib: Option<u64>,
     /// Read each table for the first time from its version hint, two

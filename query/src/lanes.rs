@@ -210,8 +210,12 @@ impl Shape {
         // counted as handing rows on all the same, for the latest few rows
         // of a service or a severity are the commonest short question
         // there is, and such a question is long by what it reads when its
-        // filter keeps few ([`Question::read`]).
+        // filter keeps few ([`Question::read`]). The line a plan has over a
+        // scan of rows found by reading their times ([`crate::bound`]) is
+        // the scan's own word and hands its rows on: the question keeps a
+        // few as it did before any time was read for it.
         let hands_on = node.is::<FilterExec>()
+            || node.is::<crate::bound::TimesReadExec>()
             || node.is::<ProjectionExec>()
             || node.is::<CooperativeExec>()
             || node.is::<CoalescePartitionsExec>()
@@ -885,6 +889,53 @@ mod tests {
         // footers and the index, was read before it was known to be one.
         let (long, short) = (lanes.counted.bytes[LONG].load(Relaxed), lanes.counted.bytes[SHORT].load(Relaxed));
         assert!(long > 4_000_000 && long + short >= read, "{long} and {short} of {read}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A question whose latest rows are found by reading their times
+    /// ([`crate::bound`]) keeps a few, as it did before any time was read
+    /// for it: the line its plan has over such a scan hands the scan's
+    /// rows on. Taken for a node that needs every row, the line would make
+    /// the question long by the bytes its plan may read, its explain say
+    /// so, and a reader that holds long questions apart seat it among them
+    /// and plan it again, its times read twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_whose_rows_are_found_by_their_times_keeps_a_few() {
+        use crate::short::tests::{made, put_as, records};
+        use crate::{Engine, Options};
+        use siglake::parquet_out::ParquetOptions;
+        let dir = std::env::temp_dir().join(format!("siglake-lanes-times-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (at, store, mut table) = made(&dir, "logs").await;
+        put_as(&store, &mut table, "f0", &records(0, 6_000, "prompt"), siglake::batch::Shape::Otel, true, &ParquetOptions { row_group_rows: 500, ..ParquetOptions::default() }).await;
+        // The times are read whatever the scan would fetch, and a plan that may read a quarter of a
+        // megabyte makes a question long: the one row group this plan keeps is more.
+        const LONG_FROM: u64 = 256 << 10;
+        let options = Options { scan_partitions: 3, read_times_from_bytes: 0, ..Options::default() };
+        let settings = Settings { long_bytes: LONG_FROM, at_once: 1, wait: Duration::from_millis(30), partitions: 2, scan_streams: 2, ..Settings::default() };
+        let apart = Engine::with_catalog(&[("logs".to_string(), at.clone())], &Options { lanes: settings, ..options.clone() }, None).unwrap();
+        let plain = Engine::with_catalog(&[("logs".to_string(), at)], &options, None).unwrap();
+        let sql = "select timestamp_ns, log_attributes['prompt'] as prompt from logs order by timestamp_ns desc limit 5";
+        let mut read = Vec::new();
+        for engine in [&apart, &plain] {
+            let answer = engine.run(sql).await.unwrap_or_else(|err| panic!("{err:#}"));
+            let stats = &answer.stats;
+            let of = |key: &str| stats.get(key).or_else(|| stats.get(format!("logs.{key}"))).and_then(serde_json::Value::as_u64).unwrap_or(0);
+            // Its times were read; its plan may read more than the mark; and it keeps a few, so it is
+            // not long by its plan. (It may become long by what it reads, as any question may: that
+            // is told while it runs, and no plan is made again for it.)
+            assert!(of("row_groups_read_for_times") > 0 && answer.batches.iter().map(|batch| batch.num_rows()).sum::<usize>() == 5, "{stats}");
+            assert!(stats["planned"]["bytes_at_most"].as_u64().unwrap() > LONG_FROM && stats["planned"]["keeps_few"] == true, "{stats}");
+            assert!(stats["long_by"] != "bytes", "{stats}");
+            read.push((of("row_groups_read_for_times"), of("rows_read_for_times")));
+            // The plan that is run has the line, and so has the plan asked for, which says the question short.
+            let run = engine.plan_run(sql).await.unwrap();
+            assert!(run.contains("TimesReadExec: read when planned: the times of rows="), "{run}");
+        }
+        // Read once where long questions are held apart, as where none is: the question was not planned again.
+        assert_eq!(read[0], read[1]);
+        let plan = apart.explained(sql, None).await.unwrap();
+        assert!(plan.contains("TimesReadExec: not read for a plan") && plan.ends_with("\nkind: short: its scans stop at the few rows kept\n"), "{plan}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

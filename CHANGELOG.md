@@ -381,8 +381,13 @@
   up to `--scan-partitions`. Rows at the bound are ties under a sort by the
   table's time, and any of them will do. Under a sort by `timestamp_ns` they
   are not, the table's time counting microseconds: the scan is given every
-  one that was read, and the row groups that reach the bound and go no
-  further unread, and tells them apart itself.
+  one that was read, the row groups that reach the bound and go no further
+  unread, and whole a row group read of whose rows at the bound not all
+  were held, which is one with more rows at the bound or past it than the
+  sort keeps; and it tells them apart itself, under the sort's own word.
+  Where those unread and whole row groups are more than 32, the scan has
+  the 32 streams of any scan under such a sort and not one for each, so
+  that the sort can pass by the ones it has no more use for.
 
   On a machine of sixteen processors, each asked again of a reader that
   keeps nothing of the data and each with the same rows, of three tables of
@@ -405,15 +410,23 @@
   Reading the times is a round of requests before the scan's own, and as
   many more as it takes to read the row groups that go past the time the
   first give, as many of them a round as the scan has streams
-  (`--scan-partitions`), each round moving the bound: one round, and at the
-  most one more for each such lot of the row groups the footers left. A row
-  group that reaches the bound and goes no further is not read for its
-  times. Of each row group read, planning holds the times of no more rows
-  than the sort keeps. It is taken for
-  a scan left more than 48 row groups, which reads them one after another on
-  its streams and has rounds of its own for the times to save. A scan of
-  fewer asks for all its row groups at once, and the times save it bytes and
-  no round. Of a billion rows the footers leave the common word's latest rows
+  (`--scan-partitions`) at the most, each round moving the bound: one round,
+  and at the most one more for each such lot of the row groups the footers
+  left. The row groups of a round are chosen by the bound as it stood
+  before it, and are all read though the first of them may give a time the
+  others stop short of. A row group that reaches the bound and goes no
+  further is not read for its times; nor, under a sort by the table's time,
+  is a page that does so of a row group read after the first round. Of each
+  row group read,
+  planning holds the times of no more rows than the sort keeps. It is taken
+  for a scan left more than 48 row groups, which under such a sort is held
+  to 32 streams, reads its row groups one after another on them, and has
+  rounds of its own for the times to save. A scan of no more keeps a stream
+  for each row group, up to `--scan-partitions`, and with as many asks for
+  all its row groups at once: the times save it bytes and no round. The
+  mark is the count of row groups whatever the streams are, and a reader
+  told fewer streams than such a scan has row groups was not measured. Of a
+  billion rows the footers leave the common word's latest rows
   24 row groups of 134 MiB: with the times read first the hundred latest took
   205 ms where they took 235, and read 19 MiB, but the thousand latest took
   286 ms where they took 230, two rounds of times before a scan of 34 MiB
@@ -436,13 +449,22 @@
   reads (`row_groups_read_for_times` and `rows_read_for_times` beside
   `row_groups_to_read` in an answer's `stats`; the bytes of the times are
   no part of `bytes_to_read`, which is of the scans the plan keeps), is
-  kept as a scan's reads are, and ends with the question when its time is
-  over or its asker goes. What planning holds of the times is counted to
-  what the question holds (`--questions-memory-mib`): before a round what
-  its row groups may hold while they are read, twice the rows kept of each
-  at the most, and after it the rows held, 16 bytes a row.
+  kept as a scan's reads are, and the tasks that read the times are ended
+  with the question when its time is over or its asker goes (those tasks
+  and no others: what a plan's making has asked of an index or a footer is
+  read to its end, as before). What planning holds of the times is counted
+  to what the question holds (`--questions-memory-mib`): before a round
+  what its row groups may hold while they are read, of each twice the rows
+  kept or 64 where that is more, and no more than it has; when a round is
+  read, 8 bytes more for each row then held, until the bound is found among
+  them; and after it the rows held, 16 bytes a row. A round after the first
+  is of no more row groups than may hold 32 MiB so, and of one at the
+  least, so a sort that keeps more than half a million rows has its row
+  groups' times read one a round. Under a hundred bytes kept beside each
+  row group's rows are not counted.
   A read of the times that fails fails the question, as a read of its rows
-  does. The first question of a table whose writer has committed since its
+  does, and the other reads of times made for it are ended as soon as the
+  plan's making runs again. The first question of a table whose writer has committed since its
   file list was written is planned again at the newer version, as before,
   and its times are read again for that plan. So are those of a long
   question whose plan is made again for the long questions' streams
@@ -454,7 +476,10 @@
   leave, with a line that says which times are read first when the question
   is run (`TimesReadExec: not read for a plan`), and `EXPLAIN ANALYZE`, which
   runs it, the plan it ran by and what was read
-  (`TimesReadExec: read when planned`).
+  (`TimesReadExec: read when planned`). The line is the scan's own word and
+  no step of the plan's: a question that keeps a few rows is one with the
+  line over its scan as without it (`planned.keeps_few` in its `stats`), and
+  is not made a long question by the bytes its plan may read (`--long-mib`).
 
   A question with something to ask of each row that no index answers and a
   sort by the time and then by something else are planned as they were. The
