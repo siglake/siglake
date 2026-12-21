@@ -34,7 +34,14 @@ its own:
     workspace with a catalog, a Postgres database that SIGLAKE_TEST_CATALOG names (the part is left out,
               and said to be, without it): a workspace's table is written by a server of several tables
               beside a compactor of the workspace, read by a reader that finds it in the catalog, and
-              holds every record once after the server is killed and started again
+              holds every record once after the server is killed and started again. The workspace is
+              named e2e_ and twelve hex digits. Its three tables are taken out of the catalog again,
+              also when the part goes wrong or the script is interrupted or told to end. One row a run
+              stays in the database, which no command takes out: the one that says the workspace exists
+              (iceberg_namespace_properties). A compactor that was killed leaves its own row, which
+              runs out in seconds and goes when a compactor next uses the catalog. A script killed
+              outright leaves its tables' rows as well: `siglake catalog forget e2e_<digits>.logs`,
+              and so for traces and metrics, takes them out
 
 Prints a line for each thing it holds to, "ok" or "WRONG" with what it saw, and ends with status 1 if
 anything was wrong. --keep leaves the directories (the programs' own output is in them) and says where.
@@ -567,6 +574,10 @@ def main():
     for program in (SIGLAKE, str(pathlib.Path(SIGLAKE).parent / "siglake-query")):
         if not os.access(program, os.X_OK):
             sys.exit(f"end_to_end: {program} is not there: build both programs and put the reader's beside the other (see the top of this file), or name the program in SIGLAKE_BIN")
+    # Told to end, as a time limit tells it, the script ends as it does when interrupted: by way of what
+    # ends the programs it started and puts back what a part took.
+    for told in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(told, lambda number, _frame: sys.exit(128 + number))
     began = time.monotonic()
     try:
         for part in asked:
