@@ -1392,6 +1392,7 @@ impl Engine {
         totals["body_wait_us"] = json!(self.reads.body_ns.load(Relaxed) / 1000);
         totals["pace_wait_us"] = json!(self.reads.pace_ns.load(Relaxed) / 1000);
         totals["pace_late_us"] = json!(self.reads.pace_late_ns.load(Relaxed) / 1000);
+        totals["pace_passed"] = json!(self.reads.pace_passed.load(Relaxed));
         if let Some(room) = &self.scan_room {
             totals["scans_late_us"] = json!(room.late_us());
         }

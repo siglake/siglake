@@ -67,7 +67,7 @@
 //! by its plan whatever the filter keeps, and long by what it reads when
 //! the filter keeps few ([`Shape::walk`]).
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -353,14 +353,14 @@ impl Lanes {
     /// planned to read is counted there as its scans are made
     /// ([`RoomShare::plans`]), and the question is long or not by that.
     pub fn question_of(self: &Arc<Self>, share: Arc<RoomShare>) -> Arc<Question> {
-        Arc::new(Question { lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: false })
+        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share, shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: false })
     }
 
     /// One whose plan is made and no row read, as for `EXPLAIN`: what its
     /// plan's making reads is counted to it, and it is never a long
     /// question for that, takes no place and is in no count of them.
     pub fn plan_only(self: &Arc<Self>) -> Arc<Question> {
-        Arc::new(Question { lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share: Arc::default(), shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: true })
+        Arc::new(Question { number: NUMBER.fetch_add(1, Relaxed), lanes: self.clone(), long: AtomicU8::new(0), began: Instant::now(), share: Arc::default(), shape: Mutex::new(Shape::default()), read: AtomicU64::new(0), seat: Mutex::new(None), over: Default::default(), again_from: Default::default(), plan_only: true })
     }
 
     /// The places among the long questions that are taken now.
@@ -562,6 +562,8 @@ impl std::error::Error for Full {}
 
 /// One question, as its scans and its reads of the store know it.
 pub struct Question {
+    /// Its own ([`Question::number`]).
+    number: usize,
     lanes: Arc<Lanes>,
     /// 0 while it is short, and then why it is long ([`Why`]).
     long: AtomicU8,
@@ -595,7 +597,19 @@ tokio::task_local! {
     pub static QUESTION: Arc<Question>;
 }
 
+/// The number the next question begun is given ([`Question::number`]): from
+/// 1, a table's pace counting the reads that say whose they are not as 0's.
+static NUMBER: AtomicUsize = AtomicUsize::new(1);
+
 impl Question {
+    /// Its number, which no other question has, begun before it or after.
+    /// A table's pace keeps what a question had by it after the question
+    /// has left its line ([`crate::store::Counted`]), and a question is
+    /// often begun at the address of one that has ended.
+    pub fn number(&self) -> usize {
+        self.number
+    }
+
     /// The question of the plan this task is making, where it is one's.
     pub fn planning() -> Option<Arc<Question>> {
         QUESTION.try_with(Arc::clone).ok()
@@ -729,6 +743,20 @@ mod tests {
 
     fn lanes(settings: Settings) -> Arc<Lanes> {
         Lanes::new(settings).unwrap()
+    }
+
+    #[test]
+    fn a_question_has_a_number_that_no_later_question_has() {
+        let lanes = Lanes::none();
+        let first = lanes.question();
+        let (number, other) = (first.number(), lanes.question().number());
+        assert!(number != 0 && other != 0 && other != number);
+        drop(first);
+        // One begun where the first was, as the next often is, is another
+        // question to a pace that keeps what the first had.
+        for _ in 0..64 {
+            assert_ne!(lanes.question().number(), number);
+        }
     }
 
     /// A question whose plan is made, of scans left `rows` rows and `most`

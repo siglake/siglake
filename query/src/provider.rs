@@ -5183,10 +5183,10 @@ mod tests {
             came
         }
 
-        /// The long question and, a tenth of a second on, the short one:
-        /// how long each took, the short one first. The long one is still
+        /// The long question and, `after` that long, the short one: how
+        /// long each took, the short one first. The long one is still
         /// being answered when the short one has been.
-        async fn beside(engine: &Arc<Engine>, as_they_come: bool) -> (Duration, Duration) {
+        async fn beside(engine: &Arc<Engine>, as_they_come: bool, after: Duration) -> (Duration, Duration) {
             let asked = |sql: &'static str| {
                 let engine = engine.clone();
                 tokio::spawn(async move {
@@ -5196,7 +5196,7 @@ mod tests {
                 })
             };
             let long = asked(LONG);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(after).await;
             let short = asked(SHORT).await.unwrap();
             assert!(!long.is_finished(), "the short question was answered in {short:?}, and the long one before it");
             (short, long.await.unwrap())
@@ -5231,7 +5231,12 @@ mod tests {
             // and its sixty a quarter of a minute.
             let engine = reader(&dir, Options { scans_memory_bytes: 1, store_bytes_a_second: 1 << 19, store_burst_bytes: 0, ..Options::default() }).await;
             let room = engine.scan_room.clone().expect("the scans' room");
-            let (short, long) = beside(&engine, false).await;
+            // The short question comes a second on, when the long one's
+            // row groups are being read: one that came with it would be
+            // answered before the long one had read its plan's part of
+            // the store, its few small reads being sent first at the
+            // pace.
+            let (short, long) = beside(&engine, false, Duration::from_secs(1)).await;
             // Row groups of both waited for room at once. The short
             // question's waited for the one being read and no more: not
             // for the fifty and more of the long question that had come
@@ -5249,12 +5254,15 @@ mod tests {
                 // for every row group: the long question asks for its
                 // quarter of a minute of reads at once.
                 let engine = reader(&dir, Options { store_bytes_a_second: 1 << 19, store_burst_bytes: 0, ..Options::default() }).await;
-                let (short, long) = beside(&engine, as_they_come).await;
+                let (short, long) = beside(&engine, as_they_come, Duration::from_millis(100)).await;
                 // Reads of both waited at the pace at once, and it was told
                 // whose each was: two askers, where reads that do not say
                 // whose they are would be one. Each of the short question's
                 // few waited behind one read of the long one's and no more.
                 assert_eq!(engine.reads.pace_questions_most.load(Relaxed), 2, "as they come: {as_they_come}");
+                // How many reads were sent for having been passed is said
+                // with the reader's own sums.
+                assert!(engine.totals()["pace_passed"].is_u64(), "as they come: {as_they_come}");
                 assert!(long > Duration::from_secs(5) && short * 4 < long, "the short question in {short:?}, the long one in {long:?}, as they come: {as_they_come}");
                 let _ = std::fs::remove_dir_all(&dir);
             }
