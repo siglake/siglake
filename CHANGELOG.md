@@ -1671,6 +1671,17 @@
 
 ### Not in it yet
 
+- **A question refused for memory within a second of a large question's
+  end may be answered when it is asked again.** A question asked the
+  moment a large one ends can meet the mark of the reader's whole memory
+  (`--memory-full-mib`) for memory that the one before has freed and the
+  allocator has not yet handed on, and is refused (HTTP 507, kind
+  `memory`): 1 of 32 was, asked straight after a sort that had filled the
+  reader to its mark. The reader has that memory handed back before it
+  sends the refusal, in 0.1 to 0.7 s, so the same question asked again a
+  second later may be answered. The reader does not yet ask again itself,
+  nor say in the refusal when to
+  ([what a reader holds](docs/running.md#what-a-reader-holds)).
 - **What a log has committed, once it made no commit for more than
   thirty days.** A table keeps a log's entry for thirty days after the
   log's last commit, and the next commit of another log takes it out

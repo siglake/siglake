@@ -2746,6 +2746,13 @@ thread the four are as the five. The
 question asked after the minute was answered in all nine: the reader
 was under its mark each time, as a question that ends well mostly
 leaves it, since it is given up if it asks for more past the mark.
+A question that comes within a second of a large one's end may meet
+the mark all the same, for memory that the one before has freed and
+the allocator has not yet handed on: of 32 asked the moment the answer
+arrived of a sort that had filled the reader to its mark, 1 was given
+up (507). The reader has that memory handed back before it sends such
+a refusal, in 0.1 to 0.7 s, so the same question asked again a second
+later may be answered.
 A reader with no mark (`--memory-full-mib 0`) asks nothing of its
 allocator.
 
