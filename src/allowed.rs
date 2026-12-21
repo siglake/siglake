@@ -1,5 +1,6 @@
-//! Whom a program that answers over HTTP answers where it asks for no
-//! token: not a web page, unless it was told of the page.
+//! Whom a program that answers over HTTP answers: not what a web page's
+//! script sends it where it asks for no token, unless it was told of the
+//! page; and nothing under a name it does not know, where names are held.
 //!
 //! A program that listens on an address answers whoever reaches the
 //! address, and a page open in a browser on the same machine or inside the
@@ -8,10 +9,11 @@
 //! [`Allowed::judge`] holds a request to both before anything else of it
 //! is looked at:
 //!
-//! - The `Origin` a browser sends: with every request a page makes of
-//!   another site, and with every request of a page that is neither GET
-//!   nor HEAD, whatever it asks. A client that is no browser sends none. A
-//!   request that bears one not listed is refused.
+//! - The `Origin` a browser sends: with what a page's script asks of
+//!   another site so as to read the reply (`fetch`, `XMLHttpRequest`),
+//!   and with every request of a page that is neither GET nor HEAD,
+//!   whatever it asks. A client that is no browser sends none. A request
+//!   that bears one not listed is refused.
 //! - The name the request asks under (`Host`, and `:authority` where the
 //!   request is of HTTP/2). A page can point a name of its own at an
 //!   address inside the network and ask under it. To the browser that is
@@ -19,17 +21,33 @@
 //!   page's to read. The name is then the page's, and it is a name: an
 //!   address in figures is one a browser asks no name server about. Where
 //!   the program listens on loopback only, a request under a name that is
-//!   neither the machine's own nor listed is refused. Where it listens
-//!   wider it is asked under names nobody wrote here (a Service's in a
-//!   cluster, a container's), so the name is held only once names are
-//!   listed.
+//!   neither the machine's own nor listed is refused. The machine's own
+//!   is `localhost` and no name under it: not every browser answers
+//!   `x.localhost` itself, and one that asks a name server about it can
+//!   be pointed anywhere. Where the program listens wider it is asked
+//!   under names nobody wrote here (a Service's in a cluster, a
+//!   container's), so the name is held only once names are listed.
 //!
-//! A program that asks for a token holds a request to neither: a page has
-//! no token unless it was given one. What is listed still does one thing
-//! there, as everywhere: a page of a listed origin is told that it may
-//! read what it is answered ([`Allowed::said`]), and its asking whether it
-//! may ask is answered before a token is asked for, since a browser sends
-//! that asking without one.
+//! Neither shows what a page has the browser fetch by GET without
+//! reading it: an image, a script, a frame, a navigation, a `fetch` told
+//! `no-cors`. A browser sends no `Origin` with those. Under a name that
+//! is known such a request is answered: the page reads nothing of the
+//! reply, and the work of the answer is done all the same.
+//! `Sec-Fetch-Site`, by which a browser says what kind of request it
+//! makes, is not looked at here.
+//!
+//! A program that asks for a token refuses no request for its origin: a
+//! page has no token unless it was given one. Told of no name it holds
+//! none either, and told of nothing at all it is touched by nothing here
+//! ([`Allowed::holds_to_nothing`]). Once a name is listed it holds every
+//! request to the name it asks under, as a program without tokens does
+//! and before a token is looked at: what such a program says to anyone
+//! without a token is read under a pointed name like anything else. What
+//! is listed as an origin does one thing there, as everywhere: a page of
+//! a listed origin is told that it may read what it is answered
+//! ([`Allowed::said`]), and its asking whether it may ask is answered
+//! before a token is asked for, since a browser sends that asking without
+//! one.
 //!
 //! Nothing here knows a body or a program: a method, an address and
 //! headers come in, and a verdict or headers go out.
@@ -159,11 +177,14 @@ pub fn origin(written: &str) -> Result<String, String> {
 /// (`--allow`). With `://` in it, an origin ([`origin`]). Without, a name
 /// the program is asked under: the name alone, in any case, with no port
 /// (it is asked under the name at whatever port) and no path; with a dot
-/// before it, every name under it and not the name itself. An address in
-/// figures may be written as a name: a request under one is answered
-/// without it, so it names nothing new, and like any name it has the
-/// names of requests held where the program listens wider than loopback.
-/// `null` is neither: see [`origin`].
+/// before it, every name under it and not the name itself (`.localhost`
+/// is how the names under `localhost` are listed, none of which is known
+/// without). What was meant as an origin and written without its scheme
+/// is a name, and is held as one. An address in figures may be written
+/// as a name: a request under one is answered without it, so it names
+/// nothing new, and like any name it has the names of requests held
+/// where they were not: by a program that listens wider than loopback,
+/// and by one that asks for a token. `null` is neither: see [`origin`].
 pub fn listed(written: &str) -> Result<Listed, String> {
     let written = written.trim();
     if written.contains("://") {
@@ -210,7 +231,8 @@ pub fn listed_in(text: &str) -> Result<Vec<Listed>, String> {
 }
 
 /// What is allowed: `given` where the program was given any, and else what
-/// the environment lists ([`ALLOW_ENV`]).
+/// the environment lists ([`ALLOW_ENV`]). The two are not put together:
+/// given anything, the environment's list is left out whole.
 pub fn named(given: Vec<Listed>) -> anyhow::Result<Vec<Listed>> {
     given_or(given, std::env::var(ALLOW_ENV))
 }
@@ -225,11 +247,6 @@ fn given_or(given: Vec<Listed>, environment: Result<String, std::env::VarError>)
         Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
         Err(std::env::VarError::NotUnicode(_)) => Err(anyhow::anyhow!("what the environment's {ALLOW_ENV} allows cannot be read as text")),
     }
-}
-
-/// The origins among what is listed.
-pub fn origins(listed: &[Listed]) -> Vec<String> {
-    listed.iter().filter_map(|listed| if let Listed::Origin(origin) = listed { Some(origin.clone()) } else { None }).collect()
 }
 
 /// What an asker sent, as a refusal says it back: its first bytes, and
@@ -340,7 +357,7 @@ impl Refused {
     /// for a body of plain text or of JSON and no other.
     pub fn words(&self, program: &str) -> String {
         match self {
-            Refused::Origin(origin) => format!("the request bears an Origin ({origin}), as one a browser makes for a page does, and this {program} asks for no token and was told of no such origin where it was started (--allow)"),
+            Refused::Origin(origin) => format!("the request bears an Origin ({origin}), as one a browser makes for a page does, and this {program} was told of no such origin where it was started (--allow)"),
             Refused::Name(name) => format!("the request asks under a name ({name}) that is neither this machine's own (localhost, an address in figures) nor one this {program} was told of where it was started (--allow): a page in a browser can ask under a name it has pointed here"),
             Refused::Hosts(hosts) => format!("the request bears {hosts} Host headers, and this {program} holds a request to the one name it asks under (--allow)"),
         }
@@ -371,7 +388,7 @@ pub struct Allowed {
     /// before it.
     under: Vec<String>,
     /// Whether the program asks for a token: then no request is refused
-    /// here.
+    /// here for its origin, and none for its name until a name is listed.
     tokens: bool,
     /// Where the program listens ([`LOOPBACK`], [`WIDER`]): nothing until
     /// it says, and until then it is held as one on loopback is.
@@ -405,10 +422,10 @@ impl Allowed {
     }
 
     /// Whether nothing here touches a request or its reply: the program
-    /// asks for a token and was told of no origin. Its replies are then
-    /// what they would be without any of this.
+    /// asks for a token and was told of nothing, neither an origin nor a
+    /// name. Its replies are then what they would be without any of this.
     pub fn holds_to_nothing(&self) -> bool {
-        self.tokens && self.origins.is_empty()
+        self.tokens && self.origins.is_empty() && !self.names_listed()
     }
 
     fn lists(&self, origin: &HeaderValue) -> bool {
@@ -416,15 +433,21 @@ impl Allowed {
     }
 
     /// Whether a request under `name` is answered: the machine's own name
-    /// for itself, a name under it, or one that is listed.
+    /// for itself, which is `localhost` and no name under it, or one that
+    /// is listed.
     fn knows(&self, name: &str) -> bool {
-        name.eq_ignore_ascii_case("localhost") || under(name, ".localhost") || self.names.iter().any(|known| known.eq_ignore_ascii_case(name)) || self.under.iter().any(|over| under(name, over))
+        name.eq_ignore_ascii_case("localhost") || self.names.iter().any(|known| known.eq_ignore_ascii_case(name)) || self.under.iter().any(|over| under(name, over))
     }
 
-    /// Whether the name a request asks under is held to anything: on
-    /// loopback always, and wider once names are listed.
+    fn names_listed(&self) -> bool {
+        !self.names.is_empty() || !self.under.is_empty()
+    }
+
+    /// Whether the name a request asks under is held to anything: once
+    /// names are listed, always, with tokens as without; told of none, by
+    /// a program that asks for no token and listens on loopback only.
     fn names_held(&self) -> bool {
-        self.listens.load(Relaxed) != WIDER || !self.names.is_empty() || !self.under.is_empty()
+        self.names_listed() || (!self.tokens && self.listens.load(Relaxed) != WIDER)
     }
 
     /// Why a request is refused for what it asks under, if it is. Each
@@ -465,16 +488,16 @@ impl Allowed {
                 not_listed = Some(origin);
             }
         }
-        if !self.tokens {
-            if let (Some(origin), false) = (not_listed, origin_held_there) {
-                self.refused[0].fetch_add(1, Relaxed);
-                return Judged::Refused(Refused::Origin(shown(origin.as_bytes())));
-            }
-            if self.names_held() {
-                if let Some(refused) = self.refused_for_its_name(at, headers) {
-                    self.refused[1].fetch_add(1, Relaxed);
-                    return Judged::Refused(refused);
-                }
+        // A page has no token: where one is asked for, no origin is
+        // refused here.
+        if let (Some(origin), false, false) = (not_listed, self.tokens, origin_held_there) {
+            self.refused[0].fetch_add(1, Relaxed);
+            return Judged::Refused(Refused::Origin(shown(origin.as_bytes())));
+        }
+        if self.names_held() {
+            if let Some(refused) = self.refused_for_its_name(at, headers) {
+                self.refused[1].fetch_add(1, Relaxed);
+                return Judged::Refused(refused);
             }
         }
         match page.filter(|_| not_listed.is_none()) {
@@ -485,13 +508,24 @@ impl Allowed {
         }
     }
 
+    /// Why a request is refused for its origin where the origin of every
+    /// request is held, whether or not the program asks for a token, as
+    /// the address of the Model Context Protocol has it: the first
+    /// `Origin` it bears that is not listed. Whoever asks this counts the
+    /// refusal; nothing is counted here.
+    pub fn refused_for_its_origin(&self, headers: &HeaderMap) -> Option<Refused> {
+        headers.get_all(ORIGIN).iter().find(|origin| !self.lists(origin)).map(|origin| Refused::Origin(shown(origin.as_bytes())))
+    }
+
     /// What a reply says besides, to a request that was [`Judged::Answered`]
     /// with `page` or refused (`None`). Where origins are listed every
     /// reply says that it may differ by the request's origin, for whatever
     /// keeps replies; one to a page of a listed origin says that the page
     /// may read it, and which of its headers. No reply says that a request
     /// may bear what the browser keeps for the program's address (cookies,
-    /// a password), and none says that any origin may read.
+    /// a password), and none says that any origin may read. The origin a
+    /// reply names is the request's own `Origin`, byte for byte as it
+    /// came, which is a listed one in whatever case the browser wrote it.
     pub fn said(&self, page: Option<&HeaderValue>, reply: &mut HeaderMap) {
         if self.origins.is_empty() {
             return;
@@ -505,30 +539,36 @@ impl Allowed {
 
     /// The lines of `/metrics` that count what was refused here, each
     /// name begun with `program`'s. A program that asks for a token
-    /// refuses nothing here and has no such lines.
+    /// refuses no origin here and has no line for origins; it has the
+    /// line for names once a name is listed, and until then neither.
     pub fn counted(&self, program: &str) -> String {
-        if self.tokens {
-            return String::new();
+        let names = format!("{program}_requests_refused{{why=\"name\"}} {}\n", self.refused[1].load(Relaxed));
+        match (self.tokens, self.names_listed()) {
+            (true, false) => String::new(),
+            (true, true) => names,
+            (false, _) => format!("{program}_requests_refused{{why=\"origin\"}} {}\n{names}", self.refused[0].load(Relaxed)),
         }
-        format!("{program}_requests_refused{{why=\"origin\"}} {}\n{program}_requests_refused{{why=\"name\"}} {}\n", self.refused[0].load(Relaxed), self.refused[1].load(Relaxed))
     }
 
     /// What the program says once it listens ([`Allowed::listens_on`]), a
-    /// line each: what it was told is allowed, and what is open where it
-    /// asks for no token, listens wider than loopback and holds no name.
+    /// line each: what it was told is allowed, each thing said as what it
+    /// was taken for, an origin or a name; and what is open where it asks
+    /// for no token, listens wider than loopback and holds no name.
     /// `by_get`: what of the program a GET reads, in words.
-    pub fn said_at_start(&self, by_get: &str) -> Vec<String> {
+    /// `without_a_token`: what of that it says to anyone where it asks for
+    /// a token, which tokens therefore do not close.
+    pub fn said_at_start(&self, by_get: &str, without_a_token: &str) -> Vec<String> {
         let (mut said, program) = (Vec::new(), self.program);
         if !self.origins.is_empty() {
-            said.push(format!("a page of {} is answered, and may read what it is answered (--allow)", self.origins.join(", ")));
+            let reads = if self.tokens { "may read what it is answered, and is asked for a token as anyone is" } else { "is answered, and may read what it is answered" };
+            said.push(format!("origins listed (--allow): {}. A page of one {reads}", self.origins.join(", ")));
         }
         let names: Vec<&str> = self.names.iter().chain(&self.under).map(String::as_str).collect();
-        match (self.tokens, names.is_empty()) {
-            (true, true) => {}
-            (true, false) => said.push(format!("the names listed (--allow) are held to nothing: this {program} asks for a token, and whoever bears one is answered under any name")),
-            (false, false) => said.push(format!("a request is answered under {}, under localhost or an address in figures, and under no other name (--allow)", names.join(", "))),
-            (false, true) if self.listens.load(Relaxed) == WIDER => said.push(format!("no token is asked for and this {program} listens beyond its own machine: a page in a browser inside that network can read by GET {by_get}, under a name it has pointed at this address. Listing the names the {program} is asked under closes that (--allow), and so do tokens (--tokens)")),
-            (false, true) => {}
+        if !names.is_empty() {
+            let tokens = if self.tokens { ", with a token or without" } else { "" };
+            said.push(format!("names listed (--allow): {}. A request is answered under these (under every name beneath one written with a dot before it), under localhost or under an address in figures, and under no other name{tokens}", names.join(", ")));
+        } else if !self.tokens && self.listens.load(Relaxed) == WIDER {
+            said.push(format!("no token is asked for and this {program} listens beyond its own machine: a page in a browser inside that network can read by GET {by_get}, under a name it has pointed at this address. Listing the names the {program} is asked under closes that (--allow). Tokens (--tokens) close it but for {without_a_token}, which listing the names closes there as well"));
         }
         said
     }
@@ -538,7 +578,10 @@ impl Allowed {
 /// whether it may ask: that it may, by which methods, with which of the
 /// headers it asked to send (all of them, where its asking is one line of
 /// header names within [`HEADERS_AT_MOST`], and else none), and for how
-/// long the browser may keep this.
+/// long the browser may keep this. Two things of the request are said
+/// back in it as they came: its `Origin`, which is a listed one, and that
+/// line, which holds the characters header names are made of, commas and
+/// spaces, and nothing else.
 fn may_ask(page: &HeaderValue, headers: &HeaderMap) -> HeaderMap {
     let mut said = HeaderMap::new();
     said.insert(ACCESS_CONTROL_ALLOW_ORIGIN, page.clone());
@@ -596,6 +639,9 @@ mod tests {
         assert_eq!(listed("Reader.Internal."), Ok(Listed::Name("reader.internal".to_string())));
         assert_eq!(listed(".svc.cluster.local"), Ok(Listed::Under(".svc.cluster.local".to_string())));
         assert_eq!(listed("my_reader"), Ok(Listed::Name("my_reader".to_string())));
+        assert_eq!(listed(".LocalHost"), Ok(Listed::Under(".localhost".to_string())));
+        // What was meant as an origin and written without its scheme is a name, and is held as one.
+        assert_eq!(listed("grafana.example.com"), Ok(Listed::Name("grafana.example.com".to_string())));
         // An address in figures is a name like another.
         for address in ["10.0.0.5", "::1", "[::1]", "localhost"] {
             assert_eq!(listed(address), Ok(Listed::Name(address.to_string())), "{address}");
@@ -623,7 +669,56 @@ mod tests {
         assert_eq!(listed_in("https://app.example.com, reader.internal  .internal,"), Ok(vec![Listed::Origin("https://app.example.com".to_string()), Listed::Name("reader.internal".to_string()), Listed::Under(".internal".to_string())]));
         assert_eq!(listed_in(" "), Ok(Vec::new()));
         assert!(listed_in("reader.internal,null").unwrap_err().contains("cannot be listed"));
-        assert_eq!(origins(&listed_in("https://a.example reader https://b.example:8443").unwrap()), ["https://a.example", "https://b.example:8443"]);
+    }
+
+    #[test]
+    fn an_origin_no_browser_could_send_is_refused_where_it_is_written() {
+        for (written, is) in [
+            ("https://app.example.com", "https://app.example.com"),
+            (" https://App.Example.com/ ", "https://App.Example.com"),
+            ("http://localhost:7280", "http://localhost:7280"),
+            ("vscode-webview://0a1b", "vscode-webview://0a1b"),
+            // A port that is not the scheme's own is the origin's, as the number it is.
+            ("https://app.example.com:8443", "https://app.example.com:8443"),
+            ("https://app.example.com:08443/", "https://app.example.com:8443"),
+            ("http://app.example.com:443", "http://app.example.com:443"),
+            ("http://[::1]:7280", "http://[::1]:7280"),
+            ("http://[::1]", "http://[::1]"),
+            // The scheme's own, which a browser leaves out, is left out.
+            ("https://app.example.com:443", "https://app.example.com"),
+            ("HTTP://localhost:80/", "HTTP://localhost"),
+            ("https://[2001:db8::1]:443", "https://[2001:db8::1]"),
+            ("other://host:443", "other://host:443"),
+        ] {
+            assert_eq!(origin(written).as_deref(), Ok(is), "{written}");
+        }
+        for (written, why) in [
+            ("app.example.com", "no scheme"),
+            ("", "no scheme"),
+            ("null", "no scheme"),
+            ("*", "no scheme"),
+            ("://app.example.com", "scheme is none"),
+            ("https://", "no host"),
+            ("https://app.example.com/mcp", "a path"),
+            ("https://app.example.com/?page=1", "a path"),
+            ("https://app.example.com?page=1", "more than an address"),
+            ("https://app.example.com#top", "more than an address"),
+            ("https://someone@app.example.com", "names a user"),
+            ("https://app example.com", "a character no origin has"),
+            ("https://:8443", "no host"),
+            ("https://[]:8443", "no host"),
+            ("https://app.example.com:", "no port after it"),
+            ("https://app.example.com:https", "no number a port has"),
+            ("https://app.example.com:+443", "no number a port has"),
+            ("https://app.example.com:99999", "no number a port has"),
+            ("https://app.example.com:0", "no number a port has"),
+            ("https://app.example.com:443:443", "no number a port has"),
+            ("https://[::1", "does not end it"),
+            ("https://[::1]7280", "more after its host than a port"),
+        ] {
+            let refused = origin(written).unwrap_err();
+            assert!(refused.contains(why) && refused.contains("https://app.example.com"), "{written}: {refused}");
+        }
     }
 
     #[test]
@@ -631,7 +726,9 @@ mod tests {
         use std::env::VarError;
         let says = |text: &str| Ok::<String, VarError>(text.to_string());
         let given = vec![Listed::Name("reader.internal".to_string())];
+        // Given anything, the environment's list is left out whole, what it lists that could not be listed with it.
         assert_eq!(given_or(given.clone(), says("https://app.example.com")).unwrap(), given);
+        assert_eq!(given_or(given.clone(), says("null")).unwrap(), given);
         assert_eq!(given_or(Vec::new(), says("https://app.example.com/, .Internal")).unwrap(), vec![Listed::Origin("https://app.example.com".to_string()), Listed::Under(".internal".to_string())]);
         assert!(given_or(Vec::new(), says("")).unwrap().is_empty());
         assert!(given_or(Vec::new(), Err(VarError::NotPresent)).unwrap().is_empty());
@@ -663,6 +760,10 @@ mod tests {
             ("2130706433", Under::Address),
             ("0x7f.1", Under::Address),
             ("evil.example.123", Under::Address),
+            // A last part in sixteens is a number as one in digits is, in either case of its letters.
+            ("evil.example.0x7f:7280", Under::Address),
+            ("0X7F000001", Under::Address),
+            ("reader.0xAb.", Under::Address),
             ("", Under::Nothing),
             ("  ", Under::Nothing),
             (":7280", Under::Nothing),
@@ -680,6 +781,13 @@ mod tests {
         // A number's look in the middle of a name makes no address of it.
         assert_eq!(asked_under(b"127.0.0.1.evil.example"), Under::Name("127.0.0.1.evil.example"));
         assert_eq!(asked_under(b"0x7f.evil"), Under::Name("0x7f.evil"));
+        // Nor is a last part that only begins as one in sixteens does.
+        assert_eq!(asked_under(b"evil.0xzz"), Under::Name("evil.0xzz"));
+        assert_eq!(asked_under(b"evil.x7f"), Under::Name("evil.x7f"));
+        // A host that ends in two dots has a last part with nothing in it, which is no number: it is a name, and no address.
+        assert_eq!(asked_under(b"evil.example..:7280"), Under::Name("evil.example."));
+        assert_eq!(asked_under(b"127.0.0.1.."), Under::Name("127.0.0.1."));
+        assert_eq!(asked_under(b"localhost.."), Under::Name("localhost."));
     }
 
     #[test]
@@ -693,13 +801,40 @@ mod tests {
         }
         // With no Host at all, as a request of HTTP/1.0 is.
         assert!(answered(&judged(&everywhere, "GET", "/stats", &[])));
-        // On loopback, under what the machine calls itself: an address in figures, localhost in any case, a name under it.
+        // On loopback, under what the machine calls itself: an address in figures, and localhost in any case.
         let loopback = open(&[], LOOPBACK_ONLY);
-        for host in ["127.0.0.1:7280", "127.0.0.1", "127.8.9.10:7280", "[::1]:7280", "localhost:7280", "LOCALHOST", "localhost.", "Localhost.:7280", "reader.localhost:7280", "a.b.LOCALHOST.", "10.0.0.5:7280", "127.1:7280", ""] {
+        for host in ["127.0.0.1:7280", "127.0.0.1", "127.8.9.10:7280", "[::1]:7280", "localhost:7280", "LOCALHOST", "localhost.", "Localhost.:7280", "10.0.0.5:7280", "127.1:7280", "0x7f.1:7280", ""] {
             assert!(answered(&judged(&loopback, "POST", "/api/v1/sql", &[("host", host)])), "{host:?}");
         }
         assert!(answered(&judged(&loopback, "GET", "/stats", &[])));
         assert_eq!(loopback.counted("siglake_query"), "siglake_query_requests_refused{why=\"origin\"} 0\nsiglake_query_requests_refused{why=\"name\"} 0\n");
+    }
+
+    #[test]
+    fn only_localhost_itself_is_the_machines_own_name_and_a_name_under_it_is_listed_like_any_other() {
+        // Not every browser answers a name under localhost itself, and what asks a name server about one can be pointed anywhere.
+        let loopback = open(&[], LOOPBACK_ONLY);
+        for host in ["reader.localhost:7280", "a.b.LOCALHOST.", "x.localhost", "localhost.localhost", "localhost..", "evil.example.."] {
+            assert!(matches!(judged(&loopback, "GET", "/stats", &[("host", host)]), Judged::Refused(Refused::Name(_))), "{host}");
+        }
+        assert_eq!(judged(&loopback, "GET", "/stats", &[("host", "Reader.LocalHost.:7280")]), Judged::Refused(Refused::Name("Reader.LocalHost".to_string())));
+        for host in ["localhost", "LOCALHOST:7280", "localhost."] {
+            assert!(answered(&judged(&loopback, "GET", "/stats", &[("host", host)])), "{host}");
+        }
+        // Listed with its dot, every name under it is known, on loopback and wider; and no name that only ends alike.
+        for bound in [LOOPBACK_ONLY, EVERYWHERE] {
+            let under_it = open(&[".localhost"], bound);
+            for host in ["reader.localhost:7280", "a.b.LOCALHOST.", "localhost", "127.0.0.1:7280"] {
+                assert!(answered(&judged(&under_it, "GET", "/stats", &[("host", host)])), "{bound}: {host}");
+            }
+            for host in ["evil.example", "evillocalhost", "localhost.evil.example"] {
+                assert!(matches!(judged(&under_it, "GET", "/stats", &[("host", host)]), Judged::Refused(Refused::Name(_))), "{bound}: {host}");
+            }
+        }
+        // Listed alone, one name under it is known and no other.
+        let one = open(&["reader.localhost"], LOOPBACK_ONLY);
+        assert!(answered(&judged(&one, "GET", "/stats", &[("host", "reader.localhost:7280")])));
+        assert!(matches!(judged(&one, "GET", "/stats", &[("host", "other.localhost")]), Judged::Refused(Refused::Name(_))));
     }
 
     #[test]
@@ -910,18 +1045,15 @@ mod tests {
     }
 
     #[test]
-    fn a_program_that_asks_for_a_token_refuses_nothing_here() {
+    fn a_program_that_asks_for_a_token_refuses_no_origin_and_told_of_no_name_holds_none() {
         // Told nothing: nothing here touches a request or its reply.
         let told_nothing = told(&[], true, LOOPBACK_ONLY);
         assert!(told_nothing.holds_to_nothing());
-        assert_eq!(told_nothing.counted("siglake_query"), "");
-        // Told of names only: no reply is touched either, and no name is held.
-        let names = told(&["reader.internal"], true, EVERYWHERE);
-        assert!(names.holds_to_nothing());
-        // Told of an origin: its page is told that it may read, and may ask whether it may ask; no other origin and no name is refused, since the token is asked of each.
-        let page = told(&["https://app.example.com", "reader.internal"], true, LOOPBACK_ONLY);
+        // Told of an origin and of no name: its page is told that it may read, and may ask whether it may ask; no other origin is refused, since the
+        // token is asked of each, and no name is held, on loopback either.
+        let page = told(&["https://app.example.com"], true, LOOPBACK_ONLY);
         assert!(!page.holds_to_nothing());
-        for allowed in [&told_nothing, &names, &page] {
+        for allowed in [&told_nothing, &page] {
             for (method, at) in [("GET", "/stats"), ("POST", "/api/v1/sql"), ("OPTIONS", "/api/v1/sql")] {
                 for headers in [&[("host", "evil.example:7280")][..], &[("origin", "https://evil.example")], &[("origin", "null"), ("host", "evil.example")], &[("host", "a"), ("host", "b")], &[("origin", "https://evil.example"), ("access-control-request-method", "POST")], &[("origin", "https://app.example.com"), ("origin", "https://evil.example")]] {
                     assert_eq!(judged(allowed, method, at, headers), Judged::Answered(None), "{method} {at} {headers:?}");
@@ -936,8 +1068,65 @@ mod tests {
         assert_eq!(judged(&told_nothing, "POST", "/api/v1/sql", &[("origin", "https://app.example.com")]), Judged::Answered(None));
         let mut reply = HeaderMap::new();
         told_nothing.said(None, &mut reply);
-        names.said(None, &mut reply);
         assert!(reply.is_empty(), "{reply:?}");
+    }
+
+    #[test]
+    fn a_program_that_asks_for_a_token_holds_a_listed_name_as_one_without_does() {
+        for bound in [LOOPBACK_ONLY, EVERYWHERE] {
+            let names = told(&["reader.internal"], true, bound);
+            assert!(!names.holds_to_nothing());
+            // At every address, those that ask for no token among them, and whatever token a request bears: the name is held before a token is looked at.
+            for (method, at) in [("GET", "/readyz"), ("GET", "/metrics"), ("GET", "/api/v1/version"), ("GET", "/stats"), ("POST", "/api/v1/sql")] {
+                assert_eq!(judged(&names, method, at, &[("host", "evil.example:7280"), ("authorization", "Bearer all of it")]), Judged::Refused(Refused::Name("evil.example".to_string())), "{bound}: {method} {at}");
+                for host in ["reader.internal:7280", "READER.internal.", "localhost", "10.0.0.5:7280", "[::1]:7280", ""] {
+                    assert!(answered(&judged(&names, method, at, &[("host", host)])), "{bound}: {method} {at} under {host:?}");
+                }
+            }
+            assert_eq!(judged(&names, "GET", "/readyz", &[("host", "a"), ("host", "b")]), Judged::Refused(Refused::Hosts(2)), "{bound}");
+            // No origin is refused there, as nowhere with tokens: under a known name the request goes on, to be asked for its token.
+            assert_eq!(judged(&names, "POST", "/api/v1/sql", &[("host", "reader.internal"), ("origin", "https://evil.example")]), Judged::Answered(None), "{bound}");
+            assert!(matches!(judged(&names, "POST", "/api/v1/sql", &[("host", "evil.example"), ("origin", "https://evil.example")]), Judged::Refused(Refused::Name(_))), "{bound}");
+            // What was refused for its name is counted, and there is no line for origins, of which none is refused.
+            assert_eq!(names.counted("siglake_query"), "siglake_query_requests_refused{why=\"name\"} 7\n", "{bound}");
+            // No reply is touched where no origin is listed.
+            let mut reply = HeaderMap::new();
+            names.said(None, &mut reply);
+            assert!(reply.is_empty(), "{bound}: {reply:?}");
+        }
+        // Every name under a listed one, and a listed origin's page is held to the name it asks under like any asker.
+        let both = told(&[".internal", "https://app.example.com"], true, EVERYWHERE);
+        assert!(matches!(judged(&both, "GET", "/stats", &[("host", "evil.example"), ("origin", "https://app.example.com")]), Judged::Refused(Refused::Name(_))));
+        assert_eq!(judged(&both, "GET", "/stats", &[("host", "a.internal"), ("origin", "https://app.example.com")]), Judged::Answered(Some(HeaderValue::from_static("https://app.example.com"))));
+        assert_eq!(both.counted("siglake_query"), "siglake_query_requests_refused{why=\"name\"} 1\n");
+    }
+
+    #[test]
+    fn where_the_origin_of_every_request_is_held_the_first_that_is_not_listed_is_what_is_refused() {
+        // As the protocol's address asks it, of a program with tokens as of one without.
+        for tokens in [false, true] {
+            let allowed = told(&["https://app.example.com"], tokens, LOOPBACK_ONLY);
+            let of = |origins: &[&str]| {
+                let mut sent = HeaderMap::new();
+                for origin in origins {
+                    sent.append(ORIGIN, HeaderValue::from_str(origin).unwrap());
+                }
+                allowed.refused_for_its_origin(&sent)
+            };
+            assert_eq!(of(&[]), None, "{tokens}");
+            assert_eq!(of(&["https://app.example.com"]), None, "{tokens}");
+            assert_eq!(of(&["HTTPS://APP.example.com", "https://app.example.com"]), None, "{tokens}");
+            assert_eq!(of(&["https://evil.example"]), Some(Refused::Origin("https://evil.example".to_string())), "{tokens}");
+            assert_eq!(of(&["https://app.example.com", "null", "https://evil.example"]), Some(Refused::Origin("null".to_string())), "{tokens}");
+            assert_eq!(of(&[""]), Some(Refused::Origin(String::new())), "{tokens}");
+            // Nothing is counted here: whoever asks counts what it refuses.
+            assert!(!allowed.counted("siglake_query").contains("why=\"origin\"} 3"), "{tokens}");
+        }
+        // Told of none, every origin is one that is not listed.
+        let told_nothing = told(&[], true, EVERYWHERE);
+        let mut sent = HeaderMap::new();
+        sent.append(ORIGIN, HeaderValue::from_static("http://localhost:7280"));
+        assert_eq!(told_nothing.refused_for_its_origin(&sent), Some(Refused::Origin("http://localhost:7280".to_string())));
     }
 
     #[test]
@@ -962,6 +1151,8 @@ mod tests {
     fn a_refusal_says_what_was_refused_and_the_flag_and_no_more_of_it_than_is_fit() {
         let origin = Refused::Origin("https://evil.example".to_string()).words("reader");
         assert!(origin.contains("(https://evil.example)") && origin.contains("--allow") && origin.contains("this reader"), "{origin}");
+        // The words are true of a program that asks for a token as of one that asks for none: the protocol's address says them of both.
+        assert!(!origin.contains("token"), "{origin}");
         let name = Refused::Name("evil.example".to_string()).words("server");
         assert!(name.contains("(evil.example)") && name.contains("--allow") && name.contains("this server"), "{name}");
         let hosts = Refused::Hosts(2).words("reader");
@@ -981,30 +1172,30 @@ mod tests {
     }
 
     #[test]
-    fn a_program_says_at_start_what_it_was_told_and_what_is_open() {
-        let by_get = "what it says of itself";
-        // No token, wider than loopback, no name listed: what a page can read is said, and what closes it.
+    fn a_program_says_at_start_what_it_was_told_as_what_it_took_it_for_and_what_is_open() {
+        let (by_get, without) = ("what it says of itself", "what it says to anyone");
+        // No token, wider than loopback, no name listed: what a page can read is said, what closes it, and what tokens leave open.
         let (nothing, an_origin): (&[&str], &[&str]) = (&[], &["https://app.example.com"]);
         for listed in [nothing, an_origin] {
-            let said = open(listed, EVERYWHERE).said_at_start(by_get);
+            let said = open(listed, EVERYWHERE).said_at_start(by_get, without);
             let open_line = said.last().unwrap();
-            assert!(open_line.contains("no token is asked for") && open_line.contains("can read by GET what it says of itself") && open_line.contains("--allow") && open_line.contains("--tokens"), "{said:?}");
+            assert!(open_line.contains("no token is asked for") && open_line.contains("can read by GET what it says of itself") && open_line.contains("--allow") && open_line.contains("--tokens") && open_line.contains("but for what it says to anyone"), "{said:?}");
             assert_eq!(said.len(), 1 + listed.len());
         }
         // On loopback, with a name listed, or with tokens, nothing is open that way and no such line is said.
         for allowed in [open(&[], LOOPBACK_ONLY), open(&[], "[::1]:7280"), open(&["reader.internal"], EVERYWHERE), open(&[".internal"], EVERYWHERE), told(&[], true, EVERYWHERE), told(&["reader.internal"], true, EVERYWHERE), Allowed::of("reader", [], false)] {
-            let said = allowed.said_at_start(by_get);
+            let said = allowed.said_at_start(by_get, without);
             assert!(!said.iter().any(|said| said.contains("no token is asked for")), "{said:?}");
         }
-        assert!(open(&[], LOOPBACK_ONLY).said_at_start(by_get).is_empty());
-        assert!(told(&[], true, EVERYWHERE).said_at_start(by_get).is_empty());
-        // What it was told is said back.
-        let said = open(&["https://app.example.com", "http://localhost:3000", "reader.internal", ".internal"], EVERYWHERE).said_at_start(by_get);
+        assert!(open(&[], LOOPBACK_ONLY).said_at_start(by_get, without).is_empty());
+        assert!(told(&[], true, EVERYWHERE).said_at_start(by_get, without).is_empty());
+        // What it was told is said back as what it was taken for: with a scheme an origin, and without one a name, whatever was meant.
+        let said = open(&["https://app.example.com", "http://localhost:3000", "reader.internal", ".internal", "grafana.example.com"], EVERYWHERE).said_at_start(by_get, without);
         assert_eq!(said.len(), 2);
-        assert!(said[0].contains("a page of https://app.example.com, http://localhost:3000 is answered"), "{said:?}");
-        assert!(said[1].contains("answered under reader.internal, .internal,") && said[1].contains("no other name"), "{said:?}");
-        // A name listed where a token is asked for is held to nothing, and that is said.
-        let said = told(&["reader.internal"], true, EVERYWHERE).said_at_start(by_get);
-        assert!(said.len() == 1 && said[0].contains("held to nothing"), "{said:?}");
+        assert!(said[0].starts_with("origins listed (--allow): https://app.example.com, http://localhost:3000. ") && said[0].contains("is answered, and may read"), "{said:?}");
+        assert!(said[1].starts_with("names listed (--allow): reader.internal, grafana.example.com, .internal. ") && said[1].contains("under no other name"), "{said:?}");
+        // A name listed where a token is asked for is held all the same, and that is said; a listed origin's page is asked for its token.
+        let said = told(&["reader.internal", "https://app.example.com"], true, EVERYWHERE).said_at_start(by_get, without);
+        assert!(said.len() == 2 && said[0].contains("is asked for a token") && said[1].starts_with("names listed (--allow): reader.internal. ") && said[1].ends_with("under no other name, with a token or without"), "{said:?}");
     }
 }

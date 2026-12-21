@@ -381,22 +381,31 @@ enum Command {
         /// question is answered.
         #[arg(long)]
         tokens: Option<std::path::PathBuf>,
-        /// An origin whose pages may ask the reader and read what they are
-        /// answered (`https://app.example.com`, as a browser names it), or
-        /// a name the reader may be asked under (`reader.internal`, or
-        /// `.internal` for every name under it; the name alone, without
-        /// a port); may be given more than once. Default: what the
-        /// environment's SIGLAKE_ALLOW lists, with commas between. A
-        /// reader without tokens refuses (403) what a web page sends it,
-        /// unless it is told otherwise here: a request that bears an
-        /// Origin not listed, at every address and by every method; and,
-        /// where it listens on loopback only or once any name is listed,
-        /// a request under a name that is neither `localhost`, a name
-        /// under it, an address in figures nor listed. A client that is
-        /// no browser bears no Origin, and is refused for none. A reader
-        /// with tokens refuses nothing for either, since a page has no
-        /// token: there this has a page of a listed origin told that it
-        /// may read its answers, and no more.
+        /// What the reader holds requests to: an origin whose pages may
+        /// ask it and read what they are answered
+        /// (`https://app.example.com`, as a browser names it, with its
+        /// scheme), or a name the reader may be asked under
+        /// (`reader.internal`, or `.internal` for every name under it; the
+        /// name alone, without a port); may be given more than once.
+        /// Default: what the environment's SIGLAKE_ALLOW lists, with
+        /// commas between, which is left out whole where this is given.
+        /// What is written without a scheme is a name, whatever was
+        /// meant, and once any name is listed a request under a name that
+        /// is not listed is refused: the reader says when it starts what
+        /// it took as origins and what as names. A reader without tokens
+        /// refuses (403) a request that bears an Origin not listed, at
+        /// every address and by every method; and, where it listens on
+        /// loopback only or once any name is listed, a request under a
+        /// name that is neither `localhost`, an address in figures nor
+        /// listed (`.localhost` lists the names under `localhost`). A
+        /// client that is no browser bears no Origin, and is refused for
+        /// none. Neither does what a page has a browser fetch by GET
+        /// without reading it (an image, a frame): under a known name
+        /// that is answered, unread. A reader with tokens refuses no
+        /// Origin but at `/mcp`, since a page has no token; it holds a
+        /// request to its name once a name is listed, at every address,
+        /// those that ask for no token among them; and a page of a listed
+        /// origin is told that it may read its answers.
         #[arg(long, value_name = "ORIGIN|NAME", value_parser = siglake::allowed::listed)]
         allow: Vec<siglake::allowed::Listed>,
         /// Do not read the program into memory before listening. A process
@@ -466,17 +475,6 @@ enum Command {
         /// addresses with that token.
         #[arg(long)]
         no_mcp: bool,
-        /// The same as `--allow` with an origin, and kept from before
-        /// that flag was: an origin whose pages may ask, at `/mcp` and at
-        /// every other address, as a browser names it
-        /// (`https://app.example.com`: a scheme, a host, a port where the
-        /// scheme has not its own, and no path; the scheme's own port,
-        /// where it is written, is left out); may be given more than
-        /// once. At `/mcp` a request that names an origin given by
-        /// neither flag is refused (403), with tokens or without. One
-        /// that names none is answered: an agent's client names none.
-        #[arg(long, value_name = "ORIGIN", value_parser = siglake_query::server::mcp::origin)]
-        mcp_origin: Vec<String>,
         /// The most rows a call at `/mcp` may ask for in its answer. Told
         /// nothing, a call is answered 100.
         #[arg(long, default_value_t = 10_000)]
@@ -640,7 +638,7 @@ fn main() -> Result<()> {
         }
     }
     match cli.command {
-        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions, no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes, limits: held_to, allow } => {
+        Command::Serve { common, follow_ms, listen, tokens, no_program_read, no_descriptor_room: _, no_random_seed, ready_unread, store_check, max_question_bytes, max_seconds, max_rows, max_questions, no_mcp, mcp_max_rows, mcp_max_bytes, limits: held_to, allow } => {
             let mut limits = siglake_query::server::Limits {
                 question_bytes: max_question_bytes,
                 time: (max_seconds > 0.0).then(|| std::time::Duration::from_secs_f64(max_seconds)),
@@ -649,7 +647,7 @@ fn main() -> Result<()> {
                 taken: siglake_query::server::TAKEN,
             };
             let tokens = siglake::tokens::Tokens::named(tokens.as_deref())?;
-            let allowed = allowed(siglake::allowed::named(allow)?, mcp_origin);
+            let allowed = siglake::allowed::named(allow)?;
             let held_to = siglake_query::server::limits_taken(held_to.as_deref(), std::env::var_os(siglake::limits::LIMITS_ENV).filter(|named| !named.is_empty()).map(std::path::PathBuf::from))?;
             if !no_program_read {
                 let (bytes, took) = siglake_query::program::read();
@@ -693,7 +691,7 @@ fn main() -> Result<()> {
                     engine.follow(std::time::Duration::from_millis(follow_ms));
                 }
                 let endpoint = siglake_query::server::Endpoint::held_to(engine.clone(), tokens, ready_unread, limits, held_to);
-                endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, siglake::allowed::origins(&allowed), mcp_max_rows, mcp_max_bytes, limits.time));
+                endpoint.mcp.told(siglake_query::server::mcp::Settings::of(!no_mcp, mcp_max_rows, mcp_max_bytes, limits.time));
                 endpoint.allows(allowed);
                 siglake_query::server::serve(endpoint, listen).await
             });
@@ -781,76 +779,65 @@ fn main() -> Result<()> {
     }
 }
 
-/// What a reader is told is allowed: what `--allow` gave, or the
-/// environment in its place, and each origin `--mcp-origin` gave, which
-/// is the same as `--allow` with it.
-fn allowed(allow: Vec<siglake::allowed::Listed>, mcp_origin: Vec<String>) -> Vec<siglake::allowed::Listed> {
-    allow.into_iter().chain(mcp_origin.into_iter().map(siglake::allowed::Listed::Origin)).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// What `serve` was told of the Model Context Protocol: whether not to
-    /// answer it, the origins, and the most rows and bytes of a call.
-    fn told(flags: &[&str]) -> Result<(bool, Vec<String>, u64, u64), String> {
+    /// answer it, and the most rows and bytes of a call.
+    fn told(flags: &[&str]) -> Result<(bool, u64, u64), String> {
         let cli = Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?;
         match cli.command {
-            Command::Serve { no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes, .. } => Ok((no_mcp, mcp_origin, mcp_max_rows, mcp_max_bytes)),
+            Command::Serve { no_mcp, mcp_max_rows, mcp_max_bytes, .. } => Ok((no_mcp, mcp_max_rows, mcp_max_bytes)),
             _ => Err("not the command that serves".to_string()),
         }
     }
 
     #[test]
-    fn serve_is_told_of_the_model_context_protocol_in_four_flags() {
-        // Told nothing: answered, to no page, and a call given 10,000 rows and 1 MiB of them at the most.
-        assert_eq!(told(&[]), Ok((false, Vec::new(), 10_000, 1 << 20)));
-        let all = told(&["--no-mcp", "--mcp-origin", "https://app.example.com:443", "--mcp-origin", " http://localhost:7280/ ", "--mcp-max-rows", "5", "--mcp-max-bytes", "4096"]);
-        assert_eq!(all, Ok((true, vec!["https://app.example.com".to_string(), "http://localhost:7280".to_string()], 5, 4096)));
-        assert_eq!(told(&["--mcp-max-rows", "0"]).map(|told| told.2), Ok(0));
-        // What no browser could send as an origin is refused where it is written, with why; and a call's bytes are one or more.
-        // (The first origin above was written with the port that is its scheme's own, and is the origin without it.)
-        for (flags, why) in [(["--mcp-origin", "app.example.com"], "no scheme"), (["--mcp-origin", "https://app.example.com/mcp"], "a path"), (["--mcp-origin", "https://:8443"], "no host"), (["--mcp-origin", "https://app.example.com:https"], "no number a port has"), (["--mcp-max-bytes", "0"], "'0'"), (["--mcp-max-rows", "many"], "'many'")] {
+    fn serve_is_told_of_the_model_context_protocol_in_three_flags() {
+        // Told nothing: answered, and a call given 10,000 rows and 1 MiB of them at the most.
+        assert_eq!(told(&[]), Ok((false, 10_000, 1 << 20)));
+        let all = told(&["--no-mcp", "--mcp-max-rows", "5", "--mcp-max-bytes", "4096"]);
+        assert_eq!(all, Ok((true, 5, 4096)));
+        assert_eq!(told(&["--mcp-max-rows", "0"]).map(|told| told.1), Ok(0));
+        // A call's bytes are one or more, and its rows a number.
+        for (flags, why) in [(["--mcp-max-bytes", "0"], "'0'"), (["--mcp-max-rows", "many"], "'many'")] {
             let refused = told(&flags).unwrap_err();
             assert!(refused.contains(why) && refused.contains(flags[0]), "{flags:?}: {refused}");
         }
+        // There is no flag that lists an origin for the protocol alone: `--allow` lists it, for every address.
+        let refused = told(&["--mcp-origin", "https://app.example.com"]).unwrap_err();
+        assert!(refused.contains("--mcp-origin"), "{refused}");
         // What they come to is what the protocol is answered with.
-        let (no_mcp, origins, most_rows, most_bytes) = all.unwrap();
-        let settings = siglake_query::server::mcp::Settings::of(!no_mcp, origins, most_rows, most_bytes, Some(std::time::Duration::from_secs(20)));
+        let (no_mcp, most_rows, most_bytes) = all.unwrap();
+        let settings = siglake_query::server::mcp::Settings::of(!no_mcp, most_rows, most_bytes, Some(std::time::Duration::from_secs(20)));
         assert!(!settings.served);
-        assert_eq!(settings.origins, ["https://app.example.com", "http://localhost:7280"]);
         assert_eq!((settings.limits.most_rows, settings.limits.most_bytes, settings.limits.most_seconds), (5, 4096, 20));
     }
 
     #[test]
-    fn serve_is_told_what_is_allowed_by_one_flag_and_the_older_flag_means_the_same() {
+    fn serve_is_told_what_is_allowed_by_one_flag() {
         use siglake::allowed::Listed;
-        let serve = |flags: &[&str]| -> Result<(Vec<Listed>, Vec<String>), String> {
+        let serve = |flags: &[&str]| -> Result<Vec<Listed>, String> {
             let cli = Cli::try_parse_from(["siglake-query", "serve"].iter().chain(flags)).map_err(|err| err.to_string())?;
             match cli.command {
-                Command::Serve { allow, mcp_origin, .. } => Ok((allow, mcp_origin)),
+                Command::Serve { allow, .. } => Ok(allow),
                 _ => Err("not the command that serves".to_string()),
             }
         };
         // Told nothing: nothing is allowed.
-        assert_eq!(serve(&[]), Ok((Vec::new(), Vec::new())));
-        // An origin, a name, and every name under one; each kept as a request is held to it.
-        let (allow, mcp_origin) = serve(&["--allow", "https://app.example.com:443/", "--allow", "Reader.Internal", "--allow", ".svc.cluster.local", "--mcp-origin", "http://localhost:3000"]).unwrap();
-        assert_eq!(allow, [Listed::Origin("https://app.example.com".to_string()), Listed::Name("reader.internal".to_string()), Listed::Under(".svc.cluster.local".to_string())]);
-        // The older flag's origin is allowed as the newer flag's is, and the protocol's address is told of both.
-        let allowed = allowed(allow, mcp_origin);
-        assert_eq!(allowed.len(), 4);
-        assert_eq!(allowed.last(), Some(&Listed::Origin("http://localhost:3000".to_string())));
-        assert_eq!(siglake::allowed::origins(&allowed), ["https://app.example.com", "http://localhost:3000"]);
+        assert_eq!(serve(&[]), Ok(Vec::new()));
+        // An origin, a name, and every name under one; each kept as a request is held to it. What has no scheme is a name, whatever was meant.
+        let allow = serve(&["--allow", "https://app.example.com:443/", "--allow", "Reader.Internal", "--allow", ".svc.cluster.local", "--allow", "grafana.example.com"]).unwrap();
+        assert_eq!(allow, [Listed::Origin("https://app.example.com".to_string()), Listed::Name("reader.internal".to_string()), Listed::Under(".svc.cluster.local".to_string()), Listed::Name("grafana.example.com".to_string())]);
         // What is neither an origin nor a name is refused where it is written, with why.
         for (written, why) in [("null", "cannot be listed"), ("localhost:3000", "has a port"), ("https://app.example.com/dash", "a path"), ("*.internal", "a star")] {
             let refused = serve(&["--allow", written]).unwrap_err();
             assert!(refused.contains(why) && refused.contains("--allow"), "{written}: {refused}");
         }
-        // The help names the environment's list, and says what the older flag means now.
+        // The help names the environment's list and says that the flag takes its place whole, and that what has no scheme is a name.
         let help = Cli::try_parse_from(["siglake-query", "serve", "--help"]).err().expect("the help, in place of what was told").to_string();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("--allow <ORIGIN|NAME>") && help.contains("SIGLAKE_ALLOW") && help.contains("The same as `--allow` with an origin"), "{help}");
+        assert!(help.contains("--allow <ORIGIN|NAME>") && help.contains("SIGLAKE_ALLOW") && help.contains("left out whole where this is given") && help.contains("without a scheme is a name") && !help.contains("--mcp-origin"), "{help}");
     }
 }

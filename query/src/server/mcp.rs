@@ -111,11 +111,6 @@ pub struct Settings {
     /// Whether the protocol is answered at all. Where it is not, [`PATH`]
     /// is no path of the reader's.
     pub served: bool,
-    /// The origins a request may bear (`--allow`, and `--mcp-origin` as
-    /// it was before that). A request that bears none is taken: an
-    /// agent's client sends none, and a browser sends one with every
-    /// request a page makes of another address.
-    pub origins: Vec<String>,
     /// What a call takes unless it says, and the most it may say.
     pub limits: Limits,
     /// How often a tool's question is asked again when the reader says to
@@ -126,35 +121,26 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { served: true, origins: Vec::new(), limits: Limits::default(), asked_again: 2 }
+        Settings { served: true, limits: Limits::default(), asked_again: 2 }
     }
-}
-
-/// An origin as the reader is told of one (`--mcp-origin`, and `--allow`
-/// with an origin, which is the same): as [`siglake::allowed::origin`]
-/// reads it, which is where the reading is, for every program that is
-/// told of origins.
-pub fn origin(written: &str) -> Result<String, String> {
-    siglake::allowed::origin(written)
 }
 
 impl Settings {
     /// What the reader's own words come to: whether the protocol is
-    /// answered, the origins named, the most rows and bytes of a call's
-    /// answer, and how long the reader lets a question run. What a call
+    /// answered, the most rows and bytes of a call's answer, and how long
+    /// the reader lets a question run. (The origins a request may bear
+    /// are not told here: they are the ones the reader was told of for
+    /// every address, [`siglake::allowed`].) What a call
     /// takes unless it says is what it takes of `siglake mcp` told nothing,
     /// and no more than the most. The most seconds a call may ask for is
     /// the reader's own, a part of a second counted as one; where the
     /// reader has none, what `siglake mcp` gives told nothing.
-    pub fn of(served: bool, origins: Vec<String>, most_rows: u64, most_bytes: u64, time: Option<Duration>) -> Settings {
+    pub fn of(served: bool, most_rows: u64, most_bytes: u64, time: Option<Duration>) -> Settings {
         let unless_told = Limits::default();
         let most_bytes = most_bytes.max(1);
         let most_seconds = time.map_or(unless_told.most_seconds, |time| (time.as_secs_f64().ceil() as u64).max(1));
         let limits = Limits { rows: unless_told.rows.min(most_rows), bytes: unless_told.bytes.min(most_bytes), seconds: unless_told.seconds.min(most_seconds), most_rows, most_bytes, most_seconds };
-        // As each is written where the reader is started ([`origin`]);
-        // what is none is not kept, since nothing a browser sends is it.
-        let origins = origins.iter().filter_map(|written| origin(written).ok()).collect();
-        Settings { served, origins, limits, asked_again: 2 }
+        Settings { served, limits, asked_again: 2 }
     }
 }
 
@@ -1102,21 +1088,24 @@ pub(super) fn answer(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Pin<B
 }
 
 async fn answered(endpoint: Arc<Endpoint>, request: Request<Handed>) -> Response<Body> {
-    let (settings, counts) = (endpoint.mcp.settings(), &endpoint.mcp.counts);
+    let counts = &endpoint.mcp.counts;
     // A request a browser makes for a page bears the page's origin: held
-    // to the origins the reader was told of before anything else of the
-    // request is looked at, its method too, since the specification has
-    // the origin of every request held so. Each `Origin` header that came
-    // is held to them, and one that says nothing is one that names none of
-    // them. Not held against the request's own Host: where a name has been
-    // made to lead here, the Host is that name too. (The name a request
-    // asks under is held before it comes here, where the reader asks for
-    // no token: [`siglake::allowed`].) The words of the refusal are kept
-    // as they were, the flag they name too, which still lists an origin:
-    // a reader with tokens answers here as it did, to the byte.
-    if request.headers().get_all(hyper::header::ORIGIN).iter().any(|origin| !settings.origins.iter().any(|known| known.as_bytes().eq_ignore_ascii_case(origin.as_bytes()))) {
+    // to the origins the reader was told of (`--allow`, the one list for
+    // every address) before anything else of the request is looked at,
+    // its method too, since the specification has the origin of every
+    // request held so. Here it is held with a token as without, which it
+    // is at no other address of a reader with tokens: a request that
+    // bears none is taken, as an agent's client sends none. Each `Origin`
+    // header that came is held, and one that says nothing is one that
+    // names none of them. Not held against the request's own Host: where
+    // a name has been made to lead here, the Host is that name too. (The
+    // name a request asks under is held before it comes here, where
+    // names are held: [`siglake::allowed`].) The refusal says the origin
+    // and the flag, in the words every refusal for an origin has, and is
+    // counted here.
+    if let Some(refused) = endpoint.allowed().refused_for_its_origin(request.headers()) {
         counts.refused(Why::Origin);
-        return unanswered(StatusCode::FORBIDDEN, "request", "the request bears an Origin, as one a browser makes for a page does, and this reader was told of no such origin (--mcp-origin)");
+        return unanswered(StatusCode::FORBIDDEN, "request", refused.words("reader"));
     }
     // One address that takes POST: nothing is streamed from it, and no
     // session is kept that could be ended at it.
@@ -1604,6 +1593,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_that_names_an_origin_the_reader_was_not_told_of_is_refused() {
+        use super::super::tests::allowing;
         let ask = |endpoint: Arc<Endpoint>, origin: Option<&'static str>| async move {
             let (request, body) = legacy("tools/list", json!({}));
             let request = match origin {
@@ -1618,12 +1608,13 @@ mod tests {
         for origin in ["https://evil.example", "http://localhost:7280", "http://127.0.0.1:7280", "null"] {
             let (status, said) = ask(told_none.clone(), Some(origin)).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{origin}: {said}");
-            assert!(said["kind"] == "request" && said["error"].as_str().unwrap().contains("--mcp-origin"), "{said}");
+            // In the words every refusal for an origin has: the origin, and the flag that lists one.
+            let why = said["error"].as_str().unwrap();
+            assert!(said["kind"] == "request" && why.contains(&format!("({origin})")) && why.contains("--allow"), "{said}");
         }
         assert_eq!(counted(&told_none, "siglake_query_mcp_refused{why=\"origin\"}"), Some(4));
-        // Told of one, as a person writes it: that one, and no other.
-        let told = endpoint(Readers::default());
-        told.mcp.told(Settings::of(true, vec!["https://App.Example.com/".into()], 10_000, 1 << 20, None));
+        // Told of one, as a person writes it and as the reader is told for every address: that one, and no other.
+        let told = allowing(endpoint(Readers::default()), &["https://App.Example.com/"]);
         assert_eq!(ask(told.clone(), Some("https://app.example.com")).await.0, StatusCode::OK);
         assert_eq!(ask(told.clone(), None).await.0, StatusCode::OK);
         for origin in ["https://app.example.com.evil.example", "http://app.example.com", "https://app.example.com:8443"] {
@@ -1650,63 +1641,10 @@ mod tests {
         assert_eq!(asked(&told, twice("https://evil.example", Some("https://app.example.com"))).await.0, StatusCode::FORBIDDEN);
         assert_eq!(asked(&told, twice("https://app.example.com", Some("https://APP.example.com"))).await.0, StatusCode::OK);
         // Told of one with the port that is its scheme's own, which no browser sends: the origin is the one without it, as a browser names the page.
-        let with_its_port = endpoint(Readers::default());
-        with_its_port.mcp.told(Settings::of(true, vec!["https://app.example.com:443".into(), "http://localhost:80/".into()], 10_000, 1 << 20, None));
+        let with_its_port = allowing(endpoint(Readers::default()), &["https://app.example.com:443", "http://localhost:80/"]);
         for (origin, status) in [("https://app.example.com", StatusCode::OK), ("http://localhost", StatusCode::OK), ("https://app.example.com:443", StatusCode::FORBIDDEN), ("https://app.example.com:8443", StatusCode::FORBIDDEN), ("http://localhost:8080", StatusCode::FORBIDDEN)] {
             assert_eq!(ask(with_its_port.clone(), Some(origin)).await.0, status, "{origin}");
         }
-    }
-
-    #[test]
-    fn an_origin_no_browser_could_send_is_refused_where_it_is_written() {
-        for (written, is) in [
-            ("https://app.example.com", "https://app.example.com"),
-            (" https://App.Example.com/ ", "https://App.Example.com"),
-            ("http://localhost:7280", "http://localhost:7280"),
-            ("vscode-webview://0a1b", "vscode-webview://0a1b"),
-            // A port that is not the scheme's own is the origin's, as the number it is.
-            ("https://app.example.com:8443", "https://app.example.com:8443"),
-            ("https://app.example.com:08443/", "https://app.example.com:8443"),
-            ("http://app.example.com:443", "http://app.example.com:443"),
-            ("http://[::1]:7280", "http://[::1]:7280"),
-            ("http://[::1]", "http://[::1]"),
-            // The scheme's own, which a browser leaves out, is left out.
-            ("https://app.example.com:443", "https://app.example.com"),
-            ("HTTP://localhost:80/", "HTTP://localhost"),
-            ("https://[2001:db8::1]:443", "https://[2001:db8::1]"),
-            ("other://host:443", "other://host:443"),
-        ] {
-            assert_eq!(origin(written).as_deref(), Ok(is), "{written}");
-        }
-        for (written, why) in [
-            ("app.example.com", "no scheme"),
-            ("", "no scheme"),
-            ("null", "no scheme"),
-            ("*", "no scheme"),
-            ("://app.example.com", "scheme is none"),
-            ("https://", "no host"),
-            ("https://app.example.com/mcp", "a path"),
-            ("https://app.example.com/?page=1", "a path"),
-            ("https://app.example.com?page=1", "more than an address"),
-            ("https://app.example.com#top", "more than an address"),
-            ("https://someone@app.example.com", "names a user"),
-            ("https://app example.com", "a character no origin has"),
-            ("https://:8443", "no host"),
-            ("https://[]:8443", "no host"),
-            ("https://app.example.com:", "no port after it"),
-            ("https://app.example.com:https", "no number a port has"),
-            ("https://app.example.com:+443", "no number a port has"),
-            ("https://app.example.com:99999", "no number a port has"),
-            ("https://app.example.com:0", "no number a port has"),
-            ("https://app.example.com:443:443", "no number a port has"),
-            ("https://[::1", "does not end it"),
-            ("https://[::1]7280", "more after its host than a port"),
-        ] {
-            let refused = origin(written).unwrap_err();
-            assert!(refused.contains(why) && refused.contains("https://app.example.com"), "{written}: {refused}");
-        }
-        // What is none is not kept by a reader told of it some other way than where it is started: nothing a browser sends is it.
-        assert_eq!(Settings::of(true, vec!["https://app.example.com/mcp".into(), "https://b.example".into()], 1, 1, None).origins, ["https://b.example"]);
     }
 
     #[tokio::test]
@@ -1739,7 +1677,7 @@ mod tests {
             let response = replied(&closed, (with(Request::post(PATH).header("origin", "https://evil.example"), token), bodies[1].clone())).await;
             assert_eq!((response.status(), response.headers().contains_key("www-authenticate")), (StatusCode::FORBIDDEN, false), "{token:?}");
             let said = whole(response).await;
-            assert!(said.contains(r#""kind":"request""#) && said.contains("--mcp-origin"), "{token:?}: {said}");
+            assert!(said.contains(r#""kind":"request""#) && said.contains("(https://evil.example)") && said.contains("--allow"), "{token:?}: {said}");
         }
         assert_eq!((counted(&closed, "siglake_query_mcp_refused{why=\"origin\"}"), counted(&closed, "siglake_query_mcp_refused{why=\"token\"}")), (Some(3), Some(12)));
         std::fs::remove_file(&file).unwrap();
@@ -2179,7 +2117,7 @@ mod tests {
     #[tokio::test]
     async fn a_reader_told_not_to_answer_the_protocol_has_no_such_address() {
         let endpoint = endpoint(Readers::default());
-        endpoint.mcp.told(Settings::of(false, Vec::new(), 10_000, 1 << 20, None));
+        endpoint.mcp.told(Settings::of(false, 10_000, 1 << 20, None));
         let (request, body) = legacy("tools/list", json!({}));
         let here = sent(&endpoint, request, &body).await;
         assert_eq!(here.0, StatusCode::NOT_FOUND);
@@ -2191,18 +2129,18 @@ mod tests {
     #[tokio::test]
     async fn where_the_reader_holds_every_request_this_address_holds_the_origin_itself_and_a_listed_page_may_read_and_ask_here() {
         use super::super::tests::allowing;
-        // Told as the program tells it: the reader and this address of the same origins.
+        // Told as the program tells it: there is one list, and this address holds a request's origin to it.
         let open = allowing(endpoint(Readers::default()), &["https://app.example.com"]);
         let from = |origin: &'static str| {
             let (request, body) = legacy("tools/list", json!({}));
             (request.header("origin", origin), body)
         };
-        // An origin that is not listed is refused in this address's own words, which are the words it had, and by its own count: the reader's
-        // count of what it refused for an origin is of its other addresses.
+        // An origin that is not listed is refused here, in the words every refusal for an origin has, the origin and the flag in them, and by
+        // this address's own count: the reader's count of what it refused for an origin is of its other addresses.
         let response = replied(&open, from("https://evil.example")).await;
         assert_eq!((response.status(), response.headers().contains_key("access-control-allow-origin")), (StatusCode::FORBIDDEN, false));
         let said = whole(response).await;
-        assert_eq!(said, r#"{"error":"the request bears an Origin, as one a browser makes for a page does, and this reader was told of no such origin (--mcp-origin)","kind":"request"}"#);
+        assert_eq!(said, r#"{"error":"the request bears an Origin (https://evil.example), as one a browser makes for a page does, and this reader was told of no such origin where it was started (--allow)","kind":"request"}"#);
         assert_eq!(counted(&open, "siglake_query_mcp_refused{why=\"origin\"}"), Some(1));
         let metrics = sent(&open, Request::get("/metrics"), "").await.1;
         assert!(metrics.contains("siglake_query_requests_refused{why=\"origin\"} 0\n"), "{metrics}");
@@ -2222,7 +2160,7 @@ mod tests {
         assert!(sent(&open, Request::get("/metrics"), "").await.1.contains("siglake_query_requests_refused{why=\"name\"} 1\n"));
         // A reader told not to answer the protocol holds a request to this address as it holds one to any.
         let none = endpoint(Readers::default());
-        none.mcp.told(Settings::of(false, Vec::new(), 10_000, 1 << 20, None));
+        none.mcp.told(Settings::of(false, 10_000, 1 << 20, None));
         let response = replied(&none, from("https://evil.example")).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert!(whole(response).await.contains("was told of no such origin where it was started (--allow)"));
@@ -2230,21 +2168,20 @@ mod tests {
 
     #[test]
     fn the_most_a_call_may_take_is_what_the_reader_was_told() {
-        let unless_told = Settings::of(true, Vec::new(), 10_000, 1 << 20, Some(Duration::from_secs(300)));
+        let unless_told = Settings::of(true, 10_000, 1 << 20, Some(Duration::from_secs(300)));
         assert_eq!(unless_told, Settings::default());
         assert_eq!(unless_told.limits, Limits { rows: 100, bytes: 32_768, seconds: 30, most_rows: 10_000, most_bytes: 1 << 20, most_seconds: 300 });
         // Told less than a call takes unless it says: that is what it takes.
-        let less = Settings::of(true, vec![" https://a.example/ ".into(), String::new()], 5, 1024, Some(Duration::from_millis(1500)));
+        let less = Settings::of(true, 5, 1024, Some(Duration::from_millis(1500)));
         assert_eq!(less.limits, Limits { rows: 5, bytes: 1024, seconds: 2, most_rows: 5, most_bytes: 1024, most_seconds: 2 });
-        assert_eq!(less.origins, ["https://a.example"]);
         // A reader that lets a question run as long as it takes: a call may ask for what `siglake mcp` gives told nothing.
-        assert_eq!(Settings::of(true, Vec::new(), 0, 0, None).limits, Limits { rows: 0, bytes: 1, seconds: 30, most_rows: 0, most_bytes: 1, most_seconds: 300 });
+        assert_eq!(Settings::of(true, 0, 0, None).limits, Limits { rows: 0, bytes: 1, seconds: 30, most_rows: 0, most_bytes: 1, most_seconds: 300 });
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_call_is_held_to_the_most_the_reader_was_told() {
         let endpoint = endpoint(Readers::default());
-        endpoint.mcp.told(Settings::of(true, Vec::new(), 5, 1 << 20, Some(Duration::from_secs(2))));
+        endpoint.mcp.told(Settings::of(true, 5, 1 << 20, Some(Duration::from_secs(2))));
         let (_, tools) = asked(&endpoint, legacy("tools/list", json!({}))).await;
         let query = tools["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "query_sql").unwrap();
         let of = |what: &str| (query["inputSchema"]["properties"][what]["default"].as_u64(), query["inputSchema"]["properties"][what]["maximum"].as_u64());
@@ -2726,11 +2663,11 @@ mod tests {
         let (tokens, file) = tokens("same");
         let asker = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let reader = asker.block_on(reader_of_two("same", Some(tokens), Readers { time: Some(Duration::from_secs(2)), ..Readers::default() }));
-        reader.mcp.told(Settings::of(true, Vec::new(), 10_000, 1 << 20, Some(Duration::from_secs(2))));
+        reader.mcp.told(Settings::of(true, 10_000, 1 << 20, Some(Duration::from_secs(2))));
         let (at, questions) = served(reader, 2);
         // The program an agent's host starts, told this reader's address and a token, with what the reader here was told a call may take.
         let resolved = siglake_client::config::Resolved { endpoint: format!("http://{at}"), token: Some("ask-acme".into()), ca_file: None, said_by: "a test".into(), token_withheld: None, connect_timeout: Duration::from_secs(5) };
-        let started = Server::new(Client::new(&resolved).unwrap(), Settings::of(true, Vec::new(), 10_000, 1 << 20, Some(Duration::from_secs(2))).limits, 2);
+        let started = Server::new(Client::new(&resolved).unwrap(), Settings::of(true, 10_000, 1 << 20, Some(Duration::from_secs(2))).limits, 2);
         let call = |tool: &str, arguments: Value| ("tools/call", json!({"name": tool, "arguments": arguments}));
         let asked = [
             ("server/discover", json!({})),

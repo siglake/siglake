@@ -1552,11 +1552,13 @@ impl Endpoint {
         })
     }
 
-    /// What the reader was told is allowed (`--allow`, and `--mcp-origin`
-    /// as it was before that): said once, before the endpoint is served.
-    /// Told nothing, a reader that asks for no token answers no request
-    /// that bears an origin, and one on loopback none under a name that is
-    /// not the machine's own ([`siglake::allowed`]).
+    /// What the reader was told is allowed (`--allow`): said once, before
+    /// the endpoint is served. Told nothing, a reader that asks for no
+    /// token answers no request that bears an origin, and one on loopback
+    /// none under a name that is not the machine's own; one that asks for
+    /// a token holds a request to its name once a name is listed here
+    /// ([`siglake::allowed`]). The protocol's address holds a request's
+    /// origin to the same list ([`mcp`]).
     pub fn allows(&self, listed: Vec<siglake::allowed::Listed>) {
         let _ = self.allowed.set(Allowed::of("reader", listed, self.tokens.is_some()));
     }
@@ -1627,17 +1629,22 @@ impl Endpoint {
 /// page in a browser can read it ([`Allowed::said_at_start`]).
 const BY_GET: &str = "what the reader says of itself and the names of its tables (no rows: a question is a POST, and a page's POST bears the page's origin and is refused)";
 
-/// Answer `request`, unless it shows a web page behind it that the reader
-/// was not told of ([`siglake::allowed`]): held to that before anything
+/// What of that a reader with tokens says to anyone, without a token:
+/// what tokens do not close.
+const WITHOUT_A_TOKEN: &str = "/readyz, /api/v1/version and /metrics less its lines that name tables";
+
+/// Answer `request`, unless it bears an origin the reader was not told of
+/// or asks under a name the reader does not know, where the reader holds
+/// requests to those ([`siglake::allowed`]): held to that before anything
 /// else of it is looked at, at every address and by every method, so that
 /// nothing of a refused request is read, planned or run. A page of a
 /// listed origin is told with its reply that it may read it, and its
 /// asking whether it may ask is answered here, before a token is asked
 /// for: a browser sends that asking without one.
 ///
-/// A reader that asks for a token and was told of no origin answers as it
-/// did before any of this: nothing of a request is looked at here, and
-/// nothing is added to a reply.
+/// A reader that asks for a token and was told of nothing, neither an
+/// origin nor a name, answers as it would without any of this: nothing of
+/// a request is looked at here, and nothing is added to a reply.
 async fn handle<B>(endpoint: Arc<Endpoint>, request: Request<B>) -> Result<Response<Body>, Infallible>
 where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
@@ -1648,7 +1655,8 @@ where
         return handled(endpoint, request).await;
     }
     // The protocol's address holds a request's origin to the same list
-    // itself, counts it and says so in its own words ([`mcp`]).
+    // itself, with a token as without, and counts what it refuses
+    // ([`mcp`]).
     let held_there = request.uri().path() == mcp::PATH && endpoint.mcp.served();
     let page = match allowed.judge(request.method(), request.uri(), request.headers(), held_there) {
         Judged::Answered(page) => page,
@@ -1950,7 +1958,7 @@ async fn take(endpoint: Arc<Endpoint>, listen: SocketAddr, bound: Option<tokio::
     // Whether that is loopback only is told from the address itself, as
     // it was bound, and not from how it was written.
     endpoint.allowed().listens_on(listener.local_addr()?);
-    for said in endpoint.allowed().said_at_start(BY_GET) {
+    for said in endpoint.allowed().said_at_start(BY_GET, WITHOUT_A_TOKEN) {
         eprintln!("{said}");
     }
     if let Some(bound) = bound {
@@ -4808,12 +4816,9 @@ mod tests {
         assert!(reply["commit"].is_null() || reply["commit"].as_str().is_some_and(|commit| !commit.is_empty()));
     }
 
-    /// `endpoint`, told that `listed` is allowed as the program tells it:
-    /// the protocol's address is told of the origins too.
+    /// `endpoint`, told that `listed` is allowed as the program tells it.
     pub(super) fn allowing(endpoint: Arc<Endpoint>, listed: &[&str]) -> Arc<Endpoint> {
-        let listed: Vec<_> = listed.iter().map(|written| siglake::allowed::listed(written).unwrap()).collect();
-        endpoint.mcp.told(mcp::Settings::of(true, siglake::allowed::origins(&listed), 10_000, 1 << 20, None));
-        endpoint.allows(listed);
+        endpoint.allows(listed.iter().map(|written| siglake::allowed::listed(written).unwrap()).collect());
         endpoint
     }
 
@@ -4851,9 +4856,10 @@ mod tests {
         }
     }
 
-    /// Every address of the reader and the method it takes, one that is
-    /// none of its addresses, and methods it takes nowhere.
-    const ADDRESSES: [(&str, &str); 15] = [
+    /// Every address of the reader and the method it takes, the
+    /// protocol's among them, one that is none of its addresses, and
+    /// methods it takes nowhere.
+    const ADDRESSES: [(&str, &str); 16] = [
         ("GET", "/readyz"),
         ("GET", "/stats"),
         ("GET", "/metrics"),
@@ -4864,6 +4870,7 @@ mod tests {
         ("GET", "/api/v1/tables"),
         ("POST", "/api/v1/sql"),
         ("POST", "/api/v1/explain"),
+        ("POST", "/mcp"),
         ("GET", "/no/such/address"),
         ("HEAD", "/stats"),
         ("OPTIONS", "/api/v1/sql"),
@@ -4902,10 +4909,11 @@ mod tests {
             assert_eq!((response.status(), read.load(Relaxed)), (StatusCode::FORBIDDEN, false), "{name}");
         }
         assert_eq!(metric(&endpoint, "siglake_query_questions"), 0);
-        // Each refusal is counted, by what it was for.
+        // Each refusal is counted, by what it was for: those for an origin at the protocol's address by that address, which holds the origin itself,
+        // and every other by the reader.
         let (_, _, metrics) = replied(&endpoint, Request::get("/metrics"), "").await;
-        let counted = format!("siglake_query_requests_refused{{why=\"origin\"}} {}\nsiglake_query_requests_refused{{why=\"name\"}} {}\n", 3 * ADDRESSES.len() + 1, ADDRESSES.len() + 1);
-        assert!(metrics.contains(&counted), "{counted} in {metrics}");
+        let counted = format!("siglake_query_requests_refused{{why=\"origin\"}} {}\nsiglake_query_requests_refused{{why=\"name\"}} {}\n", 3 * (ADDRESSES.len() - 1) + 1, ADDRESSES.len() + 1);
+        assert!(metrics.contains(&counted) && metrics.contains("siglake_query_mcp_refused{why=\"origin\"} 3\n"), "{counted} in {metrics}");
         // The same body is read where the request shows no page, and the same addresses answer as they did, under the machine's own names.
         let response = handle(endpoint.clone(), Request::post("/api/v1/sql").header("host", "localhost:7280").body(Seen(read.clone(), Full::new(Bytes::from(QUESTION)))).unwrap()).await.unwrap();
         assert_eq!((response.status(), read.load(Relaxed)), (StatusCode::OK, true));
@@ -4976,11 +4984,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_reader_with_tokens_told_of_nothing_answers_byte_for_byte_as_it_did() {
+    async fn a_reader_with_tokens_told_of_nothing_has_nothing_judged_before_its_answering_and_nothing_added_after() {
         let (closed, path) = with_tokens("as-it-did");
         let closed = allowing(closed, &[]);
-        // What a page sends and what no page sends, with a token, without one and with one that is nobody's: each reply is the one the reader
-        // made before it held any request to its origin or its name, in its status, in every header and in its body.
+        // What a page sends and what no page sends, with a token, without one and with one that is nobody's: each reply of the door ([`handle`]) is
+        // the reply of what answers a request that the door let through ([`handled`]), in its status and in every header, and in its body but at
+        // five addresses, whose bodies say counts that move between two askings. Both are of this build: that what answers there is what answered
+        // before any request was held to its origin or its name is read in the change that made the door, and is not this test's to say.
         let shows: [&[(&str, &str)]; 7] = [
             &[],
             &[("origin", "https://evil.example")],
@@ -4991,7 +5001,7 @@ mod tests {
             &[("origin", "https://app.example.com"), ("origin", "https://evil.example")],
         ];
         let mut compared = 0;
-        for (method, path) in ADDRESSES.into_iter().chain([("POST", "/mcp"), ("OPTIONS", "/mcp"), ("GET", "/mcp")]) {
+        for (method, path) in ADDRESSES.into_iter().chain([("OPTIONS", "/mcp"), ("GET", "/mcp")]) {
             // What changes from one asking to the next of itself (the counts, what is held) is left out of the bodies compared, and nothing else is.
             let steady = !matches!(path, "/stats" | "/metrics" | "/held" | "/heap" | "/heap/allocator");
             for shows in shows {
@@ -5033,9 +5043,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_reader_with_tokens_refuses_no_origin_and_no_name_and_tells_a_listed_page_that_it_may_ask_before_it_asks_for_the_token() {
+    async fn a_reader_with_tokens_refuses_no_origin_and_told_of_no_name_no_name_and_tells_a_listed_page_that_it_may_ask_before_it_asks_for_the_token() {
         let (closed, path) = with_tokens("a-listed-page");
-        let closed = allowing(closed, &["https://app.example.com", "reader.internal"]);
+        let closed = allowing(closed, &["https://app.example.com"]);
         let token = |request: hyper::http::request::Builder| request.header("authorization", "Bearer all of it").header("accept", "text/csv");
         // An origin that is not listed is not refused: the token is asked of it as of anyone, and with one it is answered. Nothing lets its page read the reply.
         for origin in ["https://evil.example", "null"] {
@@ -5044,7 +5054,7 @@ mod tests {
             let (status, headers, body) = replied(&closed, token(Request::post("/api/v1/sql")).header("origin", origin), QUESTION).await;
             assert_eq!((status, body.as_str(), headers.contains_key("access-control-allow-origin"), header(&headers, "vary")), (StatusCode::OK, "n\n1\n", false, Some("Origin")), "{origin}");
         }
-        // Nor is a name, though one is listed: whoever bears a token is answered under any.
+        // Nor is a name, where none is listed: whoever bears a token is answered under any.
         for host in ["evil.example:7280", "reader.internal", "localhost"] {
             assert_eq!(replied(&closed, token(Request::post("/api/v1/sql")).header("host", host), QUESTION).await.0, StatusCode::OK, "{host}");
         }
@@ -5067,6 +5077,53 @@ mod tests {
         assert!(status != StatusCode::NO_CONTENT && !headers.contains_key("access-control-allow-origin") && !headers.contains_key("access-control-allow-methods"), "{status} {headers:?}");
         let (status, _, _) = replied(&closed, Request::get("/stats").header("origin", "https://app.example.com").header("access-control-request-method", "POST"), "").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // At the protocol's address alone an origin that is not listed is refused with a token as without, in the words every such refusal has; the
+        // listed page is asked for its token there as anywhere, and may read that it is.
+        let (status, headers, said) = replied(&closed, token(Request::post("/mcp")).header("origin", "https://evil.example"), "{}").await;
+        assert!(status == StatusCode::FORBIDDEN && said.contains("(https://evil.example)") && said.contains("--allow") && !headers.contains_key("access-control-allow-origin"), "{status} {said}");
+        let (status, headers, _) = replied(&closed, Request::post("/mcp").header("origin", "https://app.example.com"), "{}").await;
+        assert_eq!((status, header(&headers, "access-control-allow-origin")), (StatusCode::UNAUTHORIZED, Some("https://app.example.com")));
+        // It counts nothing as refused for a name, of which it holds none, and has no such line.
+        let (_, _, metrics) = replied(&closed, token(Request::get("/metrics")), "").await;
+        assert!(!metrics.contains("siglake_query_requests_refused") && metrics.contains("siglake_query_mcp_refused{why=\"origin\"} 1\n"), "{metrics}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_with_tokens_told_of_a_name_holds_every_request_to_its_name_and_so_what_it_says_without_a_token() {
+        let (closed, path) = with_tokens("a-listed-name");
+        let closed = allowing(closed, &["reader.internal"]);
+        let token = |request: hyper::http::request::Builder| request.header("authorization", "Bearer all of it").header("accept", "text/csv");
+        // What it says to anyone without a token is what a page under a name pointed at it would read by GET: refused under such a name, with a
+        // token or without, and nothing in the reply lets a page read it.
+        for at in ["/readyz", "/metrics", "/api/v1/version"] {
+            for with_a_token in [false, true] {
+                let request = Request::get(at).header("host", "evil.example:7280");
+                let (status, headers, said) = replied(&closed, if with_a_token { token(request) } else { request }, "").await;
+                assert!(status == StatusCode::FORBIDDEN && said.contains("(evil.example)") && said.contains("--allow"), "{at} {with_a_token}: {status} {said}");
+                assert_eq!(headers.iter().map(|(name, value)| (name.as_str(), value.as_bytes())).collect::<Vec<_>>(), [("content-type", &b"application/json"[..])], "{at}");
+            }
+            // Under the listed name, the machine's own, an address in figures or none, they are open as ever.
+            for host in [Some("reader.internal:7280"), Some("LOCALHOST"), Some("10.0.0.5:7280"), None] {
+                let request = host.into_iter().fold(Request::get(at), |request, host| request.header("host", host));
+                assert_eq!(replied(&closed, request, "").await.0, StatusCode::OK, "{at} under {host:?}");
+            }
+        }
+        // So is every other address held: a question that bears its token is refused under a name that was not listed, before the token is
+        // looked at, and under the listed one it is answered.
+        let (status, _, said) = replied(&closed, token(Request::post("/api/v1/sql")).header("host", "evil.example"), QUESTION).await;
+        assert!(status == StatusCode::FORBIDDEN && said.contains("(evil.example)"), "{status} {said}");
+        let (status, _, body) = replied(&closed, token(Request::post("/api/v1/sql")).header("host", "reader.internal"), QUESTION).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "n\n1\n"));
+        assert_eq!(replied(&closed, token(Request::get("/stats")).header("host", "a").header("host", "b"), "").await.0, StatusCode::FORBIDDEN);
+        let (status, _, said) = replied(&closed, token(Request::post("/mcp")).header("host", "evil.example"), "{}").await;
+        assert!(status == StatusCode::FORBIDDEN && said.contains("(evil.example)"), "{status} {said}");
+        // No origin is refused for being one, as nowhere on a reader with tokens but at the protocol's address: under the listed name its
+        // request is asked for a token.
+        assert_eq!(replied(&closed, Request::post("/api/v1/sql").header("host", "reader.internal").header("origin", "https://evil.example"), QUESTION).await.0, StatusCode::UNAUTHORIZED);
+        // What was refused for its name is counted, and said in a scrape that bears no token; there is no line for origins.
+        let (_, _, metrics) = replied(&closed, Request::get("/metrics"), "").await;
+        assert!(metrics.contains("siglake_query_requests_refused{why=\"name\"} 9\n") && !metrics.contains("siglake_query_requests_refused{why=\"origin\"}"), "{metrics}");
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -5078,31 +5135,44 @@ mod tests {
 
     #[test]
     fn over_the_wire_a_reader_on_loopback_holds_a_request_to_the_name_of_its_host() {
-        // Where it listens is told from the address it was bound to: loopback's own, and another of loopback's.
-        for listen in ["127.0.0.1:0", "127.0.0.2:0"] {
-            let (at, _questions) = served_at(allowing(endpoint(Limits::default()), &["reader.internal"]), 1, listen);
-            let at_itself = format!("host: {at}");
-            // Under the machine's own names, an address in figures or the listed name, in any case: answered.
-            for host in [at_itself.as_str(), "host: localhost", "host: LocalHost.:7280", "host: reader.localhost", "host: [::1]:7280", "host: 10.0.0.5", "host: READER.internal:7280", "host:"] {
-                let reply = asked_by(at, "GET /api/v1/version HTTP/1.1", &[host]);
-                assert!(reply.starts_with("HTTP/1.1 200"), "{listen} {host}: {reply}");
-            }
-            // With no Host at all, as HTTP/1.0 asks: answered.
-            let reply = asked_by(at, "GET /api/v1/version HTTP/1.0", &[]);
-            assert!(reply.starts_with("HTTP/1.0 200"), "{listen}: {reply}");
-            // Under another name: refused, with the name and the flag, whatever is asked.
-            for (first, host) in [("GET /api/v1/version HTTP/1.1", "host: evil.example:7280"), ("GET /stats HTTP/1.1", "host: evil.example"), ("GET /api/v1/tables HTTP/1.0", "host: other.internal"), ("POST /api/v1/sql HTTP/1.1", "host: localhost.evil.example")] {
-                let reply = asked_by(at, first, &[host, "content-length: 0"]);
-                let name = host.trim_start_matches("host: ").split(':').next().unwrap();
-                assert!(reply.starts_with("HTTP/1.") && reply[9..].starts_with("403") && reply.contains(&format!("({name})")) && reply.contains("--allow"), "{listen} {host}: {reply}");
-            }
-            // A name in the request's first line is held as the Host is.
-            let reply = asked_by(at, "GET http://evil.example:7280/api/v1/version HTTP/1.1", &[at_itself.as_str()]);
-            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("(evil.example)"), "{listen}: {reply}");
-            // More than one Host is no one name.
-            let reply = asked_by(at, "GET /api/v1/version HTTP/1.1", &[at_itself.as_str(), at_itself.as_str()]);
-            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("2 Host headers"), "{listen}: {reply}");
+        held_over_the_wire_to_the_name_of_its_host("127.0.0.1:0");
+    }
+
+    /// The same where the reader listens on another of loopback's
+    /// addresses than the first. For Linux only: it answers on every
+    /// address of 127.0.0.0/8 unasked, and other systems on 127.0.0.1
+    /// alone until they are given more.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn over_the_wire_a_reader_on_another_of_loopbacks_addresses_holds_a_request_as_on_the_first() {
+        held_over_the_wire_to_the_name_of_its_host("127.0.0.2:0");
+    }
+
+    fn held_over_the_wire_to_the_name_of_its_host(listen: &str) {
+        // Where it listens is told from the address it was bound to.
+        let (at, _questions) = served_at(allowing(endpoint(Limits::default()), &["reader.internal"]), 1, listen);
+        let at_itself = format!("host: {at}");
+        // Under the machine's own name, an address in figures or the listed name, in any case: answered.
+        for host in [at_itself.as_str(), "host: localhost", "host: LocalHost.:7280", "host: [::1]:7280", "host: 10.0.0.5", "host: READER.internal:7280", "host:"] {
+            let reply = asked_by(at, "GET /api/v1/version HTTP/1.1", &[host]);
+            assert!(reply.starts_with("HTTP/1.1 200"), "{listen} {host}: {reply}");
         }
+        // With no Host at all, as HTTP/1.0 asks: answered.
+        let reply = asked_by(at, "GET /api/v1/version HTTP/1.0", &[]);
+        assert!(reply.starts_with("HTTP/1.0 200"), "{listen}: {reply}");
+        // Under another name: refused, with the name and the flag, whatever is asked.
+        // A name under localhost is such another: only localhost itself is the machine's own.
+        for (first, host) in [("GET /api/v1/version HTTP/1.1", "host: evil.example:7280"), ("GET /stats HTTP/1.1", "host: evil.example"), ("GET /api/v1/tables HTTP/1.0", "host: other.internal"), ("POST /api/v1/sql HTTP/1.1", "host: localhost.evil.example"), ("GET /api/v1/version HTTP/1.1", "host: reader.localhost")] {
+            let reply = asked_by(at, first, &[host, "content-length: 0"]);
+            let name = host.trim_start_matches("host: ").split(':').next().unwrap();
+            assert!(reply.starts_with("HTTP/1.") && reply[9..].starts_with("403") && reply.contains(&format!("({name})")) && reply.contains("--allow"), "{listen} {host}: {reply}");
+        }
+        // A name in the request's first line is held as the Host is.
+        let reply = asked_by(at, "GET http://evil.example:7280/api/v1/version HTTP/1.1", &[at_itself.as_str()]);
+        assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("(evil.example)"), "{listen}: {reply}");
+        // More than one Host is no one name.
+        let reply = asked_by(at, "GET /api/v1/version HTTP/1.1", &[at_itself.as_str(), at_itself.as_str()]);
+        assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("2 Host headers"), "{listen}: {reply}");
     }
 
     #[test]

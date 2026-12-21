@@ -52,7 +52,7 @@ use clap::Args;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE};
+use hyper::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ORIGIN, WWW_AUTHENTICATE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -2441,6 +2441,18 @@ fn refused_json(status: StatusCode, why: &str) -> Response<RespBody> {
     resp
 }
 
+/// Whether a request has the allocator give back what it can
+/// (`/heap/collect`), of a server started to be looked into (`counting`):
+/// one by POST that bears no `Origin`. This address acts, where the
+/// others a server answers of itself only say. A browser makes a GET of
+/// whatever address a page names (an image, a frame), and a form's POST
+/// without asking ahead, and the page need read nothing of the reply for
+/// the allocator to have been asked; but a browser sends the page's
+/// `Origin` with every POST. What a person sends by hand bears none.
+fn collects<B>(request: &Request<B>, counting: bool) -> bool {
+    counting && request.method() == Method::POST && request.uri().path() == "/heap/collect" && !request.headers().contains_key(ORIGIN)
+}
+
 /// Whether a content type is JSON, whatever is said after it of its
 /// characters.
 fn is_json(content_type: &str) -> bool {
@@ -2718,6 +2730,31 @@ pub(crate) fn grpc_response(status: u32, message: &'static str) -> Response<Resp
     grpc_answer(status, message, &[])
 }
 
+/// What a request at an address of OTLP over gRPC that does not say it is
+/// gRPC is told.
+const NOT_GRPC: &str = "this is an address of OTLP over gRPC and takes only a request whose content type says that it is gRPC: send application/grpc, or OTLP over HTTP to /v1/logs, /v1/traces or /v1/metrics";
+
+/// Whether a request at an address of OTLP over gRPC says that it is
+/// gRPC: its content type begins `application/grpc`, in any case, as the
+/// protocol has every client say (`application/grpc`,
+/// `application/grpc+proto`). One that does not is refused before
+/// anything else of it is looked at, with 415, which is what the
+/// protocol's specification has a server answer; and as plain HTTP, not
+/// as a gRPC answer, since whoever sent it does not speak gRPC, and to
+/// such a one a gRPC answer's 200 reads as taken.
+///
+/// The address alone does not say who asks. A browser sends a page's POST
+/// of plain bytes to any address without asking ahead, over HTTP/1.1,
+/// with no content type or with one of three (`text/plain` and a form's
+/// two), whatever site the page is of: a body that is a whole request
+/// was taken so, of any page open in a browser that reaches the server.
+/// This content type is none of the three, so a browser asks ahead
+/// before it sends it, and that asking is answered 404.
+fn says_grpc(headers: &HeaderMap) -> bool {
+    const GRPC: &[u8] = b"application/grpc";
+    headers.get(CONTENT_TYPE).is_some_and(|said| said.as_bytes().get(..GRPC.len()).is_some_and(|begins| begins.eq_ignore_ascii_case(GRPC)))
+}
+
 /// A unary call's answer: the response message `said`, which for an export
 /// response with nothing to say is no bytes, and the status in trailers.
 fn grpc_answer(status: u32, message: &'static str, said: &[u8]) -> Response<RespBody> {
@@ -2738,6 +2775,12 @@ fn grpc_answer(status: u32, message: &'static str, said: &[u8]) -> Response<Resp
 }
 
 async fn ingest_grpc(req: Request<Incoming>, shard: &Shard, sender: &Sender, signal: Signal) -> Response<RespBody> {
+    // Before anything else of the request is looked at: its token, what
+    // its workspace may send and its body among that ([`says_grpc`]).
+    if !says_grpc(req.headers()) {
+        shard.metrics.rejected.fetch_add(1, Relaxed);
+        return refused(StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_GRPC);
+    }
     let encoding = req.headers().get("grpc-encoding").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let named = Named::of(req.headers());
     let untold = sender.untold(&named, signal);
@@ -2808,8 +2851,10 @@ async fn handle(req: Request<Incoming>, shard: Arc<Shard>, sender: Arc<Sender>) 
             }
             (&Method::GET, "/heap") => respond(StatusCode::OK, "text/plain", crate::heap::sites(80)),
             (&Method::GET, "/heap/allocator") => respond(StatusCode::OK, "application/json", crate::heap::allocator()),
-            // Only of a server started to be looked into.
-            (&Method::GET, "/heap/collect") if crate::heap::counting() => {
+            // Only of a server started to be looked into, by POST, and
+            // not for a page ([`collects`]); any other request for this
+            // address is one for none of the server's.
+            _ if collects(&req, crate::heap::counting()) => {
                 // What it counts as held does not fall on Linux when it
                 // gives back ([`crate::heap::collect`]): its own count of
                 // what it has given back says what this call did.
@@ -3111,6 +3156,122 @@ pub fn run_serve(mut args: ServeArgs) -> Result<()> {
 mod tests {
     use super::*;
     use http_body_util::Empty;
+
+    #[test]
+    fn the_allocator_is_told_to_give_back_by_a_post_that_bears_no_origin_and_by_nothing_else() {
+        let asked = |method: Method, path: &str, more: &[(&str, &str)]| {
+            let request = more.iter().fold(Request::builder().method(method).uri(path), |request, (name, value)| request.header(*name, *value));
+            request.body(()).unwrap()
+        };
+        // As a person asks it by hand, of a server started to be looked into.
+        assert!(collects(&asked(Method::POST, "/heap/collect", &[]), true));
+        assert!(collects(&asked(Method::POST, "/heap/collect?now", &[("content-length", "0"), ("authorization", "Bearer all of it")]), true));
+        // Not by GET, which a browser makes of any address a page names, nor by any other method: such a request is one for no address of the server's.
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS, Method::PUT, Method::DELETE] {
+            assert!(!collects(&asked(method.clone(), "/heap/collect", &[]), true), "{method}");
+        }
+        // Not by a form's POST from a page, which a browser sends without asking ahead and with the page's origin; whatever the origin says.
+        for origin in ["https://evil.example", "http://127.0.0.1:4318", "null", ""] {
+            assert!(!collects(&asked(Method::POST, "/heap/collect", &[("origin", origin), ("content-type", "application/x-www-form-urlencoded")]), true), "{origin:?}");
+        }
+        // Not of a server that was not started to be looked into, and at no other address.
+        assert!(!collects(&asked(Method::POST, "/heap/collect", &[]), false));
+        for path in ["/heap", "/heap/allocator", "/heap/collect/", "/heap/collect/now", "/v1/logs", "/"] {
+            assert!(!collects(&asked(Method::POST, path, &[]), true), "{path}");
+        }
+    }
+
+    /// One POST to the server of `shard`, on a connection of its own that
+    /// is answered as the server answers one ([`handle`]): over HTTP/2
+    /// where `http2`, and else over HTTP/1.1. Gives the status, the
+    /// reply's content type, its body, and the status gRPC has in the
+    /// trailers where there is one.
+    async fn posted(shard: &Arc<Shard>, http2: bool, path: &str, headers: &[(&str, &str)], body: Bytes) -> (StatusCode, String, Bytes, Option<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shard = shard.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let sender = Arc::new(Sender::default());
+            let _ = auto::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(stream), service_fn(move |req| handle(req, shard.clone(), sender.clone()))).await;
+        });
+        let request = Request::post(format!("http://{addr}{path}")).header("host", addr.to_string());
+        let request = headers.iter().fold(request, |request, (name, value)| request.header(*name, *value)).body(Full::new(body)).unwrap();
+        let answered = async {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let response = if http2 {
+                let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new()).handshake(TokioIo::new(stream)).await.unwrap();
+                tokio::spawn(conn);
+                sender.send_request(request).await.unwrap()
+            } else {
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+                tokio::spawn(conn);
+                sender.send_request(request).await.unwrap()
+            };
+            let status = response.status();
+            let said_as = response.headers().get(CONTENT_TYPE).map(|said| said.to_str().unwrap().to_string()).unwrap_or_default();
+            let said = response.into_body().collect().await.unwrap();
+            let grpc = said.trailers().and_then(|trailers| trailers.get("grpc-status")).map(|status| status.to_str().unwrap().to_string());
+            (status, said_as, said.to_bytes(), grpc)
+        };
+        tokio::time::timeout(Duration::from_secs(30), answered).await.expect("an answer")
+    }
+
+    #[test]
+    fn the_grpc_addresses_take_only_what_says_it_is_grpc_and_no_row_of_what_a_page_can_send() {
+        use crate::batch::Shape;
+        let dir = scratch("grpc-says");
+        let root = format!("file://{}", dir.join("root").display());
+        let (metrics, engine, tables, shard) = begun(&["--sink", "null", "--no-wal", "--tables-root", &root, "--new-tables"]);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // One message as gRPC frames it: not compressed, its length, and the export request.
+        let framed = |message: &Bytes| {
+            let mut framed = vec![0];
+            framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            framed.extend_from_slice(message);
+            Bytes::from(framed)
+        };
+        let kinds = [(Signal::Logs, logs(2)), (Signal::Traces, spans(2)), (Signal::Metrics, points(2))];
+        rt.block_on(async {
+            for (signal, message) in &kinds {
+                let (path, body) = (signal.routes().1, framed(message));
+                // What a browser sends for a page of any site without asking ahead: a POST over HTTP/1.1 with the page's origin and with no
+                // content type or one of three. Each with a body that is a whole request, which was taken: refused as no gRPC, with 415 and
+                // in plain words, not as a gRPC answer.
+                for content_type in [None, Some("text/plain"), Some("text/plain;charset=UTF-8"), Some("application/x-www-form-urlencoded"), Some("multipart/form-data; boundary=x")] {
+                    let headers: Vec<(&str, &str)> = [("origin", "https://evil.example")].into_iter().chain(content_type.map(|said| ("content-type", said))).collect();
+                    let (status, said_as, said, grpc) = posted(&shard, false, path, &headers, body.clone()).await;
+                    assert_eq!((status, said_as.as_str(), grpc), (StatusCode::UNSUPPORTED_MEDIA_TYPE, "text/plain", None), "{path} {content_type:?}");
+                    assert!(String::from_utf8_lossy(&said).contains("send application/grpc"), "{path} {content_type:?}: {said:?}");
+                }
+                // Nor is OTLP over HTTP taken at this address, nor anything over HTTP/2 that does not say it is gRPC, nor what only ends so.
+                for (http2, content_type) in [(false, "application/x-protobuf"), (false, "application/json"), (true, "text/plain"), (true, "application/x-protobuf"), (true, "text/application/grpc")] {
+                    assert_eq!(posted(&shard, http2, path, &[("content-type", content_type)], body.clone()).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path} {content_type}");
+                }
+            }
+            // No row of any of it was taken, and each refusal was counted.
+            assert_eq!((metrics.records_in.load(Relaxed), metrics.rejected.load(Relaxed)), (0, 30));
+            // What says it is gRPC is taken as before: as the protocol has every client say it, with what may follow it, in any case.
+            for (signal, message) in &kinds {
+                for content_type in ["application/grpc", "application/grpc+proto", "Application/gRPC"] {
+                    let (status, said_as, _, grpc) = posted(&shard, true, signal.routes().1, &[("content-type", content_type), ("te", "trailers")], framed(message)).await;
+                    assert_eq!((status, said_as.as_str(), grpc.as_deref()), (StatusCode::OK, "application/grpc", Some("0")), "{content_type}");
+                }
+            }
+            shard.seal_now().await;
+        });
+        assert_eq!((metrics.records_in.load(Relaxed), metrics.rejected.load(Relaxed)), (18, 30));
+        // Every connection of the test is let go of before the server is.
+        drop(rt);
+        drop(shard);
+        tables.unwrap().shutdown().unwrap();
+        engine.shutdown().unwrap();
+        // The tables hold the rows of what said it was gRPC, and no row of anything else.
+        assert_eq!(rows_of(&dir.join("root/default/logs"), Shape::Otel), Some(6));
+        assert_eq!(rows_of(&dir.join("root/default/traces"), Shape::Traces), Some(6));
+        assert_eq!(rows_of(&dir.join("root/default/metrics"), Shape::Metrics), Some(6));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A server of one connection on a port of its own. It answers every
     /// request after `think` and asks its sender to end the connection at
