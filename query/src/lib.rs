@@ -1623,6 +1623,8 @@ impl Engine {
                     "lookups_us": work.lookups_ns.load(Relaxed) / 1000,
                     "footers_us": work.footers_ns.load(Relaxed) / 1000,
                     "versions_followed": work.versions_followed.load(Relaxed),
+                    "versions_read_for_parts": work.versions_read_for_parts.load(Relaxed),
+                    "parts_refused_at_reads": work.parts_refused_at_reads.load(Relaxed),
                     "index_files_opened": index.opened.load(Relaxed),
                     "index_files_opened_first": index.opened_first.load(Relaxed),
                     "index_first_levels_read_in_two": index.first_more.load(Relaxed),

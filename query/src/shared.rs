@@ -2803,6 +2803,78 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn no_more_versions_are_read_at_once_for_parts_than_a_reader_keeps() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-reads-{}", std::process::id()));
+        let (readers, mut table, store) = at_three_versions(&dir).await;
+        let name = asked_at(&readers[0]).await.0;
+        let (logs, holding) = Holding::of(&readers[2].tables()[0].1).await;
+        let most = crate::provider::TOLD_READ_AT_ONCE;
+        // The table takes one commit more than a reader reads versions at once, and this reader
+        // follows it to none of them: so many versions after the one it holds, each as a reader
+        // that holds it would ask parts at it.
+        let how = ParquetOptions { row_group_rows: 97, ..ParquetOptions::default() };
+        let mut ats = Vec::new();
+        for at in 0..=most {
+            put_as(&store, &mut table, &format!("f{at}"), &records(2_300 + 100 * at, 100, "prompt"), Shape::Otel, true, &how).await;
+            ats.push(asked_at_newest(&dir).await);
+        }
+        let lists: Vec<String> = ats.iter().map(|at| list_of(at.version)).collect();
+        let share = |at: At| Share::new(0, 1, when(), BTreeMap::from([(name.clone(), at)])).unwrap();
+        let (read, refused_at) = (|| logs.work.versions_read_for_parts.load(Relaxed), || logs.work.parts_refused_at_reads.load(Relaxed));
+        assert_eq!((read(), refused_at()), (0, 0));
+        // The store holds every list back. A part told each of the first so many waits for the read
+        // of its own version.
+        lists.iter().for_each(|list| holding.hold(list));
+        let shares: Vec<Arc<Share>> = ats.iter().map(|at| share(*at)).collect();
+        let mut waiting: Vec<_> = shares[..most].iter().map(|share| Box::pin(logs.part_of(share))).collect();
+        for part in waiting.iter_mut() {
+            assert!(futures::poll!(part.as_mut()).is_pending());
+        }
+        for list in &lists[..most] {
+            until("each version's list to be asked for", || holding.asked(list) == 1).await;
+        }
+        assert_eq!((read(), refused_at()), (most as u64, 0));
+        // A part told one version more is refused, in words that say the versions being read. No
+        // read is begun for it and nothing is asked of the store; it does not wait.
+        let refused = logs.part_of(&shares[most]).await.unwrap_err().to_string();
+        let being_read = ats[..most].iter().map(|at| at.version.to_string()).collect::<Vec<_>>().join(", ");
+        assert!(refused.contains(REFUSED) && refused.contains(&format!("is reading {most} other versions")) && refused.contains(&format!("({being_read})")), "{refused}");
+        assert!(refused.contains(&format!("it starts no read of version {}", ats[most].version)), "{refused}");
+        assert_eq!((read(), refused_at(), holding.asked(&lists[most])), (most as u64, 1, 0));
+        // A part told a version that is being read waits for that read and begins none; and one at
+        // the version the reader holds is planned.
+        let joined = share(ats[0]);
+        let joins = logs.part_of(&joined);
+        tokio::pin!(joins);
+        assert!(futures::poll!(&mut joins).is_pending());
+        logs.part_of(&Share::new(0, 1, when(), BTreeMap::new()).unwrap()).await.unwrap();
+        assert_eq!((read(), refused_at()), (most as u64, 1));
+        // One read ends: the two parts that waited for it are planned, of one asking for the list.
+        // Now the version that was refused is read.
+        holding.let_go(&lists[0]);
+        waiting.remove(0).await.unwrap();
+        joins.await.unwrap();
+        assert_eq!(holding.asked(&lists[0]), 1);
+        let again = share(ats[most]);
+        let last = logs.part_of(&again);
+        tokio::pin!(last);
+        assert!(futures::poll!(&mut last).is_pending());
+        until("the list of the version that was refused to be asked for", || holding.asked(&lists[most]) == 1).await;
+        assert_eq!((read(), refused_at()), (most as u64 + 1, 1));
+        // The store lets go of the rest, and every part is planned of the version it was told.
+        lists[1..].iter().for_each(|list| holding.let_go(list));
+        for part in waiting {
+            part.await.unwrap();
+        }
+        last.await.unwrap();
+        for (share, at) in shares[..most].iter().chain([&again]).zip(ats[..most].iter().chain([&ats[most]])) {
+            assert_eq!(share.versions(), BTreeMap::from([(name.clone(), *at)]));
+        }
+        assert_eq!((read(), refused_at()), (most as u64 + 1, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn the_read_of_a_version_goes_on_when_the_part_that_began_it_is_let_go_of() {
         let dir = std::env::temp_dir().join(format!("siglake-shared-let-go-{}", std::process::id()));
         let (readers, _table, _store) = at_three_versions(&dir).await;

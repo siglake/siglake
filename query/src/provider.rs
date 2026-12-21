@@ -243,6 +243,11 @@ impl Loaded {
 const TOLD_MOST: usize = 4;
 /// How long such a version is kept after a part was last planned at it.
 const TOLD_FOR: Duration = Duration::from_secs(60);
+/// The most versions of a table that are read at once for parts of
+/// questions ([`LogsTable::read_at`]): as many as are kept, since what one
+/// more read came to would take the place of one of theirs. A part told a
+/// version past them is refused, and the reader that asked runs it.
+pub(crate) const TOLD_READ_AT_ONCE: usize = TOLD_MOST;
 
 /// The versions of a table a reader keeps beside the one it answers its own
 /// questions from: those that parts of questions were told to be planned at
@@ -292,7 +297,8 @@ struct Told {
     held: Option<u64>,
     versions: Vec<(ToldAt, Arc<Loaded>)>,
     /// The versions being read for parts now, each with where its read
-    /// says what it came to ([`LogsTable::read_at`]): one read a version.
+    /// says what it came to ([`LogsTable::read_at`]): one read a version,
+    /// and no more than [`TOLD_READ_AT_ONCE`] of them.
     reading: Vec<(u64, Reading)>,
     /// Versions were let go since anyone forgot what was kept for them
     /// ([`LogsTable::forget`]): the gathered manifests they named.
@@ -422,6 +428,19 @@ fn not_read(why: NotRead, version: u64, held: u64, table: &str) -> DataFusionErr
             }
         }
     }
+}
+
+/// What a part is told whose version, `version` of a table its reader
+/// holds at version `held`, is neither kept nor being read while as many
+/// versions are being read for parts as are read at once: a refusal, with
+/// the versions being read (`reading`).
+fn reading_most(version: u64, held: u64, reading: impl Iterator<Item = u64>) -> DataFusionError {
+    let reading: Vec<String> = reading.map(|version| version.to_string()).collect();
+    crate::shared::refused(format!(
+        "the question is asked at version {version} of a table that this reader holds at version {held}, and this reader is reading {} other versions of the table for parts of questions, as many as it reads at once ({}): it starts no read of version {version} beside them",
+        reading.len(),
+        reading.join(", ")
+    ))
 }
 
 /// Lets go of what the process keeps of the gathered manifests at `gone`,
@@ -575,6 +594,12 @@ pub struct ScanWork {
     pub footers_ns: AtomicU64,
     /// Versions of the table read after the first, as it changed.
     pub versions_followed: AtomicU64,
+    /// Reads begun of a version that a part of a question was told and
+    /// this reader neither held nor kept ([`LogsTable::read_at`]).
+    pub versions_read_for_parts: AtomicU64,
+    /// Parts refused because as many versions were being read for parts
+    /// as are read at once ([`TOLD_READ_AT_ONCE`]).
+    pub parts_refused_at_reads: AtomicU64,
     /// Looks for a newer version that found none.
     pub looks_in_vain: AtomicU64,
 }
@@ -947,6 +972,19 @@ impl LogsTable {
     /// the version has no list, its metadata and its manifests likewise.
     /// Nothing sends that GET a second time while the first is slow, and
     /// nothing shorter than the client's time ends it.
+    ///
+    /// A read is of no question: it goes on when the parts that waited for
+    /// it are let go of, holds none of the places a reader has for
+    /// questions, and what it reads is held by no question's count. So the
+    /// reads are bounded by themselves: [`TOLD_READ_AT_ONCE`] of a table at
+    /// once, each a version's list at the most. A part told a version that
+    /// is neither kept nor being read while so many are being read is
+    /// refused, in words that say so, and the reader that asked for it runs
+    /// it; it starts no read and waits for none. Both are counted
+    /// ([`ScanWork::versions_read_for_parts`],
+    /// [`ScanWork::parts_refused_at_reads`]). Where a store is slow enough
+    /// to hold that many reads for their two minutes, the parts told other
+    /// versions are their own readers' for as long.
     async fn at(&self, version: u64, held: &Loaded) -> Result<Arc<Loaded>> {
         let mut reading = {
             let mut told = self.told.lock().expect(TOLD);
@@ -957,7 +995,12 @@ impl LogsTable {
             }
             match told.reading.iter().find(|(of, _)| *of == version) {
                 Some((_, reading)) => reading.clone(),
+                None if told.reading.len() >= TOLD_READ_AT_ONCE => {
+                    self.work.parts_refused_at_reads.fetch_add(1, Relaxed);
+                    return Err(reading_most(version, held.version, told.reading.iter().map(|(of, _)| *of)));
+                }
                 None => {
+                    self.work.versions_read_for_parts.fetch_add(1, Relaxed);
                     let reading = self.read_at(version);
                     told.reading.push((version, reading.clone()));
                     reading
