@@ -915,6 +915,27 @@
   1.0.0 and 1.0.1. `/metrics` says what is on its way back and what waited
   for it (`siglake_query_questions_memory_returning_bytes`,
   `_replies_waited`, `_waited_s`, `_not_back`).
+- **`siglake pack` gathers from an index file whose directory is longer
+  than what it reads first.** To gather a table's term pack the command
+  reads the end of each index file, its last megabyte or its last part in
+  128 where that is more, and takes the index's directory from there.
+  Where a directory began before what was read the command failed ("the
+  index directory of ... is longer than what was read"), and with it the
+  pack of the whole table: one such file was enough. A directory outgrows
+  a megabyte in an index of some millions of rows of many different words.
+  A table of a billion rows has two such among its 27 files, of 6.3 and
+  6.0 million rows: their index files of 115 MB and 110 MB end in
+  directories of 1.3 MB and 1.2 MB, and no pack of that table could be
+  gathered from all its files. Now the part of the directory that is
+  missing is asked for in one more request, that part and no more, and the
+  file is gathered from like any other. What a file's footer says of where
+  its index lies, and the index's trailer of where its directory lies, is
+  held to the file's size as the table has it before anything is read by
+  it: a file that says more is refused by name. A reader was not touched
+  by this: it has always read what it lacked of a directory. In 1.0.0 and
+  1.0.1. The way round there is `--min-rows` set above the rows of the
+  largest such file: the pack is then gathered from the files of more rows
+  alone, and a reader asks every other file itself.
 
 ## 1.0.1, 20 December 2026
 
