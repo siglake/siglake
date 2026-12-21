@@ -152,6 +152,47 @@
   costs 30.8 instructions where it cost 22.8: 4.3 cycles of a processor
   where it cost 2.7, in the build that was measured.
 
+- **A filter that asks for a word whose rows are kept as a list and lie
+  close together chooses them in less than half the time it took, and a
+  count behind such a filter took 28 ms and takes 20; rows that lie far
+  apart are chosen in the time they were.** A word's rows in a row group
+  are put into a set of the file's rows, a bit a row and 64 rows to a word
+  of the set. Each row's bit was put into its word as the row was reached,
+  and where the next row is of the same word its write waits for the one
+  before: a list of rows next to one another cost 4.3 cycles of a processor
+  a row to add, where rows a word apart cost 2.0. Where the walk takes eight
+  rows at once (a value most of whose rows are a byte apart) and the eight
+  are of one word of the set, their bits are now put together and the word
+  written once. Eight rows of more words than one are put in one after
+  another, and every row the walk takes by itself, as all were; the set is
+  the same after, and a list that is wrong is refused with the same words,
+  the rows before the wrong one in the set as they were. The walk also goes
+  on from the eighth row as it was told for the eight together, where it
+  was added up a second time as the eight were given: a count by a column
+  gains by that too.
+
+  On a machine of sixteen processors, each asked again of a reader that
+  keeps what it has read and each with the same rows: of a billion rows of
+  logs in 98 files, in sixteen builds of the reader that differ only in
+  where the index's code lies, the count by severity of the rows that hold
+  two words took 28 ms and takes 20 in every one (the adding itself 581 to
+  584 million cycles of a processor, and 224 to 229 million; the counting
+  358 to 365 million, and 324 to 334 million); in four of those builds the
+  count of the rows that hold a phrase and a word took 83 to 87 ms and
+  takes 80 to 84, by where a build lays the phrase's own loop, the adding
+  in it 316 million cycles and 117 to 120 million after; and of a billion
+  rows of more than seventeen thousand services the count by service of the
+  rows that hold a word took 158 to 161 ms and takes 154 to 156. Added from
+  lists made for it, rows next to one another cost 4.3 cycles a row and
+  cost 1.5, rows eight apart 2.4 and 1.5, and rows two and four apart by
+  chance 3.8 and 3.0, and 2.1 and 2.3. Rows sixteen or more apart, of which
+  no eight are of one word, cost the 14.4 instructions a row they cost, and
+  rows the walk takes one at a time the 26 to 30: no list cost more
+  instructions than it did. Rows a hundred and two hundred apart by chance
+  cost 3 to 6 per cent more cycles in the build that was measured (8.2 for
+  7.9, and 6.2 for 5.9) at the same instructions, and rows a thousand apart
+  a tenth fewer.
+
 - **The latest few rows the indexes chose are looked for by 32 streams, and
   not by 128.** Under a sort that keeps a few rows by the table's time
   (`order by timestamp desc limit 20`) a scan's row groups are dealt latest

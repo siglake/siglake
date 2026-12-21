@@ -1716,6 +1716,10 @@ impl TermRows<'_> {
     }
 
     /// Add the term's rows to `set`, which has a bit for every row of the file.
+    ///
+    /// Rows held as differences are walked into the set, and eight rows the
+    /// walk takes at once that are of one word of the set are put into it
+    /// together ([`Adding`]).
     pub fn add_to(&self, set: &mut [u64]) -> Result<()> {
         ensure!(u64::from(self.first_row) + u64::from(self.n_rows) <= set.len() as u64 * 64, "index: a row group lies outside its file");
         match self.words() {
@@ -1726,8 +1730,41 @@ impl TermRows<'_> {
                 }
                 Ok(())
             }
-            None => self.for_each(|row| set[(row / 64) as usize] |= 1 << (row % 64)),
+            None if self.bitmap => self.for_each(|row| set[(row / 64) as usize] |= 1 << (row % 64)),
+            None => rows_to(&self.raw, self.rows, self.first_row, self.n_rows, Adding(set)),
         }
+    }
+}
+
+/// Adds the rows it is given to a set of a bit a row ([`TermRows::add_to`]).
+struct Adding<'a>(&'a mut [u64]);
+
+impl TakesRows for Adding<'_> {
+    #[inline(always)]
+    fn row(&mut self, row: u32) {
+        self.0[(row / 64) as usize] |= 1 << (row % 64);
+    }
+
+    /// Eight rows of one word of the set are put into it together. Added
+    /// one after another, each row of a word waits for the word the row
+    /// before it wrote: where a term's rows lie close, most of what adding
+    /// them cost was that wait. Eight rows of more words than one are added
+    /// one after another, as every row was.
+    #[inline(always)]
+    fn eight(&mut self, before: u32, apart: &[u8; 8]) {
+        let first = before + u32::from(apart[0]);
+        let last = before + apart.iter().map(|byte| u32::from(*byte)).sum::<u32>();
+        if first / 64 != last / 64 {
+            return each_of_eight(self, before, apart);
+        }
+        #[cfg(test)]
+        EIGHTS_ADDED_TOGETHER.with(|added| added.set(added.get() + 1));
+        let (mut row, mut bits) = (before, 0u64);
+        for byte in apart {
+            row += u32::from(*byte);
+            bits |= 1 << (row % 64);
+        }
+        self.0[(first / 64) as usize] |= bits;
     }
 }
 
@@ -1844,6 +1881,9 @@ thread_local! {
     /// For the tests alone: how many counts on this thread read their set's
     /// words by index ([`TermRows::count_in`]).
     static COUNTS_BY_INDEX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// For the tests alone: how many times an adding on this thread put
+    /// eight rows into a set together ([`Adding`]).
+    static EIGHTS_ADDED_TOGETHER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a term's rows are walked eight at a time ([`for_each_row`]): where
@@ -1860,6 +1900,38 @@ thread_local! {
 /// cost 2.7 in the build that was measured.
 fn mostly_a_byte_apart(postings: &[u8], rows: u32) -> bool {
     postings.len().saturating_sub(rows as usize) < rows as usize / 8
+}
+
+/// What a walk gives a term's rows to ([`rows_to`]): any `FnMut(u32)`, or
+/// what can do better with eight rows at once than with each by itself.
+trait TakesRows {
+    /// A row of the file.
+    fn row(&mut self, row: u32);
+
+    /// Eight rows at once, where a walk takes eight: each is as many rows
+    /// after the one before it as its byte of `apart` says, the first after
+    /// `before`.
+    #[inline(always)]
+    fn eight(&mut self, before: u32, apart: &[u8; 8]) {
+        each_of_eight(self, before, apart);
+    }
+}
+
+/// Eight rows given one after another.
+#[inline(always)]
+fn each_of_eight(to: &mut (impl TakesRows + ?Sized), before: u32, apart: &[u8; 8]) {
+    let mut row = before;
+    for byte in apart {
+        row += u32::from(*byte);
+        to.row(row);
+    }
+}
+
+impl<F: FnMut(u32)> TakesRows for F {
+    #[inline(always)]
+    fn row(&mut self, row: u32) {
+        self(row)
+    }
 }
 
 /// Call `f` with each row of one term's postings: ordinals within the file,
@@ -1879,7 +1951,14 @@ fn mostly_a_byte_apart(postings: &[u8], rows: u32) -> bool {
 /// each: that eight rows are left, that eight bytes are, that none of them
 /// continues a difference, and that the eighth row is within the row group.
 #[inline]
-pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut f: impl FnMut(u32)) -> Result<()> {
+pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, f: impl FnMut(u32)) -> Result<()> {
+    rows_to(postings, rows, first_row, n_rows, f)
+}
+
+/// The walk of [`for_each_row`], for whatever takes rows: `to` is given each
+/// row, and eight at once wherever the walk takes eight.
+#[inline]
+fn rows_to(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut to: impl TakesRows) -> Result<()> {
     // Set in a byte that is not the last of its difference.
     const CONTINUES: u64 = 0x8080_8080_8080_8080;
     /// The row after `row`: one difference, read at `pos`, which is moved
@@ -1903,7 +1982,7 @@ pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut
     if !mostly_a_byte_apart(postings, rows) {
         for _ in 0..rows {
             row = next(postings, &mut pos, row, n_rows)?;
-            f(first_row + row);
+            to.row(first_row + row);
         }
         ensure!(pos == postings.len(), "index: postings have bytes left over");
         return Ok(());
@@ -1917,18 +1996,16 @@ pub fn for_each_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, mut
                     if eighth < u64::from(n_rows) {
                         #[cfg(test)]
                         EIGHTS_TAKEN.with(|taken| taken.set(taken.get() + 1));
-                        for byte in eight {
-                            row += u32::from(*byte);
-                            f(first_row + row);
-                        }
-                        (pos, left) = (pos + 8, left - 8);
+                        to.eight(first_row + row, eight);
+                        // No more than the row group's rows, which a `u32` counts.
+                        (pos, left, row) = (pos + 8, left - 8, eighth as u32);
                         continue;
                     }
                 }
             }
         }
         row = next(postings, &mut pos, row, n_rows)?;
-        f(first_row + row);
+        to.row(first_row + row);
         left -= 1;
     }
     ensure!(pos == postings.len(), "index: postings have bytes left over");
@@ -2848,6 +2925,126 @@ mod tests {
         assert_eq!(by_index(&term, &set[..set.len() - 1]), (2, 0));
     }
 
+    /// [`TermRows::add_to`] as it was for rows held as differences: each
+    /// row's bit put into its word of the set at once, the rows walked a row
+    /// at a turn.
+    fn add_to_at_every_row(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, set: &mut [u64]) -> Result<()> {
+        ensure!(u64::from(first_row) + u64::from(n_rows) <= set.len() as u64 * 64, "index: a row group lies outside its file");
+        for_each_row_one_by_one(postings, rows, first_row, n_rows, |row| set[(row / 64) as usize] |= 1 << (row % 64))
+    }
+
+    /// One term's rows added both ways to a set that is `before`: the two
+    /// sets after, which must be the same, as must how each way ended; and
+    /// eight rows put into the set together as many times as the postings
+    /// say they must be, once for each eight the walk takes (`eights_in`)
+    /// whose first row and last are of one word. Says the set, the error if
+    /// the adding ended in one, and those times. `given` is left holding the
+    /// rows the walk of a row at a turn gave, none if the set was refused.
+    fn adds_alike(postings: &[u8], rows: u32, first_row: u32, n_rows: u32, before: &[u64], given: &mut Vec<u32>) -> (Vec<u64>, Option<String>, u64) {
+        let term = TermRows { rows, first_row, n_rows, bitmap: false, raw: Cow::Borrowed(postings) };
+        let (mut old, mut new) = (before.to_vec(), before.to_vec());
+        let was = add_to_at_every_row(postings, rows, first_row, n_rows, &mut old).err().map(|err| format!("{err:#}"));
+        let (is, together) = times(&EIGHTS_ADDED_TOGETHER, || term.add_to(&mut new).err().map(|err| format!("{err:#}")));
+        assert!(old == new && was == is, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, to a set of {} words: at every row {was:?}, eight together {is:?}", before.len());
+        given.clear();
+        if u64::from(first_row) + u64::from(n_rows) <= before.len() as u64 * 64 {
+            let _ = for_each_row_one_by_one(postings, rows, first_row, n_rows, |row| given.push(row));
+        }
+        let must = eights_in(postings, rows, given.len()).iter().filter(|&&at| given[at] / 64 == given[at + 7] / 64).count() as u64;
+        assert_eq!(together, must, "{rows} rows from row {first_row} in a row group of {n_rows}, postings {postings:?}, to a set of {} words: the times eight rows were put in together", before.len());
+        (new, is, together)
+    }
+
+    #[test]
+    fn eight_rows_of_one_word_are_added_together_and_the_set_is_the_same() {
+        let mut given = Vec::new();
+        // What the set cannot tell: that eight rows of one word ARE put in together. Sixteen rows a
+        // byte apart from the file's first row are rows 1 to 16: two eights of the first word. From
+        // row 60, rows 61 to 68 are of two words and are added one after another, rows 69 to 76 of
+        // one. Rows eight apart: an eight of them is of one word only if it begins the word. Seven
+        // rows are no eight; nor are sixteen of a term the walk takes a row at a turn.
+        let empty = [0u64; 8];
+        assert_eq!(adds_alike(&[1; 16], 16, 0, 17, &empty, &mut given).2, 2);
+        assert_eq!(adds_alike(&[1; 16], 16, 60, 17, &empty, &mut given).2, 1);
+        assert_eq!(adds_alike(&[8; 8], 8, 56, 65, &empty, &mut given).2, 1);
+        assert_eq!(adds_alike(&[8; 8], 8, 0, 65, &empty, &mut given).2, 0);
+        assert_eq!(adds_alike(&[1; 7], 7, 0, 8, &empty, &mut given).2, 0);
+        let mut postings = vec![1u8; 14];
+        postings.extend([0x80, 0x01, 0x80, 0x01]);
+        assert!(!mostly_a_byte_apart(&postings, 16));
+        assert_eq!(adds_alike(&postings, 16, 0, 300, &empty, &mut given), (vec![0x7ffe, 0, 1 << 14, 0, 1 << 14, 0, 0, 0], None, 0));
+        // A bit a row, in a row group that begins off a word's first row (rows 8, 10 and 23), is
+        // walked as bits and added a row at a time, as it was.
+        let bits = [0b0000_0101u8, 0b1000_0000];
+        let mut set = [1u64 << 63];
+        let together = times(&EIGHTS_ADDED_TOGETHER, || TermRows { rows: 3, first_row: 8, n_rows: 16, bitmap: true, raw: Cow::Borrowed(&bits) }.add_to(&mut set).unwrap()).1;
+        assert_eq!((set, together), ([1 << 63 | 1 << 8 | 1 << 10 | 1 << 23], 0));
+        // Rows next to one another, rows 8, 9, 63, 64 and 65 apart, which are of the next word or
+        // not, and rows further apart than a word; none to twenty of them, so that an eight ends a
+        // word, begins one and lies across two, and a walk ends inside an eight. The row group begins
+        // where a word does and where none does. The set holds nothing, every row, or some: what it
+        // held it holds.
+        let mut wanted = Vec::new();
+        for rows in 0..=20u32 {
+            for step in [1u8, 2, 8, 9, 31, 63, 64, 65, 127] {
+                for first_row in [0u32, 1, 57, 60, 63, 64, 100] {
+                    let postings = vec![step; rows as usize];
+                    let n_rows = rows * u32::from(step) + 1;
+                    let words = (first_row + n_rows).div_ceil(64) as usize;
+                    for (held, more) in [(0u64, 0usize), (u64::MAX, 0), (0x8421_0842_1084_2108, 2)] {
+                        let before = vec![held; words + more];
+                        let (after, end, _) = adds_alike(&postings, rows, first_row, n_rows, &before, &mut given);
+                        assert_eq!(end, None, "{rows} rows by {step} from row {first_row}");
+                        // The set by the rows themselves, and not by the adding as it was.
+                        wanted.clone_from(&before);
+                        (1..=rows).for_each(|row| wanted[((first_row + row * u32::from(step)) / 64) as usize] |= 1 << ((first_row + row * u32::from(step)) % 64));
+                        assert_eq!(after, wanted, "{rows} rows by {step} from row {first_row}");
+                        // The last row is one past the row group: the rows before it are in the set.
+                        if rows > 0 {
+                            let (after, end, _) = adds_alike(&postings, rows, first_row, n_rows - 1, &before, &mut given);
+                            wanted.clone_from(&before);
+                            (1..rows).for_each(|row| wanted[((first_row + row * u32::from(step)) / 64) as usize] |= 1 << ((first_row + row * u32::from(step)) % 64));
+                            assert_eq!((after, end.as_deref()), (wanted.clone(), Some("index: a posting is outside its row group")), "{rows} rows by {step} from row {first_row}");
+                        }
+                        // A set a word too short for the row group is refused, and left as it was.
+                        if words > 0 {
+                            let (after, end, together) = adds_alike(&postings, rows, first_row, n_rows, &before[..words - 1], &mut given);
+                            assert_eq!((after.as_slice(), end.as_deref(), together), (&before[..words - 1], Some("index: a row group lies outside its file"), 0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eight_rows_of_one_word_are_added_together_and_the_set_is_the_same_of_any_postings() {
+        // A million terms by chance, their rows next to one another, up to 3 apart, up to 9, or up to
+        // 127 (eight rows are of one word often, now and then, hardly ever), each to a set by chance:
+        // empty, full, or of words by chance; as long as the row group needs, longer, or a word too
+        // short. Slow where `RUST_BACKTRACE` is set, as the walk's test by chance is: every error
+        // made keeps where it was made.
+        let mut next = by_chance(0x2545_f491_4f6c_dd1d);
+        let (mut postings, mut before, mut given) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut well, mut refused, mut together) = (0u32, 0u32, 0u64);
+        for _ in 0..1_000_000 {
+            let apart = [1, 3, 9, 127][(next() % 4) as usize];
+            let (rows, first_row, n_rows) = postings_by_chance(&mut next, apart, &mut postings);
+            let (first_row, n_rows) = (first_row % 2_048, n_rows.min(8_192));
+            let words = ((first_row + n_rows).div_ceil(64) as usize + [0, 0, 0, 1, 2][(next() % 5) as usize]).saturating_sub(usize::from(next() % 16 == 0));
+            let kind = next() % 3;
+            before.clear();
+            before.extend((0..words).map(|_| [0, u64::MAX, next() << 16 ^ next()][kind as usize]));
+            let (_, end, eights) = adds_alike(&postings, rows, first_row, n_rows, &before, &mut given);
+            well += u32::from(end.is_none());
+            refused += u32::from(end.as_deref() == Some("index: a row group lies outside its file"));
+            together += eights;
+        }
+        // A good share end well, a good many sets are refused, and eight rows went into a set
+        // together many times: as many as the postings said they must, term by term (`adds_alike`).
+        assert!(well > 150_000 && refused > 30_000 && together > 300_000, "{well} ended well, {refused} were refused for a set too short, eight rows were put in together {together} times");
+    }
+
     #[test]
     fn rows_taken_eight_at_a_time_only_where_few_are_further_apart() {
         // Fewer bytes past one a row than an eighth of the rows: a term of fewer than eight rows
@@ -2871,15 +3068,15 @@ mod tests {
     }
 
     /// A term's postings made by chance, of none to eighty-nine rows, and one
-    /// time in three of fewer than thirty: mostly rows a byte apart, as the
-    /// terms that are walked most are, with longer differences among them,
-    /// few or many, some said in more bytes than they need or in one too
-    /// many; cut short now and then, or with a byte too many. With
-    /// them, what a walk is told: the rows the term has, which now and then
-    /// are a row or eight fewer than the postings hold, or more; the row
-    /// group's first row; and its rows, which end at the term's last row,
-    /// before it or after it.
-    fn postings_by_chance(next: &mut impl FnMut() -> u64, postings: &mut Vec<u8>) -> (u32, u32, u32) {
+    /// time in three of fewer than thirty: mostly rows a byte apart (1 to
+    /// `apart` rows after the row before), as the terms that are walked most
+    /// are, with longer differences among them, few or many, some said in
+    /// more bytes than they need or in one too many; cut short now and then,
+    /// or with a byte too many. With them, what a walk is told: the rows the
+    /// term has, which now and then are a row or eight fewer than the
+    /// postings hold, or more; the row group's first row; and its rows, which
+    /// end at the term's last row, before it or after it.
+    fn postings_by_chance(next: &mut impl FnMut() -> u64, apart: u64, postings: &mut Vec<u8>) -> (u32, u32, u32) {
         postings.clear();
         let (in_all, longer_in) = (next() % [30, 90, 90][(next() % 3) as usize], [256, 64, 16, 4][(next() % 4) as usize]);
         let mut last = 0u64;
@@ -2887,7 +3084,7 @@ mod tests {
             let delta = match next() % longer_in {
                 0 => [next() % 0x4000, next() % 0x20_0000, next() % 0x1000_0000, next() % (1 << 32)][(next() % 4) as usize] as u32,
                 1 => 0,
-                _ => (1 + next() % 127) as u32,
+                _ => (1 + next() % apart) as u32,
             };
             difference(postings, delta, if next() % 32 == 0 { 1 + (next() % 6) as usize } else { 1 });
             last += u64::from(delta);
@@ -2923,7 +3120,7 @@ mod tests {
         let (mut old, mut new, mut postings) = (Vec::new(), Vec::new(), Vec::new());
         let (mut well, mut by_eights, mut with_longer, mut taken) = (0u32, 0u32, 0u32, 0u64);
         for _ in 0..3_000_000 {
-            let (rows, first_row, n_rows) = postings_by_chance(&mut next, &mut postings);
+            let (rows, first_row, n_rows) = postings_by_chance(&mut next, 127, &mut postings);
             let (given, end) = walks_alike(&postings, rows, first_row, n_rows, &mut old, &mut new);
             let eights = end.is_none() && given >= 8 && mostly_a_byte_apart(&postings, rows);
             well += u32::from(end.is_none());
