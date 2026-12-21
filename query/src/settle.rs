@@ -660,9 +660,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_plan_asked_for_is_an_end_that_settles() {
         let engine = reader("ends-planned", a_byte()).await;
-        let before = done(&engine);
+        let (before, asked) = (done(&engine), engine.settling.giving.asked());
         engine.explained(ALL, None).await.unwrap_or_else(|why| panic!("{why}"));
         assert_eq!((done(&engine) - before, held(&engine), read(&engine)), (1, 0, FILES));
+        // And the allocator is to be given its occasion then, as at a question's end.
+        assert_eq!(engine.settling.giving.asked() - asked, 1);
     }
 
     /// And it is under way while it is made: in a reader that keeps
