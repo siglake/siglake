@@ -3283,7 +3283,7 @@ one record of each, one kernel, and a disk that keeps what it says it has
 flushed.
 
 Every start counted here was made by one program: the reading of a log
-as it is described here, before eleven later changes. Those are that a
+as it is described here, before fifteen later changes. Those are that a
 found request which is refused takes of its file's room, and that what
 is said of one file is held to a size (both below); that a table being
 closed is not taken for open by the look at the tables; that this look
@@ -3294,11 +3294,18 @@ said its first only; that it says why of each table it could not open,
 and holds what it says and keeps of one reason to a size; that a
 look which cannot list a directory of the log fails and says so, where
 it took such a directory for one that holds nothing; that the reading
-of what a log has left does the same; and that a start ends where the
-name of a log is there and cannot be read, where it made a new one. The
-points were not started on again after them, and by reading none of the
-eleven changes a start at any of them, where every directory could be
-listed and every log's name read. No start
+of what a log has left does the same; that a start ends where the name
+of a log is there and cannot be read, where it made a new one; that it
+ends where the name reads and is no name, where it took what it read;
+that it ends where the name's file holds nothing and the log has
+segments, and says a line where it makes a name over such a file in a
+log without them; that a name is written beside its file and renamed
+into its place; and that a start ends where the kind of the log of a
+table nobody had made is there and cannot be read, or names none, where
+it took the server's own. The points were not started on again after
+them, and by reading none of the fifteen changes a start at any of
+them, where every directory could be listed and every log's name and
+kind read whole or were not there yet. No start
 at the 3,597 points said damage, and a
 request is a found one only behind damage that is said: so none was
 found, nothing was said of a file but its torn end, and a request that
@@ -3597,6 +3604,15 @@ path of `--wal-dir` in `RequiresMountsFor=` is started after the mount
 and not without it, and on Kubernetes a pod's volumes are mounted
 before its containers start.
 
+A `--wal-dir` that is the root of an ext4 volume holds `lost+found`,
+which only root may list. The reading of what a log has left lists
+every directory in `--wal-dir`, so a server that is not root ends at
+its start there, and names `lost+found`; 1.0.1 ended there too, without
+the path. Give the server a directory under the volume's root for its
+log, or the right to list `lost+found`: on Kubernetes an `fsGroup` on
+the pod gives its group the volume with what is in it, as the manifests
+in `deploy/k8s` do.
+
 One reason is said and kept in 4 KiB at the most, under the words that
 say which table: a store's refusal carries whatever the store answered
 with, and of a longer one the end is cut, with a word that it was. Two
@@ -3638,27 +3654,46 @@ starts, and does not read their rows into the table a second time. What
 a server remembers of the requests it took is remembered under the name
 as well ("Requests sent again").
 
-So a name is not replaced. A start that finds `log-name` there and
-cannot read it (an error of the volume, no permission, bytes that are
-no text) ends and says which file. Later than the start, the table
-whose log it is is not opened, and a request that names it is told to
-send again. A `log-name` that holds nothing while the log has segments
-is the same: the name they were written under is lost. Under a new name
-the server would find no segment committed, read again those that are
-committed and still in the log, and have their rows in the table twice;
-and a request sent again would not be known, and would be taken a
-second time. 1.0.0 and 1.0.1 made a new name wherever the file did not
-read. A name is made only where the file is not there, or holds nothing
-in a log without segments, which is what 1.0.0 or 1.0.1 left of a first
-start that was cut short as the name was written. From 1.0.2 the name
-is written beside the file and renamed into its place: the file is not
-there, or holds a name whole.
+So a name is not replaced. Where `log-name` is there and cannot be read
+(an error of the volume, no permission, bytes that are no text), or
+reads and is no name, which is 32 characters of lower-case hexadecimal
+(zero bytes where the name was, a name cut short), the server does not
+go on under another name. It says which file, and of what the file
+holds only how long it is. A `log-name` that holds nothing while the
+log has segments is the same: the name they were written under is lost.
+Under another name the server would find no segment committed, read
+again those that are committed and still in the log, and have their
+rows in the table twice; and a request sent again would not be known,
+and would be taken a second time. 1.0.0 and 1.0.1 made a new name
+wherever the file did not read, and took whatever it read for the name.
+
+A start reads the name of the server's own log, and ends where it
+cannot. Of a table's log it reads the name only where that log holds a
+segment, and ends likewise. A table's log without a segment is passed
+over at a start: the server says it is ready, and the first request
+that names the table finds the name that cannot be read. The table is
+not opened and the request is told to send again, as is each request
+after it, and the server's log has a line that begins `the table` for
+each opening that failed so: one for each request that names the table
+while no opening of it is under way.
+
+A name is made only where the file is not there, or holds nothing in a
+log without segments, which is what 1.0.0 or 1.0.1 left of a first
+start that was cut short as the name was written. The server says a
+line when it makes a name over such a file: what it remembered of
+requests under a name that the file held before is not known under the
+new one. From 1.0.2 the name is written beside the file, as
+`log-name.new`, synced and renamed into its place, and the directory is
+synced before the name is used: the file is not there, or holds a name
+whole. A `log-name.new` that a stop in between left is written over by
+the next making, and is never read.
 
 A server stopped by this is started again so:
 
-1. See whether the file reads after all: its permissions, the state of
-   the volume. Once it reads, start the server: nothing is read twice,
-   and nothing is forgotten.
+1. See whether the file reads after all, and as a name: its
+   permissions, the state of the volume, 32 characters of lower-case
+   hexadecimal in it. Once it does, start the server: nothing is read
+   twice, and nothing is forgotten.
 2. If what was in the file is lost, look for the name in the table. The
    newest `metadata/v<N>.metadata.json` of the table (for a table in a
    catalog, the file that `siglake catalog where` names) has under
@@ -3666,9 +3701,13 @@ A server stopped by this is started again so:
    the table in the last thirty days. This log's is the one whose value
    names a segment whose file is in this log's directory: the start in
    a file's name is a time in milliseconds, which two logs share only
-   by chance. Write its 32 characters into `log-name`, and nothing
-   else, and start the server: the files named there are let go of
-   unread, and the requests it remembered are known.
+   by chance. Where other servers write the same table, each has a log
+   and an entry of its own, and an entry under the name that another
+   server's `log-name` holds is that server's, whatever it names: look
+   there first. Write the 32 characters of this log's entry into
+   `log-name`, and nothing else, and start the server: the files named
+   there are let go of unread, and the requests it remembered are
+   known.
 3. If none of them names a file that is in the log, no commit says of
    any file there that its rows are in the table. Remove `log-name` and
    start the server: it makes a new name and reads every file once.
@@ -3678,13 +3717,34 @@ A server stopped by this is started again so:
    the server all the same. Nothing is lost. The segments that the last
    commits before the stop put into the table, and whose files were not
    deleted yet, are read again, and their rows are in the table twice:
-   which those are cannot be told from the log alone. A server that was
-   stopped in order leaves no segment in its log (no file `.wal`), and
-   has none to read twice.
+   which those are cannot be told from the log alone. What the server
+   remembered of requests is not known under the new name here either.
+   A server that was stopped in order, and had let go of every file,
+   leaves no segment in its log (no file `.wal`), and has none to read
+   twice.
+
+A server that runs takes up a mended name by itself where the log is a
+table's: the name is read each time the table is opened, which is at
+the next request that names it, or, in a server that started while the
+catalog was away and is not ready yet, at the next look after the
+table's wait. The name of the server's own log is read at a start
+only, and a start that ended is made again.
 
 Do not put the name of another log into the file: two logs under one
-name write over each other's entry in the table, and neither is then
-kept from reading its segments a second time.
+name write over each other's entry in the table, neither is then kept
+from reading its segments a second time, and a file of this log that
+the other's entry names is let go of unread.
+
+The log of a table says one thing more, in the file `kind` beside
+`log-name`: which kind of telemetry its requests are, `logs`, `traces`
+or `metrics`. It is wanted of a table that nobody has made yet, whose
+first rows were in the log and in no commit when the server stopped: a
+table that is made says what it is, whatever the file holds. Where the
+`kind` of such a table's log is there and cannot be read, or names no
+kind, the look does not open the table, and a start ends there and says
+which file. 1.0.0 and 1.0.1 took the server's own kind for it. Write
+the kind that was sent to the table into the file, and start the
+server. Only a `kind` that is not there is the server's own kind.
 
 ## Moving from 1.0.0
 

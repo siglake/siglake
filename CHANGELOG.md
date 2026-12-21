@@ -71,11 +71,18 @@
   and a kill in the middle of its write. A log that 1.0.1 was
   killed on is read as before: its torn end, the request it was cut short
   in, is left out, and now said.
-- **A start ends where the name of its log cannot be read**, and where
-  the file `log-name` holds nothing in a log that has segments: 1.0.1
-  made a new name there, under which rows could be put into the table a
-  second time (under Fixed, below). "The name of a log" in
-  docs/running.md says how such a server is started again.
+- **A server does not go on where the name of a log cannot be read**,
+  or reads and is no name, or where the file `log-name` holds nothing
+  in a log that has segments: 1.0.1 made a new name there, or took what
+  it read, and rows could be put into the table a second time (under
+  Fixed, below). A start reads the name of the server's own log, and
+  ends where it cannot. Of a table's log it reads the name only where
+  that log holds a segment, and ends likewise; a table's log without a
+  segment is passed over, the server says it is ready, and the first
+  request that names the table is told to send again, as is each after
+  it. A start ends likewise where the file `kind` of the log of a table
+  that nobody has made yet cannot be read, or names no kind. "The name
+  of a log" in docs/running.md says how such a server is started again.
 - **An ingest server that may use less than 32 GiB keeps less for its
   merges, unless it is told.** `--merge-keep-mb` was 4,096 whatever the
   memory. Where the process may use less than 32 GiB (its control group's
@@ -1076,19 +1083,47 @@
   the old one. The name is what a commit says under which segments of
   the log are in the table, so under a new one the server read again
   the segments that were committed and still in the log, and their rows
-  were in the table twice. That took both of two things: a server
-  stopped, by a kill or a loss of power, between a commit and the
-  deletion of that commit's segment files; and at the next start a
-  `log-name` that was there, did not read (an error of the volume,
-  bytes that are no text) and could be written. No row was lost by it.
-  The requests the server remembered were not known under the new name
-  either, and one that was sent again was taken a second time. Now such
-  a start ends, or the table is not opened, with an error that names
-  the file. A name is made only where the file is not there, or holds
-  nothing in a log without segments, and it is written beside the file
-  and renamed into its place, so that the file is not there or holds a
-  name whole. "The name of a log" in docs/running.md says how a server
-  stopped by this is started again without reading anything twice.
+  were in the table twice. That took both of two things. The file of a
+  committed segment was still in the log when the server stopped: the
+  server was stopped, by a kill or a loss of power, between a commit
+  and the deletion of that commit's segment files; or the file had
+  stayed after its commit, because its deletion had failed, or the sync
+  of its directory after that, or because what its requests are
+  remembered by could not be kept beside the log. And at the next start
+  the `log-name` was there, did not read (an error of the volume, bytes
+  that are no text) and could be written; or it read as something that
+  was not the name (zero bytes where the name was, a name cut short),
+  which was taken for the name and nothing written. No row was lost by
+  it. The requests the server remembered were not known under the other
+  name either, and one that was sent again was taken a second time. Now
+  such a start ends, or the table is not opened, with an error that
+  names the file: a name is 32 characters of lower-case hexadecimal,
+  and what a file holds that is not one is not read as one. A name is
+  made only where the file is not there, or holds nothing in a log
+  without segments, where the server says a line that it did; and it
+  is written beside the file and renamed into its place, so that the
+  file is not there or holds a name whole. "The name of a log" in
+  docs/running.md says how a server stopped by this is started again
+  without reading anything twice.
+- **The kind of a table's log is not taken for the server's own where
+  it cannot be read.** The log of a table says which kind of telemetry
+  its requests are, in a file `kind`, for a table that nobody has made
+  yet. In 1.0.0 and 1.0.1 a file that did not read, or named no kind,
+  was taken for one that is not there, and the log for one of the
+  server's own kind. That took three things together: rows in the log
+  of a table that no commit had made yet, which is a server stopped
+  between the table's first request and its first commit; a `kind`
+  there that did not read, or named no kind; and a table of another
+  kind than the server's own. Then the table was made for the server's
+  own kind, and the requests in the log were read into it as requests
+  of that kind. No error was said: the table had rows that were not
+  what was sent (three rows of logs for three spans where it was
+  tried; what such rows keep of the spans was not looked into), and
+  the file of the log was let go of, so that the requests were nowhere
+  as they were sent. Now the look does not open such a table, and a
+  start ends there, with an error that names the file; a table that is
+  made says what it is, as before, and only a `kind` that is not there
+  is the server's own.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with

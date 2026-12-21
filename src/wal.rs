@@ -625,11 +625,28 @@ pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
 
 /// The name a write-ahead log goes by in the table its rows are committed
 /// to ([`record`]): kept in the log's directory, and made when the
-/// directory is first used.
+/// directory is first used. Where a name is made over a file that held
+/// nothing, the server says so in a line ([`name_of`]).
+pub fn log_name(wal_dir: &Path) -> Result<String> {
+    let (name, said) = name_of(wal_dir)?;
+    if let Some(said) = said {
+        eprintln!("{said}");
+    }
+    Ok(name)
+}
+
+/// Whether `name` is one that a log has: 32 characters of lower-case
+/// hexadecimal, which is how a name has been made since logs had names.
+fn is_name(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// [`log_name`], and with the name the line to say where it was made over
+/// a file that held nothing.
 ///
 /// A name is not replaced. What a commit says of the log's segments it
 /// says under the name, and the requests a server remembers are
-/// remembered under it ([`crate::seen::seed`]): under a new one a start
+/// remembered under it ([`crate::seen::seed`]): under another one a start
 /// would find no segment committed, read again those that are and whose
 /// files are still in the log, and put their rows in the table a second
 /// time; and a request sent again would not be known. So a name is made
@@ -638,25 +655,43 @@ pub fn disk_bytes(wal_dir: &Path) -> Option<u64> {
 /// segment, which is what a first making left that was cut short when a
 /// name was still written into the file itself. A file that is there and
 /// cannot be read, for whatever reason, is an error that names it. So is
-/// one that holds nothing while the log has segments: the name they were
-/// written under is lost then, by a making over a name that did not
-/// read, cut short, or by another hand.
+/// one that reads and holds no name ([`is_name`]): nothing but zero
+/// bytes, which are text to whoever reads them, a name cut short,
+/// something typed wrong. Taken for the name, that would be another name
+/// as much as a new one is. And so is a file that holds nothing while
+/// the log has segments: the name they were written under is lost then,
+/// by a making over a name that did not read, cut short, or by another
+/// hand.
+///
+/// Requests remembered under a name that a file held before it held
+/// nothing are not known under the name made over it: the line says so,
+/// since nothing else would.
 ///
 /// The name is written beside the file and put in its place by a rename,
 /// once its bytes are synced: the file is not there, or holds a name
-/// whole. And the name is in the directory before a commit bears it: no
-/// commit bears a name that a loss of power takes back.
-pub fn log_name(wal_dir: &Path) -> Result<String> {
+/// whole. What a stop before the rename leaves beside it is written over
+/// by the next making and never read. And the name is in the directory
+/// before a commit bears it: no commit bears a name that a loss of power
+/// takes back.
+fn name_of(wal_dir: &Path) -> Result<(String, Option<String>)> {
     let path = wal_dir.join("log-name");
+    let unread = |why: String| anyhow::anyhow!("the name of the log could not be read from {}, and no new one is made in its place, under which the segments that are committed and still in the log would be read into the table a second time (the guide says how the name is found again): {why}", path.display());
+    let mut over_nothing = false;
     match std::fs::read_to_string(&path) {
-        Ok(name) if !name.trim().is_empty() => return Ok(name.trim().to_string()),
+        Ok(kept) if !kept.trim().is_empty() => {
+            if !is_name(kept.trim()) {
+                return Err(unread(format!("the {} bytes it holds are no name, which is 32 characters of lower-case hexadecimal", kept.len())));
+            }
+            return Ok((kept.trim().to_string(), None));
+        }
         Ok(_) => {
             if !segment_files(wal_dir)?.is_empty() {
                 bail!("{} holds no name while segments are in the log: the name they were written under is lost, and no new one is made in its place, under which those of them that are committed would be read into the table a second time (the guide says how the name is found again)", path.display());
             }
+            over_nothing = true;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => bail!("the name of the log could not be read from {}, and no new one is made in its place, under which the segments that are committed and still in the log would be read into the table a second time (the guide says how the name is found again): {err}", path.display()),
+        Err(err) => return Err(unread(err.to_string())),
     }
     std::fs::create_dir_all(wal_dir).with_context(|| format!("create {}", wal_dir.display()))?;
     let name = uuid::Uuid::now_v7().simple().to_string();
@@ -667,7 +702,8 @@ pub fn log_name(wal_dir: &Path) -> Result<String> {
     std::fs::rename(&new, &path).with_context(|| format!("rename {} to {}", new.display(), path.display()))?;
     // The name is in the directory before a commit bears it.
     File::open(wal_dir).and_then(|dir| dir.sync_all()).with_context(|| format!("sync {}", wal_dir.display()))?;
-    Ok(name)
+    let said = over_nothing.then(|| format!("{} held nothing, and the log has no segment: a name is made for the log, and what a server remembered of requests under a name that the file held before is not known under the new one", path.display()));
+    Ok((name, said))
 }
 
 /// A server's hold on the directory of its log, for as long as it runs.
@@ -3925,6 +3961,20 @@ mod tests {
         let err = format!("{:#}", log_name(&dir).unwrap_err());
         assert!(err.contains(&unread(&file)), "{err}");
         std::fs::remove_dir(&file).unwrap();
+        // What reads and is no name is not taken for one: zero bytes
+        // where the name was, which are text to whoever reads them; a
+        // name cut short; one in capitals. The error says how long the
+        // file is, and nothing of what it holds.
+        for no_name in [vec![0u8; 32], name.as_bytes()[..20].to_vec(), b"0123456789ABCDEF0123456789ABCDEF".to_vec()] {
+            std::fs::write(&file, &no_name).unwrap();
+            let err = format!("{:#}", log_name(&dir).unwrap_err());
+            assert!(err.contains(&unread(&file)) && err.ends_with(&format!("the {} bytes it holds are no name, which is 32 characters of lower-case hexadecimal", no_name.len())), "{err:?}");
+            assert_eq!(std::fs::read(&file).unwrap(), no_name);
+        }
+        // A name with the end of a line after it is that name.
+        std::fs::write(&file, format!("{name}\n")).unwrap();
+        assert_eq!(name_of(&dir).unwrap(), (name.clone(), None));
+        std::fs::remove_file(&file).unwrap();
         // A link that leads nowhere is not there: a name is made, in a
         // file of the log's own and not where the link led.
         std::os::unix::fs::symlink(dir.join("nowhere"), &file).unwrap();
@@ -3935,8 +3985,13 @@ mod tests {
         // A file that holds nothing, in a log without a segment: what a
         // first making left that was cut short. A name is made.
         std::fs::write(&file, b" \n").unwrap();
-        let again = log_name(&dir).unwrap();
+        let (again, said) = name_of(&dir).unwrap();
         assert!(again.len() == 32 && again != made);
+        // The server says so, in a line: what was remembered of
+        // requests under a name the file held before is not known under
+        // this one. Of a name that it reads it says nothing.
+        assert!(said.is_some_and(|said| said.starts_with(&format!("{} held nothing", file.display()))));
+        assert_eq!(name_of(&dir).unwrap(), (again.clone(), None));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), again);
         // The same in a log that has a segment: the name it was written
         // under is lost, which is said, and nothing is written.
@@ -3949,7 +4004,15 @@ mod tests {
         assert!(std::fs::read(&file).unwrap().is_empty());
         // Taken away, it is not there, segments or none: a name is made.
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(log_name(&dir).unwrap().len(), 32);
+        let (anew, said) = name_of(&dir).unwrap();
+        assert!(is_name(&anew) && said.is_none());
+        // What a stop between the writing of a name and its rename leaves
+        // beside the file is written over by the next making, and never
+        // read.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(dir.join("log-name.new"), b"what a making cut short left").unwrap();
+        let after = log_name(&dir).unwrap();
+        assert!(is_name(&after) && after != anew && !dir.join("log-name.new").exists());
         // The name is put in its place by a rename and not written into
         // the file: so a file that holds nothing and may not be written
         // has a name all the same. Whoever may write every file, as root
