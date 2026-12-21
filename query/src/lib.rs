@@ -1818,6 +1818,11 @@ impl Engine {
     pub async fn explained(&self, sql: &str, may: Option<&[String]>) -> Result<String, Unanswered> {
         #[cfg(test)]
         self.fault();
+        // Making a plan reads of the files' metadata as a question does,
+        // and it is a question to what the reader holds: under way while
+        // the plan is made, and what it took past the allowance is let go
+        // of when it has been made or given up ([`settle`]).
+        let _ended = self.settling.begin();
         self.load_named(sql).await.map_err(Unanswered::failed)?;
         let frame = self.asked(sql, may).await.map_err(|err| self.unasked(sql, err))?;
         // What the scans were planned to read, before any row is: the files,

@@ -1057,15 +1057,20 @@
   of itself, and askers that began together waited together. It is now
   let go of when the question that took it ends, however it ends
   (answered, failed, out of time, let go of by its asker, its rows left
-  half read), on a thread that answers nobody. The caches of footers
-  and of index directories are locked while entries are taken out of
-  them and not while those are freed, so a question that begins
-  meanwhile, or a scan that asks for a footer, waits for neither. A
-  reader told to keep nothing between questions (`--keep-no-data`,
-  `--metadata-cache-mb 0`) lets go as each question begins as well, as
-  it did, so that a question finds nothing of what the one before it
-  held: that is within the question's time now, and `begin_ms` says
-  it. In 1.0.0 and 1.0.1.
+  half read), on a thread that answers nobody, and so is what the
+  making of a plan took that was asked for and not run. The caches of
+  footers and of index directories, and what is held of the packs'
+  directories, are locked while entries are taken out of them and not
+  while those are freed, so a question that begins meanwhile, or a
+  scan that asks for a footer, waits for neither. Where the reader
+  lets go of a footer as a scan reads it, and the footer had no packed
+  form yet when what is held was counted, it is let go of altogether:
+  its packed form, landing meanwhile, was kept and not counted. A
+  reader told to keep nothing between questions
+  (`--keep-no-data`, `--metadata-cache-mb 0`) lets go as each question
+  begins as well, as it did, so that a question finds nothing of what
+  the one before it held: that is within the question's time now, and
+  `begin_ms` says it. In 1.0.0 and 1.0.1.
 - **A merge goes through where the terms of the file it makes take more
   than 4 GiB of dictionary.** The index of a merged file is one row group,
   and the writer kept the place of each dictionary block within its row

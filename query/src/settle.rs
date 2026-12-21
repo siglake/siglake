@@ -58,10 +58,9 @@ pub(crate) struct Settling {
     /// it has taken out what goes; where it has counted what is held and
     /// taken nothing out yet; where what was taken out is freed, by
     /// a settling or by the beginning of a question that lets go itself;
-    /// how long a settling waits before it begins where the thread that
-    /// would let it go on is the one it is done on; how many questions
-    /// have come to their beginning, how many settlings have been done,
-    /// and how many were under way at once at the most.
+    /// the thread the last settling was done on; how many questions have
+    /// come to their beginning, how many settlings have been done, and
+    /// how many were under way at once at the most.
     #[cfg(test)]
     pub(crate) before: Arc<Latch>,
     #[cfg(test)]
@@ -71,7 +70,7 @@ pub(crate) struct Settling {
     #[cfg(test)]
     pub(crate) freeing: Arc<Latch>,
     #[cfg(test)]
-    pub(crate) slow: Mutex<Option<std::time::Duration>>,
+    pub(crate) by: Mutex<Option<std::thread::ThreadId>>,
     #[cfg(test)]
     pub(crate) begun: AtomicUsize,
     #[cfg(test)]
@@ -170,7 +169,7 @@ impl Settling {
             #[cfg(test)]
             freeing: Default::default(),
             #[cfg(test)]
-            slow: Default::default(),
+            by: Default::default(),
             #[cfg(test)]
             begun: Default::default(),
             #[cfg(test)]
@@ -245,9 +244,9 @@ impl Settling {
     /// 2. the directories' lists of terms, without which a term is found in
     ///    its block, a round before its rows, and footers as a scan reads
     ///    them, which are then held packed and made again when asked for,
-    ///    with no request: both by when they were asked for. A footer not
-    ///    yet packed when it is counted has nothing to be held in, and
-    ///    goes altogether;
+    ///    with no request: both by when they were asked for. A footer
+    ///    that goes so and was not yet packed when it was counted has
+    ///    nothing to be held in, and goes altogether;
     /// 3. what is left of the directories, a fortieth of what they were, and
     ///    of the footers, a ninth: without it a file's data is read a round
     ///    later.
@@ -255,6 +254,13 @@ impl Settling {
     /// What is let go of is taken out of the tables' caches here and
     /// returned, to be freed where the caller drops it: under none of the
     /// caches' locks ([`Parted`]).
+    ///
+    /// It is come to with every letting go ([`Settling::let_go`]): in a
+    /// settling, which is done on a thread that answers nobody or, on a
+    /// runtime of one thread or none, where the question ended; and where
+    /// a question begins in a reader that keeps nothing. A reader told to
+    /// keep none of the files' metadata has taken all of it out before
+    /// this counts, and this finds what has landed since, if anything.
     fn trim(&self) -> Parted {
         type Paths = std::collections::HashSet<object_store::path::Path>;
         // (when asked for, table, whether an index, path, bytes, of them entries of blocks, of them lists)
@@ -351,10 +357,7 @@ impl Settling {
         {
             let at_once = self.at_once.0.fetch_add(1, SeqCst) + 1;
             self.at_once.1.fetch_max(at_once, SeqCst);
-            let slow = *self.slow.lock().expect("a test's wait");
-            if let Some(slow) = slow {
-                std::thread::sleep(slow);
-            }
+            *self.by.lock().unwrap_or_else(PoisonError::into_inner) = Some(std::thread::current().id());
             self.before.pass();
         }
         let one = self.one();
@@ -472,8 +475,9 @@ pub(crate) mod tests {
     /// has ended and a settling has been done; the footer is then held
     /// until the next end, or read once more than a test counts. And it
     /// keeps footers whole, none packed: a footer is packed on a thread of
-    /// its own, and a packed form that lands while a settling takes footers
-    /// out is not in what the settling counted, and stays.
+    /// its own, and when its packed form lands is that thread's to say. The
+    /// test that wants one to land while a settling takes footers out
+    /// lands it itself.
     pub(crate) async fn reader(what: &str, options: Options) -> Engine {
         let dir = crate::kept::tests::scratch(what);
         let (location, store, mut table) = made(&dir, "logs").await;
@@ -612,6 +616,33 @@ pub(crate) mod tests {
             assert_eq!((done(&engine), held(&engine)), (before, FILES as usize), "under way");
         }
         assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
+    }
+
+    /// A plan asked for and not run is a question to what the reader
+    /// holds: making it reads the footers, and they are let go of when it
+    /// has been made.
+    #[tokio::test]
+    async fn a_plan_asked_for_is_an_end_that_settles() {
+        let engine = reader("ends-planned", a_byte()).await;
+        let before = done(&engine);
+        engine.explained(ALL, None).await.unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!((done(&engine) - before, held(&engine), read(&engine)), (1, 0, FILES));
+    }
+
+    /// And it is under way while it is made: in a reader that keeps
+    /// nothing, a question that ends meanwhile leaves it what is held.
+    #[tokio::test]
+    async fn a_plan_being_made_is_under_way_in_a_reader_that_keeps_nothing() {
+        let engine = reader("planned-under-way", nothing()).await;
+        let before = done(&engine);
+        {
+            let planning = engine.explained(ALL, None);
+            tokio::pin!(planning);
+            assert!(futures::poll!(planning.as_mut()).is_pending());
+            engine.run(ALL).await.unwrap();
+            assert_eq!((done(&engine) - before, held(&engine)), (1, FILES as usize), "let go of under a plan being made");
+        }
+        assert_eq!((done(&engine) - before, held(&engine)), (2, 0));
     }
 
     /// When its rows, given a batch at a time, are let go of half read:
@@ -779,8 +810,10 @@ pub(crate) mod tests {
 
     /// And so is what the beginning of a question took out in a reader
     /// that keeps nothing, which the next question to begin waits for the
-    /// same lock of.
-    #[tokio::test(flavor = "multi_thread")]
+    /// same lock of. The question is held on a thread of the runtime, so
+    /// the runtime has two whatever the machine: the other keeps the time
+    /// this waits by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_a_beginning_took_out_is_freed_after_its_lock_is_let_go_of_in_a_reader_that_keeps_nothing() {
         let engine = Arc::new(reader("freed-after-begun", nothing()).await);
         let _closed = engine.settling.freeing.closed();
@@ -818,8 +851,11 @@ pub(crate) mod tests {
     /// And it waits for a settling that is under way, within its time, and
     /// says so: it is not answered while this holds the settling with its
     /// lock, `begin_ms` holds that wait, and the question's time holds
-    /// `begin_ms`.
-    #[tokio::test(flavor = "multi_thread")]
+    /// `begin_ms`. The fifty milliseconds are a floor that a reader which
+    /// waits always meets, and nothing is asked to be done within a time.
+    /// The question waits on a thread of the runtime, which has two
+    /// whatever the machine: the other keeps the time this waits by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reader_that_keeps_nothing_waits_as_a_question_begins_for_a_settling_under_way() {
         let engine = Arc::new(reader("keeps-nothing-waits", nothing()).await);
         let _closed = engine.settling.within.closed();
@@ -881,30 +917,34 @@ pub(crate) mod tests {
 
     /// Where the runtime has no thread to give a settling, one thread
     /// answering everything, it is done where the question ends: it has
-    /// been done when the question's answer is handed over.
+    /// been done when the question's answer is handed over, and by the
+    /// thread that answered.
     #[tokio::test]
     async fn on_a_runtime_of_one_thread_a_settling_is_done_where_the_question_ends() {
         let engine = reader("one-thread", a_byte()).await;
-        *engine.settling.slow.lock().unwrap() = Some(Duration::from_millis(100));
         let before = done(&engine);
+        *engine.settling.by.lock().unwrap() = None;
         engine.run(ALL).await.unwrap();
         assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
+        assert_eq!(*engine.settling.by.lock().unwrap(), Some(std::thread::current().id()), "done on another thread");
     }
 
-    /// And so where a question ends outside any runtime.
+    /// And so where a question ends outside any runtime: by the thread
+    /// that let go of its rows, and done when it has.
     #[test]
     fn outside_a_runtime_a_settling_is_done_where_the_question_ends() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (engine, rows, before) = runtime.block_on(async {
             let engine = reader("no-runtime", a_byte()).await;
-            *engine.settling.slow.lock().unwrap() = Some(Duration::from_millis(100));
             let before = done(&engine);
             let mut rows = engine.rows_within("select body from logs", Within::default()).await.unwrap_or_else(|why| panic!("{why}"));
             assert!(rows.next().await.is_some_and(|rows| rows.is_ok()));
             (engine, rows, before)
         });
         assert!(held(&engine) > 0 && done(&engine) == before);
+        *engine.settling.by.lock().unwrap() = None;
         drop(rows);
         assert_eq!((done(&engine) - before, held(&engine)), (1, 0));
+        assert_eq!(*engine.settling.by.lock().unwrap(), Some(std::thread::current().id()), "done on another thread");
     }
 }

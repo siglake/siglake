@@ -1725,17 +1725,37 @@ To see what holds a server's or a reader's memory:
   data files, ranges of up to a MiB are kept
   (`--storage-cache-range-kib`, 1,024): a column of a row group read whole
   is megabytes, and a scan reads more of them than may be kept.
-  A question holds what it reads of the files' metadata for as long as
-  it runs, whatever the allowance: a trace asked for by its id holds the
-  footer of every file with a span of it. What is past the allowance is
-  let go of when the question ends, however it ends, those asked for
-  longest ago first, and freed on a thread that answers nobody: no
-  question that begins meanwhile does it or waits for it. A reader
-  told to keep nothing (`--keep-no-data`, `--metadata-cache-mb 0`)
-  also lets go of all it is not to keep as each question begins, so
-  that a question finds nothing of what the one before it held. That
-  is within the question's time, and `begin_ms` of its `stats` says
-  how long it took.
+  A question may read more of the files' metadata than the allowance:
+  a trace asked for by its id reads the footer of every file with a
+  span of it. What is held past the allowance is let go of when a
+  question ends, however it ends (a plan asked for and not run is a
+  question in this), what was asked for longest ago first, and freed
+  on a thread that answers nobody: no question that begins meanwhile
+  does it or waits for it. Of an index file's directory the reader may
+  hold less in place of nothing (its blocks as runs, without its lists
+  of terms). Such a directory is made again, and the ones the new were
+  made from are freed together when the letting go is done: until then
+  both are held. After a trace asked for by its id that was 1,653
+  directories, 93 MiB made again in 36, and the reader's resident
+  memory rose no more than 1 MiB above what it was when the answer was
+  made. The allowance is the reader's and not a question's: one
+  question's end lets go under another that is under way still, and
+  that one reads again, or makes again from its packed form, what it
+  asks for a second time, as a scan does of what its planning read.
+  Two things may land when their question has ended, and are then held
+  until the next question ends: a footer asked for ahead of the scan
+  that wants it, and the packed form of a footer, which is made beside
+  the question that read it. So of a footer the reader keeps as a scan
+  reads it, within its allowance: where its packed form lands when
+  what is held has been counted, the packed form is not in the count,
+  and the reader is past its allowance by such packed forms until the
+  next question ends. A reader told to keep nothing
+  (`--keep-no-data`, `--metadata-cache-mb 0`) also lets go of all it
+  is not to keep as each question begins, those two with the rest,
+  under whatever else is under way, so that a question finds nothing
+  of what the one before it held. That is within the question's time,
+  and `begin_ms` of its `stats` says how long it took. A question's
+  end lets go of nothing there while another is under way.
 - **What the questions under way work with**, which has a most for all of
   them together (`--questions-memory-mib`: half of what the reader's
   memory leaves beside the above, 2,968 MiB of 8 GiB). It counts the

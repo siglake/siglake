@@ -721,22 +721,26 @@ impl Indexes {
 
     /// Hold each directory made again (a path, the directory, and the one
     /// it was made from) in the place of the one it was made from, where
-    /// that is still the one held. Returns the ones no longer wanted: those
-    /// replaced, and those made again of a directory that is not held any
-    /// more.
+    /// that is still the one held. Returns the ones no longer wanted, none
+    /// of them freed here, under the cache's lock: every one a directory
+    /// was made again from, which this may be the last to hold where the
+    /// cache holds another by now or none, and those made again of a
+    /// directory that is not the one held any more.
     fn held_instead(&self, made: Vec<(Path, Arc<OpenIndex>, Arc<OpenIndex>)>) -> Vec<Arc<OpenIndex>> {
+        let mut unwanted = Vec::with_capacity(2 * made.len());
         let mut open = self.open.lock().expect("index cache");
-        made.into_iter()
-            .map(|(path, new, old)| match open.get_mut(&path) {
+        for (path, new, old) in made {
+            match open.get_mut(&path) {
                 Some(held) if Arc::ptr_eq(held, &old) => {
                     // What was asked of it while it was made again is not forgotten.
                     new.asked.store(held.asked.load(Relaxed), Relaxed);
                     *held = new;
-                    old
                 }
-                _ => new,
-            })
-            .collect()
+                _ => unwanted.push(new),
+            }
+            unwanted.push(old);
+        }
+        unwanted
     }
 
     /// `index` with less of its directory: its blocks as runs, and without
@@ -2515,8 +2519,12 @@ mod tests {
                     let now = less.open.lock().unwrap().get(&key).unwrap().clone();
                     assert!(!Arc::ptr_eq(&before, &now));
                     let late = less.holding_less(&before, true, true);
+                    // Neither is wanted then, and neither is freed under the cache's lock: the one it was made
+                    // from, which nothing else may hold by now, is handed back with the one made of it.
+                    let held = Arc::strong_count(&before);
                     let unwanted = less.held_instead(vec![(key.clone(), late.clone(), before.clone())]);
-                    assert!(Arc::ptr_eq(&now, less.open.lock().unwrap().get(&key).unwrap()) && unwanted.len() == 1 && Arc::ptr_eq(&unwanted[0], &late));
+                    assert!(Arc::ptr_eq(&now, less.open.lock().unwrap().get(&key).unwrap()) && unwanted.len() == 2 && Arc::ptr_eq(&unwanted[0], &late));
+                    assert!(Arc::ptr_eq(&unwanted[1], &before) && Arc::strong_count(&before) == held + 1, "freed under the cache's lock");
                     less.made_again.lock().unwrap().clear();
                 }
                 if n == 3 && q == 11 {

@@ -113,7 +113,10 @@ questions and is never one itself.
 - `stats`: what answering took. `elapsed_ms` is always there; the other
   keys say what was read of the store and may change between versions.
   `elapsed_ms` is counted from the moment the reader takes the question
-  up, before it does anything for it. `begin_ms` is the part of it that
+  up, before it reads or lets go of anything for it. What comes before
+  that is not in it (the taking of the request, and the wait for a
+  thread to answer it on), nor is the reckoning of these `stats` at the
+  end. `begin_ms` is the part of it that
   passed before the question's own work began (what a reader told to
   keep nothing between questions lets go of there), `load_ms` the
   reading of the tables' versions after that, which the first question
