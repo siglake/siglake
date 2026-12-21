@@ -6854,4 +6854,185 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    /// Spans asked for by their trace. Each file of spans lists its rows by
+    /// trace, and the plan goes by that ([`LogsTable::rows_by_key`],
+    /// [`by_key`]): a file whose keys list no row for the trace is read no
+    /// further, and of the others the rows the keys name are read. A row
+    /// the keys left out would be a span missing from its trace, with
+    /// nothing to say so.
+    mod by_key {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use siglake::iceberg::TableOptions;
+        use siglake::parquet_out::ParquetOptions;
+
+        use super::super::*;
+        use crate::short::tests::{made_as, put_with};
+        use crate::{Engine, Options};
+
+        /// What a server builds beside a file of spans, and the same with
+        /// no rows listed by trace: a file written before files had keys.
+        const KEYED: &str = "time-buckets,group-counts,seg3,positions,fields,minutes,keys,resource-attributes";
+        const UNKEYED: &str = "time-buckets,group-counts,seg3,positions,fields,minutes";
+        /// The one of the table's five files that is written so.
+        const UNKEYED_FILE: usize = 3;
+
+        /// A span as it was written, and the file it is in.
+        struct Span {
+            trace: Vec<u8>,
+            id: Vec<u8>,
+            at: i64,
+            service: String,
+            file: usize,
+        }
+
+        fn bytes(column: &arrow::array::ArrayRef) -> Vec<Vec<u8>> {
+            let column = arrow::compute::cast(column, &DataType::Binary).unwrap();
+            column.as_binary::<i32>().iter().map(|value| value.unwrap_or_default().to_vec()).collect()
+        }
+
+        /// A trace as a question writes it.
+        fn x(trace: &[u8]) -> String {
+            format!("X'{}'", hex(trace).to_uppercase())
+        }
+
+        /// A trace or a span's name as an answer writes it.
+        fn hex(id: &[u8]) -> String {
+            id.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        /// The one column of an answer's rows.
+        fn column(answer: &crate::Answer) -> Vec<serde_json::Value> {
+            let said: serde_json::Value = serde_json::from_str(&answer.to_json().unwrap()).unwrap();
+            said["rows"].as_array().unwrap().iter().map(|row| row.as_object().unwrap().values().next().unwrap().clone()).collect()
+        }
+
+        /// Every answer is worked out from the spans as they were written,
+        /// by nothing of the reader's, and the reader's is to be the same:
+        /// of a trace in one file, of one whose spans are in two, of one
+        /// with spans in the file that lists none by trace, of the traces
+        /// of a file's first and last rows and of its least and greatest,
+        /// of a trace no file holds, of several at once, of two conditions
+        /// on the trace at once, and with a time that cuts through files, a
+        /// value of a column the index holds, a count and a limit beside
+        /// it. And the keys did choose: of a trace in one file, the rows
+        /// the plan has from the indexes are that trace's and few more.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn spans_asked_for_by_trace_are_the_spans_the_rows_themselves_say() {
+            let dir = std::env::temp_dir().join(format!("siglake-by-key-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            // The generator's spans come a request at a time, some five hundred
+            // to a request and within it by service, so a trace's spans are
+            // apart: a file that begins in the middle of a request shares
+            // traces with the file before it.
+            let all = siglake::spangen::generated(6_000, 11);
+            let (traces, ids) = (bytes(all.column_by_name(col::TRACE_ID).unwrap()), bytes(all.column_by_name(col::SPAN_ID).unwrap()));
+            let times = all.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<Int64Type>().values().to_vec();
+            let services = arrow::compute::cast(all.column_by_name(col::SERVICE_NAME).unwrap(), &DataType::Utf8).unwrap();
+            let services = services.as_string::<i32>();
+            let begins = [0, 1_250, 2_250, 3_750, 4_750, all.num_rows()];
+            let (location, store, mut table) = made_as(&dir, "spans", TableOptions { shape: Shape::Traces, fields: true, ..TableOptions::default() }).await;
+            let how = ParquetOptions { row_group_rows: 200, ..ParquetOptions::default() };
+            let mut spans = Vec::new();
+            for (file, rows) in begins.windows(2).enumerate() {
+                let set = if file == UNKEYED_FILE { UNKEYED } else { KEYED };
+                put_with(&store, &mut table, &format!("spans{file}"), &all.slice(rows[0], rows[1] - rows[0]), Shape::Traces, false, &how, set).await;
+                spans.extend((rows[0]..rows[1]).map(|row| Span { trace: traces[row].clone(), id: ids[row].clone(), at: times[row], service: services.value(row).to_string(), file }));
+            }
+
+            // The traces asked for, each chosen by where its spans are.
+            let mut held: BTreeMap<&[u8], BTreeSet<usize>> = BTreeMap::new();
+            for span in &spans {
+                held.entry(span.trace.as_slice()).or_default().insert(span.file);
+            }
+            let in_files = |files: &[usize]| -> Vec<u8> {
+                let found = held.iter().find(|(_, held)| held.iter().copied().eq(files.iter().copied()));
+                found.unwrap_or_else(|| panic!("no trace has its spans in the files {files:?} and no other")).0.to_vec()
+            };
+            let (single, across, across_unkeyed, unkeyed_alone) = (in_files(&[1]), in_files(&[1, 2]), in_files(&[2, UNKEYED_FILE]), in_files(&[UNKEYED_FILE]));
+            let of_file = |file: usize| spans.iter().filter(move |span| span.file == file);
+            let (first, last) = (of_file(2).next().unwrap().trace.clone(), of_file(2).last().unwrap().trace.clone());
+            let (least, greatest) = (of_file(0).map(|span| &span.trace).min().unwrap().clone(), of_file(0).map(|span| &span.trace).max().unwrap().clone());
+            let absent = vec![0xEE; 16];
+            assert!(!held.contains_key(absent.as_slice()));
+            let service = spans.iter().find(|span| span.trace == across).unwrap().service.clone();
+            let mut times_across: Vec<i64> = spans.iter().filter(|span| span.trace == across).map(|span| span.at).collect();
+            times_across.sort_unstable();
+            let middle = times_across[times_across.len() / 2];
+
+            let engine = Engine::with_catalog(&[("spans".to_string(), location)], &Options { traces_tables: vec!["spans".to_string()], ..Options::default() }, None).unwrap();
+            engine.run("select count(*) from spans").await.unwrap();
+            let said = |answer: &crate::Answer| -> Vec<String> {
+                assert!(!answer.truncated);
+                let mut ids: Vec<String> = column(answer).iter().map(|id| id.as_str().unwrap().to_string()).collect();
+                ids.sort();
+                ids
+            };
+            let written = |holds: &dyn Fn(&Span) -> bool| -> Vec<String> {
+                let mut ids: Vec<String> = spans.iter().filter(|span| holds(*span)).map(|span| hex(&span.id)).collect();
+                ids.sort();
+                ids
+            };
+
+            let several = [&single, &across, &across_unkeyed, &absent, &last];
+            let among = |traces: &[&Vec<u8>], span: &Span| traces.iter().any(|trace| **trace == span.trace);
+            let mut asked: Vec<(String, Box<dyn Fn(&Span) -> bool + '_>)> = Vec::new();
+            for trace in [&single, &across, &across_unkeyed, &unkeyed_alone, &first, &last, &least, &greatest, &absent] {
+                asked.push((format!("trace_id = {}", x(trace)), Box::new(move |span: &Span| span.trace == *trace)));
+            }
+            asked.push((format!("{} = trace_id", x(&across)), Box::new(|span: &Span| span.trace == across)));
+            asked.push((format!("trace_id in ({})", several.iter().map(|trace| x(trace)).collect::<Vec<_>>().join(", ")), Box::new(|span: &Span| among(&several, span))));
+            asked.push((format!("trace_id in ({}, {}) and trace_id = {}", x(&single), x(&across), x(&across)), Box::new(|span: &Span| span.trace == across)));
+            asked.push((format!("trace_id = {} and trace_id = {}", x(&single), x(&across)), Box::new(|_: &Span| false)));
+            asked.push((format!("trace_id in ({}, {}, {}) and timestamp_ns >= {middle}", x(&single), x(&across), x(&across_unkeyed)), Box::new(|span: &Span| among(&[&single, &across, &across_unkeyed], span) && span.at >= middle)));
+            asked.push((format!("trace_id = {} and timestamp_ns < {middle}", x(&across)), Box::new(|span: &Span| span.trace == across && span.at < middle)));
+            asked.push((format!("trace_id = {} and service_name = '{service}'", x(&across)), Box::new(|span: &Span| span.trace == across && span.service == service)));
+            asked.push((format!("trace_id = {} and service_name = 'no-such-service'", x(&across)), Box::new(|_: &Span| false)));
+            asked.push((format!("trace_id = {} order by timestamp_ns", x(&across_unkeyed)), Box::new(|span: &Span| span.trace == across_unkeyed)));
+            for (condition, holds) in &asked {
+                let sql = format!("select span_id from spans where {condition}");
+                let answer = engine.run(&sql).await.unwrap_or_else(|why| panic!("{sql}: {why:#}"));
+                let (told, wrote) = (said(&answer), written(holds.as_ref()));
+                assert!(told == wrote, "{sql}: {} spans said, {} written; {}", told.len(), wrote.len(), answer.stats);
+                // The same counted, and the first of them a limit lets through.
+                let sql = format!("select count(*) from spans where {}", condition.split(" order by ").next().unwrap());
+                let answer = engine.run(&sql).await.unwrap_or_else(|why| panic!("{sql}: {why:#}"));
+                let counted = column(&answer);
+                assert!(counted == [serde_json::json!(wrote.len())], "{sql}: {counted:?} counted, {} written; {}", wrote.len(), answer.stats);
+                let sql = format!("select span_id from spans where {condition} limit 2");
+                let answer = engine.run(&sql).await.unwrap_or_else(|why| panic!("{sql}: {why:#}"));
+                let few = said(&answer);
+                assert!(few.len() == wrote.len().min(2) && few.iter().all(|id| wrote.contains(id)), "{sql}: {few:?}; {}", answer.stats);
+            }
+            // A trace that is not asked for, which no key answers: every span of the others.
+            let answer = engine.run(&format!("select span_id from spans where trace_id <> {}", x(&single))).await.unwrap();
+            assert_eq!(said(&answer).len(), spans.iter().filter(|span| span.trace != single).count());
+
+            // Two conditions on the trace at once: the rows both name, which
+            // are fewer than the first names alone.
+            let named = |condition: String| {
+                let engine = &engine;
+                async move { engine.run(&format!("select span_id from spans where {condition}")).await.unwrap().stats["rows_from_index"].as_u64().unwrap_or(0) }
+            };
+            let (either, one) = (named(format!("trace_id in ({}, {})", x(&single), x(&across))).await, named(format!("trace_id = {}", x(&across))).await);
+            let both = named(format!("trace_id in ({}, {}) and cast(trace_id as bytea) = {}", x(&single), x(&across), x(&across))).await;
+            assert!(both == one && one < either, "{both} rows by both, {one} by the one, {either} by either");
+
+            // The keys chose. Of a trace in one file the indexes name that
+            // trace's rows and few beside them (a key is shared by what
+            // hashes alike), in no file but the one without keys is
+            // anything else to be read, and nothing is asked of the three
+            // files whose keys hold nothing of it.
+            let answer = engine.run(&format!("select span_id from spans where trace_id = {}", x(&single))).await.unwrap();
+            let (of_trace, unkeyed) = (said(&answer).len() as u64, of_file(UNKEYED_FILE).count() as u64);
+            let figure = |name: &str| answer.stats[name].as_u64().unwrap_or(0);
+            assert!(of_trace > 0 && figure("rows_from_index") >= of_trace && figure("rows_from_index") < of_trace + 200, "{}", answer.stats);
+            assert!(figure("rows_to_read") >= of_trace && figure("rows_to_read") <= unkeyed + of_trace + 400 && figure("files_to_read") == 2, "{}", answer.stats);
+            let service = &spans.iter().find(|span| span.trace == single).unwrap().service;
+            let answer = engine.run(&format!("select span_id from spans where trace_id = {} and service_name = '{service}'", x(&single))).await.unwrap();
+            assert!(answer.stats["files_asked"].as_u64() == Some(2), "{}", answer.stats);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
