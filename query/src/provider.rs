@@ -500,6 +500,44 @@ pub struct ScanOptions {
 const PACK_FILES_MIN: usize = siglake::pack::FILES_LEAST;
 const PACK_FILES_SHARE: usize = 4;
 
+/// How many files a count is held to, for the tallies of the term packs:
+/// `of_all`, the files the whole question counts inside its range of
+/// time, told before a part's own were taken from them, where `own` of
+/// them are this scan's to count; and none where none is, a part with no
+/// file of its own to count asking no tally. For a question that is not a
+/// part the two are one count.
+///
+/// The tallies of the term packs are asked when a question counts a fourth
+/// of the table's files or more ([`LogsTable::through_tallies`]). A part
+/// counts its own files, and held to that count one part among five or
+/// more never asks the tallies: it asks each of its files' indexes by
+/// itself, where a tally the reader keeps answers for every file its pack
+/// was gathered from. So the count a part is held to, for the tallies, is
+/// the whole question's. Measured on a table of 412 files with a pack of
+/// 36 of them, among seven readers that had each answered a part of
+/// another count: the six counts the tallies answer read 126 MB held to
+/// their own files and 26 MB held to the whole question's, which is what
+/// one reader reads, in the same time; a count the tallies do not answer
+/// read and waited the same. What it costs a reader is paid once for a
+/// pack: the pack's directory (half a megabyte there) is read before the
+/// part's files are asked, and the tally (a fifth of one) where it
+/// answers. Nothing a key chooses comes into it: rows chosen by a key are
+/// not counted from the tallies, by a part or by the whole question.
+///
+/// For the packs themselves, and for which of its files are asked first,
+/// a part is held to its own files, as any question is
+/// ([`LogsTable::through_packs`], [`LogsTable::unpacked`]). A pack answers
+/// with a term's rows in every file it was gathered from, and each part
+/// that asks it reads all of that for the files that are its own: on the
+/// same table, sixteen parts held to the whole question's files read
+/// 1,093 MB where they read 199 MB of their files' own indexes, and the
+/// slowest part took longer. And files asked first by the whole
+/// question's count wait for nothing where the tally does not answer:
+/// the same bytes, and a third more time.
+fn counted_of_all(of_all: usize, own: usize) -> usize {
+    if own == 0 { 0 } else { of_all }
+}
+
 /// What scans have done since the process started.
 #[derive(Debug, Default)]
 pub struct ScanWork {
@@ -991,6 +1029,28 @@ impl LogsTable {
         let indexes: HashSet<&Path> = versions().flat_map(|version| version.indexes()).collect();
         self.indexes.forget_tails(|path| indexes.contains(path));
         forget_gathered(&gone, versions());
+    }
+
+    /// The version of the table a reader that asks has the parts of a
+    /// question planned at: the one it answers from, by the table's name
+    /// among readers, with how many files that version lists and the digest
+    /// of the list as this reader holds it ([`crate::shared::At`]). The
+    /// readers of the other parts are told all of it, and one that holds
+    /// another list of the version refuses its part.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no reader asks another for a part of a question yet"))]
+    pub(crate) async fn asked_at(&self) -> Result<(String, crate::shared::At)> {
+        let held = self.loaded().await?;
+        Ok((crate::shared::named(&self.store.url), held.ranked().at(held.version)))
+    }
+
+    /// Version `version` of the table as the parts of a question are asked
+    /// at it, read beside the one held where it is another, for a test of
+    /// a table whose earlier version no reader at hand holds.
+    #[cfg(test)]
+    pub(crate) async fn asked_at_version(&self, version: u64) -> Result<(String, crate::shared::At)> {
+        let held = self.loaded().await?;
+        let loaded = if version == held.version { held } else { self.at(version, &held).await? };
+        Ok((crate::shared::named(&self.store.url), loaded.ranked().at(version)))
     }
 
     /// Lets go of the versions kept for parts of questions that no part was
@@ -2032,7 +2092,10 @@ impl LogsTable {
             if time.holds(file) { &mut inside } else { &mut cut }.push(file.clone());
         }
         // Of a part of the table ([`crate::shared`]): rows are counted file
-        // by file, so of the files the part owns.
+        // by file, so of the files the part owns. How many files the whole
+        // question counts is told before the part's own are taken: whether
+        // the packs' tallies are asked goes by that ([`counted_of_all`]).
+        let of_all = inside.len();
         if let Some(part) = self.part(share.as_deref(), &loaded)? {
             part.dealt(crate::shared::Dealt::Files);
             inside.retain(|file| part.owns(&file.key));
@@ -2053,8 +2116,9 @@ impl LogsTable {
         // a row read, where they answer. The terms' rows are then wanted
         // only for the files the range cuts through.
         // A file no pack was gathered from is asked itself, beside the
-        // packs and not after them.
-        let n_inside = inside.len();
+        // packs and not after them. A part with no file of its own to
+        // count asks no tally.
+        let n_inside = counted_of_all(of_all, inside.len());
         let unpacked = self.unpacked(&loaded, asked);
         let (early_inside, inside): (Vec<File>, Vec<File>) = inside.into_iter().partition(|file| unpacked(file));
         let (early_cut, cut): (Vec<File>, Vec<File>) = cut.into_iter().partition(|file| unpacked(file));
@@ -4301,6 +4365,11 @@ impl LogsTable {
         // among the parts: told of every part's files, before this part's
         // are taken from them.
         let apart = part.as_ref().is_some_and(|part| inside.iter().chain(&cut).any(|file| part.deals_apart(file.size)));
+        // How many files the whole question has inside its range of time,
+        // told before the part's own are taken: whether the packs' tallies
+        // are asked goes by the files the whole question counts
+        // ([`counted_of_all`]).
+        let of_all = inside.len();
         if let Some(part) = &part {
             inside.retain(|file| part.reaches(&file.key, file.size));
             cut.retain(|file| part.reaches(&file.key, file.size));
@@ -4357,13 +4426,16 @@ impl LogsTable {
         // and not after them.
         let whole = question.is_some() && newest.is_none() && enough.is_none();
         let (n_inside, n_cut) = (inside.len(), cut.len());
+        // Where rows are only counted, no key chose among the files, and
+        // the tallies go by the files the whole question counts.
+        let counted = if count_only { counted_of_all(of_all, n_inside) } else { n_inside };
         let unpacked = self.unpacked(&loaded, n_inside + n_cut);
         let (early_inside, inside): (Vec<File>, Vec<File>) = inside.into_iter().partition(|file| whole && unpacked(file));
         let (early_cut, cut): (Vec<File>, Vec<File>) = cut.into_iter().partition(|file| whole && unpacked(file));
         let no_cut = cut.is_empty();
         let through = async {
             let tallied = match (&question, count_only && whole) {
-                (Some(question), true) => self.through_tallies(&loaded, question, &[], n_inside).await?,
+                (Some(question), true) => self.through_tallies(&loaded, question, &[], counted).await?,
                 _ => None,
             };
             let over = match (&question, whole) {
@@ -4821,6 +4893,20 @@ mod tests {
 
     fn all(words: &[&str]) -> Node {
         Node::Leaf(Text::All(words.iter().map(|w| w.to_string()).collect()))
+    }
+
+    #[test]
+    fn a_count_is_held_to_the_files_the_whole_question_counts_for_the_tallies() {
+        // A question that is not a part counts every file in its range of time: its own count.
+        for in_range in [0, 1, 7, 3_810] {
+            assert_eq!(counted_of_all(in_range, in_range), in_range);
+        }
+        // A part is held to the whole question's, however few of the files are its own,
+        for (in_range, own) in [(16, 4), (16, 2), (3_810, 545), (3_810, 1), (296, 19)] {
+            assert_eq!(counted_of_all(in_range, own), in_range);
+        }
+        // and to none where it has no file to count.
+        assert_eq!((counted_of_all(16, 0), counted_of_all(3_810, 0), counted_of_all(0, 0)), (0, 0, 0));
     }
 
     #[test]
