@@ -3729,20 +3729,34 @@ A server stopped by this is started again so:
 
 A log that 1.0.0 or 1.0.1 ran under something that is no name is a case
 of its own. Those releases made names of 32 characters only, but took
-for the name whatever text the file held: zero bytes that a loss of
-power left where the first name was being written, or what a hand put
-there. Such a log worked, start after start, and has its entry in the
-table under what the file holds; this release refuses the file at
-every start. It is told by the table: the newest metadata has a
-property `siglake.wal.` followed by exactly what `log-name` holds (a
-zero byte is written `\u0000` there). Steps 2 to 4 are not for it, for
-what the file holds cannot be written back as a name. Remove from the
-log the segment files that the entry's value names, which are
-committed (the value is read as above), then remove `log-name`, and
-start the server: it makes a name, and reads once the files that are
-left, which no commit had. Nothing is read twice and nothing is lost.
-What the server remembered of requests under the old name is not known
-under the new one, as in step 3.
+for the name whatever text the file held, without the white space
+around it: zero bytes that a loss of power left where the first name
+was being written, or what a hand put there. Such a log worked, start
+after start, and this release refuses the file wherever it reads the
+name. Where the log made a commit in the last thirty days it is told
+by the table: the newest metadata has a property `siglake.wal.`
+followed by what `log-name` holds, without the white space around it
+(a zero byte is written `\u0000` there). Steps 2 to 4 are not for it:
+what the file holds cannot be written back as a name, and no name is
+typed into the file by hand, under which the files that are committed
+would be read a second time. Move the segment files that the entry's
+value names, which are committed (the value is read as above), to a
+place outside `--wal-dir`: moved and not deleted, so that a slip in
+reading the value can be put right, and outside, because a file named
+`.wal` under the log's directory may be taken for a segment. Then
+remove `log-name` and start the server: it makes a name, and reads
+once the files that are left, which no commit had. Nothing is then
+read twice and nothing is lost. Keep the files that were moved until
+the table is seen to miss nothing. What the server remembered of
+requests under the old name is not known under the new one, as in step
+3.
+
+Two things take that ground away. A log that made no commit for more
+than thirty days has no entry (below), and is then as in steps 3 and
+4. And two logs whose files held the same thing that is no name, as
+two files of 32 zero bytes do, are two logs under one name: the one
+entry in the table is that of whichever committed last, and says
+nothing sure of the other's files.
 
 A server that runs takes up a mended name by itself where the log is a
 table's: the name is read each time the table is opened, which is at
@@ -3793,23 +3807,43 @@ tried.
 
 The log of a table says one thing more, in the file `kind` beside
 `log-name`: which kind of telemetry its requests are, `logs`, `traces`
-or `metrics`. It is wanted of a table that nobody has made yet, whose
-first rows were in the log and in no commit when the server stopped: a
-table that is made says what it is, whatever the file holds. Such a
-table is made as its log says, whoever opens it. A request of another
-kind that names it first does not say what it is: the table is made
-for the kind of the rows in its log, they are read into it as they
-were sent, and the request is refused as one of the wrong kind for the
-table (400). Where the `kind` of such a log is there and cannot be
-read, or names no kind, the table is not opened. A start ends there and
-says which file; a server that started while the catalog was away, and
-so opened no table at its start, is not ready while the table is
-unopened, and says why; and a request that names the table is told to
-send again. 1.0.0 and 1.0.1 took the server's own kind for it, or the
-kind of the request that came first. A log without a segment holds no
-row, and its `kind` is written anew by whoever opens the table. Only a
-`kind` that is not there, in a log with segments, is taken for the kind
-of whoever opens the table, which is the server's own at a start.
+or `metrics`. It is wanted of a table that is not made and whose log
+holds segments: a table that is made says what it is, whatever the
+file holds. That is seldom so. Opening a table makes it, before a row
+is in its log, so a first request and a stop leave a table that is
+made. The table's metadata has to be gone at a later opening while its
+log was kept: a table that was dropped, or a server started on a kept
+log with another root or another catalog. (Whether a root on a local
+disk can lose the metadata of a table just made, at a loss of power,
+was not traced.)
+
+Such a table is made as the `kind` of its log says, whoever opens it:
+the file says it, and no row is read to tell. A request of another
+kind that names the table first does not say what it is: the table is
+made for the kind the file says, the rows in the log are read into it
+as they were sent, and the request is refused as one of the wrong kind
+for the table (400). Where the `kind` of such a log is there and
+cannot be read, or names no kind, the table is not opened. A start
+ends there and says which file; a server that started while the
+catalog was away, and so opened no table at its start, is not ready
+while the table is unopened, and says why; and a request that names
+the table is told to send again (503). Each such request opens the
+table again, as with a name that cannot be read: a question to the
+store or the catalog, a listing of the log and a line of the server's
+for every one. 1.0.0 and 1.0.1 took the server's own kind for it, or
+the kind of the request that came first. A log without a segment holds
+no row, and its `kind` is written anew by whoever opens the table. A
+`kind` that is not there, in a log with segments, is taken for the
+kind of whoever opens the table, the server's own at a start and else
+the request's: such a log is one from before logs said their kind.
+
+What counts as a segment in this is any file named `.wal` anywhere
+under the table's directory of the log, which is more than a start
+reads: it reads the files in the directories of the ingest threads. So
+a stray file of that name, in the log of a table that is not made, has
+the table made as `kind` says, or not opened where `kind` does not
+read, though no row is read from it. Keep what is moved aside out of
+the log's directory.
 
 To start a server that ended there, write the kind that was sent to
 the table into the file: `logs`, `traces` or `metrics`, and nothing
@@ -3818,10 +3852,13 @@ removed, the table is made for a kind that its rows are not, they are
 read into it as rows of that kind, and the files of the log are let go
 of: what was sent is then nowhere as it was sent. A segment does not
 say its kind where a hand can read it (it holds the requests as they
-came, compressed where they were), so go by who sends to the table. A
-table that requests name by their workspace alone has its kind for its
-name (`logs`, `traces`, `metrics`), and of any other its senders know
-which endpoint they send to.
+came, compressed where they were), so go by who sends to the table,
+and to which endpoint. The table's name is no proof. A table that
+requests name by their workspace alone has its kind for its name
+(`logs`, `traces`, `metrics`); but a request that names the table
+itself (`siglake-table: acme.logs`) and is sent to the endpoint for
+traces makes `acme.logs` a table of spans, and nothing in the log's
+directory says which way a table was named.
 
 ## Moving from 1.0.0
 

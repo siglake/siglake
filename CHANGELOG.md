@@ -86,9 +86,12 @@
   table, and does not end there: the server is not ready while the
   table is unopened. And a log that 1.0.0 or 1.0.1 has run under
   something that is no name, which its file has held since the log's
-  first start, is refused at every start now, and is given a name by
-  hand. "The name of a log" in docs/running.md says how each of these
-  is started again.
+  first start, is refused now wherever its name is read: at a start,
+  or, for a table's log without a segment, at the first request that
+  names the table. No name is typed into its file: the files that its
+  entry in the table says are committed are moved out of the log,
+  `log-name` is removed, and the server makes the name. "The name of a
+  log" in docs/running.md says how each of these is started again.
 - **An ingest server that may use less than 32 GiB keeps less for its
   merges, unless it is told.** `--merge-keep-mb` was 4,096 whatever the
   memory. Where the process may use less than 32 GiB (its control group's
@@ -1113,30 +1116,34 @@
   without reading anything twice.
 - **The kind of a table's log is not taken for the server's own where
   it cannot be read.** The log of a table says which kind of telemetry
-  its requests are, in a file `kind`, for a table that nobody has made
-  yet. In 1.0.0 and 1.0.1 a file that did not read, or named no kind,
-  was taken for one that is not there, and the log for one of the
-  server's own kind. That took three things together: rows in the log
-  of a table that no commit had made yet, which is a server stopped
-  between the table's first request and its first commit; a `kind`
-  there that did not read, or named no kind; and a table of another
-  kind than the server's own. Then the table was made for the server's
-  own kind, and the requests in the log were read into it as requests
-  of that kind. No error was said: the table had rows that were not
-  what was sent (three rows of logs for three spans where it was
-  tried; what such rows keep of the spans was not looked into), and
+  its requests are, in a file `kind`, for a table that is not made. In
+  1.0.0 and 1.0.1 a file that did not read, or named no kind, was taken
+  for one that is not there, and the log for one of the server's own
+  kind. That took three things together: rows in the log of a table
+  that is not made; a `kind` there that did not read, or named no kind;
+  and a table of another kind than the server's own. The first is
+  narrow, so this is true of the code of those releases and seldom met:
+  opening a table makes it, before a row is in its log, and a first
+  request and a stop leave a table that is made. The table's metadata
+  has to be gone at a later opening while its log was kept, which is a
+  table that was dropped, or a server started on a kept log with
+  another root or another catalog. Then the table was made for the
+  server's own kind, and the requests in the log were read into it as
+  requests of that kind. No error was said: the table had rows that
+  were not what was sent (three rows of logs for three spans where it
+  was tried; what such rows keep of the spans was not looked into), and
   the file of the log was let go of, so that the requests were nowhere
   as they were sent. The same came about by a request. One of another
-  kind than the rows in the log of a table that nobody had made, which
-  named the table before a look had opened it (as in a server that
-  started while the catalog was away), made the table for its own kind,
-  had the log read as that, and wrote its kind over what the log said.
-  Now the rows in its log say what such a table is made as, for a look
-  and for a request: a request of another kind is refused as one of the
-  wrong kind for the table, and where the `kind` cannot be read, or
-  names none, the table is not opened, with an error that names the
-  file. A table that is made says what it is, as before, and only a
-  `kind` that is not there is the kind of whoever opens the table.
+  kind than the rows in such a log, which named the table before a look
+  had opened it (as in a server that started while the catalog was
+  away), made the table for its own kind, had the log read as that, and
+  wrote its kind over what the log said. Now the `kind` of its log says
+  what such a table is made as, for a look and for a request: a request
+  of another kind is refused as one of the wrong kind for the table,
+  and where the `kind` cannot be read, or names none, the table is not
+  opened, with an error that names the file. A table that is made says
+  what it is, as before, and a `kind` that is not there is still the
+  kind of whoever opens the table.
 - **A server starts on a `--wal-dir` that holds the log of a table named
   `wal`.** The directory of such a table's log, `tables/<namespace>.wal`,
   was taken for a file of the server's own log, and the start ended with

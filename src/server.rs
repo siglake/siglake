@@ -1080,6 +1080,18 @@ impl Tables {
     /// anew, and for one that does not say. A log whose directory cannot
     /// be listed is not one without a segment, and a `kind` that is there
     /// and does not read is an error ([`log_kind`]).
+    ///
+    /// The asking is wider than the reading. It goes by any file named
+    /// `.wal` at any depth under the table's directory of the log
+    /// ([`holds_log`], which is what a look goes by), and the reading by
+    /// the segments in the directories of the ingest threads
+    /// ([`crate::wal::left`]). Every file that is read is one that is
+    /// asked after, so no row is read as another kind than its log says.
+    /// The other way a stray file of that name, from which nothing is
+    /// read, has a table that is not made made as `kind` says, and not
+    /// opened where `kind` does not read, with no row at stake. One rule
+    /// for both would have a look open such a table as the server's own
+    /// kind, over a `kind` that reads, where it goes by the file today.
     fn kind_in_log(&self, name: &TableName) -> Result<Option<Signal>> {
         match self.wal_dir(name) {
             Some(dir) if holds_log(&dir).map_err(anyhow::Error::new)? => log_kind(&dir),
@@ -5557,11 +5569,28 @@ mod tests {
             let as_logs = table.shape == Shape::Otel;
             tables.close(name, &table);
             assert!(as_logs && says(name) == "logs", "a log without a segment said what its table is: opened for logs {as_logs}, and the log now says {:?}", says(name));
+            // And the table is made by its opening, before a row is in
+            // its log: a first request and a stop leave a made table,
+            // which says what it is at the next start.
+            assert_eq!(made_at(&made_in(name)).shape, Shape::Otel);
         }
+
+        // A log that holds spans and does not say what it holds: the
+        // door that is left. The kind of whoever opens the table is
+        // taken, as before logs said their kind. Held as what the server
+        // does today, and not as what is wanted.
+        let name = "acme.kind_unsaid";
+        let file = spans_left(name);
+        let table = open(name, Signal::Logs).unwrap();
+        let as_logs = table.shape == Shape::Otel;
+        tables.close(name, &table);
+        assert_eq!((as_logs, rows_of(&made_in(name), Shape::Otel), says(name), file.exists()), (true, Some(3), "logs".to_string(), false));
 
         // A log whose directory cannot be listed is not one without a
         // segment: the request does not say what the table is then
-        // either, and what the log says is not written over.
+        // either, and what the log says is not written over. This part
+        // is skipped, and says so, where whoever runs the tests may list
+        // any directory, as root may: nothing of it is held there.
         let name = "acme.not_listed";
         let (file, kind) = (spans_left(name), log_of(name).join(LOG_KIND_FILE));
         let shard = file.parent().unwrap().to_path_buf();
@@ -5597,6 +5626,104 @@ mod tests {
         drop(shards);
         tables.shutdown().unwrap();
         engine.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same by the request's own road, from the thread that takes a
+    /// request to the opening of the table it names: what the sender is
+    /// answered. A request of another kind than the rows in the log of a
+    /// table that is not made is refused as one of the wrong kind for the
+    /// table (400); where the kind of the log cannot be read the sender is
+    /// told to send again (503), and each request that names the table
+    /// opens it again, with a line of the server's that these tests do
+    /// not hold, as they do not read what a server says.
+    #[test]
+    fn what_a_request_is_answered_goes_by_the_log_of_a_table_that_is_not_made() {
+        use crate::batch::Shape;
+        let dir = scratch("log-kind-on-the-road");
+        let (root, wal) = (format!("file://{}", dir.join("root").display()), dir.join("wal"));
+        let (_metrics, engine, tables, shard) = begun(&["--sink", "null", "--tables-root", &root, "--new-tables", "--wal-dir", wal.to_str().unwrap()]);
+        let tables = tables.unwrap();
+        passes_over(&tables);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let log_of = |table: &str| wal.join("tables").join(table);
+        let made_in = |table: &str| dir.join("root").join(table.replace('.', "/"));
+        let spans_left = |table: &str| {
+            let file = log_of(table).join("shard-00").join("0000000000001-00000000.wal");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, crate::wal::frame_of(&spans(3), Encoding::Identity, None)).unwrap();
+        };
+        // What a request of one row that names `table` is answered, sent
+        // as `signal`: nothing, or the status it is refused with.
+        let sent = |table: &str, signal: Signal| {
+            let header = HeaderValue::from_str(table).unwrap();
+            let body = if signal == Signal::Traces { spans(1) } else { logs(1) };
+            let to = Addressed { signal, table: Some(&header), workspace: None, untold: None, key: None };
+            let answer = rt.block_on(async {
+                let answer = tokio::time::timeout(Duration::from_secs(30), take(&shard, to, body.clone(), Encoding::Identity, body)).await.expect("an answer");
+                shard.seal_now().await;
+                answer
+            });
+            answer.map(|_| ()).map_err(|Refusal(status, _)| status)
+        };
+        // The log holds spans and says so: a request of logs is one of
+        // the wrong kind for the table, which is made for spans by that
+        // very request, and a request of spans is taken.
+        spans_left("acme.road_spans");
+        std::fs::write(log_of("acme.road_spans").join(LOG_KIND_FILE), b"traces").unwrap();
+        assert_eq!(sent("acme.road_spans", Signal::Logs), Err(StatusCode::BAD_REQUEST));
+        assert_eq!(made_at(&made_in("acme.road_spans")).shape, Shape::Traces);
+        assert_eq!(sent("acme.road_spans", Signal::Traces), Ok(()));
+        // The kind of the log cannot be read: the sender is told to send
+        // again, each time, whichever kind it sends. No request is
+        // answered from what an earlier one found: once the file reads,
+        // the next request opens the table.
+        spans_left("acme.road_unread");
+        let kind = log_of("acme.road_unread").join(LOG_KIND_FILE);
+        std::fs::write(&kind, [0xff, 0xfe, 0xfd]).unwrap();
+        for signal in [Signal::Traces, Signal::Logs, Signal::Traces] {
+            assert_eq!(sent("acme.road_unread", signal), Err(StatusCode::SERVICE_UNAVAILABLE));
+            assert_eq!(std::fs::read(&kind).unwrap(), [0xff, 0xfe, 0xfd]);
+        }
+        std::fs::write(&kind, b"traces").unwrap();
+        assert_eq!(sent("acme.road_unread", Signal::Traces), Ok(()));
+        // The log holds spans and does not say: the door that is left.
+        // The kind of whoever opens the table is taken, as it was before
+        // logs said their kind, so a request of logs has the table made
+        // for logs, the log told so, and the spans read as logs. Held
+        // here as what the server does today, and not as what is wanted.
+        spans_left("acme.road_unsaid");
+        assert_eq!(sent("acme.road_unsaid", Signal::Logs), Ok(()));
+        assert_eq!((made_at(&made_in("acme.road_unsaid")).shape, std::fs::read(log_of("acme.road_unsaid").join(LOG_KIND_FILE)).unwrap()), (Shape::Otel, b"logs".to_vec()));
+        drop(shard);
+        tables.shutdown().unwrap();
+        engine.shutdown().unwrap();
+        // Every span as it was sent, where the log said what it holds.
+        assert_eq!((rows_of(&made_in("acme.road_spans"), Shape::Traces), rows_of(&made_in("acme.road_unread"), Shape::Traces)), (Some(3 + 1), Some(3 + 1)));
+        assert_eq!(rows_of(&made_in("acme.road_unsaid"), Shape::Otel), Some(3 + 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A `kind` that cannot be written, or cannot be synced, is an error
+    /// that names the file.
+    #[test]
+    fn a_kind_that_cannot_be_written_or_synced_names_its_file() {
+        let dir = scratch("log-kind-not-written");
+        std::fs::create_dir_all(&dir).unwrap();
+        let kind = dir.join(LOG_KIND_FILE);
+        // In the file's place, something that opens for writing and takes
+        // no such bytes, and something that takes them and cannot be
+        // synced: a number that the process keeps of itself, and the
+        // device that keeps nothing.
+        for (stands_in, fails_to) in [("/proc/self/oom_score_adj", "write"), ("/dev/null", "sync")] {
+            std::os::unix::fs::symlink(stands_in, &kind).unwrap();
+            match keep_log_kind(&dir, Signal::Traces).map_err(|err| format!("{err:#}")) {
+                Err(err) if err.starts_with("create ") => println!("skipped: {stands_in} does not open for writing here, to stand in for a file that fails to {fails_to}: {err}"),
+                Err(err) => assert!(err.starts_with(&format!("{fails_to} {}: ", kind.display())), "{err:?}"),
+                Ok(()) => println!("skipped: {stands_in} took the {fails_to} here, and stands in for no file that fails to {fails_to}"),
+            }
+            std::fs::remove_file(&kind).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
