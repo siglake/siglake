@@ -4,9 +4,9 @@ name: ci
 # architecture a release is for, and the client alone (client/) with them.
 # The catalog's tests are given a Postgres; nothing here needs an object
 # store. The client alone is built on a Mac as well, where its tests are
-# not run: see the job. The programs are then run as they are run, a server
-# and a reader on the runner's own disk, by scripts/end_to_end.py: a job of
-# its own.
+# not run: see the job. The programs are then run as they are run, on the
+# runner's own disk and with the same Postgres, by scripts/end_to_end.py:
+# a step of the same job.
 #
 # Nothing here may run without end. Each job has a time it is ended at, and
 # each package's tests are run by scripts/in_time.py, which ends them when a
@@ -23,12 +23,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  # The programs build with no warning under the compiler rust-toolchain.toml names, and stay so. This is
-  # given to cargo as a setting it joins to those of .cargo/config.toml: a RUSTFLAGS would take their place,
-  # and the x86-64 programs would be tested as built for another processor than a release's.
-  REFUSE_WARNINGS: "target.'cfg(all())'.rustflags=['-Dwarnings']"
-
 jobs:
   test:
     strategy:
@@ -42,6 +36,10 @@ jobs:
     env:
       # A database made for this run and gone with it.
       SIGLAKE_TEST_CATALOG: postgres://siglake:siglake-ci@127.0.0.1:5432/siglake
+      # The programs build with no warning under the compiler rust-toolchain.toml names, and stay so. This is
+      # given to cargo as a setting it joins to those of .cargo/config.toml: a RUSTFLAGS would take their place,
+      # and the x86-64 programs would be tested as built for another processor than a release's.
+      REFUSE_WARNINGS: "target.'cfg(all())'.rustflags=['-Dwarnings']"
     steps:
       - uses: actions/checkout@v4
       - name: What the build needs
@@ -107,48 +105,11 @@ jobs:
           for program in target/release/siglake client/target/release/siglake; do
             rc=0; "$program" status --endpoint http://127.0.0.1:1 2> /dev/null || rc=$?; test "$rc" = 12
           done
-
-  end-to-end:
-    # The programs as they are run. scripts/end_to_end.py starts a server, a reader and a compactor on
-    # directories of the runner's disk and at its loopback, sends records, stops the server in each way a
-    # server is stopped, and sets every answer beside one worked out from the records as they were sent. No
-    # network and no cloud: the catalog is a Postgres of the runner's. One architecture: what it holds is
-    # not a processor's.
-    runs-on: ubuntu-24.04-arm
-    # The compiler's time, as above; the parts themselves take under two minutes and are ended after ten.
-    timeout-minutes: 90
-    env:
-      # A database made for this run and gone with it: the part with a catalog is left out without one.
-      SIGLAKE_TEST_CATALOG: postgres://siglake:siglake-ci@127.0.0.1:5432/siglake
-    steps:
-      - uses: actions/checkout@v4
-      - name: What the build needs
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang protobuf-compiler
-      - name: The compiler rust-toolchain.toml names
-        run: rustup show
-      - name: A Postgres for the part with a catalog
-        run: |
-          docker run -d --name catalog -p 127.0.0.1:5432:5432 \
-            -e POSTGRES_USER=siglake -e POSTGRES_PASSWORD=siglake-ci -e POSTGRES_DB=siglake \
-            postgres:17
-          for _ in $(seq 60); do docker exec catalog pg_isready -U siglake -q && break; sleep 1; done
-      # What the job above kept of its build on this architecture, read and not written: the same paths and
-      # the same key.
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            query/target
-            client/target
-          key: ubuntu-24.04-arm-${{ hashFiles('Cargo.lock', 'query/Cargo.lock', 'client/Cargo.lock', 'rust-toolchain.toml') }}
-      - name: Both programs, side by side
-        run: |
-          cargo build --release --locked --config "$REFUSE_WARNINGS"
-          (cd query && cargo build --release --locked --config "$REFUSE_WARNINGS")
-          cp query/target/release/siglake-query target/release/siglake-query
       - name: The programs as they are run
+        # The two programs built above: a server, a reader and a compactor on directories of the runner's
+        # disk and at its loopback, records sent, the server stopped in each way a server is stopped, and
+        # every answer set beside one worked out from the records as they were sent. No network and no
+        # cloud; its part with a catalog has the Postgres the tests had. About a minute, ended after ten.
         run: scripts/in_time.py --secs 600 scripts/end_to_end.py
 
   client-macos:

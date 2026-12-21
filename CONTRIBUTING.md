@@ -47,17 +47,17 @@ Siglake is built, tested and measured on Linux, on arm64 and on x86-64. A
 report of how it builds and behaves elsewhere is a welcome contribution in
 itself.
 
-[`scripts/end_to_end.py`](scripts/end_to_end.py) runs the programs you
-built as they are run, on this machine alone: a server, a reader and a
-compactor on directories of its own, records sent as OTLP, the server
-stopped in each way a server is stopped and started again, a compactor
-killed beside another, and every answer set beside one worked out from the
-records as they were sent. Its part with a catalog is left out unless
-`SIGLAKE_TEST_CATALOG` names a Postgres. It takes about a minute, and CI
-runs it in a job of its own. A change to how records are taken, logged,
-committed, merged or read back is tried by it; a new part belongs there
-when a rule can only be seen with the programs running, and in a package's
-tests otherwise.
+[`scripts/end_to_end.py`](scripts/end_to_end.py) runs the programs you built
+as they are run, on this machine alone: a server, a reader and a compactor
+on directories of its own, records sent as OTLP, the server stopped in each
+way a server is stopped and started again, a compactor killed beside
+another, and every answer set beside one worked out from the records as they
+were sent. Its part with a catalog is left out unless `SIGLAKE_TEST_CATALOG`
+names a Postgres. It takes about a minute, and CI runs it after the
+packages' tests, on both architectures. A change to how records are taken,
+logged, committed, merged or read back is tried by it; a new part belongs
+there when a rule can only be seen with the programs running, and in a
+package's tests otherwise.
 
 [`scripts/readme_check.py`](scripts/readme_check.py) starts the programs
 you built, each role as the README starts it, and tries everything the
