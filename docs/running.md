@@ -951,7 +951,7 @@ For `siglake ingest`:
 | `--merge-old-target-rows` | 40,000,000 | Files of days past are put together once more into files of about this many rows (4% longer and 7% more processor time on a load of ninety days, which was left in 29 files where there were 110). The compactor's work when there is one. |
 | `--merge-max-file-gib` | 128 | The most stored bytes the sources of one merged file come to, their indexes not counted: a merge stops short of it, and a file of half as much or more is left as it is, whatever its rows; so is a commit whose files come to more than it together, and so are small old files between two files of half as much or more, as they are between two files of half the rows. Very wide rows are left in more, smaller files for it: old files of rows over about 3.4 kB stored are put together into fewer than `--merge-old-target-rows` rows, and fresh merges of rows over about 13.7 kB into fewer than `--merge-target-rows`. Rows of a few hundred bytes never meet it. `siglake_merges_bound_by_bytes` counts the merges it shaped. 0 for no bound; anything more is a bound, and nothing is merged under one of a few bytes. |
 | `--merge-fold-late`, `--merge-fold-day-rows` | on, 2,500,000 | Late rows are folded into their days in a table that has this many of them a day: see "Rows that come late". They are read and written once more (4.5% more processor time on a load with 3.5% of its rows late), and below that many a day the questions not bounded in time are slower for it. |
-| `--merge-keep-mb` | 4096 | Committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store. Files that wait for their commit are within the same amount: past it a file is not kept, and its merge reads it from the store. |
+| `--merge-keep-mb` | 4096 where the process may use 32 GiB or more; less below that | Committed files kept in memory until their commit is merged, so that a merge reads nothing back from the store. Files that wait for their commit are within the same amount: past it a file is not kept, and its merge reads it from the store. Below 32 GiB the default is a sixteenth of what the process may use, or a quarter of what it has beyond 16 GiB where that is more (512 at 8 GiB, 1,024 at 16, 2,048 at 24): what that is for and what it costs is under "An ingest server in a small container". |
 | `--max-uncommitted-mb` | half of the disk the log is on | How much of the log may be behind rows written to the store and not yet committed to their tables. While commits cannot be made (the catalog away, the store refusing) a server goes on taking rows into its log; past this much its requests wait until commits are made again, so that the log's disk is not filled. Without a log, 65536. |
 | `--max-wait-secs` | 4 | How long a request may wait for room in a server whose memory for requests is all taken, before it is refused with 429 and `Retry-After: 1`, none of it taken. In a billion rows sent without pause the longest wait was 0.47 s (Hippodrome) and 0.63 s (the hard corpus), and none was refused; a server that is full, its workers held by what waits for a commit, answers within the four seconds where it left requests waiting for as long as that lasted. 0 waits however long it takes. |
 | `--max-batch-age-secs`, `--commit-interval-secs` | 5, 5 | How soon rows can be asked. A server holds rows for as many seconds as the first before it writes their file, unless the file is full sooner, and commits what it has written every so many seconds as the second. A record sent by itself can be asked ten seconds after its acknowledgement: four sent in turn took 9.9 to 10.1 s, with a reader that looks for a new version every second (`scripts/readme_check.py`). Less of either is sooner, and where rows come few at a time it is more files and more commits for the same rows. |
@@ -1556,10 +1556,15 @@ What a server holds is, for the most part:
   rate has a few hundred MiB while it does. A worker with nothing to do for
   two seconds lets go of the room it kept for its next batch
   (`siglake_workers_rested` counts them). Until it did, every worker that
-  had once built a file went on holding as much: see below.
+  had once built a file went on holding as much: see below. The room for
+  a batch's columns of text is taken when the batch's first value comes,
+  and no longer when the batch before it is finished, so a worker that
+  is sorting, encoding and indexing one batch does not hold the next
+  one's as well.
 - **Files kept for the merges behind ingest**, and those that wait for
-  their commit: `--merge-keep-mb` (4,096) for both, and for all the tables
-  of a server together.
+  their commit: `--merge-keep-mb` (4,096, and less where the process may
+  use less than 32 GiB) for both, and for all the tables of a server
+  together. A merge holds the files it takes a second time while it runs.
 - **Requests taken and not yet in a batch.** When there is no more room
   for them a request waits, and after `--max-wait-secs` is refused.
 - **The requests it remembers**, so that one sent again is not taken
@@ -1598,6 +1603,121 @@ memory out of transparent huge pages. A server of many small tables is
 smaller for it (13.4 GiB where it was 17.8, with 300 tables), and the
 pipeline at full rate 5% slower (6.53 million records a second, 2,684
 MiB/s): it is not set unless you set it.
+
+### An ingest server in a small container
+
+Nothing yet holds what the workers and the merges of an ingest server have
+together to the memory the process may use; an allowance for all of them
+is planned for 1.0.3. A server that needs more than its container's limit
+is not slowed: the kernel kills it, it starts again on its log, and while
+the same load goes on it may be killed again. Until the allowance is
+there, give an ingest server **3 GiB of memory a worker, or more**. A
+server says at its start what it goes by:
+
+```
+memory: the process may use 8192 MiB (its control group's limit); 512 MiB of committed files are kept for the merges (--merge-keep-mb), and requests wait when 384 MiB of them are held (--max-segments)
+```
+
+**Workers follow the processors, not the memory.** `--workers` and
+`--ingest-threads` are, unless told, the processors the process may use.
+A container's processor *limit* is followed: a limit of 4 on a machine of
+16 processors starts 4 of each. A processor *request* without a limit is
+not, since it sets no bound a process can see: the server then starts as
+many as the machine has. So a pod of the ingest server sets a processor
+limit, as `deploy/k8s` does, and nothing lowers the workers for a small
+memory limit.
+
+**What was seen to hold.** The hard corpus's billion log records (822.8
+bytes of OTLP a record) sent without pause over sixteen connections to a
+server in a control group with the memory limit and no swap, on its
+defaults but for `--workers` and `--ingest-threads`, the sender on the
+same machine of 16 processors. Every line is the whole billion, and one
+load unless it says two. "Most resident" is the kernel's own high-water
+mark for the process; the 1.0.1 column is that release's own program,
+and a kill's seconds are counted from the load's first request:
+
+| limit, workers | memory a worker | 1.0.1 | this release | kept for merges | records/s | MiB/s | most resident, this release |
+|---|---|---|---|---|---|---|---|
+| 48 GiB, 14 | 3.4 GiB | held: 25.7 GiB, 54% | held | 4,096 MiB | 3,744,878 | 2,938.5 | 25.6 GiB, 53% |
+| 32 GiB, 9 | 3.6 GiB | held: 19.2 GiB, 60% | held | 4,096 | 2,992,788 | 2,348.3 | 18.0 GiB, 56% |
+| 24 GiB, 9 | 2.7 GiB | not run | held | 2,048 | 2,957,451 | 2,320.6 | 16.3 GiB, 68% |
+| 24 GiB, 12 | 2 GiB | not run | held | 2,048 | 3,618,684 | 2,839.4 | 22.2 GiB, 93% |
+| 16 GiB, 8 | 2 GiB | killed 116 s in | held | 1,024 | 2,739,888 | 2,149.9 | 13.1 GiB, 82% |
+| 8 GiB, 4 | 2 GiB | killed 47 s in | held, twice | 512 | 1,394,510 and 1,391,239 | 1,094.2 and 1,091.7 | 6.0 GiB, 75%, both |
+
+The first two are the shapes `deploy/k8s` gives the ingest pod (its base
+and `overlays/single-node`): 3.4 and 3.6 GiB a worker, and two fifths of
+the limit to spare on either release. 2 GiB a worker was seen to hold on
+this release's defaults and is tight: 93% of the limit at 24 GiB with
+twelve workers, 82% at 16 with eight. On 1.0.1's defaults 2 GiB a worker
+does not hold, and the default of 1.0.0 is the same by its source.
+
+A server of 1.0.1 holds the smaller shapes when it is started with less
+kept for the merges. With eight workers in 16 GiB set
+`--merge-keep-mb 512`: it held at 11.1 GiB (69%; 2,619,803 records a
+second, 2,055.7 MiB/s), where `--merge-keep-mb 1024` held at 14.3 GiB
+(89%; 2,576,406 records a second, 2,021.6 MiB/s). With four workers in
+8 GiB `--merge-keep-mb 512` held at 6.6 GiB (82%; 1,340,817 records a
+second, 1,052.1 MiB/s). Each is one load of the whole billion.
+
+Measured on this release's program before its two changes to what an
+ingest server holds, and not on 1.0.1's: four workers in 8 GiB, on the
+old default, held Hippodrome's billion at full rate (429.7 bytes a
+record: 2,545,381 records a second, 1,043.1 MiB/s; 6.4 GiB, 80%), and
+the hard corpus at 500,000 records a second for 400 s (390.7 MiB/s; 5.6
+GiB, 70%).
+
+What a server holds is at its most while a merge of merged files runs,
+and the first of those comes about a minute into a load at full rate: a
+load shorter than that says less than a server holds.
+
+**What to set where there is less than 3 GiB a worker**, first to last:
+
+- `--workers` and `--ingest-threads`, or the pod's processor limit, so
+  that there are 3 GiB a worker. Fewer workers take rows more slowly;
+  senders are made to wait, or refused with 429 as they are when uploads
+  lag, and no row is lost.
+- `--merge-keep-mb`. A file kept for its merge is held a second time by
+  the merge that takes it, and a MiB kept was between 2.5 and 6 MiB
+  resident while its merge ran: between 512 and 1,024 MiB kept, what a
+  server held at its most rose by 2.2 GiB (four workers in 8 GiB, loads
+  of 60 million records), by 2.7 GiB (four workers without a limit, 300
+  million) and by 3.2 GiB (eight workers in 16 GiB on 1.0.1, the whole
+  billion); between 1,024 and 2,048, by 2.6 GiB (eight workers in
+  16 GiB, 300 million). The default is 4,096 where the process may use
+  32 GiB or more, as it was; below that it is a sixteenth of what the
+  process may use, or a quarter of what it has beyond 16 GiB where that
+  is more: 512 at 8 GiB, 1,024 at 16, 2,048 at 24. What a smaller share
+  costs is under the next heading. A merge's own memory is under no
+  allowance yet: that is the first piece of 1.0.3's.
+- `--batch-rows` (524,288). What a worker holds grows with it and the
+  rate does not; files of fewer rows are more for the merges to put
+  together.
+- A limit on what the senders may send (`components/limits`): four
+  workers in 8 GiB on the old default, which were killed at full rate,
+  held at 500,000 records a second.
+
+#### What a smaller share for the merges costs
+
+A file that was not kept is read again from the store by the merge that
+takes it: its index when the merge opens it, its rows as the merge goes.
+Four workers and four threads without a memory limit, 300 million records
+of the hard corpus at full rate, one load each:
+
+| `--merge-keep-mb` | source files read again | opening them | merges' work: splice, index, store | records/s | MiB/s | acknowledged, median and 99th | most resident |
+|---|---|---|---|---|---|---|---|
+| 4,096 | none of 1,075 | 1.0 s | 97, 137, 33 s | 1,413,459 | 1,106.3 | 2.9 ms, 237 ms | 9.2 GiB |
+| 1,024 | 308 of 1,065 | 4.2 s | 102, 137, 31 s | 1,422,563 | 1,113.4 | 3.0 ms, 310 ms | 8.6 GiB |
+| 512 | 710 of 1,085 | 9.3 s | 138, 155, 17 s | 1,441,657 | 1,128.4 | 2.9 ms, 363 ms | 5.9 GiB |
+
+The rate is the same. With 512 kept two files in three are read once
+more, about 11 GiB where 17 GiB were written (reckoned from the mean size
+of a file, 16 MiB with its index: the server counts the files and not
+their bytes or their requests), the merges' work is a fifth more, and
+the slowest hundredth of the acknowledgements took half as long again.
+Over the whole billion in the containers above, the merges read again
+1,360 of 3,404 source files with 1,024 kept (16 GiB) and 2,388 of 3,599
+with 512 (8 GiB), and 68 of 3,252 with 2,048 (24 GiB).
 
 ### What a compactor holds
 

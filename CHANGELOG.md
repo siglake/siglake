@@ -60,6 +60,21 @@
   made a new name there, under which rows could be put into the table a
   second time (under Fixed, below). "The name of a log" in
   docs/running.md says how such a server is started again.
+- **An ingest server that may use less than 32 GiB keeps less for its
+  merges, unless it is told.** `--merge-keep-mb` was 4,096 whatever the
+  memory. Where the process may use less than 32 GiB (its control group's
+  limit, or the machine's memory) the default is now a sixteenth of that,
+  or a quarter of what it has beyond 16 GiB where that is more: 512 at
+  8 GiB, 1,024 at 16, 2,048 at 24. A merge there reads again from the
+  store the files that were not kept, where it read nothing back before;
+  what that costs is measured under "An ingest server in a small
+  container" in docs/running.md. A server that is told `--merge-keep-mb`
+  goes by what it is told, and one that may use 32 GiB or more keeps what
+  it kept. The memory its requests may hold before one waits
+  (`--max-segments`) is likewise held to an eighth of what the process
+  may use where it was not told, and never to less than one segment an
+  ingest thread: that changes nothing for a server with 2 GiB or more a
+  thread. A server says both at its start.
 
 ### New
 
@@ -649,8 +664,54 @@
   what it was, the reading of the tables' versions. Our own clients
   read `elapsed_ms`, `gets` and `bytes` of the stats by name and hand
   the rest on as it came.
+- **A worker does not hold the room for its next batch's text while it
+  writes the last.** A column of text kept, when a batch was finished,
+  as much room as that batch had filled and an eighth more, so that a
+  worker sorting, encoding and indexing a file held the next file's
+  columns empty beside it. The room is now taken when the next batch's
+  first value comes. A server of sixteen workers that took Hippodrome's
+  billion log records at full rate had 20.4 and 20.2 GiB resident at the
+  most before and 16.9 and 16.9 after, 18.7 and 18.1 against 15.6 and
+  15.3 on average while it was sent to (two loads of each, turn about;
+  the most of samples a second apart); with the hard corpus's billion
+  28.2 and 27.8 GiB before and 27.4 and 26.4 after. No rate is lower:
+  7,303,149 and 7,177,986 records a second before (2,992.8 and 2,941.5
+  MiB/s) and 7,367,950 and 7,389,543 after (3,019.4 and 3,028.2) for
+  Hippodrome's, 4,059,893 and 3,824,342 before (3,185.6 and 3,000.8)
+  and 4,059,636 and 4,086,488 after (3,185.4 and 3,206.5) for the hard
+  corpus's, and the tables hold the same rows. The columns of fixed
+  width and the lists of the maps still take their room at the finish.
 
 ### Fixed
+
+- **An ingest server with 2 GiB of memory a worker is no longer killed by
+  the load at full rate that killed 1.0.1's.** The files a server keeps for its merges are held
+  a second time by the merge that takes them, and 4,096 MiB were kept
+  whatever the memory. With the hard corpus's log records sent without
+  pause (822.8 bytes of OTLP a record), a server of 1.0.1 with eight
+  workers in a container of 16 GiB was killed for memory 116 s into the
+  load, and one with four workers in 8 GiB 47 s in; this release's
+  program before the change, 60 s and 116 s in and 34 s and 37 s in.
+  What is kept now follows the memory below 32 GiB (see "Moving from
+  1.0.1"), and the same shapes hold the whole billion: 2,739,888 records
+  a second (2,149.9 MiB/s) with 13.1 GiB resident at the most in 16 GiB,
+  and 1,394,510 and 1,391,239 (1,094.2 and 1,091.7 MiB/s) with 6.0 GiB
+  in 8 GiB, two loads. The shapes `deploy/k8s` ships, 14 workers in
+  48 GiB and 9 in 32, held on 1.0.1 (25.7 and 19.2 GiB at the most) and
+  hold as before, with what is kept unchanged (25.6 and 18.0 GiB now).
+  A server of 1.0.1 holds the smaller shapes when it is started with
+  less kept: with eight workers in 16 GiB `--merge-keep-mb 512` held at
+  11.1 GiB and `--merge-keep-mb 1024` at 14.3; with four workers in
+  8 GiB `--merge-keep-mb 512` held at 6.6 GiB. The default of 1.0.0 is
+  the same by its source, and 1.0.0 was not run. Nothing yet holds the
+  workers and the merges of a server together to its memory: 2 GiB a
+  worker is tight (22.2 GiB of 24 with twelve workers), and until an
+  allowance for all of them comes, in 1.0.3, give an ingest server 3 GiB
+  a worker or more ("An ingest server in a small container" in
+  docs/running.md). Each of these is one load of a billion records on
+  one machine unless it says two; a kill's seconds are counted from the
+  load's first request, and "at the most" is the kernel's high-water
+  mark for the process.
 
 - **An upload in parts that will not be ended is given up in the store.** A
   store keeps the parts of an upload that is neither ended nor given up, in
