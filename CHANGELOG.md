@@ -1671,6 +1671,10 @@
 
 ### Not in it yet
 
+- **A live tail, and a query language for metrics.** 1.0.0's list
+  planned both for 1.0.2. Neither is in it, and no release is named for
+  either: metrics are asked in SQL, and rows that came since a question
+  are seen by asking it again.
 - **A question refused for memory within a second of a large question's
   end may be answered when it is asked again.** A question asked the
   moment a large one ends can meet the mark of the reader's whole memory

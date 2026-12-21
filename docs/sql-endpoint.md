@@ -659,7 +659,7 @@ change.
 | 400 | `request` | the body is not what is described above |
 | 400 | `question` | the SQL: it does not parse, names a column or a function that is not there, would change something, or asks what cannot be worked out of the rows (a division by zero) |
 | 401 | `token` | the reader has tokens and the question bears none it knows |
-| 403 | `request` | the reader has no tokens and the request shows a web page it was not told of: it bears an `Origin` that is not listed, or it asks under a name that is neither the machine's own nor listed (`--allow`). The words say which origin or name; nothing of the request is read ([asked from a web page](#asked-from-a-web-page)) |
+| 403 | `request` | the request shows a web page the reader was not told of. It bears an `Origin` that is not listed (`--allow`): so a reader without tokens at every path, and one with tokens at `/mcp` alone. Or it asks under a name that is neither the machine's own nor listed: so a reader without tokens that listens on loopback only, and any reader once a name is listed, with tokens as without. The words say which origin or name; nothing of the request is read ([asked from a web page](#asked-from-a-web-page)) |
 | 403 | `token` | the token is not for every workspace the question names, or not for every workspace its plan reads a table of, or is for asking of none: a token that may only send is refused every question |
 | 404 | `table` | a table the question names is not there, whether it is asked of, described or explained. With tokens, a table of a workspace the token may not ask of is 403 whether it is there or not |
 | 404 | `request` | no such path |

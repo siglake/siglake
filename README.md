@@ -243,13 +243,13 @@ Measured and supported today:
   remembers its own, so a request sent again to another may be there twice.
 - Rows leave a table by retention only. There is no delete by query yet.
 
-Not in 1.0, from 0.x: a live tail, planned for 1.0.2, and further out the
-events table and the SigNoz integration, reading the write-ahead log from
-outside, Elasticsearch bulk ingest, the Jaeger API, managed indexes, SQL
-jobs and the audit table, OIDC, bulk import of Parquet, the operator and
-the Helm chart. The MCP server and the command-line client are back from
-1.0.1. [CHANGELOG.md](CHANGELOG.md) keeps the list of what is planned and
-for which release.
+Not in 1.0, from 0.x: a live tail, which was planned for 1.0.2 and is
+not in it, and further out the events table and the SigNoz integration,
+reading the write-ahead log from outside, Elasticsearch bulk ingest, the
+Jaeger API, managed indexes, SQL jobs and the audit table, OIDC, bulk
+import of Parquet, the operator and the Helm chart. The MCP server and
+the command-line client are back from 1.0.1. [CHANGELOG.md](CHANGELOG.md)
+keeps the list of what is planned and for which release.
 
 ## Building
 
