@@ -409,8 +409,8 @@
   found in the first of 1,908 row groups of a billion rows, took 0.29 to
   0.30 s, 0.44 to 0.47 and 0.77 to 0.85; a comparison of the text that no
   row passes, which every row group is read for, took 9.4 to 10.1 s, 6.6 and
-  6.5 to 6.6 of a billion rows (7.7 GiB) and 105 to 113 s, 65 and 64 of ten
-  billion (76.6 GiB); and the same of a column of few bytes took 3.8 to 3.9
+  6.5 to 6.6 of a billion rows (7.5 GiB) and 105 to 113 s, 65 and 64 of ten
+  billion (74.8 GiB); and the same of a column of few bytes took 3.8 to 3.9
   s, 1.1 to 1.2 and 0.6 to 0.9 of a billion rows. Fewer streams would cost
   such a search of logs for what is not there more seconds than they would
   save one whose rows are found at once, so such a scan is read as it was.
