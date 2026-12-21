@@ -45,6 +45,8 @@ use siglake::pack::{PackDirectory, PackTerm, PackTrailer, PACK_TRAILER_LEN};
 use siglake::seg2::{OwnTerm, Place, PositionsPlace};
 use siglake::tally::Tally;
 
+use crate::parted::Parted;
+
 use crate::index::{Node, Prefetched, ValueCounts};
 use crate::store::Slices;
 use crate::text::Text;
@@ -346,16 +348,20 @@ impl Packs {
         self
     }
 
-    /// Let go of every directory kept.
-    pub fn forget(&self) {
-        self.directories.lock().expect("pack directories").clear();
-        self.tallies.lock().expect("pack tallies").clear();
+    /// Let go of every directory kept. They are taken out here and freed by
+    /// the caller, where what is returned is dropped: see [`Parted`].
+    pub fn forget(&self) -> Parted {
+        let directories = std::mem::take(&mut *self.directories.lock().expect("pack directories"));
+        let tallies = std::mem::take(&mut *self.tallies.lock().expect("pack tallies"));
+        Parted::of((directories, tallies))
     }
 
-    /// Let go of what is kept of packs other than those `keep` says yes to.
-    pub fn retain(&self, keep: impl Fn(&Path) -> bool) {
-        self.directories.lock().expect("pack directories").retain(|path, _| keep(path));
-        self.tallies.lock().expect("pack tallies").retain(|path, _| keep(path));
+    /// Let go of what is kept of packs other than those `keep` says yes to:
+    /// taken out here and freed by the caller, as in [`Packs::forget`].
+    pub fn retain(&self, keep: impl Fn(&Path) -> bool) -> Parted {
+        let directories: Vec<(Path, Arc<PackDirectory>)> = self.directories.lock().expect("pack directories").extract_if(|path, _| !keep(path)).collect();
+        let tallies: Vec<(Path, Arc<Tally>)> = self.tallies.lock().expect("pack tallies").extract_if(|path, _| !keep(path)).collect();
+        Parted::of((directories, tallies))
     }
 
     /// How many directories are kept, and the bytes they and the tallies
@@ -856,8 +862,21 @@ mod tests {
             assert_eq!(packs.work.directories.load(Relaxed), 2);
             assert_eq!(packs.work.tallies.load(Relaxed), 1);
             assert_eq!(packs.held().0, 2);
-            packs.forget();
-            assert_eq!(packs.held().0, 0);
+            // What is let go of is freed after the locks on what is kept: the
+            // one pack's directory and tally when the other's are kept, and
+            // every one when all are forgotten.
+            let directory = |of: &PackAt| packs.directories.lock().unwrap().get(&of.key).unwrap().clone();
+            let (kept, other, tally) = (directory(&pack), directory(&bare_pack), packs.tallies.lock().unwrap().get(&pack.key).unwrap().clone());
+            let gone = packs.retain(|path| *path == pack.key);
+            assert_eq!((packs.held().0, Arc::strong_count(&kept), Arc::strong_count(&other), Arc::strong_count(&tally)), (1, 2, 2, 2), "freed under the lock");
+            assert!(packs.directories.try_lock().is_ok() && packs.tallies.try_lock().is_ok());
+            drop(gone);
+            assert_eq!((Arc::strong_count(&kept), Arc::strong_count(&other), Arc::strong_count(&tally)), (2, 1, 2));
+            let gone = packs.forget();
+            assert_eq!((packs.held(), Arc::strong_count(&kept), Arc::strong_count(&tally)), ((0, 0), 2, 2), "freed under the lock");
+            assert!(packs.directories.try_lock().is_ok() && packs.tallies.try_lock().is_ok());
+            drop(gone);
+            assert_eq!((Arc::strong_count(&kept), Arc::strong_count(&tally)), (1, 1));
         }
     }
 

@@ -23,6 +23,7 @@ pub mod newest;
 pub mod pack;
 pub mod paced;
 pub mod parquet_io;
+pub mod parted;
 pub mod program;
 pub mod provider;
 pub mod server;
@@ -1199,7 +1200,11 @@ impl Engine {
     /// 3. what is left of the directories, a fortieth of what they were, and
     ///    of the footers, a ninth: without it a file's data is read a round
     ///    later.
-    fn trim_metadata(&self) {
+    ///
+    /// What is let go of is taken out of the tables' caches here and
+    /// returned, to be freed where the caller drops it: under none of the
+    /// caches' locks ([`parted::Parted`]).
+    fn trim_metadata(&self) -> parted::Parted {
         type Paths = std::collections::HashSet<object_store::path::Path>;
         // (when asked for, table, whether an index, path, bytes, of them entries of blocks, of them lists)
         // A footer's bytes are of both its forms, and in the place of the
@@ -1211,8 +1216,9 @@ impl Engine {
             held.extend(table.footers.asked().into_iter().map(|(asked, path, whole, packed)| (asked, n, false, path, whole + packed, 0, whole)));
         }
         let mut bytes: u64 = held.iter().map(|h| h.4 as u64).sum();
+        let mut parted = parted::Parted::default();
         if bytes <= self.metadata_cache_bytes {
-            return;
+            return parted;
         }
         held.sort_unstable_by_key(|h| h.0);
         // What goes of each table: blocks' entries, lists, footers as a scan
@@ -1239,11 +1245,12 @@ impl Engine {
             }
         }
         for ((_, table), [runs, lists, whole, indexes, footers]) in tables.iter().zip(&gone) {
-            table.indexes.retain(|path| !indexes.contains(path));
-            table.indexes.hold_less(|path| runs.contains(path), |path| lists.contains(path));
-            table.footers.hold_packed(|path| whole.contains(path));
-            table.footers.retain(|path| !footers.contains(path));
+            parted.add(table.indexes.retain(|path| !indexes.contains(path)));
+            parted.add(table.indexes.hold_less(|path| runs.contains(path), |path| lists.contains(path)));
+            parted.add(table.footers.hold_packed(|path| whole.contains(path)));
+            parted.add(table.footers.retain(|path| !footers.contains(path)));
         }
+        parted
     }
 
     /// See that each table's store can be reached, [`LogsTable::reach`],
@@ -2011,17 +2018,20 @@ impl Engine {
         if let Some(slow) = *self.slow_to_begin.lock().expect("a test's wait") {
             std::thread::sleep(slow);
         }
+        // What is let go of is freed once it is out of every cache.
+        let mut gone = parted::Parted::default();
         for (_, table) in &self.tables() {
             table.indexes.work.take_longest();
             if !self.keep_data {
-                table.packs.forget();
+                gone.add(table.packs.forget());
             }
             if self.metadata_cache_bytes == 0 {
-                table.indexes.retain(|_| false);
-                table.footers.retain(|_| false);
+                gone.add(table.indexes.retain(|_| false));
+                gone.add(table.footers.retain(|_| false));
             }
         }
-        self.trim_metadata();
+        gone.add(self.trim_metadata());
+        drop(gone);
         self.reads.take_longest_gap();
         let whole = within.of_every_workspace();
         let before = self.totals();

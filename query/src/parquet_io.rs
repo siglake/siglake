@@ -34,6 +34,7 @@ use futures::FutureExt;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 
+use crate::parted::Parted;
 use crate::store::Slices;
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::{AsyncFileReader, MetadataFetch};
@@ -90,12 +91,13 @@ fn unpack(packed: &[u8]) -> Result<ParquetMetaData> {
 #[derive(Debug, Default)]
 struct HeldFooter {
     /// As a scan reads it: read from the store or made from `packed`, once,
-    /// however many ask at that time.
-    whole: Arc<OnceCell<Arc<ParquetMetaData>>>,
-    /// The bytes `whole` takes in memory, counted the first time they are
-    /// asked for: counting walks every column of every row group and its
-    /// pages, and [`Footers::asked`] is called before each question.
-    bytes: std::sync::OnceLock<usize>,
+    /// however many ask at that time. With the bytes it takes in memory,
+    /// counted where it is made and by whoever makes it: counting walks
+    /// every column of every row group and its pages, and
+    /// [`Footers::asked`], which is called under the cache's lock at the
+    /// beginning and the end of every question, is not to walk a thousand
+    /// footers another question has just read.
+    whole: Arc<OnceCell<(Arc<ParquetMetaData>, usize)>>,
     /// As it is kept when `whole` is let go, see [`pack`].
     packed: Option<Bytes>,
     /// `whole` as the scans that read a map of attributes by key read it
@@ -196,7 +198,7 @@ impl Footers {
     /// the same without anything of the pages, row groups, column chunks,
     /// and pages.
     pub fn shape(&self) -> [u64; 5] {
-        let held: Vec<Arc<ParquetMetaData>> = self.held.lock().expect("footer cache").values().filter_map(|footer| footer.whole.get().cloned()).collect();
+        let held: Vec<Arc<ParquetMetaData>> = self.held.lock().expect("footer cache").values().filter_map(|footer| footer.whole.get().map(|(whole, _)| whole.clone())).collect();
         let mut shape = [0u64; 5];
         for footer in held {
             shape[0] += footer.memory_size() as u64;
@@ -229,29 +231,34 @@ impl Footers {
         held.iter()
             .map(|(path, footer)| {
                 let views: usize = footer.views.iter().map(|(_, _, bytes)| bytes).sum();
-                (footer.asked, path.clone(), footer.whole.get().map_or(0, |whole| *footer.bytes.get_or_init(|| whole.memory_size())) + views, footer.packed.as_ref().map_or(0, |packed| packed.len()))
+                (footer.asked, path.clone(), footer.whole.get().map_or(0, |(_, bytes)| *bytes) + views, footer.packed.as_ref().map_or(0, |packed| packed.len()))
             })
             .filter(|(_, _, whole, packed)| whole + packed > 0)
             .collect()
     }
 
-    /// Let go of the footers of the data files `keep` does not want.
-    pub fn retain(&self, keep: impl Fn(&Path) -> bool) {
-        self.held.lock().expect("footer cache").retain(|path, _| keep(path));
+    /// Let go of the footers of the data files `keep` does not want. They
+    /// are taken out of the cache here and freed by the caller, where what
+    /// is returned is dropped: see [`Parted`].
+    pub fn retain(&self, keep: impl Fn(&Path) -> bool) -> Parted {
+        let gone: Vec<(Path, HeldFooter)> = self.held.lock().expect("footer cache").extract_if(|path, _| !keep(path)).collect();
+        Parted::of(gone)
     }
 
     /// Of the footers `let_go` names keep what is packed alone: a scan that
-    /// asks for one again has it made from that.
-    pub fn hold_packed(&self, let_go: impl Fn(&Path) -> bool) {
+    /// asks for one again has it made from that. What a scan reads of them
+    /// is taken out of the cache here and freed by the caller, where what
+    /// is returned is dropped: see [`Parted`].
+    pub fn hold_packed(&self, let_go: impl Fn(&Path) -> bool) -> Parted {
+        let mut gone = Vec::new();
         self.held.lock().expect("footer cache").retain(|path, footer| {
             if !let_go(path) {
                 return true;
             }
-            footer.whole = Default::default();
-            footer.bytes = Default::default();
-            footer.views = Vec::new();
+            gone.push((std::mem::take(&mut footer.whole), std::mem::take(&mut footer.views)));
             footer.packed.is_some()
         });
+        Parted::of(gone)
     }
 
     /// The footer of the data file at `location`, read from the store the
@@ -270,7 +277,8 @@ impl Footers {
                 if let Ok(metadata) = unpack(&packed) {
                     self.unpacked.fetch_add(1, Relaxed);
                     self.unpack_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-                    return Ok(Arc::new(metadata));
+                    let bytes = metadata.memory_size();
+                    return Ok((Arc::new(metadata), bytes));
                 }
             }
             let hint = self.hint.max((size / FOOTER_SHARE).min(FOOTER_MAX) as usize);
@@ -304,9 +312,10 @@ impl Footers {
                     pack_ns.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
                 });
             }
-            Ok::<_, ParquetError>(metadata)
+            let bytes = metadata.memory_size();
+            Ok::<_, ParquetError>((metadata, bytes))
         });
-        Ok(read.await?.clone())
+        Ok(read.await?.0.clone())
     }
 
     /// `footer`, of the data file at `location`, as a scan that asks
@@ -327,7 +336,7 @@ impl Footers {
         let view = Arc::new(view);
         let mut held = self.held.lock().expect("footer cache");
         // Kept beside the footer it was made of, while that is held.
-        if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|whole| Arc::ptr_eq(whole, &footer))) {
+        if let Some(entry) = held.get_mut(location).filter(|entry| entry.whole.get().is_some_and(|(whole, _)| Arc::ptr_eq(whole, &footer))) {
             if let Some((_, first, _)) = entry.views.iter().find(|(of, ..)| *of == swaps) {
                 return first.clone();
             }
@@ -1407,12 +1416,22 @@ mod tests {
         assert_eq!((footers.held(), footers.packed().0, footers.read.load(Relaxed)), (1, 1, 1));
         let (_, _, whole, packed) = footers.asked().pop().unwrap();
         assert!(packed * 4 < whole, "{packed} bytes packed of {whole}");
-        // Its size is counted once and said the same after.
+        // Its size was counted when it was made and is said the same after.
         assert_eq!((whole, footers.asked().pop().unwrap().2), (first.memory_size(), whole));
 
         // Let go: what is packed stays, and the footer is made from it, the same.
-        footers.hold_packed(|_| true);
+        // What a scan read is out of the cache, and is freed after the
+        // cache's lock, where what was let go of is dropped: nobody who
+        // asks the cache for a footer waits for the freeing.
+        // (What packed it holds it a moment longer than it takes to pack.)
+        while Arc::strong_count(&first) > 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let gone = footers.hold_packed(|_| true);
         assert_eq!((footers.held(), footers.packed().0), (0, 1));
+        assert!(footers.held.try_lock().is_ok() && Arc::strong_count(&first) == 2, "freed under the cache's lock");
+        drop(gone);
+        assert_eq!(Arc::strong_count(&first), 1);
         assert_eq!(footers.asked().pop().unwrap().2, 0);
         let again = footers.get(&store, &path, size).await.unwrap();
         // Made again, its size is counted again: not what the first took.
@@ -1447,15 +1466,20 @@ mod tests {
             assert_eq!(read(footer).columns(), expected.columns());
         }
 
-        // Let go altogether: read from the store again.
-        footers.retain(|_| false);
+        // Let go altogether: read from the store again. Freed after the
+        // cache's lock as well, both its forms.
+        assert_eq!(Arc::strong_count(&again), 2);
+        let gone = footers.retain(|_| false);
         assert_eq!((footers.held(), footers.packed().0), (0, 0));
+        assert!(footers.held.try_lock().is_ok() && Arc::strong_count(&again) == 2, "freed under the cache's lock");
+        drop(gone);
+        assert_eq!(Arc::strong_count(&again), 1);
         footers.get(&store, &path, size).await.unwrap();
         assert_eq!((footers.read.load(Relaxed), footers.unpacked.load(Relaxed)), (2, 1));
         // And one let go before it was packed is read again as well.
         let unpacked = Footers::new(1 << 10).compact(vec![0, 1]);
         unpacked.get(&store, &path, size).await.unwrap();
-        unpacked.hold_packed(|_| true);
+        drop(unpacked.hold_packed(|_| true));
         unpacked.get(&store, &path, size).await.unwrap();
         assert_eq!(unpacked.read.load(Relaxed) + unpacked.unpacked.load(Relaxed), 2);
 
@@ -1463,7 +1487,7 @@ mod tests {
         let whole = Footers::new(1 << 10);
         whole.get(&store, &path, size).await.unwrap();
         assert_eq!((whole.held(), whole.packed().0), (1, 0));
-        whole.hold_packed(|_| true);
+        drop(whole.hold_packed(|_| true));
         assert!(whole.asked().is_empty());
     }
 

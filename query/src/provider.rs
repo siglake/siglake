@@ -463,9 +463,12 @@ impl LogsTable {
         {
             let data: HashSet<&Path> = loaded.files.iter().map(|file| &file.key).collect();
             let indexes: HashSet<&Path> = loaded.files.iter().filter_map(|file| file.index.as_ref().map(|(key, _)| key)).collect();
-            self.footers.retain(|path| data.contains(path));
-            self.indexes.retain(|path| indexes.contains(path));
-            self.packs.retain(|path| loaded.packs.iter().any(|pack| pack.key == *path));
+            // Freed here, by whoever looked for the later version, and
+            // under none of the locks a question takes to ask for a
+            // footer or a directory.
+            let mut gone = self.footers.retain(|path| data.contains(path));
+            gone.add(self.indexes.retain(|path| indexes.contains(path)));
+            gone.add(self.packs.retain(|path| loaded.packs.iter().any(|pack| pack.key == *path)));
         }
         let version = loaded.version;
         *self.loaded.write().expect("the table's version") = Some(loaded);

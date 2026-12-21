@@ -29,6 +29,7 @@ use siglake::seg2::{self, Held, Place, PositionsPlace, RowPositions, Span, Trail
 
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 
+use crate::parted::Parted;
 use crate::store::Slices;
 use crate::text::{glob, literal_prefix, Indexed, Text};
 
@@ -519,6 +520,11 @@ pub struct Indexes {
     /// counted there, and the rows it chose for as long as they are held.
     room: Option<Arc<dyn MemoryPool>>,
     pub work: IndexWork,
+    /// For a test of where a directory is made again to hold less
+    /// ([`Indexes::hold_less`]): whether the cache's lock was free each
+    /// time one was.
+    #[cfg(test)]
+    made_again: Mutex<Vec<bool>>,
 }
 
 /// Dictionary blocks kept between questions, as they are stored: a question
@@ -581,7 +587,7 @@ fn join(a: &[u8], b: &[u8]) -> Vec<u8> {
 
 impl Indexes {
     pub fn new(tail_bytes: u64) -> Self {
-        Indexes { open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Mutex::default(), slices: None, room: None, work: IndexWork::default() }
+        Indexes { open: Mutex::new(HashMap::new()), tail_bytes: tail_bytes.max(64), tails: Mutex::default(), open_by: Open::Whole, first: AtomicBool::new(false), runs: false, block_characters: true, own_terms: true, kept: Mutex::default(), slices: None, room: None, work: IndexWork::default(), #[cfg(test)] made_again: Mutex::default() }
     }
 
     /// The same, counting in `pool` what answering holds: the sets of rows
@@ -694,23 +700,60 @@ impl Indexes {
     /// of beside the blocks themselves; of those in `lists` not the lists
     /// of terms, so that a term of theirs is found in its dictionary block,
     /// a round before its rows are read.
-    pub fn hold_less(&self, runs: impl Fn(&Path) -> bool, lists: impl Fn(&Path) -> bool) {
+    ///
+    /// A directory that is to hold less is made again, which copies it,
+    /// and the one before it is freed. Neither is done under the cache's
+    /// lock, which every question that opens an index takes: the
+    /// directories are named under it, made again outside it, and put in
+    /// the place of those they were made from under it, where those are
+    /// still the ones held. One that a question changed meanwhile
+    /// ([`Indexes::know`]) is left as it is, for the next time. What is
+    /// returned holds the directories that were replaced, and they are
+    /// freed where it is dropped: see [`Parted`].
+    pub fn hold_less(&self, runs: impl Fn(&Path) -> bool, lists: impl Fn(&Path) -> bool) -> Parted {
+        let less: Vec<(Path, Arc<OpenIndex>, bool, bool)> = {
+            let open = self.open.lock().expect("index cache");
+            open.iter().map(|(path, index)| (path, index, index.blocks > 0 && runs(path), index.lists > 0 && lists(path))).filter(|(.., to_runs, no_lists)| *to_runs || *no_lists).map(|(path, index, to_runs, no_lists)| (path.clone(), index.clone(), to_runs, no_lists)).collect()
+        };
+        let made: Vec<(Path, Arc<OpenIndex>, Arc<OpenIndex>)> = less.into_iter().map(|(path, index, to_runs, no_lists)| (path, self.holding_less(&index, to_runs, no_lists), index)).collect();
+        Parted::of(self.held_instead(made))
+    }
+
+    /// Hold each directory made again (a path, the directory, and the one
+    /// it was made from) in the place of the one it was made from, where
+    /// that is still the one held. Returns the ones no longer wanted: those
+    /// replaced, and those made again of a directory that is not held any
+    /// more.
+    fn held_instead(&self, made: Vec<(Path, Arc<OpenIndex>, Arc<OpenIndex>)>) -> Vec<Arc<OpenIndex>> {
         let mut open = self.open.lock().expect("index cache");
-        for (path, index) in open.iter_mut() {
-            let (to_runs, no_lists) = (index.blocks > 0 && runs(path), index.lists > 0 && lists(path));
-            if to_runs || no_lists {
-                let mut directory = index.directory.clone();
-                if to_runs {
-                    directory.to_runs();
+        made.into_iter()
+            .map(|(path, new, old)| match open.get_mut(&path) {
+                Some(held) if Arc::ptr_eq(held, &old) => {
+                    // What was asked of it while it was made again is not forgotten.
+                    new.asked.store(held.asked.load(Relaxed), Relaxed);
+                    *held = new;
+                    old
                 }
-                if no_lists {
-                    directory.forget_lists();
-                }
-                let held = directory.resident_bytes();
-                // The same index as before: its dictionary blocks stay kept.
-                *index = Arc::new(OpenIndex { asked: AtomicU64::new(index.asked.load(Relaxed)), id: index.id, blob: index.blob, directory, fields: index.fields.clone(), keys: index.keys.clone(), resident: held.all + index.keys.as_ref().map_or(0, |keys| keys.table.resident_bytes()), lists: held.lists, blocks: held.blocks, stored: index.stored, whole: false });
-            }
+                _ => new,
+            })
+            .collect()
+    }
+
+    /// `index` with less of its directory: its blocks as runs, and without
+    /// its lists of terms. Under no lock of the cache's.
+    fn holding_less(&self, index: &OpenIndex, to_runs: bool, no_lists: bool) -> Arc<OpenIndex> {
+        #[cfg(test)]
+        self.made_again.lock().expect("a test's record").push(self.open.try_lock().is_ok());
+        let mut directory = index.directory.clone();
+        if to_runs {
+            directory.to_runs();
         }
+        if no_lists {
+            directory.forget_lists();
+        }
+        let held = directory.resident_bytes();
+        // The same index as before: its dictionary blocks stay kept.
+        Arc::new(OpenIndex { asked: AtomicU64::new(index.asked.load(Relaxed)), id: index.id, blob: index.blob, directory, fields: index.fields.clone(), keys: index.keys.clone(), resident: held.all + index.keys.as_ref().map_or(0, |keys| keys.table.resident_bytes()), lists: held.lists, blocks: held.blocks, stored: index.stored, whole: false })
     }
 
     /// Hold, of the directory of the index opened as `id` at `key`, the
@@ -738,8 +781,11 @@ impl Indexes {
 
     /// Let go of the directories of the index files `keep` does not want.
     /// The dictionary blocks kept of them go as newer ones push them out.
-    pub fn retain(&self, keep: impl Fn(&Path) -> bool) {
-        self.open.lock().expect("index cache").retain(|path, _| keep(path));
+    /// They are taken out of the cache here and freed by the caller, where
+    /// what is returned is dropped: see [`Parted`].
+    pub fn retain(&self, keep: impl Fn(&Path) -> bool) -> Parted {
+        let gone: Vec<(Path, Arc<OpenIndex>)> = self.open.lock().expect("index cache").extract_if(|path, _| !keep(path)).collect();
+        Parted::of(gone)
     }
 
     /// What the table says of its index files: how many bytes at the end of
@@ -2454,11 +2500,27 @@ mod tests {
             for (q, node) in questions.iter().enumerate() {
                 if n == 3 && q == 5 {
                     assert_eq!(less.held_parts().0, 0);
-                    less.hold_less(|_| true, |_| false);
+                    // The directory is made again and the one before it freed
+                    // with the cache's lock free: a question that opens an
+                    // index meanwhile waits for neither.
+                    let before = less.open.lock().unwrap().get(&key).unwrap().clone();
+                    let gone = less.hold_less(|_| true, |_| false);
                     assert!(less.held_parts().0 == 1 && less.held_parts().1 > 0);
+                    assert_eq!(*less.made_again.lock().unwrap(), [true], "made again under the cache's lock");
+                    assert!(less.open.try_lock().is_ok() && Arc::strong_count(&before) == 2, "freed under the cache's lock");
+                    drop(gone);
+                    assert_eq!(Arc::strong_count(&before), 1);
+                    // One that was changed while it was made again stays as it was left: a directory made
+                    // again of the one held before is not put in the place of the one held now.
+                    let now = less.open.lock().unwrap().get(&key).unwrap().clone();
+                    assert!(!Arc::ptr_eq(&before, &now));
+                    let late = less.holding_less(&before, true, true);
+                    let unwanted = less.held_instead(vec![(key.clone(), late.clone(), before.clone())]);
+                    assert!(Arc::ptr_eq(&now, less.open.lock().unwrap().get(&key).unwrap()) && unwanted.len() == 1 && Arc::ptr_eq(&unwanted[0], &late));
+                    less.made_again.lock().unwrap().clear();
                 }
                 if n == 3 && q == 11 {
-                    less.hold_less(|_| true, |_| true);
+                    drop(less.hold_less(|_| true, |_| true));
                 }
                 let expected = indexes.ask(&store, &key, size, node, true).await.unwrap();
                 assert!(reader.ask(&store, &key, size, node, true).await.unwrap() == expected, "{node:?} of reader {n}");
@@ -2470,7 +2532,7 @@ mod tests {
         // lets go of them when asked to hold less.
         for reader in in_runs.iter().chain([&less]).chain(&by_first) {
             let knowing = reader.held().1;
-            reader.hold_less(|_| true, |_| false);
+            drop(reader.hold_less(|_| true, |_| false));
             assert!(reader.held().1 < knowing, "{} bytes after {knowing}", reader.held().1);
         }
         // Opened by its first level a directory is held as the one that let
@@ -2484,6 +2546,12 @@ mod tests {
         whole.tell_tails([(key.clone(), size)]);
         whole.open(&store, &key, size).await.unwrap();
         assert_eq!((whole.work.opened_first.load(Relaxed), whole.held().1), (0, indexes.held().1));
+        // Let go of altogether, a directory is freed after the cache's lock too.
+        let before = whole.open.lock().unwrap().get(&key).unwrap().clone();
+        let gone = whole.retain(|_| false);
+        assert!(whole.open.lock().unwrap().is_empty() && Arc::strong_count(&before) == 2, "freed under the cache's lock");
+        drop(gone);
+        assert_eq!(Arc::strong_count(&before), 1);
         // Held as runs a directory takes less, and less again without its lists.
         let held = |reader: &Indexes| reader.held().1;
         assert!(held(&less) < held(&in_runs[0]) && held(&in_runs[0]) < held(&indexes), "{} bytes, {} and {}", held(&less), held(&in_runs[0]), held(&indexes));

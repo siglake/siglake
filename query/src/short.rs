@@ -680,7 +680,7 @@ pub(crate) mod tests {
         // from a copy, and the footer is the file's own.
         assert!(Arc::ptr_eq(&footers.by_key(&path, whole.clone(), &asked(&["prompt", "answer"])), &whole));
         // Let go with the footer.
-        footers.hold_packed(|_| true);
+        drop(footers.hold_packed(|_| true));
         assert_eq!(counted(), 0);
     }
 
@@ -1137,7 +1137,7 @@ pub(crate) mod tests {
                     assert!(waited.elapsed() < std::time::Duration::from_secs(30), "no footer was packed");
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
-                table.footers.hold_packed(|_| true);
+                drop(table.footers.hold_packed(|_| true));
                 assert_eq!((table.footers.held(), table.footers.packed().0), (0, 1));
             }
             let (answer, _) = answered(&engine, sql).await;
